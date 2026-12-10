@@ -1,0 +1,364 @@
+//! Shared black-box helpers: a real `tickbrew serve` (real engine or stub socket), a minimal HTTP client and a WebSocket client.
+#![allow(dead_code)]
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use tungstenite::{Message, client::IntoClientRequest};
+
+/// Real engines are heavy (a full NautilusTrader node): tests that start one run one at a time.
+pub static SERIAL: Mutex<()> = Mutex::new(());
+
+pub const ID_A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a";
+pub const ID_B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0b";
+pub const ID_C: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0c";
+pub const ID_D: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0d";
+
+pub struct Server {
+    pub child: Child,
+    pub addr: SocketAddr,
+    pub dir: tempfile::TempDir,
+}
+
+impl Server {
+    /// Starts `tickbrew serve` on an ephemeral port and waits for its `listening on` line.
+    pub fn start(extra: &[String]) -> Self {
+        Self::start_in(tempfile::tempdir().unwrap(), extra)
+    }
+
+    pub fn start_in(dir: tempfile::TempDir, extra: &[String]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .arg("serve")
+            .args(["--listen", "127.0.0.1:0"])
+            .arg("--runtime-dir")
+            .arg(dir.path().join("rt"))
+            .arg("--engine-log")
+            .arg(dir.path().join("engine.log"))
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn tickbrew serve");
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let addr = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = rx
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("serve never reported its address; see engine.log"));
+            if let Some(a) = line.strip_prefix("tickbrew: listening on http://") {
+                break a.parse().unwrap();
+            }
+        };
+        Self { child, addr, dir }
+    }
+
+    /// A real engine with a scripted series and a command log.
+    pub fn real(fault: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.txt");
+        std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
+        let log = dir.path().join("commands.ndjson");
+        let mut args: Vec<String> = [
+            "--script",
+            script.to_str().unwrap(),
+            "--interval-ms",
+            "100",
+            "--command-log",
+            log.to_str().unwrap(),
+        ]
+        .iter()
+        .flat_map(|a| ["--engine-arg".to_owned(), (*a).to_owned()])
+        .collect();
+        if let Some(f) = fault {
+            args.extend(["--engine-arg".into(), "--fault".into()]);
+            args.extend(["--engine-arg".into(), f.into()]);
+        }
+        Self::start_in(dir, &args)
+    }
+
+    pub fn command_log(&self) -> PathBuf {
+        self.dir.path().join("commands.ndjson")
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
+        http(self.addr, "GET", path, token, None)
+    }
+
+    pub fn post(&self, path: &str, token: &str, body: &Value) -> (u16, Value) {
+        http(
+            self.addr,
+            "POST",
+            path,
+            Some(token),
+            Some(&body.to_string()),
+        )
+    }
+
+    pub fn ws(&self, path: &str, token: &str) -> Ws {
+        Ws::open(self.addr, path, token).expect("websocket handshake")
+    }
+
+    pub fn submit(
+        &self,
+        token: &str,
+        account: &str,
+        command_id: &str,
+        price: &str,
+    ) -> (u16, Value) {
+        self.post(
+            &format!("/v0/ns/accounts/{account}/orders"),
+            token,
+            &json!({"op":"submit","command_id":command_id,"symbol":"SYN","side":"buy",
+                    "order_type":"limit","quantity":"1","price":price}),
+        )
+    }
+
+    /// Polls the order list until `pred` holds for the order with `command_id`.
+    pub fn wait_order(
+        &self,
+        token: &str,
+        account: &str,
+        command_id: &str,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (_, body) = self.get(&format!("/v0/ns/accounts/{account}/orders"), Some(token));
+            if let Some(order) = body["orders"]
+                .as_array()
+                .and_then(|o| o.iter().find(|o| o["command_id"] == command_id))
+                && pred(order)
+            {
+                return order.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {command_id}: {body}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    pub fn terminate(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.terminate();
+        }
+    }
+}
+
+/// Minimal HTTP/1.1 client: one request, `Connection: close`.
+pub fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let auth = token.map(|t| ("Authorization", format!("Bearer {t}")));
+    http_with(
+        addr,
+        method,
+        path,
+        auth.as_ref().map(|(k, v)| (*k, v.as_str())).as_slice(),
+        body,
+    )
+}
+
+/// Like [`http`] with arbitrary request headers.
+pub fn http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        request += &format!("{k}: {v}\r\n");
+    }
+    if let Some(b) = body {
+        request += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        );
+    }
+    request += "\r\n";
+    request += body.unwrap_or("");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        serde_json::from_str(body.trim()).unwrap_or(Value::Null),
+    )
+}
+
+#[derive(Debug)]
+pub enum Frame {
+    Json(Value),
+    Close(Option<u16>),
+    Timeout,
+    End,
+}
+
+pub struct Ws {
+    pub socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+}
+
+impl Ws {
+    pub fn open(addr: SocketAddr, path: &str, token: &str) -> Result<Self, tungstenite::Error> {
+        Self::open_with(addr, path, Some(&format!("tickbrew.v0, bearer.{token}")))
+    }
+
+    pub fn open_with(
+        addr: SocketAddr,
+        path: &str,
+        protocols: Option<&str>,
+    ) -> Result<Self, tungstenite::Error> {
+        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+        if let Some(p) = protocols {
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", p.parse().unwrap());
+        }
+        let (socket, response) = tungstenite::connect(request)?;
+        assert_eq!(
+            response.headers().get("Sec-WebSocket-Protocol").unwrap(),
+            "tickbrew.v0",
+            "the server selects tickbrew.v0"
+        );
+        Ok(Self { socket })
+    }
+
+    pub fn next(&mut self, timeout: Duration) -> Frame {
+        let tcp = match self.socket.get_mut() {
+            tungstenite::stream::MaybeTlsStream::Plain(s) => s,
+            _ => unreachable!(),
+        };
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+        loop {
+            match self.socket.read() {
+                Ok(Message::Text(t)) => {
+                    return Frame::Json(serde_json::from_str(t.as_str()).unwrap());
+                }
+                Ok(Message::Close(frame)) => return Frame::Close(frame.map(|f| u16::from(f.code))),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Frame::Timeout;
+                }
+                Err(_) => return Frame::End,
+            }
+        }
+    }
+
+    /// Next JSON frame whose `type` is `ty` within `timeout`.
+    pub fn next_of_type(&mut self, ty: &str, timeout: Duration) -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next(left.max(Duration::from_millis(1))) {
+                Frame::Json(v) if v["type"] == ty => return v,
+                Frame::Json(_) => {}
+                other => panic!("expected a {ty} frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// Order states seen in `order_update` frames for `command_id` until `last` appears.
+    pub fn order_states(&mut self, command_id: &str, last: &str, timeout: Duration) -> Vec<String> {
+        let deadline = Instant::now() + timeout;
+        let mut states = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.next(left.max(Duration::from_millis(1))) {
+                Frame::Json(v)
+                    if v["type"] == "order_update" && v["order"]["command_id"] == command_id =>
+                {
+                    let state = v["order"]["state"].as_str().unwrap().to_owned();
+                    states.push(state.clone());
+                    if state == last {
+                        return states;
+                    }
+                }
+                Frame::Json(_) => {}
+                other => panic!("expected order updates, got {other:?} after {states:?}"),
+            }
+        }
+    }
+}
+
+pub fn pss_kib(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix("Pss:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("Pss line")
+}
+
+pub fn lines_in(path: &Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |t| t.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+pub fn states_of(order: &Value) -> Vec<String> {
+    order["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+pub fn children_of(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}

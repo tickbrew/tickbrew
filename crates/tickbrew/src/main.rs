@@ -1,18 +1,22 @@
 //! `tickbrew`: one binary, several subcommands. `serve` runs the Gateway and supervises the engine child,
-//! `engine` is the NautilusTrader engine itself; `read`, `watch` and `exec` are the CLI client (not yet implemented).
+//! `engine` is the NautilusTrader engine itself; `read`, `watch` and `exec` are the CLI client.
 
+mod client;
 mod serve;
 
-use std::ffi::OsString;
+use std::{ffi::OsString, io::Write};
 
 const USAGE: &str = "usage: tickbrew <command> [options]
 
 commands:
   serve    run the Gateway and supervise the engine child process
   engine   run the engine (all flags pass through; see tickbrew-engine)
-  read     read a namespace path          (not yet implemented)
-  watch    watch a namespace path         (not yet implemented)
-  exec     execute an operation           (not yet implemented)";
+  read     print the JSON snapshot of a namespace path
+  watch    stream a namespace path, one JSON line per message
+  exec     send a JSON operation to a namespace path
+
+Client commands talk to a Gateway over plain http (--server or $TICKBREW_SERVER, default
+http://127.0.0.1:7600) with a token from $TICKBREW_TOKEN or --token-file. Run `tickbrew <command> --help`.";
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
@@ -24,15 +28,10 @@ fn main() {
     let code = match command.to_str() {
         Some("serve") => serve::main(rest),
         Some("engine") => engine(rest),
-        Some("read" | "watch" | "exec") => {
-            eprintln!(
-                "tickbrew {}: not yet implemented",
-                command.to_string_lossy()
-            );
-            2
-        }
+        Some(name @ ("read" | "watch" | "exec")) => client::main(name, rest),
         Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
+            // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
+            let _ = writeln!(std::io::stdout(), "{USAGE}");
             0
         }
         _ => {

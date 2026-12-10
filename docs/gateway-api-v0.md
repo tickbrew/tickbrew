@@ -114,6 +114,43 @@ forwarded, known not to have reached the engine).
   before the first quote).
 - watch → `{"type":"quote", ...}` per quote.
 
+## CLI
+
+`tickbrew read|watch|exec` are thin clients of this API (plain `http://` only; TLS is not supported in v0; an
+`https://` URL is a usage error).
+
+- `tickbrew read <path>`: `GET /v0/ns/<path>`; prints the JSON snapshot as one line.
+- `tickbrew watch <path>`: WebSocket with subprotocols `tickbrew.v0, bearer.<token>`; prints one JSON line per
+  message, flushed per line; prints the final `{"type":"closed",...}` message and exits.
+- `tickbrew exec <path> [<json>|-]`: `POST /v0/ns/<path>`; the body is the argument, or stdin for `-` or no argument.
+  A `{"op":"submit"}` without `command_id` gets a generated UUID v4. A submit is followed (by reading the order
+  list) until the order leaves `forwarded`/`received`; the final `{"order":...}` is printed.
+- `<path>` may start with or without `/`.
+- Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
+- Token: `TICKBREW_TOKEN` or `--token-file <path>` (one trailing newline trimmed). A token is never accepted as an
+  argument: `--token` is a usage error. Without a token the request is sent anonymously and the Gateway answers 401.
+  An empty token (empty `TICKBREW_TOKEN`, or an empty `--token-file` after trimming one trailing newline) means no
+  token. A token with characters outside RFC 7230 `tchar` is a usage error (exit 2).
+- `exec --timeout <secs>`: client deadline, default 10 (the Gateway's own order deadline is 3 s).
+
+Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection lost mid-stream, unexpected reply);
+`2` usage error; `3` refused (HTTP 400/401/403/404/409; the contract error JSON is printed on stderr as one line and
+nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
+stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
+failure before the request was written); `5` unknown outcome of `exec` (the request was sent and the reply was
+lost, the client deadline expired, or the order is `unknown`); `6` the order was denied (engine risk) or rejected
+(venue): an authoritative outcome, printed with its reason.
+
+`2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid
+token, all detected before any connection is opened. A `watch` handshake failure after the TCP connection exists,
+including a missing `tickbrew.v0` subprotocol in the 101 reply, is exit `1`. A 503 is `engine_unavailable` (4) only
+with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec`).
+
+On exit `5` the CLI prints `{"state":"unknown","command_id":"<id>","path":"<path>"}` on stdout (`command_id`
+omitted when the body has none). It never resends: query the order, or retry by hand with the same `command_id`
+(a repeated `command_id` never creates a second order). Writing to a closed stdout pipe (for example
+`tickbrew watch ... | head -1`) ends quietly with exit 0.
+
 ## Non-goals in v0
 
 TLS, real identities, persistence, Gateway restart recovery, CORS, `execute` grants on accounts.

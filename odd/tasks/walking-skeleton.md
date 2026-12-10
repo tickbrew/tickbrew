@@ -59,6 +59,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     `http://127.0.0.1:7600`); token only from `TICKBREW_TOKEN` or `--token-file`, never an argv value. Exit codes: 0
     success, 2 usage, 3 refused (401/403/404/400/409; contract error JSON on stderr), 4 `engine_unavailable` (known
     not forwarded), 5 unknown (exec sent, response lost or deadline expired; prints the `command_id`, never resends).
+    6 denied or rejected (authoritative engine or venue outcome; the printed order carries the reason; L28).
     Plain HTTP only in v0 (no TLS); no heavy new dependencies without justification.
   - AC7: a CLI `watch` read through a pipe sees an order submitted by CLI `exec`; 401/403 map to exit 3; with the
     fault switch, `exec` exits 5 and the engine log shows exactly one submit.
@@ -89,8 +90,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
-| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in progress | |
-| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
+| T4 | S8 | `tickbrew-writer` (agy write.sh failed, L24/L29); Neon review | done | `0ac9f51`, probes `cced11e`, fix `228db7c`; cli 17, e2e 12; Neon re-check NO BLOCKERS (L31) |
+| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | in progress | build measured (L31) |
 
 ## Log
 
@@ -320,3 +321,54 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   Verifier probes to add as regression tests (handed to the T4 writer, committed separately from T4):
   `grantee_is_forbidden_before_body_is_parsed_for_every_op` (S4), `engine_child_does_not_inherit_serve_lock` (S7),
   `serve_lock_survives_restart_after_sigkill` (S7).
+- **L26 (2026-12-09, T4 launch):** agy quota still spent, so T4 went straight to `tickbrew-writer`. Design
+  clarifications given to the writer (architect, within S8): a connection failure before the request is written
+  exits 4 (known not forwarded); exit 1 is a transport failure of `read`/`watch`; an exec response reporting the
+  order state `unknown` exits 5; a closed stdout pipe ends quietly with 0; `--token` and `https://` are usage errors;
+  `--timeout` default longer than the Gateway submit deadline; dependencies preferably already in `Cargo.lock`.
+- **L27 (2026-12-09, T4 evidence):** writer delivered `crates/tickbrew/src/client/**` (~540 lines), test helpers
+  moved to `tests/common/mod.rs`, `tests/cli.rs` (8 tests) and the three L25 probes in `e2e.rs` (pass on the current
+  code, as expected). Dependencies hyper, hyper-util, http-body-util, tokio-tungstenite 0.29, futures-util, uuid: no
+  new package in `Cargo.lock`. RED: the 8 CLI tests failed against the stub (implementation written before that run,
+  so not strictly test-first). Accepted deviations: `exec submit` polls the order list every 100 ms until the order
+  leaves `forwarded`/`received` (a 202 is only `forwarded`; `unknown` comes after the Gateway's 3 s deadline), so
+  `--timeout` (default 10 s) covers the whole exec; denied/rejected/refused orders print the order and exit 0 (S8
+  gives them no exit code; open question for the maintainer); a client deadline expiring before the TCP connection
+  exists exits 4; `--timeout` only on `exec`; `--token-file` wins over `TICKBREW_TOKEN`. Orchestrator spot check:
+  `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli 8, e2e 12) passed, fmt clean, no stray
+  processes. Contract: new "CLI" section in `docs/gateway-api-v0.md`. Claude Pro window at ~10%: Neon only, no
+  further Claude launch until it resets.
+- **L28 (2026-12-09, T4 Neon review):** 1 blocker, 3 major, 5 minor, all accepted for one correction batch:
+  (blocker, confirmed in code) `unknown_line` returns 0 on a closed stdout pipe, masking exit 5; (major) invalid
+  `--server`/path/token builds fail after connecting and exit 4 instead of 2; (major) a `watch` handshake failure
+  after connecting exits 4 instead of 1, and the selected subprotocol is not checked; (major) the new
+  `serve_lock_survives_restart_after_sigkill` probe can race the old engine's exit; (minor) empty `--token-file` is
+  not "no token", non-`tchar` tokens in the subprotocol; (minor, confirmed) a non-contract 503 on `exec` exits 4
+  instead of 5; (minor) non-UTF-8 `--token-file` path; (minor) `--help` panics on a closed pipe; (minor) `/proc`
+  probes not gated to Linux. Pre-existing: top-level `--help` panics on a closed pipe (included in the batch).
+  Maintainer decision on the open question, verbatim choice: "Nuevo código 6" — exit 6 = denied or rejected
+  (authoritative engine or venue outcome). Correction waits for a quota reset (Claude Pro ~10%).
+- **L29 (2026-12-10, T4 correction launch):** quotas renewed. `tools/agy/write.sh` ran first and stopped with
+  exit 3 and no file touched: "a tool required the \"command\" permission that headless mode cannot prompt for, so
+  it was auto-denied" (the agy log does not name the command; likely a compound `cd ... &&` call or `cp`). Fallback
+  `tickbrew-writer` launched with the same prompt. `write.sh` hardened: more read-only/helper commands allowed
+  (`cp`, `echo`, `pwd`, `sort`, ...) and an explicit rule of one simple command per call, no `cd`, no chaining, and
+  RED shown by writing the test first (no `git stash`).
+- **L30 (2026-12-10, T4 correction evidence):** `tickbrew-writer` fixed all ten L28 items inside the surfaces
+  (`Cargo.toml`/`Cargo.lock` untouched). RED: 8 of the 17 CLI tests failed on the previous code (closed-pipe exit 5,
+  pre-connect usage errors, empty token file, 503 mapping, distinct option messages, `--help` broken pipe, exit 6,
+  help layout). Not RED: the watch handshake test (those failures already mapped to 1) and the restart probe (timing
+  race; 3 green runs). Not exercised: a venue `rejected` order (same code path as `denied`). Note: a repeated
+  `command_id` that returns an existing denied order also exits 6. The writer used `git stash` for RED (stash list
+  empty afterwards). Orchestrator spot check: `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli
+  17, e2e 12) passed, fmt clean, no stray processes. Contract wording added to the CLI section.
+- **L31 (2026-12-10, T4 close):** commit `228db7c`. Neon re-check: all nine L28 findings and the exit-6 rule
+  resolved, NO BLOCKERS. New minor findings, not corrected per the one-batch rule (follow-ups): the restart probe's
+  `/proc` wait is not gated to Linux; `parse_server` accepts malformed hosts (`[bad]`, control characters) and a
+  `+`-prefixed port, so `read`/`exec` exit 4 where `watch` exits 2; the non-UTF-8 `--token-file` test is not
+  portable to macOS. Pre-existing: older e2e tests read `/proc` ungated; `tickbrew serve --help` uses `println!`; a
+  non-UTF-8 `TICKBREW_TOKEN` is treated as empty.
+  S9 build measurement (orchestrator): clean `cargo build --release -p tickbrew` with `CARGO_BUILD_JOBS=2` inside a
+  `systemd-run --user --scope`: 217 s, cgroup `memory.peak` 2,202,370,048 B (2.05 GiB), `memory.swap.peak` 21 MiB;
+  binary 29.9 MB. Machine state: 1.7 GiB available before the build, other desktop apps running (a ChatGPT app
+  ~770 MB RSS), 5.5 GiB of a 16 GiB swap file already used.
