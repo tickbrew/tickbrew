@@ -143,4 +143,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   rewrites its input.
 - **L6 (2026-12-09):** the maintainer left auto mode; Git initialized (`main` at `060e549`), branch
   `feat/walking-skeleton` created, T0 committed.
-- **Next:** verify `tools/agy/review.sh main` on the T0 range, refresh the Engram mirror, then start T1.
+- **L7 (2026-12-09):** Neon review of T0 (`tools/agy/review.sh main`) returned 14 findings on the wrappers and
+  rules (stdout/stderr mixing and unanchored cancel detection, nested `.env` exclusion, two-dot range, argument
+  validation, Bash 3.2 empty arrays, TTY hang, committed-only review rule). One correction batch: `95cf226`.
+- **L8 (2026-12-09, maintainer, verbatim):** "necesito que corrigamos ese error del Hook bloqueante, en default
+  pudiste correr muy bien git, pero tengo mis dudas sobre Engram y este es necesario para nuestro correcto
+  funciónar del arnés de desarrollo." Cause: Engram's PreToolUse hook rewrites `session_id` through `updatedInput`,
+  and the auto-mode classifier refuses rewritten calls (engram `docs/PLUGINS.md`, issue #2231). Fix approved and
+  applied: `engram setup claude-code --allow-memory-writes` (24 exact allow entries, no delete or merge). `mem_save`
+  verified working.
+- **Next:** re-check the T0 review findings, refresh the Engram mirror, then start T1.
