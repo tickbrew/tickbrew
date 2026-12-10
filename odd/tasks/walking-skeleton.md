@@ -52,10 +52,26 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     default and supervises the engine as a child process; the client knows only `server_url` and a token.
   - Later: installer onboarding wizard, Tauri sidecar (embedded), TLS and real auth (remote).
 - **S8 — Programmable.** The same operations work from a CLI with NDJSON output, composable with pipes (AC7).
+  - Architect design (approved L19): `tickbrew read <path>` prints one JSON line; `tickbrew watch <path>` prints one
+    JSON line per frame, flushed per line, and prints the final `closed` message before exiting; `tickbrew exec <path>
+    [<json>|-]` reads the body from the argument or stdin and generates `command_id` for a `submit` that lacks one.
+    Paths with or without a leading `/`. Server from `--server` or `TICKBREW_SERVER` (default
+    `http://127.0.0.1:7600`); token only from `TICKBREW_TOKEN` or `--token-file`, never an argv value. Exit codes: 0
+    success, 2 usage, 3 refused (401/403/404/400/409; contract error JSON on stderr), 4 `engine_unavailable` (known
+    not forwarded), 5 unknown (exec sent, response lost or deadline expired; prints the `command_id`, never resends).
+    Plain HTTP only in v0 (no TLS); no heavy new dependencies without justification.
+  - AC7: a CLI `watch` read through a pipe sees an order submitted by CLI `exec`; 401/403 map to exit 3; with the
+    fault switch, `exec` exits 5 and the engine log shows exactly one submit.
 - **S9 — Measured footprint.** Record PSS of client, Gateway and engine, plus peak build memory, on the reference
   machine (Fedora Asahi ARM64, 7.3 GiB RAM, 16 KiB pages) (AC8). Build with `CARGO_BUILD_JOBS=2`.
+  - Method (L19): release build; peak build memory from the cgroup `memory.peak` of a `systemd-run --user --scope`
+    running the build; PSS from `/proc/<pid>/smaps_rollup` for engine, Gateway and Chromium (tab and all processes),
+    idle and after the demo. Results in `docs/measurements-v0.md`.
 - **S10 — Automated proof.** A headless end-to-end test covers AC3, AC5 and AC6; Playwright captures the client
   states (AC9).
+  - Design (L19): a Playwright project `real` runs against `tickbrew serve` (release) with a `mktemp -d` runtime
+    directory, covering AC3, AC4, AC5, AC6a/b/c (alice and bob in separate browser contexts) and one CLI step (AC7);
+    `scripts/demo.sh` is the single command of AC1.
 - **S11 — Role chain.** Opus orchestrates and writes orchestration artifacts only; agy Hydrogen scouts (plan mode,
   read-only); Sonnet (`tickbrew-writer`) writes code and tests; agy Hydrogen (auto) writes only specified
   boilerplate; agy Neon reviews the diff before closing substantial tasks. Configured in this repository
@@ -71,8 +87,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
-| T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
-| T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
+| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier (risk items 2 and 4); Neon review | in progress | |
+| T4 | S8 | delegated Sonnet (route changed L19: little repetitive code); Neon review | authorized, after H1 | |
+| T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
 
@@ -222,5 +239,16 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   shutdown even if a later `serve` owns it now, and (minor) concurrent `serve` starts on one runtime dir can race;
   both are fixed by an exclusive lock on `<runtime_dir>/serve.lock`; (minor) a read-only grantee sending a malformed
   `exec` gets 400 instead of 403 (check for `execute`, not any right); (minor) retry stdin reads on `EINTR`.
-- **Next:** new session. Maintainer authorization for T4 (CLI `read`/`watch`/`exec`) and T5 (end-to-end demo,
-  Playwright against the real Gateway, memory measurement), plus the follow-ups above as a small hardening unit.
+- **L19 (2026-12-09, new session, maintainer request, verbatim):**
+
+  > Propón y pídeme autorización para T4 (CLI read/watch/exec), T5 (demo de
+  > punta a punta con Playwright contra el Gateway real y medición de memoria)
+  > y la unidad de endurecimiento pendiente (serve.lock, 403 para exec de
+  > solo lectura, EINTR).
+
+  Maintainer chose "H1 → T4 → T5 en orden". Sequential because H1 and T4 share `crates/tickbrew/Cargo.toml` and
+  `Cargo.lock` (the orchestrator does not edit them) and T5 depends on both. H1 scope: exclusive `flock` on
+  `<runtime_dir>/serve.lock` before touching the socket (a second `serve` on the same directory fails fast with a
+  clear message; shutdown removes the socket only while holding the lock); `exec` checks the `execute` right before
+  validating the body (read-only grantee + malformed body → 403); engine retries stdin reads on `EINTR`. Each H1
+  regression test must be shown to fail on the base code. No push.
