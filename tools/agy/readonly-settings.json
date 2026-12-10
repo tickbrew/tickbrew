@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "allow": [
+      "command(ls)",
+      "command(cat)",
+      "command(head)",
+      "command(tail)",
+      "command(wc)",
+      "command(grep)",
+      "command(rg)",
+      "command(find)",
+      "command(git diff)",
+      "command(git status)",
+      "command(cargo info)",
+      "command(cargo tree)",
+      "mcp(context7/resolve-library-id)",
+      "mcp(context7/get-library-docs)",
+      "mcp(context7/query-docs)",
+      "mcp(gentle-ai-engram_engram/mem_current_project)",
+      "mcp(gentle-ai-engram_engram/mem_context)",
+      "mcp(gentle-ai-engram_engram/mem_search)",
+      "mcp(gentle-ai-engram_engram/mem_get_observation)"
+    ]
+  }
+}
