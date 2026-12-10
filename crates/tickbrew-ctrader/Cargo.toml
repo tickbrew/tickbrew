@@ -1,0 +1,15 @@
+[package]
+name = "tickbrew-ctrader"
+description = "cTrader Open API protocol crate: vendored protos, framing, wire conversions, campaign breakeven"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prost = "0.14"
+rust_decimal = "1"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"

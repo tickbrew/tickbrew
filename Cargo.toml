@@ -5,6 +5,7 @@ members = [
     "crates/tickbrew-engine",
     "crates/tickbrew-gateway",
     "crates/tickbrew",
+    "crates/tickbrew-ctrader",
 ]
 
 [workspace.package]
