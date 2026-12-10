@@ -93,3 +93,22 @@ fn ws_round_trip_has_no_prefix() {
         assert_eq!(decode_ws(&bytes).unwrap(), msg);
     }
 }
+
+#[test]
+fn zero_length_tcp_frame_is_rejected() {
+    let mut buf = vec![0, 0, 0, 0];
+    assert!(matches!(decode_tcp(&mut buf), Err(FrameError::EmptyFrame)));
+}
+
+#[test]
+fn empty_ws_message_is_rejected() {
+    assert!(matches!(decode_ws(&[]), Err(FrameError::EmptyFrame)));
+}
+
+#[test]
+fn payload_type_zero_is_rejected_in_both_framings() {
+    let msg = ProtoMessage { payload_type: 0, payload: None, client_msg_id: None };
+    let mut buf = encode_tcp(&msg).unwrap();
+    assert!(matches!(decode_tcp(&mut buf), Err(FrameError::ZeroPayloadType)));
+    assert!(matches!(decode_ws(&encode_ws(&msg)), Err(FrameError::ZeroPayloadType)));
+}

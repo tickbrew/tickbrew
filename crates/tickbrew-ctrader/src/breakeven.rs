@@ -11,9 +11,9 @@ pub struct Fill {
 
 /// Campaign breakeven price for `fills` with contract multiplier `multiplier` and total
 /// `costs` in the quote currency (positive is a cost). `None` while the open quantity is zero,
-/// when `multiplier` is zero, or on decimal overflow.
+/// when `multiplier` is not positive, or on decimal overflow.
 pub fn campaign_breakeven(fills: &[Fill], multiplier: Decimal, costs: Decimal) -> Option<Decimal> {
-    if multiplier.is_zero() {
+    if multiplier <= Decimal::ZERO {
         return None;
     }
     let mut open = Decimal::ZERO;

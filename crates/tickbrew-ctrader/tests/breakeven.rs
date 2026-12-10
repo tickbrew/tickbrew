@@ -64,3 +64,8 @@ fn exact_decimals() {
 fn zero_multiplier_is_undefined() {
     assert_eq!(campaign_breakeven(&[f(1, 100)], Decimal::ZERO, Decimal::ONE), None);
 }
+
+#[test]
+fn negative_multiplier_is_undefined() {
+    assert_eq!(campaign_breakeven(&[f(1, 100)], Decimal::from(-1), Decimal::ONE), None);
+}

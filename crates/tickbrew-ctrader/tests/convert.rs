@@ -8,15 +8,29 @@ fn d(s: &str) -> Decimal {
 
 #[test]
 fn integer_price_to_decimal() {
-    assert_eq!(price_from_e5(123_000, 2).to_string(), "1.23");
-    assert_eq!(price_from_e5(53_423_782, 5).to_string(), "534.23782");
-    assert_eq!(price_from_e5(123_000, 5).to_string(), "1.23000");
+    assert_eq!(price_from_e5(123_000, 2).unwrap().to_string(), "1.23");
+    assert_eq!(price_from_e5(53_423_782, 5).unwrap().to_string(), "534.23782");
+    assert_eq!(price_from_e5(123_000, 5).unwrap().to_string(), "1.23000");
 }
 
 #[test]
 fn integer_price_rounds_half_away_from_zero() {
-    assert_eq!(price_from_e5(123_500, 2).to_string(), "1.24");
-    assert_eq!(price_from_e5(123_499, 2).to_string(), "1.23");
+    assert_eq!(price_from_e5(123_500, 2).unwrap().to_string(), "1.24");
+    assert_eq!(price_from_e5(123_499, 2).unwrap().to_string(), "1.23");
+}
+
+#[test]
+fn half_away_from_zero_not_bankers() {
+    assert_eq!(price_from_e5(122_500, 2).unwrap().to_string(), "1.23");
+    assert_eq!(price_from_e5(-122_500, 2).unwrap().to_string(), "-1.23");
+}
+
+#[test]
+fn out_of_range_digits_never_panic() {
+    assert_eq!(price_from_e5(123_000, 29), None);
+    assert_eq!(price_from_f64(1.5, 29), None);
+    assert_eq!(price_to_f64(d("1.5"), 29), None);
+    assert_eq!(ticks_from_deltas(&[(1, 1)], 29), None);
 }
 
 #[test]
@@ -41,15 +55,17 @@ fn volume_cents_to_units() {
 
 #[test]
 fn money_with_money_digits() {
-    assert_eq!(money_from_scaled(10_053_099_944, 8).to_string(), "100.53099944");
+    assert_eq!(money_from_scaled(10_053_099_944, 8).unwrap().to_string(), "100.53099944");
+    assert_eq!(money_from_scaled(100, 29), None);
 }
 
 #[test]
 fn milliseconds_and_minutes_to_nanoseconds() {
     assert_eq!(ms_to_ns(1_700_000_000_123), Some(1_700_000_000_123_000_000));
     assert_eq!(ms_to_ns(i64::MAX), None);
-    assert_eq!(minutes_to_ns(1), 60_000_000_000);
-    assert_eq!(minutes_to_ns(28_000_000), 28_000_000 * 60 * 1_000_000_000);
+    assert_eq!(minutes_to_ns(1), Some(60_000_000_000));
+    assert_eq!(minutes_to_ns(28_000_000), Some(28_000_000 * 60 * 1_000_000_000));
+    assert_eq!(minutes_to_ns(153_722_868), None);
 }
 
 #[test]

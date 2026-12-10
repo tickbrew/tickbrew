@@ -15,6 +15,10 @@ pub enum FrameError {
     FrameTooLarge { len: usize },
     /// The frame body is not a valid `ProtoMessage`.
     Decode(prost::DecodeError),
+    /// A zero-length frame or message.
+    EmptyFrame,
+    /// The envelope has `payload_type` 0, which no Open API message uses.
+    ZeroPayloadType,
 }
 
 impl std::fmt::Display for FrameError {
@@ -24,6 +28,8 @@ impl std::fmt::Display for FrameError {
                 write!(f, "frame of {len} bytes exceeds the {MAX_FRAME_SIZE} byte limit")
             }
             Self::Decode(e) => write!(f, "invalid ProtoMessage: {e}"),
+            Self::EmptyFrame => write!(f, "empty frame"),
+            Self::ZeroPayloadType => write!(f, "ProtoMessage with payload type 0"),
         }
     }
 }
@@ -64,7 +70,7 @@ pub fn decode_tcp(buf: &mut Vec<u8>) -> Result<Option<ProtoMessage>, FrameError>
     if buf.len() < 4 + len {
         return Ok(None);
     }
-    let msg = ProtoMessage::decode(&buf[4..4 + len]).map_err(FrameError::Decode)?;
+    let msg = decode_body(&buf[4..4 + len])?;
     buf.drain(..4 + len);
     Ok(Some(msg))
 }
@@ -76,5 +82,16 @@ pub fn encode_ws(msg: &ProtoMessage) -> Vec<u8> {
 
 /// Decodes one WebSocket message body.
 pub fn decode_ws(bytes: &[u8]) -> Result<ProtoMessage, FrameError> {
-    ProtoMessage::decode(bytes).map_err(FrameError::Decode)
+    decode_body(bytes)
+}
+
+fn decode_body(bytes: &[u8]) -> Result<ProtoMessage, FrameError> {
+    if bytes.is_empty() {
+        return Err(FrameError::EmptyFrame);
+    }
+    let msg = ProtoMessage::decode(bytes).map_err(FrameError::Decode)?;
+    if msg.payload_type == 0 {
+        return Err(FrameError::ZeroPayloadType);
+    }
+    Ok(msg)
 }
