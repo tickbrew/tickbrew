@@ -68,11 +68,11 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
-| T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
-| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | |
+| T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
+| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | (L13 minor moved to T2, L14) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
-| V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | open | |
+| V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
 Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
 they run one after another; no parallel writers.
@@ -139,3 +139,65 @@ they run one after another; no parallel writers.
   test file): the parity test discards the unknown-tail GET status and does not assert the bare `WS` error code.
   V1 (independent verifier for T1 and T2) runs after T2 closes. Next: T2, launched on `tickbrew-writer` (agy Claude
   quota spent until about 2026-12-11 09:30).
+- **L10 (2026-12-10, T2 evidence):** `tickbrew-writer` generalized `lock_runtime_dir` into `lock_file` and added
+  `lock_engine_socket` (`<socket>.lock`, taken after the runtime-dir lock, before the probe and spawn; error "another
+  tickbrew serve uses the engine socket <path>"); identity recorded after the Gateway read `hello` and the child is
+  alive, and the socket removed at shutdown only if unchanged. Identity is (dev, ino, ctime, ctime_nsec): dev+ino
+  alone failed AC3b because the hand-started engine's socket reused the stale inode (58/19027). New Linux-gated
+  e2e: `second_serve_on_the_same_engine_socket_refuses_and_leaves_it`,
+  `stopping_a_serve_leaves_a_socket_another_engine_took_over`, `engine_child_does_not_inherit_socket_lock`; T1
+  parity test now asserts 404 `not_found` status and code. RED: 3 failed ("serve holds the socket lock"; "the
+  hand-started engine's socket survives A's shutdown"; B started on a stale socket and exited 0, which hung the
+  first run for 1376 s until the writer killed it and added a 60 s cap). `kill_engine_of` waits until connecting
+  fails (SIGKILL delivery is asynchronous; one run in five raced before). Changed assertion: the existing
+  supervisor test now expects the socket-lock message instead of "already listening". Writer GREEN: e2e 16, unit
+  17, cli 17, build clean, fmt clean; 20/20 repeated T2 runs. Orchestrator: diff inside surfaces, spot check 3
+  passed, no `tickbrew` process left, writer backup `/tmp/serve.rs.bak` removed. Commit `464028c`.
+- **L11 (2026-12-10, T2 Neon review):** NO BLOCKERS. Safe: the `ctime` identity (the engine unlinks its temp name
+  before `bind` returns; identity is read after `hello`); normal-shutdown removal still covered. Accepted for one
+  correction batch: (major) the 60 s cap makes a hung serve pass AC3a's live half; (minor) "already listening" probe
+  left untested by the changed assertion; (minor, S3) `drop(child)` before the identity check opens a window for a
+  hand-started engine (confirmed by the orchestrator at `serve.rs:360`); (minor) the socket-lock inheritance test
+  can pass on an empty child list; (minor) `--engine-socket <runtime-dir>/serve` locks `serve.lock` twice and
+  refuses itself; plus gating the Linux-only helpers. Deferred (pre-existing, not worsened by T2): at startup a
+  hand-started engine that binds between the probe and the child's bind could answer `hello`, and the serve would
+  record its identity; a strict fix checks the peer PID (`SO_PEERCRED`) in the Gateway link, a cross-crate change
+  left for a later feature.
+- **L12 (2026-12-10, T2 correction evidence):** all five L11 items fixed by the same writer: `serve_on_socket`
+  asserts it did not time out, and AC3a's live half checks stderr and no `engine.log`; new
+  `serve_refuses_a_socket_an_unlocked_engine_listens_on` ("already listening", passed at once: the probe existed);
+  identity check and removal now run before `drop(child)` (no deterministic RED); the inheritance test asserts a
+  non-empty child list; `lock_engine_socket` skips the socket lock when `<socket>.lock` is the runtime-dir
+  `serve.lock` (new `engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock`, RED "serve never
+  reported its address"); Linux-only helpers gated. Writer GREEN: T2 tests 5/5 runs, e2e 18, unit 17, cli 17,
+  build and fmt clean. Orchestrator: diff inside surfaces (+80/-14), spot check 2 passed, no process left.
+- **L13 (2026-12-10, T2 Neon re-check):** commit `2216f0a`. All five L11 findings and the Linux gating resolved, no
+  regression, NO BLOCKERS. New minor (not corrected per the one-batch rule; folded into T3, which edits
+  `serve.rs` for `--help`): with a bare `--engine-socket serve` and `--runtime-dir .`, `Path::new("serve.lock")`
+  has an empty parent, `canonicalize("")` fails, and the same-file comparison misses, so the serve refuses itself;
+  map an empty parent to `.` as the engine's `bind` does. V1 running.
+- **L14 (2026-12-10, V1 verdict):** independent Sonnet verifier, own probes against change and baseline `ec286cc`
+  (scratch on `/var/tmp`, removed by the orchestrator). S1 met (no file outside S2/S3). S2 met: ~2,190 requests,
+  1,530 unknown-vs-foreign pairs for bob with 0 mismatches at the change and 346 at the baseline (the probe sees
+  the oracle); owners, listing, `/market`, whoami and 401 unchanged; CLI `read`/`watch`/`exec` exit 3 for both ids;
+  contract rewrite loses no qualifier. S3 met: AC3a live and stale, AC3b (the baseline removes the hand-started
+  engine's socket, the change keeps it), `--no-spawn-engine`, normal stop, `<runtime-dir>/serve`, relative and
+  symlinked paths. S4-S6 not implemented yet. Blocker (change-caused): with `--engine-socket` in a missing
+  directory, the baseline's "the engine exited during startup; see engine.log" became "opening <dir>/x.sock.lock: No
+  such file or directory". Advisories: `<socket>.lock` residue by design; `engine.sock` left after a failed TCP
+  bind (pre-existing). Correction batch (same writer): skip the socket lock when the socket's parent directory does
+  not exist (no serve can use a socket there), the L13 bare-name fix (moved here from T3: same function), and V1's
+  durable probes (missing-dir error text, symlinked dir, CLI exit parity for unknown vs foreign ids).
+- **L15 (2026-12-10, V1 correction evidence):** `lock_engine_socket` returns no lock when the socket's parent
+  directory is missing (the engine then fails as at the baseline); a `parent_of` helper maps an empty parent to
+  `.`. New tests: `serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error` (RED: "opening
+  <dir>/rt/nodir/x.sock.lock: No such file or directory"), `relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock`
+  (RED: "another tickbrew serve uses the engine socket serve"), `serve_refuses_a_socket_reached_through_a_symlinked_dir`
+  and `cli_read_exec_watch_same_exit_for_unknown_and_foreign_account` (regression probes, green at once). Writer
+  GREEN: e2e 21, cli 18, build and fmt clean. Orchestrator: diff inside surfaces (+150/-4), spot check of the two
+  RED tests passed, no process left.
+- **L16 (2026-12-10, T2 and V1 close):** commit `9cbe7a5`. V1 recheck: the missing-directory case prints the
+  baseline text ("the engine exited during startup ... see engine.log", exit 1, `engine.log` created); no direct
+  regression (second serve refused with the lock message and A's socket still connects; normal stop removes its
+  socket; `--runtime-dir . --engine-socket serve` starts and stops cleanly); workspace untouched, no process left,
+  scratch removed by the orchestrator. T1, T2 and V1 done. Next: T3 (S4).

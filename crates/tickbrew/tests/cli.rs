@@ -914,3 +914,35 @@ fn exec_help_lists_exit_6_and_puts_timeout_under_the_options() {
         "{text}"
     );
 }
+
+/// S2: through the CLI, an unknown account id is refused exactly like another user's account (exit 3, same
+/// stderr once the id is replaced), for read, exec and watch.
+#[test]
+fn cli_read_exec_watch_same_exit_for_unknown_and_foreign_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    let submit = submit_json("100.25");
+    let outcome = |id: &str, kind: usize| {
+        let target = format!("accounts/{id}");
+        let orders = format!("accounts/{id}/orders");
+        let args: Vec<&str> = match kind {
+            0 => vec!["read", &target],
+            1 => vec!["exec", &orders, &submit],
+            _ => vec!["watch", &orders],
+        };
+        let out = run(&mut tickbrew(addr, Some(BOB), &args));
+        (
+            code(&out),
+            out.stdout.is_empty(),
+            String::from_utf8_lossy(&out.stderr).replace(id, "<ID>"),
+        )
+    };
+    for kind in 0..3 {
+        let known = outcome("SIM-001", kind);
+        let unknown = outcome("NOPE-999", kind);
+        assert_eq!(known.0, 3, "kind {kind}: {known:?}");
+        assert!(known.1, "kind {kind}: nothing on stdout");
+        assert_eq!(known, unknown, "kind {kind}");
+    }
+}
