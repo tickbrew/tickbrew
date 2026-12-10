@@ -1,0 +1,205 @@
+//! A scripted local cTrader server: answers by `payloadType`, logs every request it receives.
+#![allow(dead_code)]
+
+use std::sync::{Arc, Mutex};
+
+use ctrader_probe::config::{self, Credentials};
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
+use tickbrew_ctrader::framing::{decode_ws, encode_ws, wrap};
+use tickbrew_ctrader::pb::*;
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message as Ws};
+
+pub type P = ProtoOaPayloadType;
+
+#[derive(Clone)]
+pub struct Mock {
+    /// `(ctidTraderAccountId, isLive)`
+    pub accounts: Vec<(u64, Option<bool>)>,
+    /// Payload types that are never answered.
+    pub silent: Vec<u32>,
+    /// Answer this request with a token-invalidated event instead of its response.
+    pub invalidate_on: Option<u32>,
+    /// Answer these request types with a proxy-level `ProtoErrorRes` (payload type 50).
+    pub proto_error: Vec<(u32, String)>,
+    /// Answer this request type with a response of the wrong type.
+    pub wrong_reply: Option<u32>,
+    /// Send an unrelated event of the wanted kind (order 99) before each real order event.
+    pub noise: bool,
+    /// Reject the amend instead of replacing.
+    pub reject_amend: bool,
+    /// Send the first spot bid-only and the second ask-only.
+    pub split_spots: bool,
+    pub bid: u64,
+    pub digits: i32,
+    pub min_volume: i64,
+}
+
+impl Default for Mock {
+    fn default() -> Self {
+        Self {
+            accounts: vec![(1, Some(false))],
+            silent: vec![],
+            invalidate_on: None,
+            proto_error: vec![],
+            wrong_reply: None,
+            noise: false,
+            reject_amend: false,
+            split_spots: false,
+            bid: 110_000,
+            digits: 5,
+            min_volume: 100_000,
+        }
+    }
+}
+
+pub struct Server {
+    pub url: String,
+    pub log: Arc<Mutex<Vec<ProtoMessage>>>,
+}
+
+impl Server {
+    pub fn types(&self) -> Vec<u32> {
+        self.log.lock().unwrap().iter().map(|m| m.payload_type).collect()
+    }
+    pub fn count(&self, t: P) -> usize {
+        self.types().iter().filter(|&&x| x == t as u32).count()
+    }
+    pub fn requests<M: Message + Default>(&self, t: P) -> Vec<M> {
+        let log = self.log.lock().unwrap();
+        log.iter().filter(|m| m.payload_type == t as u32).map(|m| M::decode(m.payload.as_deref().unwrap()).unwrap()).collect()
+    }
+}
+
+fn msg<M: Message>(t: P, m: &M, id: &Option<String>) -> ProtoMessage {
+    wrap(t as u32, m, id.clone())
+}
+
+fn exec(kind: ProtoOaExecutionType, order_id: i64, cid: Option<String>) -> ProtoMessage {
+    let o = ProtoOaOrder { order_id, client_order_id: cid, ..Default::default() };
+    let e = ProtoOaExecutionEvent { ctid_trader_account_id: 1, execution_type: kind as i32, order: Some(o), ..Default::default() };
+    wrap(P::ProtoOaExecutionEvent as u32, &e, None)
+}
+
+/// Events for an order request: optional unrelated noise first, then the real one.
+fn order_events(cfg: &Mock, kind: ProtoOaExecutionType, order_id: i64, cid: Option<String>) -> Vec<ProtoMessage> {
+    let mut v = Vec::new();
+    if cfg.noise {
+        v.push(exec(kind, 99, Some("other".into())));
+        v.push(exec(ProtoOaExecutionType::OrderExpired, 98, Some("other2".into())));
+    }
+    v.push(exec(kind, order_id, cid));
+    v
+}
+
+fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
+    let id = &m.client_msg_id;
+    let a = 1;
+    let t = m.payload_type;
+    if cfg.invalidate_on == Some(t) {
+        let e = ProtoOaAccountsTokenInvalidatedEvent { ctid_trader_account_ids: vec![1], reason: Some("revoked".into()), ..Default::default() };
+        return vec![msg(P::ProtoOaAccountsTokenInvalidatedEvent, &e, &None)];
+    }
+    if let Some((_, code)) = cfg.proto_error.iter().find(|(pt, _)| *pt == t) {
+        let e = ProtoErrorRes { error_code: code.clone(), description: Some("scripted".into()), ..Default::default() };
+        return vec![wrap(ProtoPayloadType::ErrorRes as u32, &e, id.clone())];
+    }
+    if cfg.wrong_reply == Some(t) {
+        return vec![msg(P::ProtoOaReconcileRes, &ProtoOaReconcileRes::default(), id)];
+    }
+    let spot = |bid, ask| {
+        let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: 1, bid, ask, timestamp: Some(1_700_000_000_000), ..Default::default() };
+        msg(P::ProtoOaSpotEvent, &e, &None)
+    };
+    let is = |p: P| t == p as u32;
+    if is(P::ProtoOaApplicationAuthReq) {
+        vec![msg(P::ProtoOaApplicationAuthRes, &ProtoOaApplicationAuthRes::default(), id)]
+    } else if is(P::ProtoOaGetAccountsByAccessTokenReq) {
+        let list = cfg.accounts.iter().map(|&(i, live)| ProtoOaCtidTraderAccount { ctid_trader_account_id: i, is_live: live, broker_title_short: Some("Fusion".into()), ..Default::default() }).collect();
+        let r = ProtoOaGetAccountListByAccessTokenRes { access_token: "x".into(), ctid_trader_account: list, ..Default::default() };
+        vec![msg(P::ProtoOaGetAccountsByAccessTokenRes, &r, id)]
+    } else if is(P::ProtoOaAccountAuthReq) {
+        vec![msg(P::ProtoOaAccountAuthRes, &ProtoOaAccountAuthRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+    } else if is(P::ProtoOaTraderReq) {
+        let tr = ProtoOaTrader { ctid_trader_account_id: a, balance: 10_053_099_944, deposit_asset_id: 3, money_digits: Some(8), account_type: Some(0), ..Default::default() };
+        vec![msg(P::ProtoOaTraderRes, &ProtoOaTraderRes { ctid_trader_account_id: a, trader: tr, ..Default::default() }, id)]
+    } else if is(P::ProtoOaSymbolsListReq) {
+        let s = ProtoOaLightSymbol { symbol_id: 1, symbol_name: Some("EURUSD".into()), ..Default::default() };
+        vec![msg(P::ProtoOaSymbolsListRes, &ProtoOaSymbolsListRes { ctid_trader_account_id: a, symbol: vec![s], ..Default::default() }, id)]
+    } else if is(P::ProtoOaSymbolByIdReq) {
+        let req = ProtoOaSymbolByIdReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let syms = req.symbol_id.iter().map(|&i| ProtoOaSymbol { symbol_id: i, digits: if i == 2 { 3 } else { cfg.digits }, pip_position: 4, min_volume: Some(cfg.min_volume), step_volume: Some(100_000), max_volume: Some(10_000_000_000), lot_size: Some(10_000_000), ..Default::default() }).collect();
+        vec![msg(P::ProtoOaSymbolByIdRes, &ProtoOaSymbolByIdRes { ctid_trader_account_id: a, symbol: syms, ..Default::default() }, id)]
+    } else if is(P::ProtoOaSubscribeSpotsReq) {
+        let ok = msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id);
+        if cfg.split_spots {
+            vec![ok, spot(Some(cfg.bid), None), spot(None, Some(cfg.bid + 20))]
+        } else {
+            vec![ok, spot(Some(cfg.bid), Some(cfg.bid + 20)), spot(Some(cfg.bid + 10), Some(cfg.bid + 30))]
+        }
+    } else if is(P::ProtoOaReconcileReq) {
+        vec![msg(P::ProtoOaReconcileRes, &ProtoOaReconcileRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+    } else if is(P::ProtoOaDealListReq) {
+        let d = ProtoOaDeal { deal_id: 5, order_id: 6, position_id: 7, volume: 100_000, symbol_id: 1, execution_timestamp: 1_700_000_000_000, execution_price: Some(1.1), ..Default::default() };
+        let d2 = ProtoOaDeal { deal_id: 8, symbol_id: 2, execution_price: Some(1.5), ..d.clone() };
+        vec![msg(P::ProtoOaDealListRes, &ProtoOaDealListRes { ctid_trader_account_id: a, deal: vec![d, d2], has_more: false, ..Default::default() }, id)]
+    } else if is(P::ProtoOaDealOffsetListReq) {
+        let o = ProtoOaDealOffset { deal_id: 9, volume: 100_000, ..Default::default() };
+        vec![msg(P::ProtoOaDealOffsetListRes, &ProtoOaDealOffsetListRes { ctid_trader_account_id: a, offset_by: vec![o], ..Default::default() }, id)]
+    } else if is(P::ProtoOaNewOrderReq) {
+        let r = ProtoOaNewOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        order_events(cfg, ProtoOaExecutionType::OrderAccepted, 42, r.client_order_id)
+    } else if is(P::ProtoOaAmendOrderReq) {
+        let r = ProtoOaAmendOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let kind = if cfg.reject_amend { ProtoOaExecutionType::OrderRejected } else { ProtoOaExecutionType::OrderReplaced };
+        order_events(cfg, kind, r.order_id, None)
+    } else if is(P::ProtoOaCancelOrderReq) {
+        let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        order_events(cfg, ProtoOaExecutionType::OrderCancelled, r.order_id, None)
+    } else {
+        vec![]
+    }
+}
+
+pub async fn spawn(cfg: Mock) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let l = log.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        while let Some(Ok(Ws::Binary(b))) = ws.next().await {
+            let m = decode_ws(&b).unwrap();
+            l.lock().unwrap().push(m.clone());
+            if cfg.silent.contains(&m.payload_type) {
+                continue;
+            }
+            for r in script(&m, &cfg) {
+                if ws.send(Ws::Binary(encode_ws(&r).into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Server { url, log }
+}
+
+/// Writes a credentials file (mode 600) in a scratch directory under /var/tmp.
+pub fn creds(dir: &tempfile::TempDir) -> Credentials {
+    let p = write_config(dir, "demo", 0o600);
+    config::load(&p).unwrap()
+}
+
+pub fn write_config(dir: &tempfile::TempDir, env: &str, mode: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.path().join("c.toml");
+    std::fs::write(&p, format!("environment = \"{env}\"\nclient_id = \"CID-SECRET\"\nclient_secret = \"CSEC-SECRET\"\naccess_token = \"ACC-SECRET\"\nrefresh_token = \"REF-SECRET\"\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p
+}
+
+pub fn scratch() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("ctrader-probe-test-").tempdir_in("/var/tmp").unwrap()
+}
