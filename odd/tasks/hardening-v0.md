@@ -71,7 +71,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
 | T4 | S5 | `tickbrew-writer` (agy quota spent, L24); Neon review | item 6 (test infrastructure) | done | `ae84849`, fix `95a6a0a`; Vitest 63, `test:real` 3x 5/5; Neon re-check NO BLOCKERS (L28) |
-| T5 | S6 | `tickbrew-writer` (agy quota spent, L24); Neon review; proof is the workflow run | item 5 (CI) | ready, AC6 pending push | `11f084a`, fix `850f9fa`; Neon re-check NO BLOCKERS (L32) |
+| T5 | S6 | `tickbrew-writer` (agy quota spent, L24); Neon review; proof is the workflow run | item 5 (CI) | done | `11f084a`, fix `850f9fa`; Neon re-check NO BLOCKERS (L32); AC6 green run 48586013236, red run 48587019188 (L34) |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
 Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
@@ -322,3 +322,12 @@ they run one after another; no parallel writers.
 - **L33 (2026-12-10, delivery authorization, verbatim choices):** chain: "Stacked por tarea sobre #6 (Recomendado)";
   push: "Sí: push de ramas hv/*, PRs y prueba roja (Recomendado)". Branches `hv/01-authz`..`hv/05-ci` as in L32,
   `hv/05-ci` at the feature tip; the red probe is a throwaway draft PR on top of `hv/05-ci`, closed and deleted.
+- **L34 (2026-12-10, T5 AC6 and feature close):** pushed `hv/01-authz`..`hv/05-ci`; PRs #7 (base `ws/06-demo`),
+  #8, #9, #10, #11, stacked. CI on #11 (whole feature tip, first x86_64 build): run 48586013236 green, `rust` 3 min
+  35 s cold, `client` 20 s. Red probe: throwaway draft #12 on `hv/05-ci` with one failing Vitest test (written by
+  `tickbrew-writer` in a `/var/tmp` worktree); run 48587019188 red in `npm test` ("expected 2 to be 3"), `rust`
+  green; #12 closed, its branch deleted locally and on the remote, worktree removed. T5 done; every task of
+  hardening-v0 is done. Follow-ups: (1) a `SIGKILL`ed timed-out serve leaves its engine child to exit after the
+  e2e-real scratch root is removed (L26); (2) `@types/node` 26 ahead of the Node 22 CI runtime (L30); (3) PRs #1-#6
+  have no CI run (they predate the workflow); merging them and then #7-#11 in order runs CI on each push to `main`.
+  Merge order: #1..#6, then #7..#11, merge commits only. This close commit goes to `hv/05-ci` (#11).
