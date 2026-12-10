@@ -69,8 +69,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
-| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
-| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
+| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | in progress: writer launched | contract `docs/gateway-api-v0.md` |
+| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | in progress: writer launched | contract `docs/gateway-api-v0.md` |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
 | T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
 
@@ -180,4 +180,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   detached per-connection writer task when `run()` is used as a library. Observations: NautilusTrader prints a
   startup banner and logs to stdout (the `tickbrew serve` supervisor must capture them); a harmless warning about
   accounts sharing the issuer `SIM`.
-- **Next:** maintainer authorization for T2 (Gateway) and T3 (web client) in parallel.
+- **L13 (2026-12-09):** maintainer authorized T2 and T3 in parallel. Contract written: `docs/gateway-api-v0.md`
+  (namespace ops, bearer and WebSocket-subprotocol auth, owner grants, order states incl. `unknown`, `late`).
+  Surfaces: T2 `Cargo.toml`, `Cargo.lock`, `crates/tickbrew-gateway/**`, `crates/tickbrew/**`,
+  `crates/tickbrew-engine/**` (T1 follow-ups only); T3 `client/**`. Writer trigger: two independent units with
+  disjoint surfaces, several hundred lines each.
+- **Next:** integrate T2 and T3, seam check (full suite), independent verifier for T2, Neon review, commits.
