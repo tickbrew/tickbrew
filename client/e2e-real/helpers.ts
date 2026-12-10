@@ -1,0 +1,168 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { expect, request, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { WebSocket } from 'ws';
+import { SCRIPT_BAND, TICKBREW_BIN } from './env.ts';
+
+export const SHOTS = path.resolve('e2e-real/screenshots');
+fs.mkdirSync(SHOTS, { recursive: true });
+
+export type Token = 'dev-alice' | 'dev-bob';
+export const VIEWPORT = { width: 1280, height: 720 };
+
+export interface Order {
+  command_id: string; account: string; symbol: string; side: string; price: string; state: string;
+  reason: string | null; unknown_reason: string | null; late: boolean;
+  fill: { price: string; quantity: string; ts_event: number } | null;
+  history: Array<{ state: string; ts_event?: number; ts_gateway?: number }>;
+}
+
+export const shot = (page: Page, name: string) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+export const rows = (page: Page) => page.getByTestId('order-row');
+export const rowOf = (page: Page, commandId: string) => page.locator(`tr[data-command-id="${commandId}"]`);
+export const tb = (page: Page) => page.evaluate(() => (window as unknown as {
+  __tickbrew: { lines: Array<{ kind: string; price: string; label: string }>; markers: Array<{ price: string; label: string }> };
+}).__tickbrew);
+
+/** Same format as the client panel (HH:MM:SS.mmm, UTC). */
+export const formatTs = (ns: number): string => new Date(Math.round(ns / 1e6)).toISOString().slice(11, 23);
+
+export const bearer = (token: Token) => ({ Authorization: `Bearer ${token}` });
+
+/** An HTTP client of one gateway as one user (the contract's `request` contexts). */
+export function api(baseURL: string, token: Token | null): Promise<APIRequestContext> {
+  return request.newContext({ baseURL, extraHTTPHeaders: token ? bearer(token) : {} });
+}
+
+export async function orders(ctx: APIRequestContext, account = 'SIM-001'): Promise<Order[]> {
+  const r = await ctx.get(`/v0/ns/accounts/${account}/orders`);
+  expect(r.status()).toBe(200);
+  return ((await r.json()) as { orders: Order[] }).orders;
+}
+
+export const grant = (ctx: APIRequestContext, user: string) =>
+  ctx.post('/v0/ns/accounts/SIM-001', { data: { op: 'grant', user, rights: ['read'] } });
+export const revoke = (ctx: APIRequestContext, user: string) =>
+  ctx.post('/v0/ns/accounts/SIM-001', { data: { op: 'revoke', user } });
+
+export function submitBody(price: string, commandId: string): Record<string, string> {
+  return { op: 'submit', command_id: commandId, symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price };
+}
+
+/** The engine command log: one NDJSON line per command the engine received. Missing file means no command. */
+export function commandLog(file: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.trim() !== '').map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+/** A browser context (one user) with its page, not yet navigated, so callers can install routes first. */
+export async function newUser(browser: Browser): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.newContext({ viewport: VIEWPORT });
+  return { context, page: await context.newPage() };
+}
+
+/** Open the app as `token` and wait until the connection and the chart canvas are up. */
+export async function openApp(page: Page, baseURL: string, token: Token): Promise<void> {
+  await page.goto(`${baseURL}/`);
+  if (token !== 'dev-alice') await page.selectOption('#user', token);
+  await expect(page.getByTestId('conn')).toHaveText('connected');
+  await page.waitForSelector('#chart canvas', { timeout: 20_000 });
+}
+
+/**
+ * Right-click inside the chart until the menu offers a buy price in `[lo, hi]` (any price when no band is given).
+ * The crosshair price needs a mouse move first and the chart needs data, so each attempt moves, clicks and checks;
+ * a menu outside the band is closed and the next attempt uses another height.
+ */
+export async function openBuyMenu(page: Page, band: { lo: number; hi: number } | null = SCRIPT_BAND): Promise<string> {
+  const box = (await page.locator('#chart').boundingBox())!;
+  const fractions = [0.45, 0.35, 0.55, 0.25, 0.5, 0.4, 0.3, 0.6];
+  let attempt = 0;
+  let price = '';
+  await expect(async () => {
+    const x = box.x + box.width * 0.45;
+    const y = box.y + box.height * fractions[attempt++ % fractions.length]!;
+    await page.mouse.move(x - 20, y);
+    await page.mouse.move(x, y);
+    await page.mouse.click(x, y, { button: 'right' });
+    const buy = page.locator('#menu button[data-side="buy"]');
+    await expect(buy).toBeVisible({ timeout: 1500 });
+    const label = await buy.innerText();
+    const m = /^Buy limit 1 @ (\d+\.\d\d)$/.exec(label);
+    if (!m) throw new Error(`unexpected menu label ${label}`);
+    const p = Number(m[1]);
+    if (band && (p < band.lo || p > band.hi)) {
+      await page.keyboard.press('Escape');
+      await expect(page.locator('#menu')).toBeHidden();
+      throw new Error(`price ${m[1]} outside [${band.lo}, ${band.hi}]`);
+    }
+    price = m[1]!;
+  }).toPass({ timeout: 30_000, intervals: [100, 250, 500, 1000] });
+  return price;
+}
+
+/** Right-click, choose "Buy limit 1 @ <price>" and return the price shown. */
+export async function placeBuy(page: Page, band: { lo: number; hi: number } | null = SCRIPT_BAND): Promise<string> {
+  const price = await openBuyMenu(page, band);
+  await page.locator('#menu button[data-side="buy"]').click();
+  await expect(page.locator('#menu')).toBeHidden();
+  return price;
+}
+
+/** The command ids of the order rows currently shown. */
+export const rowIds = (page: Page): Promise<string[]> => rows(page).evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset['commandId']!));
+
+// ---- raw WebSocket watch (status codes and timing the browser cannot expose) ----
+
+export interface WsOutcome { status: number | null; opened: boolean }
+
+/** Try a watch handshake. Returns the HTTP status of a refusal, or `opened` when the upgrade succeeded. */
+export function tryWatch(baseURL: string, p: string, token: Token | null): Promise<WsOutcome> {
+  const url = `${baseURL.replace(/^http/, 'ws')}/v0/ns/${p}`;
+  const protocols = token ? ['tickbrew.v0', `bearer.${token}`] : ['tickbrew.v0'];
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, protocols);
+    const timer = setTimeout(() => { ws.terminate(); reject(new Error('watch handshake timed out')); }, 10_000);
+    ws.on('unexpected-response', (_req, res) => { clearTimeout(timer); res.resume(); resolve({ status: res.statusCode ?? null, opened: false }); });
+    ws.on('open', () => { clearTimeout(timer); ws.close(); resolve({ status: 101, opened: true }); });
+    ws.on('error', () => { /* reported through unexpected-response or the timeout */ });
+  });
+}
+
+// ---- the `tickbrew` CLI as a child process ----
+
+export interface Cli {
+  /** Parsed stdout lines with the time (ms epoch) each one arrived. */
+  lines: Array<{ at: number; text: string; json: Record<string, unknown> | null }>;
+  exited: Promise<number | null>;
+  child: ChildProcess;
+  stderr: () => string;
+}
+
+/** Start `tickbrew <args>`; the token travels in `TICKBREW_TOKEN`, never in argv. */
+export function runCli(server: string, token: Token | null, args: string[]): Cli {
+  const env: NodeJS.ProcessEnv = { ...process.env, TICKBREW_SERVER: server };
+  delete env['TICKBREW_TOKEN'];
+  if (token) env['TICKBREW_TOKEN'] = token;
+  const child = spawn(TICKBREW_BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const lines: Cli['lines'] = [];
+  let buf = '';
+  let err = '';
+  child.stdout!.setEncoding('utf8');
+  child.stdout!.on('data', (chunk: string) => {
+    buf += chunk;
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const text = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      let json: Record<string, unknown> | null = null;
+      try { json = JSON.parse(text) as Record<string, unknown>; } catch { /* not JSON */ }
+      lines.push({ at: Date.now(), text, json });
+    }
+  });
+  child.stderr!.setEncoding('utf8');
+  child.stderr!.on('data', (c: string) => { err += c; });
+  const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)));
+  return { lines, exited, child, stderr: () => err };
+}
