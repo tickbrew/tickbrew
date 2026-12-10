@@ -1,0 +1,218 @@
+# Engine protocol v1
+
+Status: contract for feature `gateway-v1` (replaces v0). Owner: architect. Implemented by `crates/tickbrew-proto` and
+`crates/tickbrew-engine`.
+
+This is the wire contract between the Gateway and the engine process. Future external modules (journal, stream)
+reuse the same envelope rules. NautilusTrader is the only authority for order and position state: the engine
+translates NautilusTrader events and never invents them.
+
+## Transport
+
+- Unix domain socket, path given to the engine with `--socket <path>`. The engine creates it with mode `0600` and
+  removes a stale socket file at start. Windows transport is out of scope.
+- One client connection at a time (the Gateway). A second connection is refused with an `error` line and closed.
+- Newline-delimited JSON (NDJSON), UTF-8. One message per line, at most 64 KiB per line.
+- Every message carries `"v": 1` and a `"type"`. A message with another `v` gets an `error` with code
+  `unsupported_version` and the connection is closed.
+
+## Value rules
+
+- Prices, quantities and money are **decimal strings** (`"100.25"`, `"1"`), never JSON numbers.
+- Timestamps are **integer nanoseconds** since the Unix epoch (JSON integers): `ts_event` and `ts_init` come from
+  NautilusTrader; the engine adds no clock of its own to order or position events.
+- `command_id` is a UUID chosen by the caller and identifies one command (submit, cancel or modify). It is the
+  idempotency key, compared case-insensitively. A repeated `command_id` with the same type and target is answered
+  `command_received` with `duplicate: true` and has no other effect. A repeated `command_id` with another type or
+  target gets `error` `invalid_value`.
+- `side` is `"buy"` or `"sell"`.
+- `order_type` is `"market"`, `"limit"`, `"stop"` (stop-market) or `"stop_limit"`:
+
+  | `order_type` | `price` | `trigger_price` |
+  | --- | --- | --- |
+  | `market` | absent | absent |
+  | `limit` | required | absent |
+  | `stop` | absent | required |
+  | `stop_limit` | required | required |
+
+  Prices must be multiples of the instrument's `tick_size`; `quantity` must be a positive multiple of its
+  `size_increment`. Any other combination is `error` `invalid_value`. All orders are GTC.
+- Accounts are TickBrew account ids. The engine maps each one to its own sandbox venue and NautilusTrader account,
+  because NautilusTrader 0.69 allows one simulated execution client per venue. Every account can open a short
+  position from flat.
+- Instruments are TickBrew symbols. The engine maps a symbol to one NautilusTrader instrument per venue.
+- An order is addressed by `order_command_id`: the `command_id` of the `submit_order` that created it.
+
+## Engine configuration
+
+`tickbrew-engine --config <file>` reads accounts and instruments from JSON. It never contains user identities or
+tokens. Without `--config` the engine uses the development configuration below.
+
+```json
+{"accounts":[{"id":"SIM-001","oms":"netting","currency":"USD","starting_balance":"1000000"},
+             {"id":"SIM-002","oms":"netting","currency":"USD","starting_balance":"1000000"}],
+ "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
+                 "start_price":"100.00","top_size":"10"}]}
+```
+
+- `oms` is `netting` (one position per instrument) or `hedging` (a new position per opening fill). Default `netting`.
+- `price_precision` and `size_precision` are the number of decimals of `tick_size` and `size_increment`.
+- `start_price` is where the instrument's synthetic series starts; `top_size` is the bid and ask size it quotes.
+- Validation: at least one account and one instrument; ids and symbols non-empty and unique; positive decimals;
+  `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
+  stderr before it opens the socket.
+
+## Engine → Gateway
+
+### `hello`
+
+Sent once, first, after a connection is accepted.
+
+```json
+{"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0",
+ "accounts":[{"account":"SIM-001","oms":"netting","currency":"USD"}],
+ "instruments":[{"symbol":"SYN","tick_size":"0.25","price_precision":2,"size_increment":"1","size_precision":0,
+                 "quote_currency":"USD"}]}
+```
+
+### `quote`
+
+Synthetic top of book, one per generator step, per symbol (all venues share the same series of a symbol).
+
+```json
+{"v":1,"type":"quote","symbol":"SYN","bid":"100.00","ask":"100.25","bid_size":"10","ask_size":"10","ts_event":1765000000000000000}
+```
+
+### `command_received`
+
+Transport acknowledgement for any command: the engine parsed it, recorded it in its command log and handed it to
+NautilusTrader (or recognised a duplicate). **It is not an order state.**
+
+```json
+{"v":1,"type":"command_received","command_id":"0b9c...","client_order_id":"O-20261209-000001","duplicate":false}
+```
+
+`client_order_id` is the order the command applies to.
+
+### `order_event`
+
+One per NautilusTrader order event, in emission order for that order.
+
+```json
+{"v":1,"type":"order_event","event":"partially_filled","status":"partially_filled",
+ "command_id":"0b9c...","cause_command_id":null,"account":"SIM-001","symbol":"SYN",
+ "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-1",
+ "last_px":"99.75","last_qty":"4","trade_id":"SIM1-1-001","position_id":"SYN.SIM1-TICKBREW-001",
+ "filled_qty":"4","leaves_qty":"6","avg_px":"99.75",
+ "quantity":null,"price":null,"trigger_price":null,
+ "reason":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}
+```
+
+- `event` is the NautilusTrader event: `submitted`, `accepted`, `denied`, `rejected`, `triggered`,
+  `pending_update`, `pending_cancel`, `updated`, `modify_rejected`, `cancel_rejected`, `canceled`, `expired`, or a
+  fill. A fill is sent as `partially_filled` when quantity remains open and as `filled` when none does.
+- `status` is NautilusTrader's order status after the event (`submitted`, `accepted`, `denied`, `rejected`,
+  `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`). It is the
+  authoritative order state; the Gateway copies it and computes no transitions.
+- `command_id` is always the order's `submit_order` command.
+- `cause_command_id` is the cancel or modify command an event answers: `pending_cancel`, `cancel_rejected` and a
+  `canceled` that follows a cancel carry the order's in-flight cancel; `pending_update`, `updated` and
+  `modify_rejected` carry the in-flight modify. Otherwise `null`.
+- `last_px`, `last_qty`, `trade_id` and `position_id` only on fills. `filled_qty`, `leaves_qty` and `avg_px` on every
+  event once known. `quantity`, `price` and `trigger_price` only on `updated` (the new values). `reason` on `denied`,
+  `rejected`, `modify_rejected` and `cancel_rejected`, with NautilusTrader's text unchanged.
+
+### `position_event`
+
+One per NautilusTrader position event (opened, changed, closed), in emission order for that position.
+
+```json
+{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN",
+ "position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,
+ "realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,
+ "ts_event":1765000000250000000,"ts_init":1765000000250000000}
+```
+
+- `side` is `long`, `short` or `flat` (closed).
+- `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
+  applies them.
+
+### `error`
+
+A protocol-level refusal: the command never reached NautilusTrader. Distinct from `denied` (NautilusTrader risk),
+`rejected` (venue), `cancel_rejected` and `modify_rejected`.
+
+```json
+{"v":1,"type":"error","command_id":"0b9c...","code":"unknown_account","message":"account SIM-009 is not configured"}
+```
+
+Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
+`invalid_value`, `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
+cancel or modify while one of the same kind is in flight), `busy` (second connection).
+
+### `pong`
+
+`{"v":1,"type":"pong","nonce":7}`
+
+## Gateway → engine
+
+### `submit_order`
+
+```json
+{"v":1,"type":"submit_order","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
+ "side":"buy","order_type":"stop_limit","quantity":"10","price":"101.00","trigger_price":"100.75"}
+```
+
+### `cancel_order`
+
+```json
+{"v":1,"type":"cancel_order","command_id":"7f1e...","account":"SIM-001","order_command_id":"0b9c..."}
+```
+
+### `modify_order`
+
+```json
+{"v":1,"type":"modify_order","command_id":"5a2d...","account":"SIM-001","order_command_id":"0b9c...",
+ "quantity":"5","price":"99.50","trigger_price":null}
+```
+
+At least one of `quantity`, `price`, `trigger_price` is present, each valid for the order's type.
+
+Every command is answered with exactly one `command_received` or `error`. Then NautilusTrader's events follow as
+`order_event` and `position_event` lines.
+
+### `ping`
+
+`{"v":1,"type":"ping","nonce":7}` → `pong`. Liveness for the Gateway's Unknown detection.
+
+## Engine command line
+
+```text
+tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]
+                [--script <symbol>=<file>]... [--command-log <file>] [--fault exit-after-receive]
+                [--exit-on-stdin-eof]
+```
+
+- `--config <file>`: accounts and instruments (see above).
+- `--seed`: seed of the synthetic random walks (default 42). Instrument number `i` (from 0, in configuration order)
+  uses seed `seed + i`. Same seed and configuration, same series.
+- `--interval-ms`: generator step (default 250).
+- `--script <symbol>=<file>` (repeatable): instead of the random walk for that symbol, replay a scripted series, then
+  hold the last value. One line per step: `<bid>` or `<bid> <size>`; ask = bid + one tick; `<size>` sets bid and
+  ask size (default `top_size`). Used by tests to cross a price at a known step and to force partial fills. An unknown
+  symbol is a usage error.
+- `--command-log <file>`: append one NDJSON line per received command before dispatch.
+- `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file.
+- `--fault exit-after-receive`: simulation-only fault. After logging the first command, exit with status 70 without
+  dispatching or answering. Used to prove the Unknown outcome.
+
+## Guarantees and non-goals
+
+- No persistence: restarting the engine loses orders and positions; nothing is reconciled or resent.
+- Idempotency holds for the lifetime of one engine process.
+- A command gets exactly one of `command_received` or `error`. `command_received` for a submit is sent only after
+  NautilusTrader accepted the order into its cache, so it precedes that order's first `order_event`.
+- A duplicate is answered by the connection handler and may arrive before the original's `command_received`.
+- At most one cancel and one modify are in flight per order; that is what makes `cause_command_id` unambiguous.
+- Events for one order keep NautilusTrader's order; events for one position keep NautilusTrader's order; no ordering
+  across orders or positions is promised.
