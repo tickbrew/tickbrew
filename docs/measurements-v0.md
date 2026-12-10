@@ -20,23 +20,32 @@ desktop apps, 5.5 GiB of swap already in use), so part of the peak may reflect m
 
 ## Runtime (release, `scripts/demo.sh`)
 
-| Process | Idle (after start) | After one filled order with the client open |
+PSS in MiB (procfs reports KiB). Two demo runs; each row is one sample.
+
+| Process | Idle (client open) | After one order |
 | --- | --- | --- |
-| Gateway (`tickbrew serve`, 2 threads) | 3.3 MB PSS (6.6 MB RSS) | 4.1 MB PSS |
-| Engine (`tickbrew engine`, NautilusTrader `LiveNode`, 12 threads) | 18.4 MB PSS (21.9 MB RSS) | 18.9 MB PSS |
+| Gateway (`tickbrew serve`, 2 threads) | 3.2 / 3.7 | 4.0 / 3.7 |
+| Engine (`tickbrew engine`, NautilusTrader `LiveNode`, 12 threads) | 18.0 / 18.0 | 18.5 / 18.4 |
 
 ## Client (Chromium)
 
-System `chromium-browser` driven by the Playwright MCP server (headed, isolated profile), one tab on the client,
-after one order went Submitted → Accepted → Filled:
+System `chromium-browser` driven by the Playwright MCP server (headed, isolated profile). Each column is one pass
+over the whole process tree (the total is the sum of the rows). The page renderer is the one that grew when the tab
+navigated from `about:blank` to the client (renderer client id 6).
 
-| Process | PSS |
-| --- | --- |
-| Whole Chromium tree (12 processes) | 431 MB |
-| Browser process | 192 MB |
-| GPU process | 93 MB |
-| Renderers (3; the page is one of them) | 60 MB, 23 MB, 88 MB |
+| Process (PSS, MiB) | `about:blank` | Client idle | After one accepted order |
+| --- | --- | --- | --- |
+| Browser process | 190.6 | 191.5 | 185.2 |
+| GPU process | 81.4 | 89.3 | 89.5 |
+| Renderer: the client page | 46.0 | 85.7 | 88.7 |
+| Two other renderers | 86.5 | 82.8 | 78.0 |
+| Zygotes (3), utilities (2), helpers (2) | 96.3 | 100.2 | 99.6 |
+| **Whole tree (12 processes)** | **500.8** | **549.4** | **541.0** |
+
+The client page itself costs about 40 MiB of renderer and 8 MiB of GPU memory over an empty tab (the tree grows
+~49 MiB); most of the Chromium footprint is the browser shell. An earlier note in this file reported a 431 MB tree
+total that did not match its own breakdown (two separate passes); it is replaced by the table above.
 
 Earlier T3 sample (Playwright's bundled Chromium, mock Gateway): tab ~240 MB (renderer + GPU), all processes
-~345 MB. The client dominates the footprint; the server side (Gateway + engine) stays under 25 MB PSS. A Tauri
-WebView or a lighter shell is the lever for the client number, not the Rust side.
+~345 MB. The server side (Gateway + engine) stays under 23 MiB PSS. A Tauri WebView or a lighter shell is the lever
+for the client number, not the Rust side.
