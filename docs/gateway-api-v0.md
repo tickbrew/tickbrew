@@ -15,6 +15,10 @@ what the engine reported.
   arguments (for example `--script`, `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine`
   connects to an engine started elsewhere.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
+- A `tickbrew serve` that spawns the engine holds an exclusive advisory lock (`flock`) on
+  `<runtime-dir>/serve.lock` for its whole life. A second spawning `serve` on the same runtime directory exits
+  immediately with a nonzero code before touching the socket or spawning an engine. The lock file is never removed;
+  the socket is removed only while the lock is held. A `serve` started with `--no-spawn-engine` takes no lock.
 - The client only knows `server_url` and a token.
 
 ## Authentication
@@ -33,6 +37,9 @@ what the engine reported.
   `grant_not_supported`).
 - `/market/**` is readable by every authenticated user.
 - Denial: `403` `forbidden`. Authorization runs before dispatch: a denied `exec` never reaches the engine.
+- For an `exec` on an owned resource, the `execute` right is checked before the body is parsed or validated: a
+  caller without it gets `403` `forbidden` regardless of the body; only callers holding the right see `400`
+  `invalid`.
 - Revoking a grant closes that grantee's open watches on the path with a final message
   `{"type":"closed","reason":"grant_revoked"}` and WebSocket close code `4403`, within 1 s.
 

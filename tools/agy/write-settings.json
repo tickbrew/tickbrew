@@ -1,0 +1,28 @@
+{
+  "permissions": {
+    "allow": [
+      "command(cargo)",
+      "command(npm)",
+      "command(npx)",
+      "command(node)",
+      "command(mktemp)",
+      "command(curl)",
+      "command(kill)",
+      "command(ps)",
+      "command(pgrep)",
+      "command(sleep)",
+      "command(ls)",
+      "command(cat)",
+      "command(head)",
+      "command(tail)",
+      "command(wc)",
+      "command(grep)",
+      "command(rg)",
+      "command(find)",
+      "command(stat)",
+      "command(diff)",
+      "command(git status)",
+      "command(git diff)"
+    ]
+  }
+}

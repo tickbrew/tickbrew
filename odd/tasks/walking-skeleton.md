@@ -52,14 +52,31 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     default and supervises the engine as a child process; the client knows only `server_url` and a token.
   - Later: installer onboarding wizard, Tauri sidecar (embedded), TLS and real auth (remote).
 - **S8 — Programmable.** The same operations work from a CLI with NDJSON output, composable with pipes (AC7).
+  - Architect design (approved L19): `tickbrew read <path>` prints one JSON line; `tickbrew watch <path>` prints one
+    JSON line per frame, flushed per line, and prints the final `closed` message before exiting; `tickbrew exec <path>
+    [<json>|-]` reads the body from the argument or stdin and generates `command_id` for a `submit` that lacks one.
+    Paths with or without a leading `/`. Server from `--server` or `TICKBREW_SERVER` (default
+    `http://127.0.0.1:7600`); token only from `TICKBREW_TOKEN` or `--token-file`, never an argv value. Exit codes: 0
+    success, 2 usage, 3 refused (401/403/404/400/409; contract error JSON on stderr), 4 `engine_unavailable` (known
+    not forwarded), 5 unknown (exec sent, response lost or deadline expired; prints the `command_id`, never resends).
+    Plain HTTP only in v0 (no TLS); no heavy new dependencies without justification.
+  - AC7: a CLI `watch` read through a pipe sees an order submitted by CLI `exec`; 401/403 map to exit 3; with the
+    fault switch, `exec` exits 5 and the engine log shows exactly one submit.
 - **S9 — Measured footprint.** Record PSS of client, Gateway and engine, plus peak build memory, on the reference
   machine (Fedora Asahi ARM64, 7.3 GiB RAM, 16 KiB pages) (AC8). Build with `CARGO_BUILD_JOBS=2`.
+  - Method (L19): release build; peak build memory from the cgroup `memory.peak` of a `systemd-run --user --scope`
+    running the build; PSS from `/proc/<pid>/smaps_rollup` for engine, Gateway and Chromium (tab and all processes),
+    idle and after the demo. Results in `docs/measurements-v0.md`.
 - **S10 — Automated proof.** A headless end-to-end test covers AC3, AC5 and AC6; Playwright captures the client
   states (AC9).
+  - Design (L19): a Playwright project `real` runs against `tickbrew serve` (release) with a `mktemp -d` runtime
+    directory, covering AC3, AC4, AC5, AC6a/b/c (alice and bob in separate browser contexts) and one CLI step (AC7);
+    `scripts/demo.sh` is the single command of AC1.
 - **S11 — Role chain.** Opus orchestrates and writes orchestration artifacts only; agy Hydrogen scouts (plan mode,
-  read-only); Sonnet (`tickbrew-writer`) writes code and tests; agy Hydrogen (auto) writes only specified
-  boilerplate; agy Neon reviews the diff before closing substantial tasks. Configured in this repository
-  (`CLAUDE.md`, `.claude/agents/`, `tools/agy/`).
+  read-only); Sonnet writes code and tests, through agy first (`tools/agy/write.sh`, Claude Sonnet via agy) and the
+  Claude Code `tickbrew-writer` sub-agent as fallback (L22); agy Hydrogen writes only specified boilerplate; agy Neon
+  reviews the diff before closing substantial tasks; a Claude Code Sonnet sub-agent is the independent verifier for
+  units that name a high-risk item. Configured in this repository (`CLAUDE.md`, `.claude/agents/`, `tools/agy/`).
 - **S12 — Legacy.** Reuse only branding (logos, colours, graphics) from `../tickbrew-legacy`; no architecture or
   pinned versions.
 
@@ -71,8 +88,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
-| T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
-| T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
+| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
+| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in progress | |
+| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
 
@@ -222,5 +240,83 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   shutdown even if a later `serve` owns it now, and (minor) concurrent `serve` starts on one runtime dir can race;
   both are fixed by an exclusive lock on `<runtime_dir>/serve.lock`; (minor) a read-only grantee sending a malformed
   `exec` gets 400 instead of 403 (check for `execute`, not any right); (minor) retry stdin reads on `EINTR`.
-- **Next:** new session. Maintainer authorization for T4 (CLI `read`/`watch`/`exec`) and T5 (end-to-end demo,
-  Playwright against the real Gateway, memory measurement), plus the follow-ups above as a small hardening unit.
+- **L19 (2026-12-09, new session, maintainer request, verbatim):**
+
+  > Propón y pídeme autorización para T4 (CLI read/watch/exec), T5 (demo de
+  > punta a punta con Playwright contra el Gateway real y medición de memoria)
+  > y la unidad de endurecimiento pendiente (serve.lock, 403 para exec de
+  > solo lectura, EINTR).
+
+  Maintainer chose "H1 → T4 → T5 en orden". Sequential because H1 and T4 share `crates/tickbrew/Cargo.toml` and
+  `Cargo.lock` (the orchestrator does not edit them) and T5 depends on both. H1 scope: exclusive `flock` on
+  `<runtime_dir>/serve.lock` before touching the socket (a second `serve` on the same directory fails fast with a
+  clear message; shutdown removes the socket only while holding the lock); `exec` checks the `execute` right before
+  validating the body (read-only grantee + malformed body → 403); engine retries stdin reads on `EINTR`. Each H1
+  regression test must be shown to fail on the base code. No push.
+- **L20 (2026-12-09, maintainer, verbatim):**
+
+  > En mi cuenta Google AI Pro, tengo cuota separada para usar modelos Claude mediante 'agy' un poco mas limitados
+  > a este que usamos para orquestación y ejecución, el punto es que se quedan ociosos con su propio contador de 5h
+  > y semanal.  ¿Crees que podamos agregar su uso en algun tipo de delagación específica para nuestro actual
+  > arnés..?
+
+  > Includo creo hay también modelos GPT,  si es así GPT podría ser revisor adicional, no se que modelos cuente
+  > también.
+
+  Evidence: `agy models` lists Gemini and `claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-{low,medium,high}`;
+  no GPT. Codex CLI 0.166 is installed and logged in (GPT route). Maintainer chose "Verificador con agy Opus" and,
+  for GPT via Codex, "No por ahora". New `tools/agy/verify.sh`: `claude-opus-5-5-high`, auto mode, sandboxed, on
+  `git archive` copies of HEAD and the merge base (no `.git`, privacy rule) under `~/.cache/tickbrew-verify`
+  (`/tmp` is a 3.7 GiB tmpfs; a target dir is ~3 GiB), isolated `CARGO_TARGET_DIR`, offline cargo, shared verify
+  method copied in. Pilot: H1. First pilot run printed one line and exited 0: agy has no auto mode on this account
+  ("--mode auto is not available for this account; continuing in the default mode", also for Gemini, so
+  `boilerplate.sh` was affected too) and the default headless mode cancels on the first unapproved tool. A probe
+  showed `--mode accept-edits` with a `--settings` allow-list works, and that `--sandbox` does not confine writes
+  (a `bash -c touch` outside the workspace succeeded). Fix: both wrappers use `accept-edits`; the verifier gets
+  `tools/agy/verify-settings.json` (cargo, curl, kill, ps and read-only commands; no shell), writes multi-process
+  probes as cargo tests in its copies, and `verify.sh` exits 4 when the answer lacks a `## Verdict` line.
+- **L21 (2026-12-09, H1 evidence):** writer delivered the three fixes inside the surfaces (`Cargo.lock`
+  unchanged), RED shown on the base for the lock test (`serve.lock` missing), the 403 test (`(400, "invalid")`) and
+  the EINTR unit test (stopped after 1 of 3 reads). Accepted deviations: an existing test now starts its second
+  serve on another runtime dir with `--engine-socket` (the lock now refuses first); the 403 pre-check also refuses
+  `grant`/`revoke` from a read-only grantee (owner-only anyway). Orchestrator spot check: `cargo test -p tickbrew
+  --test e2e` 8 passed, fmt clean, no stray processes. Commit `b2a97b3` (with contract wording in
+  `docs/gateway-api-v0.md`). Verifier (agy Opus) and Neon review running.
+- **L22 (2026-12-09, maintainer, verbatim):**
+
+  > Vi ahoira que usaste opus por agy y se comió su cuota limitada de gemini muy rápido, casi bajo al 51%.  Creo que
+  > la mejor opción será usarlo como respaldo del ejecutor, escritor sonnet, sugiero usarlo primero antes que el
+  > propio de claude para que agote su cuota primero el de gemini, dado que es mas mecánico su uso y no redunda para
+  > una revisión de una implementación del mismo modelo pero en otro canal 'agy'.
+
+  Decision: new `tools/agy/write.sh` (default `claude-sonnet-5-5-high`, `write-settings.json` allow-list, writer
+  rules from `.claude/agents/tickbrew-writer.md`, exit 4 without a `## Report`) is the primary writer; the
+  `tickbrew-writer` sub-agent is the fallback. The independent verifier returns to a Claude Code Sonnet sub-agent.
+  The agy Opus pilot on H1 was stopped before it wrote anything (maintainer: its quota was about to run out);
+  `tools/agy/verify.sh` and `verify-settings.json` were removed. H1 order changed: Neon fixes first (the binary
+  does not build, any verifier would hit it), then the Claude Code verifier on the corrected commit.
+- **L23 (2026-12-09, H1 Neon review):** (blocker, confirmed by the orchestrator with `cargo check -p tickbrew --bin
+  tickbrew`: E0277) `rustix` lacks the `std` feature, so `std::fs::File` is not `rustix::fd::AsFd` and the binary
+  does not build; tests passed only because the dev-dependency `tempfile` unifies `rustix/std`. Lesson: spot checks
+  also run `cargo build` (non-test). (major, accepted) `--no-spawn-engine` still locks the runtime dir; lock only when
+  `serve` spawns the engine. (minor, accepted) retry `flock` on `EINTR`. (minor, deferred) socket removal race when
+  `--engine-socket` points outside the runtime dir into another serve's directory. Pre-existing: `gone()` in e2e
+  reads `/proc` (Linux-only).
+- **L24 (2026-12-09, H1 correction):** `tools/agy/write.sh` failed over as designed (exit 3, no files touched):
+  "5-hour third-party usage limit reached ... Resets in 4h50m40s" (429). Fallback `tickbrew-writer` fixed the
+  three accepted L23 findings: rustix `std` feature (RED: E0277/E0599 on `cargo check --bin`), lock only when
+  spawning the engine (RED: "serve never reported its address"), `flock` retried on `EINTR` (no deterministic test).
+  Deviation accepted: the new test's second serve talks to a stub engine because the real engine accepts one client.
+  Orchestrator spot check: `cargo build -p tickbrew` ok, e2e 9 passed, fmt clean, no stray processes.
+- **L25 (2026-12-09, H1 close):** Neon re-check of the three L23 findings: all resolved, no regression, NO
+  BLOCKERS. Independent verifier (Claude Code Sonnet sub-agent, `git archive` copies under `~/.cache`, live worktree
+  clean before and after): all four H1 requirements met, NO BLOCKERS. Evidence: 5 racing runs with exactly one
+  winner and the loser exiting 1 in 2 ms without touching the socket, log or engine; `serve.lock` 0600, never
+  unlinked, absent from the engine child's fds; restart after `kill -9`; about 25 authorization requests on head and
+  base, the only differences being the intended 400 → 403 for a read-only grantee (malformed op, non-JSON, empty
+  body, malformed revoke) and the engine receiving exactly one command (alice's valid submit). Orchestrator spot
+  check of that claim against the verifier's raw results (head 403, base 400). Verifier scratch (3.0 GiB) removed.
+  Advisories: the deferred L23 socket race; a stale `engine.sock` after `kill -9` until the next serve (harmless).
+  Verifier probes to add as regression tests (handed to the T4 writer, committed separately from T4):
+  `grantee_is_forbidden_before_body_is_parsed_for_every_op` (S4), `engine_child_does_not_inherit_serve_lock` (S7),
+  `serve_lock_survives_restart_after_sigkill` (S7).
