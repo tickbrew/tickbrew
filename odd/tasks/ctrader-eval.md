@@ -56,8 +56,8 @@ Forecast: T1 ~60 authored changed lines, T2 ~250 (document). Under the ~400-line
 
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | pending | |
-| T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | in progress | scouts launched (L3) |
+| T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | done, Neon pending | `9ab4e33` (L10) |
+| T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | written, Neon pending | L11 |
 
 Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's document. No parallel writers.
 
@@ -153,3 +153,22 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   simplemente la campaña medida como "cualquier numero de posicion o posiciones abiertas al mismo tiempo hasta que
   no exista ninguna". Creo que con esto ya dejamos claro el concepto." Effect: the breakeven scope is a setting
   with two values, campaign or daily session cut; VISION.md updated. Concept closed.
+- **L10 (2026-12-10, T1 evidence):** `agy usage`: Claude and GPT weekly 0% until 2026-12-11T15:27Z, so T1 ran on
+  `tickbrew-writer`. The harness spawns each serve `detached` and `killAndWait(child, ms, { group: true })` signals
+  the group (SIGTERM, SIGKILL after `termMs`), `teardownGroups` removes the root after every group is gone;
+  `@types/node` 22.20.8 (lock: `@types/node` and `undici-types` only). RED: the new group test timed out against
+  the old SIGKILL-the-leader code (orphaned grandchild kept the pipes open). Writer checks: `npm ci
+  --ignore-scripts` OK; `npm test` 65/65; `npm run typecheck` OK; `npm run test:real` 3 runs, 5/5 each, no `tbr-*`
+  root and no `tickbrew` process left. Parent spot check: `vitest run tests/e2e-real-setup.test.ts` 13/13.
+  Commit `9ab4e33`.
+- **L11 (2026-12-10, T2 written):** `docs/ctrader-adapter-eval.md`, verdict conditional go. Verified against the
+  `.proto` files at `a9676f2`: spot prices and relative SL/TP in 10^5, order and position prices `double`, volumes
+  in cents, money in `10^moneyDigits`; tick history timestamps are deltas (price deltas only per Spotware staff).
+  Scout error corrected: `MARKET_ON_OPEN` is a time in force, not an order type. `nautilus-network`'s
+  `SocketClient` frames by suffix, so the prototype uses WebSocket. Breakeven research: no single standard name;
+  Sierra Chart's "theoretical open position average price" is exactly the gross campaign breakeven, and its "flat
+  to flat" is the campaign scope; IBKR's average price absorbs commissions, not realized PnL; L7's claims for IBKR,
+  TradeStation, TradingView paper and CQG stay unverified. Setting proposed: `breakeven.method`
+  (`broker`/`average`/`campaign`), `breakeven.scope` (`campaign`/`session`), `breakeven.costs`
+  (`gross`/`net-reported`/`net-modeled`). Raw web pages and `.proto` copies in `/var/tmp/ctrader-web/` and
+  `/var/tmp/ctrader-proto/`.
