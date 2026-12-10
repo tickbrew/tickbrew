@@ -81,6 +81,10 @@ impl Module for Market {
         })
     }
 
+    fn exec_precheck(&self, _: &str) -> Option<Requirement> {
+        None
+    }
+
     async fn read(&self, _: &Caller, sub: &str) -> Result<Value, ApiError> {
         let symbol = self.symbol_of(sub)?;
         self.last

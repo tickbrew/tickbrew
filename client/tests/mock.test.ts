@@ -22,6 +22,19 @@ describe('mock Gateway follows the contract', () => {
     expect(g.submitLog.length).toBeGreaterThan(0);
     expect(await (await fetch(`${base}/__mock/orders`)).json()).toEqual({ orders: [] });
   });
+  it('authorizes before looking the account up: an unknown id is 403 like another user\'s account', async () => {
+    await reset();
+    const h = { headers: { Authorization: 'Bearer dev-bob' } };
+    for (const id of ['SIM-001', 'NOPE-999']) {
+      const r = await fetch(`${base}/v0/ns/accounts/${id}`, h);
+      expect([id, r.status, (await r.json()).error.code]).toEqual([id, 403, 'forbidden']);
+      const p = await post(id, 'dev-bob', {});
+      expect([id, p.status]).toEqual([id, 403]);
+    }
+    const w = new WebSocket(`${base.replace('http', 'ws')}/v0/ns/accounts/NOPE-999/orders`, ['tickbrew.v0', 'bearer.dev-bob']);
+    const status = await new Promise<number>((res) => { w.on('unexpected-response', (_q, r) => res(r.statusCode ?? 0)); w.on('open', () => res(0)); });
+    expect(status).toBe(403);
+  });
   it('same account and command_id returns the existing order with 200 (case-insensitive)', async () => {
     await reset();
     const a = await post('SIM-001', 'dev-alice', body());

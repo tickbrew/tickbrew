@@ -77,6 +77,10 @@ pub trait Module: Send + Sync {
     fn requirement(&self, sub: &str, op: Op, body: Option<&Value>)
     -> Result<Requirement, ApiError>;
 
+    /// Minimum requirement checked before an exec body is parsed on `sub`; `Some` for owned or private
+    /// subtrees so a caller without it gets 403 regardless of the body and cannot tell unknown ids apart.
+    fn exec_precheck(&self, sub: &str) -> Option<Requirement>;
+
     async fn read(&self, caller: &Caller, sub: &str) -> Result<Value, ApiError>;
 
     async fn watch(&self, caller: &Caller, sub: &str) -> Result<WatchSource, ApiError>;

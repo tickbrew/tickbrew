@@ -37,9 +37,13 @@ what the engine reported.
   `grant_not_supported`).
 - `/market/**` is readable by every authenticated user.
 - Denial: `403` `forbidden`. Authorization runs before dispatch: a denied `exec` never reaches the engine.
-- For an `exec` on an owned resource, the `execute` right is checked before the body is parsed or validated: a
+- For an `exec` under `/accounts/<id>`, the `execute` right is checked before the body is parsed or validated: a
   caller without it gets `403` `forbidden` regardless of the body; only callers holding the right see `400`
   `invalid`.
+- Account ids cannot be enumerated: authorization decides on the path without looking the account up, so a caller
+  without rights gets the same `403` `forbidden` for an unknown id as for another user's id (the message differs
+  only by the path it echoes). Nobody owns an unknown id, so it is `403` for every user. Existence is checked only
+  after authorization passed.
 - Revoking a grant closes that grantee's open watches on the path with a final message
   `{"type":"closed","reason":"grant_revoked"}` and WebSocket close code `4403`, within 1 s.
 
