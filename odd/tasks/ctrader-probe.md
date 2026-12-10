@@ -51,7 +51,7 @@ Forecast: T1 ~350 authored lines plus the vendored `.proto` files (not authored)
 
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2, S3, S4 | `tickbrew-writer` (agy Claude quota 0% until 2026-12-11T15:27Z); Neon review | item 5 (new dependencies: `prost`, `prost-build`, `protox`) → independent verifier | in progress | |
+| T1 | S2, S3, S4 | `tickbrew-writer` (agy Claude quota 0% until 2026-12-11T15:27Z); Neon review | item 5 (new dependencies: `prost`, `prost-build`, `protox`) → independent verifier | done | `cc001b8`, `9d91d4c` (L3) |
 | T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 | blocked: Spotware approval and demo token | |
 
 Writer trigger: none (one unit); T1 is delegated because the orchestrator writes no source code (`CLAUDE.md`).
@@ -64,3 +64,14 @@ Writer trigger: none (one unit); T1 is delegated because the orchestrator writes
 - **L2 (2026-12-10, design):** no `protoc` on the machine (`which protoc` fails), so code generation uses
   `protox` + `prost-build`. The vendored `.proto` files keep their MIT license; TickBrew code is AGPL-3.0-only once
   `chore/license-readme` merges.
+- **L3 (2026-12-10, T1 evidence):** `tickbrew-writer` built the crate (`cc001b8`): vendored `.proto` files
+  byte-identical (`cmp`), `protox` 0.10 + `prost-build` 0.14 in `build.rs` (reads only `proto/`, no network),
+  `rust_decimal` (already used by the engine), rounding half away from zero, prices padded to `digits` (`123000` at
+  5 digits → `1.23000`). RED: stubs failed to compile (20 unresolved items); GREEN 22 tests; `cargo test --workspace`
+  green; clippy not installed. Independent verifier (Sonnet): S1-S4 pass, S5 absent, own probes (byte-by-byte
+  frames, max size, float noise, negative deltas, short and multiplier breakevens) all correct; 66 crates, all
+  permissive licenses. Neon pass 1: no blockers; 2 major (`minutes_to_ns` overflow, `Decimal::new` panic for a scale
+  above 28 on untrusted input) and 3 minor (empty frame and payload type 0, negative multiplier, rounding test that
+  did not tell banker's rounding apart). One batch `9d91d4c` (RED: negative multiplier `Some(99)` vs `None`; new
+  `Option` signatures failed to compile in the old tests); tests 8/10/10 green, workspace green. Neon pass 2: all
+  five fixed, NO BLOCKERS. Next: T2 waits for Spotware's approval email and a demo token from the Playground.
