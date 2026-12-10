@@ -69,7 +69,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
-| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | in progress: writer launched | contract `docs/gateway-api-v0.md` |
+| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
 | T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
@@ -211,4 +211,16 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   could attach to an orphaned engine; engine orphaned after SIGKILL of `serve` (portable fix: engine exits on stdin
   EOF). Verifier passes: AC3-AC6 behaviour, path tricks, 401 table, 0700/0600 runtime files. One correction batch
   sent to the T2 writer with eight regression tests.
-- **Next:** T2 correction batch, tests, commit, Neon re-check of the blockers; then close T2.
+- **L18 (2026-12-09, T2 close):** writer fixed all findings (none rejected): `f99cba5` (engine
+  `--exit-on-stdin-eof`, documented in `docs/protocol-v0.md`) and `bb67596` (Gateway: per-account `command_id` with
+  409, per-frame re-authorization with biased select, encode before record, no attach to a live/orphaned engine,
+  stdin pipe, 403 before validation, dev-user validation, per-topic hub, `rustix` =1.1.6 for euid, engine log 0600).
+  Orchestrator spot check: `CARGO_BUILD_JOBS=2 cargo test --workspace` passed (e2e 6, serve 1, engine 8 + 13,
+  gateway 7, proto 11), fmt clean, no stray processes. Neon re-check: both blockers resolved, NO BLOCKERS. The D2
+  regression test was not shown to fail on the old code.
+  Follow-ups (new findings, not corrected per the one-batch rule): (major) `serve` removes the socket path on
+  shutdown even if a later `serve` owns it now, and (minor) concurrent `serve` starts on one runtime dir can race;
+  both are fixed by an exclusive lock on `<runtime_dir>/serve.lock`; (minor) a read-only grantee sending a malformed
+  `exec` gets 400 instead of 403 (check for `execute`, not any right); (minor) retry stdin reads on `EINTR`.
+- **Next:** new session. Maintainer authorization for T4 (CLI `read`/`watch`/`exec`) and T5 (end-to-end demo,
+  Playwright against the real Gateway, memory measurement), plus the follow-ups above as a small hardening unit.
