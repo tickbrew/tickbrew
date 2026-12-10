@@ -253,6 +253,11 @@ impl Module for Accounts {
         }
     }
 
+    fn exec_precheck(&self, sub: &str) -> Option<Requirement> {
+        // Every path under `/accounts/<id>`, known id or not; the bare listing is not an account.
+        (!sub.is_empty()).then_some(Requirement::Right(Right::Execute))
+    }
+
     async fn read(&self, caller: &Caller, sub: &str) -> Result<Value, ApiError> {
         let (account, tail) = self.parse(sub)?;
         let Some(account) = account else {

@@ -67,7 +67,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 2 (authorization) | open | |
+| T1 | S2 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 2 (authorization) | in progress | contract `70266d4` |
 | T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
 | T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
@@ -95,3 +95,42 @@ they run one after another; no parallel writers.
   `parse_server` in `crates/tickbrew/src/client/mod.rs:177`; `TICKBREW_TOKEN` read with `unwrap_or_default` at
   `crates/tickbrew/src/client/mod.rs:249`; ungated `/proc` reads in `crates/tickbrew/tests/e2e.rs` and
   `tests/common/mod.rs`. Next: T1.
+- **L4 (2026-12-10, T1 launch):** maintainer chose "Sí, lanza T1 ahora (Recomendado)". S2 refined before launch
+  (the 403 message echoes the path, so AC1 compares messages after replacing the id; the `exec` pre-check in
+  `ns_post` only ran on owned paths, so a malformed body to an unknown id answered 400) and the contract updated in
+  `docs/gateway-api-v0.md`, commit `70266d4`. T1 launched on `tools/agy/write.sh` with surfaces `accounts.rs`,
+  `http.rs`, `access.rs`, `tests/e2e.rs`, `tests/common/mod.rs`.
+- **L5 (2026-12-10, T1 failover):** `tools/agy/write.sh` exited 3 at once: 429 "Third-party quota reached ...
+  Resets in 25h25m8s" (agy Claude weekly quota, still spent from L34), no file touched. The same prompt relaunched
+  on the `tickbrew-writer` sub-agent.
+- **L6 (2026-12-10, T1 evidence):** `tickbrew-writer` added `Accounts::split` (syntactic id/tail, no lookup) used by
+  `requirement`; `parse` = `split` + lookup, after authorization; `ns_post` runs the `execute` pre-check also for
+  any non-empty sub under `/accounts`. New e2e `unknown_account_is_indistinguishable_from_another_users_account`
+  (bob: read, watch `/orders`, exec submit, `{}`, `not json`, grant, empty op on `SIM-001` vs `NOPE-999`; 0 engine
+  commands; alice: unknown id 403, own account 200, unknown tail 404, `/market/XYZ/quotes` 404). RED: `left
+  (403,"forbidden",...) right (404,"not_found","unknown account <ID>")`. Writer GREEN: gateway 7, e2e 13 (twice), cli
+  17, `cargo build --bin tickbrew` clean, `cargo fmt --check` clean. Writer dropped a timing-dependent `/market/SYN`
+  200 assertion. Diff inside surfaces (accounts.rs, http.rs, e2e.rs; ~25 source + ~70 test lines). Orchestrator
+  spot check: the new e2e test passed. Orchestrator finding for the review: `ns_post` hard-codes `"/accounts"` in the
+  generic router (S5). Commit `28f5266`; Neon review launched on `dca0e61..HEAD`.
+- **L7 (2026-12-10, T1 Neon review):** S2 invariant holds (status, code, message, listing; `authorize` does the same
+  work for unknown and foreign ids); no change beyond S2 for owner paths, grant/revoke, `/market`, listing. Findings,
+  all accepted for one correction batch: (blocker, S5) `ns_post` hard-codes `"/accounts"` and its sub grammar in the
+  generic router, so a future owned module (`/stream/<id>`) would reintroduce the oracle; fix: required
+  `Module::exec_precheck(&self, sub) -> Option<Requirement>` (`Accounts`: `Execute` for a non-empty sub; `Market`:
+  `None`) checked with `Access::authorize` before the body. (minor) parity test misses `GET /orders`, the
+  pre-authorization 404s (`WS` bare account, unknown tail) and no-regression `POST` 400s on the listing and
+  `/market/SYN/quotes`. (pre-existing, accepted as contract alignment) `client/mock/gateway.ts` answers 404 before
+  rights on HTTP and WS. Orchestrator spot check: trait has no default methods (`module.rs`), mock 404 at lines
+  161/339 confirmed, no client test depends on it. agy quota still spent; the correction went to the same
+  `tickbrew-writer` (resumed) with surfaces `module.rs`, `accounts.rs`, `market.rs`, `http.rs`, `tests/e2e.rs`,
+  `client/mock/gateway.ts`.
+- **L8 (2026-12-10, T1 correction evidence):** writer added the required `Module::exec_precheck` (`Accounts`:
+  `Execute` for a non-empty sub; `Market`: `None`); `ns_post` calls `Access::authorize` with it before the body
+  (no prefix hard-code, no duplicated `forbidden` formatting). Parity test extended (`GET /orders` 403; bare `WS`
+  and unknown tail equal 404; `POST /accounts` and `POST /market/SYN/quotes` with `not json` stay 400; these pin
+  behavior, no RED). Mock: rights before existence on GET, POST and WS upgrade; the case in
+  `client/tests/mock.test.ts` (added to the surfaces by the orchestrator: it pins item 3) went RED `NOPE-999, 404,
+  not_found` then GREEN. Writer checks: gateway 7, e2e 13, cli 17, `cargo build --bin tickbrew` clean, fmt clean,
+  typecheck ok, Vitest 52, Playwright mock 8. Orchestrator: diff inside surfaces; spot check `vitest
+  tests/mock.test.ts` 5 passed; scratch patch removed.

@@ -1136,6 +1136,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     let outcome = |id: &str, kind: usize| -> (u16, String, String) {
         let (status, body) = match kind {
             0 => server.get(&format!("/v0/ns/accounts/{id}"), Some(bob)),
+            7 => server.get(&format!("/v0/ns/accounts/{id}/orders"), Some(bob)),
             1 => match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}/orders"), bob) {
                 Err(tungstenite::Error::Http(r)) => (
                     r.status().as_u16(),
@@ -1159,7 +1160,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
                 .replace(id, "<ID>"),
         )
     };
-    for kind in 0..7 {
+    for kind in 0..8 {
         let known = outcome("SIM-001", kind);
         let unknown = outcome("NOPE-999", kind);
         assert_eq!(known.0, 403, "kind {kind}: {known:?}");
@@ -1167,6 +1168,42 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
         assert_eq!(known, unknown, "kind {kind}");
     }
     assert_eq!(lines_in(&log), 0, "the engine received no command");
+
+    // Path-shape errors run before authorization and answer the same for known and unknown ids.
+    let shape = |id: &str| {
+        let (_, g) = server.get(&format!("/v0/ns/accounts/{id}/nope"), Some(bob));
+        let w = match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}"), bob) {
+            Err(tungstenite::Error::Http(r)) => (
+                r.status().as_u16(),
+                serde_json::from_slice::<Value>(r.body().as_deref().unwrap_or(b"null"))
+                    .unwrap_or(Value::Null),
+            ),
+            other => panic!("watch should be refused: {:?}", other.map(|_| ())),
+        };
+        let norm = |v: &Value| {
+            (
+                v["error"]["code"].as_str().unwrap_or("").to_owned(),
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .replace(id, "<ID>"),
+            )
+        };
+        (norm(&g), w.0, norm(&w.1))
+    };
+    let (known, unknown) = (shape("SIM-001"), shape("NOPE-999"));
+    assert_eq!(known, unknown);
+    assert_eq!(known.0.0, "not_found");
+    assert_eq!(known.1, 404);
+    // The pre-check must not reach the listing or /market: a malformed body is still a 400 there.
+    for url in ["/v0/ns/accounts", "/v0/ns/market/SYN/quotes"] {
+        let (status, err) = http(server.addr, "POST", url, Some(bob), Some("not json"));
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{url}"
+        );
+    }
 
     // Nobody owns an unknown id: alice is refused too, and her own account keeps working.
     let (status, err) = server.get("/v0/ns/accounts/NOPE-999", Some(alice));

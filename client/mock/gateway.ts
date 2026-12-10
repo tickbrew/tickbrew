@@ -158,9 +158,9 @@ export class MockGateway {
     const am = /^\/accounts\/([^/]+)(\/orders)?$/.exec(ns);
     if (am) {
       const account = am[1]!;
-      if (!(account in OWNERS)) return this.err(res, 404, 'not_found', 'no such account');
       if (method === 'GET') {
         if (!this.canRead(user, account)) return this.err(res, 403, 'forbidden', 'no read right');
+        if (!(account in OWNERS)) return this.err(res, 404, 'not_found', 'no such account');
         if (am[2]) return this.send(res, 200, { orders: this.ordersOf(account) });
         const grants = OWNERS[account] === user
           ? [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) : undefined;
@@ -168,6 +168,7 @@ export class MockGateway {
       }
       if (method === 'POST') {
         if (!this.canExec(user, account)) return this.err(res, 403, 'forbidden', 'no execute right');
+        if (!(account in OWNERS)) return this.err(res, 404, 'not_found', 'no such account');
         const body = await this.readBody(req);
         if (!am[2]) return this.accountOp(account, body, res);
         return this.submit(account, body, res, req);
@@ -336,8 +337,8 @@ export class MockGateway {
     const am = /^\/accounts\/([^/]+)\/orders$/.exec(ns);
     if (am) {
       const account = am[1]!;
-      if (!(account in OWNERS)) return reject(404);
       if (!this.canRead(user, account)) return reject(403);
+      if (!(account in OWNERS)) return reject(404);
       this.wssOrders.handleUpgrade(req, socket, head, (ws) => {
         ws.send(JSON.stringify({ type: 'snapshot', orders: this.ordersOf(account) }));
         const w = { ws, user, account };
