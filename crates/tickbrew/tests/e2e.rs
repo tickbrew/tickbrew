@@ -5,7 +5,6 @@ mod common;
 
 use std::{
     io::{BufRead, BufReader, Write},
-    os::unix::fs::MetadataExt,
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::{Command, Stdio},
@@ -1069,8 +1068,9 @@ fn kill_engine_of(server: &Server) {
     }
 }
 
-/// Runs `tickbrew serve` with its own runtime dir and `--engine-socket socket` until it exits (killed after
-/// 60 s, which fails the caller's assertions: a serve that should refuse keeps running).
+/// Runs `tickbrew serve` with its own runtime dir and `--engine-socket socket` until it exits. A serve that
+/// does not exit within 60 s is killed and the test fails: a serve that should refuse must not keep running.
+#[cfg(target_os = "linux")]
 fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
     let child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
         .arg("serve")
@@ -1092,12 +1092,15 @@ fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
     while !waiter.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
     }
-    if !waiter.is_finished() {
+    let timed_out = !waiter.is_finished();
+    if timed_out {
         let _ = Command::new("kill")
             .args(["-KILL", &pid.to_string()])
             .status();
     }
-    waiter.join().unwrap()
+    let out = waiter.join().unwrap();
+    assert!(!timed_out, "serve on {socket:?} did not exit within 60 s");
+    out
 }
 
 /// S3 / AC3a: a second serve pointed at a spawned engine's socket refuses, live or stale, and removes nothing.
@@ -1112,13 +1115,21 @@ fn second_serve_on_the_same_engine_socket_refuses_and_leaves_it() {
     let out = serve_on_socket(b_dir.path(), &socket);
     assert!(!out.status.success(), "live socket: {out:?}");
     assert!(
+        String::from_utf8_lossy(&out.stderr).contains(socket.to_str().unwrap()),
+        "the error names the socket: {out:?}"
+    );
+    assert!(
+        !b_dir.path().join("engine.log").exists(),
+        "B spawned no engine"
+    );
+    assert!(
         UnixStream::connect(&socket).is_ok(),
         "A's socket still accepts connections"
     );
 
     kill_engine_of(&a);
     assert!(socket.exists(), "the stale socket file stays");
-    let before = std::fs::metadata(&socket).unwrap().ino();
+    let before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&socket).unwrap());
     let out = serve_on_socket(b_dir.path(), &socket);
     assert!(!out.status.success(), "stale socket: {out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1131,7 +1142,9 @@ fn second_serve_on_the_same_engine_socket_refuses_and_leaves_it() {
         "B spawned no engine"
     );
     assert_eq!(
-        std::fs::metadata(&socket).map(|m| m.ino()).ok(),
+        std::fs::metadata(&socket)
+            .map(|m| std::os::unix::fs::MetadataExt::ino(&m))
+            .ok(),
         Some(before),
         "A's socket file is untouched"
     );
@@ -1192,12 +1205,49 @@ fn engine_child_does_not_inherit_socket_lock() {
         holds(server.pid(), "engine.sock.lock"),
         "serve holds the socket lock"
     );
-    for child in children_of(server.pid()) {
+    let children = children_of(server.pid());
+    assert!(!children.is_empty(), "serve has an engine child");
+    for child in children {
         assert!(
             !holds(child, "engine.sock.lock"),
             "engine pid {child} inherited engine.sock.lock"
         );
     }
+}
+
+/// An engine already listening on a socket nobody locked (started by hand) is never attached to or replaced.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_refuses_a_socket_an_unlocked_engine_listens_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("hand.sock");
+    let _listener = UnixListener::bind(&socket).unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let out = serve_on_socket(b_dir.path(), &socket);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already listening"),
+        "{out:?}"
+    );
+    assert!(
+        !b_dir.path().join("engine.log").exists(),
+        "no engine was spawned"
+    );
+    assert!(UnixStream::connect(&socket).is_ok(), "the socket survives");
+}
+
+/// `--engine-socket <runtime-dir>/serve` makes the socket lock path equal to the runtime-dir lock the serve
+/// already holds: it must not refuse itself.
+#[test]
+fn engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("rt").join("serve");
+    let server = Server::start_in(
+        dir,
+        &["--engine-socket".into(), socket.display().to_string()],
+    );
+    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
 }
 
 /// Kills the wrapped child when dropped, so a failing assertion never leaves a `serve` behind.

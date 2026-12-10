@@ -139,3 +139,35 @@ they run one after another; no parallel writers.
   test file): the parity test discards the unknown-tail GET status and does not assert the bare `WS` error code.
   V1 (independent verifier for T1 and T2) runs after T2 closes. Next: T2, launched on `tickbrew-writer` (agy Claude
   quota spent until about 2026-12-11 09:30).
+- **L10 (2026-12-10, T2 evidence):** `tickbrew-writer` generalized `lock_runtime_dir` into `lock_file` and added
+  `lock_engine_socket` (`<socket>.lock`, taken after the runtime-dir lock, before the probe and spawn; error "another
+  tickbrew serve uses the engine socket <path>"); identity recorded after the Gateway read `hello` and the child is
+  alive, and the socket removed at shutdown only if unchanged. Identity is (dev, ino, ctime, ctime_nsec): dev+ino
+  alone failed AC3b because the hand-started engine's socket reused the stale inode (58/19027). New Linux-gated
+  e2e: `second_serve_on_the_same_engine_socket_refuses_and_leaves_it`,
+  `stopping_a_serve_leaves_a_socket_another_engine_took_over`, `engine_child_does_not_inherit_socket_lock`; T1
+  parity test now asserts 404 `not_found` status and code. RED: 3 failed ("serve holds the socket lock"; "the
+  hand-started engine's socket survives A's shutdown"; B started on a stale socket and exited 0, which hung the
+  first run for 1376 s until the writer killed it and added a 60 s cap). `kill_engine_of` waits until connecting
+  fails (SIGKILL delivery is asynchronous; one run in five raced before). Changed assertion: the existing
+  supervisor test now expects the socket-lock message instead of "already listening". Writer GREEN: e2e 16, unit
+  17, cli 17, build clean, fmt clean; 20/20 repeated T2 runs. Orchestrator: diff inside surfaces, spot check 3
+  passed, no `tickbrew` process left, writer backup `/tmp/serve.rs.bak` removed. Commit `464028c`.
+- **L11 (2026-12-10, T2 Neon review):** NO BLOCKERS. Safe: the `ctime` identity (the engine unlinks its temp name
+  before `bind` returns; identity is read after `hello`); normal-shutdown removal still covered. Accepted for one
+  correction batch: (major) the 60 s cap makes a hung serve pass AC3a's live half; (minor) "already listening" probe
+  left untested by the changed assertion; (minor, S3) `drop(child)` before the identity check opens a window for a
+  hand-started engine (confirmed by the orchestrator at `serve.rs:360`); (minor) the socket-lock inheritance test
+  can pass on an empty child list; (minor) `--engine-socket <runtime-dir>/serve` locks `serve.lock` twice and
+  refuses itself; plus gating the Linux-only helpers. Deferred (pre-existing, not worsened by T2): at startup a
+  hand-started engine that binds between the probe and the child's bind could answer `hello`, and the serve would
+  record its identity; a strict fix checks the peer PID (`SO_PEERCRED`) in the Gateway link, a cross-crate change
+  left for a later feature.
+- **L12 (2026-12-10, T2 correction evidence):** all five L11 items fixed by the same writer: `serve_on_socket`
+  asserts it did not time out, and AC3a's live half checks stderr and no `engine.log`; new
+  `serve_refuses_a_socket_an_unlocked_engine_listens_on` ("already listening", passed at once: the probe existed);
+  identity check and removal now run before `drop(child)` (no deterministic RED); the inheritance test asserts a
+  non-empty child list; `lock_engine_socket` skips the socket lock when `<socket>.lock` is the runtime-dir
+  `serve.lock` (new `engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock`, RED "serve never
+  reported its address"); Linux-only helpers gated. Writer GREEN: T2 tests 5/5 runs, e2e 18, unit 17, cli 17,
+  build and fmt clean. Orchestrator: diff inside surfaces (+80/-14), spot check 2 passed, no process left.

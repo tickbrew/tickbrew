@@ -181,15 +181,29 @@ fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
 
 /// Locks `<socket>.lock`, a sibling of the engine socket: one serve per spawned engine socket, wherever its
 /// runtime directory is.
-fn lock_engine_socket(socket: &Path) -> anyhow::Result<std::fs::File> {
+///
+/// Returns `None` when that path is the runtime directory's own `serve.lock` (`--engine-socket <dir>/serve`):
+/// that lock is already held by this serve and covers the socket.
+fn lock_engine_socket(socket: &Path, runtime_dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
     let mut name = socket.as_os_str().to_owned();
     name.push(".lock");
-    lock_file(Path::new(&name), || {
+    let lock_path = Path::new(&name);
+    let resolved = |p: &Path| match (p.parent(), p.file_name()) {
+        (Some(parent), Some(file)) => parent
+            .canonicalize()
+            .map_or_else(|_| p.to_path_buf(), |dir| dir.join(file)),
+        _ => p.to_path_buf(),
+    };
+    if resolved(lock_path) == resolved(&runtime_dir.join("serve.lock")) {
+        return Ok(None);
+    }
+    lock_file(lock_path, || {
         format!(
             "another tickbrew serve uses the engine socket {}",
             socket.display()
         )
     })
+    .map(Some)
 }
 
 /// Who a socket file is: device, inode and change time. A freed inode number is reused at once on some
@@ -285,7 +299,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
 
     // Held until `run` returns, after the runtime-dir lock: the socket may live outside the runtime directory.
     let _socket_lock = if options.spawn_engine {
-        Some(lock_engine_socket(&socket)?)
+        lock_engine_socket(&socket, &runtime_dir)?
     } else {
         None
     };
@@ -355,12 +369,14 @@ async fn run(options: Options) -> anyhow::Result<()> {
         served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
         () = shutdown_signal() => Ok(()),
     };
-    // Dropping the child kills it. The socket file is removed only if it is still the one our engine bound:
-    // an engine started by hand (which takes no lock) may have replaced it.
-    drop(child);
+    // The socket file is removed only if it is still the one our engine bound (an engine started by hand,
+    // which takes no lock, may have replaced it). This happens while our engine still listens, so a
+    // hand-started engine cannot take the path between the check and the removal: it would refuse the live
+    // socket. Only then is the child killed.
     if socket_identity.is_some() && identity(&socket) == socket_identity {
         let _ = std::fs::remove_file(&socket);
     }
+    drop(child);
     served
 }
 
