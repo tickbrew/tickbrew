@@ -1,0 +1,225 @@
+//! The engine link: connect to the engine socket, read `hello`, ping, forward commands and map engine
+//! messages. NautilusTrader (through the engine) is the only authority; a lost link makes orders `unknown`.
+
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail};
+use tickbrew_proto::{
+    EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, decode_engine, encode_gateway,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{
+        UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::mpsc,
+};
+
+use crate::{market::Market, orders::OrderBook};
+
+/// Timing of the link; the defaults match `docs/gateway-api-v0.md`.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkTiming {
+    /// How long to retry the socket while the engine starts.
+    pub connect_timeout: Duration,
+    /// Interval between `ping` messages.
+    pub ping_interval: Duration,
+    /// Silence (no engine line at all) after which the link is declared lost.
+    pub idle_timeout: Duration,
+}
+
+impl Default for LinkTiming {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(180),
+            ping_interval: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// What `hello` told us.
+#[derive(Debug, Clone)]
+pub struct EngineInfo {
+    pub accounts: Vec<String>,
+    pub instruments: Vec<InstrumentInfo>,
+}
+
+/// Write side of an established link.
+#[derive(Clone)]
+pub struct EngineLink {
+    tx: mpsc::UnboundedSender<String>,
+}
+
+impl EngineLink {
+    /// Queues a command for the engine. Never retried.
+    pub fn send(&self, msg: &GatewayMessage) -> bool {
+        match encode_gateway(msg) {
+            Ok(line) => self.tx.send(line).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+enum Line {
+    Text(String),
+    Eof,
+}
+
+/// Reads one line of at most [`MAX_LINE_BYTES`] bytes.
+async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> anyhow::Result<Line> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take(MAX_LINE_BYTES as u64 + 2)
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(Line::Eof);
+    }
+    if buf.last() != Some(&b'\n') && n > MAX_LINE_BYTES {
+        bail!("engine line exceeds {MAX_LINE_BYTES} bytes");
+    }
+    Ok(Line::Text(
+        String::from_utf8(buf).context("engine line is not UTF-8")?,
+    ))
+}
+
+async fn connect_socket(path: &Path, timeout: Duration) -> anyhow::Result<UnixStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match UnixStream::connect(path).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("engine socket {} never became connectable", path.display())
+                });
+            }
+        }
+    }
+}
+
+/// A connected engine that has said `hello` but is not being served yet.
+pub struct Handshake {
+    reader: BufReader<OwnedReadHalf>,
+    write_half: OwnedWriteHalf,
+    pub info: EngineInfo,
+}
+
+/// Connects (retrying while the engine starts) and reads `hello`.
+pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Handshake> {
+    let stream = connect_socket(socket, timing.connect_timeout).await?;
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let first = tokio::time::timeout(Duration::from_secs(30), read_line(&mut reader))
+        .await
+        .context("engine did not send hello")??;
+    let Line::Text(text) = first else {
+        bail!("engine closed the connection before hello");
+    };
+    let info = match decode_engine(&text).map_err(|e| anyhow::anyhow!("{e}"))? {
+        EngineMessage::Hello {
+            accounts,
+            instruments,
+            ..
+        } => EngineInfo {
+            accounts,
+            instruments,
+        },
+        EngineMessage::Error { code, message, .. } => {
+            bail!("engine refused the connection: {code:?}: {message}")
+        }
+        other => bail!("expected hello, got {other:?}"),
+    };
+    Ok(Handshake {
+        reader,
+        write_half,
+        info,
+    })
+}
+
+impl Handshake {
+    /// Starts the link tasks. Engine `quote`, `command_received`, `order_event` and `error` messages are
+    /// applied to `market` and `orders`; when the connection ends every non-terminal order becomes `unknown`.
+    pub fn run(
+        self,
+        timing: LinkTiming,
+        orders: Arc<OrderBook>,
+        market: Arc<Market>,
+    ) -> EngineLink {
+        let Self {
+            mut reader,
+            mut write_half,
+            ..
+        } = self;
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        orders.set_link_up();
+
+        let writer_orders = Arc::clone(&orders);
+        let writer = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                if write_half
+                    .write_all(format!("{line}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    writer_orders.link_lost();
+                    return;
+                }
+            }
+        });
+
+        let pinger_tx = tx.clone();
+        let pinger = tokio::spawn(async move {
+            let mut nonce = 0u64;
+            let mut tick = tokio::time::interval(timing.ping_interval);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                nonce += 1;
+                let Ok(line) = encode_gateway(&GatewayMessage::Ping { nonce }) else {
+                    return;
+                };
+                if pinger_tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            loop {
+                let line =
+                    match tokio::time::timeout(timing.idle_timeout, read_line(&mut reader)).await {
+                        Ok(Ok(Line::Text(line))) => line,
+                        // EOF, a read error, an oversized line or silence: the link is lost.
+                        _ => break,
+                    };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match decode_engine(&line) {
+                    Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg),
+                    Ok(
+                        msg @ (EngineMessage::CommandReceived { .. }
+                        | EngineMessage::OrderEvent { .. }
+                        | EngineMessage::Error { .. }),
+                    ) => orders.apply_engine(&msg),
+                    Ok(_) | Err(_) => {}
+                }
+            }
+            orders.link_lost();
+            pinger.abort();
+            writer.abort();
+        });
+
+        EngineLink { tx }
+    }
+}

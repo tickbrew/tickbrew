@@ -1,0 +1,24 @@
+[package]
+name = "tickbrew"
+description = "TickBrew command line: serve (Gateway + engine supervisor), engine, and client subcommands"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tickbrew"
+path = "src/main.rs"
+
+[dependencies]
+tickbrew-engine = { path = "../tickbrew-engine" }
+tickbrew-gateway = { path = "../tickbrew-gateway" }
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+serde_json.workspace = true
+tungstenite = "0.30"
+tickbrew-proto = { path = "../tickbrew-proto" }

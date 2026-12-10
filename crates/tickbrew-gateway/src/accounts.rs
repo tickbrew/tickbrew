@@ -1,0 +1,291 @@
+//! `/accounts`: account listing, grants, and per-account orders (read, watch, submit).
+
+use std::{sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use tickbrew_proto::{GatewayMessage, Side, is_positive_decimal, is_uuid};
+
+use crate::{
+    access::{AccessControl, Requirement, Right},
+    error::ApiError,
+    link::{EngineInfo, EngineLink},
+    module::{Caller, ExecReply, Module, Op, WatchSource},
+    orders::{NewOrder, OrderBook, Submitted},
+};
+
+/// A configured account and its owner.
+#[derive(Debug, Clone)]
+pub struct Account {
+    pub id: String,
+    pub owner: String,
+}
+
+pub struct Accounts {
+    accounts: Vec<Account>,
+    users: Vec<String>,
+    access: Arc<AccessControl>,
+    orders: Arc<OrderBook>,
+    engine: EngineLink,
+    info: EngineInfo,
+    deadline: Duration,
+}
+
+impl Accounts {
+    pub fn new(
+        accounts: Vec<Account>,
+        users: Vec<String>,
+        access: Arc<AccessControl>,
+        orders: Arc<OrderBook>,
+        engine: EngineLink,
+        info: EngineInfo,
+        deadline: Duration,
+    ) -> Self {
+        Self {
+            accounts,
+            users,
+            access,
+            orders,
+            engine,
+            info,
+            deadline,
+        }
+    }
+
+    fn account(&self, id: &str) -> Result<&Account, ApiError> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| ApiError::not_found(format!("unknown account {id}")))
+    }
+
+    /// Splits `sub` into the account and the remainder (`""` or `"orders"`).
+    fn parse<'a>(&self, sub: &'a str) -> Result<(Option<&Account>, &'a str), ApiError> {
+        let rest = sub.strip_prefix('/').unwrap_or("");
+        if sub.is_empty() {
+            return Ok((None, ""));
+        }
+        let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let account = self.account(id)?;
+        match tail {
+            "" | "orders" => Ok((Some(account), tail)),
+            _ => Err(ApiError::not_found("unknown accounts path")),
+        }
+    }
+
+    fn path(account: &Account) -> String {
+        format!("/accounts/{}", account.id)
+    }
+
+    fn grants_json(&self, account: &Account) -> Vec<Value> {
+        self.access
+            .grants_on(&Self::path(account))
+            .into_iter()
+            .map(|(user, rights)| {
+                json!({"user": user, "rights": rights.iter().map(|r| r.as_str()).collect::<Vec<_>>()})
+            })
+            .collect()
+    }
+
+    fn grant(&self, account: &Account, body: &Value) -> Result<ExecReply, ApiError> {
+        let user = body_str(body, "user")?;
+        if !self.users.iter().any(|u| u == user) {
+            return Err(ApiError::invalid(format!("unknown user {user:?}")));
+        }
+        if user == account.owner {
+            return Err(ApiError::invalid("the owner already holds every right"));
+        }
+        let names = body
+            .get("rights")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| ApiError::invalid("\"rights\" must be a non-empty array"))?;
+        let mut rights = Vec::new();
+        for name in names {
+            let right = name
+                .as_str()
+                .and_then(Right::parse)
+                .ok_or_else(|| ApiError::invalid(format!("unknown right {name}")))?;
+            if right != Right::Read {
+                return Err(ApiError::grant_not_supported(
+                    "only \"read\" can be granted on accounts in v0",
+                ));
+            }
+            rights.push(right);
+        }
+        self.access.grant(&Self::path(account), user, &rights);
+        Ok(ExecReply {
+            status: StatusCode::OK,
+            body: json!({"account": account.id, "grants": self.grants_json(account)}),
+        })
+    }
+
+    fn revoke(&self, account: &Account, body: &Value) -> Result<ExecReply, ApiError> {
+        let user = body_str(body, "user")?;
+        self.access.revoke(&Self::path(account), user);
+        Ok(ExecReply {
+            status: StatusCode::OK,
+            body: json!({"account": account.id, "grants": self.grants_json(account)}),
+        })
+    }
+
+    fn submit(&self, account: &Account, body: &Value) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let symbol = body_str(body, "symbol")?;
+        if !self.info.instruments.iter().any(|i| i.symbol == symbol) {
+            return Err(ApiError::invalid(format!("unknown symbol {symbol:?}")));
+        }
+        let side = body_str(body, "side")?;
+        if Side::parse(side).is_none() {
+            return Err(ApiError::invalid("side must be \"buy\" or \"sell\""));
+        }
+        let order_type = body_str(body, "order_type")?;
+        if order_type != "limit" {
+            return Err(ApiError::invalid("order_type must be \"limit\" in v0"));
+        }
+        let quantity = body_str(body, "quantity")?;
+        let price = body_str(body, "price")?;
+        if !is_positive_decimal(quantity) || !is_positive_decimal(price) {
+            return Err(ApiError::invalid(
+                "quantity and price must be positive decimal strings",
+            ));
+        }
+        let new = NewOrder {
+            command_id: command_id.to_owned(),
+            account: account.id.clone(),
+            symbol: symbol.to_owned(),
+            side: side.to_owned(),
+            order_type: order_type.to_owned(),
+            quantity: quantity.to_owned(),
+            price: price.to_owned(),
+        };
+        match self.orders.submit(new.clone()) {
+            Submitted::Duplicate(order) => Ok(ExecReply {
+                status: StatusCode::OK,
+                body: json!({"order": order}),
+            }),
+            Submitted::LinkDown => Err(ApiError::engine_unavailable(
+                "the engine link is down; the command was not forwarded",
+            )),
+            Submitted::New(order) => {
+                // One write, never repeated: a failed or lost write ends as `unknown`.
+                self.engine.send(&GatewayMessage::SubmitOrder {
+                    command_id: new.command_id.clone(),
+                    account: new.account,
+                    symbol: new.symbol,
+                    side: new.side,
+                    order_type: new.order_type,
+                    quantity: new.quantity,
+                    price: new.price,
+                });
+                let orders = Arc::clone(&self.orders);
+                let deadline = self.deadline;
+                let id = new.command_id;
+                tokio::spawn(async move {
+                    tokio::time::sleep(deadline).await;
+                    orders.deadline_expired(&id);
+                });
+                Ok(ExecReply {
+                    status: StatusCode::ACCEPTED,
+                    body: json!({"order": order}),
+                })
+            }
+        }
+    }
+}
+
+fn body_str<'a>(body: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::invalid(format!("\"{key}\" must be a string")))
+}
+
+#[async_trait]
+impl Module for Accounts {
+    fn prefix(&self) -> &'static str {
+        "/accounts"
+    }
+
+    fn requirement(
+        &self,
+        sub: &str,
+        op: Op,
+        body: Option<&Value>,
+    ) -> Result<Requirement, ApiError> {
+        let (account, tail) = self.parse(sub)?;
+        let Some(_) = account else {
+            // The listing is filtered per caller by `read`.
+            return match op {
+                Op::Read => Ok(Requirement::Public),
+                _ => Err(ApiError::not_found("the listing supports read only")),
+            };
+        };
+        match (op, tail) {
+            (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
+            (Op::Watch, "orders") => Ok(Requirement::Right(Right::Read)),
+            (Op::Watch, _) => Err(ApiError::not_found("only /orders can be watched")),
+            (Op::Exec, "") => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
+                Some("grant" | "revoke") => Ok(Requirement::Owner),
+                _ => Err(ApiError::invalid("op must be \"grant\" or \"revoke\"")),
+            },
+            (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
+                Some("submit") => Ok(Requirement::Right(Right::Execute)),
+                _ => Err(ApiError::invalid("op must be \"submit\"")),
+            },
+        }
+    }
+
+    async fn read(&self, caller: &Caller, sub: &str) -> Result<Value, ApiError> {
+        let (account, tail) = self.parse(sub)?;
+        let Some(account) = account else {
+            let list: Vec<Value> = self
+                .accounts
+                .iter()
+                .filter_map(|a| {
+                    let rights = self.access.rights_of(&caller.user, &Self::path(a));
+                    rights.contains(&Right::Read).then(|| {
+                        json!({
+                            "account": a.id, "owner": a.owner,
+                            "rights": rights.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+                        })
+                    })
+                })
+                .collect();
+            return Ok(json!({"accounts": list}));
+        };
+        if tail == "orders" {
+            return Ok(json!({"orders": self.orders.orders_of(&account.id)}));
+        }
+        let mut out = json!({"account": account.id, "owner": account.owner});
+        if account.owner == caller.user {
+            out["grants"] = Value::Array(self.grants_json(account));
+        }
+        Ok(out)
+    }
+
+    async fn watch(&self, _: &Caller, sub: &str) -> Result<WatchSource, ApiError> {
+        let (account, _) = self.parse(sub)?;
+        let account = account.ok_or_else(|| ApiError::not_found("not watchable"))?;
+        let (orders, rx) = self.orders.snapshot_and_subscribe(&account.id);
+        Ok(WatchSource {
+            initial: vec![json!({"type": "snapshot", "orders": orders})],
+            topic: format!("orders:{}", account.id),
+            rx,
+        })
+    }
+
+    async fn exec(&self, _: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError> {
+        let (account, _) = self.parse(sub)?;
+        let account = account.ok_or_else(|| ApiError::not_found("not executable"))?;
+        match body.get("op").and_then(Value::as_str) {
+            Some("grant") => self.grant(account, &body),
+            Some("revoke") => self.revoke(account, &body),
+            Some("submit") => self.submit(account, &body),
+            _ => Err(ApiError::invalid("unknown op")),
+        }
+    }
+}
