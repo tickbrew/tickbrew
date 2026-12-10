@@ -33,6 +33,10 @@ Delivery: `ask-on-risk`. Test runner: `cargo test`, Vitest and `npm run typechec
   - the NautilusTrader 0.69.0 Rust traits and registration a custom adapter implements, and how it would plug
     into TickBrew's engine;
   - rate limits and existing Rust crates;
+  - the raw position and deal data cTrader gives for VISION.md's position views and campaign breakeven (position
+    ids on hedged and netted accounts, deals with close details, gross PnL, commission, swap), and whether
+    NautilusTrader 0.69 positions and portfolio (OMS type, realized PnL, commissions) can serve as TickBrew's
+    internal ledger to cross-check them (L6);
   - risks, open questions, a verdict (go / no-go / conditional), and the smallest prototype with what the
     maintainer must provide for it. The prototype targets a cTrader demo account at Fusion Markets or FP Markets
     (L4); the maintainer's funded live accounts are never used by this feature.
@@ -108,3 +112,22 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   history. Rust crates: `ctrader-rs` (MIT, 0.1.2), `ctrader_connector` (LGPL-3.0, 0.3.10). The 10^5 scale, the
   order-price `double` and the tick-history encoding must be checked against the `.proto` files in T2. Next:
   fresh chat after the Claude 5h reset (L3); T1 writer, then T2 document.
+- **L6 (2026-12-10, new product direction, verbatim answers):** campaign: "No, la campaña la define el trade
+  abierto por si mismo con una o varias posiciones que permanezcan aún abiertas en el mismo tiempo. En una cuenta
+  headging de cTrader estas se reportan separadas o aisladas, en una Netting van de la mano de una sola linea (el
+  caso de futuros en CME también). La campaña se cierra hasta que no existe ningúna posicion abiertas al mismo
+  tiempo, esto es discrecionalidad del trader o algoritmo, no del registro de la campaña. La campaña que Tickbrew
+  debe registrar en su propia cuenta virtual y reportarla si así se elige en el gráfico solo debe calcular con
+  precisión el verdadero breakeven contando todas las posiciones abiertas y parcialmetne cerradas en función al PnL
+  real del portafolio. Este feauture puede ser diseñado en conjunto con la capacidad de TickBrew de copy-trading,
+  donde en un determinado gráfico se realize la ejecución y en las cuentas seleccionadas se realizen las mismas
+  ejecuciones, importando o no (otro setting) si es el mismo instrumento u otro (Si es otro instumento el que
+  ejecuta el copy, las limit tendrían que ser reemplazadas por market orders en otros instumentos al no validarse
+  el precio exacto)." Registration: "Como recomendaste en la primera seleccion: VISION.md + que T2 documente, con el
+  matiz de que este feauture no solo aplica para cTrader, sino para todo aquel conector que reporte directo del
+  broker posiciones aisladas a sus ID's. Me supongo Tickbrew debe llevar su propiio portafolio virtual interno que
+  sirva de cotejo para los portafolios o ledgers que reporte cada conector, quizas el mismo que usemos en las sims
+  de nautilustrader." Effect: VISION.md gains the position-views and campaign-breakeven principle and the copy
+  trading direction; S4 gains the raw-data bullet. The views, breakeven and copy trading are later features, not
+  this one. Design note for later: a NautilusTrader netting position closes at net zero, while a campaign on a
+  hedging account stays open while a long and a short are both open, so the ledger must track the campaign itself.
