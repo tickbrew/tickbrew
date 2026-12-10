@@ -296,17 +296,17 @@ fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
 }
 
 fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), String> {
-    let server = parsed
-        .server
-        .clone()
-        .or(match std::env::var("TICKBREW_SERVER") {
-            Ok(s) if !s.is_empty() => Some(s),
-            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+    // An explicit `--server` wins without the variable being read.
+    let server = match &parsed.server {
+        Some(server) => server.clone(),
+        None => match std::env::var("TICKBREW_SERVER") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_SERVER.to_owned(),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err("TICKBREW_SERVER is not valid UTF-8".into());
             }
-        })
-        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+        },
+    };
     let timeout = match &parsed.timeout {
         None => DEFAULT_TIMEOUT_SECS,
         Some(t) => t

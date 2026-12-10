@@ -69,7 +69,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
-| T3 | S4 | `tickbrew-writer` (agy 429) | none expected (item 3 checked: exit-code change requested) | in progress | (L13 minor moved to T2, L14) |
+| T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
@@ -236,3 +236,15 @@ they run one after another; no parallel writers.
   exit 101; bind-then-drop port, rare flake possible). Writer GREEN: cli 25, e2e 21, build and fmt clean; macOS
   check not run (no rustup). Orchestrator: diff inside surfaces (+152/-33), spot check cli 25 passed, no process
   left.
+- **L21 (2026-12-10, T3 Neon re-check):** commit `bd641dd`. All six L19 findings resolved, NO BLOCKERS. New minors:
+  (1) regression from `bd641dd`: a non-UTF-8 `TICKBREW_SERVER` now overrides an explicit `--server` (the variable
+  is read eagerly); (2) `serve_keeps_running_when_stdout_is_closed` runs a real engine without `SERIAL`. Maintainer
+  chose "Corrige los dos ahora (Recomendado)" (an exception to the one-batch rule, because (1) is a known
+  regression of the `--server` flag): minimal fix on the same writer, orchestrator diff check and CLI suite, no
+  further Neon round.
+- **L22 (2026-12-10, T3 close):** `setup` matches `--server` first and reads `TICKBREW_SERVER` only without it
+  (RED: `read` exit 2 "TICKBREW_SERVER is not valid UTF-8" with an explicit `--server`); `--token-file` already
+  won over `TICKBREW_TOKEN` without reading it, now pinned; new
+  `an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable`;
+  `serve_keeps_running_when_stdout_is_closed` holds `SERIAL`. Orchestrator: diff inside surfaces (+46/-8), cli 26
+  passed, no process left. T3 done. Next: T4 and T5 wait for the agy Claude quota (L17).

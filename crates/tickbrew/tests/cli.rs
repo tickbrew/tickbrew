@@ -837,6 +837,43 @@ fn a_non_utf8_server_in_the_environment_is_a_usage_error() {
     assert_ne!(code(&run(&mut cmd)), 2);
 }
 
+#[test]
+fn an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"\xff");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    std::fs::write(&file, "file-token\n").unwrap();
+    for command in ["read", "watch", "exec"] {
+        let addr = closed_port();
+        let server = format!("http://{addr}");
+        let mut args = vec![command, "--server", &server, "accounts/SIM-001"];
+        if command == "exec" {
+            args.push("{}");
+        }
+        let mut cmd = tickbrew(None, None, &args);
+        cmd.env("TICKBREW_SERVER", bad);
+        let out = run(&mut cmd);
+        assert_eq!(code(&out), 4, "{command}: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("TICKBREW_SERVER"));
+
+        let mut args = vec![
+            command,
+            "--token-file",
+            file.to_str().unwrap(),
+            "accounts/SIM-001",
+        ];
+        if command == "exec" {
+            args.push("{}");
+        }
+        let mut cmd = tickbrew(Some(addr), None, &args);
+        cmd.env("TICKBREW_TOKEN", bad);
+        let out = run(&mut cmd);
+        assert_eq!(code(&out), 4, "{command}: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("TICKBREW_TOKEN"));
+    }
+}
+
 /// A closed stdout must not stop the server: scripts that stop reading the `listening on` line keep a live serve.
 #[test]
 fn serve_keeps_running_when_stdout_is_closed() {
@@ -847,6 +884,7 @@ fn serve_keeps_running_when_stdout_is_closed() {
             let _ = self.0.wait();
         }
     }
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let addr = closed_port();
     let child = tickbrew(None, None, &["serve"])
