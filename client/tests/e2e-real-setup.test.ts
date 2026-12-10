@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { awaitExit, closedOrTimeout, completeLineAfter, killAndWait, watchChild } from '../e2e-real/setup-util.ts';
+import { awaitExit, closedOrTimeout, completeLineAfter, groupAlive, killAndWait, teardownGroups, watchChild } from '../e2e-real/setup-util.ts';
 
 const P = 'tickbrew: listening on http://';
 
@@ -78,5 +81,30 @@ describe('closedOrTimeout', () => {
     child.stderr!.on('data', (c: string) => { err += c; });
     await closedOrTimeout(child, 5_000);
     expect(err).toBe('first\nsecond\n');
+  });
+});
+
+describe('process-group teardown', () => {
+  it('kills a SIGTERM-ignoring leader and its grandchild, then removes the scratch root', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tbr-test-'));
+    // stand-in for serve + engine: the leader ignores SIGTERM and so does its grandchild (inherited)
+    const child = spawn('sh', ['-c', 'trap "" TERM; sleep 300 & wait'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const pgid = child.pid!;
+    try {
+      await new Promise((r) => setTimeout(r, 200)); // let the grandchild start
+      expect(groupAlive(pgid)).toBe(true);
+      await teardownGroups([child], root, { termMs: 300 });
+      expect(groupAlive(pgid)).toBe(false);
+      expect(fs.existsSync(root)).toBe(false);
+    } finally {
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('treats an already-gone group as success', async () => {
+    const child = spawn('sh', ['-c', 'exit 0'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    await new Promise((r) => child.once('close', r));
+    await killAndWait(child, 1_000, { group: true, termMs: 300 });
+    expect(groupAlive(child.pid!)).toBe(false);
   });
 });

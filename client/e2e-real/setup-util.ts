@@ -1,6 +1,7 @@
 // Pure helpers of the real-project infrastructure, kept free of Playwright and of the release binary so Vitest can pin
 // them (tests/e2e-real-setup.test.ts).
 
+import fs from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 
 /**
@@ -28,8 +29,52 @@ export function closedOrTimeout(child: ChildProcess, ms: number): Promise<void> 
   });
 }
 
-/** SIGKILL the child (if still running) and wait for its exit and stderr drain, bounded by `ms`. */
-export async function killAndWait(child: ChildProcess, ms = 5_000): Promise<void> {
+/** Signal a whole process group; ESRCH (group already gone) counts as success. */
+function signalGroup(pgid: number, sig: NodeJS.Signals): void {
+  try { process.kill(-pgid, sig); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e; }
+}
+
+/** True while any process of the group `pgid` still exists. */
+export function groupAlive(pgid: number): boolean {
+  try { process.kill(-pgid, 0); return true; } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    return true; // EPERM: the group exists
+  }
+}
+
+async function groupGone(pgid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (groupAlive(pgid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
+}
+
+export interface KillOptions {
+  /** The child leads its own process group (`detached: true`): SIGTERM the whole group, SIGKILL it after `termMs`. */
+  group?: boolean;
+  /** Grace period between the group SIGTERM and SIGKILL (default 10 s). */
+  termMs?: number;
+}
+
+/**
+ * SIGKILL the child (if still running) and wait for its exit and stderr drain, bounded by `ms`.
+ * With `group`, the whole process group is signalled (SIGTERM, then SIGKILL on timeout) and awaited, so no
+ * grandchild (e.g. the engine of a serve) outlives the call.
+ */
+export async function killAndWait(child: ChildProcess, ms = 5_000, opts: KillOptions = {}): Promise<void> {
+  const pgid = child.pid;
+  if (opts.group && pgid !== undefined) {
+    const closed = closedOrTimeout(child, ms + (opts.termMs ?? 10_000));
+    signalGroup(pgid, 'SIGTERM');
+    if (!(await groupGone(pgid, opts.termMs ?? 10_000))) {
+      signalGroup(pgid, 'SIGKILL');
+      await groupGone(pgid, ms);
+    }
+    await closed;
+    return;
+  }
   if (child.exitCode === null && child.signalCode === null) {
     const closed = closedOrTimeout(child, ms);
     child.kill('SIGKILL');
@@ -37,6 +82,12 @@ export async function killAndWait(child: ChildProcess, ms = 5_000): Promise<void
   } else {
     await closedOrTimeout(child, ms);
   }
+}
+
+/** Kill every group leader, wait for each group to be gone, and only then remove the scratch root. */
+export async function teardownGroups(children: ChildProcess[], root: string, opts: KillOptions = {}): Promise<void> {
+  await Promise.all(children.map((c) => killAndWait(c, 5_000, { ...opts, group: true })));
+  fs.rmSync(root, { recursive: true, force: true });
 }
 
 export interface WatchedChild {
