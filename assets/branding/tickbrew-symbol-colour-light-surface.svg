@@ -1,0 +1,15 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" id="tickbrew-symbol-colour-light-surface" viewBox="-1 -1 18 8" width="1024" height="455.1111111111111" data-role="symbol" data-polarity="colour-light-surface" data-status="maintainer-accepted" data-revision="draft-02-colour-addendum-01">
+  <title>TickBrew · symbol · Azul profundo sobre blanco</title>
+  <desc>Maintainer-accepted TickBrew Draft 02 geometry with colour addendum 01. Native paths on true transparency. Deep blue on white, light blue on black, or institutional pure black/white. Separate editable symbol T/B and outlined lettering; no embedded raster, font or background.</desc>
+  <g id="tickbrew-symbol-colour-light-surface-symbol-art" inkscape:groupmode="layer" inkscape:label="symbol · Azul profundo sobre blanco">
+    <g id="tickbrew-symbol-colour-light-surface-symbol-symbol" inkscape:groupmode="layer" inkscape:label="01 · TB symbol · B +25%">
+      <g id="tickbrew-symbol-colour-light-surface-symbol-symbol-T" inkscape:groupmode="layer" inkscape:label="T · independent closed contour">
+        <path id="tickbrew-symbol-colour-light-surface-symbol-symbol-T-outline" d="M0 0H9L8.375 1.25H7.625L5.875 4.75H6.625L6 6H3V3H0Z" fill="#0D2B70" />
+      </g>
+      <g id="tickbrew-symbol-colour-light-surface-symbol-symbol-B" inkscape:groupmode="layer" inkscape:label="B · independent closed contour">
+        <path id="tickbrew-symbol-colour-light-surface-symbol-symbol-B-outline" d="M10 0H14.5A1.5 1.5 0 0 1 14.5 3A1.5 1.5 0 0 1 14.5 6H7L7.625 4.75H8.375L10.125 1.25H9.375Z" fill="#0D2B70" />
+      </g>
+    </g>
+  </g>
+</svg>
