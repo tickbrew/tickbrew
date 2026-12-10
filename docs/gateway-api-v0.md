@@ -136,7 +136,8 @@ Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection los
 nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
 failure before the request was written); `5` unknown outcome of `exec` (the request was sent and the reply was
-lost, the client deadline expired, or the order is `unknown`).
+lost, the client deadline expired, or the order is `unknown`); `6` the order was denied (engine risk) or rejected
+(venue): an authoritative outcome, printed with its reason.
 
 On exit `5` the CLI prints `{"state":"unknown","command_id":"<id>","path":"<path>"}` on stdout (`command_id`
 omitted when the body has none). It never resends: query the order, or retry by hand with the same `command_id`

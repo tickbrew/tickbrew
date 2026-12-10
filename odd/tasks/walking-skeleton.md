@@ -59,6 +59,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     `http://127.0.0.1:7600`); token only from `TICKBREW_TOKEN` or `--token-file`, never an argv value. Exit codes: 0
     success, 2 usage, 3 refused (401/403/404/400/409; contract error JSON on stderr), 4 `engine_unavailable` (known
     not forwarded), 5 unknown (exec sent, response lost or deadline expired; prints the `command_id`, never resends).
+    6 denied or rejected (authoritative engine or venue outcome; the printed order carries the reason; L28).
     Plain HTTP only in v0 (no TLS); no heavy new dependencies without justification.
   - AC7: a CLI `watch` read through a pipe sees an order submitted by CLI `exec`; 401/403 map to exit 3; with the
     fault switch, `exec` exits 5 and the engine log shows exactly one submit.
@@ -89,7 +90,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
-| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in review | see L27 |
+| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | correction pending (L28) | `0ac9f51`, probes `cced11e` |
 | T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
@@ -337,3 +338,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli 8, e2e 12) passed, fmt clean, no stray
   processes. Contract: new "CLI" section in `docs/gateway-api-v0.md`. Claude Pro window at ~10%: Neon only, no
   further Claude launch until it resets.
+- **L28 (2026-12-09, T4 Neon review):** 1 blocker, 3 major, 5 minor, all accepted for one correction batch:
+  (blocker, confirmed in code) `unknown_line` returns 0 on a closed stdout pipe, masking exit 5; (major) invalid
+  `--server`/path/token builds fail after connecting and exit 4 instead of 2; (major) a `watch` handshake failure
+  after connecting exits 4 instead of 1, and the selected subprotocol is not checked; (major) the new
+  `serve_lock_survives_restart_after_sigkill` probe can race the old engine's exit; (minor) empty `--token-file` is
+  not "no token", non-`tchar` tokens in the subprotocol; (minor, confirmed) a non-contract 503 on `exec` exits 4
+  instead of 5; (minor) non-UTF-8 `--token-file` path; (minor) `--help` panics on a closed pipe; (minor) `/proc`
+  probes not gated to Linux. Pre-existing: top-level `--help` panics on a closed pipe (included in the batch).
+  Maintainer decision on the open question, verbatim choice: "Nuevo código 6" — exit 6 = denied or rejected
+  (authoritative engine or venue outcome). Correction waits for a quota reset (Claude Pro ~10%).
