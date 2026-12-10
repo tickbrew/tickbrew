@@ -35,8 +35,11 @@ rules="$(awk 'f>=2{print} /^---$/{f++}' "$repo_root/.claude/agents/tickbrew-writ
 preamble="$rules
 
 Running under agy: do not call any memory or Engram tools (headless mode cancels on denied tools).
-Allowed terminal commands: cargo, npm, npx, node, mktemp, curl, kill, ps, pgrep, sleep, ls, cat, head, tail, wc,
-grep, rg, find, stat, diff, git status, git diff. No shell (bash/sh), no env prefixes, no git commit.
+Allowed terminal commands (each call one simple command, run from the repository root): cargo, npm, npx, node,
+mktemp, cp, curl, kill, ps, pgrep, sleep, ls, cat, head, tail, wc, grep, rg, find, stat, diff, sort, uniq, tr, cut,
+echo, pwd, which, realpath, du, df, date, rustc, git status, git diff. Never `cd`, never chain or pipe commands
+(`&&`, `;`, `|`), no shell (bash/sh), no env prefixes, no `git stash`/`checkout`/`commit`: a command outside this
+list cancels the whole run. To show RED, write the test first and run it before implementing.
 Build and test commands already run with CARGO_BUILD_JOBS=2 from the environment.
 Start your final report with the line: ## Report"
 

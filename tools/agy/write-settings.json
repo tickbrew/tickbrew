@@ -22,7 +22,24 @@
       "command(stat)",
       "command(diff)",
       "command(git status)",
-      "command(git diff)"
+      "command(git diff)",
+      "command(cp)",
+      "command(echo)",
+      "command(pwd)",
+      "command(which)",
+      "command(sort)",
+      "command(uniq)",
+      "command(tr)",
+      "command(cut)",
+      "command(basename)",
+      "command(dirname)",
+      "command(realpath)",
+      "command(file)",
+      "command(du)",
+      "command(df)",
+      "command(date)",
+      "command(true)",
+      "command(rustc)"
     ]
   }
 }

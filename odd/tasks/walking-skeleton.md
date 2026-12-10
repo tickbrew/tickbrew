@@ -348,3 +348,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   probes not gated to Linux. Pre-existing: top-level `--help` panics on a closed pipe (included in the batch).
   Maintainer decision on the open question, verbatim choice: "Nuevo código 6" — exit 6 = denied or rejected
   (authoritative engine or venue outcome). Correction waits for a quota reset (Claude Pro ~10%).
+- **L29 (2026-12-10, T4 correction launch):** quotas renewed. `tools/agy/write.sh` ran first and stopped with
+  exit 3 and no file touched: "a tool required the \"command\" permission that headless mode cannot prompt for, so
+  it was auto-denied" (the agy log does not name the command; likely a compound `cd ... &&` call or `cp`). Fallback
+  `tickbrew-writer` launched with the same prompt. `write.sh` hardened: more read-only/helper commands allowed
+  (`cp`, `echo`, `pwd`, `sort`, ...) and an explicit rule of one simple command per call, no `cd`, no chaining, and
+  RED shown by writing the test first (no `git stash`).
