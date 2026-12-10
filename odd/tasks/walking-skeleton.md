@@ -90,8 +90,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
-| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | correction pending (L28) | `0ac9f51`, probes `cced11e` |
-| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
+| T4 | S8 | `tickbrew-writer` (agy write.sh failed, L24/L29); Neon review | done | `0ac9f51`, probes `cced11e`, fix `228db7c`; cli 17, e2e 12; Neon re-check NO BLOCKERS (L31) |
+| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | in progress | build measured (L31) |
 
 ## Log
 
@@ -362,3 +362,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `command_id` that returns an existing denied order also exits 6. The writer used `git stash` for RED (stash list
   empty afterwards). Orchestrator spot check: `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli
   17, e2e 12) passed, fmt clean, no stray processes. Contract wording added to the CLI section.
+- **L31 (2026-12-10, T4 close):** commit `228db7c`. Neon re-check: all nine L28 findings and the exit-6 rule
+  resolved, NO BLOCKERS. New minor findings, not corrected per the one-batch rule (follow-ups): the restart probe's
+  `/proc` wait is not gated to Linux; `parse_server` accepts malformed hosts (`[bad]`, control characters) and a
+  `+`-prefixed port, so `read`/`exec` exit 4 where `watch` exits 2; the non-UTF-8 `--token-file` test is not
+  portable to macOS. Pre-existing: older e2e tests read `/proc` ungated; `tickbrew serve --help` uses `println!`; a
+  non-UTF-8 `TICKBREW_TOKEN` is treated as empty.
+  S9 build measurement (orchestrator): clean `cargo build --release -p tickbrew` with `CARGO_BUILD_JOBS=2` inside a
+  `systemd-run --user --scope`: 217 s, cgroup `memory.peak` 2,202,370,048 B (2.05 GiB), `memory.swap.peak` 21 MiB;
+  binary 29.9 MB. Machine state: 1.7 GiB available before the build, other desktop apps running (a ChatGPT app
+  ~770 MB RSS), 5.5 GiB of a 16 GiB swap file already used.
