@@ -8,10 +8,10 @@ on:
 permissions:
   contents: read
 
-# Bound Actions minutes: a newer push to the same ref cancels the superseded run.
+# Bound Actions minutes: a newer push to a PR cancels the superseded run; runs on main finish and save the cache.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -19,8 +19,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The edition-2024 workspace needs a recent stable; the runner image ships rustup.
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+        with:
+          persist-credentials: false
+      # Pinned to the version developed against (edition 2024); the runner image ships rustup.
+      - run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
 
@@ -32,11 +34,13 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 22.23.4
           cache: npm
           cache-dependency-path: client/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm test
       - run: npm run typecheck

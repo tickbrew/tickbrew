@@ -301,3 +301,14 @@ they run one after another; no parallel writers.
   preinstalled C compiler and cmake. Tests need Linux `/proc` (present) and build their own binaries; no fixed
   ports or display. Writer: YAML parses, `cargo metadata --locked` ok, Vitest 63, typecheck clean. Open: the
   workspace was never built on x86_64; the first run is the real check (AC6 pending push authorization).
+- **L30 (2026-12-10, T5 Neon review):** commit `11f084a`, NO BLOCKERS. Accepted for one correction batch: (major)
+  `actions/checkout` persists `GITHUB_TOKEN` in `.git/config` while dependency code runs: `persist-credentials:
+  false`; (major) floating `stable` toolchain churns the rust-cache key and drifts: pin `1.100.0` in the workflow
+  (no `rust-toolchain.toml`: the reference machine uses the distro rustc); (minor) `cancel-in-progress` also cancels
+  runs on `main`: only for pull requests; (minor) `npm ci --ignore-scripts` (only macOS `fsevents` has an install
+  script); (minor) pin Node `22.23.4`. Follow-up, pre-existing: `@types/node` 26 ahead of the Node 22 runtime.
+  Same writer.
+- **L31 (2026-12-10, T5 correction evidence):** all five L30 items applied (`persist-credentials: false` on both
+  checkouts, `rustup` 1.100.0, `group: ci-${{ github.ref }}` with cancel only for pull requests, `npm ci
+  --ignore-scripts`, Node `22.23.4`). Only `node_modules/fsevents` has `hasInstallScript` in the lock file, so
+  `--ignore-scripts` changes nothing on Linux. YAML parses. Orchestrator: diff inside the surface.
