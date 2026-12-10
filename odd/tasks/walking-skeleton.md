@@ -68,7 +68,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
-| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | in progress: correction batch | `58d0441`; contract `docs/protocol-v0.md`; L10-L11 |
+| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
@@ -170,4 +170,14 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `command_received` and `error`), 6 major (socket permission window, unconditional stale unlink, fault race,
   case-sensitive UUID idempotency, lossy UTF-8, `ready` before the first quote), 6 minor. One correction batch sent
   to the same writer.
-- **Next:** apply the correction batch, rerun tests, commit, re-check only the blockers with Neon, close T1.
+- **L12 (2026-12-09, T1 close):** writer fixed all 13 findings (none rejected), commit `756843f`; orchestrator spot
+  check: `CARGO_BUILD_JOBS=2 cargo test --workspace` passed (7 + 13 + 11), `cargo fmt --all --check` clean; clippy
+  not installed (not run). Contract notes added (`1aca42c`): exactly one of `command_received` or `error`; duplicate
+  answers may precede the original's `command_received`; known limitation for a duplicate that arrives while the
+  original is pending. Neon re-check: all earlier findings resolved, NO BLOCKERS.
+  Follow-ups for T2 (minor, not corrected per the one-batch rule): publish the socket with `hard_link` instead of
+  `rename` (TOCTOU with a concurrent start), shorter temporary socket directory name (`sun_path` limit), abort the
+  detached per-connection writer task when `run()` is used as a library. Observations: NautilusTrader prints a
+  startup banner and logs to stdout (the `tickbrew serve` supervisor must capture them); a harmless warning about
+  accounts sharing the issuer `SIM`.
+- **Next:** maintainer authorization for T2 (Gateway) and T3 (web client) in parallel.
