@@ -71,7 +71,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
 | T4 | S5 | `tickbrew-writer` (agy quota spent, L24); Neon review | item 6 (test infrastructure) | done | `ae84849`, fix `95a6a0a`; Vitest 63, `test:real` 3x 5/5; Neon re-check NO BLOCKERS (L28) |
-| T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
+| T5 | S6 | `tickbrew-writer` (agy quota spent, L24); Neon review; proof is the workflow run | item 5 (CI) | done | `11f084a`, fix `850f9fa`; Neon re-check NO BLOCKERS (L32); AC6 green run 48586013236, red run 48587019188 (L34) |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
 Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
@@ -292,3 +292,42 @@ they run one after another; no parallel writers.
   5/5, no `/tmp/tbr-*`, no process. Orchestrator: diff inside surfaces (+63/-31), spot check Vitest 63 passed.
 - **L28 (2026-12-10, T4 Neon re-check and close):** commit `95a6a0a`. All four L26 findings resolved, no regression,
   NO BLOCKERS. T4 done. Next: T5 (S6) on `tickbrew-writer`; push and the pull request wait for the maintainer (L24).
+- **L29 (2026-12-10, T5 evidence):** `.github/workflows/ci.yml` (46 lines): `pull_request` and pushes to `main`,
+  `contents: read`, concurrency cancels superseded runs; job `rust` (45 min): `rustup` stable (no toolchain action),
+  `Swatinem/rust-cache` v2.9.3, `cargo test --workspace --locked`; job `client` (15 min): Node 22 with npm cache on
+  `client/package-lock.json`, `npm ci`, `npm test`, `npm run typecheck`. Actions pinned by SHA (`actions/checkout`
+  v7.0.1, `actions/setup-node` v7.2.0, rust-cache peeled tag), resolved with anonymous `git ls-remote`. No system
+  packages: `nautilus-*` 0.69.0 build scripts only emit env lines, no pyo3 in the graph, `aws-lc-sys` needs the
+  preinstalled C compiler and cmake. Tests need Linux `/proc` (present) and build their own binaries; no fixed
+  ports or display. Writer: YAML parses, `cargo metadata --locked` ok, Vitest 63, typecheck clean. Open: the
+  workspace was never built on x86_64; the first run is the real check (AC6 pending push authorization).
+- **L30 (2026-12-10, T5 Neon review):** commit `11f084a`, NO BLOCKERS. Accepted for one correction batch: (major)
+  `actions/checkout` persists `GITHUB_TOKEN` in `.git/config` while dependency code runs: `persist-credentials:
+  false`; (major) floating `stable` toolchain churns the rust-cache key and drifts: pin `1.100.0` in the workflow
+  (no `rust-toolchain.toml`: the reference machine uses the distro rustc); (minor) `cancel-in-progress` also cancels
+  runs on `main`: only for pull requests; (minor) `npm ci --ignore-scripts` (only macOS `fsevents` has an install
+  script); (minor) pin Node `22.23.4`. Follow-up, pre-existing: `@types/node` 26 ahead of the Node 22 runtime.
+  Same writer.
+- **L31 (2026-12-10, T5 correction evidence):** all five L30 items applied (`persist-credentials: false` on both
+  checkouts, `rustup` 1.100.0, `group: ci-${{ github.ref }}` with cancel only for pull requests, `npm ci
+  --ignore-scripts`, Node `22.23.4`). Only `node_modules/fsevents` has `hasInstallScript` in the lock file, so
+  `--ignore-scripts` changes nothing on Linux. YAML parses. Orchestrator: diff inside the surface.
+- **L32 (2026-12-10, T5 Neon re-check):** commit `850f9fa`. All five L30 findings resolved, no regression, NO
+  BLOCKERS. AC6 needs a push. Delivery (`ask-on-risk`): actual authored lines from `ec286cc`, `odd/` excluded,
+  are about 1,460 (forecast 540; tests dominate), so a chain is due. Proposal: stacked chain by task on top of
+  `ws/06-demo` (#6), no history rewrite, each branch at an existing commit: `hv/01-authz` (`dca0e61`..`0334984`,
+  ~190), `hv/02-socket` (..`e10614d`, ~490), `hv/03-cli` (..`22c2c6a`, ~430), `hv/04-e2e-real` (..`206f4ca`, ~290),
+  `hv/05-ci` (..T5 close, ~60). The CI runs on the last PR, whose merge ref is the whole feature tip; AC6's red run
+  uses a throwaway draft PR on top of `hv/05-ci`, closed and deleted afterwards.
+- **L33 (2026-12-10, delivery authorization, verbatim choices):** chain: "Stacked por tarea sobre #6 (Recomendado)";
+  push: "Sí: push de ramas hv/*, PRs y prueba roja (Recomendado)". Branches `hv/01-authz`..`hv/05-ci` as in L32,
+  `hv/05-ci` at the feature tip; the red probe is a throwaway draft PR on top of `hv/05-ci`, closed and deleted.
+- **L34 (2026-12-10, T5 AC6 and feature close):** pushed `hv/01-authz`..`hv/05-ci`; PRs #7 (base `ws/06-demo`),
+  #8, #9, #10, #11, stacked. CI on #11 (whole feature tip, first x86_64 build): run 48586013236 green, `rust` 3 min
+  35 s cold, `client` 20 s. Red probe: throwaway draft #12 on `hv/05-ci` with one failing Vitest test (written by
+  `tickbrew-writer` in a `/var/tmp` worktree); run 48587019188 red in `npm test` ("expected 2 to be 3"), `rust`
+  green; #12 closed, its branch deleted locally and on the remote, worktree removed. T5 done; every task of
+  hardening-v0 is done. Follow-ups: (1) a `SIGKILL`ed timed-out serve leaves its engine child to exit after the
+  e2e-real scratch root is removed (L26); (2) `@types/node` 26 ahead of the Node 22 CI runtime (L30); (3) PRs #1-#6
+  have no CI run (they predate the workflow); merging them and then #7-#11 in order runs CI on each push to `main`.
+  Merge order: #1..#6, then #7..#11, merge commits only. This close commit goes to `hv/05-ci` (#11).
