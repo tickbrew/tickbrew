@@ -1,0 +1,146 @@
+# Walking skeleton
+
+Objective: a user submits one simulated order from a minimal chart client, through the Gateway, to NautilusTrader, and
+sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `ask-on-risk`. Test runner: `cargo test`
+(Rust); Playwright for the browser client (T5).
+
+## Specs
+
+- **S1 — Outcome.** "un usuario pueda enviar una orden simulada desde un cliente gráfico mínimo, a través del Gateway,
+  y ver el estado que devuelve NautilusTrader. Usa simulación local con datos sintéticos." Seeded, deterministic
+  synthetic quotes for a fictional instrument `SYN` (tick size 0.25). No live routing, no broker, no packaging.
+  - AC1: one command starts engine, Gateway and client on Fedora Asahi; the chart shows synthetic prices.
+- **S2 — Chart gesture.** Right-click on the chart opens a menu `Buy limit 1 @ <price>` / `Sell limit 1 @ <price>`
+  with the price snapped to the tick. Side is explicit, never inferred.
+  - AC2: one gesture produces exactly one command and one order.
+- **S3 — Order states.** "distinguir envío, aceptación, ejecución y resultado desconocido."
+  - Sending (client-local, not authoritative); Submitted (`OrderSubmitted`); Accepted (`OrderAccepted`, solid working
+    line); Filled (`OrderFilled`, marker at the engine's fill price); Refused (Gateway, e.g. 403) / Denied (engine
+    risk) / Rejected (venue), terminal with reason; Unknown (Gateway forwarded and lost the engine link or the
+    deadline expired, or the client lost its request without a response).
+  - Nothing is resent automatically. A late authoritative event resolves Unknown and is marked late.
+  - A client-generated `command_id` makes submit idempotent: a repeated `command_id` never creates a second order.
+  - AC3: Submitted → Accepted → Filled each from an authoritative engine event with `ts_event`.
+  - AC4: a denied or rejected order shows the engine's reason.
+  - AC5: killing the engine after forwarding (simulation-only fault switch) yields Unknown; the engine log shows
+    exactly one submit.
+- **S4 — Delegated permissions.** "cada usuario pueda asignar permisos de ejecución o lectura a otros usuarios para
+  cada módulo de Tickbrew." and "poder agregar un módulo de 'stream' con el cual un usuario pueda compartir su
+  ejecución en tiempo real a otros."
+  - Every resource has an owner. The owner grants `read` or `execute` on a path (and its children) to another user
+    and can revoke it. Grantees cannot re-grant. Installation administration is a separate role without trading
+    rights.
+  - Sharing live execution is a `read` grant on `/accounts/<id>`; the full `stream` module comes later.
+  - Assumption (architect): `execute` grants on accounts are modelled but not enabled in the skeleton.
+  - Dev users: `alice` owns `SIM-001`, `bob` owns `SIM-002`, static dev tokens.
+  - AC6a: `bob` without a grant gets 403 on `watch` and `exec` over `/accounts/SIM-001`; the engine receives 0
+    commands. AC6b: after `alice` grants `bob` `read`, `bob` sees `alice`'s order events live and `exec submit`
+    stays 403. AC6c: after `alice` revokes, `bob`'s `watch` closes with `grant_revoked` within 1 s. No token: 401.
+- **S5 — Namespace modularity.** "el nucleo, worker, gateway, etc.. debe ser diseñado de tal suerte que admita modulos
+  adicionales a futuro sin tanto problema o complejidad de adaptabilidad."
+  - The Gateway routes by path prefix to modules (`/market`, `/accounts`). Operations: `read`, `watch`, `exec`.
+    `read` right allows `read`/`watch`; `execute` allows `exec`.
+  - Authorization is central and runs before dispatch; a module never receives an unauthorized request.
+  - Engine and future external modules speak one versioned NDJSON envelope (`docs/protocol-v0.md`): `command_id`,
+    decimal strings for prices and quantities, integer nanosecond timestamps.
+- **S6 — Rust server side.** "La idea es escribir lo mas que se pueda en rust [...] Python solo para wrappers o
+  envolver facilidad donde se requiera." Engine on `nautilus-live` `LiveNode` in sandbox mode, separate process from
+  the Gateway (axum). If the Rust engine spike fails, stop and present options; Python only as a thin wrapper.
+- **S7 — Deployment topologies.** "un cliente con el servidor embedido, un cliente separado del servidor en el mismo
+  equipo, o solo el cliente sin servidor alguno para ser apuntado a un servidor instalado en otro equipo."
+  - Skeleton: one `tickbrew` binary with `serve`, `engine`, `read`, `watch`, `exec`; `serve` binds `127.0.0.1` by
+    default and supervises the engine as a child process; the client knows only `server_url` and a token.
+  - Later: installer onboarding wizard, Tauri sidecar (embedded), TLS and real auth (remote).
+- **S8 — Programmable.** The same operations work from a CLI with NDJSON output, composable with pipes (AC7).
+- **S9 — Measured footprint.** Record PSS of client, Gateway and engine, plus peak build memory, on the reference
+  machine (Fedora Asahi ARM64, 7.3 GiB RAM, 16 KiB pages) (AC8). Build with `CARGO_BUILD_JOBS=2`.
+- **S10 — Automated proof.** A headless end-to-end test covers AC3, AC5 and AC6; Playwright captures the client
+  states (AC9).
+- **S11 — Role chain.** Opus orchestrates and writes orchestration artifacts only; agy Hydrogen scouts (plan mode,
+  read-only); Sonnet (`tickbrew-writer`) writes code and tests; agy Hydrogen (auto) writes only specified
+  boilerplate; agy Neon reviews the diff before closing substantial tasks. Configured in this repository
+  (`CLAUDE.md`, `.claude/agents/`, `tools/agy/`).
+- **S12 — Legacy.** Reuse only branding (logos, colours, graphics) from `../tickbrew-legacy`; no architecture or
+  pinned versions.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
+| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | pending | |
+| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
+| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
+| T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
+| T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
+
+## Log
+
+- **L1 (2026-12-09, original request, verbatim):**
+
+  > Eres el arquitecto y orquestador de TickBrew. Conversa conmigo en español
+  > de México y redacta los artefactos técnicos en inglés.
+  >
+  > Lee VISION.md en esta carpeta. La visión ya define la dirección del producto.
+  > Tu primera tarea es proponer cómo construir y comprobar el Walking Skeleton.
+  >
+  > El resultado elegido es que un usuario pueda enviar una orden simulada desde
+  > un cliente gráfico mínimo, a través del Gateway, y ver el estado que devuelve
+  > NautilusTrader. Usa simulación local con datos sintéticos. Propón el gesto
+  > mínimo en el gráfico que valga la pena demostrar y cómo distinguir envío,
+  > aceptación, ejecución y resultado desconocido. Indica qué comprobación mínima
+  > de ámbito de usuario y cuenta incluirías.
+  >
+  > Tú decides qué diseño técnico conviene. Vela es el candidato gráfico
+  > preferente. Evalúa Tauri con Vela y una GUI nativa en Rust según la interacción
+  > con el gráfico, la memoria en Fedora Asahi ARM64 y la portabilidad. Explica
+  > qué decisión hace falta para el primer incremento y cuál puede esperar.
+  > Si te sirve, consulta ../tickbrew-legacy/README.md y referencias puntuales
+  > del legacy. El legacy está congelado y se conserva como referencia histórica.
+  >
+  > Usa el flujo ODD instalado. Tú diriges el diseño y la integración. Para la
+  > implementación posterior, usa Sonnet cuando ODD justifique delegar y reserva
+  > Gemini Neon High, mediante agy, para revisar el candidato concreto. Señala
+  > si ese traspaso requiere intervención manual. Usa las suscripciones existentes.
+  >
+  > Esta primera sesión es de diseño. Devuélveme en el chat una propuesta breve
+  > con el recorrido del usuario, los criterios de aceptación, las decisiones
+  > técnicas necesarias y la primera unidad de trabajo que recomiendas autorizar.
+  > Incluye cuándo conviene inicializar Git. Por ahora, deja los archivos del
+  > proyecto, las dependencias y Git para la siguiente autorización.
+
+- **L2 (2026-12-09, maintainer corrections, verbatim):**
+
+  > 1. OBSERVACIÓN:  Creo que sería buena idea implementar permisibilidad no tanto de administaración total a un usuario u otro, sino que cada usuario pueda asignar permisos de ejecución o lectura a otros usuarios para cada módulo de Tickbrew.  Otra idea sería poder agregar un módulo de 'stream' con el cual un usuario pueda compartir su ejecución en tiempo real a otros., es importante hacer notar esto porque puede ser decisión de diseño base.
+  >
+  > 2. OBSERVACION:  Estoy indagando para que nos puede servir Gemini Hydrogen en nuestro actual arnés de desarrollo y pensé en delegarle la capacidad de "Explorador / Context Scout".  De esta manera nuestra delegación de roles quedaría algo así:
+  > - **Optimización de Roles y Protección de Cuota (4 Modelos):** Ajustar `CLAUDE.md` y la configuración de subagentes para operar con esta cadena de mando exacta, evitando saturar mi ventana de 5 horas de Claude Pro con lecturas masivas o *boilerplate*:
+  >   a. **Orquestador / Arquitecto (Tú — `Claude Opus 5.5 High`):** Solo planificas en modo lectura, divides en chunks atómicos (`odd/tasks/<feature>.md`) y coordinas.
+  >   b. **Explorador / Context Scout (`agy --model gemini-4-hydrogen-medium --mode plan --disable-slash-commands`):** Antes de leer múltiples archivos, logs largos o repositorios de referencia dentro de Claude Code, delega la exploración a `agy` (Hydrogen) para que devuelva únicamente un resumen compacto con las firmas, interfaces y rutas exactas necesarias.
+  >   c. **Ejecutor Principal de Código (`Claude Sonnet 5.5`):** Delega la escritura de lógica crítica, tipos complejos y bucles de compilación a un subagente interno configurado con el modelo `sonnet` (reservando `agy --model gemini-4-hydrogen-medium --mode auto` únicamente para generar *boilerplate* repetitivo, esquemas o suites de pruebas unitarias ya especificadas).
+  >   d. **Revisor / Auditor Cruzado (`agy --model gemini-4-neon-high --mode plan --disable-slash-commands`):** Audita el `git diff` en modo solo lectura buscando bugs lógicos, concurrencia, seguridad y portabilidad multi-OS antes de cerrar cualquier tarea sustancial.
+  >
+  > 3. OBSERVACIÓN:  Estoy de acuerdo con descartar el GUI Rust al 100%, es mucho trabajo de escritura y no aprovechariamos a Vela y otros modulos ya hechos.  El gateway y todo lo que viva en server side sin embargo, si sería ideal construirlos en rust por eficiencia, memoria y seguridad.
+  >
+  > 4. DUDA:  ¿Porque el worker en python..?  La idea es escribir lo mas que se pueda en rust para aprovechar seguridad, velocidad y consumo de memoria.  Si tu idea es bocetar con python la funcionalidad, está bien. Pero recuerda que Rust es nuestro primer objetivo, Python solo para wrappers o envolver facilidad donde se requiera.
+  >
+  > 5. DUDA:  ¿No sería necesario un onboarding de instalación..?  Dado que somos un proyecto cliente-servidor, este debería preguntar al usuario si instala un cliente con el servidor embedido, un cliente separado del servidor en el mismo equipo, o solo el cliente sin servidor alguno para ser apuntado a un servidor instalado en otro equipo comunicado mediante red.
+  >
+  > 6. OBSERVACIÓN:  Siguendo la filosofía 'UNIX' RedoxOS, etc..  recuerda que coforme avancemos en el desarrollo del proyecto, el nucleo, worker, gateway, etc.. debe ser diseñado de tal suerte que admita modulos adicionales a futuro sin tanto problema o complejidad de adaptabilidad.
+  >
+  > 7. OBSERVACIÓN:  No te fies de legacy, aunque lo que se intentó diseñar antes era bueno, hoy queremos empezar de lo mas sencillo pero importante y progresivamente agregar modularidad a TickBrew.  Aparte muchos proyectos con los que nos basamos en aquel entonces ya han sido actualizados.  Cosas que nos sirven de legacy y mantendremos,  los logos, colores, gráficos...  ajustaremos si acaso los README's y las documentaciones para que reflejen lo que se va desarrollando sobre la marcha.
+
+- **L3 (2026-12-09, decisions):** the orchestrator writes only orchestration artifacts; the role chain lives in this
+  repository. Plan revision 2 approved; it authorizes T0 and T1.
+- **L4 (2026-12-09, agy evidence, T0):** both `gemini-4-hydrogen-medium` and `gemini-4-neon-high` answer without
+  manual login. `--print` takes the prompt as its value. `--mode plan` is ignored when `--disable-slash-commands` is
+  set (agy warning), so plan-mode wrappers omit that flag. Headless mode cancels the run when a tool needs an
+  ungranted permission and still exits 0; the global gentle-ai `GEMINI.md` makes Gemini call Engram first. Fixes:
+  `tools/agy/readonly-settings.json` (read-only command, context7 and Engram read grants) and `run_agy` in
+  `tools/agy/lib.sh` (exit 3 when no answer). `tools/agy/scout.sh` verified end to end.
+- **L5 (2026-12-09):** `git init` was denied by the Claude Code auto-mode classifier; T0 waits for the maintainer.
+  Engram mirror `odd/walking-skeleton/tasks` is **pending**: auto mode could not review `mem_save` because a hook
+  rewrites its input.
+- **L6 (2026-12-09):** the maintainer left auto mode; Git initialized (`main` at `060e549`), branch
+  `feat/walking-skeleton` created, T0 committed.
+- **Next:** verify `tools/agy/review.sh main` on the T0 range, refresh the Engram mirror, then start T1.
