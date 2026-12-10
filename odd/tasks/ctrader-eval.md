@@ -37,6 +37,9 @@ Delivery: `ask-on-risk`. Test runner: `cargo test`, Vitest and `npm run typechec
     ids on hedged and netted accounts, deals with close details, gross PnL, commission, swap), and whether
     NautilusTrader 0.69 positions and portfolio (OMS type, realized PnL, commissions) can serve as TickBrew's
     internal ledger to cross-check them (L6);
+  - the established name of the campaign breakeven (L7), with how IBKR, TradeStation and TradingView paper
+    accounts label and compute it (with or without commissions, realized PnL included), and why brokers routed
+    through CQG (for example AMP) do not show it; the result names the future setting and its variants;
   - risks, open questions, a verdict (go / no-go / conditional), and the smallest prototype with what the
     maintainer must provide for it. The prototype targets a cTrader demo account at Fusion Markets or FP Markets
     (L4); the maintainer's funded live accounts are never used by this feature.
@@ -131,3 +134,9 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   trading direction; S4 gains the raw-data bullet. The views, breakeven and copy trading are later features, not
   this one. Design note for later: a NautilusTrader netting position closes at net zero, while a campaign on a
   hedging account stays open while a long and a short are both open, so the ledger must track the campaign itself.
+- **L7 (2026-12-10, maintainer input, verbatim):** "Exacto, este tipo de Breakeven tiene un nombre, no lo recuerdo
+  pero puedes investigarlo para las settings y clasificarlo correctamente. Las cuentas demo de TradingView así
+  operan, brokers que no usan intermediarios como CQG en USA también reportan su real breakeven line por campaña
+  abierta como IBKR y TradeStation, y por esto AMP u otros usando CQG no lo pueden hacer al no tener acceso directo
+  al ledger oficial del portafolio del cliente menos sus comisiones contractuadas." Effect: S4 gains the naming
+  bullet; researched in T2 with web sources. Claude 5h quota refreshed; the work continues in a fresh chat.
