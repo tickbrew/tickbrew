@@ -73,7 +73,7 @@ Forecast: T1 ~350 authored lines plus the vendored `.proto` files (not authored)
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S3, S4 | `tickbrew-writer` (agy Claude quota 0% until 2026-12-11T15:27Z); Neon review | item 5 (new dependencies: `prost`, `prost-build`, `protox`) → independent verifier | done | `cc001b8`, `9d91d4c` (L3) |
-| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 (new dependencies) | in progress on `feat/ctrader-probe-run`; live run waits for the token | |
+| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 (new dependencies) | done in code on `feat/ctrader-probe-run`; live run pending (app not Active) | `096a4a1`, `32f2871` (L5) |
 
 Writer trigger: none (one unit); T1 is delegated because the orchestrator writes no source code (`CLAUDE.md`).
 
@@ -103,3 +103,15 @@ Writer trigger: none (one unit); T1 is delegated because the orchestrator writes
   never in chat. Choices: "Sí, T2 primero y luego Gateway v1 (Recomendado)"; Gateway v1 client scope "API, motor y
   CLI; gráfico después (Recomendado)". Whether the Playground token works before approval is unverified; the probe
   will show it. T2 goes on branch `feat/ctrader-probe-run`, stacked on `feat/ctrader-probe` (PR #15).
+
+**L5 (2026-12-10):** T2 code done. `096a4a1` adds `crates/tickbrew-ctrader-probe` (library + `ctrader-probe` binary,
+tokio-tungstenite 0.30 with rustls/ring and webpki roots; no openssl). Independent verifier: no blockers (S1, S5 PASS;
+credentials refused at modes 640/604/644/660 and non-demo environment; no secret in any output; only LIMIT orders; no
+resend). Neon pass 1 (`/var/tmp/tickbrew-ctrader-eval/neon-probe-t2-r1.md`): 1 blocker (proxy `ProtoErrorRes` type 50
+unhandled, response type unchecked; confirmed against the source), 3 major (`--url` allowed plaintext and the live
+host; order events not correlated with the probe's order; one-sided spots dropped), 4 minor. One correction batch
+`32f2871` fixed them plus verifier F2 (a rejected amend still cancels) and a binary no-secret test; 29 tests pass.
+Neon pass 2 (`neon-probe-t2-r2.md`): all 8 fixed, NO BLOCKERS. Verifier F1 kept as specified: `isLive` absent is listed
+and may be authenticated, but `--trade` requires an explicit `false`. Live demo run blocked: the cTrader app status is
+"Submitted" and the Sandbox token with "Account info and trading" is available only when it is "Active" (KYC up to 3
+business days).
