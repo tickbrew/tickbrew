@@ -29,22 +29,29 @@ export function closedOrTimeout(child: ChildProcess, ms: number): Promise<void> 
   });
 }
 
-/** Signal a whole process group; ESRCH (group already gone) counts as success. */
+/** Signal a whole process group; ESRCH and EPERM (none of our processes remain in it) count as gone. */
 function signalGroup(pgid: number, sig: NodeJS.Signals): void {
-  try { process.kill(-pgid, sig); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e; }
+  try { process.kill(-pgid, sig); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== 'ESRCH' && code !== 'EPERM') throw e;
+  }
 }
 
 /** True while any process of the group `pgid` still exists. */
 export function groupAlive(pgid: number): boolean {
   try { process.kill(-pgid, 0); return true; } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false;
-    return true; // EPERM: the group exists
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH'; // EPERM: the group exists
   }
+}
+
+/** Teardown view: EPERM means none of our processes remain, so it counts as gone like ESRCH. */
+function groupPresent(pgid: number): boolean {
+  try { process.kill(-pgid, 0); return true; } catch { return false; }
 }
 
 async function groupGone(pgid: number, ms: number): Promise<boolean> {
   const deadline = Date.now() + ms;
-  while (groupAlive(pgid)) {
+  while (groupPresent(pgid)) {
     if (Date.now() >= deadline) return false;
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -58,6 +65,9 @@ export interface KillOptions {
   termMs?: number;
 }
 
+/** Children whose process group was confirmed gone: their pgid may be reused, so it is never signalled again. */
+const reaped = new WeakSet<ChildProcess>();
+
 /**
  * SIGKILL the child (if still running) and wait for its exit and stderr drain, bounded by `ms`.
  * With `group`, the whole process group is signalled (SIGTERM, then SIGKILL on timeout) and awaited, so no
@@ -65,14 +75,17 @@ export interface KillOptions {
  */
 export async function killAndWait(child: ChildProcess, ms = 5_000, opts: KillOptions = {}): Promise<void> {
   const pgid = child.pid;
-  if (opts.group && pgid !== undefined) {
-    const closed = closedOrTimeout(child, ms + (opts.termMs ?? 10_000));
-    signalGroup(pgid, 'SIGTERM');
-    if (!(await groupGone(pgid, opts.termMs ?? 10_000))) {
-      signalGroup(pgid, 'SIGKILL');
-      await groupGone(pgid, ms);
+  if (opts.group && pgid !== undefined && pgid > 0) {
+    if (!reaped.has(child)) {
+      signalGroup(pgid, 'SIGTERM');
+      let gone = await groupGone(pgid, opts.termMs ?? 10_000);
+      if (!gone) {
+        signalGroup(pgid, 'SIGKILL');
+        gone = await groupGone(pgid, ms);
+      }
+      if (gone) reaped.add(child);
     }
-    await closed;
+    await closedOrTimeout(child, ms);
     return;
   }
   if (child.exitCode === null && child.signalCode === null) {
@@ -86,8 +99,11 @@ export async function killAndWait(child: ChildProcess, ms = 5_000, opts: KillOpt
 
 /** Kill every group leader, wait for each group to be gone, and only then remove the scratch root. */
 export async function teardownGroups(children: ChildProcess[], root: string, opts: KillOptions = {}): Promise<void> {
-  await Promise.all(children.map((c) => killAndWait(c, 5_000, { ...opts, group: true })));
-  fs.rmSync(root, { recursive: true, force: true });
+  try {
+    await Promise.allSettled(children.map((c) => killAndWait(c, 5_000, { ...opts, group: true })));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 }
 
 export interface WatchedChild {

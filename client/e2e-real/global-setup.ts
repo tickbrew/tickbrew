@@ -36,7 +36,7 @@ function start(name: string, args: string[], spawned: ChildProcess[]): Promise<I
     // Kill, wait for the exit and the stderr drain (bounded), and only then build the message.
     const fail = (why: string) => {
       if (!commit()) return;
-      void killAndWait(child, 5_000, { group: true }).then(() => reject(new Error(`${name}: ${why}\nstderr:\n${err}`)));
+      void killAndWait(child, 5_000, { group: true }).catch(() => undefined).then(() => reject(new Error(`${name}: ${why}\nstderr:\n${err}`)));
     };
     const onData = (chunk: string) => {
       buf += chunk;
