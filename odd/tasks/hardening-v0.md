@@ -70,7 +70,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
-| T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
+| T4 | S5 | `tickbrew-writer` (agy quota spent, L24); Neon review | item 6 (test infrastructure) | done | `ae84849`, fix `95a6a0a`; Vitest 63, `test:real` 3x 5/5; Neon re-check NO BLOCKERS (L28) |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
@@ -255,3 +255,40 @@ they run one after another; no parallel writers.
   semanal que vence hoy a las 5pm. Aprovechemos esa "gasolina" que aún nos queda." This supersedes L17's "T4 and T5
   wait for the agy quota": T4 and T5 run now on `tickbrew-writer`; `CLAUDE.md` rule 6 now says agy is never a gate.
   The work continues in a fresh session (context size).
+- **L24 (2026-12-10, T4 launch):** maintainer, new session: "La cuota de Claude en agy está agotada hasta mañana,
+  así que lanza los writers directo en tickbrew-writer, sin esperar a agy. [...] Usa los mismos ciclos del chat
+  anterior: commit → revisión de Neon → un solo lote de corrección → segunda revisión. Empieza por T4 sin pedirme
+  permiso. Para T5, prepara el workflow y pídeme autorización antes de hacer push o de abrir el PR que corre el CI."
+  Orchestrator reading of S5 in the current code: `start` tests every line of the buffer including the trailing
+  partial one, so a chunk ending inside the `listening on` line resolves a truncated URL; `fail` reports `stderr`
+  at once and rejects right after `SIGKILL` without awaiting the exit, and `teardown` only stops fulfilled
+  instances before removing the scratch root; a `runCli` spawn error resolves `exited` with `null`, which `cliExit`
+  returns like a signal death. T4 on `tickbrew-writer`. Item 6 is mitigated by Vitest unit tests of the extracted
+  pure helpers; proof is AC5 plus the Neon cycle (no separate Sonnet verifier, quota).
+- **L25 (2026-12-10, T4 evidence):** new pure `client/e2e-real/setup-util.ts` (`completeLineAfter` reads only
+  `\n`-terminated lines; `closedOrTimeout`/`killAndWait` await `close`, bounded; `watchChild`/`awaitExit` reject a
+  spawn error with "CLI failed to spawn: <message>"); `start()` records every child and `teardown` kills and awaits
+  all of them before removing the scratch root; `cliExit` delegates to `awaitExit` (only caller
+  `02-permissions.spec.ts:128`, unchanged). 9 Vitest tests in `client/tests/e2e-real-setup.test.ts`. RED observed
+  only for the spawn error (first version resolved `-2`: `close` beat the error handler); the split-chunk case has
+  no RED against the old inline loop; `start()` failure paths have no unit test (they need a spawned binary).
+  Writer GREEN: Vitest 61, typecheck clean, `test:real` 3 runs 5/5 each (~12.6 s), no `/tmp/tbr-*`, no
+  `tickbrew` process. Orchestrator: diff inside surfaces (+49/-30 plus 127 new), spot check Vitest 61 passed.
+- **L26 (2026-12-10, T4 Neon review):** commit `ae84849`, NO BLOCKERS. Accepted for one correction batch: (major)
+  `fail()` and the `exit` handler reject only after awaiting the child's close while the stdout listener stays
+  active, so a `listening on` line drained in that window resolves `start()` with a dead child; add a `settled`
+  guard that detaches the listener and keeps stdout draining. (minor) `watchChild` resolves `exited` only on
+  `close`; resolve it on `error` too. (minor) tests: `sleep 30` child not reaped on a failing assertion; spawn-error
+  test with piped stdio; prompt `killAndWait` on an exited child; a `closedOrTimeout` stderr-drain test.
+  (pre-existing, accepted) `Scope.cli` cleanup does not await the killed CLI child. Follow-up, out of scope: a
+  `SIGKILL`ed timed-out serve leaves its engine child to exit on stdin EOF after the scratch root is removed. Same
+  writer.
+- **L27 (2026-12-10, T4 correction evidence):** `start()` commits through one `settled` guard (`commit()` clears the
+  timer, detaches the named stdout listener, keeps stdout draining, drops `exit`/`error`); `watchChild` resolves
+  `exited` on `error` too (RED: a fake emitter with `error` and no `close` hung until the timeout); tests reap
+  `sleep 30` in `finally`, use piped stdio for the spawn error, bound `killAndWait` on an exited child under 500 ms,
+  and check `closedOrTimeout` captures all stderr; `Scope.cli` cleanup awaits `killAndWait`. No unit test for the
+  late stdout line in `start()` (needs a spawned binary). Writer GREEN: Vitest 63, typecheck clean, `test:real`
+  5/5, no `/tmp/tbr-*`, no process. Orchestrator: diff inside surfaces (+63/-31), spot check Vitest 63 passed.
+- **L28 (2026-12-10, T4 Neon re-check and close):** commit `95a6a0a`. All four L26 findings resolved, no regression,
+  NO BLOCKERS. T4 done. Next: T5 (S6) on `tickbrew-writer`; push and the pull request wait for the maintainer (L24).
