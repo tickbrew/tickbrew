@@ -292,3 +292,12 @@ they run one after another; no parallel writers.
   5/5, no `/tmp/tbr-*`, no process. Orchestrator: diff inside surfaces (+63/-31), spot check Vitest 63 passed.
 - **L28 (2026-12-10, T4 Neon re-check and close):** commit `95a6a0a`. All four L26 findings resolved, no regression,
   NO BLOCKERS. T4 done. Next: T5 (S6) on `tickbrew-writer`; push and the pull request wait for the maintainer (L24).
+- **L29 (2026-12-10, T5 evidence):** `.github/workflows/ci.yml` (46 lines): `pull_request` and pushes to `main`,
+  `contents: read`, concurrency cancels superseded runs; job `rust` (45 min): `rustup` stable (no toolchain action),
+  `Swatinem/rust-cache` v2.9.3, `cargo test --workspace --locked`; job `client` (15 min): Node 22 with npm cache on
+  `client/package-lock.json`, `npm ci`, `npm test`, `npm run typecheck`. Actions pinned by SHA (`actions/checkout`
+  v7.0.1, `actions/setup-node` v7.2.0, rust-cache peeled tag), resolved with anonymous `git ls-remote`. No system
+  packages: `nautilus-*` 0.69.0 build scripts only emit env lines, no pyo3 in the graph, `aws-lc-sys` needs the
+  preinstalled C compiler and cmake. Tests need Linux `/proc` (present) and build their own binaries; no fixed
+  ports or display. Writer: YAML parses, `cargo metadata --locked` ok, Vitest 63, typecheck clean. Open: the
+  workspace was never built on x86_64; the first run is the real check (AC6 pending push authorization).
