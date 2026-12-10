@@ -33,11 +33,13 @@ Rules:
    against it before accepting it.
 4. **Boilerplate via agy only when fully specified.** The prompt names the exact files and the spec; the orchestrator
    reviews the diff against the declared surfaces. Logic, types, concurrency and security code go to Sonnet.
-5. **Cross review before closing substantial work.** Run `tools/agy/review.sh <base-ref>` on the task's diff before
-   closing any substantial task (new behavior, security, concurrency, protocol). Fix every confirmed blocker once,
-   then re-check only those blockers.
-6. **Privacy.** Only `git diff` content goes to agy; never `git log`, `git show` or anything carrying author emails,
-   tokens or local secrets.
+5. **Cross review before closing substantial work.** Commit the task slice on the feature branch first (the review
+   reads committed changes only), then run `tools/agy/review.sh <base-ref> [focus...]` before closing any
+   substantial task (new behavior, security, concurrency, protocol). Save the full output. Fix every confirmed
+   blocker in one batch, commit, then re-check only those blockers by passing them as `focus`.
+6. **Privacy.** For git state, pass agy only `git diff` output; never `git log`, `git show`, author emails, tokens or
+   local secrets. Keep secret files out of the workspace and of any `--add-dir` directory given to agy, because agy
+   can read files there.
 
 ## Architecture invariants
 
