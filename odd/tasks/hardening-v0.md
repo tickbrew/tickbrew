@@ -319,3 +319,6 @@ they run one after another; no parallel writers.
   ~190), `hv/02-socket` (..`e10614d`, ~490), `hv/03-cli` (..`22c2c6a`, ~430), `hv/04-e2e-real` (..`206f4ca`, ~290),
   `hv/05-ci` (..T5 close, ~60). The CI runs on the last PR, whose merge ref is the whole feature tip; AC6's red run
   uses a throwaway draft PR on top of `hv/05-ci`, closed and deleted afterwards.
+- **L33 (2026-12-10, delivery authorization, verbatim choices):** chain: "Stacked por tarea sobre #6 (Recomendado)";
+  push: "Sí: push de ramas hv/*, PRs y prueba roja (Recomendado)". Branches `hv/01-authz`..`hv/05-ci` as in L32,
+  `hv/05-ci` at the feature tip; the red probe is a throwaway draft PR on top of `hv/05-ci`, closed and deleted.
