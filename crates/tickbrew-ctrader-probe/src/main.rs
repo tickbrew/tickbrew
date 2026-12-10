@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ctrader_probe::{Options, ProbeError, config, run};
+use ctrader_probe::{Options, ProbeError, config, run, validate_url};
 
 const HELP: &str = "\
 ctrader-probe: probe the cTrader Open API with a DEMO account (JSON lines on stdout, diagnostics on stderr)
@@ -16,8 +16,9 @@ OPTIONS:
   --seconds <N>       seconds of spots to record (default 60)
   --trade             place one minimum-volume LIMIT order far from the market, amend it, cancel it
                       (demo only; never a market order)
-  --timeout <SECS>    per-request timeout before an outcome is reported as unknown (default 10)
-  --url <WS-URL>      WebSocket endpoint (default wss://demo.ctraderapi.com:5035; for tests)
+  --timeout <SECS>    per-request and connect timeout; a request without a response is reported as unknown (default 10)
+  --url <WS-URL>      WebSocket endpoint (default wss://demo.ctraderapi.com:5035). Only wss://demo.ctraderapi.com[:port]
+                      and loopback test servers ws://127.0.0.1:<port> / ws://[::1]:<port> are accepted
   -h, --help          print this help
 
 Live accounts are listed as refused and never authenticated. Requests are never resent.
@@ -49,6 +50,9 @@ fn main() {
             "--trade" => opts.trade = true,
             other => usage(&format!("unknown argument {other}")),
         }
+    }
+    if let Err(e) = validate_url(&opts.url) {
+        usage(&e.to_string());
     }
     let path = path.unwrap_or_else(|| {
         let home = std::env::var_os("HOME").unwrap_or_else(|| usage("HOME is not set; pass --config"));

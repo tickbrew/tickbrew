@@ -157,3 +157,132 @@ async fn heartbeats_are_sent_while_waiting() {
     r.unwrap();
     assert!(s.types().contains(&(ProtoPayloadType::HeartbeatEvent as u32)));
 }
+
+fn trade_opts(o: &mut Options) {
+    o.account = Some(1);
+    o.trade = true;
+}
+
+// Item 1: proxy-level ProtoErrorRes (payload type 50) and response type checking.
+#[tokio::test]
+async fn proxy_error_on_application_auth_is_not_authenticated() {
+    let mock = Mock { proto_error: vec![(P::ProtoOaApplicationAuthReq as u32, "CH_CLIENT_AUTH_FAILURE".into())], ..Mock::default() };
+    let (_, r, l) = go(mock, |_| {}).await;
+    assert!(matches!(r, Err(ProbeError::Remote { ref code, .. }) if code == "CH_CLIENT_AUTH_FAILURE"));
+    assert!(events(&l, "application_authenticated").is_empty());
+}
+
+#[tokio::test]
+async fn proxy_token_error_on_account_list_exits_as_token_invalidated() {
+    let mock = Mock { proto_error: vec![(P::ProtoOaGetAccountsByAccessTokenReq as u32, "CH_ACCESS_TOKEN_INVALID".into())], ..Mock::default() };
+    let (_, r, _) = go(mock, |_| {}).await;
+    let e = r.unwrap_err();
+    assert!(matches!(e, ProbeError::TokenInvalidated(_)));
+    assert_eq!(e.exit_code(), 3);
+}
+
+#[tokio::test]
+async fn proxy_error_during_an_order_wait_is_the_error_not_unknown() {
+    let mock = Mock { proto_error: vec![(P::ProtoOaNewOrderReq as u32, "TRADING_BAD_VOLUME".into())], ..Mock::default() };
+    let (_, r, l) = go(mock, trade_opts).await;
+    assert!(matches!(r, Err(ProbeError::Remote { ref code, .. }) if code == "TRADING_BAD_VOLUME"));
+    assert!(events(&l, "unknown").is_empty());
+}
+
+#[tokio::test]
+async fn response_of_the_wrong_type_is_a_protocol_error() {
+    let mock = Mock { wrong_reply: Some(P::ProtoOaTraderReq as u32), ..Mock::default() };
+    let (_, r, _) = go(mock, |o| o.account = Some(1)).await;
+    assert!(matches!(r, Err(ProbeError::Protocol(_))));
+}
+
+// Item 2: only the demo endpoint and loopback test servers.
+#[tokio::test]
+async fn disallowed_urls_are_refused_before_any_connection() {
+    for url in ["wss://live.ctraderapi.com:5036", "ws://demo.ctraderapi.com:5035", "ws://example.com:80", "wss://127.0.0.1:5035",
+        "ws://127.0.0.1", "wss://demo.ctraderapi.com.evil.com", "wss://demo.ctraderapi.com@evil.com", "http://127.0.0.1:1", "ws://localhost:1"] {
+        let dir = scratch();
+        let o = Options { url: url.into(), ..Options::default() };
+        let e = run(&o, &creds(&dir), &mut Vec::new()).await.unwrap_err();
+        assert!(matches!(e, ProbeError::BadUrl(_)), "{url}");
+        assert_eq!(e.exit_code(), 2);
+    }
+    for url in ["wss://demo.ctraderapi.com", "wss://demo.ctraderapi.com:5035", "ws://127.0.0.1:9", "ws://[::1]:9"] {
+        ctrader_probe::validate_url(url).unwrap_or_else(|_| panic!("{url}"));
+    }
+}
+
+// Item 3: events of other orders never resolve the wait.
+#[tokio::test]
+async fn unrelated_order_events_do_not_resolve_the_probes_waits() {
+    let (s, r, l) = go(Mock { noise: true, ..Mock::default() }, trade_opts).await;
+    r.unwrap();
+    let amend: Vec<ProtoOaAmendOrderReq> = s.requests(P::ProtoOaAmendOrderReq);
+    let cancel: Vec<ProtoOaCancelOrderReq> = s.requests(P::ProtoOaCancelOrderReq);
+    assert_eq!((amend[0].order_id, cancel[0].order_id), (42, 42));
+    // The noise is still printed.
+    assert!(events(&l, "execution").iter().any(|e| e["orderId"] == 99));
+}
+
+// Item 4: one-sided spots.
+#[tokio::test]
+async fn one_sided_spots_still_price_the_trade_from_the_last_bid() {
+    let (s, r, _) = go(Mock { split_spots: true, ..Mock::default() }, trade_opts).await;
+    r.unwrap();
+    let new: Vec<ProtoOaNewOrderReq> = s.requests(P::ProtoOaNewOrderReq);
+    assert_eq!(new[0].limit_price, Some(0.99));
+}
+
+// Item 5: bounds, no panics.
+#[tokio::test]
+async fn out_of_range_values_are_refused_without_panicking() {
+    let (_, r, _) = go(Mock { digits: 40, ..Mock::default() }, |o| o.account = Some(1)).await;
+    assert!(matches!(r, Err(ProbeError::Refused(_))));
+    for mock in [Mock { min_volume: 0, ..Mock::default() }, Mock { bid: 0, split_spots: true, ..Mock::default() }, Mock { bid: 1, split_spots: true, ..Mock::default() }] {
+        let (s, r, _) = go(mock, trade_opts).await;
+        assert!(matches!(r, Err(ProbeError::Refused(_))), "{r:?}");
+        assert_eq!(s.count(P::ProtoOaNewOrderReq), 0);
+    }
+}
+
+// Item 7: each symbol's own digits.
+#[tokio::test]
+async fn deals_of_other_symbols_use_their_own_digits() {
+    let (s, r, l) = go(Mock::default(), |o| o.account = Some(1)).await;
+    r.unwrap();
+    let deals = events(&l, "deal");
+    assert_eq!((deals[0]["price"].as_str(), deals[1]["price"].as_str()), (Some("1.10000"), Some("1.500")));
+    let by_id: Vec<ProtoOaSymbolByIdReq> = s.requests(P::ProtoOaSymbolByIdReq);
+    assert_eq!(by_id.len(), 2, "one extra request for the distinct unknown symbol ids");
+}
+
+// Item 8: the connect is bounded by the timeout.
+#[tokio::test]
+async fn connect_is_bounded_by_the_timeout() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", l.local_addr().unwrap());
+    let _hold = tokio::spawn(async move {
+        let _c = l.accept().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let dir = scratch();
+    let o = Options { url, timeout: Duration::from_millis(300), ..Options::default() };
+    let t = std::time::Instant::now();
+    let e = run(&o, &creds(&dir), &mut Vec::new()).await.unwrap_err();
+    assert!(matches!(e, ProbeError::Connect(_)) && t.elapsed() < Duration::from_secs(5));
+}
+
+// Item 9: a rejected amend still cancels; an unknown amend does not.
+#[tokio::test]
+async fn rejected_amend_still_cancels_the_order() {
+    let (s, r, _) = go(Mock { reject_amend: true, ..Mock::default() }, trade_opts).await;
+    r.unwrap();
+    assert_eq!((s.count(P::ProtoOaAmendOrderReq), s.count(P::ProtoOaCancelOrderReq)), (1, 1));
+}
+
+#[tokio::test]
+async fn unknown_amend_stops_without_cancelling() {
+    let (s, r, _) = go(Mock { silent: vec![P::ProtoOaAmendOrderReq as u32], ..Mock::default() }, trade_opts).await;
+    assert_eq!(r.unwrap().unknown, 1);
+    assert_eq!((s.count(P::ProtoOaAmendOrderReq), s.count(P::ProtoOaCancelOrderReq)), (1, 0));
+}

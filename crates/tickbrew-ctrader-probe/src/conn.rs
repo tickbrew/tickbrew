@@ -1,6 +1,7 @@
 //! One WebSocket connection: `ProtoMessage` per binary message, heartbeat, `clientMsgId`
 //! correlation, JSON-line output and unknown-outcome reporting. Requests are never resent.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::time::Duration;
 
@@ -23,8 +24,15 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// What an incoming non-correlated message turned out to be.
 pub enum Seen {
     Execution(ProtoOaExecutionEvent),
-    OrderError,
+    OrderError(ProtoOaOrderErrorEvent),
     Other,
+}
+
+/// How the probe recognizes the events of its own order request.
+#[derive(Default, Clone, Copy)]
+pub struct Own<'a> {
+    pub client_order_id: Option<&'a str>,
+    pub order_id: Option<i64>,
 }
 
 /// Outcome of waiting for an execution event.
@@ -40,10 +48,13 @@ pub struct Conn<'a> {
     pub timeout: Duration,
     hb: Interval,
     next_id: u64,
-    /// Display digits for prices of the probed symbol (5 until the symbol is loaded).
-    pub digits: u32,
-    /// Latest `(bid, ask)` seen on spots.
-    pub quote: Option<(Decimal, Decimal)>,
+    /// Display digits per symbol id, used to format that symbol's prices.
+    pub digits: HashMap<i64, u32>,
+    /// The probed symbol; only its spots feed `bid` and `ask`.
+    pub symbol_id: Option<i64>,
+    /// Latest bid and ask of the probed symbol, tracked independently (spots may be one-sided).
+    pub bid: Option<Decimal>,
+    pub ask: Option<Decimal>,
     /// Requests whose outcome stayed unknown.
     pub unknown: usize,
 }
@@ -69,15 +80,20 @@ impl<'a> Conn<'a> {
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let _ = provider.install_default();
-        let (ws, _) = connect_async(url).await.map_err(|e| ProbeError::Connect(e.to_string()))?;
+        let (ws, _) = tokio::time::timeout(timeout, connect_async(url))
+            .await
+            .map_err(|_| ProbeError::Connect("timed out".into()))?
+            .map_err(|e| ProbeError::Connect(e.to_string()))?;
         Ok(Self {
             ws,
             out,
             timeout,
             hb: interval_at(Instant::now() + heartbeat, heartbeat),
             next_id: 1,
-            digits: 5,
-            quote: None,
+            digits: HashMap::new(),
+            symbol_id: None,
+            bid: None,
+            ask: None,
             unknown: 0,
         })
     }
@@ -115,14 +131,20 @@ impl<'a> Conn<'a> {
     pub fn on_message(&mut self, m: &ProtoMessage) -> Result<Seen, ProbeError> {
         use ProtoOaPayloadType as P;
         let t = m.payload_type;
+        let remote = |code: String, description: Option<String>| {
+            if is_token_error(&code) {
+                ProbeError::TokenInvalidated(code)
+            } else {
+                ProbeError::Remote { code, description: description.unwrap_or_default() }
+            }
+        };
+        if t == ProtoPayloadType::ErrorRes as u32 {
+            let e: ProtoErrorRes = payload(m)?;
+            return Err(remote(e.error_code, e.description));
+        }
         if t == P::ProtoOaErrorRes as u32 {
             let e: ProtoOaErrorRes = payload(m)?;
-            let description = e.description.unwrap_or_default();
-            return Err(if is_token_error(&e.error_code) {
-                ProbeError::TokenInvalidated(e.error_code)
-            } else {
-                ProbeError::Remote { code: e.error_code, description }
-            });
+            return Err(remote(e.error_code, e.description));
         }
         if t == P::ProtoOaAccountsTokenInvalidatedEvent as u32 {
             let e: ProtoOaAccountsTokenInvalidatedEvent = payload(m)?;
@@ -130,11 +152,15 @@ impl<'a> Conn<'a> {
         }
         if t == P::ProtoOaSpotEvent as u32 {
             let e: ProtoOaSpotEvent = payload(m)?;
-            let d = self.digits;
-            let px = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok()).and_then(|v| convert::price_from_e5(v, d));
+            let d = self.digits.get(&e.symbol_id).copied();
+            let px = |v: Option<u64>| {
+                let (v, d) = (i64::try_from(v?).ok()?, d?);
+                convert::price_from_e5(v, d)
+            };
             let (bid, ask) = (px(e.bid), px(e.ask));
-            if let (Some(b), Some(a)) = (bid.or(self.quote.map(|q| q.0)), ask.or(self.quote.map(|q| q.1))) {
-                self.quote = Some((b, a));
+            if self.symbol_id == Some(e.symbol_id) {
+                self.bid = bid.or(self.bid);
+                self.ask = ask.or(self.ask);
             }
             let ts = e.timestamp.and_then(convert::ms_to_ns);
             self.emit(json!({"event":"spot","symbolId":e.symbol_id,"bid":bid.map(|d| d.to_string()),
@@ -143,9 +169,9 @@ impl<'a> Conn<'a> {
         }
         if t == P::ProtoOaExecutionEvent as u32 {
             let e: ProtoOaExecutionEvent = payload(m)?;
-            let d = self.digits;
+            let d = e.order.as_ref().and_then(|o| self.digits.get(&o.trade_data.symbol_id).copied());
             let name = ProtoOaExecutionType::try_from(e.execution_type).map_or("UNKNOWN", |x| x.as_str_name());
-            let price = e.order.as_ref().and_then(|o| o.limit_price).and_then(|p| convert::price_from_f64(p, d));
+            let price = e.order.as_ref().and_then(|o| o.limit_price).and_then(|p| convert::price_from_f64(p, d?));
             self.emit(json!({"event":"execution","executionType":name,
                 "orderId":e.order.as_ref().map(|o| o.order_id),
                 "clientOrderId":e.order.as_ref().and_then(|o| o.client_order_id.clone()),
@@ -158,7 +184,7 @@ impl<'a> Conn<'a> {
             let e: ProtoOaOrderErrorEvent = payload(m)?;
             self.emit(json!({"event":"order_error","errorCode":e.error_code,"orderId":e.order_id,
                 "description":e.description}))?;
-            return Ok(Seen::OrderError);
+            return Ok(Seen::OrderError(e));
         }
         Ok(Seen::Other)
     }
@@ -177,12 +203,15 @@ impl<'a> Conn<'a> {
 
     /// Sends one request and waits for the response carrying its `clientMsgId`. On timeout the
     /// outcome is reported as `unknown` and `Ok(None)` is returned; the request is never resent.
-    pub async fn request<M: Message>(&mut self, name: &str, ptype: u32, msg: &M) -> Result<Option<ProtoMessage>, ProbeError> {
+    pub async fn request<M: Message>(&mut self, name: &str, ptype: u32, expect: u32, msg: &M) -> Result<Option<ProtoMessage>, ProbeError> {
         let id = self.send_request(ptype, msg).await?;
         let deadline = Instant::now() + self.timeout;
         while let Some(m) = self.recv(deadline).await? {
             if m.client_msg_id.as_deref() == Some(id.as_str()) {
                 self.on_message(&m)?;
+                if m.payload_type != expect {
+                    return Err(ProbeError::Protocol(format!("{name}: expected payload type {expect}, got {}", m.payload_type)));
+                }
                 return Ok(Some(m));
             }
             self.on_message(&m)?;
@@ -191,17 +220,33 @@ impl<'a> Conn<'a> {
         Ok(None)
     }
 
-    /// Sends an order request (no synchronous reply) and waits for the execution event `want`.
-    pub async fn order<M: Message>(&mut self, name: &str, ptype: u32, msg: &M, want: ProtoOaExecutionType) -> Result<Exec, ProbeError> {
+    /// Sends an order request (no synchronous reply) and waits for the execution event `want`
+    /// that belongs to this request (`own`, or the echoed `clientMsgId`). Other events are
+    /// emitted but never resolve the wait.
+    pub async fn order<M: Message>(&mut self, name: &str, ptype: u32, msg: &M, want: ProtoOaExecutionType, own: Own<'_>) -> Result<Exec, ProbeError> {
         let id = self.send_request(ptype, msg).await?;
         self.emit(json!({"event":"request","request":name,"clientMsgId":id}))?;
         let deadline = Instant::now() + self.timeout;
         while let Some(m) = self.recv(deadline).await? {
+            let echoed = m.client_msg_id.as_deref() == Some(id.as_str());
+            let mine = |oid: Option<i64>, cid: Option<&str>| {
+                echoed || (own.order_id.is_some() && oid == own.order_id) || (own.client_order_id.is_some() && cid == own.client_order_id)
+            };
             match self.on_message(&m)? {
-                Seen::Execution(e) if e.execution_type == want as i32 => return Ok(Exec::Got(e)),
-                Seen::Execution(e) if matches!(ProtoOaExecutionType::try_from(e.execution_type),
-                    Ok(ProtoOaExecutionType::OrderRejected | ProtoOaExecutionType::OrderCancelRejected | ProtoOaExecutionType::OrderExpired)) => return Ok(Exec::Failed),
-                Seen::OrderError => return Ok(Exec::Failed),
+                Seen::Execution(e) => {
+                    let o = e.order.as_ref();
+                    if !mine(o.map(|o| o.order_id), o.and_then(|o| o.client_order_id.as_deref())) {
+                        continue;
+                    }
+                    if e.execution_type == want as i32 {
+                        return Ok(Exec::Got(e));
+                    }
+                    if matches!(ProtoOaExecutionType::try_from(e.execution_type),
+                        Ok(ProtoOaExecutionType::OrderRejected | ProtoOaExecutionType::OrderCancelRejected | ProtoOaExecutionType::OrderExpired)) {
+                        return Ok(Exec::Failed);
+                    }
+                }
+                Seen::OrderError(e) if mine(e.order_id, None) => return Ok(Exec::Failed),
                 _ => {}
             }
         }

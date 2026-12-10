@@ -5,7 +5,7 @@ pub mod config;
 pub mod conn;
 pub mod flow;
 
-pub use flow::{Options, Summary, run};
+pub use flow::{Options, Summary, run, validate_url};
 
 /// Everything that can stop the probe. Messages never contain credentials.
 #[derive(Debug)]
@@ -18,6 +18,8 @@ pub enum ProbeError {
     Remote { code: String, description: String },
     Protocol(String),
     Refused(String),
+    /// `--url` is not the demo endpoint or a loopback test server.
+    BadUrl(String),
     Output(std::io::ErrorKind),
 }
 
@@ -34,6 +36,7 @@ impl std::fmt::Display for ProbeError {
             Self::Remote { code, description } => write!(f, "server error {code}: {description}"),
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::Refused(e) => write!(f, "refused: {e}"),
+            Self::BadUrl(u) => write!(f, "url not allowed: {u} (only wss://demo.ctraderapi.com[:port], ws://127.0.0.1:<port> or ws://[::1]:<port>)"),
             Self::Output(k) => write!(f, "cannot write output ({k})"),
         }
     }
@@ -48,8 +51,12 @@ impl From<config::ConfigError> for ProbeError {
 }
 
 impl ProbeError {
-    /// Process exit code: 3 for an invalidated token, 1 otherwise.
+    /// Process exit code: 2 for a refused URL, 3 for an invalidated token, 1 otherwise.
     pub fn exit_code(&self) -> i32 {
-        if matches!(self, Self::TokenInvalidated(_)) { 3 } else { 1 }
+        match self {
+            Self::BadUrl(_) => 2,
+            Self::TokenInvalidated(_) => 3,
+            _ => 1,
+        }
     }
 }

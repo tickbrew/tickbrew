@@ -67,7 +67,10 @@ impl std::error::Error for ConfigError {}
 
 /// Loads and validates the credentials file.
 pub fn load(path: &Path) -> Result<Credentials, ConfigError> {
-    let meta = std::fs::metadata(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
+    use std::io::Read;
+    // One handle for the mode check and the read, so the file cannot change in between.
+    let mut file = std::fs::File::open(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
+    let meta = file.metadata().map_err(|e| ConfigError::Unreadable(e.kind()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -77,7 +80,8 @@ pub fn load(path: &Path) -> Result<Credentials, ConfigError> {
         }
     }
     let _ = meta;
-    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|e| ConfigError::Unreadable(e.kind()))?;
     let creds: Credentials = toml::from_str(&text).map_err(|e| ConfigError::Invalid {
         line: e.span().map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1),
     })?;

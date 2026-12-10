@@ -59,3 +59,23 @@ fn binary_fails_cleanly_on_a_missing_config_and_prints_help() {
     let h = Command::new(bin).arg("--help").output().unwrap();
     assert!(h.status.success() && String::from_utf8_lossy(&h.stdout).contains("--trade"));
 }
+
+#[test]
+fn binary_never_prints_secrets_from_a_malformed_file() {
+    let d = scratch();
+    let p = write_config(&d, "demo", 0o600);
+    std::fs::write(&p, "environment = \"demo\"\nclient_id = \"FAKE-SECRET-ZX81\"\nclient_secret = FAKE-SECRET-ZX81 oops\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_ctrader-probe")).arg("--config").arg(&p).output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert!(!all.contains("ZX81") && !all.is_empty());
+}
+
+#[test]
+fn binary_refuses_a_live_url_with_exit_2_before_connecting() {
+    let d = scratch();
+    let p = write_config(&d, "demo", 0o600);
+    let o = Command::new(env!("CARGO_BIN_EXE_ctrader-probe")).args(["--url", "wss://live.ctraderapi.com:5036", "--config"]).arg(&p).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(o.stdout.is_empty() && String::from_utf8_lossy(&o.stderr).contains("url not allowed"));
+}
