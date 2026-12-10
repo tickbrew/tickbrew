@@ -67,7 +67,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 2 (authorization) | in progress | contract `70266d4` |
+| T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
 | T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
@@ -134,3 +134,8 @@ they run one after another; no parallel writers.
   not_found` then GREEN. Writer checks: gateway 7, e2e 13, cli 17, `cargo build --bin tickbrew` clean, fmt clean,
   typecheck ok, Vitest 52, Playwright mock 8. Orchestrator: diff inside surfaces; spot check `vitest
   tests/mock.test.ts` 5 passed; scratch patch removed.
+- **L9 (2026-12-10, T1 close):** commit `0dfc201`. Neon re-check of the three L7 findings: all resolved, no
+  regression, NO BLOCKERS. New minor (not corrected per the one-batch rule; folded into T2, which edits the same
+  test file): the parity test discards the unknown-tail GET status and does not assert the bare `WS` error code.
+  V1 (independent verifier for T1 and T2) runs after T2 closes. Next: T2, launched on `tickbrew-writer` (agy Claude
+  quota spent until about 2026-12-11 09:30).
