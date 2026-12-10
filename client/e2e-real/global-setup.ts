@@ -6,14 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { DIST_DIR, ENV, sawtooth, TICKBREW_BIN } from './env.ts';
-import { closedOrTimeout, completeLineAfter, killAndWait } from './setup-util.ts';
+import { closedOrTimeout, completeLineAfter, killAndWait, teardownGroups } from './setup-util.ts';
 
 interface Instance { child: ChildProcess; url: string; stderr: () => string }
 
 const LISTENING = 'tickbrew: listening on http://';
 
 function start(name: string, args: string[], spawned: ChildProcess[]): Promise<Instance> {
-  const child = spawn(TICKBREW_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(TICKBREW_BIN, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
   spawned.push(child);
   let err = '';
   child.stderr!.setEncoding('utf8');
@@ -36,7 +36,7 @@ function start(name: string, args: string[], spawned: ChildProcess[]): Promise<I
     // Kill, wait for the exit and the stderr drain (bounded), and only then build the message.
     const fail = (why: string) => {
       if (!commit()) return;
-      void killAndWait(child).then(() => reject(new Error(`${name}: ${why}\nstderr:\n${err}`)));
+      void killAndWait(child, 5_000, { group: true }).catch(() => undefined).then(() => reject(new Error(`${name}: ${why}\nstderr:\n${err}`)));
     };
     const onData = (chunk: string) => {
       buf += chunk;
@@ -55,15 +55,6 @@ function start(name: string, args: string[], spawned: ChildProcess[]): Promise<I
   });
 }
 
-function stop(i: Instance): Promise<void> {
-  return new Promise((resolve) => {
-    if (i.child.exitCode !== null || i.child.signalCode !== null) return resolve();
-    const kill = setTimeout(() => i.child.kill('SIGKILL'), 10_000);
-    i.child.once('exit', () => { clearTimeout(kill); resolve(); });
-    i.child.kill('SIGTERM');
-  });
-}
-
 export default async function globalSetup(): Promise<() => Promise<void>> {
   if (!fs.existsSync(TICKBREW_BIN)) {
     throw new Error(`release binary not found at ${TICKBREW_BIN}; run "cargo build --release -p tickbrew" first (set CARGO_TARGET_DIR if it lives elsewhere)`);
@@ -76,9 +67,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const started: Instance[] = [];
   const spawned: ChildProcess[] = []; // every child, including those whose start() rejected
   const teardown = async (): Promise<void> => {
-    await Promise.all(started.map(stop));
-    await Promise.all(spawned.map((c) => killAndWait(c)));
-    fs.rmSync(root, { recursive: true, force: true });
+    // every serve leads its own process group: signal the groups, and remove the root only after they exited
+    await teardownGroups(spawned, root);
   };
   try {
     const script = path.join(root, 'sawtooth.txt');
