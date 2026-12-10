@@ -1,0 +1,91 @@
+# Hardening v0
+
+Objective: close the walking-skeleton follow-ups consolidated in `walking-skeleton.md` L35 (except Windows) and add a
+minimal CI. Branch: `feat/hardening-v0` (from `ec286cc`). Delivery: `ask-on-risk`. Test runner: `cargo test` (Rust),
+Vitest and `npm run typecheck` (client), Playwright `npm run test:real` (local only).
+
+## Specs
+
+- **S1 — Scope.** "los pendientes consolidados en L35 (carrera del socket L23, parseo del CLI L31, enumeración 404 vs
+  403 L32, infraestructura de pruebas L35, Windows)". Maintainer chose "hardening-v0 (Recomendado)": every L35
+  item except Windows. Out of scope: Windows and macOS support (the server is Unix-only today; a separate feature),
+  and the agy harness item from L29 (the denied command is investigated if it recurs).
+- **S2 — No account enumeration (L32).** Today an unknown account id answers 404 before authorization while another
+  user's account answers 403, which lets a user enumerate account ids.
+  - Architect decision: under `/accounts/<id>`, authorization decides first for every id. A caller without the
+    required right gets the same 403 for an unknown account as for another user's account (same status, error code
+    and message shape). A 404 is returned only after authorization passed (for example, an unknown tail
+    under the caller's own account). The listing `/accounts` (read, filtered per caller) is unchanged.
+  - AC1: for `bob`, `read`, `watch` and `exec submit` on `/accounts/NOPE-999` and on `/accounts/SIM-001` give
+    byte-identical error bodies with status 403; the engine receives 0 commands.
+  - AC2: AC6a/b/c of the walking skeleton still hold (existing e2e and `test:real` stay green).
+- **S3 — Socket removal race (L23).** When `--engine-socket` points outside the runtime directory (for example into
+  another serve's runtime dir), the runtime-dir lock does not cover it, and shutdown can remove a socket this serve
+  did not create.
+  - Requirement: a `tickbrew serve` never removes a socket file it did not create, at startup or at shutdown.
+  - AC3: a test runs two serves where the second points `--engine-socket` at the first's socket path; the second
+    refuses or exits without removing it, and the first's engine socket still accepts connections afterwards.
+- **S4 — CLI parsing and portability (L31).**
+  - `parse_server` rejects malformed hosts (`[bad]`, control characters) and a `+`-prefixed port, so `read`,
+    `watch` and `exec` all exit 2 (usage) for the same bad `--server`/`TICKBREW_SERVER`, where `read`/`exec` exit 4
+    today.
+  - A non-UTF-8 `TICKBREW_TOKEN` is a usage error (exit 2) with a message, not treated as empty.
+  - `tickbrew serve --help` ends quietly on a closed stdout (`| head -0`), like the other subcommands, instead of
+    panicking through `println!`.
+  - Tests that read `/proc` (restart probe, older e2e helpers) are gated to Linux; the non-UTF-8 `--token-file` test
+    is gated to the platforms where it can build such a path.
+  - AC4: one test per rule above; the existing CLI suite stays green.
+- **S5 — Test infrastructure (L35).** In `client/e2e-real/global-setup.ts` (and helpers):
+  - the `listening on` line is detected even when split across stdout chunks;
+  - on startup failure, the setup waits for `stderr` to drain before reporting, and awaits a timed-out child's exit
+    before removing the scratch root;
+  - a `runCli` spawn error is surfaced by `cliExit` instead of hanging until the timeout.
+  - AC5: `npm run test:real` passes 3 runs in a row and leaves no `tbr-*` scratch directory and no `tickbrew`
+    process; `npm run typecheck` passes.
+- **S6 — Minimal CI.** Maintainer chose "Sí, incluir CI mínimo (Recomendado)": a GitHub Actions workflow that runs
+  `cargo test`, Vitest and typecheck on every pull request (Linux). `test:real` (Playwright) stays local.
+  - Architect decisions: one workflow under `.github/workflows/`, triggered on `pull_request` and pushes to `main`;
+    read-only `permissions: contents: read`; third-party actions pinned by commit SHA; a Rust build cache to bound
+    Actions minutes on the private repository; `CARGO_BUILD_JOBS` left to the runner default there.
+  - AC6: the workflow runs green on the pull request that carries it, and a deliberately failing check (run once,
+    not committed) turns it red. Pushing the branch is the maintainer's decision.
+- **S7 — Role chain.** Same as `walking-skeleton.md` S11 and `CLAUDE.md`: Opus orchestrates and writes only
+  orchestration artifacts; code, tests and the workflow file go to `tools/agy/write.sh` first and `tickbrew-writer`
+  as fallback; agy Hydrogen scouts; agy Neon reviews before closing substantial tasks; a Claude Code Sonnet
+  sub-agent verifies units that name a high-risk item.
+
+## Tasks
+
+Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60); over the ~400-line slice, so
+`ask-on-risk` asks for a chain strategy when publishing.
+
+| ID | Specs | Route | Risk | Status | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| T1 | S2 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 2 (authorization) | open | |
+| T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
+| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | |
+| T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
+| T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
+| V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | open | |
+
+Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
+they run one after another; no parallel writers.
+
+## Log
+
+- **L1 (2026-12-10, request, verbatim):** "Retoma TickBrew. Lee CLAUDE.md, VISION.md, el documento
+  odd/tasks/walking-skeleton.md (cerrado, log L1–L36) y el contexto de Engram (proyecto tickbrew). El walking
+  skeleton está completo y publicado como 6 PRs en cadena en tickbrew/tickbrew (#1–#6, solo merge commits). Revisa en
+  qué estado están los PRs y propón la siguiente feature: los pendientes consolidados en L35 (carrera del socket L23,
+  parseo del CLI L31, enumeración 404 vs 403 L32, infraestructura de pruebas L35, Windows) o el siguiente hito de
+  VISION.md. Pídeme autorización antes de abrir el nuevo documento de feature."
+- **L2 (2026-12-10, PR state):** #1-#6 open, not merged, all `MERGEABLE`/`CLEAN`, no reviews, no comments, no
+  checks (the repository had no CI). `feat/walking-skeleton` = `origin/ws/06-demo` = `ec286cc`. This branch starts
+  at `ec286cc`; merging #1-#6 in order with merge commits keeps it valid.
+- **L3 (2026-12-10, authorization, verbatim choices):** feature: "hardening-v0 (Recomendado)"; CI: "Sí, incluir CI
+  mínimo (Recomendado)". Located (orchestrator, bounded greps): `Accounts::requirement` calls `self.parse(sub)?`
+  before choosing a requirement (`crates/tickbrew-gateway/src/accounts.rs:219`); shutdown removal in
+  `crates/tickbrew/src/serve.rs:316`; stale-socket removal in `crates/tickbrew-engine/src/server.rs:142`;
+  `parse_server` in `crates/tickbrew/src/client/mod.rs:177`; `TICKBREW_TOKEN` read with `unwrap_or_default` at
+  `crates/tickbrew/src/client/mod.rs:249`; ungated `/proc` reads in `crates/tickbrew/tests/e2e.rs` and
+  `tests/common/mod.rs`. Next: T1.
