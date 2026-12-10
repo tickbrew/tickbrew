@@ -57,7 +57,7 @@ Forecast: T1 ~60 authored changed lines, T2 ~250 (document). Under the ~400-line
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | done | `9ab4e33`, `dfc021f` (L10, L12) |
-| T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | written, Neon pending | L11 |
+| T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | done | `12f89cf`, `ff29a13`, closing commit (L11, L12, L14) |
 
 Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's document. No parallel writers.
 
@@ -194,3 +194,8 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   conservemos las de legacy para nuestro actual proyecto, todo open-source..." → branch `chore/license-readme`
   (`ac2c530`): AGPL-3.0-only code and docs, CC BY-SA 4.0 logo, README. Org profile repository prepared locally
   (`../tickbrew-dotgithub`, noreply author), not yet on GitHub.
+- **L14 (2026-12-10, T2 closed):** Neon pass 2 (`neon-t2-r2.md`): all ten prior findings fixed, NO BLOCKERS; the
+  residual minor (scout-only retry, backoff and keyed quotas not marked) fixed in the closing commit, which also adds
+  the registration guide the maintainer shared (https://help.ctrader.com/open-api/api-application/): "submitted"
+  until Spotware answers by email, redirect URIs added after approval, default redirect only for the Playground.
+  AC3 remaining: the prototype decision window.

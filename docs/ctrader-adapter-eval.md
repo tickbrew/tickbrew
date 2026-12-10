@@ -51,7 +51,10 @@ Consequence for the adapter: `nautilus-network`'s `SocketClient` frames messages
   ([Getting started](https://help.ctrader.com/open-api/)). This answers L4: one application serves both Fusion
   Markets and FP Markets accounts. Spotware reviews each application before it can be used ("After receiving
   approval from Spotware…", [Create your application](https://help.ctrader.com/open-api/creating-new-app/)); the
-  review time is **unverified**.
+  review time is **unverified**. A new application is "submitted" until Spotware reviews it and answers by email,
+  approving it or asking for details; a detailed description speeds the review. Redirect URIs are added after the
+  approval and can change at any time; the default one works only in the Playground
+  ([Register a new application](https://help.ctrader.com/open-api/api-application/)).
 - **OAuth 2.0.** The user grants access at
   `https://id.ctrader.com/my/settings/openapi/grantingaccess/?client_id=…&redirect_uri=…&scope=…`, scope
   `accounts` (read only) or `trading`. The authorization code lives one minute and is exchanged at
@@ -163,8 +166,9 @@ From the scout, spot-checked at the lines noted:
   example (scout, `nt:nautilus-sandbox/src/execution.rs:786`). NautilusTrader does publish venue adapter crates at
   0.69.0, for example `nautilus-okx` and `nautilus-bybit` (crates.io, 2026-12-10); whether they implement these
   traits in pure Rust is **unverified**. Read one of them before writing the adapter.
-- `nautilus-network` provides the WebSocket client, retry and backoff, and a GCRA `RateLimiter`
-  (`nt:nautilus-network/src/ratelimiter/mod.rs:155`; per-second quotas per the scout).
+- `nautilus-network` provides the WebSocket client and a GCRA `RateLimiter`
+  (`nt:nautilus-network/src/ratelimiter/mod.rs:155`); retry and backoff helpers and keyed per-second quotas come
+  from the scout and are **unverified** in source.
 
 How it plugs into TickBrew: `crates/tickbrew-engine/src/node.rs` builds a `LiveNode` in `Environment::Sandbox`
 with simulated execution clients (`:325-337`, `OmsType::Netting`, `AccountType::Cash` at `:160-161`). A cTrader
@@ -183,7 +187,7 @@ join the `Environment::Sandbox` node next to the simulated ones or needs an `Env
 - **Limits:** 50 requests per second per connection for non-historical requests, 5 per second for historical
   ones ([Getting started](https://help.ctrader.com/open-api/)). Spotware suggests polling unrealized PnL every
   two to three seconds at most ([Calculate profit and loss](https://help.ctrader.com/open-api/profit-loss-calculation/)).
-  Both fit a `nautilus-network` GCRA limiter with two keys.
+  Both fit a GCRA limiter with one quota per request class (keyed quotas in `nautilus-network`: **unverified**).
 - **Crates** (crates.io API, 2026-12-10):
 
 | Crate | Version | License | Assessment |
