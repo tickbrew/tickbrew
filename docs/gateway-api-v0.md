@@ -15,9 +15,10 @@ what the engine reported.
   arguments (for example `--script`, `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine`
   connects to an engine started elsewhere.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
-- `tickbrew serve` holds an exclusive advisory lock (`flock`) on `<runtime-dir>/serve.lock` for its whole life. A
-  second `serve` on the same runtime directory exits immediately with a nonzero code before touching the socket or
-  spawning an engine. The lock file is never removed; the socket is removed only while the lock is held.
+- A `tickbrew serve` that spawns the engine holds an exclusive advisory lock (`flock`) on
+  `<runtime-dir>/serve.lock` for its whole life. A second spawning `serve` on the same runtime directory exits
+  immediately with a nonzero code before touching the socket or spawning an engine. The lock file is never removed;
+  the socket is removed only while the lock is held. A `serve` started with `--no-spawn-engine` takes no lock.
 - The client only knows `server_url` and a token.
 
 ## Authentication

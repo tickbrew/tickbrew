@@ -156,7 +156,13 @@ fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
         .mode(0o600)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+    let locked = loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Err(rustix::io::Errno::INTR) => continue,
+            other => break other,
+        }
+    };
+    match locked {
         Ok(()) => Ok(file),
         Err(rustix::io::Errno::WOULDBLOCK) => bail!(
             "another tickbrew serve is already running on runtime directory {}",
@@ -229,8 +235,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
         None => default_runtime_dir()?,
     };
     private_dir(&runtime_dir)?;
-    // Held until `run` returns, so the socket is only ever removed by the serve that owns the directory.
-    let _lock = lock_runtime_dir(&runtime_dir)?;
+    // Held until `run` returns, so the socket is only ever removed by the serve that owns the directory. A
+    // serve that spawns no engine owns nothing in the directory and takes no lock.
+    let _lock = if options.spawn_engine {
+        Some(lock_runtime_dir(&runtime_dir)?)
+    } else {
+        None
+    };
     let socket = options
         .engine_socket
         .clone()

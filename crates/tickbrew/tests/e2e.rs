@@ -1273,3 +1273,29 @@ fn second_serve_on_the_same_runtime_dir_fails_fast_and_the_lock_is_released_on_e
     let _ = again.wait();
     assert!(line.contains("listening on"), "{line}");
 }
+
+#[test]
+fn serve_without_an_engine_to_spawn_does_not_take_the_runtime_dir_lock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let first = Server::real(None);
+    let runtime = first.dir.path().join("rt");
+    let own_socket = runtime.join("engine.sock");
+    // The real engine takes one client, so the second serve talks to a stub engine of its own.
+    let stub_dir = tempfile::tempdir().unwrap();
+    let stub_socket = stub_dir.path().join("stub.sock");
+    let (_listener, _stubs) = Stub::start(&stub_socket);
+    let extra: Vec<String> = [
+        "--runtime-dir",
+        runtime.to_str().unwrap(),
+        "--no-spawn-engine",
+        "--engine-socket",
+        stub_socket.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .collect();
+    let second = Server::start(&extra);
+    assert_eq!(second.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert!(own_socket.exists(), "the first serve's socket is untouched");
+    assert_eq!(first.get("/v0/whoami", Some("dev-alice")).0, 200);
+}

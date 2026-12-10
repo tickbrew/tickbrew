@@ -302,3 +302,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `serve` spawns the engine. (minor, accepted) retry `flock` on `EINTR`. (minor, deferred) socket removal race when
   `--engine-socket` points outside the runtime dir into another serve's directory. Pre-existing: `gone()` in e2e
   reads `/proc` (Linux-only).
+- **L24 (2026-12-09, H1 correction):** `tools/agy/write.sh` failed over as designed (exit 3, no files touched):
+  "5-hour third-party usage limit reached ... Resets in 4h50m40s" (429). Fallback `tickbrew-writer` fixed the
+  three accepted L23 findings: rustix `std` feature (RED: E0277/E0599 on `cargo check --bin`), lock only when
+  spawning the engine (RED: "serve never reported its address"), `flock` retried on `EINTR` (no deterministic test).
+  Deviation accepted: the new test's second serve talks to a stub engine because the real engine accepts one client.
+  Orchestrator spot check: `cargo build -p tickbrew` ok, e2e 9 passed, fmt clean, no stray processes.
