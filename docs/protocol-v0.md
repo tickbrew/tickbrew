@@ -118,5 +118,11 @@ tickbrew-engine --socket <path> [--seed <u64>] [--interval-ms <ms>] [--script <f
 ## Guarantees and non-goals in v0
 
 - No persistence: restarting the engine loses orders; nothing is reconciled or resent.
-- Idempotency holds for the lifetime of one engine process.
+- Idempotency holds for the lifetime of one engine process. `command_id` is compared case-insensitively (UUID hex).
+- A command gets exactly one of `command_received` or `error`. `command_received` is sent from the node thread only
+  after NautilusTrader accepted the order into its cache, so it precedes that order's first `order_event`.
+- A duplicate is answered by the connection handler and may arrive before the original's `command_received`.
+- Known limitation: a duplicate that arrives while the original is still being handed to NautilusTrader is answered
+  `duplicate: true`; if the original then fails, that duplicate answer was premature. No input is known to reach
+  that failure path in v0; revisit when the Gateway adds its own command tracking (T2).
 - Order events for one order keep NautilusTrader's order; no ordering across orders is promised.
