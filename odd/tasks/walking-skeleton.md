@@ -33,7 +33,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   - Sharing live execution is a `read` grant on `/accounts/<id>`; the full `stream` module comes later.
   - Assumption (architect): `execute` grants on accounts are modelled but not enabled in the skeleton.
   - Dev users: `alice` owns `SIM-001`, `bob` owns `SIM-002`, static dev tokens.
-  - AC6a: `bob` without a grant gets 403 on `watch` and `exec` over `/accounts/SIM-001`; the engine receives 0
+  - AC6a: `bob` without a grant gets 403 on `watch` and `exec` over `/accounts/SIM-001` (watch: its only watchable
+    path `/accounts/SIM-001/orders`, L32); the engine receives 0
     commands. AC6b: after `alice` grants `bob` `read`, `bob` sees `alice`'s order events live and `exec submit`
     stays 403. AC6c: after `alice` revokes, `bob`'s `watch` closes with `grant_revoked` within 1 s. No token: 401.
 - **S5 — Namespace modularity.** "el nucleo, worker, gateway, etc.. debe ser diseñado de tal suerte que admita modulos
@@ -91,7 +92,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
 | T4 | S8 | `tickbrew-writer` (agy write.sh failed, L24/L29); Neon review | done | `0ac9f51`, probes `cced11e`, fix `228db7c`; cli 17, e2e 12; Neon re-check NO BLOCKERS (L31) |
-| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | in progress | build measured (L31) |
+| T5 | S1, S9, S10 | agy Sonnet writer (L32), `tickbrew-writer` for the fix (L34); orchestrator ran the demo and measurements; Neon review | done | `66790ca`, fix `87214a6`, measurements `06d5dc0`, `700718c`; test:real 5, Vitest 51; Neon re-check NO BLOCKERS (L35) |
 
 ## Log
 
@@ -372,3 +373,61 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `systemd-run --user --scope`: 217 s, cgroup `memory.peak` 2,202,370,048 B (2.05 GiB), `memory.swap.peak` 21 MiB;
   binary 29.9 MB. Machine state: 1.7 GiB available before the build, other desktop apps running (a ChatGPT app
   ~770 MB RSS), 5.5 GiB of a 16 GiB swap file already used.
+- **L32 (2026-12-10, T5 evidence):** `tools/agy/write.sh` worked this time (after `6b8d7fd`: backticks in the
+  preamble had been run by bash in the first attempt, which never reached agy). Writer (agy Claude Sonnet) delivered
+  `scripts/demo.sh`, `client/playwright.real.config.ts` (two `tickbrew serve` instances, normal with a sawtooth
+  quote script and fault `exit-after-receive`, each with a `mkdtemp` runtime dir and command log), `client/e2e-real/`
+  (AC3 with WebSocket frame gating so each state is visible, AC4 via an API submit at 99.755, AC5, AC6a/b/c, AC7 CLI
+  child process) and `test:real`; 3 runs 5/5. Writer finding: `watch` on the bare `/accounts/SIM-001` is 404
+  "only /orders can be watched" for every user; the orchestrator checked that `requirement()` is a pure policy query
+  (no module operation runs before authorization), so the invariant holds and AC6a's wording was clarified. Related
+  pre-existing follow-up: an unknown account answers 404 before authorization while another user's account answers
+  403, which lets a user enumerate account ids. Orchestrator: `chmod +x scripts/demo.sh`, `bash -n` ok; live demo:
+  one command, client HTML and `/v0/whoami` (alice) served, a right-click Buy limit 1 @ 100.25 went forwarded →
+  submitted → accepted → filled at 100.25 in the browser, stop left no process. `npm run typecheck` ok, `npm run
+  test:real` 5 passed (11.1 s). Finding for the correction batch: every `test:real` run leaves a
+  `/tmp/tickbrew-real-*` directory (removed by the orchestrator). S9 runtime measurements in
+  `docs/measurements-v0.md`: Gateway 3.3 → 4.1 MB PSS, engine 18.4 → 18.9 MB PSS, Chromium tree 431 MB PSS.
+- **L33 (2026-12-10, T5 Neon review):** first run cancelled (a denied command; `review.sh` now lists the commands
+  the reviewer may run, `9334029`). Rerun: no blockers; 6 major, 4 minor. (major, orchestrator's) the Chromium
+  breakdown summed above its tree total (two passes) and lacked the idle sample and the page renderer: re-measured in
+  one pass per column (about:blank 500.8 MiB, client idle 549.4 MiB, after an order 541.0 MiB; page renderer ~86-89
+  MiB), `700718c`. Accepted for one correction batch: scratch dir leak and reuse of `TICKBREW_REAL_DIR`; fixed ports;
+  `openApp` returning before the new user's accounts load (root cause: pre-existing `App.connect()` keeps the
+  previous user's state while loading; fixed in the client with a test); submits before the orders `snapshot`;
+  missing cleanup on failure and an unbounded wait on the CLI; AC6b marker matched by price only; `demo.sh` ignores
+  `CARGO_TARGET_DIR` and prints the wrong CLI server for a custom listen; cwd-relative paths and long socket paths;
+  swallowed WebSocket and spawn errors. Out of scope: Windows quoting and `.exe` (the server is Unix-only today).
+- **L34 (2026-12-10, T5 correction):** `tools/agy/write.sh` stopped at once with 429 "Third-party quota reached
+  ... Resets in 26h32m" (the agy Claude weekly quota), no file touched; fallback `tickbrew-writer` fixed all nine
+  items: `globalSetup` spawns both serves without a shell on `127.0.0.1:0`, passes URLs via env, and its teardown
+  stops them and removes the `tbr-*` scratch root (nothing created at import or by `--list`); `App.connect()`
+  clears the account list and shows `connecting` while loading (RED Vitest `app-connect.test.ts`: "expected
+  'connected' not to be 'connected'"); `ordersReady` waits for the orders snapshot before submits; a `Scope` with
+  try/finally cleans contexts, CLI children and bob's grant; `cliExit` bounded at 5 s; markers and lines matched by
+  `command_id`; `demo.sh` honours `CARGO_TARGET_DIR` and prints `TICKBREW_SERVER`; paths from `import.meta.dirname`;
+  WebSocket and spawn errors surface. Orchestrator spot check: `bash -n` ok, typecheck ok, Vitest 51 passed,
+  `test:real` 5 passed, no scratch dir and no `tickbrew` process left.
+- **L35 (2026-12-10, T5 close; walking skeleton complete):** commit `87214a6`. Neon re-check: all nine L33 findings
+  resolved, NO BLOCKERS. New minor findings (follow-ups): `global-setup.ts` may match a `listening on` line split
+  across stdout chunks; startup-failure races (`exit` before `stderr` drains; a timed-out child not awaited before
+  removing the scratch root); a `runCli` spawn error is not surfaced by `cliExit`.
+  Consolidated follow-ups for the next feature: (L23) socket-removal race with an `--engine-socket` in another
+  serve's runtime dir; (L31) `parse_server` accepts malformed hosts and `+`-prefixed ports, ungated `/proc` probes,
+  non-portable non-UTF-8 token-file test, `serve --help` `println!`, non-UTF-8 `TICKBREW_TOKEN` treated as empty;
+  (L32) account-id enumeration through 404 vs 403 before authorization; (L35) the three test-infrastructure items
+  above; Windows support (server is Unix-only); agy harness: the denied command in L29 was never identified.
+  Acceptance: AC1 (live demo, `scripts/demo.sh`), AC2 (one gesture, one command), AC3-AC7 and AC9 (`npm run
+  test:real`, Rust e2e and CLI suites), AC8 (`docs/measurements-v0.md`). Push and pull request remain the
+  maintainer's decision; the branch exceeds the ~400-line slice, so the `ask-on-risk` strategy asks for a chain
+  strategy when publishing.
+- **L36 (2026-12-10, publication):** maintainer chose "Tramos del historial por tarea" and "Stacked a main", and,
+  verbatim: "Antes de subir, hay que reorganizar github remote, tickbrew/tickbrew debe volverse
+  tickbrew/tickbrew-legacy y nuestro nuevo desarrollo debe convertirse en tickbrew/tickbrew"; "Privado"; "Sí,
+  archivarlo". Done: the old repository was renamed to `tickbrew/tickbrew-legacy` and archived (local
+  `../tickbrew-legacy` origin updated); a new private `tickbrew/tickbrew` holds `main` (`060e549`) and six stacked
+  pull requests, each ending at the commit that closes its task: #1 `ws/01-harness` (`38dd0a7`, T0), #2
+  `ws/02-engine` (`46c68f8`, T1), #3 `ws/03-gateway-client` (`a159c3a`, T2+T3), #4 `ws/04-hardening` (`1f409e1`,
+  H1), #5 `ws/05-cli` (`fdbf1ba`, T4), #6 `ws/06-demo` (T5 and this entry). Over-budget slices (#2, #3, #5, #6)
+  carry their rationale in the body; no labels were created. Merge in order with merge commits so the cited hashes
+  survive; merging is the maintainer's decision.
