@@ -71,7 +71,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
 | T4 | S5 | `tickbrew-writer` (agy quota spent, L24); Neon review | item 6 (test infrastructure) | done | `ae84849`, fix `95a6a0a`; Vitest 63, `test:real` 3x 5/5; Neon re-check NO BLOCKERS (L28) |
-| T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
+| T5 | S6 | `tickbrew-writer` (agy quota spent, L24); Neon review; proof is the workflow run | item 5 (CI) | ready, AC6 pending push | `11f084a`, fix `850f9fa`; Neon re-check NO BLOCKERS (L32) |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
 Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
@@ -312,3 +312,10 @@ they run one after another; no parallel writers.
   checkouts, `rustup` 1.100.0, `group: ci-${{ github.ref }}` with cancel only for pull requests, `npm ci
   --ignore-scripts`, Node `22.23.4`). Only `node_modules/fsevents` has `hasInstallScript` in the lock file, so
   `--ignore-scripts` changes nothing on Linux. YAML parses. Orchestrator: diff inside the surface.
+- **L32 (2026-12-10, T5 Neon re-check):** commit `850f9fa`. All five L30 findings resolved, no regression, NO
+  BLOCKERS. AC6 needs a push. Delivery (`ask-on-risk`): actual authored lines from `ec286cc`, `odd/` excluded,
+  are about 1,460 (forecast 540; tests dominate), so a chain is due. Proposal: stacked chain by task on top of
+  `ws/06-demo` (#6), no history rewrite, each branch at an existing commit: `hv/01-authz` (`dca0e61`..`0334984`,
+  ~190), `hv/02-socket` (..`e10614d`, ~490), `hv/03-cli` (..`22c2c6a`, ~430), `hv/04-e2e-real` (..`206f4ca`, ~290),
+  `hv/05-ci` (..T5 close, ~60). The CI runs on the last PR, whose merge ref is the whole feature tip; AC6's red run
+  uses a throwaway draft PR on top of `hv/05-ci`, closed and deleted afterwards.
