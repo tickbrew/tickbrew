@@ -320,3 +320,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   Verifier probes to add as regression tests (handed to the T4 writer, committed separately from T4):
   `grantee_is_forbidden_before_body_is_parsed_for_every_op` (S4), `engine_child_does_not_inherit_serve_lock` (S7),
   `serve_lock_survives_restart_after_sigkill` (S7).
+- **L26 (2026-12-09, T4 launch):** agy quota still spent, so T4 went straight to `tickbrew-writer`. Design
+  clarifications given to the writer (architect, within S8): a connection failure before the request is written
+  exits 4 (known not forwarded); exit 1 is a transport failure of `read`/`watch`; an exec response reporting the
+  order state `unknown` exits 5; a closed stdout pipe ends quietly with 0; `--token` and `https://` are usage errors;
+  `--timeout` default longer than the Gateway submit deadline; dependencies preferably already in `Cargo.lock`.
