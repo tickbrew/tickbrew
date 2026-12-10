@@ -68,11 +68,11 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
-| T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
+| T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | (L13 minor moved to T2, L14) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
-| V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | open | |
+| V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
 Writer trigger: T1-T4 are small independent units with disjoint surfaces, but each is about 100 lines or less, so
 they run one after another; no parallel writers.
@@ -196,3 +196,8 @@ they run one after another; no parallel writers.
   and `cli_read_exec_watch_same_exit_for_unknown_and_foreign_account` (regression probes, green at once). Writer
   GREEN: e2e 21, cli 18, build and fmt clean. Orchestrator: diff inside surfaces (+150/-4), spot check of the two
   RED tests passed, no process left.
+- **L16 (2026-12-10, T2 and V1 close):** commit `9cbe7a5`. V1 recheck: the missing-directory case prints the
+  baseline text ("the engine exited during startup ... see engine.log", exit 1, `engine.log` created); no direct
+  regression (second serve refused with the lock message and A's socket still connects; normal stop removes its
+  socket; `--runtime-dir . --engine-socket serve` starts and stops cleanly); workspace untouched, no process left,
+  scratch removed by the orchestrator. T1, T2 and V1 done. Next: T3 (S4).
