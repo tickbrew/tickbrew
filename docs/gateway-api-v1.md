@@ -37,8 +37,10 @@ what the engine reported.
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
-  `tick_size`, `size_increment`, `quote_currency`). On a mismatch it logs both, closes the link and keeps the engine
-  unavailable (`503` `engine_unavailable` on `exec`) until an engine with a matching `hello` connects.
+  `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
+  decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
+  unavailable (`503` `engine_unavailable` on `exec`) until an engine with a matching `hello` connects
+  (it retries the socket every 500 ms). A link lost after a matching `hello` is not reconnected.
 
 ## Authentication
 
@@ -127,8 +129,8 @@ data about the other command, and is not forwarded.
 ```json
 {"command_id":"…","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"10",
  "price":"99.75","trigger_price":null,"state":"partially_filled","client_order_id":"O-20261209-000001",
- "venue_order_id":"SIM1-1","filled_quantity":"4","avg_px":"99.75",
- "fills":[{"price":"99.75","quantity":"4","trade_id":"SIM1-1-001","position_id":"SYN.SIM1-TICKBREW-001",
+ "venue_order_id":"SIM1-0-1","filled_quantity":"4","avg_px":"99.75",
+ "fills":[{"price":"99.75","quantity":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
            "ts_event":1765000000250000000}],
  "reason":null,"unknown_reason":null,"late":false,
  "commands":[<command>...],

@@ -38,8 +38,10 @@ translates NautilusTrader events and never invents them.
   Prices must be multiples of the instrument's `tick_size`; `quantity` must be a positive multiple of its
   `size_increment`. Any other combination is `error` `invalid_value`. All orders are GTC.
 - Accounts are TickBrew account ids. The engine maps each one to its own sandbox venue and NautilusTrader account,
-  because NautilusTrader 0.69 allows one simulated execution client per venue. Every account can open a short
-  position from flat.
+  because NautilusTrader 0.69 allows one simulated execution client per venue: account number `n` (from 1, in
+  configuration order) uses venue `SIM<n>` and NautilusTrader account `SIM<n>-001`. The TickBrew id appears only on
+  the wire. Every account can open a short position from flat.
+- Decimals have at most 9 decimal places and 30 significant digits; longer values are `invalid_value`.
 - Instruments are TickBrew symbols. The engine maps a symbol to one NautilusTrader instrument per venue.
 - An order is addressed by `order_command_id`: the `command_id` of the `submit_order` that created it.
 
@@ -101,8 +103,8 @@ One per NautilusTrader order event, in emission order for that order.
 ```json
 {"v":1,"type":"order_event","event":"partially_filled","status":"partially_filled",
  "command_id":"0b9c...","cause_command_id":null,"account":"SIM-001","symbol":"SYN",
- "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-1",
- "last_px":"99.75","last_qty":"4","trade_id":"SIM1-1-001","position_id":"SYN.SIM1-TICKBREW-001",
+ "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1",
+ "last_px":"99.75","last_qty":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
  "filled_qty":"4","leaves_qty":"6","avg_px":"99.75",
  "quantity":null,"price":null,"trigger_price":null,
  "reason":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}
@@ -199,7 +201,8 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
 - `--interval-ms`: generator step (default 250).
 - `--script <symbol>=<file>` (repeatable): instead of the random walk for that symbol, replay a scripted series, then
   hold the last value. One line per step: `<bid>` or `<bid> <size>`; ask = bid + one tick; `<size>` sets bid and
-  ask size (default `top_size`). Used by tests to cross a price at a known step and to force partial fills. An unknown
+  ask size (default `top_size`) and must be a positive multiple of the
+  instrument's `size_increment`. Used by tests to cross a price at a known step and to force partial fills. An unknown
   symbol is a usage error.
 - `--command-log <file>`: append one NDJSON line per received command before dispatch.
 - `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file.

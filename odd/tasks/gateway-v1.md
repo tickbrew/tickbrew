@@ -66,8 +66,8 @@ timestamps are integer nanoseconds. Authorization happens before dispatch.
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T0 | S2-S9 | inline (orchestrator: docs contract) | done | this commit |
-| T1 | S3 | tickbrew-writer (agy Claude quota 0%) | todo | |
+| T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
+| T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done, Neon pending | `bef95e5` (L5) |
 | T2 | S4, S5 | tickbrew-writer | todo | |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
@@ -91,3 +91,22 @@ orders; `filled` terminal. Contract today: `docs/protocol-v0.md`, `docs/gateway-
 
 **L3 (2026-12-10, user):** "v1 reemplaza a v0 (Recomendado)"; for an `unknown` order: "Cancel sí, modify no
 (Recomendado)". S2 and S7 updated.
+
+**L4 (2026-12-10):** T0 contract committed (b27fadd): `docs/protocol-v1.md` and `docs/gateway-api-v1.md` replace the
+v0 docs. Contract decisions: the engine's `status` is copied as the order state (the Gateway computes no transitions);
+cancel and modify are tracked as `<command>` objects (`forwarded`, `received`, `pending`, `applied`, `rejected`,
+`refused`, `superseded`, `unknown`); at most one cancel and one modify in flight per order, so `cause_command_id` is
+unambiguous; positions become `unknown` on link loss; a spawning serve writes `engine-config.json` without users or
+tokens. T1 launched on tickbrew-writer.
+
+**L5 (2026-12-10):** T1 committed as `bef95e5` (34 files, +1843/-516). Tests: proto 14, engine unit 12, engine protocol
+20, gateway unit 9, gateway hello_mismatch 2, cli 26, e2e 24; client typecheck and 64 vitest tests; Playwright mock
+e2e 8 and e2e-real 5 also pass. RED was observed only for the short-from-flat rule (the other tests came after the
+proto refactor broke compilation). Writer decisions accepted: instruments are NautilusTrader `Cfd` (Equity cannot take
+a configurable `size_increment`) and accounts stay `Cash` (a sell from flat is not denied; with `Margin` an
+unaffordable buy was accepted because margin_init is 0); NautilusTrader account id is `SIM<n>-001`; denial tests now
+use an unaffordable quantity because an off-tick price is `invalid_value`; hello compares sets and decimals by value;
+mismatch recovery retries every 500 ms. Contract clarified in the docs: account and venue mapping, `venue_order_id`
+example `SIM1-0-1`, decimal limit (9 places, 30 digits), scripted size must be a multiple of `size_increment`, hello
+compares only the listed fields. PRs #13-#16 are merged into `main`; `main` must be merged into this branch after
+T1's review.
