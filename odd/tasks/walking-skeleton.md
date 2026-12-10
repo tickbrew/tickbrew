@@ -70,7 +70,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | in progress: writer launched | contract `docs/gateway-api-v0.md` |
-| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | in progress: writer launched | contract `docs/gateway-api-v0.md` |
+| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
 | T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
 
@@ -198,4 +198,17 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   deviations accepted: extra `--runtime-dir` and `--engine-log` flags; `--dev-users` JSON format; no engine
   reconnect after link loss (v0 non-goal); malformed exec JSON gets 400 before authorization (no module call);
   engine child is orphaned if the Gateway is SIGKILLed (no parent-death signal yet). Worker scratch removed.
-- **Next:** independent verifier for T2 and Neon reviews of T2 and T3 (running); fix confirmed blockers once.
+- **L16 (2026-12-09, T3 close):** Neon review of `731c38e`: no blockers, 6 major (stale watch frames after close,
+  concurrent `connect()` race, in-flight submit leaking across account switch, lost late mark after a client-side
+  Unknown, `crypto.randomUUID` missing on non-secure origins, mock diverging from the contract), 5 minor. Its
+  finding on the mock exposed a real Gateway leak (see L17). One correction batch: `e81bc42`; orchestrator spot check
+  `tsc --noEmit` clean, Vitest 50 passed; writer: Playwright 8 passed. Neon re-check: NO BLOCKERS. Untested: the
+  server-URL switch reload; new tests were not shown to fail on the old code.
+- **L17 (2026-12-09, T2 review):** independent verifier (Sonnet) and Neon both found two blockers: (D1) the global
+  `command_id` map returned another account's order as a duplicate (reproduced: bob received alice's SIM-001 order);
+  (D2) order updates could reach a grantee after the revoke response (2 of 15 runs). Contract fixed first
+  (`78dd884`: cross-account `command_id` → 409 `conflict`). Majors: oversized submit recorded as forwarded; `serve`
+  could attach to an orphaned engine; engine orphaned after SIGKILL of `serve` (portable fix: engine exits on stdin
+  EOF). Verifier passes: AC3-AC6 behaviour, path tricks, 401 table, 0700/0600 runtime files. One correction batch
+  sent to the T2 writer with eight regression tests.
+- **Next:** T2 correction batch, tests, commit, Neon re-check of the blockers; then close T2.
