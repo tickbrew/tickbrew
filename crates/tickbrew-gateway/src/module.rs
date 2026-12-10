@@ -1,6 +1,9 @@
 //! The module contract: a namespace module sits behind a path prefix and never sees an unauthorized request.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
@@ -23,43 +26,37 @@ pub struct Caller {
     pub user: String,
 }
 
-/// One live event on a topic (for example `orders:SIM-001` or `quote:SYN`).
-#[derive(Debug)]
-pub struct Event {
-    pub topic: String,
-    pub value: Value,
-}
-
-/// Fan-out of live events to every open watch; each watch filters by its own topic.
-#[derive(Clone)]
+/// Fan-out of live events to open watches, one broadcast channel per topic (for example `orders:SIM-001` or
+/// `quote:SYN`) so that activity on one topic can never lag a watcher of another.
+#[derive(Clone, Default)]
 pub struct Hub {
-    tx: broadcast::Sender<Arc<Event>>,
-}
-
-impl Default for Hub {
-    fn default() -> Self {
-        Self {
-            tx: broadcast::channel(1024).0,
-        }
-    }
+    topics: Arc<Mutex<HashMap<String, broadcast::Sender<Arc<Value>>>>>,
 }
 
 impl Hub {
-    pub fn publish(&self, topic: String, value: Value) {
-        // No receivers is fine: nobody is watching.
-        let _ = self.tx.send(Arc::new(Event { topic, value }));
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, broadcast::Sender<Arc<Value>>>> {
+        self.topics.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
-        self.tx.subscribe()
+    /// Publishes to the watchers of `topic`; nobody watching is fine.
+    pub fn publish(&self, topic: &str, value: Value) {
+        if let Some(tx) = self.lock().get(topic) {
+            let _ = tx.send(Arc::new(value));
+        }
+    }
+
+    pub fn subscribe(&self, topic: &str) -> broadcast::Receiver<Arc<Value>> {
+        self.lock()
+            .entry(topic.to_owned())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe()
     }
 }
 
-/// What a watch starts with, and which topic it follows.
+/// What a watch starts with, and the live messages it follows.
 pub struct WatchSource {
     pub initial: Vec<Value>,
-    pub topic: String,
-    pub rx: broadcast::Receiver<Arc<Event>>,
+    pub rx: broadcast::Receiver<Arc<Value>>,
 }
 
 /// Reply of an `exec`.

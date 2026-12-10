@@ -43,6 +43,10 @@ impl ApiError {
         Self::new(StatusCode::BAD_REQUEST, "grant_not_supported", message)
     }
 
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "conflict", message)
+    }
+
     pub fn engine_unavailable(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::SERVICE_UNAVAILABLE,

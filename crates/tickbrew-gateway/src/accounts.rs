@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tickbrew_proto::{GatewayMessage, Side, is_positive_decimal, is_uuid};
+use tickbrew_proto::{GatewayMessage, Side, encode_gateway, is_positive_decimal, is_uuid};
 
 use crate::{
     access::{AccessControl, Requirement, Right},
@@ -163,25 +163,31 @@ impl Accounts {
             quantity: quantity.to_owned(),
             price: price.to_owned(),
         };
+        // Encode before recording anything: a command that cannot be written must not become `forwarded`.
+        let line = encode_gateway(&GatewayMessage::SubmitOrder {
+            command_id: new.command_id.clone(),
+            account: new.account.clone(),
+            symbol: new.symbol.clone(),
+            side: new.side.clone(),
+            order_type: new.order_type.clone(),
+            quantity: new.quantity.clone(),
+            price: new.price.clone(),
+        })
+        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
         match self.orders.submit(new.clone()) {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
                 body: json!({"order": order}),
             }),
+            Submitted::Conflict => Err(ApiError::conflict(
+                "command_id is already in use on another account",
+            )),
             Submitted::LinkDown => Err(ApiError::engine_unavailable(
                 "the engine link is down; the command was not forwarded",
             )),
             Submitted::New(order) => {
                 // One write, never repeated: a failed or lost write ends as `unknown`.
-                self.engine.send(&GatewayMessage::SubmitOrder {
-                    command_id: new.command_id.clone(),
-                    account: new.account,
-                    symbol: new.symbol,
-                    side: new.side,
-                    order_type: new.order_type,
-                    quantity: new.quantity,
-                    price: new.price,
-                });
+                self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let deadline = self.deadline;
                 let id = new.command_id;
@@ -228,13 +234,14 @@ impl Module for Accounts {
             (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, "orders") => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found("only /orders can be watched")),
-            (Op::Exec, "") => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
-                Some("grant" | "revoke") => Ok(Requirement::Owner),
-                _ => Err(ApiError::invalid("op must be \"grant\" or \"revoke\"")),
-            },
+            // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
+            // the path is rejected by `exec`, after authorization.
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
+                Some("grant" | "revoke") => Ok(Requirement::Owner),
                 Some("submit") => Ok(Requirement::Right(Right::Execute)),
-                _ => Err(ApiError::invalid("op must be \"submit\"")),
+                _ => Err(ApiError::invalid(
+                    "op must be \"grant\", \"revoke\" or \"submit\"",
+                )),
             },
         }
     }
@@ -273,19 +280,18 @@ impl Module for Accounts {
         let (orders, rx) = self.orders.snapshot_and_subscribe(&account.id);
         Ok(WatchSource {
             initial: vec![json!({"type": "snapshot", "orders": orders})],
-            topic: format!("orders:{}", account.id),
             rx,
         })
     }
 
     async fn exec(&self, _: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError> {
-        let (account, _) = self.parse(sub)?;
+        let (account, tail) = self.parse(sub)?;
         let account = account.ok_or_else(|| ApiError::not_found("not executable"))?;
-        match body.get("op").and_then(Value::as_str) {
-            Some("grant") => self.grant(account, &body),
-            Some("revoke") => self.revoke(account, &body),
-            Some("submit") => self.submit(account, &body),
-            _ => Err(ApiError::invalid("unknown op")),
+        match (body.get("op").and_then(Value::as_str), tail) {
+            (Some("grant"), "") => self.grant(account, &body),
+            (Some("revoke"), "") => self.revoke(account, &body),
+            (Some("submit"), "orders") => self.submit(account, &body),
+            _ => Err(ApiError::invalid("this op is not available on this path")),
         }
     }
 }

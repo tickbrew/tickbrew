@@ -57,12 +57,9 @@ pub struct EngineLink {
 }
 
 impl EngineLink {
-    /// Queues a command for the engine. Never retried.
-    pub fn send(&self, msg: &GatewayMessage) -> bool {
-        match encode_gateway(msg) {
-            Ok(line) => self.tx.send(line).is_ok(),
-            Err(_) => false,
-        }
+    /// Queues an already encoded command line for the engine. Never retried.
+    pub fn send_line(&self, line: String) -> bool {
+        self.tx.send(line).is_ok()
     }
 }
 

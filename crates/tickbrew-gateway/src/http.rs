@@ -47,7 +47,10 @@ pub fn router(gateway: Arc<Gateway>, static_dir: Option<PathBuf>) -> Router {
 fn bearer_from_authorization(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
 }
 
 fn bearer_from_subprotocol(headers: &HeaderMap) -> Option<&str> {
@@ -56,7 +59,7 @@ fn bearer_from_subprotocol(headers: &HeaderMap) -> Option<&str> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .find_map(|p| p.trim().strip_prefix("bearer."))
+        .find_map(|p| p.trim().strip_prefix("bearer.").filter(|t| !t.is_empty()))
 }
 
 impl Gateway {
@@ -137,6 +140,8 @@ async fn ns_get(
         None => Ok(Json(module.read(&caller, &sub).await?).into_response()),
         Some(ws) => {
             let source = module.watch(&caller, &sub).await?;
+            // Decide again after the snapshot was taken: a grant revoked meanwhile must not get it.
+            gw.access.authorize(&caller.user, &full, need)?;
             let session = Session {
                 gateway: gw,
                 caller,
@@ -162,6 +167,13 @@ async fn ns_post(
 ) -> Result<Response, ApiError> {
     let caller = gw.authenticate(&headers, &uri, false)?;
     let (module, sub, full) = gw.route(&path)?;
+    // A caller without any right on an owned resource is refused before its body is even looked at.
+    if gw.access.owner_of(&full).is_some() && gw.access.rights_of(&caller.user, &full).is_empty() {
+        return Err(ApiError::forbidden(format!(
+            "{} may not access {full}",
+            caller.user
+        )));
+    }
     let body: Value = serde_json::from_slice(&body)
         .ok()
         .filter(|v: &Value| v.get("op").is_some_and(Value::is_string))
@@ -184,27 +196,40 @@ struct Session {
 }
 
 impl Session {
+    /// `true` while the caller may still watch. Every frame is gated on this, so nothing is delivered after
+    /// the grant is gone, whatever the order in which the revocation and the event were announced.
+    fn allowed(&self) -> bool {
+        self.gateway
+            .access
+            .authorize(&self.caller.user, &self.path, self.need)
+            .is_ok()
+    }
+
+    async fn revoked(socket: &mut WebSocket) {
+        let _ = send_json(
+            socket,
+            &json!({"type": "closed", "reason": "grant_revoked"}),
+        )
+        .await;
+        close(socket, CLOSE_GRANT_REVOKED, "grant_revoked").await;
+    }
+
     async fn run(mut self, mut socket: WebSocket) {
+        if !self.allowed() {
+            return Self::revoked(&mut socket).await;
+        }
         for message in std::mem::take(&mut self.source.initial) {
+            if !self.allowed() {
+                return Self::revoked(&mut socket).await;
+            }
             if send_json(&mut socket, &message).await.is_err() {
                 return;
             }
         }
         loop {
+            // Revocations first: when both are ready, the close wins over the event.
             tokio::select! {
-                event = self.source.rx.recv() => match event {
-                    Ok(event) if event.topic == self.source.topic => {
-                        if send_json(&mut socket, &event.value).await.is_err() {
-                            return;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Lagged(_)) => {
-                        close(&mut socket, 1013, "lagged").await;
-                        return;
-                    }
-                    Err(RecvError::Closed) => return,
-                },
+                biased;
                 revoked = self.revocations.recv() => {
                     let relevant = match revoked {
                         Ok(r) => r.user == self.caller.user,
@@ -212,14 +237,25 @@ impl Session {
                         Err(RecvError::Closed) => return,
                     };
                     // Re-check instead of trusting the path: another grant may still allow the watch.
-                    if relevant
-                        && self.gateway.access.authorize(&self.caller.user, &self.path, self.need).is_err()
-                    {
-                        let _ = send_json(&mut socket, &json!({"type": "closed", "reason": "grant_revoked"})).await;
-                        close(&mut socket, CLOSE_GRANT_REVOKED, "grant_revoked").await;
-                        return;
+                    if relevant && !self.allowed() {
+                        return Self::revoked(&mut socket).await;
                     }
                 }
+                event = self.source.rx.recv() => match event {
+                    Ok(event) => {
+                        if !self.allowed() {
+                            return Self::revoked(&mut socket).await;
+                        }
+                        if send_json(&mut socket, &event).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        close(&mut socket, 1013, "lagged").await;
+                        return;
+                    }
+                    Err(RecvError::Closed) => return,
+                },
                 incoming = socket.recv() => match incoming {
                     None | Some(Err(_) | Ok(Message::Close(_))) => return,
                     Some(Ok(_)) => {}

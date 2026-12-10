@@ -48,7 +48,7 @@ impl Market {
         last.insert(symbol.clone(), quote.clone());
         // Published under the lock so a watch that subscribes and reads the last quote never misses one.
         self.hub
-            .publish(format!("quote:{symbol}"), with_type(&quote));
+            .publish(&format!("quote:{symbol}"), with_type(&quote));
     }
 
     fn symbol_of<'a>(&self, sub: &'a str) -> Result<&'a str, ApiError> {
@@ -94,13 +94,9 @@ impl Module for Market {
     async fn watch(&self, _: &Caller, sub: &str) -> Result<WatchSource, ApiError> {
         let symbol = self.symbol_of(sub)?;
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let rx = self.hub.subscribe();
+        let rx = self.hub.subscribe(&format!("quote:{symbol}"));
         let initial = last.get(symbol).map(with_type).into_iter().collect();
-        Ok(WatchSource {
-            initial,
-            topic: format!("quote:{symbol}"),
-            rx,
-        })
+        Ok(WatchSource { initial, rx })
     }
 
     async fn exec(&self, _: &Caller, _: &str, _: Value) -> Result<ExecReply, ApiError> {

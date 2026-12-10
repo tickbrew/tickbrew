@@ -120,6 +120,8 @@ pub enum Submitted {
     New(Box<Order>),
     /// The `command_id` (case-insensitive) was seen before; nothing is forwarded.
     Duplicate(Box<Order>),
+    /// The `command_id` is already used on a different account; nothing is returned or forwarded.
+    Conflict,
     /// The engine link is down; nothing was recorded.
     LinkDown,
 }
@@ -197,7 +199,7 @@ impl OrderBook {
 
     fn publish(&self, order: &Order) {
         self.hub
-            .publish(topic(&order.account), update_message(order));
+            .publish(&topic(&order.account), update_message(order));
     }
 
     pub fn set_link_up(&self) {
@@ -208,12 +210,18 @@ impl OrderBook {
         self.lock().link_up
     }
 
-    /// Records a new order as `forwarded`, or returns the existing one for a repeated `command_id`.
+    /// Records a new order as `forwarded`, returns the existing one for a repeated `command_id` on the same
+    /// account, or reports a conflict when another account already used it.
     pub fn submit(&self, new: NewOrder) -> Submitted {
         let mut inner = self.lock();
         let key = new.command_id.to_ascii_lowercase();
         if let Some(&idx) = inner.by_command.get(&key) {
-            return Submitted::Duplicate(Box::new(inner.orders[idx].clone()));
+            // Idempotency is per account: a foreign order is never returned, only refused.
+            return if inner.orders[idx].account == new.account {
+                Submitted::Duplicate(Box::new(inner.orders[idx].clone()))
+            } else {
+                Submitted::Conflict
+            };
         }
         if !inner.link_up {
             return Submitted::LinkDown;
@@ -262,10 +270,10 @@ impl OrderBook {
         account: &str,
     ) -> (
         Vec<Order>,
-        tokio::sync::broadcast::Receiver<std::sync::Arc<crate::module::Event>>,
+        tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
     ) {
         let inner = self.lock();
-        let rx = self.hub.subscribe();
+        let rx = self.hub.subscribe(&topic(account));
         let orders = inner
             .orders
             .iter()
@@ -430,6 +438,17 @@ mod tests {
         book.apply_engine(&event(OrderEventKind::Accepted, "aa"));
         let o = &book.orders_of("SIM-001")[0];
         assert_eq!((o.state, o.late), (State::Accepted, true));
+    }
+
+    #[test]
+    fn a_command_id_on_another_account_is_a_conflict_that_returns_nothing() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(matches!(book.submit(new_order("aa")), Submitted::New(_)));
+        let mut other = new_order("AA");
+        other.account = "SIM-002".into();
+        assert!(matches!(book.submit(other), Submitted::Conflict));
+        assert!(book.orders_of("SIM-002").is_empty());
     }
 
     #[test]

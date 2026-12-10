@@ -65,7 +65,35 @@ impl Config {
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let file: UsersFile =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let mut names = std::collections::HashSet::new();
+        let mut tokens = std::collections::HashSet::new();
+        for user in &file.users {
+            anyhow::ensure!(!user.name.is_empty(), "a user has an empty name");
+            anyhow::ensure!(
+                !user.token.is_empty(),
+                "user {} has an empty token",
+                user.name
+            );
+            anyhow::ensure!(
+                names.insert(&user.name),
+                "duplicate user name {}",
+                user.name
+            );
+            anyhow::ensure!(
+                tokens.insert(&user.token),
+                "duplicate token (user {})",
+                user.name
+            );
+        }
+        let mut ids = std::collections::HashSet::new();
         for account in &file.accounts {
+            anyhow::ensure!(!account.id.is_empty(), "an account has an empty id");
+            anyhow::ensure!(
+                ids.insert(&account.id),
+                "duplicate account id {}",
+                account.id
+            );
+
             anyhow::ensure!(
                 file.users.iter().any(|u| u.name == account.owner),
                 "account {} is owned by unknown user {}",
@@ -83,5 +111,33 @@ impl Config {
             })
             .collect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(text: &str) -> anyhow::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.json");
+        std::fs::write(&path, text).unwrap();
+        Config::dev(PathBuf::from("s")).load_users(&path)
+    }
+
+    #[test]
+    fn rejects_empty_and_duplicate_identities() {
+        let ok = r#"{"users":[{"name":"a","token":"t1"},{"name":"b","token":"t2"}],"accounts":[{"id":"X","owner":"a"}]}"#;
+        assert!(load(ok).is_ok());
+        for bad in [
+            r#"{"users":[{"name":"a","token":""}],"accounts":[]}"#,
+            r#"{"users":[{"name":"a","token":"t"},{"name":"b","token":"t"}],"accounts":[]}"#,
+            r#"{"users":[{"name":"a","token":"t"},{"name":"a","token":"u"}],"accounts":[]}"#,
+            r#"{"users":[{"name":"","token":"t"}],"accounts":[]}"#,
+            r#"{"users":[{"name":"a","token":"t"}],"accounts":[{"id":"X","owner":"a"},{"id":"X","owner":"a"}]}"#,
+            r#"{"users":[{"name":"a","token":"t"}],"accounts":[{"id":"","owner":"a"}]}"#,
+        ] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
     }
 }

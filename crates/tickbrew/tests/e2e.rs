@@ -186,13 +186,31 @@ fn http(
     token: Option<&str>,
     body: Option<&str>,
 ) -> (u16, Value) {
+    let auth = token.map(|t| ("Authorization", format!("Bearer {t}")));
+    http_with(
+        addr,
+        method,
+        path,
+        auth.as_ref().map(|(k, v)| (*k, v.as_str())).as_slice(),
+        body,
+    )
+}
+
+/// Like [`http`] with arbitrary request headers.
+fn http_with(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    if let Some(t) = token {
-        request += &format!("Authorization: Bearer {t}\r\n");
+    for (k, v) in headers {
+        request += &format!("{k}: {v}\r\n");
     }
     if let Some(b) = body {
         request += &format!(
@@ -228,11 +246,20 @@ struct Ws {
 
 impl Ws {
     fn open(addr: SocketAddr, path: &str, token: &str) -> Result<Self, tungstenite::Error> {
+        Self::open_with(addr, path, Some(&format!("tickbrew.v0, bearer.{token}")))
+    }
+
+    fn open_with(
+        addr: SocketAddr,
+        path: &str,
+        protocols: Option<&str>,
+    ) -> Result<Self, tungstenite::Error> {
         let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
-        request.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            format!("tickbrew.v0, bearer.{token}").parse().unwrap(),
-        );
+        if let Some(p) = protocols {
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", p.parse().unwrap());
+        }
         let (socket, response) = tungstenite::connect(request)?;
         assert_eq!(
             response.headers().get("Sec-WebSocket-Protocol").unwrap(),
@@ -787,4 +814,370 @@ fn unanswered_order_becomes_unknown_after_the_deadline_and_a_late_event_resolves
     });
     let order = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "refused");
     assert_eq!(order["reason"], "unknown_symbol: no such symbol");
+}
+
+fn http_status(r: &Result<Ws, tungstenite::Error>) -> Option<u16> {
+    match r {
+        Err(tungstenite::Error::Http(r)) => Some(r.status().as_u16()),
+        _ => None,
+    }
+}
+
+fn uuid(n: u32) -> String {
+    format!("0b9c3f2e-5d4a-4e1b-9c7a-{n:012x}")
+}
+
+#[test]
+fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let addr = server.addr;
+
+    // 401 table over HTTP.
+    let bearer = |t: &str| format!("Bearer {t}");
+    let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
+        ("/v0/ns/accounts", vec![]),
+        ("/v0/ns/accounts?token=dev-alice", vec![]),
+        (
+            "/v0/ns/accounts?token=dev-alice",
+            vec![("Authorization", bearer(alice))],
+        ),
+        (
+            "/v0/ns/accounts?x=1&token=",
+            vec![("Authorization", bearer(alice))],
+        ),
+        (
+            "/v0/ns/accounts",
+            vec![("Authorization", bearer("unknown"))],
+        ),
+        ("/v0/ns/accounts", vec![("Authorization", "Bearer ".into())]),
+        (
+            "/v0/ns/accounts",
+            vec![("Authorization", "Basic dev-alice".into())],
+        ),
+        // A `bearer.` subprotocol only authenticates a WebSocket upgrade, never a plain GET.
+        (
+            "/v0/ns/accounts",
+            vec![(
+                "Sec-WebSocket-Protocol",
+                "tickbrew.v0, bearer.dev-alice".into(),
+            )],
+        ),
+        (
+            "/v0/whoami",
+            vec![(
+                "Sec-WebSocket-Protocol",
+                "tickbrew.v0, bearer.dev-alice".into(),
+            )],
+        ),
+    ];
+    for (path, headers) in &cases {
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, body) = http_with(addr, "GET", path, &headers, None);
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (401, Some("unauthenticated")),
+            "{path} {headers:?}"
+        );
+    }
+    let (status, _) = http_with(
+        addr,
+        "POST",
+        "/v0/ns/accounts/SIM-001/orders",
+        &[],
+        Some("{\"op\":\"submit\"}"),
+    );
+    assert_eq!(status, 401);
+
+    // 401 table over WebSocket.
+    let watch = "/v0/ns/accounts/SIM-001/orders";
+    for (path, protocols) in [
+        (watch.to_owned(), None),
+        (watch.to_owned(), Some("tickbrew.v0")),
+        (watch.to_owned(), Some("tickbrew.v0, bearer.unknown")),
+        (watch.to_owned(), Some("tickbrew.v0, bearer.")),
+        (format!("{watch}?token=dev-alice"), Some("tickbrew.v0")),
+        (
+            format!("{watch}?token=dev-alice"),
+            Some("tickbrew.v0, bearer.dev-alice"),
+        ),
+    ] {
+        let r = Ws::open_with(addr, &path, protocols);
+        assert_eq!(http_status(&r), Some(401), "{path} {protocols:?}");
+    }
+
+    // D1: a command_id used on another account is a 409 that reveals nothing and is not forwarded.
+    let (status, _) = server.submit(alice, "SIM-001", ID_A, "99.75");
+    assert_eq!(status, 202);
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "accepted");
+    assert_eq!(lines_in(&log), 1);
+    for id in [ID_A.to_owned(), ID_A.to_uppercase()] {
+        let (status, body) = server.submit(bob, "SIM-002", &id, "88.25");
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (409, Some("conflict")),
+            "{id}"
+        );
+        assert!(body.get("order").is_none(), "{body}");
+        let text = body.to_string();
+        for secret in ["SIM-001", "alice", "99.75", "client_order_id", "history"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+    }
+    assert_eq!(
+        lines_in(&log),
+        1,
+        "the colliding commands were not forwarded"
+    );
+    assert_eq!(
+        server.get("/v0/ns/accounts/SIM-002/orders", Some(bob)).1["orders"],
+        json!([])
+    );
+    // The same account still gets idempotency.
+    let (status, again) = server.submit(alice, "SIM-001", &ID_A.to_uppercase(), "99.75");
+    assert_eq!(
+        (status, again["order"]["account"].clone()),
+        (200, json!("SIM-001"))
+    );
+
+    // Path tricks never give bob SIM-001.
+    for path in [
+        "/v0/ns/accounts%2FSIM-001/orders",
+        "/v0/ns/accounts/SIM-001%2Forders",
+        "/v0/ns/accounts/../accounts/SIM-001/orders",
+        "/v0/ns/accounts/%2e%2e/accounts/SIM-001/orders",
+        "/v0/ns/accounts//SIM-001/orders",
+        "/v0/ns/accounts/SIM-001/orders/",
+        "/v0/ns/accounts/SIM-001/",
+        "/v0/ns/accounts/sim-001/orders",
+        "/v0/ns/accounts/SIM-001%00/orders",
+        "/v0/ns/accounts/SIM-001/orders%00",
+        "/v0/ns/market/../accounts/SIM-001/orders",
+        "/v0/ns/market/SYN/quotes/../../../accounts/SIM-001/orders",
+    ] {
+        let (status, body) = server.get(path, Some(bob));
+        assert_ne!(status, 200, "{path}: {body}");
+        assert!(!body.to_string().contains(ID_A), "{path} leaked: {body}");
+        let (status, _) = http(
+            addr,
+            "POST",
+            path,
+            Some(bob),
+            Some(&json!({"op":"submit"}).to_string()),
+        );
+        assert_ne!(status, 200, "{path}");
+        assert_ne!(status, 202, "{path}");
+    }
+    assert_eq!(lines_in(&log), 1);
+
+    // Exec on the account itself: no right means 403 before the body is looked at.
+    for body in [
+        json!({"op":"submit"}),
+        json!({"x": 1}),
+        json!({"op":"grant"}),
+    ] {
+        let (status, err) = server.post("/v0/ns/accounts/SIM-001", bob, &body);
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (403, Some("forbidden")),
+            "{body}"
+        );
+    }
+    let (status, _) = http(
+        addr,
+        "POST",
+        "/v0/ns/accounts/SIM-001",
+        Some(bob),
+        Some("not json"),
+    );
+    assert_eq!(status, 403);
+    // The owner still gets validation errors.
+    let (status, err) = server.post("/v0/ns/accounts/SIM-001", alice, &json!({"op":"submit"}));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    let (status, err) = server.post("/v0/ns/accounts/SIM-001", alice, &json!({"x": 1}));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    // A grantee with `read` but not `execute` is still refused.
+    let (status, _) = server.post(
+        "/v0/ns/accounts/SIM-001",
+        alice,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = server.post("/v0/ns/accounts/SIM-001", bob, &json!({"op":"submit"}));
+    assert_eq!(status, 403);
+    let (status, _) = server.submit(bob, "SIM-001", ID_D, "99.75");
+    assert_eq!(status, 403);
+    assert_eq!(lines_in(&log), 1);
+
+    // A submit that fits the HTTP body limit but not the engine's 64 KiB line is refused before anything is
+    // recorded or forwarded.
+    let make = |zeros: usize| {
+        json!({"op":"submit","command_id":ID_C,"symbol":"SYN","side":"buy","order_type":"limit",
+               "quantity":"1","price":format!("{}1", "0".repeat(zeros))})
+        .to_string()
+    };
+    let zeros = 65_528 - make(0).len();
+    let body = make(zeros);
+    assert!(body.len() <= 65_536);
+    let (status, err) = http(
+        addr,
+        "POST",
+        "/v0/ns/accounts/SIM-001/orders",
+        Some(alice),
+        Some(&body),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid")),
+        "{err}"
+    );
+    assert_eq!(lines_in(&log), 1);
+    let (_, orders) = server.get("/v0/ns/accounts/SIM-001/orders", Some(alice));
+    assert_eq!(
+        orders["orders"].as_array().unwrap().len(),
+        1,
+        "no order was recorded"
+    );
+}
+
+#[test]
+fn nothing_reaches_a_watcher_after_the_revoke_returned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let mut next_id = 1000;
+    for round in 0..6 {
+        let (status, _) = server.post(
+            "/v0/ns/accounts/SIM-001",
+            alice,
+            &json!({"op":"grant","user":"bob","rights":["read"]}),
+        );
+        assert_eq!(status, 200);
+        let mut watch = server.ws("/v0/ns/accounts/SIM-001/orders", bob);
+        watch.next_of_type("snapshot", Duration::from_secs(5));
+        let reader = std::thread::spawn(move || {
+            let mut frames = Vec::new();
+            loop {
+                match watch.next(Duration::from_secs(10)) {
+                    Frame::Json(v) => frames.push(v),
+                    Frame::Close(code) => return (frames, code, Instant::now()),
+                    other => panic!("expected a close, got {other:?}"),
+                }
+            }
+        });
+        let mut after = Vec::new();
+        let mut revoked_at = None;
+        for i in 0..20 {
+            let id = uuid(next_id);
+            next_id += 1;
+            if revoked_at.is_some() {
+                after.push(id.clone());
+            }
+            let (status, _) = server.submit(alice, "SIM-001", &id, "99.75");
+            assert_eq!(status, 202);
+            if i == 9 {
+                let (status, _) = server.post(
+                    "/v0/ns/accounts/SIM-001",
+                    alice,
+                    &json!({"op":"revoke","user":"bob"}),
+                );
+                assert_eq!(status, 200);
+                revoked_at = Some(Instant::now());
+            }
+        }
+        let (frames, code, closed_at) = reader.join().unwrap();
+        assert_eq!(code, Some(4403), "round {round}");
+        assert!(
+            closed_at.saturating_duration_since(revoked_at.unwrap()) < Duration::from_secs(1),
+            "round {round}: closed within 1 s"
+        );
+        assert_eq!(
+            frames.last().unwrap(),
+            &json!({"type":"closed","reason":"grant_revoked"})
+        );
+        for frame in &frames {
+            let text = frame.to_string();
+            for id in &after {
+                assert!(
+                    !text.contains(id),
+                    "round {round}: post-revoke order {id} leaked: {text}"
+                );
+            }
+        }
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn gone(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        // A zombie has exited; it only waits for its new parent to reap it.
+        Ok(stat) => stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|r| r.trim_start().starts_with('Z')),
+    }
+}
+
+#[test]
+fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut server = Server::real(None);
+    let runtime = server.dir.path().join("rt");
+    let socket = runtime.join("engine.sock");
+    assert_eq!(mode(&runtime), 0o700);
+    assert_eq!(mode(&socket), 0o600);
+    assert_eq!(mode(&server.dir.path().join("engine.log")), 0o600);
+
+    // A live engine on the socket path is never attached to, replaced or unlinked.
+    let other = tempfile::tempdir().unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--engine-log")
+        .arg(other.path().join("engine2.log"))
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "{second:?}");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("already listening"), "{stderr}");
+    assert!(
+        !other.path().join("engine2.log").exists(),
+        "no second engine was spawned"
+    );
+    assert!(socket.exists());
+    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+    let (status, _) = server.submit("dev-alice", "SIM-001", ID_A, "99.75");
+    assert_eq!(status, 202, "the first engine still serves");
+
+    // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
+    let engines = children_of(server.pid());
+    assert_eq!(engines.len(), 1, "{engines:?}");
+    let _ = Command::new("kill")
+        .args(["-KILL", &server.pid().to_string()])
+        .status();
+    let _ = server.child.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gone(engines[0]) {
+        assert!(
+            Instant::now() < deadline,
+            "engine {} survived SIGKILL of serve",
+            engines[0]
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

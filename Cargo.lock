@@ -2517,6 +2517,7 @@ name = "tickbrew"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "serde_json",
  "tempfile",
  "tickbrew-engine",
@@ -2558,6 +2559,7 @@ dependencies = [
  "axum",
  "serde",
  "serde_json",
+ "tempfile",
  "tickbrew-proto",
  "tokio",
  "tower-http",
