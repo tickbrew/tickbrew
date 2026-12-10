@@ -104,7 +104,7 @@ detection.
 
 ```text
 tickbrew-engine --socket <path> [--seed <u64>] [--interval-ms <ms>] [--script <file>]
-                [--command-log <file>] [--fault exit-after-receive]
+                [--command-log <file>] [--fault exit-after-receive] [--exit-on-stdin-eof]
 ```
 
 - `--seed`: seed of the synthetic random walk (default 42). Same seed, same series.
@@ -112,6 +112,8 @@ tickbrew-engine --socket <path> [--seed <u64>] [--interval-ms <ms>] [--script <f
 - `--script <file>`: instead of the random walk, replay a scripted series of bid prices (one decimal per line, ask
   = bid + one tick), then hold the last value. Used by tests to cross a limit price at a known step.
 - `--command-log <file>`: append one NDJSON line per received command before dispatch (evidence for AC5).
+- `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file. `tickbrew serve` holds the
+  child's stdin, so the engine stops even if the Gateway is killed (portable replacement for a parent-death signal).
 - `--fault exit-after-receive`: simulation-only fault. After logging the first `submit_order`, exit with status 70
   without dispatching or answering. Used to prove the Unknown outcome.
 

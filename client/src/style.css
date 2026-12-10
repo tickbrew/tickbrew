@@ -1,0 +1,35 @@
+:root { --bg:#0b1020; --panel:#111833; --ink:#dfe7fb; --muted:#8a97b8; --blue:#76A0EF; --navy:#0D2B70; --orange:#F5A524; --red:#E5484D; --green:#3FB68B; }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.4 system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+header { display: flex; gap: 16px; align-items: center; padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--navy); }
+.logo { height: 28px; }
+header label { color: var(--muted); display: flex; gap: 6px; align-items: center; }
+input, select { background: var(--bg); color: var(--ink); border: 1px solid var(--navy); border-radius: 4px; padding: 3px 6px; }
+.conn { margin-left: auto; color: var(--muted); }
+.banner { background: var(--red); color: #fff; padding: 8px 14px; font-weight: 600; }
+.banner[hidden] { display: none; }
+main { flex: 1; display: flex; min-height: 0; }
+#chart { flex: 1; min-width: 0; position: relative; }
+aside { width: 430px; overflow: auto; background: var(--panel); border-left: 1px solid var(--navy); padding: 8px 12px; }
+aside h2 { margin: 4px 0 8px; font-size: 14px; color: var(--blue); }
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; color: var(--muted); font-weight: 500; }
+td, th { padding: 5px 4px; vertical-align: top; border-bottom: 1px solid #1d2850; }
+.state { font-weight: 700; }
+tr[data-tone="faint"] { opacity: .6; }
+tr[data-tone="pending"] .state { color: var(--blue); }
+tr[data-tone="working"] .state { color: var(--blue); }
+tr[data-tone="filled"] .state { color: var(--green); }
+tr[data-tone="terminal-red"] { background: rgba(229,72,77,.12); }
+tr[data-tone="terminal-red"] .state, tr[data-tone="terminal-red"] .reason { color: var(--red); }
+tr[data-tone="unknown"] { background: repeating-linear-gradient(135deg, rgba(245,165,36,.18) 0 6px, rgba(245,165,36,.05) 6px 12px); }
+tr[data-tone="unknown"] .state, tr[data-tone="unknown"] .reason { color: var(--orange); }
+.late { background: var(--orange); color: #000; border-radius: 3px; padding: 0 4px; margin-left: 6px; font-size: 11px; font-weight: 700; }
+.hist { color: var(--muted); font-size: 12px; }
+.ctxmenu { position: fixed; z-index: 1000; background: var(--panel); border: 1px solid var(--blue); border-radius: 6px; padding: 4px; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+.ctxmenu[hidden] { display: none; }
+.ctxmenu button { display: block; width: 100%; text-align: left; background: none; color: var(--ink); border: 0; padding: 6px 12px; font: inherit; cursor: pointer; border-radius: 4px; }
+.ctxmenu button:hover { background: var(--navy); }
+.ctxmenu button[data-side="buy"] { color: var(--green); }
+.ctxmenu button[data-side="sell"] { color: var(--red); }

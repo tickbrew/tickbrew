@@ -1,0 +1,301 @@
+//! `tickbrew serve`: the Gateway, plus the engine as a supervised child process.
+
+use std::{
+    ffi::OsString,
+    net::SocketAddr,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use tickbrew_gateway::config::Config;
+
+const USAGE: &str =
+    "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--dev-users <file>]
+                      [--engine-arg <arg>]... [--runtime-dir <dir>] [--engine-log <file>]
+                      [--engine-socket <path> [--no-spawn-engine]]
+
+  --listen <addr>         address to bind (default 127.0.0.1:7600)
+  --static-dir <dir>      serve the built web client at /
+  --dev-users <file>      JSON identities instead of the built-in alice and bob
+  --engine-arg <arg>      extra argument for the engine child (repeatable)
+  --runtime-dir <dir>     private directory for the engine socket and log
+  --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log)
+  --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
+  --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket";
+
+#[derive(Debug)]
+struct Options {
+    listen: SocketAddr,
+    static_dir: Option<PathBuf>,
+    dev_users: Option<PathBuf>,
+    engine_args: Vec<OsString>,
+    runtime_dir: Option<PathBuf>,
+    engine_log: Option<PathBuf>,
+    engine_socket: Option<PathBuf>,
+    spawn_engine: bool,
+}
+
+/// What the command line asks for.
+enum Parsed {
+    Help,
+    Run(Options),
+}
+
+fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
+    let mut out = Options {
+        listen: SocketAddr::from(([127, 0, 0, 1], 7600)),
+        static_dir: None,
+        dev_users: None,
+        engine_args: Vec::new(),
+        runtime_dir: None,
+        engine_log: None,
+        engine_socket: None,
+        spawn_engine: true,
+    };
+    let mut it = args.into_iter();
+    while let Some(flag) = it.next() {
+        let name = flag.to_string_lossy().into_owned();
+        let mut value = || it.next().ok_or_else(|| format!("{name} needs a value"));
+        match name.as_str() {
+            // Only in flag position: `--engine-arg --help` passes `--help` to the engine.
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "--listen" => {
+                out.listen = value()?
+                    .to_string_lossy()
+                    .parse()
+                    .map_err(|e| format!("--listen: {e}"))?;
+            }
+            "--static-dir" => out.static_dir = Some(value()?.into()),
+            "--dev-users" => out.dev_users = Some(value()?.into()),
+            "--engine-arg" => out.engine_args.push(value()?),
+            "--runtime-dir" => out.runtime_dir = Some(value()?.into()),
+            "--engine-log" => out.engine_log = Some(value()?.into()),
+            "--engine-socket" => out.engine_socket = Some(value()?.into()),
+            "--no-spawn-engine" => out.spawn_engine = false,
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    if !out.spawn_engine && out.engine_socket.is_none() {
+        return Err("--no-spawn-engine needs --engine-socket".into());
+    }
+    Ok(Parsed::Run(out))
+}
+
+pub fn main(args: Vec<OsString>) -> i32 {
+    let options = match parse(args) {
+        Ok(Parsed::Run(o)) => o,
+        Ok(Parsed::Help) => {
+            println!("{USAGE}");
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("tickbrew serve: {e}\n{USAGE}");
+            return 2;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("tickbrew serve: {e}");
+            return 1;
+        }
+    };
+    match runtime.block_on(run(options)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("tickbrew serve: {e:#}");
+            1
+        }
+    }
+}
+
+/// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
+fn private_dir(path: &Path) -> anyhow::Result<()> {
+    match std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path)
+    {
+        Ok(()) => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+        bail!(
+            "{} is not a directory owned by the current user",
+            path.display()
+        );
+    }
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+fn default_runtime_dir() -> anyhow::Result<PathBuf> {
+    if let Some(base) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return Ok(Path::new(&base).join("tickbrew"));
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    Ok(std::env::temp_dir().join(format!("tickbrew-{uid}")))
+}
+
+/// The engine child, killed when dropped. `_stdin` is the write end of the child's stdin pipe: when this
+/// process dies, even by SIGKILL, the pipe closes and the engine (`--exit-on-stdin-eof`) exits too.
+struct EngineChild {
+    child: Child,
+    _stdin: Option<std::process::ChildStdin>,
+}
+
+impl Drop for EngineChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_engine(socket: &Path, extra: &[OsString], log: &Path) -> anyhow::Result<EngineChild> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let log_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(log)
+        .with_context(|| format!("creating engine log {}", log.display()))?;
+    // The log may pre-exist with looser permissions.
+    std::fs::set_permissions(log, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    // NautilusTrader prints a banner and logs to stdout; none of it belongs on the Gateway's terminal.
+    let mut child =
+        Command::new(std::env::current_exe().context("locating the tickbrew executable")?)
+            .arg("engine")
+            .arg("--socket")
+            .arg(socket)
+            .arg("--exit-on-stdin-eof")
+            .args(extra)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(log_file.try_clone()?))
+            .stderr(Stdio::from(log_file))
+            .spawn()
+            .context("spawning the engine")?;
+    let stdin = child.stdin.take();
+    Ok(EngineChild {
+        child,
+        _stdin: stdin,
+    })
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+async fn run(options: Options) -> anyhow::Result<()> {
+    let runtime_dir = match &options.runtime_dir {
+        Some(dir) => dir.clone(),
+        None => default_runtime_dir()?,
+    };
+    private_dir(&runtime_dir)?;
+    let socket = options
+        .engine_socket
+        .clone()
+        .unwrap_or_else(|| runtime_dir.join("engine.sock"));
+    let log = options
+        .engine_log
+        .clone()
+        .unwrap_or_else(|| runtime_dir.join("engine.log"));
+
+    if options.spawn_engine && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+        bail!(
+            "an engine is already listening on {}; refusing to start another or attach to it \
+             (use --no-spawn-engine to connect to it)",
+            socket.display()
+        );
+    }
+    let mut child = if options.spawn_engine {
+        eprintln!("tickbrew: engine log: {}", log.display());
+        Some(spawn_engine(&socket, &options.engine_args, &log)?)
+    } else {
+        None
+    };
+
+    let mut config = Config::dev(socket.clone());
+    if let Some(path) = &options.dev_users {
+        config.load_users(path)?;
+    }
+    config.static_dir = options.static_dir.clone();
+
+    // Build the Gateway (connect to the engine, read hello) unless the child dies first.
+    let router = {
+        let build = tickbrew_gateway::build(config);
+        tokio::pin!(build);
+        loop {
+            tokio::select! {
+                built = &mut build => break built?,
+                () = tokio::time::sleep(Duration::from_millis(200)) => {
+                    if let Some(child) = child.as_mut()
+                        && let Some(status) = child.child.try_wait()? {
+                            bail!("the engine exited during startup ({status}); see {}", log.display());
+                    }
+                }
+            }
+        }
+    };
+
+    // The connection must be to our own child: if it already died, the Gateway talks to someone else.
+    if let Some(child) = child.as_mut()
+        && let Some(status) = child.child.try_wait()?
+    {
+        bail!(
+            "the engine exited right after startup ({status}); see {}",
+            log.display()
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind(options.listen)
+        .await
+        .with_context(|| format!("binding {}", options.listen))?;
+    // Scripts and tests read this line to learn the (possibly ephemeral) port.
+    println!("tickbrew: listening on http://{}", listener.local_addr()?);
+
+    // Open watches would keep a graceful shutdown waiting, so the signal simply ends the server.
+    let served = tokio::select! {
+        served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
+        () = shutdown_signal() => Ok(()),
+    };
+    // Dropping the child kills it; the socket file is ours to remove when we spawned the engine.
+    drop(child);
+    if options.spawn_engine {
+        let _ = std::fs::remove_file(&socket);
+    }
+    served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Parsed, String> {
+        parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn help_only_in_flag_position() {
+        assert!(matches!(parse_args(&["--help"]), Ok(Parsed::Help)));
+        let Ok(Parsed::Run(o)) = parse_args(&["--engine-arg", "--help"]) else {
+            panic!("--engine-arg --help must pass the value through");
+        };
+        assert_eq!(o.engine_args, [OsString::from("--help")]);
+    }
+}

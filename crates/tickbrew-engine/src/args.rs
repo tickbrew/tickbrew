@@ -18,10 +18,13 @@ pub struct Args {
     pub script: Option<PathBuf>,
     pub command_log: Option<PathBuf>,
     pub fault: Option<Fault>,
+    /// Exit (status 0) when standard input reaches EOF: the supervisor holds the write end of the pipe, so
+    /// the engine never outlives it, even after a SIGKILL.
+    pub exit_on_stdin_eof: bool,
 }
 
 pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--seed <u64>] [--interval-ms <ms>] [--script <file>]\n\
-                         \x20                      [--command-log <file>] [--fault exit-after-receive]";
+                         \x20                      [--command-log <file>] [--fault exit-after-receive] [--exit-on-stdin-eof]";
 
 impl Args {
     /// Parses arguments (without the program name).
@@ -35,6 +38,7 @@ impl Args {
             script: None,
             command_log: None,
             fault: None,
+            exit_on_stdin_eof: false,
         };
         while let Some(flag) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -60,6 +64,7 @@ impl Args {
                         return Err("--interval-ms must be greater than zero".into());
                     }
                 }
+                "--exit-on-stdin-eof" => out.exit_on_stdin_eof = true,
                 "--script" => out.script = Some(PathBuf::from(value("--script")?)),
                 "--command-log" => out.command_log = Some(PathBuf::from(value("--command-log")?)),
                 "--fault" => match text(value("--fault")?, "--fault")?.as_str() {
@@ -110,5 +115,10 @@ mod tests {
         assert!(parse(&["--socket", "s", "--interval-ms", "0"]).is_err());
         assert!(parse(&["--socket", "s", "--fault", "nope"]).is_err());
         assert!(parse(&["--socket"]).is_err());
+        assert!(
+            parse(&["--socket", "s", "--exit-on-stdin-eof"])
+                .unwrap()
+                .exit_on_stdin_eof
+        );
     }
 }

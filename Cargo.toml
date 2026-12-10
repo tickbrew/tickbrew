@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/tickbrew-proto", "crates/tickbrew-engine"]
+members = [
+    "crates/tickbrew-proto",
+    "crates/tickbrew-engine",
+    "crates/tickbrew-gateway",
+    "crates/tickbrew",
+]
 
 [workspace.package]
 edition = "2024"

@@ -69,8 +69,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
-| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
-| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
+| T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
+| T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
 | T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo | not yet authorized | |
 
@@ -180,4 +180,47 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   detached per-connection writer task when `run()` is used as a library. Observations: NautilusTrader prints a
   startup banner and logs to stdout (the `tickbrew serve` supervisor must capture them); a harmless warning about
   accounts sharing the issuer `SIM`.
-- **Next:** maintainer authorization for T2 (Gateway) and T3 (web client) in parallel.
+- **L13 (2026-12-09):** maintainer authorized T2 and T3 in parallel. Contract written: `docs/gateway-api-v0.md`
+  (namespace ops, bearer and WebSocket-subprotocol auth, owner grants, order states incl. `unknown`, `late`).
+  Surfaces: T2 `Cargo.toml`, `Cargo.lock`, `crates/tickbrew-gateway/**`, `crates/tickbrew/**`,
+  `crates/tickbrew-engine/**` (T1 follow-ups only); T3 `client/**`. Writer trigger: two independent units with
+  disjoint surfaces, several hundred lines each.
+- **L14 (2026-12-09, T3 evidence):** commit `731c38e`. Chart core `@luxalgo/vela` 0.11.2 (license Apache-2.0
+  verified in `node_modules`), behind `ChartPort`; no Pine or Pro modules. Orchestrator spot check: `tsc --noEmit`
+  clean, Vitest 39 passed. Writer: Playwright 6 passed against the mock Gateway, screenshots per state
+  (git-ignored, regenerable). Measurements: bundle 1.44 MB JS (397 kB gzip); Chromium tab ~240 MB PSS (renderer +
+  GPU), all processes ~345 MB. Findings to keep: Chromium replays a POST on a dead connection (safe thanks to
+  `command_id` idempotency; tests must not assume one wire request); a POST error with a contract `error.code`
+  shows as Refused, otherwise Unknown; branding colours are provisional.
+- **L15 (2026-12-09, T2 evidence):** commits `1350565` (engine follow-ups) and `75dec3d` (Gateway + `tickbrew`).
+  Seam check by the orchestrator: `CARGO_BUILD_JOBS=2 cargo test --workspace` passed (e2e 3, engine 8 + 13,
+  gateway 5, proto 11), `cargo fmt --all --check` clean. Gateway PSS ~4.2 MB idle with one watch (debug). Writer
+  deviations accepted: extra `--runtime-dir` and `--engine-log` flags; `--dev-users` JSON format; no engine
+  reconnect after link loss (v0 non-goal); malformed exec JSON gets 400 before authorization (no module call);
+  engine child is orphaned if the Gateway is SIGKILLed (no parent-death signal yet). Worker scratch removed.
+- **L16 (2026-12-09, T3 close):** Neon review of `731c38e`: no blockers, 6 major (stale watch frames after close,
+  concurrent `connect()` race, in-flight submit leaking across account switch, lost late mark after a client-side
+  Unknown, `crypto.randomUUID` missing on non-secure origins, mock diverging from the contract), 5 minor. Its
+  finding on the mock exposed a real Gateway leak (see L17). One correction batch: `e81bc42`; orchestrator spot check
+  `tsc --noEmit` clean, Vitest 50 passed; writer: Playwright 8 passed. Neon re-check: NO BLOCKERS. Untested: the
+  server-URL switch reload; new tests were not shown to fail on the old code.
+- **L17 (2026-12-09, T2 review):** independent verifier (Sonnet) and Neon both found two blockers: (D1) the global
+  `command_id` map returned another account's order as a duplicate (reproduced: bob received alice's SIM-001 order);
+  (D2) order updates could reach a grantee after the revoke response (2 of 15 runs). Contract fixed first
+  (`78dd884`: cross-account `command_id` → 409 `conflict`). Majors: oversized submit recorded as forwarded; `serve`
+  could attach to an orphaned engine; engine orphaned after SIGKILL of `serve` (portable fix: engine exits on stdin
+  EOF). Verifier passes: AC3-AC6 behaviour, path tricks, 401 table, 0700/0600 runtime files. One correction batch
+  sent to the T2 writer with eight regression tests.
+- **L18 (2026-12-09, T2 close):** writer fixed all findings (none rejected): `f99cba5` (engine
+  `--exit-on-stdin-eof`, documented in `docs/protocol-v0.md`) and `bb67596` (Gateway: per-account `command_id` with
+  409, per-frame re-authorization with biased select, encode before record, no attach to a live/orphaned engine,
+  stdin pipe, 403 before validation, dev-user validation, per-topic hub, `rustix` =1.1.6 for euid, engine log 0600).
+  Orchestrator spot check: `CARGO_BUILD_JOBS=2 cargo test --workspace` passed (e2e 6, serve 1, engine 8 + 13,
+  gateway 7, proto 11), fmt clean, no stray processes. Neon re-check: both blockers resolved, NO BLOCKERS. The D2
+  regression test was not shown to fail on the old code.
+  Follow-ups (new findings, not corrected per the one-batch rule): (major) `serve` removes the socket path on
+  shutdown even if a later `serve` owns it now, and (minor) concurrent `serve` starts on one runtime dir can race;
+  both are fixed by an exclusive lock on `<runtime_dir>/serve.lock`; (minor) a read-only grantee sending a malformed
+  `exec` gets 400 instead of 403 (check for `execute`, not any right); (minor) retry stdin reads on `EINTR`.
+- **Next:** new session. Maintainer authorization for T4 (CLI `read`/`watch`/`exec`) and T5 (end-to-end demo,
+  Playwright against the real Gateway, memory measurement), plus the follow-ups above as a small hardening unit.

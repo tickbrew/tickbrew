@@ -145,26 +145,33 @@ fn clear_stale_socket(path: &Path) -> std::io::Result<()> {
 }
 
 /// Binds the socket with mode 0600 and no permission window: it is created inside a fresh 0700 directory
-/// next to the target, chmod'ed, then renamed into place. A stale socket is replaced; anything else refuses.
+/// next to the target, chmod'ed, then published with a hard link. Unlike a rename, the link fails with
+/// `AlreadyExists` when something appeared at the target concurrently, so nothing is ever replaced silently.
+/// A stale socket is removed first; anything else refuses.
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    use std::os::unix::fs::DirBuilderExt;
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     clear_stale_socket(path)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::path::PathBuf::from("."),
     };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let tmp_dir = parent.join(format!(".tickbrew-sock-{}-{nanos}", std::process::id()));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&tmp_dir)?;
-    }
+    // Short names: a Unix socket path is limited to about 108 bytes.
+    let tmp_dir = loop {
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!(".tb-{}-{seq}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
     let tmp_socket = tmp_dir.join("s");
     let result = (|| {
         let listener = UnixListener::bind(&tmp_socket)?;
         std::fs::set_permissions(&tmp_socket, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp_socket, path)?;
+        std::fs::hard_link(&tmp_socket, path)?;
         Ok(listener)
     })();
     let _ = std::fs::remove_file(&tmp_socket);
@@ -197,6 +204,15 @@ impl Drop for ConnectionGuard {
         if !self.0.fault_fired.load(Ordering::SeqCst) {
             self.0.busy.store(false, Ordering::SeqCst);
         }
+    }
+}
+
+/// Aborts the wrapped task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -293,7 +309,9 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Resul
 async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
+    // Aborted when this connection ends or its task is dropped (for example when `run` returns), so the
+    // detached writer never outlives the connection.
+    let writer = AbortOnDrop(tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if write_half
                 .write_all(format!("{line}\n").as_bytes())
@@ -304,7 +322,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             }
         }
         let _ = write_half.shutdown().await;
-    });
+    }));
 
     // `hello` is queued before the connection is registered for quotes and order events.
     if let Ok(line) = encode_engine(&hello()) {
@@ -359,7 +377,9 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     }
     *shared.client.lock().unwrap() = None;
     drop(tx);
-    let _ = writer.await;
+    // Let the writer drain what is queued and shut the socket down; the guard aborts it if we are dropped.
+    let mut writer = writer;
+    let _ = (&mut writer.0).await;
 }
 
 /// Handles a decoded `submit_order`. Returns `false` when the fault switch fired.
@@ -525,5 +545,26 @@ mod tests {
             );
         }
         assert!(shared.commands.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod bind_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_publishes_a_0600_socket_and_leaves_no_temp_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.sock");
+        let _listener = bind(&path).unwrap();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".tb-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

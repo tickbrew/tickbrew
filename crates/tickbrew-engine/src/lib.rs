@@ -42,6 +42,17 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     }
 
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    if args.exit_on_stdin_eof {
+        // A plain thread: a blocking read on stdin must not hold up the runtime.
+        let eof_tx = exit_tx.clone();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            let mut stdin = std::io::stdin();
+            while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+            let _ = eof_tx.send(0);
+        });
+    }
     let shared = server::Shared::new(
         node.commands.clone(),
         args.command_log.as_deref(),
