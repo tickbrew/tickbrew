@@ -185,7 +185,9 @@ fn parse_server(url: &str) -> Result<String, String> {
         .map(|_| &url["http://".len()..])
         .ok_or_else(invalid)?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || !c.is_ascii())
     {
         return Err(invalid());
     }
@@ -195,6 +197,18 @@ fn parse_server(url: &str) -> Result<String, String> {
             "" => None,
             _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
         };
+        // An IPv6 literal with an optional numeric zone (`fe80::1%1`); named zones are not accepted.
+        let (addr, zone) = match inside.split_once('%') {
+            Some((addr, zone)) => (addr, Some(zone)),
+            None => (inside, None),
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err()
+            || zone.is_some_and(|z| {
+                z.is_empty() || !z.bytes().all(|b| b.is_ascii_digit()) || z.parse::<u32>().is_err()
+            })
+        {
+            return Err(invalid());
+        }
         (format!("[{inside}]"), port)
     } else {
         match rest.split_once(':') {
@@ -202,16 +216,31 @@ fn parse_server(url: &str) -> Result<String, String> {
             None => (rest.to_owned(), None),
         }
     };
-    if host.is_empty() || host == "[]" || (!host.starts_with('[') && host.contains(':')) {
+    // Outside an IPv6 literal, brackets and the printable characters no URI authority allows are invalid.
+    let stray = |c: char| "[]\"<>\\^`{|}".contains(c);
+    if host.is_empty()
+        || host == "[]"
+        || (!host.starts_with('[') && (host.contains(':') || host.contains(stray)))
+    {
         return Err(invalid());
     }
     let port = match port {
         None => 80,
-        Some(p) => p.parse::<u16>().map_err(|_| {
-            format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
-        })?,
+        Some(p) => p
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| p.parse::<u16>().ok())
+            .flatten()
+            .ok_or_else(|| {
+                format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
+            })?,
     };
-    Ok(format!("{host}:{port}"))
+    let server = format!("{host}:{port}");
+    // The same parser `watch` uses for the URL: whatever it would reject is a usage error for every command.
+    if format!("http://{server}/").parse::<hyper::Uri>().is_err() {
+        return Err(invalid());
+    }
+    Ok(server)
 }
 
 fn normalize_path(path: &str) -> Result<String, String> {
@@ -246,7 +275,13 @@ fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
         }
         text
     } else {
-        std::env::var("TICKBREW_TOKEN").unwrap_or_default()
+        match std::env::var("TICKBREW_TOKEN") {
+            Ok(token) => token,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("TICKBREW_TOKEN is not valid UTF-8".into());
+            }
+        }
     };
     if token.is_empty() {
         return Ok(None);
@@ -261,15 +296,17 @@ fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
 }
 
 fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), String> {
-    let server = parsed
-        .server
-        .clone()
-        .or_else(|| {
-            std::env::var("TICKBREW_SERVER")
-                .ok()
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    // An explicit `--server` wins without the variable being read.
+    let server = match &parsed.server {
+        Some(server) => server.clone(),
+        None => match std::env::var("TICKBREW_SERVER") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) | Err(std::env::VarError::NotPresent) => DEFAULT_SERVER.to_owned(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("TICKBREW_SERVER is not valid UTF-8".into());
+            }
+        },
+    };
     let timeout = match &parsed.timeout {
         None => DEFAULT_TIMEOUT_SECS,
         Some(t) => t

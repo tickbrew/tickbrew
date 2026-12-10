@@ -59,6 +59,7 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert!(last["bid"].is_string() && last["ts_event"].is_u64() && last.get("type").is_none());
     assert_eq!(server.get("/v0/ns/market/XYZ/quotes", Some(bob)).0, 404);
     std::thread::sleep(Duration::from_secs(1));
+    #[cfg(target_os = "linux")]
     eprintln!(
         "PSS tickbrew serve (idle, one watch open): {} KiB",
         pss_kib(server.pid())
@@ -291,19 +292,26 @@ fn real_engine_authentication_orders_grants_and_market() {
     let (status, _) = server.get("/v0/ns/accounts/SIM-001/orders", Some(alice));
     assert_eq!(status, 200);
 
-    // Stop: the engine child dies with the Gateway.
+    // Stop: the engine child dies with the Gateway (observed through /proc, so Linux only).
+    #[cfg(target_os = "linux")]
     let engines = children_of(server.pid());
-    assert_eq!(engines.len(), 1, "one engine child: {engines:?}");
-    eprintln!(
-        "PSS tickbrew serve (after activity): {} KiB",
-        pss_kib(server.pid())
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(engines.len(), 1, "one engine child: {engines:?}");
+        eprintln!(
+            "PSS tickbrew serve (after activity): {} KiB",
+            pss_kib(server.pid())
+        );
+    }
     server.terminate();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        !Path::new(&format!("/proc/{}", engines[0])).exists(),
-        "engine child was killed"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !Path::new(&format!("/proc/{}", engines[0])).exists(),
+            "engine child was killed"
+        );
+    }
 }
 
 #[test]
@@ -776,6 +784,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(target_os = "linux")]
 fn gone(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -787,6 +796,7 @@ fn gone(pid: u32) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 #[test]
 fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -826,21 +836,24 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
     let (status, _) = server.submit("dev-alice", "SIM-001", ID_A, "99.75");
     assert_eq!(status, 202, "the first engine still serves");
 
-    // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
-    let engines = children_of(server.pid());
-    assert_eq!(engines.len(), 1, "{engines:?}");
-    let _ = Command::new("kill")
-        .args(["-KILL", &server.pid().to_string()])
-        .status();
-    let _ = server.child.wait();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !gone(engines[0]) {
-        assert!(
-            Instant::now() < deadline,
-            "engine {} survived SIGKILL of serve",
-            engines[0]
-        );
-        std::thread::sleep(Duration::from_millis(100));
+    #[cfg(target_os = "linux")]
+    {
+        // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
+        let engines = children_of(server.pid());
+        assert_eq!(engines.len(), 1, "{engines:?}");
+        let _ = Command::new("kill")
+            .args(["-KILL", &server.pid().to_string()])
+            .status();
+        let _ = server.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gone(engines[0]) {
+            assert!(
+                Instant::now() < deadline,
+                "engine {} survived SIGKILL of serve",
+                engines[0]
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -1070,7 +1083,6 @@ fn kill_engine_of(server: &Server) {
 
 /// Runs `tickbrew serve` with its own runtime dir and `--engine-socket socket` until it exits. A serve that
 /// does not exit within 60 s is killed and the test fails: a serve that should refuse must not keep running.
-#[cfg(target_os = "linux")]
 fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
     let child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
         .arg("serve")
@@ -1216,7 +1228,6 @@ fn engine_child_does_not_inherit_socket_lock() {
 }
 
 /// An engine already listening on a socket nobody locked (started by hand) is never attached to or replaced.
-#[cfg(target_os = "linux")]
 #[test]
 fn serve_refuses_a_socket_an_unlocked_engine_listens_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -1320,7 +1331,6 @@ fn relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock()
 
 /// S3: the socket lock follows the file, not the spelling of its path (a symlinked directory), and a relative
 /// socket path is locked the same way.
-#[cfg(target_os = "linux")]
 #[test]
 fn serve_refuses_a_socket_reached_through_a_symlinked_dir() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1364,6 +1374,7 @@ impl Drop for KillOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_lock_survives_restart_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

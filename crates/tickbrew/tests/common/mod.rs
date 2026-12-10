@@ -334,6 +334,7 @@ impl Ws {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn pss_kib(pid: u32) -> u64 {
     let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
     text.lines()
@@ -355,6 +356,7 @@ pub fn states_of(order: &Value) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 pub fn children_of(pid: u32) -> Vec<u32> {
     std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
         .unwrap_or_default()

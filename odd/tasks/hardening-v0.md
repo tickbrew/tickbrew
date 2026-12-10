@@ -69,7 +69,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
-| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | (L13 minor moved to T2, L14) |
+| T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
@@ -201,3 +201,57 @@ they run one after another; no parallel writers.
   regression (second serve refused with the lock message and A's socket still connects; normal stop removes its
   socket; `--runtime-dir . --engine-socket serve` starts and stops cleanly); workspace untouched, no process left,
   scratch removed by the orchestrator. T1, T2 and V1 done. Next: T3 (S4).
+- **L17 (2026-12-10, T3 launch):** maintainer chose "Sigue con T3 ahora (Recomendado)": T3 now on
+  `tickbrew-writer` (agy Claude quota still spent); T4 and T5 wait for the agy quota. Surfaces: `client/mod.rs`,
+  `client/commands.rs`, `serve.rs`, `main.rs`, `tests/cli.rs`, `tests/e2e.rs`, `tests/common/mod.rs`. The writer
+  reports, without changing it, whether `serve`'s `listening on` `println!` can panic on a closed stdout.
+- **L18 (2026-12-10, T3 evidence):** RED exit codes before the fix (read/watch/exec): `http://[bad]` 4/4/4,
+  `http://[bad]:7600` 4/4/4, control char or DEL or non-ASCII in the host 4/2/4, `http://127.0.0.1:+7600` 4/4/4
+  (`http://[::1` and `http://host:` were already 2); non-UTF-8 `TICKBREW_TOKEN` exit 4; `serve --help` on a closed
+  stdout exit 101 with "failed printing to stdout: Broken pipe". Fix: `parse_server` rejects a bracketed non-IPv6
+  host, control or non-ASCII host bytes and a non-digit port, so all three commands exit 2 with the same message;
+  `TICKBREW_TOKEN is not valid UTF-8` (exit 2, token never printed); `serve --help` uses `client::out_line`; `/proc`
+  helpers and their tests gated to Linux (only the `/proc` statements inside the auth-table test); token-file test
+  split (`a_non_utf8_token_file_path_is_accepted` Linux-only). New cli tests: malformed servers, well-formed servers
+  (passed before and after), non-UTF-8 token, `serve --help` closed stdout. Writer GREEN: cli 23, e2e 21, build and
+  fmt clean; macOS `cargo check` not run (no rustup). Finding (follow-up): `serve`'s `listening on` `println!`
+  (`serve.rs:375`) can panic on a closed stdout too. Orchestrator: diff inside surfaces (+167/-19), spot check cli
+  23 passed, no process left.
+- **L19 (2026-12-10, T3 Neon review):** commit `44f8034`. Clean: uppercase hosts, ports 0 and 65535, trailing
+  slash, `+7600`, empty port, `[bad]`, control/DEL/non-ASCII hosts; non-UTF-8 token; `serve --help`; no ungated
+  `/proc` read left; token-file split loses no coverage. Accepted for one correction batch: (blocker) authorities
+  that `http::Uri` rejects (`a[b]`, `bad]`, `"<>\^`{|}`) still pass `parse_server`, so `read`/`exec` exit 4 and
+  `watch` 2; fix by validating `http://{host:port}/` with `hyper::Uri`. (major, regression) `[fe80::1%1]` (numeric
+  zone) parsed before and is now rejected; accept numeric zones only. (major) the whole supervisor test was gated to
+  Linux, dropping its portable mode and live-socket assertions; gate only its `/proc` block. (minor) non-UTF-8
+  `TICKBREW_SERVER` silently ignored: exit 2. (minor) three T2 tests gated to Linux without reading `/proc`.
+  (minor, L18 finding) `listening on` `println!` panics on a closed stdout: write it with `client::out_line` and
+  keep serving. Same writer.
+- **L20 (2026-12-10, T3 correction evidence):** `parse_server` validates `http://{host:port}/` with `hyper::Uri`
+  and, because `hyper::Uri` accepted `a[b]`, rejects ``[ ] " < > \ ^ ` { | }`` in a non-IPv6 host (RED: `read
+  http://a[b]:7600` exit 4); numeric IPv6 zones accepted again, named/empty/out-of-range zones rejected (RED:
+  `[fe80::1%1]` exit 2); supervisor test ungated except its `/proc` block; `TICKBREW_SERVER is not valid UTF-8` exit
+  2 (RED: exit 4); three T2 tests ungated (`kill_engine_of` stays gated); `listening on` written with
+  `client::out_line`, serve keeps running on a closed stdout (new `serve_keeps_running_when_stdout_is_closed`, RED:
+  exit 101; bind-then-drop port, rare flake possible). Writer GREEN: cli 25, e2e 21, build and fmt clean; macOS
+  check not run (no rustup). Orchestrator: diff inside surfaces (+152/-33), spot check cli 25 passed, no process
+  left.
+- **L21 (2026-12-10, T3 Neon re-check):** commit `bd641dd`. All six L19 findings resolved, NO BLOCKERS. New minors:
+  (1) regression from `bd641dd`: a non-UTF-8 `TICKBREW_SERVER` now overrides an explicit `--server` (the variable
+  is read eagerly); (2) `serve_keeps_running_when_stdout_is_closed` runs a real engine without `SERIAL`. Maintainer
+  chose "Corrige los dos ahora (Recomendado)" (an exception to the one-batch rule, because (1) is a known
+  regression of the `--server` flag): minimal fix on the same writer, orchestrator diff check and CLI suite, no
+  further Neon round.
+- **L22 (2026-12-10, T3 close):** `setup` matches `--server` first and reads `TICKBREW_SERVER` only without it
+  (RED: `read` exit 2 "TICKBREW_SERVER is not valid UTF-8" with an explicit `--server`); `--token-file` already
+  won over `TICKBREW_TOKEN` without reading it, now pinned; new
+  `an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable`;
+  `serve_keeps_running_when_stdout_is_closed` holds `SERIAL`. Orchestrator: diff inside surfaces (+46/-8), cli 26
+  passed, no process left. T3 done. Next: T4 and T5 wait for the agy Claude quota (L17).
+- **L23 (2026-12-10, maintainer correction, verbatim):** "'agy' no nos debe frenar, aunque fué declarado como el
+  ejecutor primario con claude-sonnet, esto es únicamente para ahorrar la cuota de calidad con la que contamos en
+  Claude Pro. La cuota en extremo reducida que nos "regala" Google vía 'agy' es solo para sacarle provecho y no
+  dejarla ociosa en dicho plan, por el momento todavía tenemos poco menos del 20% de cuota de 5h y 25% en la
+  semanal que vence hoy a las 5pm. Aprovechemos esa "gasolina" que aún nos queda." This supersedes L17's "T4 and T5
+  wait for the agy quota": T4 and T5 run now on `tickbrew-writer`; `CLAUDE.md` rule 6 now says agy is never a gate.
+  The work continues in a fresh session (context size).
