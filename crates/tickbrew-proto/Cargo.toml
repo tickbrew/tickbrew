@@ -1,0 +1,11 @@
+[package]
+name = "tickbrew-proto"
+description = "TickBrew engine protocol v0: NDJSON message types"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
