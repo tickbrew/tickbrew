@@ -21,33 +21,37 @@ function start(name: string, args: string[], spawned: ChildProcess[]): Promise<I
   const stderr = () => err;
   return new Promise((resolve, reject) => {
     let buf = '';
-    // Kill, wait for the exit and the stderr drain (bounded), and only then build the message.
-    const fail = (why: string) => {
+    let settled = false;
+    // The first path to commit (success, timeout, spawn error, early exit) wins; stdout keeps draining either way.
+    const commit = (): boolean => {
+      if (settled) return false;
+      settled = true;
       clearTimeout(timer);
+      child.stdout!.off('data', onData);
+      child.stdout!.resume();
       child.removeAllListeners('exit');
       child.removeAllListeners('error');
+      return true;
+    };
+    // Kill, wait for the exit and the stderr drain (bounded), and only then build the message.
+    const fail = (why: string) => {
+      if (!commit()) return;
       void killAndWait(child).then(() => reject(new Error(`${name}: ${why}\nstderr:\n${err}`)));
+    };
+    const onData = (chunk: string) => {
+      buf += chunk;
+      const addr = completeLineAfter(buf, LISTENING);
+      if (addr !== null && commit()) resolve({ child, url: `http://${addr}`, stderr });
     };
     const timer = setTimeout(() => fail('no "listening on" line within 60 s'), 60_000);
     child.on('error', (e) => fail(`cannot start ${TICKBREW_BIN}: ${e.message}`));
     child.on('exit', (code, sig) => {
+      if (!commit()) return;
       // the exit can precede the last stderr chunks: let them drain before reporting
-      clearTimeout(timer);
-      child.removeAllListeners('error');
       void closedOrTimeout(child, 5_000).then(() => reject(new Error(`${name}: exited before listening (code ${code}, signal ${sig})\nstderr:\n${err}`)));
     });
     child.stdout!.setEncoding('utf8');
-    child.stdout!.on('data', (chunk: string) => {
-      buf += chunk;
-      const addr = completeLineAfter(buf, LISTENING);
-      if (addr !== null) {
-        clearTimeout(timer);
-        child.removeAllListeners('exit');
-        child.removeAllListeners('error');
-        child.stdout!.resume(); // keep draining so the child never blocks on a full pipe
-        resolve({ child, url: `http://${addr}`, stderr });
-      }
-    });
+    child.stdout!.on('data', onData);
   });
 }
 

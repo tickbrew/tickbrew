@@ -48,9 +48,12 @@ export interface WatchedChild {
 
 export function watchChild(child: ChildProcess): WatchedChild {
   let failure: Error | null = null;
-  child.on('error', (e) => { failure = e; });
-  // a failed spawn emits `error`, then `close` (code -2): both resolve the same way
-  const exited = new Promise<number | null>((resolve) => { child.on('close', (code) => resolve(failure ? null : code)); });
+  // `exited` never rejects. A failed spawn usually emits `error` then `close`, but resolve on `error` too so a
+  // missing `close` cannot hang the waiter; the first resolution wins.
+  const exited = new Promise<number | null>((resolve) => {
+    child.on('error', (e) => { failure = e; resolve(null); });
+    child.on('close', (code) => resolve(failure ? null : code));
+  });
   return { exited, spawnError: () => failure };
 }
 

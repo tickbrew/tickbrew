@@ -274,3 +274,19 @@ they run one after another; no parallel writers.
   no RED against the old inline loop; `start()` failure paths have no unit test (they need a spawned binary).
   Writer GREEN: Vitest 61, typecheck clean, `test:real` 3 runs 5/5 each (~12.6 s), no `/tmp/tbr-*`, no
   `tickbrew` process. Orchestrator: diff inside surfaces (+49/-30 plus 127 new), spot check Vitest 61 passed.
+- **L26 (2026-12-10, T4 Neon review):** commit `ae84849`, NO BLOCKERS. Accepted for one correction batch: (major)
+  `fail()` and the `exit` handler reject only after awaiting the child's close while the stdout listener stays
+  active, so a `listening on` line drained in that window resolves `start()` with a dead child; add a `settled`
+  guard that detaches the listener and keeps stdout draining. (minor) `watchChild` resolves `exited` only on
+  `close`; resolve it on `error` too. (minor) tests: `sleep 30` child not reaped on a failing assertion; spawn-error
+  test with piped stdio; prompt `killAndWait` on an exited child; a `closedOrTimeout` stderr-drain test.
+  (pre-existing, accepted) `Scope.cli` cleanup does not await the killed CLI child. Follow-up, out of scope: a
+  `SIGKILL`ed timed-out serve leaves its engine child to exit on stdin EOF after the scratch root is removed. Same
+  writer.
+- **L27 (2026-12-10, T4 correction evidence):** `start()` commits through one `settled` guard (`commit()` clears the
+  timer, detaches the named stdout listener, keeps stdout draining, drops `exit`/`error`); `watchChild` resolves
+  `exited` on `error` too (RED: a fake emitter with `error` and no `close` hung until the timeout); tests reap
+  `sleep 30` in `finally`, use piped stdio for the spawn error, bound `killAndWait` on an exited child under 500 ms,
+  and check `closedOrTimeout` captures all stderr; `Scope.cli` cleanup awaits `killAndWait`. No unit test for the
+  late stdout line in `start()` (needs a spawned binary). Writer GREEN: Vitest 63, typecheck clean, `test:real`
+  5/5, no `/tmp/tbr-*`, no process. Orchestrator: diff inside surfaces (+63/-31), spot check Vitest 63 passed.

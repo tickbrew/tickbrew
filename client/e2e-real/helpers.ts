@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { expect, request, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { WebSocket } from 'ws';
 import { SCRIPT_BAND, SHOTS_DIR, TICKBREW_BIN } from './env.ts';
-import { awaitExit, watchChild, type WatchedChild } from './setup-util.ts';
+import { awaitExit, killAndWait, watchChild, type WatchedChild } from './setup-util.ts';
 
 export type Token = 'dev-alice' | 'dev-bob';
 export const VIEWPORT = { width: 1280, height: 720 };
@@ -48,7 +48,7 @@ export class Scope {
   }
   cli(server: string, token: Token | null, args: string[]): Cli {
     const c = runCli(server, token, args);
-    this.add(() => { if (c.child.exitCode === null && c.child.signalCode === null) c.child.kill('SIGKILL'); });
+    this.add(() => killAndWait(c.child));
     return c;
   }
   async close(): Promise<void> {
