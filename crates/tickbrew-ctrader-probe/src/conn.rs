@@ -1,0 +1,220 @@
+//! One WebSocket connection: `ProtoMessage` per binary message, heartbeat, `clientMsgId`
+//! correlation, JSON-line output and unknown-outcome reporting. Requests are never resent.
+
+use std::io::Write;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+use tickbrew_ctrader::convert;
+use tickbrew_ctrader::framing::{decode_ws, encode_ws, wrap};
+use tickbrew_ctrader::pb::*;
+use tokio::net::TcpStream;
+use tokio::time::{Instant, Interval, interval_at, sleep_until};
+use tokio_tungstenite::tungstenite::Message as Ws;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+use crate::ProbeError;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// What an incoming non-correlated message turned out to be.
+pub enum Seen {
+    Execution(ProtoOaExecutionEvent),
+    OrderError,
+    Other,
+}
+
+/// Outcome of waiting for an execution event.
+pub enum Exec {
+    Got(ProtoOaExecutionEvent),
+    Unknown,
+    Failed,
+}
+
+pub struct Conn<'a> {
+    ws: Socket,
+    out: &'a mut dyn Write,
+    pub timeout: Duration,
+    hb: Interval,
+    next_id: u64,
+    /// Display digits for prices of the probed symbol (5 until the symbol is loaded).
+    pub digits: u32,
+    /// Latest `(bid, ask)` seen on spots.
+    pub quote: Option<(Decimal, Decimal)>,
+    /// Requests whose outcome stayed unknown.
+    pub unknown: usize,
+}
+
+pub fn payload<M: Message + Default>(m: &ProtoMessage) -> Result<M, ProbeError> {
+    M::decode(m.payload.as_deref().unwrap_or_default())
+        .map_err(|e| ProbeError::Protocol(format!("undecodable payload {}: {e}", m.payload_type)))
+}
+
+fn is_token_error(code: &str) -> bool {
+    let c = code.to_ascii_uppercase();
+    c.contains("TOKEN") || c == "CH_ACCESS_TOKEN_INVALID"
+}
+
+impl<'a> Conn<'a> {
+    pub async fn connect(
+        url: &str,
+        out: &'a mut dyn Write,
+        timeout: Duration,
+        heartbeat: Duration,
+    ) -> Result<Self, ProbeError> {
+        // A second install fails harmlessly: some provider is already in place.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+        let (ws, _) = connect_async(url).await.map_err(|e| ProbeError::Connect(e.to_string()))?;
+        Ok(Self {
+            ws,
+            out,
+            timeout,
+            hb: interval_at(Instant::now() + heartbeat, heartbeat),
+            next_id: 1,
+            digits: 5,
+            quote: None,
+            unknown: 0,
+        })
+    }
+
+    pub fn emit(&mut self, v: Value) -> Result<(), ProbeError> {
+        writeln!(self.out, "{v}").and_then(|()| self.out.flush()).map_err(|e| ProbeError::Output(e.kind()))
+    }
+
+    async fn send_msg(&mut self, m: &ProtoMessage) -> Result<(), ProbeError> {
+        self.ws.send(Ws::Binary(encode_ws(m).into())).await.map_err(|_| ProbeError::Closed)
+    }
+
+    /// Receives the next message, sending heartbeats meanwhile; `None` at `deadline`.
+    pub async fn recv(&mut self, deadline: Instant) -> Result<Option<ProtoMessage>, ProbeError> {
+        loop {
+            tokio::select! {
+                () = sleep_until(deadline) => return Ok(None),
+                _ = self.hb.tick() => {
+                    let hb = wrap(ProtoPayloadType::HeartbeatEvent as u32, &ProtoHeartbeatEvent::default(), None);
+                    self.send_msg(&hb).await?;
+                }
+                next = self.ws.next() => match next {
+                    Some(Ok(Ws::Binary(b))) => {
+                        return decode_ws(&b).map(Some).map_err(|e| ProbeError::Protocol(e.to_string()));
+                    }
+                    Some(Ok(Ws::Close(_))) | None => return Err(ProbeError::Closed),
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => return Err(ProbeError::Closed),
+                },
+            }
+        }
+    }
+
+    /// Handles errors and events; everything else is reported as `Seen::Other`.
+    pub fn on_message(&mut self, m: &ProtoMessage) -> Result<Seen, ProbeError> {
+        use ProtoOaPayloadType as P;
+        let t = m.payload_type;
+        if t == P::ProtoOaErrorRes as u32 {
+            let e: ProtoOaErrorRes = payload(m)?;
+            let description = e.description.unwrap_or_default();
+            return Err(if is_token_error(&e.error_code) {
+                ProbeError::TokenInvalidated(e.error_code)
+            } else {
+                ProbeError::Remote { code: e.error_code, description }
+            });
+        }
+        if t == P::ProtoOaAccountsTokenInvalidatedEvent as u32 {
+            let e: ProtoOaAccountsTokenInvalidatedEvent = payload(m)?;
+            return Err(ProbeError::TokenInvalidated(e.reason.unwrap_or_else(|| "token invalidated".into())));
+        }
+        if t == P::ProtoOaSpotEvent as u32 {
+            let e: ProtoOaSpotEvent = payload(m)?;
+            let d = self.digits;
+            let px = |v: Option<u64>| v.and_then(|v| i64::try_from(v).ok()).and_then(|v| convert::price_from_e5(v, d));
+            let (bid, ask) = (px(e.bid), px(e.ask));
+            if let (Some(b), Some(a)) = (bid.or(self.quote.map(|q| q.0)), ask.or(self.quote.map(|q| q.1))) {
+                self.quote = Some((b, a));
+            }
+            let ts = e.timestamp.and_then(convert::ms_to_ns);
+            self.emit(json!({"event":"spot","symbolId":e.symbol_id,"bid":bid.map(|d| d.to_string()),
+                "ask":ask.map(|d| d.to_string()),"ts_ns":ts}))?;
+            return Ok(Seen::Other);
+        }
+        if t == P::ProtoOaExecutionEvent as u32 {
+            let e: ProtoOaExecutionEvent = payload(m)?;
+            let d = self.digits;
+            let name = ProtoOaExecutionType::try_from(e.execution_type).map_or("UNKNOWN", |x| x.as_str_name());
+            let price = e.order.as_ref().and_then(|o| o.limit_price).and_then(|p| convert::price_from_f64(p, d));
+            self.emit(json!({"event":"execution","executionType":name,
+                "orderId":e.order.as_ref().map(|o| o.order_id),
+                "clientOrderId":e.order.as_ref().and_then(|o| o.client_order_id.clone()),
+                "limitPrice":price.map(|p| p.to_string()),
+                "positionId":e.position.as_ref().map(|p| p.position_id),
+                "dealId":e.deal.as_ref().map(|x| x.deal_id),"errorCode":e.error_code}))?;
+            return Ok(Seen::Execution(e));
+        }
+        if t == P::ProtoOaOrderErrorEvent as u32 {
+            let e: ProtoOaOrderErrorEvent = payload(m)?;
+            self.emit(json!({"event":"order_error","errorCode":e.error_code,"orderId":e.order_id,
+                "description":e.description}))?;
+            return Ok(Seen::OrderError);
+        }
+        Ok(Seen::Other)
+    }
+
+    fn unknown_outcome(&mut self, name: &str, id: &str) -> Result<(), ProbeError> {
+        self.unknown += 1;
+        self.emit(json!({"event":"unknown","request":name,"clientMsgId":id,"timeout_ms":self.timeout.as_millis() as u64}))
+    }
+
+    async fn send_request<M: Message>(&mut self, ptype: u32, msg: &M) -> Result<String, ProbeError> {
+        let id = format!("probe-{}", self.next_id);
+        self.next_id += 1;
+        self.send_msg(&wrap(ptype, msg, Some(id.clone()))).await?;
+        Ok(id)
+    }
+
+    /// Sends one request and waits for the response carrying its `clientMsgId`. On timeout the
+    /// outcome is reported as `unknown` and `Ok(None)` is returned; the request is never resent.
+    pub async fn request<M: Message>(&mut self, name: &str, ptype: u32, msg: &M) -> Result<Option<ProtoMessage>, ProbeError> {
+        let id = self.send_request(ptype, msg).await?;
+        let deadline = Instant::now() + self.timeout;
+        while let Some(m) = self.recv(deadline).await? {
+            if m.client_msg_id.as_deref() == Some(id.as_str()) {
+                self.on_message(&m)?;
+                return Ok(Some(m));
+            }
+            self.on_message(&m)?;
+        }
+        self.unknown_outcome(name, &id)?;
+        Ok(None)
+    }
+
+    /// Sends an order request (no synchronous reply) and waits for the execution event `want`.
+    pub async fn order<M: Message>(&mut self, name: &str, ptype: u32, msg: &M, want: ProtoOaExecutionType) -> Result<Exec, ProbeError> {
+        let id = self.send_request(ptype, msg).await?;
+        self.emit(json!({"event":"request","request":name,"clientMsgId":id}))?;
+        let deadline = Instant::now() + self.timeout;
+        while let Some(m) = self.recv(deadline).await? {
+            match self.on_message(&m)? {
+                Seen::Execution(e) if e.execution_type == want as i32 => return Ok(Exec::Got(e)),
+                Seen::Execution(e) if matches!(ProtoOaExecutionType::try_from(e.execution_type),
+                    Ok(ProtoOaExecutionType::OrderRejected | ProtoOaExecutionType::OrderCancelRejected | ProtoOaExecutionType::OrderExpired)) => return Ok(Exec::Failed),
+                Seen::OrderError => return Ok(Exec::Failed),
+                _ => {}
+            }
+        }
+        self.unknown_outcome(name, &id)?;
+        Ok(Exec::Unknown)
+    }
+
+    /// Handles incoming events for `window` (spots, executions).
+    pub async fn watch(&mut self, window: Duration) -> Result<(), ProbeError> {
+        let deadline = Instant::now() + window;
+        while let Some(m) = self.recv(deadline).await? {
+            self.on_message(&m)?;
+        }
+        Ok(())
+    }
+}
