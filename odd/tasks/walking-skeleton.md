@@ -73,10 +73,10 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     directory, covering AC3, AC4, AC5, AC6a/b/c (alice and bob in separate browser contexts) and one CLI step (AC7);
     `scripts/demo.sh` is the single command of AC1.
 - **S11 — Role chain.** Opus orchestrates and writes orchestration artifacts only; agy Hydrogen scouts (plan mode,
-  read-only); Sonnet (`tickbrew-writer`) writes code and tests; agy Hydrogen (auto) writes only specified
-  boilerplate; agy Neon reviews the diff before closing substantial tasks; agy Claude Opus is the independent
-  verifier for units that name a high-risk item (L20). Configured in this repository (`CLAUDE.md`,
-  `.claude/agents/`, `tools/agy/`).
+  read-only); Sonnet writes code and tests, through agy first (`tools/agy/write.sh`, Claude Sonnet via agy) and the
+  Claude Code `tickbrew-writer` sub-agent as fallback (L22); agy Hydrogen writes only specified boilerplate; agy Neon
+  reviews the diff before closing substantial tasks; a Claude Code Sonnet sub-agent is the independent verifier for
+  units that name a high-risk item. Configured in this repository (`CLAUDE.md`, `.claude/agents/`, `tools/agy/`).
 - **S12 — Legacy.** Reuse only branding (logos, colours, graphics) from `../tickbrew-legacy`; no architecture or
   pinned versions.
 
@@ -88,9 +88,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
-| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier agy Opus (risk items 2 and 4); Neon review | in verification | `b2a97b3` |
-| T4 | S8 | delegated Sonnet (route changed L19: little repetitive code); Neon review | authorized, after H1 | |
-| T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
+| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier (risk items 2 and 4; pilot agy Opus, L20); Neon review | correction pending (L23) | `b2a97b3` |
+| T4 | S8 | agy Sonnet writer, `tickbrew-writer` fallback (L19, L22); Neon review | authorized, after H1 | |
+| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
 
@@ -282,3 +282,23 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `grant`/`revoke` from a read-only grantee (owner-only anyway). Orchestrator spot check: `cargo test -p tickbrew
   --test e2e` 8 passed, fmt clean, no stray processes. Commit `b2a97b3` (with contract wording in
   `docs/gateway-api-v0.md`). Verifier (agy Opus) and Neon review running.
+- **L22 (2026-12-09, maintainer, verbatim):**
+
+  > Vi ahoira que usaste opus por agy y se comió su cuota limitada de gemini muy rápido, casi bajo al 51%.  Creo que
+  > la mejor opción será usarlo como respaldo del ejecutor, escritor sonnet, sugiero usarlo primero antes que el
+  > propio de claude para que agote su cuota primero el de gemini, dado que es mas mecánico su uso y no redunda para
+  > una revisión de una implementación del mismo modelo pero en otro canal 'agy'.
+
+  Decision: new `tools/agy/write.sh` (default `claude-sonnet-5-5-high`, `write-settings.json` allow-list, writer
+  rules from `.claude/agents/tickbrew-writer.md`, exit 4 without a `## Report`) is the primary writer; the
+  `tickbrew-writer` sub-agent is the fallback. The independent verifier returns to a Claude Code Sonnet sub-agent.
+  The agy Opus pilot on H1 was stopped before it wrote anything (maintainer: its quota was about to run out);
+  `tools/agy/verify.sh` and `verify-settings.json` were removed. H1 order changed: Neon fixes first (the binary
+  does not build, any verifier would hit it), then the Claude Code verifier on the corrected commit.
+- **L23 (2026-12-09, H1 Neon review):** (blocker, confirmed by the orchestrator with `cargo check -p tickbrew --bin
+  tickbrew`: E0277) `rustix` lacks the `std` feature, so `std::fs::File` is not `rustix::fd::AsFd` and the binary
+  does not build; tests passed only because the dev-dependency `tempfile` unifies `rustix/std`. Lesson: spot checks
+  also run `cargo build` (non-test). (major, accepted) `--no-spawn-engine` still locks the runtime dir; lock only when
+  `serve` spawns the engine. (minor, accepted) retry `flock` on `EINTR`. (minor, deferred) socket removal race when
+  `--engine-socket` points outside the runtime dir into another serve's directory. Pre-existing: `gone()` in e2e
+  reads `/proc` (Linux-only).

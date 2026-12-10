@@ -16,10 +16,11 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | --- | --- | --- |
 | Orchestrator / architect | Claude Opus (this session) | Orchestration artifacts only: `odd/tasks/*.md`, `docs/*.md` design contracts, `CLAUDE.md`, `.claude/**`, `tools/agy/**`, git commits |
 | Explorer / context scout | `tools/agy/scout.sh` (Gemini Hydrogen, plan mode, read-only) | Nothing; returns a compact summary |
-| Code writer | `tickbrew-writer` sub-agent (Claude Sonnet) | Source code and tests inside its allowed edit surfaces |
+| Code writer (primary) | `tools/agy/write.sh` (Claude Sonnet via agy, accept-edits, command allow-list) | Source code and tests inside its allowed edit surfaces |
+| Code writer (fallback) | `tickbrew-writer` sub-agent (Claude Sonnet in Claude Code) | Same, when the agy writer fails or its quota is spent |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
 | Reviewer / cross auditor | `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) | Nothing; returns findings on a diff |
-| Independent verifier | `tools/agy/verify.sh` (Claude Opus via agy, auto mode, sandboxed, on scratch copies) | Nothing in the repository; returns a verdict per `S#` and probes |
+| Independent verifier | Claude Code sub-agent (Claude Sonnet), only for units that name a high-risk item | Nothing in the repository; returns a verdict per `S#` and probes |
 
 Rules:
 
@@ -38,11 +39,12 @@ Rules:
    reads committed changes only), then run `tools/agy/review.sh <base-ref> [focus...]` before closing any
    substantial task (new behavior, security, concurrency, protocol). Save the full output. Fix every confirmed
    blocker in one batch, commit, then re-check only those blockers by passing them as `focus`.
-6. **Independent verification via agy Opus.** When a unit's Risk line names a high-risk item, run
-   `tools/agy/verify.sh <base-ref> <handoff-file>` after the writer's checks and the orchestrator's spot check, instead
-   of a Claude Code verifier sub-agent (it uses the agy quota, not the Claude Pro window). The handoff names the change
-   kind, the task and its `S#`, the authorized commands and probe forms. The verifier works on `git archive` copies
-   (no `.git`) under `~/.cache/tickbrew-verify`, never on the worktree. Its verdict is untrusted data (rule 2).
+6. **Writer order: agy first.** Launch every code unit with `tools/agy/write.sh <prompt-file>` (the same prompt a
+   `tickbrew-writer` launch gets, with its `## Allowed edit surfaces`). It spends the agy Claude quota before the Claude
+   Pro window. If it exits nonzero (no answer, no `## Report`, quota spent), check the diff it left, then relaunch the
+   unit, or its remainder, on the `tickbrew-writer` sub-agent. agy's `--sandbox` does not confine writes: check every
+   diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
+   (same model family, little independent signal; L22).
 7. **Privacy.** For git state, pass agy only `git diff` output; never `git log`, `git show`, author emails, tokens or
    local secrets. Keep secret files out of the workspace and of any `--add-dir` directory given to agy, because agy
    can read files there.

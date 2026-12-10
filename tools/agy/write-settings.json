@@ -2,9 +2,14 @@
   "permissions": {
     "allow": [
       "command(cargo)",
+      "command(npm)",
+      "command(npx)",
+      "command(node)",
+      "command(mktemp)",
       "command(curl)",
       "command(kill)",
       "command(ps)",
+      "command(pgrep)",
       "command(sleep)",
       "command(ls)",
       "command(cat)",
@@ -16,7 +21,8 @@
       "command(find)",
       "command(stat)",
       "command(diff)",
-      "command(sha256sum)"
+      "command(git status)",
+      "command(git diff)"
     ]
   }
 }
