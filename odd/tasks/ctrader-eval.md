@@ -199,3 +199,9 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   the registration guide the maintainer shared (https://help.ctrader.com/open-api/api-application/): "submitted"
   until Spotware answers by email, redirect URIs added after approval, default redirect only for the Playground.
   AC3 remaining: the prototype decision window.
+- **L15 (2026-12-10, AC3 decision window, verbatim choices):** prototype: "Sí, demo en Fusion Markets
+  (Recomendado)" (open the prototype feature now; credential-free parts proceed while Spotware reviews the
+  application; the live connection waits for approval). Publishing: "Perfil tickbrew/.github (Recomendado)" only:
+  public repository `tickbrew/.github` created and `8f60316` pushed (noreply author); `https://github.com/tickbrew`
+  shows the profile. No push or PR of `feat/ctrader-eval` or `chore/license-readme` was authorized. ctrader-eval is
+  closed; the prototype continues in `odd/tasks/ctrader-probe.md`.
