@@ -93,3 +93,18 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   a demo account at either broker. Still to confirm in T2: whether the Open API application (client id and
   secret) is registered per cTrader ID independently of the broker, and how long Spotware's approval takes.
   Credentials stay outside the workspace (`CLAUDE.md` rule 7).
+- **L5 (2026-12-10, scout results):** both Hydrogen scouts exit 0 (the first Nautilus attempt was auto-denied a
+  non-allow-listed command and was relaunched with "only ls/cat/head/tail/wc/grep/rg/find, no pipes"). Raw output,
+  untrusted, copied to `/var/tmp/tickbrew-ctrader-eval/`. Spot check: `pub trait ExecutionClient` at
+  `nautilus-common-0.69.0/src/clients/execution.rs:107` and `async fn generate_mass_status` at `:458` confirmed.
+  Key findings for T2: Nautilus 0.69 has no pure-Rust live adapter to copy (only the sandbox client and PyO3
+  wrappers); a custom adapter implements `DataClient` and `ExecutionClient` plus factories registered via
+  `LiveNodeBuilder::add_data_client` / `add_exec_client`; `nautilus-network` offers `SocketClient` (TLS, framing,
+  heartbeat, reconnect), `WebSocketClient` and a GCRA rate limiter. cTrader: protobuf over TLS TCP or WebSocket at
+  `demo.ctraderapi.com:5035`, 4-byte length prefix, heartbeat every 10 s; `.proto` MIT; app registration needs
+  manual Spotware approval (duration unverified); OAuth access token ~30 days, refresh token; spot prices are
+  integers scaled by 10^5, order prices `double`, volumes in cents; `clientOrderId` up to 50 chars; hedged vs
+  netted accounts; `ProtoOAReconcileReq` and `ProtoOADealListReq` for reconciliation; 50 req/s, 5 req/s for
+  history. Rust crates: `ctrader-rs` (MIT, 0.1.2), `ctrader_connector` (LGPL-3.0, 0.3.10). The 10^5 scale, the
+  order-price `double` and the tick-history encoding must be checked against the `.proto` files in T2. Next:
+  fresh chat after the Claude 5h reset (L3); T1 writer, then T2 document.
