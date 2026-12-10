@@ -144,17 +144,17 @@ fn default_runtime_dir() -> anyhow::Result<PathBuf> {
     Ok(std::env::temp_dir().join(format!("tickbrew-{uid}")))
 }
 
-/// Takes the exclusive advisory lock on `<dir>/serve.lock` for the life of the returned file (std opens it
-/// close-on-exec, so the engine child never inherits it). The file itself is never unlinked.
-fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
+/// Takes an exclusive non-blocking advisory lock on `path` for the life of the returned file (std opens it
+/// close-on-exec, so the engine child never inherits it). The file itself is never unlinked. `busy` is the
+/// error when another process holds the lock.
+fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join("serve.lock");
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let locked = loop {
         match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
@@ -164,12 +164,44 @@ fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
     };
     match locked {
         Ok(()) => Ok(file),
-        Err(rustix::io::Errno::WOULDBLOCK) => bail!(
-            "another tickbrew serve is already running on runtime directory {}",
-            dir.display()
-        ),
+        Err(rustix::io::Errno::WOULDBLOCK) => bail!("{}", busy()),
         Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
     }
+}
+
+/// Locks `<dir>/serve.lock`: one serve per runtime directory.
+fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
+    lock_file(&dir.join("serve.lock"), || {
+        format!(
+            "another tickbrew serve is already running on runtime directory {}",
+            dir.display()
+        )
+    })
+}
+
+/// Locks `<socket>.lock`, a sibling of the engine socket: one serve per spawned engine socket, wherever its
+/// runtime directory is.
+fn lock_engine_socket(socket: &Path) -> anyhow::Result<std::fs::File> {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    lock_file(Path::new(&name), || {
+        format!(
+            "another tickbrew serve uses the engine socket {}",
+            socket.display()
+        )
+    })
+}
+
+/// Who a socket file is: device, inode and change time. A freed inode number is reused at once on some
+/// filesystems, so the inode alone cannot tell a replacement from the original; the change time (which a new
+/// file always gets fresh) can.
+type FileIdentity = (u64, u64, i64, i64);
+
+fn identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
 }
 
 /// The engine child, killed when dropped. `_stdin` is the write end of the child's stdin pipe: when this
@@ -251,6 +283,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(|| runtime_dir.join("engine.log"));
 
+    // Held until `run` returns, after the runtime-dir lock: the socket may live outside the runtime directory.
+    let _socket_lock = if options.spawn_engine {
+        Some(lock_engine_socket(&socket)?)
+    } else {
+        None
+    };
+
     if options.spawn_engine && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         bail!(
             "an engine is already listening on {}; refusing to start another or attach to it \
@@ -298,6 +337,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
         );
     }
 
+    // The socket now at the path is our own engine's: remove only that file at shutdown.
+    let socket_identity = if child.is_some() {
+        identity(&socket)
+    } else {
+        None
+    };
+
     let listener = tokio::net::TcpListener::bind(options.listen)
         .await
         .with_context(|| format!("binding {}", options.listen))?;
@@ -309,10 +355,10 @@ async fn run(options: Options) -> anyhow::Result<()> {
         served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
         () = shutdown_signal() => Ok(()),
     };
-    // Dropping the child kills it; the socket file is ours to remove when we spawned the engine. The lock is
-    // still held here, so no other serve can have replaced the socket.
+    // Dropping the child kills it. The socket file is removed only if it is still the one our engine bound:
+    // an engine started by hand (which takes no lock) may have replaced it.
     drop(child);
-    if options.spawn_engine {
+    if socket_identity.is_some() && identity(&socket) == socket_identity {
         let _ = std::fs::remove_file(&socket);
     }
     served

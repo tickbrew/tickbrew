@@ -5,6 +5,7 @@ mod common;
 
 use std::{
     io::{BufRead, BufReader, Write},
+    os::unix::fs::MetadataExt,
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::{Command, Stdio},
@@ -812,7 +813,11 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
         .unwrap();
     assert!(!second.status.success(), "{second:?}");
     let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(stderr.contains("already listening"), "{stderr}");
+    // The socket lock refuses before the engine on the socket is even probed.
+    assert!(
+        stderr.contains("uses the engine socket") && stderr.contains(socket.to_str().unwrap()),
+        "{stderr}"
+    );
     assert!(
         !other.path().join("engine2.log").exists(),
         "no second engine was spawned"
@@ -1040,6 +1045,161 @@ fn engine_child_does_not_inherit_serve_lock() {
     }
 }
 
+/// Kills serve `server`'s engine child and waits until it is gone, leaving its socket file behind (stale).
+#[cfg(target_os = "linux")]
+fn kill_engine_of(server: &Server) {
+    let socket = server.dir.path().join("rt").join("engine.sock");
+    let engines = children_of(server.pid());
+    assert_eq!(engines.len(), 1, "{engines:?}");
+    let _ = Command::new("kill")
+        .args(["-KILL", &engines[0].to_string()])
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gone(engines[0]) {
+        assert!(Instant::now() < deadline, "engine {} survived", engines[0]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The socket file stays, but nothing may still listen on it: it is stale.
+    while UnixStream::connect(&socket).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "something still listens on {socket:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs `tickbrew serve` with its own runtime dir and `--engine-socket socket` until it exits (killed after
+/// 60 s, which fails the caller's assertions: a serve that should refuse keeps running).
+fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(dir.join("rt"))
+        .arg("--engine-log")
+        .arg(dir.join("engine.log"))
+        .arg("--engine-socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let waiter = std::thread::spawn(move || child.wait_with_output().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !waiter.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !waiter.is_finished() {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    waiter.join().unwrap()
+}
+
+/// S3 / AC3a: a second serve pointed at a spawned engine's socket refuses, live or stale, and removes nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn second_serve_on_the_same_engine_socket_refuses_and_leaves_it() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let a = Server::real(None);
+    let socket = a.dir.path().join("rt").join("engine.sock");
+    let b_dir = tempfile::tempdir().unwrap();
+
+    let out = serve_on_socket(b_dir.path(), &socket);
+    assert!(!out.status.success(), "live socket: {out:?}");
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "A's socket still accepts connections"
+    );
+
+    kill_engine_of(&a);
+    assert!(socket.exists(), "the stale socket file stays");
+    let before = std::fs::metadata(&socket).unwrap().ino();
+    let out = serve_on_socket(b_dir.path(), &socket);
+    assert!(!out.status.success(), "stale socket: {out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(socket.to_str().unwrap()),
+        "the error names the socket: {stderr}"
+    );
+    assert!(
+        !b_dir.path().join("engine.log").exists(),
+        "B spawned no engine"
+    );
+    assert_eq!(
+        std::fs::metadata(&socket).map(|m| m.ino()).ok(),
+        Some(before),
+        "A's socket file is untouched"
+    );
+}
+
+/// S3 / AC3b: stopping a serve never removes a socket that another engine (started by hand) now owns.
+#[cfg(target_os = "linux")]
+#[test]
+fn stopping_a_serve_leaves_a_socket_another_engine_took_over() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut a = Server::real(None);
+    let socket = a.dir.path().join("rt").join("engine.sock");
+    kill_engine_of(&a);
+    let mut hand = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .arg("engine")
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--exit-on-stdin-eof")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the hand-started engine never listened"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    a.terminate();
+    assert!(
+        UnixStream::connect(&socket).is_ok(),
+        "the hand-started engine's socket survives A's shutdown"
+    );
+    assert!(
+        hand.0.try_wait().unwrap().is_none(),
+        "the engine still runs"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn engine_child_does_not_inherit_socket_lock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let holds = |pid: u32, name: &str| -> bool {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|target| target.to_string_lossy().ends_with(name))
+    };
+    assert!(
+        holds(server.pid(), "engine.sock.lock"),
+        "serve holds the socket lock"
+    );
+    for child in children_of(server.pid()) {
+        assert!(
+            !holds(child, "engine.sock.lock"),
+            "engine pid {child} inherited engine.sock.lock"
+        );
+    }
+}
+
 /// Kills the wrapped child when dropped, so a failing assertion never leaves a `serve` behind.
 struct KillOnDrop(std::process::Child);
 
@@ -1171,7 +1331,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
 
     // Path-shape errors run before authorization and answer the same for known and unknown ids.
     let shape = |id: &str| {
-        let (_, g) = server.get(&format!("/v0/ns/accounts/{id}/nope"), Some(bob));
+        let (gs, g) = server.get(&format!("/v0/ns/accounts/{id}/nope"), Some(bob));
         let w = match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}"), bob) {
             Err(tungstenite::Error::Http(r)) => (
                 r.status().as_u16(),
@@ -1189,12 +1349,14 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
                     .replace(id, "<ID>"),
             )
         };
-        (norm(&g), w.0, norm(&w.1))
+        (gs, norm(&g), w.0, norm(&w.1))
     };
     let (known, unknown) = (shape("SIM-001"), shape("NOPE-999"));
     assert_eq!(known, unknown);
-    assert_eq!(known.0.0, "not_found");
-    assert_eq!(known.1, 404);
+    assert_eq!(known.0, 404, "unknown tail GET status");
+    assert_eq!(known.1.0, "not_found");
+    assert_eq!(known.2, 404, "bare-account WS status");
+    assert_eq!(known.3.0, "not_found");
     // The pre-check must not reach the listing or /market: a malformed body is still a 400 there.
     for url in ["/v0/ns/accounts", "/v0/ns/market/SYN/quotes"] {
         let (status, err) = http(server.addr, "POST", url, Some(bob), Some("not json"));
