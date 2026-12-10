@@ -49,8 +49,8 @@ what the engine reported.
 Also `GET /v0/whoami` → `{"user":"alice"}`.
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
-`not_found` (404), `invalid` (400), `grant_not_supported` (400), `engine_unavailable` (503: not forwarded, known not
-to have reached the engine).
+`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `engine_unavailable` (503: not
+forwarded, known not to have reached the engine).
 
 ## Namespace
 
@@ -69,8 +69,9 @@ to have reached the engine).
 - watch → first `{"type":"snapshot","orders":[...]}`, then `{"type":"order_update","order":<order>}` on every
   change.
 - exec `{"op":"submit","command_id":"<uuid>","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1",
-  "price":"99.75"}` → `202 {"order":<order>}`. A repeated `command_id` (case-insensitive) returns the existing
-  order with `200` and is not forwarded again.
+  "price":"99.75"}` → `202 {"order":<order>}`. A repeated `command_id` (case-insensitive) on the **same account**
+  returns the existing order with `200` and is not forwarded again. A `command_id` already used on a **different
+  account** is refused with `409` `conflict`, carries no data about the other order, and is not forwarded.
 
 `<order>`:
 
