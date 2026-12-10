@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TickBrew</title>
+  <link rel="icon" type="image/svg+xml" href="/branding/tickbrew-symbol-colour-dark-surface.svg" />
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header>
+    <img class="logo" src="/branding/tickbrew-horizontal-colour-dark-surface.svg" alt="TickBrew" />
+    <label>Server <input id="server-url" placeholder="same origin" size="22" /></label>
+    <label>User
+      <select id="user">
+        <option value="dev-alice">alice</option>
+        <option value="dev-bob">bob</option>
+      </select>
+    </label>
+    <label>Account <select id="account"></select></label>
+    <span id="conn" class="conn" data-testid="conn">connecting</span>
+  </header>
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <main>
+    <div id="chart" data-testid="chart"></div>
+    <aside>
+      <h2>Orders</h2>
+      <table id="orders" data-testid="orders">
+        <thead><tr><th>Order</th><th>State</th><th>History</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </aside>
+  </main>
+  <div id="menu" class="ctxmenu" hidden></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
