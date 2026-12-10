@@ -68,7 +68,7 @@ timestamps are integer nanoseconds. Authorization happens before dispatch.
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
-| T2 | S4, S5 | tickbrew-writer | todo | |
+| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0%) | in progress (stopped, WIP uncommitted; L8) | |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
@@ -120,3 +120,24 @@ decode; `--script` non-UTF-8 paths; duplicated test line). Items 2 and 4 were co
 trailing-zero rule (`2b65036`). Neon pass 2 (`neon-t1-r2.md`): all eight fixed, NO BLOCKERS. Follow-up (minor, masked
 today by validation order): `build_instrument` calls the panicking `Symbol::new` before `Symbol::new_checked`
 (`crates/tickbrew-engine/src/node.rs` ~186). `origin/main` (PRs #13-#16) merged cleanly as `b1cbe74`; `cargo test --workspace` after the merge: all suites ok, 0 failures. Next: T2 (S4, S5).
+
+**L7 (2026-12-10):** T2 launched on tickbrew-writer (agy Claude and GPT weekly quota 0% until 2026-12-11 15:27Z). Its
+scope also takes the L6 follow-up: `build_instrument` must validate with `Symbol::new_checked` before any panicking
+constructor. An orphan background wait loop from the previous session (waiting on a deleted `/var/tmp/red1.log`) was
+stopped; no work was lost.
+
+**L8 (2026-12-10):** The maintainer's Claude quota was nearly spent (5-hour 6%, weekly 10%), so the T2 writer was
+stopped mid-task. Its partial diff stays uncommitted in the worktree (proto `lib.rs`, engine `node.rs`, `server.rs`,
+`tests/protocol.rs`; about +850/-36) and is backed up as `/var/tmp/tickbrew-gateway-v1/t2-wip.patch`. The writer was
+writing RED tests and an engine compile shim ("treat everything as limit"); nothing in it is verified. Next session:
+relaunch T2 with the WIP as a starting point (or discard it), on agy `write.sh` if its Claude quota is back
+(2026-12-11 15:27Z), else tickbrew-writer. Gemini scout (`/var/tmp/tickbrew-gateway-v1/scout-t2-fills.md`; the L1
+slip claim spot-checked at `nautilus-execution-0.69.0/src/matching_engine/mod.rs:6307-6318`) on NautilusTrader 0.69
+L1_MBP, `fill_model` None: a marketable resting LIMIT of 10 against `ask_size` 4 fills 4 and stays
+`PartiallyFilled`; with `liquidity_consumption` false (default) the next quote offers its full size again, so a
+deterministic S5 test scripts a crossing step with a small size and then moves the price away. A MARKET or
+STOP_MARKET remainder on L1 is filled at one tick of slippage (two fills, ending `filled`). Stop triggers on bid/ask:
+buy when ask >= trigger, sell when bid <= trigger (inclusive). STOP_LIMIT emits `OrderTriggered` then fills or rests;
+STOP_MARKET emits no `OrderTriggered`, only fills. `reject_stop_orders` (default true) rejects a stop already in the
+market at submission. The contract must say whether `triggered` appears for `stop` orders (it does not in
+NautilusTrader) and how an in-the-market stop is answered; check both before relaunching T2.
