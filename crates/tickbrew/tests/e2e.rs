@@ -1,364 +1,20 @@
 //! Black-box tests: a real `tickbrew serve` (with a real engine child, or a stub engine socket) driven over
 //! HTTP and WebSocket. Scratch state lives in `tempfile` directories under the system temp dir.
 
+mod common;
+
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{Mutex, mpsc},
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
+use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{EngineMessage, InstrumentInfo, OrderEventKind, encode_engine};
-use tungstenite::{Message, client::IntoClientRequest};
-
-/// Real engines are heavy (a full NautilusTrader node): tests that start one run one at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-const ID_A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a";
-const ID_B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0b";
-const ID_C: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0c";
-const ID_D: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0d";
-
-struct Server {
-    child: Child,
-    addr: SocketAddr,
-    dir: tempfile::TempDir,
-}
-
-impl Server {
-    /// Starts `tickbrew serve` on an ephemeral port and waits for its `listening on` line.
-    fn start(extra: &[String]) -> Self {
-        Self::start_in(tempfile::tempdir().unwrap(), extra)
-    }
-
-    fn start_in(dir: tempfile::TempDir, extra: &[String]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
-            .arg("serve")
-            .args(["--listen", "127.0.0.1:0"])
-            .arg("--runtime-dir")
-            .arg(dir.path().join("rt"))
-            .arg("--engine-log")
-            .arg(dir.path().join("engine.log"))
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn tickbrew serve");
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = tx.send(line);
-            }
-        });
-        let deadline = Instant::now() + Duration::from_secs(180);
-        let addr = loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let line = rx
-                .recv_timeout(left)
-                .unwrap_or_else(|_| panic!("serve never reported its address; see engine.log"));
-            if let Some(a) = line.strip_prefix("tickbrew: listening on http://") {
-                break a.parse().unwrap();
-            }
-        };
-        Self { child, addr, dir }
-    }
-
-    /// A real engine with a scripted series and a command log.
-    fn real(fault: Option<&str>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("script.txt");
-        std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
-        let log = dir.path().join("commands.ndjson");
-        let mut args: Vec<String> = [
-            "--script",
-            script.to_str().unwrap(),
-            "--interval-ms",
-            "100",
-            "--command-log",
-            log.to_str().unwrap(),
-        ]
-        .iter()
-        .flat_map(|a| ["--engine-arg".to_owned(), (*a).to_owned()])
-        .collect();
-        if let Some(f) = fault {
-            args.extend(["--engine-arg".into(), "--fault".into()]);
-            args.extend(["--engine-arg".into(), f.into()]);
-        }
-        Self::start_in(dir, &args)
-    }
-
-    fn command_log(&self) -> PathBuf {
-        self.dir.path().join("commands.ndjson")
-    }
-
-    fn pid(&self) -> u32 {
-        self.child.id()
-    }
-
-    fn get(&self, path: &str, token: Option<&str>) -> (u16, Value) {
-        http(self.addr, "GET", path, token, None)
-    }
-
-    fn post(&self, path: &str, token: &str, body: &Value) -> (u16, Value) {
-        http(
-            self.addr,
-            "POST",
-            path,
-            Some(token),
-            Some(&body.to_string()),
-        )
-    }
-
-    fn ws(&self, path: &str, token: &str) -> Ws {
-        Ws::open(self.addr, path, token).expect("websocket handshake")
-    }
-
-    fn submit(&self, token: &str, account: &str, command_id: &str, price: &str) -> (u16, Value) {
-        self.post(
-            &format!("/v0/ns/accounts/{account}/orders"),
-            token,
-            &json!({"op":"submit","command_id":command_id,"symbol":"SYN","side":"buy",
-                    "order_type":"limit","quantity":"1","price":price}),
-        )
-    }
-
-    /// Polls the order list until `pred` holds for the order with `command_id`.
-    fn wait_order(
-        &self,
-        token: &str,
-        account: &str,
-        command_id: &str,
-        pred: impl Fn(&Value) -> bool,
-    ) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let (_, body) = self.get(&format!("/v0/ns/accounts/{account}/orders"), Some(token));
-            if let Some(order) = body["orders"]
-                .as_array()
-                .and_then(|o| o.iter().find(|o| o["command_id"] == command_id))
-                && pred(order)
-            {
-                return order.clone();
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for {command_id}: {body}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn terminate(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            self.terminate();
-        }
-    }
-}
-
-/// Minimal HTTP/1.1 client: one request, `Connection: close`.
-fn http(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    token: Option<&str>,
-    body: Option<&str>,
-) -> (u16, Value) {
-    let auth = token.map(|t| ("Authorization", format!("Bearer {t}")));
-    http_with(
-        addr,
-        method,
-        path,
-        auth.as_ref().map(|(k, v)| (*k, v.as_str())).as_slice(),
-        body,
-    )
-}
-
-/// Like [`http`] with arbitrary request headers.
-fn http_with(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> (u16, Value) {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(30)))
-        .unwrap();
-    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        request += &format!("{k}: {v}\r\n");
-    }
-    if let Some(b) = body {
-        request += &format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        );
-    }
-    request += "\r\n";
-    request += body.unwrap_or("");
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).unwrap();
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (
-        status,
-        serde_json::from_str(body.trim()).unwrap_or(Value::Null),
-    )
-}
-
-#[derive(Debug)]
-enum Frame {
-    Json(Value),
-    Close(Option<u16>),
-    Timeout,
-    End,
-}
-
-struct Ws {
-    socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
-}
-
-impl Ws {
-    fn open(addr: SocketAddr, path: &str, token: &str) -> Result<Self, tungstenite::Error> {
-        Self::open_with(addr, path, Some(&format!("tickbrew.v0, bearer.{token}")))
-    }
-
-    fn open_with(
-        addr: SocketAddr,
-        path: &str,
-        protocols: Option<&str>,
-    ) -> Result<Self, tungstenite::Error> {
-        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
-        if let Some(p) = protocols {
-            request
-                .headers_mut()
-                .insert("Sec-WebSocket-Protocol", p.parse().unwrap());
-        }
-        let (socket, response) = tungstenite::connect(request)?;
-        assert_eq!(
-            response.headers().get("Sec-WebSocket-Protocol").unwrap(),
-            "tickbrew.v0",
-            "the server selects tickbrew.v0"
-        );
-        Ok(Self { socket })
-    }
-
-    fn next(&mut self, timeout: Duration) -> Frame {
-        let tcp = match self.socket.get_mut() {
-            tungstenite::stream::MaybeTlsStream::Plain(s) => s,
-            _ => unreachable!(),
-        };
-        tcp.set_read_timeout(Some(timeout)).unwrap();
-        loop {
-            match self.socket.read() {
-                Ok(Message::Text(t)) => {
-                    return Frame::Json(serde_json::from_str(t.as_str()).unwrap());
-                }
-                Ok(Message::Close(frame)) => return Frame::Close(frame.map(|f| u16::from(f.code))),
-                Ok(_) => {}
-                Err(tungstenite::Error::Io(e))
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Frame::Timeout;
-                }
-                Err(_) => return Frame::End,
-            }
-        }
-    }
-
-    /// Next JSON frame whose `type` is `ty` within `timeout`.
-    fn next_of_type(&mut self, ty: &str, timeout: Duration) -> Value {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.next(left.max(Duration::from_millis(1))) {
-                Frame::Json(v) if v["type"] == ty => return v,
-                Frame::Json(_) => {}
-                other => panic!("expected a {ty} frame, got {other:?}"),
-            }
-        }
-    }
-
-    /// Order states seen in `order_update` frames for `command_id` until `last` appears.
-    fn order_states(&mut self, command_id: &str, last: &str, timeout: Duration) -> Vec<String> {
-        let deadline = Instant::now() + timeout;
-        let mut states = Vec::new();
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.next(left.max(Duration::from_millis(1))) {
-                Frame::Json(v)
-                    if v["type"] == "order_update" && v["order"]["command_id"] == command_id =>
-                {
-                    let state = v["order"]["state"].as_str().unwrap().to_owned();
-                    states.push(state.clone());
-                    if state == last {
-                        return states;
-                    }
-                }
-                Frame::Json(_) => {}
-                other => panic!("expected order updates, got {other:?} after {states:?}"),
-            }
-        }
-    }
-}
-
-fn pss_kib(pid: u32) -> u64 {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
-    text.lines()
-        .find_map(|l| l.strip_prefix("Pss:"))
-        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-        .expect("Pss line")
-}
-
-fn lines_in(path: &Path) -> usize {
-    std::fs::read_to_string(path).map_or(0, |t| t.lines().filter(|l| !l.trim().is_empty()).count())
-}
-
-fn states_of(order: &Value) -> Vec<String> {
-    order["history"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| h["state"].as_str().unwrap().to_owned())
-        .collect()
-}
-
-fn children_of(pid: u32) -> Vec<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|p| p.parse().ok())
-        .collect()
-}
 
 #[test]
 fn real_engine_authentication_orders_grants_and_market() {
@@ -1298,4 +954,121 @@ fn serve_without_an_engine_to_spawn_does_not_take_the_runtime_dir_lock() {
     assert_eq!(second.get("/v0/whoami", Some("dev-alice")).0, 200);
     assert!(own_socket.exists(), "the first serve's socket is untouched");
     assert_eq!(first.get("/v0/whoami", Some("dev-alice")).0, 200);
+}
+
+#[test]
+fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let (status, _) = server.post(
+        "/v0/ns/accounts/SIM-001",
+        alice,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
+    assert_eq!(status, 200);
+    let before = lines_in(&log);
+    let orders = "/v0/ns/accounts/SIM-001/orders";
+    let account = "/v0/ns/accounts/SIM-001";
+    for (url, raw) in [
+        (orders, r#"{"op":"nonsense"}"#),
+        (orders, "not json"),
+        (orders, ""),
+        (account, r#"{"op":"grant"}"#),
+        (account, r#"{"op":"revoke","user":"bob"}"#),
+        (account, "zzz"),
+    ] {
+        let (status, err) = http(server.addr, "POST", url, Some(bob), Some(raw));
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (403, Some("forbidden")),
+            "{url} {raw:?}"
+        );
+        assert_eq!(
+            lines_in(&log),
+            before,
+            "{url} {raw:?}: nothing was forwarded"
+        );
+    }
+    // The owner still gets validation errors, and so does bob on his own account.
+    let (status, err) = http(
+        server.addr,
+        "POST",
+        orders,
+        Some(alice),
+        Some(r#"{"op":"nonsense"}"#),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    let (status, err) = http(
+        server.addr,
+        "POST",
+        "/v0/ns/accounts/SIM-002/orders",
+        Some(bob),
+        Some(r#"{"op":"nonsense"}"#),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    assert_eq!(lines_in(&log), before);
+}
+
+#[test]
+fn engine_child_does_not_inherit_serve_lock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let holds_lock = |pid: u32| -> bool {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|target| target.to_string_lossy().ends_with("serve.lock"))
+    };
+    assert!(holds_lock(server.pid()), "serve holds the lock");
+    let children = children_of(server.pid());
+    assert!(!children.is_empty(), "serve has an engine child");
+    for child in children {
+        assert!(
+            !holds_lock(child),
+            "engine pid {child} inherited serve.lock"
+        );
+    }
+}
+
+#[test]
+fn serve_lock_survives_restart_after_sigkill() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut server = Server::real(None);
+    let runtime = server.dir.path().join("rt");
+    let _ = Command::new("kill")
+        .args(["-KILL", &server.pid().to_string()])
+        .status();
+    let _ = server.child.wait();
+    let other = tempfile::tempdir().unwrap();
+    let mut again = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--engine-log")
+        .arg(other.path().join("engine2.log"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(again.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("listening on"), "{line}");
+    let _ = Command::new("kill")
+        .args(["-TERM", &again.id().to_string()])
+        .status();
+    let status = again.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "exits 0 on SIGTERM");
+    assert!(runtime.join("serve.lock").exists(), "the lock file stays");
 }
