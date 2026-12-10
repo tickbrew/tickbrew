@@ -92,7 +92,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
 | T4 | S8 | `tickbrew-writer` (agy write.sh failed, L24/L29); Neon review | done | `0ac9f51`, probes `cced11e`, fix `228db7c`; cli 17, e2e 12; Neon re-check NO BLOCKERS (L31) |
-| T5 | S1, S9, S10 | agy Sonnet writer (worked, L32); orchestrator ran the demo and measurements; Neon review | in review | see L32 |
+| T5 | S1, S9, S10 | agy Sonnet writer (L32), `tickbrew-writer` for the fix (L34); orchestrator ran the demo and measurements; Neon review | done | `66790ca`, fix `87214a6`, measurements `06d5dc0`, `700718c`; test:real 5, Vitest 51; Neon re-check NO BLOCKERS (L35) |
 
 ## Log
 
@@ -408,3 +408,16 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `command_id`; `demo.sh` honours `CARGO_TARGET_DIR` and prints `TICKBREW_SERVER`; paths from `import.meta.dirname`;
   WebSocket and spawn errors surface. Orchestrator spot check: `bash -n` ok, typecheck ok, Vitest 51 passed,
   `test:real` 5 passed, no scratch dir and no `tickbrew` process left.
+- **L35 (2026-12-10, T5 close; walking skeleton complete):** commit `87214a6`. Neon re-check: all nine L33 findings
+  resolved, NO BLOCKERS. New minor findings (follow-ups): `global-setup.ts` may match a `listening on` line split
+  across stdout chunks; startup-failure races (`exit` before `stderr` drains; a timed-out child not awaited before
+  removing the scratch root); a `runCli` spawn error is not surfaced by `cliExit`.
+  Consolidated follow-ups for the next feature: (L23) socket-removal race with an `--engine-socket` in another
+  serve's runtime dir; (L31) `parse_server` accepts malformed hosts and `+`-prefixed ports, ungated `/proc` probes,
+  non-portable non-UTF-8 token-file test, `serve --help` `println!`, non-UTF-8 `TICKBREW_TOKEN` treated as empty;
+  (L32) account-id enumeration through 404 vs 403 before authorization; (L35) the three test-infrastructure items
+  above; Windows support (server is Unix-only); agy harness: the denied command in L29 was never identified.
+  Acceptance: AC1 (live demo, `scripts/demo.sh`), AC2 (one gesture, one command), AC3-AC7 and AC9 (`npm run
+  test:real`, Rust e2e and CLI suites), AC8 (`docs/measurements-v0.md`). Push and pull request remain the
+  maintainer's decision; the branch exceeds the ~400-line slice, so the `ask-on-risk` strategy asks for a chain
+  strategy when publishing.
