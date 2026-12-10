@@ -67,7 +67,7 @@ timestamps are integer nanoseconds. Authorization happens before dispatch.
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
-| T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done, Neon pending | `bef95e5` (L5) |
+| T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
 | T2 | S4, S5 | tickbrew-writer | todo | |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
@@ -110,3 +110,13 @@ mismatch recovery retries every 500 ms. Contract clarified in the docs: account 
 example `SIM1-0-1`, decimal limit (9 places, 30 digits), scripted size must be a multiple of `size_increment`, hello
 compares only the listed fields. PRs #13-#16 are merged into `main`; `main` must be merged into this branch after
 T1's review.
+
+**L6 (2026-12-10):** T1 review. Neon pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t1-r1.md`): no blockers, 4 major
+(trailing-zero values accepted but denied by NautilusTrader precision; vite dev proxy still `/v0`; config values that
+panic in the node thread after the socket is bound; account ids or symbols with `/` and similar, which let an owner of
+`SIM/orders` reach account `SIM`) and 4 minor (users without `deny_unknown_fields`; decimal limit not enforced at
+decode; `--script` non-UTF-8 paths; duplicated test line). Items 2 and 4 were confirmed against the source. One batch
+`84d1320` fixed all eight (RED observed for one engine test only); the docs gained the id character rule and the
+trailing-zero rule (`2b65036`). Neon pass 2 (`neon-t1-r2.md`): all eight fixed, NO BLOCKERS. Follow-up (minor, masked
+today by validation order): `build_instrument` calls the panicking `Symbol::new` before `Symbol::new_checked`
+(`crates/tickbrew-engine/src/node.rs` ~186). `origin/main` (PRs #13-#16) merged cleanly as `b1cbe74`; `cargo test --workspace` after the merge: all suites ok, 0 failures. Next: T2 (S4, S5).
