@@ -59,6 +59,7 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert!(last["bid"].is_string() && last["ts_event"].is_u64() && last.get("type").is_none());
     assert_eq!(server.get("/v0/ns/market/XYZ/quotes", Some(bob)).0, 404);
     std::thread::sleep(Duration::from_secs(1));
+    #[cfg(target_os = "linux")]
     eprintln!(
         "PSS tickbrew serve (idle, one watch open): {} KiB",
         pss_kib(server.pid())
@@ -291,19 +292,26 @@ fn real_engine_authentication_orders_grants_and_market() {
     let (status, _) = server.get("/v0/ns/accounts/SIM-001/orders", Some(alice));
     assert_eq!(status, 200);
 
-    // Stop: the engine child dies with the Gateway.
+    // Stop: the engine child dies with the Gateway (observed through /proc, so Linux only).
+    #[cfg(target_os = "linux")]
     let engines = children_of(server.pid());
-    assert_eq!(engines.len(), 1, "one engine child: {engines:?}");
-    eprintln!(
-        "PSS tickbrew serve (after activity): {} KiB",
-        pss_kib(server.pid())
-    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(engines.len(), 1, "one engine child: {engines:?}");
+        eprintln!(
+            "PSS tickbrew serve (after activity): {} KiB",
+            pss_kib(server.pid())
+        );
+    }
     server.terminate();
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        !Path::new(&format!("/proc/{}", engines[0])).exists(),
-        "engine child was killed"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !Path::new(&format!("/proc/{}", engines[0])).exists(),
+            "engine child was killed"
+        );
+    }
 }
 
 #[test]
@@ -776,6 +784,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(target_os = "linux")]
 fn gone(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -787,6 +796,7 @@ fn gone(pid: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1364,6 +1374,7 @@ impl Drop for KillOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_lock_survives_restart_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

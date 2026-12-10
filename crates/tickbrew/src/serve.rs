@@ -88,8 +88,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
     let options = match parse(args) {
         Ok(Parsed::Run(o)) => o,
         Ok(Parsed::Help) => {
-            println!("{USAGE}");
-            return 0;
+            // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
+            return crate::client::out_line(USAGE).err().unwrap_or(0);
         }
         Err(e) => {
             eprintln!("tickbrew serve: {e}\n{USAGE}");

@@ -69,7 +69,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
-| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | (L13 minor moved to T2, L14) |
+| T3 | S4 | `tickbrew-writer` (agy 429) | none expected (item 3 checked: exit-code change requested) | in progress | (L13 minor moved to T2, L14) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
@@ -201,3 +201,19 @@ they run one after another; no parallel writers.
   regression (second serve refused with the lock message and A's socket still connects; normal stop removes its
   socket; `--runtime-dir . --engine-socket serve` starts and stops cleanly); workspace untouched, no process left,
   scratch removed by the orchestrator. T1, T2 and V1 done. Next: T3 (S4).
+- **L17 (2026-12-10, T3 launch):** maintainer chose "Sigue con T3 ahora (Recomendado)": T3 now on
+  `tickbrew-writer` (agy Claude quota still spent); T4 and T5 wait for the agy quota. Surfaces: `client/mod.rs`,
+  `client/commands.rs`, `serve.rs`, `main.rs`, `tests/cli.rs`, `tests/e2e.rs`, `tests/common/mod.rs`. The writer
+  reports, without changing it, whether `serve`'s `listening on` `println!` can panic on a closed stdout.
+- **L18 (2026-12-10, T3 evidence):** RED exit codes before the fix (read/watch/exec): `http://[bad]` 4/4/4,
+  `http://[bad]:7600` 4/4/4, control char or DEL or non-ASCII in the host 4/2/4, `http://127.0.0.1:+7600` 4/4/4
+  (`http://[::1` and `http://host:` were already 2); non-UTF-8 `TICKBREW_TOKEN` exit 4; `serve --help` on a closed
+  stdout exit 101 with "failed printing to stdout: Broken pipe". Fix: `parse_server` rejects a bracketed non-IPv6
+  host, control or non-ASCII host bytes and a non-digit port, so all three commands exit 2 with the same message;
+  `TICKBREW_TOKEN is not valid UTF-8` (exit 2, token never printed); `serve --help` uses `client::out_line`; `/proc`
+  helpers and their tests gated to Linux (only the `/proc` statements inside the auth-table test); token-file test
+  split (`a_non_utf8_token_file_path_is_accepted` Linux-only). New cli tests: malformed servers, well-formed servers
+  (passed before and after), non-UTF-8 token, `serve --help` closed stdout. Writer GREEN: cli 23, e2e 21, build and
+  fmt clean; macOS `cargo check` not run (no rustup). Finding (follow-up): `serve`'s `listening on` `println!`
+  (`serve.rs:375`) can panic on a closed stdout too. Orchestrator: diff inside surfaces (+167/-19), spot check cli
+  23 passed, no process left.

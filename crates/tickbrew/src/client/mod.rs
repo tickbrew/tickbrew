@@ -185,7 +185,9 @@ fn parse_server(url: &str) -> Result<String, String> {
         .map(|_| &url["http://".len()..])
         .ok_or_else(invalid)?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.contains(|c: char| c.is_whitespace() || c.is_control() || !c.is_ascii())
     {
         return Err(invalid());
     }
@@ -195,6 +197,9 @@ fn parse_server(url: &str) -> Result<String, String> {
             "" => None,
             _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
         };
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
         (format!("[{inside}]"), port)
     } else {
         match rest.split_once(':') {
@@ -207,9 +212,14 @@ fn parse_server(url: &str) -> Result<String, String> {
     }
     let port = match port {
         None => 80,
-        Some(p) => p.parse::<u16>().map_err(|_| {
-            format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
-        })?,
+        Some(p) => p
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| p.parse::<u16>().ok())
+            .flatten()
+            .ok_or_else(|| {
+                format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
+            })?,
     };
     Ok(format!("{host}:{port}"))
 }
@@ -246,7 +256,13 @@ fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
         }
         text
     } else {
-        std::env::var("TICKBREW_TOKEN").unwrap_or_default()
+        match std::env::var("TICKBREW_TOKEN") {
+            Ok(token) => token,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("TICKBREW_TOKEN is not valid UTF-8".into());
+            }
+        }
     };
     if token.is_empty() {
         return Ok(None);
