@@ -4,7 +4,7 @@
 mod client;
 mod serve;
 
-use std::ffi::OsString;
+use std::{ffi::OsString, io::Write};
 
 const USAGE: &str = "usage: tickbrew <command> [options]
 
@@ -30,7 +30,8 @@ fn main() {
         Some("engine") => engine(rest),
         Some(name @ ("read" | "watch" | "exec")) => client::main(name, rest),
         Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
+            // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
+            let _ = writeln!(std::io::stdout(), "{USAGE}");
             0
         }
         _ => {

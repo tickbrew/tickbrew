@@ -1017,6 +1017,7 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     assert_eq!(lines_in(&log), before);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn engine_child_does_not_inherit_serve_lock() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1039,36 +1040,73 @@ fn engine_child_does_not_inherit_serve_lock() {
     }
 }
 
+/// Kills the wrapped child when dropped, so a failing assertion never leaves a `serve` behind.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn serve_lock_survives_restart_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut server = Server::real(None);
     let runtime = server.dir.path().join("rt");
+    // Record the engine child before the kill, and wait until it is gone: the second serve must not race its exit.
+    let engines = children_of(server.pid());
+    assert_eq!(engines.len(), 1, "{engines:?}");
     let _ = Command::new("kill")
         .args(["-KILL", &server.pid().to_string()])
         .status();
     let _ = server.child.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gone(engines[0]) {
+        assert!(
+            Instant::now() < deadline,
+            "engine {} survived SIGKILL of serve",
+            engines[0]
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let other = tempfile::tempdir().unwrap();
-    let mut again = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
-        .arg("serve")
-        .args(["--listen", "127.0.0.1:0"])
-        .arg("--runtime-dir")
-        .arg(&runtime)
-        .arg("--engine-log")
-        .arg(other.path().join("engine2.log"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(again.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert!(line.contains("listening on"), "{line}");
+    let mut again = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .arg("serve")
+            .args(["--listen", "127.0.0.1:0"])
+            .arg("--runtime-dir")
+            .arg(&runtime)
+            .arg("--engine-log")
+            .arg(other.path().join("engine2.log"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Bound the read of the startup line with a deadline (a thread feeds a channel).
+    let stdout = again.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx
+            .recv_timeout(left)
+            .expect("the second serve reported its address within 180 s");
+        if line.contains("listening on") {
+            break;
+        }
+    }
     let _ = Command::new("kill")
-        .args(["-TERM", &again.id().to_string()])
+        .args(["-TERM", &again.0.id().to_string()])
         .status();
-    let status = again.wait().unwrap();
+    let status = again.0.wait().unwrap();
     assert_eq!(status.code(), Some(0), "exits 0 on SIGTERM");
     assert!(runtime.join("serve.lock").exists(), "the lock file stays");
 }

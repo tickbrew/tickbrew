@@ -354,3 +354,11 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `tickbrew-writer` launched with the same prompt. `write.sh` hardened: more read-only/helper commands allowed
   (`cp`, `echo`, `pwd`, `sort`, ...) and an explicit rule of one simple command per call, no `cd`, no chaining, and
   RED shown by writing the test first (no `git stash`).
+- **L30 (2026-12-10, T4 correction evidence):** `tickbrew-writer` fixed all ten L28 items inside the surfaces
+  (`Cargo.toml`/`Cargo.lock` untouched). RED: 8 of the 17 CLI tests failed on the previous code (closed-pipe exit 5,
+  pre-connect usage errors, empty token file, 503 mapping, distinct option messages, `--help` broken pipe, exit 6,
+  help layout). Not RED: the watch handshake test (those failures already mapped to 1) and the restart probe (timing
+  race; 3 green runs). Not exercised: a venue `rejected` order (same code path as `denied`). Note: a repeated
+  `command_id` that returns an existing denied order also exits 6. The writer used `git stash` for RED (stash list
+  empty afterwards). Orchestrator spot check: `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli
+  17, e2e 12) passed, fmt clean, no stray processes. Contract wording added to the CLI section.

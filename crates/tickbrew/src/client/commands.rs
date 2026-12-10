@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, client::IntoClientRequest};
 
 use super::{
-    Config, OK, REFUSED, TRANSPORT, UNAVAILABLE, UNKNOWN, USAGE,
+    Config, DENIED, OK, REFUSED, TRANSPORT, UNAVAILABLE, UNKNOWN, USAGE,
     http::{self, Fault},
     out_line, refusal,
 };
+
+const SUBPROTOCOL: &str = "tickbrew.v0";
 
 fn uri(path: &str) -> String {
     format!("/v0/ns/{path}")
@@ -59,22 +61,52 @@ pub async fn read(config: &Config, path: &str) -> i32 {
 }
 
 pub async fn watch(config: &Config, path: &str) -> i32 {
+    // Everything that can be validated is, before the connection is opened.
     let url = format!("ws://{}{}", config.server, uri(path));
+    let mut request = match url.as_str().into_client_request() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("tickbrew watch: invalid server URL or path ({url}): {e}");
+            return USAGE;
+        }
+    };
     let protocols = match &config.token {
-        Some(token) => format!("tickbrew.v0, bearer.{token}"),
-        None => "tickbrew.v0".to_owned(),
+        Some(token) => format!("{SUBPROTOCOL}, bearer.{token}"),
+        None => SUBPROTOCOL.to_owned(),
     };
-    let request = url.into_client_request().ok().and_then(|mut r| {
-        r.headers_mut()
-            .insert("Sec-WebSocket-Protocol", protocols.parse().ok()?);
-        Some(r)
-    });
-    let Some(request) = request else {
-        eprintln!("tickbrew watch: the token cannot be sent as a WebSocket subprotocol");
-        return USAGE;
+    match protocols.parse() {
+        Ok(value) => {
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", value);
+        }
+        Err(_) => {
+            eprintln!("tickbrew watch: the token cannot be sent as a WebSocket subprotocol");
+            return USAGE;
+        }
+    }
+    let stream = match tokio::net::TcpStream::connect(&config.server).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("tickbrew watch: cannot connect to {}: {e}", config.server);
+            return UNAVAILABLE;
+        }
     };
-    let mut socket = match tokio_tungstenite::connect_async(request).await {
-        Ok((socket, _)) => socket,
+    // After the TCP connection exists, every handshake failure is a transport failure (1), never "not forwarded".
+    let mut socket = match tokio_tungstenite::client_async(request, stream).await {
+        Ok((socket, response)) => {
+            let selected = response
+                .headers()
+                .get("Sec-WebSocket-Protocol")
+                .and_then(|v| v.to_str().ok());
+            if selected != Some(SUBPROTOCOL) {
+                eprintln!(
+                    "tickbrew watch: the server did not select the {SUBPROTOCOL} subprotocol"
+                );
+                return TRANSPORT;
+            }
+            socket
+        }
         Err(WsError::Http(response)) => {
             let status = response.status().as_u16();
             let body = response.body().clone().unwrap_or_default();
@@ -82,10 +114,6 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
                 eprintln!("tickbrew watch: unexpected HTTP {status}");
                 TRANSPORT
             });
-        }
-        Err(WsError::Io(e)) => {
-            eprintln!("tickbrew watch: cannot connect to {}: {e}", config.server);
-            return UNAVAILABLE;
         }
         Err(e) => {
             eprintln!("tickbrew watch: {e}");
@@ -155,7 +183,9 @@ fn unknown_line(path: &str, command_id: Option<&str>) -> i32 {
     if let Some(id) = command_id {
         line["command_id"] = id.into();
     }
-    out_line(&line.to_string()).err().unwrap_or(UNKNOWN)
+    // Whatever happens to stdout (closed pipe, write error), the outcome is unknown: always 5.
+    let _ = out_line(&line.to_string());
+    UNKNOWN
 }
 
 fn in_flight(order: &Value) -> bool {
@@ -236,7 +266,14 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                 return unknown_line(path, command_id.as_deref());
             }
         }
-        out_line(&reply_json.to_string()).err().unwrap_or(OK)
+        let printed = out_line(&reply_json.to_string());
+        if matches!(
+            reply_json["order"]["state"].as_str(),
+            Some("denied" | "rejected")
+        ) {
+            return DENIED;
+        }
+        printed.err().unwrap_or(OK)
     };
     match tokio::time::timeout(timeout, work).await {
         Ok(code) => code,

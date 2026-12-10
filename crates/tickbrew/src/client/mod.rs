@@ -1,12 +1,12 @@
 //! The command line client: `read`, `watch` and `exec` over the Gateway's plain HTTP/WebSocket API
 //! (`docs/gateway-api-v0.md`). Exit codes: 0 success, 1 transport failure, 2 usage, 3 refused, 4 known not
-//! forwarded, 5 unknown outcome of `exec` (never resent).
+//! forwarded, 5 unknown outcome of `exec` (never resent), 6 order denied or rejected.
 
 mod commands;
 mod http;
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{ErrorKind, Write},
     path::PathBuf,
     time::Duration,
@@ -20,6 +20,8 @@ pub const USAGE: i32 = 2;
 pub const REFUSED: i32 = 3;
 pub const UNAVAILABLE: i32 = 4;
 pub const UNKNOWN: i32 = 5;
+/// The followed order ended `denied` (engine risk) or `rejected` (venue): an authoritative outcome.
+pub const DENIED: i32 = 6;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7600";
 /// The Gateway gives an order 3 s to leave `forwarded`; the client waits longer so it sees `unknown` itself.
@@ -38,6 +40,10 @@ exit codes:
   3 refused by the Gateway (401, 403, 404, 400, 409; error JSON on stderr)
   4 engine_unavailable, or the Gateway could not be reached (nothing was forwarded)";
 
+/// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
+const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order is unknown)
+  6 the order was denied (engine risk) or rejected (venue); the order is still printed, with its reason";
+
 pub fn help(command: &str) -> String {
     match command {
         "read" => format!(
@@ -52,18 +58,30 @@ pub fn help(command: &str) -> String {
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\
              when the argument is - or absent. A submit without command_id gets a fresh UUID v4. A submit is followed\n\
-             until the order leaves forwarded/received.\n\n{COMMON_OPTIONS}\n\
-             \n  --timeout <secs>      client deadline (default {DEFAULT_TIMEOUT_SECS:.0}, longer than the Gateway's own 3 s order deadline)\n\
-             \nexit 5: the outcome is unknown (reply lost, deadline expired, or the order is unknown). The line\n\
-             {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} is printed on stdout. Nothing is ever\n\
-             resent automatically; query the order or retry by hand."
+             until the order leaves forwarded/received.\n\n{}\n{EXEC_EXIT_CODES}\n\n\
+             On exit 5 the line {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} is printed on stdout.\n\
+             Nothing is ever resent automatically; query the order or retry by hand.",
+            exec_common_options()
         ),
     }
 }
 
+/// `COMMON_OPTIONS` for `exec`: the option list is extended with `--timeout` before the token note and exit codes.
+fn exec_common_options() -> String {
+    let (options, rest) = COMMON_OPTIONS
+        .split_once("\n\n")
+        .expect("COMMON_OPTIONS has an options block");
+    format!(
+        "{options}\n  --timeout <secs>      client deadline (default {DEFAULT_TIMEOUT_SECS:.0}, longer than the Gateway's own 3 s order deadline)\n\n{rest}"
+    )
+}
+
+/// Everything the commands need, already validated: building a `Config` is the last step that can fail with a usage
+/// error, and it happens before any connection is opened.
 pub struct Config {
-    /// `host:port`.
+    /// `host:port`, with a valid port.
     pub server: String,
+    /// A bearer token made only of RFC 7230 `tchar`s, so it is valid as a header value and as a subprotocol.
     pub token: Option<String>,
 }
 
@@ -84,6 +102,30 @@ fn usage_line(command: &str) -> String {
     help(command).lines().next().unwrap_or_default().to_owned()
 }
 
+/// Splits `--name=value` at the first `=` without requiring the value to be UTF-8.
+#[cfg(unix)]
+fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let bytes = arg.as_bytes();
+    if bytes.starts_with(b"--")
+        && let Some(i) = bytes.iter().position(|&b| b == b'=')
+    {
+        return (
+            OsString::from_vec(bytes[..i].to_vec()),
+            Some(OsString::from_vec(bytes[i + 1..].to_vec())),
+        );
+    }
+    (arg.to_owned(), None)
+}
+
+#[cfg(not(unix))]
+fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
+    match arg.to_str().and_then(|s| s.split_once('=')) {
+        Some((n, v)) if n.starts_with("--") => (n.into(), Some(v.into())),
+        _ => (arg.to_owned(), None),
+    }
+}
+
 fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
     let mut parsed = Parsed {
         server: None,
@@ -95,22 +137,26 @@ fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
     let mut args = args.into_iter();
     let mut only_positional = false;
     while let Some(arg) = args.next() {
-        let arg = arg
-            .into_string()
-            .map_err(|a| format!("argument {a:?} is not valid UTF-8"))?;
-        if only_positional || arg == "-" || !arg.starts_with('-') {
-            parsed.positional.push(arg);
+        let is_option = !only_positional && arg != "-" && arg.to_string_lossy().starts_with('-');
+        if !is_option {
+            parsed.positional.push(
+                arg.into_string()
+                    .map_err(|a| format!("argument {a:?} is not valid UTF-8"))?,
+            );
             continue;
         }
-        let (name, inline) = match arg.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(v.to_owned())),
-            _ => (arg.clone(), None),
-        };
+        let (name, inline) = split_option(&arg);
+        let name = name.to_string_lossy().into_owned();
         let value = |args: &mut std::vec::IntoIter<OsString>| {
             inline
                 .clone()
-                .or_else(|| args.next().and_then(|v| v.into_string().ok()))
+                .or_else(|| args.next())
                 .ok_or_else(|| format!("{name} needs a value"))
+        };
+        let text = |args: &mut std::vec::IntoIter<OsString>| {
+            let v = value(args)?;
+            v.into_string()
+                .map_err(|_| format!("the value of {name} is not valid UTF-8"))
         };
         match name.as_str() {
             "--" => only_positional = true,
@@ -118,16 +164,18 @@ fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
             "--token" => {
                 return Err("tokens are never accepted as an argument; set TICKBREW_TOKEN or use --token-file <path>".into());
             }
-            "--server" => parsed.server = Some(value(&mut args)?),
+            "--server" => parsed.server = Some(text(&mut args)?),
             "--token-file" => parsed.token_file = Some(value(&mut args)?.into()),
-            "--timeout" if command == "exec" => parsed.timeout = Some(value(&mut args)?),
-            _ => return Err(format!("unknown option {arg}")),
+            "--timeout" if command == "exec" => parsed.timeout = Some(text(&mut args)?),
+            _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }
     }
     Ok(parsed)
 }
 
+/// `http://host[:port]` to `host:port`, with a non-empty host and a port that fits a `u16` (default 80).
 fn parse_server(url: &str) -> Result<String, String> {
+    let invalid = || format!("invalid server URL {url:?}: expected http://host[:port]");
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("https://") {
         return Err("TLS is not supported yet: use a plain http:// server URL".into());
@@ -135,21 +183,35 @@ fn parse_server(url: &str) -> Result<String, String> {
     let rest = lower
         .strip_prefix("http://")
         .map(|_| &url["http://".len()..])
-        .ok_or_else(|| format!("invalid server URL {url:?}: expected http://host[:port]"))?;
+        .ok_or_else(invalid)?;
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ']) {
-        return Err(format!(
-            "invalid server URL {url:?}: expected http://host[:port]"
-        ));
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.contains(char::is_whitespace)
+    {
+        return Err(invalid());
     }
-    let has_port = rest
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    Ok(if has_port {
-        rest.to_owned()
+    let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (inside, after) = bracketed.split_once(']').ok_or_else(invalid)?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
+        };
+        (format!("[{inside}]"), port)
     } else {
-        format!("{rest}:80")
-    })
+        match rest.split_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (rest.to_owned(), None),
+        }
+    };
+    if host.is_empty() || host == "[]" || (!host.starts_with('[') && host.contains(':')) {
+        return Err(invalid());
+    }
+    let port = match port {
+        None => 80,
+        Some(p) => p.parse::<u16>().map_err(|_| {
+            format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
+        })?,
+    };
+    Ok(format!("{host}:{port}"))
 }
 
 fn normalize_path(path: &str) -> Result<String, String> {
@@ -160,11 +222,20 @@ fn normalize_path(path: &str) -> Result<String, String> {
     if path.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#')) {
         return Err(format!("invalid path {path:?}"));
     }
+    if format!("/v0/ns/{path}").parse::<hyper::Uri>().is_err() {
+        return Err(format!("invalid path {path:?}"));
+    }
     Ok(path.to_owned())
 }
 
+/// RFC 7230 `tchar`: the only characters a token may use, so that it is valid in a header value and a subprotocol.
+fn is_tchar(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+}
+
+/// The token from `--token-file` (one trailing newline trimmed) or `$TICKBREW_TOKEN`; empty means no token.
 fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
-    if let Some(file) = file {
+    let token = if let Some(file) = file {
         let mut text = std::fs::read_to_string(&file)
             .map_err(|e| format!("cannot read token file {}: {e}", file.display()))?;
         if text.ends_with('\n') {
@@ -173,11 +244,58 @@ fn load_token(file: Option<PathBuf>) -> Result<Option<String>, String> {
                 text.pop();
             }
         }
-        return Ok(Some(text));
+        text
+    } else {
+        std::env::var("TICKBREW_TOKEN").unwrap_or_default()
+    };
+    if token.is_empty() {
+        return Ok(None);
     }
-    Ok(std::env::var("TICKBREW_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty()))
+    if !token.chars().all(is_tchar) {
+        return Err(
+            "the token contains characters that cannot be sent (only letters, digits and !#$%&'*+-.^_`|~ are allowed)"
+                .into(),
+        );
+    }
+    Ok(Some(token))
+}
+
+fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), String> {
+    let server = parsed
+        .server
+        .clone()
+        .or_else(|| {
+            std::env::var("TICKBREW_SERVER")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let timeout = match &parsed.timeout {
+        None => DEFAULT_TIMEOUT_SECS,
+        Some(t) => t
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite() && *t > 0.0 && *t < 86_400.0)
+            .ok_or_else(|| {
+                format!("invalid --timeout {t:?}: expected a positive number of seconds")
+            })?,
+    };
+    let max = if command == "exec" { 2 } else { 1 };
+    let path = match parsed.positional.first() {
+        None => return Err("missing <path>".into()),
+        Some(p) => normalize_path(p)?,
+    };
+    if parsed.positional.len() > max {
+        return Err(format!("unexpected argument {:?}", parsed.positional[max]));
+    }
+    Ok((
+        Config {
+            server: parse_server(&server)?,
+            token: load_token(parsed.token_file.clone())?,
+        },
+        path,
+        Duration::from_secs_f64(timeout),
+    ))
 }
 
 pub fn main(command: &str, args: Vec<OsString>) -> i32 {
@@ -186,47 +304,11 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         Err(m) => return usage_error(command, &m),
     };
     if parsed.help {
-        println!("{}", help(command));
+        // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
+        let _ = out_line(&help(command));
         return OK;
     }
-    let setup = (|| -> Result<_, String> {
-        let server = parsed
-            .server
-            .clone()
-            .or_else(|| {
-                std::env::var("TICKBREW_SERVER")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-        let timeout = match &parsed.timeout {
-            None => DEFAULT_TIMEOUT_SECS,
-            Some(t) => t
-                .parse::<f64>()
-                .ok()
-                .filter(|t| t.is_finite() && *t > 0.0 && *t < 86_400.0)
-                .ok_or_else(|| {
-                    format!("invalid --timeout {t:?}: expected a positive number of seconds")
-                })?,
-        };
-        let max = if command == "exec" { 2 } else { 1 };
-        let path = match parsed.positional.first() {
-            None => return Err("missing <path>".into()),
-            Some(p) => normalize_path(p)?,
-        };
-        if parsed.positional.len() > max {
-            return Err(format!("unexpected argument {:?}", parsed.positional[max]));
-        }
-        Ok((
-            Config {
-                server: parse_server(&server)?,
-                token: load_token(parsed.token_file.clone())?,
-            },
-            path,
-            Duration::from_secs_f64(timeout),
-        ))
-    })();
-    let (config, path, timeout) = match setup {
+    let (config, path, timeout) = match setup(command, &parsed) {
         Ok(s) => s,
         Err(m) => return usage_error(command, &m),
     };
@@ -282,11 +364,16 @@ pub fn err_line(body: &[u8], status: u16) {
     eprintln!("{line}");
 }
 
-/// Maps an HTTP error status of the contract to an exit code, printing the error JSON on stderr.
+/// Maps an HTTP error status of the contract to an exit code, printing the error JSON on stderr. A 503 counts as
+/// `engine_unavailable` (known not forwarded) only when the body is the contract error with that code.
 pub fn refusal(status: u16, body: &[u8]) -> Option<i32> {
     let code = match status {
         400 | 401 | 403 | 404 | 409 => REFUSED,
-        503 => UNAVAILABLE,
+        503 if serde_json::from_slice::<Value>(body)
+            .is_ok_and(|v| v["error"]["code"] == "engine_unavailable") =>
+        {
+            UNAVAILABLE
+        }
         _ => return None,
     };
     err_line(body, status);

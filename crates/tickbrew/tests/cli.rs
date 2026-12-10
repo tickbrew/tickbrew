@@ -13,6 +13,8 @@ use std::{
 
 use common::*;
 use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 
 const ALICE: &str = "dev-alice";
 const BOB: &str = "dev-bob";
@@ -587,4 +589,328 @@ fn help_for_each_subcommand_documents_exit_codes_and_the_token_rule() {
     let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("--timeout") && text.contains("unknown"));
+}
+
+/// A stdout whose read end is already closed: every write fails with EPIPE.
+fn closed_stdout() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+fn respond(status_line: &str, body: &str) -> impl FnOnce(std::net::TcpStream) + Send + 'static {
+    let reply = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    move |mut stream| {
+        let _ = stream.write_all(reply.as_bytes());
+    }
+}
+
+const SUBMIT_ID: &str = r#"{"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"1"}"#;
+
+#[test]
+fn unknown_outcome_is_exit_5_even_when_stdout_is_a_closed_pipe() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(Some("exit-after-receive"));
+    let out = tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["exec", ORDERS, &submit_json("99.75")],
+    )
+    .stdout(closed_stdout())
+    .stderr(Stdio::piped())
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+    assert_eq!(code(&out), 5, "{out:?}");
+    // Lost reply on a fake server, too.
+    let (addr, _head) = fake_server(drop);
+    let out = tickbrew(Some(addr), Some(ALICE), &["exec", ORDERS, SUBMIT_ID])
+        .stdout(closed_stdout())
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 5, "{out:?}");
+}
+
+#[test]
+fn invalid_servers_and_tokens_are_usage_errors_before_any_connection() {
+    let servers = [
+        ("http://:7600", "invalid server URL"),
+        ("http://127.0.0.1:99999", "port"),
+        ("http://127.0.0.1:abc", "port"),
+        ("http://127.0.0.1:", "port"),
+        ("http://a:b:7600", "invalid server URL"),
+    ];
+    for command in ["read", "watch", "exec"] {
+        for (server, expect) in servers {
+            let mut args = vec![command, "--server", server, "accounts/SIM-001"];
+            if command == "exec" {
+                args.push("{}");
+            }
+            let out = run(&mut tickbrew(None, None, &args));
+            assert_eq!(code(&out), 2, "{args:?}: {out:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(expect), "{args:?}: {err}");
+            assert!(err.contains("usage: tickbrew"), "{args:?}: {err}");
+            assert!(out.stdout.is_empty());
+        }
+        // A token outside RFC 7230 tchar, from the environment and from a file.
+        let mut args = vec![command, "accounts/SIM-001"];
+        if command == "exec" {
+            args.push("{}");
+        }
+        let out = run(&mut tickbrew(Some(closed_port()), Some("bad token"), &args));
+        assert_eq!(code(&out), 2, "{command}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("token") && err.contains("usage: tickbrew"),
+            "{err}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        std::fs::write(&file, "caf\u{e9}\n").unwrap();
+        let mut args = vec![
+            command,
+            "--token-file",
+            file.to_str().unwrap(),
+            "accounts/SIM-001",
+        ];
+        if command == "exec" {
+            args.push("{}");
+        }
+        let out = run(&mut tickbrew(Some(closed_port()), None, &args));
+        assert_eq!(code(&out), 2, "{command}: {out:?}");
+    }
+}
+
+#[test]
+fn an_empty_token_file_means_no_token_and_a_non_utf8_path_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    std::fs::write(&empty, "\n").unwrap();
+    let (addr, head) = fake_server(respond(
+        "401 Unauthorized",
+        r#"{"error":{"code":"unauthorized","message":"x"}}"#,
+    ));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some("env-token"),
+        &["read", "--token-file", empty.to_str().unwrap(), "accounts"],
+    ));
+    assert_eq!(code(&out), 3, "{out:?}");
+    let head = head.recv().unwrap().to_lowercase();
+    assert!(!head.contains("authorization"), "anonymous request: {head}");
+
+    let odd = dir.path().join(OsString::from_vec(b"tok\xffen".to_vec()));
+    std::fs::write(&odd, "file-token\n").unwrap();
+    let (addr, head) = fake_server(respond(
+        "401 Unauthorized",
+        r#"{"error":{"code":"unauthorized","message":"x"}}"#,
+    ));
+    let mut cmd = tickbrew(Some(addr), None, &["read", "accounts"]);
+    cmd.arg("--token-file").arg(&odd);
+    let out = run(&mut cmd);
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(
+        head.recv()
+            .unwrap()
+            .to_lowercase()
+            .contains("authorization: bearer file-token")
+    );
+}
+
+#[test]
+fn a_missing_option_value_and_an_invalid_one_have_distinct_messages() {
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["read", "accounts", "--server"],
+            "--server needs a value",
+        ),
+        (
+            vec!["exec", "x", "{}", "--timeout"],
+            "--timeout needs a value",
+        ),
+        (
+            vec!["exec", "--timeout", "abc", "x", "{}"],
+            "invalid --timeout",
+        ),
+        (
+            vec!["read", "--server", "nonsense", "accounts"],
+            "invalid server URL",
+        ),
+    ];
+    for (args, expect) in cases {
+        let out = run(&mut tickbrew(None, None, &args));
+        assert_eq!(code(&out), 2, "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(expect), "{args:?}: {err}");
+    }
+    let mut cmd = tickbrew(None, None, &["read", "accounts", "--server"]);
+    cmd.arg(OsString::from_vec(b"http://\xff".to_vec()));
+    let out = run(&mut cmd);
+    assert_eq!(code(&out), 2);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--server is not valid UTF-8")
+            || err.contains("of --server is not valid UTF-8"),
+        "{err}"
+    );
+    assert!(!err.contains("needs a value"), "{err}");
+}
+
+#[test]
+fn only_a_contract_engine_unavailable_503_is_exit_4() {
+    let contract = r#"{"error":{"code":"engine_unavailable","message":"down"}}"#;
+    let (addr, _h) = fake_server(respond("503 Service Unavailable", contract));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, SUBMIT_ID],
+    ));
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert!(out.stdout.is_empty());
+
+    // Any other 503 (a proxy, say) is an unexpected reply: unknown for exec, transport failure for read.
+    let (addr, _h) = fake_server(respond("503 Service Unavailable", "busy"));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, SUBMIT_ID],
+    ));
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(
+        stdout_json(&out),
+        json!({"state":"unknown","command_id":ID_A,"path":ORDERS})
+    );
+    let (addr, _h) = fake_server(respond("503 Service Unavailable", "busy"));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["read", "accounts"],
+    ));
+    assert_eq!(code(&out), 1, "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn a_watch_handshake_failure_after_connecting_is_exit_1_and_the_subprotocol_is_checked() {
+    // The connection closes right after the upgrade request.
+    let (addr, _h) = fake_server(drop);
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["watch", "accounts"],
+    ));
+    assert_eq!(code(&out), 1, "{out:?}");
+    assert!(out.stdout.is_empty());
+
+    // A garbage reply.
+    let (addr, _h) = fake_server(|mut s| {
+        let _ = s.write_all(b"not http at all\r\n\r\n");
+    });
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["watch", "accounts"],
+    ));
+    assert_eq!(code(&out), 1, "{out:?}");
+
+    // A valid upgrade that selects another subprotocol.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let ws = tungstenite::accept_hdr(
+            stream,
+            |_: &tungstenite::handshake::server::Request,
+             mut response: tungstenite::handshake::server::Response| {
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", "other.v9".parse().unwrap());
+                Ok(response)
+            },
+        );
+        if let Ok(mut ws) = ws {
+            let _ = ws.send(tungstenite::Message::text(
+                r#"{"type":"closed","reason":"x"}"#,
+            ));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["watch", "accounts"],
+    ));
+    assert_eq!(code(&out), 1, "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+
+    // Nothing listens: still exit 4 (known not connected).
+    let out = run(&mut tickbrew(
+        Some(closed_port()),
+        Some(ALICE),
+        &["watch", "accounts"],
+    ));
+    assert_eq!(code(&out), 4, "{out:?}");
+}
+
+#[test]
+fn help_ends_quietly_with_exit_0_when_stdout_is_closed() {
+    for args in [
+        vec!["--help"],
+        vec!["read", "--help"],
+        vec!["watch", "--help"],
+        vec!["exec", "--help"],
+    ] {
+        let out = tickbrew(None, None, &args)
+            .stdout(closed_stdout())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn a_denied_order_is_printed_with_its_reason_and_exits_6() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["exec", ORDERS, &submit_json("99.755")],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["order"]["state"], "denied");
+    assert_eq!(
+        line["order"]["reason"],
+        "PRICE_PRECISION_EXCEEDS_MAXIMUM: field=PRICE, price=99.755, precision=3, max_precision=2"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+    // An accepted order still exits 0.
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["exec", ORDERS, &submit_json("99.75")],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+}
+
+#[test]
+fn exec_help_lists_exit_6_and_puts_timeout_under_the_options() {
+    let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let timeout = text.find("--timeout <secs>").expect("--timeout documented");
+    let codes = text.find("exit codes:").expect("exit codes");
+    let token_file = text.find("--token-file <path>").unwrap();
+    assert!(token_file < timeout && timeout < codes, "{text}");
+    assert!(
+        text.contains("6 the order was denied") && text.contains("5 unknown"),
+        "{text}"
+    );
 }
