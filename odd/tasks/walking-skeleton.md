@@ -185,4 +185,17 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   Surfaces: T2 `Cargo.toml`, `Cargo.lock`, `crates/tickbrew-gateway/**`, `crates/tickbrew/**`,
   `crates/tickbrew-engine/**` (T1 follow-ups only); T3 `client/**`. Writer trigger: two independent units with
   disjoint surfaces, several hundred lines each.
-- **Next:** integrate T2 and T3, seam check (full suite), independent verifier for T2, Neon review, commits.
+- **L14 (2026-12-09, T3 evidence):** commit `731c38e`. Chart core `@luxalgo/vela` 0.11.2 (license Apache-2.0
+  verified in `node_modules`), behind `ChartPort`; no Pine or Pro modules. Orchestrator spot check: `tsc --noEmit`
+  clean, Vitest 39 passed. Writer: Playwright 6 passed against the mock Gateway, screenshots per state
+  (git-ignored, regenerable). Measurements: bundle 1.44 MB JS (397 kB gzip); Chromium tab ~240 MB PSS (renderer +
+  GPU), all processes ~345 MB. Findings to keep: Chromium replays a POST on a dead connection (safe thanks to
+  `command_id` idempotency; tests must not assume one wire request); a POST error with a contract `error.code`
+  shows as Refused, otherwise Unknown; branding colours are provisional.
+- **L15 (2026-12-09, T2 evidence):** commits `1350565` (engine follow-ups) and `75dec3d` (Gateway + `tickbrew`).
+  Seam check by the orchestrator: `CARGO_BUILD_JOBS=2 cargo test --workspace` passed (e2e 3, engine 8 + 13,
+  gateway 5, proto 11), `cargo fmt --all --check` clean. Gateway PSS ~4.2 MB idle with one watch (debug). Writer
+  deviations accepted: extra `--runtime-dir` and `--engine-log` flags; `--dev-users` JSON format; no engine
+  reconnect after link loss (v0 non-goal); malformed exec JSON gets 400 before authorization (no module call);
+  engine child is orphaned if the Gateway is SIGKILLed (no parent-death signal yet). Worker scratch removed.
+- **Next:** independent verifier for T2 and Neon reviews of T2 and T3 (running); fix confirmed blockers once.
