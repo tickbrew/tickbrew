@@ -3,6 +3,9 @@
 //! NautilusTrader is the only authority for order state; the engine translates its events and never invents
 //! them. See `docs/protocol-v0.md`.
 
+#[cfg(not(unix))]
+compile_error!("tickbrew-engine v0 requires a Unix target (Unix domain sockets)");
+
 pub mod args;
 pub mod node;
 pub mod server;
@@ -25,6 +28,9 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         .map_err(anyhow::Error::msg)?,
         None => QuoteSource::walk(args.seed),
     };
+    // Bind first: a live engine or a non-socket file at the path fails fast, before the node is started.
+    let listener =
+        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
     let mut node = node::spawn(node::NodeConfig {
         source,
         interval: Duration::from_millis(args.interval_ms),
@@ -43,25 +49,31 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         exit_tx,
     )
     .context("opening the command log")?;
-    let listener =
-        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
     let forward_shared = std::sync::Arc::clone(&shared);
     let mut output = node.output;
-    tokio::spawn(async move {
+    let forwarder = tokio::spawn(async move {
         while let Some(msg) = output.recv().await {
             forward_shared.forward(&msg);
         }
     });
-    tokio::spawn(server::accept_loop(listener, shared));
+    let acceptor = tokio::spawn(server::accept_loop(listener, shared));
 
-    tokio::select! {
+    let result = tokio::select! {
         code = exit_rx.recv() => Ok(code.unwrap_or(70)),
         finished = &mut node.finished => match finished {
             Ok(Ok(())) => Ok(0),
             Ok(Err(e)) => Err(anyhow::anyhow!("node stopped: {e}")),
             Err(_) => Err(anyhow::anyhow!("node thread vanished")),
         },
-        _ = tokio::signal::ctrl_c() => Ok(0),
-    }
+        signal = tokio::signal::ctrl_c() => signal
+            .map(|()| 0)
+            .context("waiting for ctrl-c"),
+    };
+    // Dropping the last command sender lets the node thread stop.
+    acceptor.abort();
+    forwarder.abort();
+    let _ = acceptor.await;
+    let _ = forwarder.await;
+    result
 }

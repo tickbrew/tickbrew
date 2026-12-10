@@ -1,6 +1,6 @@
 //! Command line of the engine (see `docs/protocol-v0.md`, "Engine command line").
 
-use std::path::PathBuf;
+use std::{ffi::OsString, path::PathBuf};
 
 /// Simulation-only fault switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--seed <u64>] [
 
 impl Args {
     /// Parses arguments (without the program name).
-    pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, String> {
+    pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Self, String> {
         let mut it = args.into_iter();
         let mut socket = None;
         let mut out = Self {
@@ -38,15 +38,22 @@ impl Args {
         };
         while let Some(flag) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
-            match flag.as_str() {
+            let text = |v: OsString, name: &str| {
+                v.into_string()
+                    .map_err(|_| format!("{name} is not valid UTF-8"))
+            };
+            let Some(flag) = flag.to_str() else {
+                return Err(format!("unknown argument {flag:?}"));
+            };
+            match flag {
                 "--socket" => socket = Some(PathBuf::from(value("--socket")?)),
                 "--seed" => {
-                    out.seed = value("--seed")?
+                    out.seed = text(value("--seed")?, "--seed")?
                         .parse()
                         .map_err(|e| format!("--seed: {e}"))?;
                 }
                 "--interval-ms" => {
-                    out.interval_ms = value("--interval-ms")?
+                    out.interval_ms = text(value("--interval-ms")?, "--interval-ms")?
                         .parse()
                         .map_err(|e| format!("--interval-ms: {e}"))?;
                     if out.interval_ms == 0 {
@@ -55,7 +62,7 @@ impl Args {
                 }
                 "--script" => out.script = Some(PathBuf::from(value("--script")?)),
                 "--command-log" => out.command_log = Some(PathBuf::from(value("--command-log")?)),
-                "--fault" => match value("--fault")?.as_str() {
+                "--fault" => match text(value("--fault")?, "--fault")?.as_str() {
                     "exit-after-receive" => out.fault = Some(Fault::ExitAfterReceive),
                     other => return Err(format!("unknown fault {other:?}")),
                 },
@@ -72,7 +79,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Args, String> {
-        Args::parse(args.iter().map(|s| (*s).to_owned()))
+        Args::parse(args.iter().map(OsString::from))
     }
 
     #[test]

@@ -214,14 +214,21 @@ pub fn encode_gateway(msg: &GatewayMessage) -> Result<String, EncodeError> {
     encode(msg)
 }
 
+/// Strips one trailing `\n` and then an optional `\r`: the line terminator is not part of the line.
+fn strip_terminator(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
 fn envelope(line: &str) -> Result<Map<String, Value>, DecodeError> {
+    let line = strip_terminator(line);
     if line.len() > MAX_LINE_BYTES {
         return Err(DecodeError::new(
             ErrorCode::Malformed,
             format!("line exceeds the {MAX_LINE_BYTES} byte limit"),
         ));
     }
-    let value: Value = serde_json::from_str(line.trim_end_matches(['\n', '\r']))
+    let value: Value = serde_json::from_str(line)
         .map_err(|e| DecodeError::new(ErrorCode::Malformed, format!("invalid JSON: {e}")))?;
     let Value::Object(mut obj) = value else {
         return Err(DecodeError::new(
@@ -576,6 +583,13 @@ mod tests {
         let exact = format!("{head}{pad}\"}}");
         assert_eq!(exact.len(), MAX_LINE_BYTES);
         assert!(decode_gateway(&exact).is_ok());
+        // The terminator does not count towards the limit.
+        assert!(decode_gateway(&format!("{exact}\n")).is_ok());
+        assert!(decode_gateway(&format!("{exact}\r\n")).is_ok());
+        assert_eq!(
+            decode_gateway(&format!("{exact} \n")).unwrap_err().code,
+            ErrorCode::Malformed
+        );
     }
 
     #[test]

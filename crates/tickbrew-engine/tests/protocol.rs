@@ -381,7 +381,8 @@ fn duplicate_command_id_creates_no_second_order() {
         })
         .collect();
     assert_eq!(received.len(), 2, "{msgs:?}");
-    assert!(!received[0].1 && received[1].1);
+    // The duplicate is answered by the server and may overtake the node's reply for the original.
+    assert_eq!(received.iter().filter(|r| r.1).count(), 1);
     assert_eq!(
         received[0].0, received[1].0,
         "the duplicate points at the original order"
@@ -596,8 +597,12 @@ fn command_log_records_each_received_submit_before_dispatch() {
     c.expect_hello_and_first_quote();
     c.send(&submit(ID1, "SIM-001", "buy", "1", "99.75"));
     c.send(&submit(ID2, "SIM-009", "buy", "1", "99.75"));
+    // Wait for both replies so the log is complete: the order is accepted and SIM-009 is refused.
     let _ = c.read_until(Duration::from_secs(20), |m| {
         kinds(m).contains(&OrderEventKind::Accepted)
+            && m.iter().any(
+                |x| matches!(x, EngineMessage::Error { command_id: Some(id), .. } if id == ID2),
+            )
     });
     let text = std::fs::read_to_string(&log).unwrap();
     assert_eq!(text.lines().count(), 2, "{text}");
@@ -607,8 +612,8 @@ fn command_log_records_each_received_submit_before_dispatch() {
 fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    // A stale file at the socket path is replaced.
-    std::fs::write(dir.path().join("engine.sock"), b"stale").unwrap();
+    // A stale socket (bound, then abandoned) at the path is replaced.
+    drop(std::os::unix::net::UnixListener::bind(dir.path().join("engine.sock")).unwrap());
     let engine = Engine::spawn_in(dir, &["--seed", "7", "--interval-ms", "100"]);
     let mut c = engine.client();
     let mode = std::fs::metadata(&engine.socket)
@@ -686,4 +691,162 @@ fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
         .next(Duration::from_secs(10))
         .expect("hello for the new client");
     assert!(matches!(first, EngineMessage::Hello { .. }), "{first:?}");
+}
+
+fn exit_code_of(mut child: Child) -> Option<i32> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    None
+}
+
+fn spawn_raw(socket: &Path) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(socket)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn a_regular_file_at_the_socket_path_is_refused_and_left_alone() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("engine.sock");
+    std::fs::write(&path, b"precious").unwrap();
+    assert_eq!(exit_code_of(spawn_raw(&path)), Some(1));
+    assert_eq!(std::fs::read(&path).unwrap(), b"precious");
+}
+
+#[test]
+fn a_live_engine_at_the_socket_path_is_refused_and_keeps_serving() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::spawn_in(dir, &["--interval-ms", "100"]);
+    let mut first = engine.client();
+    first.expect_hello_and_first_quote();
+    assert_eq!(exit_code_of(spawn_raw(&engine.socket)), Some(1));
+    first.send(&GatewayMessage::Ping { nonce: 3 });
+    let msgs = first.read_until(Duration::from_secs(5), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 3 })
+    });
+    assert!(msgs.contains(&EngineMessage::Pong { nonce: 3 }));
+}
+
+#[test]
+fn command_id_is_case_insensitive_for_idempotency() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.75"));
+    c.send(&submit(&ID1.to_uppercase(), "SIM-001", "buy", "1", "99.75"));
+    let mut msgs = c.read_until(Duration::from_secs(20), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    msgs.extend(c.read_until(Duration::from_secs(2), |_| false));
+    let mut dups: Vec<bool> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            EngineMessage::CommandReceived { duplicate, .. } => Some(*duplicate),
+            _ => None,
+        })
+        .collect();
+    dups.sort();
+    assert_eq!(dups, vec![false, true], "{msgs:?}");
+    assert_eq!(
+        kinds(&msgs),
+        vec![OrderEventKind::Submitted, OrderEventKind::Accepted]
+    );
+}
+
+#[test]
+fn invalid_utf8_is_malformed_and_crlf_lines_are_accepted() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let s = c.reader.get_mut();
+    s.write_all(b"{\"v\":0,\"type\":\"ping\",\"nonce\":1,\"x\":\"\xff\"}\n")
+        .unwrap();
+    s.write_all(b"{\"v\":0,\"type\":\"ping\",\"nonce\":2}\r\n")
+        .unwrap();
+    let msgs = c.read_until(Duration::from_secs(5), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 2 })
+    });
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::Error {
+                code: ErrorCode::Malformed,
+                ..
+            }
+        )),
+        "{msgs:?}"
+    );
+    assert!(!msgs.contains(&EngineMessage::Pong { nonce: 1 }));
+    assert!(msgs.contains(&EngineMessage::Pong { nonce: 2 }));
+}
+
+#[test]
+fn an_unrepresentable_command_gets_only_error_and_can_be_retried() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // A quantity that passes the wire rules (strictly positive decimal string) but that NautilusTrader
+    // cannot represent (20 decimals > 16 dp): refused by the server, so only `error` comes back. No input
+    // is known that passes the server yet fails `LimitOrder::new_checked` or `add_order` on the node thread;
+    // that path shares `node::reject`, whose release-and-error behaviour is the same as exercised here.
+    c.send(&submit(
+        ID1,
+        "SIM-001",
+        "buy",
+        "0.00000000000000000001",
+        "99.75",
+    ));
+    let mut msgs = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::Error { .. }))
+    });
+    msgs.extend(c.read_until(Duration::from_secs(1), |_| false));
+    assert!(
+        msgs.iter().any(|m| matches!(m, EngineMessage::Error { command_id: Some(id), code: ErrorCode::InvalidValue, .. } if id == ID1)),
+        "{msgs:?}"
+    );
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, EngineMessage::CommandReceived { .. })),
+        "{msgs:?}"
+    );
+    assert!(
+        order_events(&msgs).is_empty(),
+        "nothing reached NautilusTrader: {msgs:?}"
+    );
+
+    // The same command_id is not a duplicate: a valid retry is a new command.
+    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.75"));
+    let msgs = c.read_until(Duration::from_secs(20), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    let first = msgs
+        .iter()
+        .find(|m| matches!(m, EngineMessage::CommandReceived { .. }));
+    assert!(
+        matches!(
+            first,
+            Some(EngineMessage::CommandReceived {
+                duplicate: false,
+                ..
+            })
+        ),
+        "{msgs:?}"
+    );
 }

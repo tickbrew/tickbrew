@@ -1,10 +1,9 @@
 //! Unix-socket NDJSON server (protocol v0): one client at a time, command log, idempotency, fault switch.
 
 use std::{
-    collections::HashMap,
     fs::OpenOptions,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::FileTypeExt, fs::PermissionsExt, net::UnixStream as StdUnixStream},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -20,21 +19,22 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::mpsc,
+    task::JoinSet,
 };
 
 use crate::{
     args::Fault,
     node::{
-        self, ACCOUNTS, NAUTILUS_VERSION, NodeCommand, PRICE_PRECISION, QUOTE_CURRENCY, SYMBOL,
-        SubmitSpec, TICK_SIZE,
+        self, ACCOUNTS, Commands, NAUTILUS_VERSION, NodeCommand, PRICE_PRECISION, QUOTE_CURRENCY,
+        SYMBOL, SubmitSpec, TICK_SIZE,
     },
 };
 
 /// State shared by every connection for the lifetime of the process.
 pub struct Shared {
     node: mpsc::UnboundedSender<NodeCommand>,
-    /// `command_id` -> `client_order_id` (idempotency for the process lifetime).
-    commands: Mutex<HashMap<String, String>>,
+    /// Lower-case `command_id` -> `client_order_id` (idempotency for the process lifetime).
+    commands: Commands,
     sequence: AtomicU64,
     command_log: Option<Mutex<std::fs::File>>,
     fault: Option<Fault>,
@@ -62,7 +62,7 @@ impl Shared {
             .transpose()?;
         Ok(Arc::new(Self {
             node,
-            commands: Mutex::default(),
+            commands: Commands::default(),
             sequence: AtomicU64::new(0),
             command_log,
             fault,
@@ -113,16 +113,63 @@ fn utc_date() -> String {
     format!("{year:04}{month:02}{day:02}")
 }
 
-/// Binds the socket (removing a stale file first) with mode 0600.
-pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+/// Refuses to start over anything but a stale socket: a regular file or symlink is an error, a socket that
+/// still accepts connections belongs to a live engine, and only a refused connection allows unlinking.
+fn clear_stale_socket(path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "{} exists and is not a socket; refusing to remove it",
+                path.display()
+            ),
+        ));
     }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    match StdUnixStream::connect(path) {
+        Ok(_) => Err(Error::new(
+            ErrorKind::AddrInUse,
+            format!(
+                "address in use: another engine is listening on {}",
+                path.display()
+            ),
+        )),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    }
+}
+
+/// Binds the socket with mode 0600 and no permission window: it is created inside a fresh 0700 directory
+/// next to the target, chmod'ed, then renamed into place. A stale socket is replaced; anything else refuses.
+pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    clear_stale_socket(path)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp_dir = parent.join(format!(".tickbrew-sock-{}-{nanos}", std::process::id()));
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&tmp_dir)?;
+    }
+    let tmp_socket = tmp_dir.join("s");
+    let result = (|| {
+        let listener = UnixListener::bind(&tmp_socket)?;
+        std::fs::set_permissions(&tmp_socket, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp_socket, path)?;
+        Ok(listener)
+    })();
+    let _ = std::fs::remove_file(&tmp_socket);
+    let _ = std::fs::remove_dir(&tmp_dir);
+    result
 }
 
 fn hello() -> EngineMessage {
@@ -140,21 +187,43 @@ fn hello() -> EngineMessage {
     }
 }
 
-/// Accepts connections forever; a second concurrent connection gets `busy`.
+/// Releases the single-client slot when a connection ends, even if its task panics or is aborted.
+/// After the fault switch fired the slot is never released: the process is about to exit.
+struct ConnectionGuard(Arc<Shared>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if !self.0.fault_fired.load(Ordering::SeqCst) {
+            self.0.busy.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Accepts connections forever; a second concurrent connection gets `busy`. Dropping the future aborts every
+/// connection task.
 pub async fn accept_loop(listener: UnixListener, shared: Arc<Shared>) {
+    let mut tasks = JoinSet::new();
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
         };
+        while tasks.try_join_next().is_some() {}
+        if shared.fault_fired.load(Ordering::SeqCst) {
+            continue; // the engine is about to exit: accept nothing
+        }
         if shared.busy.swap(true, Ordering::SeqCst) {
-            tokio::spawn(refuse_busy(stream));
+            tasks.spawn(refuse_busy(stream));
             continue;
         }
-        let shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            handle_connection(stream, &shared).await;
-            *shared.client.lock().unwrap() = None;
-            shared.busy.store(false, Ordering::SeqCst);
+        let guard = ConnectionGuard(Arc::clone(&shared));
+        tasks.spawn(async move {
+            handle_connection(stream, &guard.0).await;
+            drop(guard);
         });
     }
 }
@@ -173,12 +242,25 @@ async fn refuse_busy(mut stream: UnixStream) {
 
 enum Line {
     Text(String),
+    InvalidUtf8,
     TooLong,
     Eof,
 }
 
-/// Reads one line of at most [`MAX_LINE_BYTES`] bytes (excluding the newline).
+/// Reads one line of at most [`MAX_LINE_BYTES`] bytes, not counting the `\n` or `\r\n` terminator.
 async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Result<Line> {
+    let finish = |mut buf: Vec<u8>| {
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            return Line::TooLong;
+        }
+        match String::from_utf8(buf) {
+            Ok(text) => Line::Text(text),
+            Err(_) => Line::InvalidUtf8,
+        }
+    };
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf().await?;
@@ -186,23 +268,21 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Resul
             return Ok(if buf.is_empty() {
                 Line::Eof
             } else {
-                Line::Text(String::from_utf8_lossy(&buf).into_owned())
+                finish(buf)
             });
         }
         match available.iter().position(|b| *b == b'\n') {
             Some(i) => {
                 buf.extend_from_slice(&available[..i]);
                 reader.consume(i + 1);
-                if buf.len() > MAX_LINE_BYTES {
-                    return Ok(Line::TooLong);
-                }
-                return Ok(Line::Text(String::from_utf8_lossy(&buf).into_owned()));
+                return Ok(finish(buf));
             }
             None => {
                 let n = available.len();
                 buf.extend_from_slice(available);
                 reader.consume(n);
-                if buf.len() > MAX_LINE_BYTES {
+                // One extra byte of room for a `\r` that precedes the terminator.
+                if buf.len() > MAX_LINE_BYTES + 1 {
                     return Ok(Line::TooLong);
                 }
             }
@@ -241,6 +321,14 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     loop {
         let line = match read_line(&mut reader).await {
             Ok(Line::Text(l)) => l,
+            Ok(Line::InvalidUtf8) => {
+                send(&EngineMessage::Error {
+                    command_id: None,
+                    code: ErrorCode::Malformed,
+                    message: "line is not valid UTF-8".into(),
+                });
+                continue;
+            }
             Ok(Line::TooLong) => {
                 send(&EngineMessage::Error {
                     command_id: None,
@@ -274,7 +362,11 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     let _ = writer.await;
 }
 
-/// Returns `false` when the fault switch fired.
+/// Handles a decoded `submit_order`. Returns `false` when the fault switch fired.
+///
+/// The idempotency check-and-reserve is atomic. `command_received` is not sent here for a new command: the
+/// node thread sends it right before handing the order to NautilusTrader, or sends `error` and releases the
+/// reservation. Duplicates are answered here.
 fn handle_submit(
     shared: &Arc<Shared>,
     raw: &str,
@@ -293,13 +385,16 @@ fn handle_submit(
     else {
         return true;
     };
-    shared.log_command(raw);
-    if shared.fault == Some(Fault::ExitAfterReceive)
-        && !shared.fault_fired.swap(true, Ordering::SeqCst)
-    {
+    if shared.fault == Some(Fault::ExitAfterReceive) {
+        // Only the first command is logged; after the fault fired nothing is accepted.
+        if shared.fault_fired.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        shared.log_command(raw);
         let _ = shared.exit.send(70);
         return false;
     }
+    shared.log_command(raw);
     let error = |code, message: String| {
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
@@ -333,30 +428,102 @@ fn handle_submit(
         return true;
     };
 
-    let mut commands = shared.commands.lock().unwrap();
-    if let Some(existing) = commands.get(&command_id) {
-        send(&EngineMessage::CommandReceived {
-            command_id: command_id.clone(),
-            client_order_id: existing.clone(),
-            duplicate: true,
-        });
-        return true;
-    }
-    let client_order_id = shared.next_client_order_id();
-    commands.insert(command_id.clone(), client_order_id.clone());
-    // `command_received` is queued before the node can emit any order event for this command.
-    send(&EngineMessage::CommandReceived {
+    let key = node::command_key(&command_id);
+    let client_order_id = {
+        let mut commands = shared.commands.lock().unwrap();
+        if let Some(existing) = commands.get(&key) {
+            send(&EngineMessage::CommandReceived {
+                command_id: command_id.clone(),
+                client_order_id: existing.clone(),
+                duplicate: true,
+            });
+            return true;
+        }
+        let client_order_id = shared.next_client_order_id();
+        commands.insert(key.clone(), client_order_id.clone());
+        client_order_id
+    };
+    let spec = SubmitSpec {
         command_id: command_id.clone(),
-        client_order_id: client_order_id.clone(),
-        duplicate: false,
-    });
-    let _ = shared.node.send(NodeCommand::Submit(SubmitSpec {
-        command_id,
         client_order_id,
         account: account_def,
         side,
         quantity,
         price,
-    }));
+        commands: Arc::clone(&shared.commands),
+    };
+    if shared.node.send(NodeCommand::Submit(spec)).is_err() {
+        shared.commands.lock().unwrap().remove(&key);
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tickbrew_proto::decode_gateway;
+
+    const ID1: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+
+    fn line(id: &str) -> String {
+        format!(
+            r#"{{"v":0,"type":"submit_order","command_id":"{id}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}}"#
+        )
+    }
+
+    #[test]
+    fn after_the_fault_fired_nothing_is_logged_or_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.ndjson");
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+        let shared =
+            Shared::new(node_tx, Some(&log), Some(Fault::ExitAfterReceive), exit_tx).unwrap();
+        let sent = std::cell::Cell::new(0);
+        let send = |_: &EngineMessage| sent.set(sent.get() + 1);
+        for id in [ID1, "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02"] {
+            let raw = line(id);
+            let msg = decode_gateway(&raw).unwrap();
+            assert!(!handle_submit(&shared, &raw, msg, &send));
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        assert_eq!(exit_rx.try_recv().ok(), Some(70));
+        assert!(exit_rx.try_recv().is_err(), "exit is requested once");
+        assert!(node_rx.try_recv().is_err(), "nothing dispatched");
+        assert_eq!(sent.get(), 0, "nothing answered");
+    }
+
+    #[test]
+    fn a_dead_node_channel_answers_error_and_releases_the_reservation() {
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
+        drop(node_rx);
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(node_tx, None, None, exit_tx).unwrap();
+        let replies = std::cell::RefCell::new(Vec::new());
+        let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
+        for _ in 0..2 {
+            let raw = line(ID1);
+            let msg = decode_gateway(&raw).unwrap();
+            assert!(handle_submit(&shared, &raw, msg, &send));
+        }
+        let replies = replies.into_inner();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        for r in replies {
+            assert!(
+                matches!(
+                    r,
+                    EngineMessage::Error {
+                        code: ErrorCode::InvalidValue,
+                        ..
+                    }
+                ),
+                "only error, never command_received or a duplicate: {r:?}"
+            );
+        }
+        assert!(shared.commands.lock().unwrap().is_empty());
+    }
 }

@@ -2,7 +2,7 @@ use tickbrew_engine::args::{Args, USAGE};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let args = match Args::parse(std::env::args().skip(1)) {
+    let args = match Args::parse(std::env::args_os().skip(1)) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("tickbrew-engine: {e}\n{USAGE}");

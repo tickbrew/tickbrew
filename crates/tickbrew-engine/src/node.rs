@@ -4,7 +4,14 @@
 //! (building the node, feeding quotes, submitting orders, subscribing to order events) lives on one thread
 //! driven by a current-thread runtime and a `LocalSet`. The rest of the engine talks to it through channels.
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc, str::FromStr, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ahash::AHashMap;
 use nautilus_common::{
@@ -84,6 +91,18 @@ pub struct SubmitSpec {
     pub side: Side,
     pub quantity: Quantity,
     pub price: Price,
+    /// Idempotency table; the node thread releases the reservation if the order cannot be handed over.
+    pub commands: Commands,
+}
+
+/// Idempotency table shared with the server: lower-case `command_id` -> `client_order_id`. An entry is a
+/// reservation from the moment the server accepts the command until the node thread either hands the order
+/// to NautilusTrader (the entry stays for the process lifetime) or fails (the entry is removed).
+pub type Commands = Arc<Mutex<HashMap<String, String>>>;
+
+/// Key under which a `command_id` is stored (UUIDs compare case-insensitively).
+pub fn command_key(command_id: &str) -> String {
+    command_id.to_ascii_lowercase()
 }
 
 /// Commands accepted by the node thread.
@@ -382,6 +401,7 @@ async fn driver(
     let started = tokio::time::Instant::now();
     while handle.state() != NodeState::Running {
         if started.elapsed() > Duration::from_secs(30) || handle.state() == NodeState::Stopped {
+            handle.stop();
             let _ = ready.send(Err("node did not reach Running".into()));
             return;
         }
@@ -417,6 +437,20 @@ async fn driver(
 
     // First quote before any command so the sandbox matching engines exist before orders arrive.
     emit_quote(config.source.next_top());
+    let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>| {
+        ACCOUNTS
+            .iter()
+            .all(|a| cache.borrow().quote(&instrument_id(a.venue)).is_some())
+    };
+    let waited = tokio::time::Instant::now();
+    while !quoted(&cache) {
+        if waited.elapsed() > Duration::from_secs(10) {
+            handle.stop();
+            let _ = ready.send(Err("initial quotes never reached the cache".into()));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let _ = ready.send(Ok(()));
 
     let mut ticker = tokio::time::interval(config.interval);
@@ -437,6 +471,19 @@ async fn driver(
             return;
         }
     }
+}
+
+/// Answers a command that never reached NautilusTrader with `error` and releases its reservation.
+pub fn reject(spec: &SubmitSpec, out: &mpsc::UnboundedSender<EngineMessage>, message: String) {
+    spec.commands
+        .lock()
+        .unwrap()
+        .remove(&command_key(&spec.command_id));
+    let _ = out.send(EngineMessage::Error {
+        command_id: Some(spec.command_id.clone()),
+        code: ErrorCode::InvalidValue,
+        message,
+    });
 }
 
 fn submit(
@@ -482,11 +529,7 @@ fn submit(
     let order = match order {
         Ok(o) => OrderAny::Limit(o),
         Err(e) => {
-            let _ = out.send(EngineMessage::Error {
-                command_id: Some(spec.command_id.clone()),
-                code: ErrorCode::InvalidValue,
-                message: e.to_string(),
-            });
+            reject(spec, out, e.to_string());
             return;
         }
     };
@@ -502,13 +545,16 @@ fn submit(
         .add_order(order.clone(), None, Some(client_id), false)
     {
         meta.borrow_mut().remove(&client_order_id);
-        let _ = out.send(EngineMessage::Error {
-            command_id: Some(spec.command_id.clone()),
-            code: ErrorCode::InvalidValue,
-            message: e.to_string(),
-        });
+        reject(spec, out, e.to_string());
         return;
     }
+    // Everything that can fail has succeeded: `command_received` goes out immediately before the dispatch,
+    // so it always precedes the first order event, and a command gets exactly one of it or `error`.
+    let _ = out.send(EngineMessage::CommandReceived {
+        command_id: spec.command_id.clone(),
+        client_order_id: spec.client_order_id.clone(),
+        duplicate: false,
+    });
     let cmd = SubmitOrder::from_order(
         &order,
         trader_id,

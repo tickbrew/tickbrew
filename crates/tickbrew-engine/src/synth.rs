@@ -7,6 +7,8 @@
 pub const TICK: i64 = 25;
 /// Lowest bid the random walk visits (50.00).
 const FLOOR: i64 = 5_000;
+/// Largest accepted script price in hundredths (1,000,000,000.00).
+const MAX_PRICE: i64 = 100_000_000_000;
 /// Starting bid of the random walk (100.00).
 const START: i64 = 10_000;
 
@@ -41,13 +43,15 @@ pub fn parse_price(s: &str) -> Result<i64, String> {
     {
         return Err(format!("invalid script price {s:?}"));
     }
-    let int: i64 = int
-        .parse()
-        .map_err(|_| format!("invalid script price {s:?}"))?;
-    let frac: i64 = format!("{frac:0<2}")
-        .parse()
-        .map_err(|_| format!("invalid script price {s:?}"))?;
-    Ok(int * 100 + frac)
+    let err = || format!("invalid script price {s:?}");
+    let int: i64 = int.parse().map_err(|_| err())?;
+    let frac: i64 = format!("{frac:0<2}").parse().map_err(|_| err())?;
+    let cents = int
+        .checked_mul(100)
+        .and_then(|c| c.checked_add(frac))
+        .filter(|c| *c <= MAX_PRICE)
+        .ok_or_else(|| format!("script price {s:?} is out of range"))?;
+    Ok(cents)
 }
 
 /// Deterministic splitmix64 generator.
@@ -162,6 +166,8 @@ mod tests {
         assert!(QuoteSource::script("").is_err());
         assert!(QuoteSource::script("abc").is_err());
         assert!(QuoteSource::script("1.234").is_err());
+        assert!(QuoteSource::script("92233720368547758").is_err());
+        assert!(QuoteSource::script("99999999999999999999").is_err());
         assert_eq!(fmt_price(10_025), "100.25");
         assert_eq!(fmt_price(9_905), "99.05");
     }
