@@ -421,3 +421,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   test:real`, Rust e2e and CLI suites), AC8 (`docs/measurements-v0.md`). Push and pull request remain the
   maintainer's decision; the branch exceeds the ~400-line slice, so the `ask-on-risk` strategy asks for a chain
   strategy when publishing.
+- **L36 (2026-12-10, publication):** maintainer chose "Tramos del historial por tarea" and "Stacked a main", and,
+  verbatim: "Antes de subir, hay que reorganizar github remote, tickbrew/tickbrew debe volverse
+  tickbrew/tickbrew-legacy y nuestro nuevo desarrollo debe convertirse en tickbrew/tickbrew"; "Privado"; "Sí,
+  archivarlo". Done: the old repository was renamed to `tickbrew/tickbrew-legacy` and archived (local
+  `../tickbrew-legacy` origin updated); a new private `tickbrew/tickbrew` holds `main` (`060e549`) and six stacked
+  pull requests, each ending at the commit that closes its task: #1 `ws/01-harness` (`38dd0a7`, T0), #2
+  `ws/02-engine` (`46c68f8`, T1), #3 `ws/03-gateway-client` (`a159c3a`, T2+T3), #4 `ws/04-hardening` (`1f409e1`,
+  H1), #5 `ws/05-cli` (`fdbf1ba`, T4), #6 `ws/06-demo` (T5 and this entry). Over-budget slices (#2, #3, #5, #6)
+  carry their rationale in the body; no labels were created. Merge in order with merge commits so the cited hashes
+  survive; merging is the maintainer's decision.
