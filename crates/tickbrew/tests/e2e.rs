@@ -1147,7 +1147,9 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
         .arg("serve")
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
-        .arg(&runtime)
+        .arg(other.path().join("rt2"))
+        .arg("--engine-socket")
+        .arg(&socket)
         .arg("--engine-log")
         .arg(other.path().join("engine2.log"))
         .output()
@@ -1180,4 +1182,94 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn read_grantee_gets_403_before_validation_of_a_malformed_exec() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let (status, _) = server.post(
+        "/v0/ns/accounts/SIM-001",
+        alice,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
+    assert_eq!(status, 200);
+    let url = "/v0/ns/accounts/SIM-001/orders";
+    for raw in [
+        "not json",
+        "{}",
+        r#"{"op":"submit"}"#,
+        r#"{"op":"nonsense"}"#,
+    ] {
+        let (status, err) = http(server.addr, "POST", url, Some(bob), Some(raw));
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (403, Some("forbidden")),
+            "{raw}"
+        );
+    }
+    assert_eq!(lines_in(&log), 0, "no command reached the engine");
+    // The owner still gets validation errors.
+    let (status, err) = http(server.addr, "POST", url, Some(alice), Some("not json"));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+}
+
+#[test]
+fn second_serve_on_the_same_runtime_dir_fails_fast_and_the_lock_is_released_on_exit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut server = Server::real(None);
+    let runtime = server.dir.path().join("rt");
+    let socket = runtime.join("engine.sock");
+    assert_eq!(mode(&runtime.join("serve.lock")), 0o600);
+    let other = tempfile::tempdir().unwrap();
+    let second = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--engine-log")
+        .arg(other.path().join("engine2.log"))
+        .output()
+        .unwrap();
+    assert!(!second.status.success(), "{second:?}");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("tickbrew serve:")
+            && stderr.contains("already running")
+            && stderr.contains(runtime.to_str().unwrap()),
+        "{stderr}"
+    );
+    assert!(!other.path().join("engine2.log").exists());
+    assert!(socket.exists(), "the first serve's socket is untouched");
+    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+
+    // After the first one shuts down, a new serve on the same directory starts.
+    server.terminate();
+    assert!(!socket.exists(), "the socket is removed on shutdown");
+    assert!(runtime.join("serve.lock").exists(), "the lock file stays");
+    let mut again = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(&runtime)
+        .arg("--engine-log")
+        .arg(other.path().join("engine3.log"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(again.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let _ = Command::new("kill")
+        .args(["-TERM", &again.id().to_string()])
+        .status();
+    let _ = again.wait();
+    assert!(line.contains("listening on"), "{line}");
 }

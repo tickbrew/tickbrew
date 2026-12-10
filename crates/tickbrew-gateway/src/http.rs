@@ -167,8 +167,14 @@ async fn ns_post(
 ) -> Result<Response, ApiError> {
     let caller = gw.authenticate(&headers, &uri, false)?;
     let (module, sub, full) = gw.route(&path)?;
-    // A caller without any right on an owned resource is refused before its body is even looked at.
-    if gw.access.owner_of(&full).is_some() && gw.access.rights_of(&caller.user, &full).is_empty() {
+    // On an owned resource every exec needs `execute` (owner-only ops need more, checked below), so a caller
+    // without it is refused before its body is even looked at.
+    if gw.access.owner_of(&full).is_some()
+        && !gw
+            .access
+            .rights_of(&caller.user, &full)
+            .contains(&crate::access::Right::Execute)
+    {
         return Err(ApiError::forbidden(format!(
             "{} may not access {full}",
             caller.user
