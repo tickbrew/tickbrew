@@ -4,6 +4,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { expect, request, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { WebSocket } from 'ws';
 import { SCRIPT_BAND, SHOTS_DIR, TICKBREW_BIN } from './env.ts';
+import { awaitExit, watchChild, type WatchedChild } from './setup-util.ts';
 
 export type Token = 'dev-alice' | 'dev-bob';
 export const VIEWPORT = { width: 1280, height: 720 };
@@ -208,6 +209,7 @@ export interface Cli {
   /** Parsed stdout lines with the time (ms epoch) each one arrived. */
   lines: Array<{ at: number; text: string; json: Record<string, unknown> | null }>;
   exited: Promise<number | null>;
+  watched: WatchedChild;
   child: ChildProcess;
   stderr: () => string;
 }
@@ -218,8 +220,7 @@ export function runCli(server: string, token: Token | null, args: string[]): Cli
   delete env['TICKBREW_TOKEN'];
   if (token) env['TICKBREW_TOKEN'] = token;
   const child = spawn(TICKBREW_BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let resolveExit: (code: number | null) => void = () => {};
-  const exited = new Promise<number | null>((resolve) => { resolveExit = resolve; });
+  const watched = watchChild(child);
   const lines: Cli['lines'] = [];
   let buf = '';
   let err = '';
@@ -237,19 +238,14 @@ export function runCli(server: string, token: Token | null, args: string[]): Cli
   });
   child.stderr!.setEncoding('utf8');
   child.stderr!.on('data', (c: string) => { err += c; });
-  child.on('close', (code) => resolveExit(code));
-  child.on('error', (e) => { err += `spawn error: ${e.message}\n`; resolveExit(null); });
-  return { lines, exited, child, stderr: () => err };
+  child.on('error', (e) => { err += `spawn error: ${e.message}\n`; });
+  return { lines, exited: watched.exited, watched, child, stderr: () => err };
 }
 
-/** Wait for the CLI to exit, at most `ms`; a timeout names the CLI's stderr and kills the child. */
-export async function cliExit(cli: Cli, ms = 5_000): Promise<number | null> {
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      cli.child.kill('SIGKILL');
-      reject(new Error(`CLI did not exit within ${ms} ms; stderr: ${JSON.stringify(cli.stderr())}`));
-    }, ms);
+/** Wait for the CLI to exit, at most `ms`; a timeout names the CLI's stderr and kills the child, a spawn error rejects. */
+export function cliExit(cli: Cli, ms = 5_000): Promise<number | null> {
+  return awaitExit(cli.watched, ms, () => {
+    cli.child.kill('SIGKILL');
+    return `CLI did not exit within ${ms} ms; stderr: ${JSON.stringify(cli.stderr())}`;
   });
-  try { return await Promise.race([cli.exited, timeout]); } finally { clearTimeout(timer); }
 }

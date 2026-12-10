@@ -255,3 +255,22 @@ they run one after another; no parallel writers.
   semanal que vence hoy a las 5pm. Aprovechemos esa "gasolina" que aún nos queda." This supersedes L17's "T4 and T5
   wait for the agy quota": T4 and T5 run now on `tickbrew-writer`; `CLAUDE.md` rule 6 now says agy is never a gate.
   The work continues in a fresh session (context size).
+- **L24 (2026-12-10, T4 launch):** maintainer, new session: "La cuota de Claude en agy está agotada hasta mañana,
+  así que lanza los writers directo en tickbrew-writer, sin esperar a agy. [...] Usa los mismos ciclos del chat
+  anterior: commit → revisión de Neon → un solo lote de corrección → segunda revisión. Empieza por T4 sin pedirme
+  permiso. Para T5, prepara el workflow y pídeme autorización antes de hacer push o de abrir el PR que corre el CI."
+  Orchestrator reading of S5 in the current code: `start` tests every line of the buffer including the trailing
+  partial one, so a chunk ending inside the `listening on` line resolves a truncated URL; `fail` reports `stderr`
+  at once and rejects right after `SIGKILL` without awaiting the exit, and `teardown` only stops fulfilled
+  instances before removing the scratch root; a `runCli` spawn error resolves `exited` with `null`, which `cliExit`
+  returns like a signal death. T4 on `tickbrew-writer`. Item 6 is mitigated by Vitest unit tests of the extracted
+  pure helpers; proof is AC5 plus the Neon cycle (no separate Sonnet verifier, quota).
+- **L25 (2026-12-10, T4 evidence):** new pure `client/e2e-real/setup-util.ts` (`completeLineAfter` reads only
+  `\n`-terminated lines; `closedOrTimeout`/`killAndWait` await `close`, bounded; `watchChild`/`awaitExit` reject a
+  spawn error with "CLI failed to spawn: <message>"); `start()` records every child and `teardown` kills and awaits
+  all of them before removing the scratch root; `cliExit` delegates to `awaitExit` (only caller
+  `02-permissions.spec.ts:128`, unchanged). 9 Vitest tests in `client/tests/e2e-real-setup.test.ts`. RED observed
+  only for the spawn error (first version resolved `-2`: `close` beat the error handler); the split-chunk case has
+  no RED against the old inline loop; `start()` failure paths have no unit test (they need a spawned binary).
+  Writer GREEN: Vitest 61, typecheck clean, `test:real` 3 runs 5/5 each (~12.6 s), no `/tmp/tbr-*`, no
+  `tickbrew` process. Orchestrator: diff inside surfaces (+49/-30 plus 127 new), spot check Vitest 61 passed.
