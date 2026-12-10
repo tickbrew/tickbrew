@@ -36,7 +36,9 @@ translates NautilusTrader events and never invents them.
   | `stop_limit` | required | required |
 
   Prices must be multiples of the instrument's `tick_size`; `quantity` must be a positive multiple of its
-  `size_increment`. Any other combination is `error` `invalid_value`. All orders are GTC.
+  `size_increment`. Trailing zeros are accepted (`"99.750"` is `99.75`); the engine normalizes prices and quantities
+  to the instrument's precision before NautilusTrader sees them. Any other combination is `error` `invalid_value`.
+  All orders are GTC.
 - Accounts are TickBrew account ids. The engine maps each one to its own sandbox venue and NautilusTrader account,
   because NautilusTrader 0.69 allows one simulated execution client per venue: account number `n` (from 1, in
   configuration order) uses venue `SIM<n>` and NautilusTrader account `SIM<n>-001`. The TickBrew id appears only on
@@ -60,8 +62,9 @@ tokens. Without `--config` the engine uses the development configuration below.
 - `oms` is `netting` (one position per instrument) or `hedging` (a new position per opening fill). Default `netting`.
 - `price_precision` and `size_precision` are the number of decimals of `tick_size` and `size_increment`.
 - `start_price` is where the instrument's synthetic series starts; `top_size` is the bid and ask size it quotes.
-- Validation: at least one account and one instrument; ids and symbols non-empty and unique; positive decimals;
-  `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
+- Validation: at least one account and one instrument; ids and symbols unique and made only of ASCII letters,
+  digits, `.`, `_` and `-` (not empty, not `.` or `..`), so they are safe as path segments; positive decimals that
+  NautilusTrader can represent; `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
   stderr before it opens the socket.
 
 ## Engine → Gateway
