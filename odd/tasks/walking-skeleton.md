@@ -388,3 +388,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   test:real` 5 passed (11.1 s). Finding for the correction batch: every `test:real` run leaves a
   `/tmp/tickbrew-real-*` directory (removed by the orchestrator). S9 runtime measurements in
   `docs/measurements-v0.md`: Gateway 3.3 → 4.1 MB PSS, engine 18.4 → 18.9 MB PSS, Chromium tree 431 MB PSS.
+- **L33 (2026-12-10, T5 Neon review):** first run cancelled (a denied command; `review.sh` now lists the commands
+  the reviewer may run, `9334029`). Rerun: no blockers; 6 major, 4 minor. (major, orchestrator's) the Chromium
+  breakdown summed above its tree total (two passes) and lacked the idle sample and the page renderer: re-measured in
+  one pass per column (about:blank 500.8 MiB, client idle 549.4 MiB, after an order 541.0 MiB; page renderer ~86-89
+  MiB), `700718c`. Accepted for one correction batch: scratch dir leak and reuse of `TICKBREW_REAL_DIR`; fixed ports;
+  `openApp` returning before the new user's accounts load (root cause: pre-existing `App.connect()` keeps the
+  previous user's state while loading; fixed in the client with a test); submits before the orders `snapshot`;
+  missing cleanup on failure and an unbounded wait on the CLI; AC6b marker matched by price only; `demo.sh` ignores
+  `CARGO_TARGET_DIR` and prints the wrong CLI server for a custom listen; cwd-relative paths and long socket paths;
+  swallowed WebSocket and spawn errors. Out of scope: Windows quoting and `.exe` (the server is Unix-only today).
