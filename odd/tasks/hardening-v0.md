@@ -69,7 +69,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | writer (agy first, `tickbrew-writer` fallback); Neon review | item 4 (concurrent serves) | open | |
-| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | |
+| T3 | S4 | writer (agy first, `tickbrew-writer` fallback) | none expected (item 3 checked: exit-code change requested) | open | (L13 minor moved to T2, L14) |
 | T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | open | |
@@ -171,3 +171,28 @@ they run one after another; no parallel writers.
   `serve.lock` (new `engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock`, RED "serve never
   reported its address"); Linux-only helpers gated. Writer GREEN: T2 tests 5/5 runs, e2e 18, unit 17, cli 17,
   build and fmt clean. Orchestrator: diff inside surfaces (+80/-14), spot check 2 passed, no process left.
+- **L13 (2026-12-10, T2 Neon re-check):** commit `2216f0a`. All five L11 findings and the Linux gating resolved, no
+  regression, NO BLOCKERS. New minor (not corrected per the one-batch rule; folded into T3, which edits
+  `serve.rs` for `--help`): with a bare `--engine-socket serve` and `--runtime-dir .`, `Path::new("serve.lock")`
+  has an empty parent, `canonicalize("")` fails, and the same-file comparison misses, so the serve refuses itself;
+  map an empty parent to `.` as the engine's `bind` does. V1 running.
+- **L14 (2026-12-10, V1 verdict):** independent Sonnet verifier, own probes against change and baseline `ec286cc`
+  (scratch on `/var/tmp`, removed by the orchestrator). S1 met (no file outside S2/S3). S2 met: ~2,190 requests,
+  1,530 unknown-vs-foreign pairs for bob with 0 mismatches at the change and 346 at the baseline (the probe sees
+  the oracle); owners, listing, `/market`, whoami and 401 unchanged; CLI `read`/`watch`/`exec` exit 3 for both ids;
+  contract rewrite loses no qualifier. S3 met: AC3a live and stale, AC3b (the baseline removes the hand-started
+  engine's socket, the change keeps it), `--no-spawn-engine`, normal stop, `<runtime-dir>/serve`, relative and
+  symlinked paths. S4-S6 not implemented yet. Blocker (change-caused): with `--engine-socket` in a missing
+  directory, the baseline's "the engine exited during startup; see engine.log" became "opening <dir>/x.sock.lock: No
+  such file or directory". Advisories: `<socket>.lock` residue by design; `engine.sock` left after a failed TCP
+  bind (pre-existing). Correction batch (same writer): skip the socket lock when the socket's parent directory does
+  not exist (no serve can use a socket there), the L13 bare-name fix (moved here from T3: same function), and V1's
+  durable probes (missing-dir error text, symlinked dir, CLI exit parity for unknown vs foreign ids).
+- **L15 (2026-12-10, V1 correction evidence):** `lock_engine_socket` returns no lock when the socket's parent
+  directory is missing (the engine then fails as at the baseline); a `parent_of` helper maps an empty parent to
+  `.`. New tests: `serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error` (RED: "opening
+  <dir>/rt/nodir/x.sock.lock: No such file or directory"), `relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock`
+  (RED: "another tickbrew serve uses the engine socket serve"), `serve_refuses_a_socket_reached_through_a_symlinked_dir`
+  and `cli_read_exec_watch_same_exit_for_unknown_and_foreign_account` (regression probes, green at once). Writer
+  GREEN: e2e 21, cli 18, build and fmt clean. Orchestrator: diff inside surfaces (+150/-4), spot check of the two
+  RED tests passed, no process left.

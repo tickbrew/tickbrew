@@ -188,13 +188,23 @@ fn lock_engine_socket(socket: &Path, runtime_dir: &Path) -> anyhow::Result<Optio
     let mut name = socket.as_os_str().to_owned();
     name.push(".lock");
     let lock_path = Path::new(&name);
-    let resolved = |p: &Path| match (p.parent(), p.file_name()) {
-        (Some(parent), Some(file)) => parent
+    // An empty parent is the current directory (a bare file name).
+    let parent_of = |p: &Path| match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let resolved = |p: &Path| match p.file_name() {
+        Some(file) => parent_of(p)
             .canonicalize()
             .map_or_else(|_| p.to_path_buf(), |dir| dir.join(file)),
-        _ => p.to_path_buf(),
+        None => p.to_path_buf(),
     };
     if resolved(lock_path) == resolved(&runtime_dir.join("serve.lock")) {
+        return Ok(None);
+    }
+    // No serve can use a socket in a directory that does not exist: take no lock and let the engine report
+    // its own bind error, as it always has.
+    if !parent_of(lock_path).exists() {
         return Ok(None);
     }
     lock_file(lock_path, || {

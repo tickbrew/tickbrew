@@ -4,7 +4,7 @@
 mod common;
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::{Command, Stdio},
@@ -1248,6 +1248,110 @@ fn engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock() {
         &["--engine-socket".into(), socket.display().to_string()],
     );
     assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+}
+
+/// Baseline behaviour kept: a socket directory that does not exist is the engine's error, not a lock error.
+#[test]
+fn serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("rt").join("nodir").join("x.sock");
+    let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("serve")
+        .args(["--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(dir.path().join("rt"))
+        .arg("--engine-socket")
+        .arg(&socket)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the engine exited during startup"),
+        "{stderr}"
+    );
+    assert!(dir.path().join("rt").join("engine.log").exists());
+}
+
+/// `--runtime-dir . --engine-socket serve` run from the runtime dir: relative paths still see the shared lock.
+#[test]
+fn relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    std::fs::create_dir(&rt).unwrap();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .current_dir(&rt)
+            .arg("serve")
+            .args(["--listen", "127.0.0.1:0"])
+            .args(["--runtime-dir", "."])
+            .args(["--engine-socket", "serve"])
+            .args(["--engine-log", "engine.log"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = child.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx.recv_timeout(left).unwrap_or_else(|_| {
+            let _ = child.0.kill();
+            let mut err = String::new();
+            let _ = child.0.stderr.take().unwrap().read_to_string(&mut err);
+            panic!("serve never listened: {err}")
+        });
+        if line.contains("listening on") {
+            break;
+        }
+    }
+    assert!(UnixStream::connect(rt.join("serve")).is_ok());
+}
+
+/// S3: the socket lock follows the file, not the spelling of its path (a symlinked directory), and a relative
+/// socket path is locked the same way.
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_refuses_a_socket_reached_through_a_symlinked_dir() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir(t.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("real"), t.path().join("link")).unwrap();
+    let a_dir = tempfile::tempdir().unwrap();
+    let _a = Server::start_in(
+        a_dir,
+        &[
+            "--engine-socket".into(),
+            t.path().join("link").join("s.sock").display().to_string(),
+        ],
+    );
+    let real = t.path().join("real").join("s.sock");
+    let b_dir = tempfile::tempdir().unwrap();
+    let out = serve_on_socket(b_dir.path(), &real);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("another tickbrew serve uses the engine socket"),
+        "{out:?}"
+    );
+    assert!(
+        !b_dir.path().join("engine.log").exists(),
+        "B spawned no engine"
+    );
+    assert!(
+        UnixStream::connect(&real).is_ok(),
+        "A's socket still connects"
+    );
 }
 
 /// Kills the wrapped child when dropped, so a failing assertion never leaves a `serve` behind.
