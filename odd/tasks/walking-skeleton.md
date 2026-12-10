@@ -33,7 +33,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   - Sharing live execution is a `read` grant on `/accounts/<id>`; the full `stream` module comes later.
   - Assumption (architect): `execute` grants on accounts are modelled but not enabled in the skeleton.
   - Dev users: `alice` owns `SIM-001`, `bob` owns `SIM-002`, static dev tokens.
-  - AC6a: `bob` without a grant gets 403 on `watch` and `exec` over `/accounts/SIM-001`; the engine receives 0
+  - AC6a: `bob` without a grant gets 403 on `watch` and `exec` over `/accounts/SIM-001` (watch: its only watchable
+    path `/accounts/SIM-001/orders`, L32); the engine receives 0
     commands. AC6b: after `alice` grants `bob` `read`, `bob` sees `alice`'s order events live and `exec submit`
     stays 403. AC6c: after `alice` revokes, `bob`'s `watch` closes with `grant_revoked` within 1 s. No token: 401.
 - **S5 — Namespace modularity.** "el nucleo, worker, gateway, etc.. debe ser diseñado de tal suerte que admita modulos
@@ -91,7 +92,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
 | T4 | S8 | `tickbrew-writer` (agy write.sh failed, L24/L29); Neon review | done | `0ac9f51`, probes `cced11e`, fix `228db7c`; cli 17, e2e 12; Neon re-check NO BLOCKERS (L31) |
-| T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | in progress | build measured (L31) |
+| T5 | S1, S9, S10 | agy Sonnet writer (worked, L32); orchestrator ran the demo and measurements; Neon review | in review | see L32 |
 
 ## Log
 
@@ -372,3 +373,18 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   `systemd-run --user --scope`: 217 s, cgroup `memory.peak` 2,202,370,048 B (2.05 GiB), `memory.swap.peak` 21 MiB;
   binary 29.9 MB. Machine state: 1.7 GiB available before the build, other desktop apps running (a ChatGPT app
   ~770 MB RSS), 5.5 GiB of a 16 GiB swap file already used.
+- **L32 (2026-12-10, T5 evidence):** `tools/agy/write.sh` worked this time (after `6b8d7fd`: backticks in the
+  preamble had been run by bash in the first attempt, which never reached agy). Writer (agy Claude Sonnet) delivered
+  `scripts/demo.sh`, `client/playwright.real.config.ts` (two `tickbrew serve` instances, normal with a sawtooth
+  quote script and fault `exit-after-receive`, each with a `mkdtemp` runtime dir and command log), `client/e2e-real/`
+  (AC3 with WebSocket frame gating so each state is visible, AC4 via an API submit at 99.755, AC5, AC6a/b/c, AC7 CLI
+  child process) and `test:real`; 3 runs 5/5. Writer finding: `watch` on the bare `/accounts/SIM-001` is 404
+  "only /orders can be watched" for every user; the orchestrator checked that `requirement()` is a pure policy query
+  (no module operation runs before authorization), so the invariant holds and AC6a's wording was clarified. Related
+  pre-existing follow-up: an unknown account answers 404 before authorization while another user's account answers
+  403, which lets a user enumerate account ids. Orchestrator: `chmod +x scripts/demo.sh`, `bash -n` ok; live demo:
+  one command, client HTML and `/v0/whoami` (alice) served, a right-click Buy limit 1 @ 100.25 went forwarded →
+  submitted → accepted → filled at 100.25 in the browser, stop left no process. `npm run typecheck` ok, `npm run
+  test:real` 5 passed (11.1 s). Finding for the correction batch: every `test:real` run leaves a
+  `/tmp/tickbrew-real-*` directory (removed by the orchestrator). S9 runtime measurements in
+  `docs/measurements-v0.md`: Gateway 3.3 → 4.1 MB PSS, engine 18.4 → 18.9 MB PSS, Chromium tree 431 MB PSS.
