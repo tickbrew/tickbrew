@@ -89,7 +89,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
 | H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
-| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in progress | |
+| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in review | see L27 |
 | T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
@@ -325,3 +325,15 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   exits 4 (known not forwarded); exit 1 is a transport failure of `read`/`watch`; an exec response reporting the
   order state `unknown` exits 5; a closed stdout pipe ends quietly with 0; `--token` and `https://` are usage errors;
   `--timeout` default longer than the Gateway submit deadline; dependencies preferably already in `Cargo.lock`.
+- **L27 (2026-12-09, T4 evidence):** writer delivered `crates/tickbrew/src/client/**` (~540 lines), test helpers
+  moved to `tests/common/mod.rs`, `tests/cli.rs` (8 tests) and the three L25 probes in `e2e.rs` (pass on the current
+  code, as expected). Dependencies hyper, hyper-util, http-body-util, tokio-tungstenite 0.29, futures-util, uuid: no
+  new package in `Cargo.lock`. RED: the 8 CLI tests failed against the stub (implementation written before that run,
+  so not strictly test-first). Accepted deviations: `exec submit` polls the order list every 100 ms until the order
+  leaves `forwarded`/`received` (a 202 is only `forwarded`; `unknown` comes after the Gateway's 3 s deadline), so
+  `--timeout` (default 10 s) covers the whole exec; denied/rejected/refused orders print the order and exit 0 (S8
+  gives them no exit code; open question for the maintainer); a client deadline expiring before the TCP connection
+  exists exits 4; `--timeout` only on `exec`; `--token-file` wins over `TICKBREW_TOKEN`. Orchestrator spot check:
+  `cargo build -p tickbrew` clean, `cargo test -p tickbrew` (unit 1, cli 8, e2e 12) passed, fmt clean, no stray
+  processes. Contract: new "CLI" section in `docs/gateway-api-v0.md`. Claude Pro window at ~10%: Neon only, no
+  further Claude launch until it resets.

@@ -2517,6 +2517,10 @@ name = "tickbrew"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rustix",
  "serde_json",
  "tempfile",
@@ -2524,7 +2528,9 @@ dependencies = [
  "tickbrew-gateway",
  "tickbrew-proto",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tungstenite 0.30.0",
+ "uuid",
 ]
 
 [[package]]
