@@ -39,8 +39,9 @@ views and campaign breakeven (section 9). The conditions:
 Consequence for the adapter: `nautilus-network`'s `SocketClient` frames messages by a byte **suffix**
 (`nt:nautilus-network/src/socket/config.rs:61-62`), which does not fit a length prefix. Two routes:
 
-- **WebSocket (recommended for the prototype):** `nautilus-network`'s `WebSocketClient` already gives TLS,
-  reconnect with backoff and send helpers (`send_bytes`); each Open API message is one WebSocket message.
+- **WebSocket (recommended for the prototype):** `nautilus-network`'s `WebSocketClient`
+  (`nt:nautilus-network/src/websocket/client.rs:2487`, `send_bytes` at `:3672`) gives send helpers and, per the
+  scout, TLS and reconnect with backoff (**unverified** in source); each Open API message is one WebSocket message.
 - **Raw TLS TCP:** `tokio-rustls` plus a length-delimited codec; more code, no gain shown yet.
 
 ## 3. Registration, OAuth and demo accounts
@@ -75,14 +76,14 @@ TickBrew's wire rule: prices are decimal strings, timestamps are integer nanosec
 | Data | Encoding | Source | Conversion |
 | --- | --- | --- | --- |
 | Spot bid, ask, session close | `uint64` in 1/100000 of a price unit | `proto:OpenApiMessages.proto:484` | exact: integer / 10^5, then round to `digits` |
-| Spot timestamp | `int64` Unix time (ms per the tick and trend bar fields; unit not stated on the field) | `proto:OpenApiMessages.proto:479-489` | ms × 10^6; unit to confirm in the prototype |
-| Trend bar | `low` integer 10^5; `deltaOpen/High/Close` unsigned deltas from `low`; `utcTimestampInMinutes` | `proto:OpenApiModelMessages.proto:592-600` | exact |
-| Historical ticks | `ProtoOATickData { timestamp, tick }`: the first element is absolute, later ones are deltas from the previous element (timestamp stated in the `.proto`; price delta per Spotware staff, **unverified** in the schema). The schema comment says both "chronological order" and "newest first". | `proto:OpenApiMessages.proto:563`, `proto:OpenApiModelMessages.proto:616-618`, [forum](https://community.ctrader.com/forum/connect-api-support/22598), [Attain symbol data](https://help.ctrader.com/open-api/symbol-data/) | running sum, then / 10^5; order to confirm on a demo response |
+| Spot timestamp | `int64` "Unix time"; the unit is not stated on the field (other time fields of the schema are ms) | `proto:OpenApiMessages.proto:479-489` | assumed ms × 10^6; **unverified**, confirm in the prototype |
+| Trend bar | `low` integer 10^5; `deltaOpen/High/Close` unsigned deltas from `low`; `utcTimestampInMinutes` | `proto:OpenApiModelMessages.proto:592-600` | prices exact; time = minutes × 60 × 10^9 ns |
+| Historical ticks | `ProtoOATickData { timestamp, tick }`: the first element is absolute, later ones are deltas from the previous element (timestamp stated in the `.proto`; price delta per Spotware staff, **unverified** in the schema). The schema comment says both "chronological order" and "newest first". | `proto:OpenApiMessages.proto:563`, `proto:OpenApiModelMessages.proto:616-618`, [forum](https://community.ctrader.com/forum/connect-api-support/22598), [Attain symbol data](https://help.ctrader.com/open-api/symbol-data/) | prices: running sum, then / 10^5; time: running sum of ms × 10^6 ns; order to confirm on a demo response |
 | Order and position prices | `double` (`limitPrice`, `stopPrice`, `stopLoss`, `takeProfit`, `ProtoOAPosition.price`, `ProtoOADeal.executionPrice`) | `proto:OpenApiMessages.proto:90-91`, `proto:OpenApiModelMessages.proto:367` | outgoing: decimal string → `f64` only after rounding to `digits`; incoming: `f64` → decimal rounded to `digits` (never printed with Rust's shortest repr) |
 | Relative SL/TP | `int64` in 1/100000 | `proto:OpenApiMessages.proto:102` | exact |
 | Volume | `int64` in cents of a unit (1000 = 10.00 units); `minVolume`, `stepVolume`, `maxVolume` in cents | `proto:OpenApiMessages.proto:89`, `proto:OpenApiModelMessages.proto:133-135` | exact: integer / 100 |
 | Money | `int64` scaled by `10^moneyDigits` (balance, commission, swap, gross profit) | `proto:OpenApiModelMessages.proto:298`, `:560-570` | exact |
-| Symbol | `digits` (display decimals), `pipPosition` | `proto:OpenApiModelMessages.proto:124-127` | tick size from `digits` |
+| Symbol | `digits` (display decimals), `pipPosition`, `lotSize` in cents; base and quote asset ids on the light symbol; asset names from the asset list | `proto:OpenApiModelMessages.proto:124-127`, `:154`, `:169-174`, `:116`; requests `ProtoOASymbolsListReq`, `ProtoOASymbolByIdReq`, `ProtoOAAssetListReq` at `proto:OpenApiMessages.proto:207`, `:224`, `:192` | tick size from `digits`; the Nautilus instrument (and the multiplier `m` of section 10) from lot size and assets |
 
 Historical ticks are limited to a one-week window per request and paged by `hasMore`
 ([Attain symbol data](https://help.ctrader.com/open-api/symbol-data/)).
@@ -105,10 +106,14 @@ unrounded `f64` into a Nautilus `Price`.
   type (`ORDER_ACCEPTED`, `ORDER_FILLED`, `ORDER_PARTIAL_FILL`, `ORDER_REPLACED`, `ORDER_CANCELLED`,
   `ORDER_EXPIRED`, `ORDER_REJECTED`, `ORDER_CANCEL_REJECTED`, swap and cash events;
   `proto:OpenApiModelMessages.proto:426-442`) with the order, the deal and the position, and `isServerEvent` for
-  stop-outs. Validation errors arrive as `ProtoOAOrderErrorEvent`. This maps one to one onto Nautilus
-  `OrderAccepted`, `OrderFilled`, `OrderUpdated`, `OrderCanceled`, `OrderExpired`, `OrderRejected` and
-  `OrderCancelRejected`; a request with no event before a timeout is an **unknown outcome** and is never resent
-  (TickBrew invariant).
+  stop-outs. Validation errors arrive as `ProtoOAOrderErrorEvent` (`proto:OpenApiMessages.proto:321`). Mapping to
+  Nautilus order events: `ORDER_ACCEPTED` → `OrderAccepted`; `ORDER_FILLED` and `ORDER_PARTIAL_FILL` →
+  `OrderFilled` (one per deal); `ORDER_REPLACED` → `OrderUpdated`; `ORDER_CANCELLED` → `OrderCanceled`;
+  `ORDER_EXPIRED` → `OrderExpired`; `ORDER_REJECTED` → `OrderRejected`; `ORDER_CANCEL_REJECTED` →
+  `OrderCancelRejected`; an order error event, correlated by `clientMsgId`, → `OrderRejected`,
+  `OrderModifyRejected` or `OrderCancelRejected` by the request it answers. Swap, deposit and bonus events are
+  account events, not order events. A request with no event before a timeout is an **unknown outcome** and is
+  never resent (TickBrew invariant).
 - **Client order ids:** `clientOrderId` up to 50 characters (`proto:OpenApiMessages.proto:101`); Nautilus
   `ClientOrderId` values fit when TickBrew keeps them short. `label` (100) can carry a strategy tag.
 - **Hedging vs netting:** `ProtoOATrader.accountType` is `HEDGED` (default), `NETTED` or `SPREAD_BETTING`
@@ -133,35 +138,45 @@ Mapping to the NautilusTrader 0.69.0 report flow (from the Hydrogen scout, spot-
 | Nautilus method | cTrader source |
 | --- | --- |
 | `generate_order_status_reports` | reconcile (open) + order list (closed within the lookback) |
-| `generate_order_status_report` | `ProtoOAOrderDetailsReq` (order and its deals) |
+| `generate_order_status_report` | `ProtoOAOrderDetailsReq` (order and its deals; `proto:OpenApiMessages.proto:740`) |
 | `generate_fill_reports` | deal list (filled and partially filled deals) |
 | `generate_position_status_reports` | reconcile positions, one report per `positionId` on hedged accounts |
 | `generate_mass_status` | default implementation joins the three above |
 
 Startup reconciliation calls `generate_mass_status`; NautilusTrader has no reconnect hook that calls it again
 (scout, `nt:nautilus-live/src/node/mod.rs:919-1009`, not spot-checked). The adapter must therefore, on every
-reconnect, re-authenticate, send a reconcile request, fetch deals since the last seen execution time and push the
-resulting reports through the execution event emitter. TickBrew's engine runs with `with_reconciliation(false)`
+reconnect, re-authenticate, send a reconcile request, fetch deals and orders (`ProtoOAOrderListReq`) since the last
+seen execution time, query `ProtoOAOrderDetailsReq` for every locally open order missing from the reconcile
+response (it was filled, canceled or expired while disconnected), and push the resulting reports through the
+execution event emitter. TickBrew's engine runs with `with_reconciliation(false)`
 today (`crates/tickbrew-engine/src/node.rs:329`); a live adapter needs it on.
 
 ## 7. NautilusTrader integration
 
 From the scout, spot-checked at the lines noted:
 
-- A venue adapter implements `DataClient` and `ExecutionClient` (`nt:nautilus-common/src/clients/execution.rs:107`)
-  plus a `DataClientFactory` and an `ExecutionClientFactory`, and is registered with
+- A venue adapter implements `DataClient` (`nt:nautilus-common/src/clients/data.rs:61`) and `ExecutionClient`
+  (`nt:nautilus-common/src/clients/execution.rs:107`) plus a `DataClientFactory` and an `ExecutionClientFactory`
+  (`nt:nautilus-common/src/factories/client.rs:48`, `:76`), and is registered with
   `LiveNodeBuilder::add_data_client` / `add_exec_client` (`nt:nautilus-live/src/node/builder.rs:440`, `:490`).
-- NautilusTrader 0.69.0 ships no pure-Rust live adapter to copy; the sandbox execution client is the nearest
-  Rust example (scout, `nt:nautilus-sandbox/src/execution.rs:786`).
-- `nautilus-network` provides the WebSocket client, retry and backoff, and a GCRA rate limiter with per-second
-  quotas (scout).
+- The crates TickBrew depends on contain no live venue adapter; the sandbox execution client is the nearest Rust
+  example (scout, `nt:nautilus-sandbox/src/execution.rs:786`). NautilusTrader does publish venue adapter crates at
+  0.69.0, for example `nautilus-okx` and `nautilus-bybit` (crates.io, 2026-12-10); whether they implement these
+  traits in pure Rust is **unverified**. Read one of them before writing the adapter.
+- `nautilus-network` provides the WebSocket client, retry and backoff, and a GCRA `RateLimiter`
+  (`nt:nautilus-network/src/ratelimiter/mod.rs:155`; per-second quotas per the scout).
 
 How it plugs into TickBrew: `crates/tickbrew-engine/src/node.rs` builds a `LiveNode` in `Environment::Sandbox`
-with simulated execution clients (`:325-332`, `OmsType::Netting`, `AccountType::Cash` at `:160-161`). A cTrader
-account becomes one more data client and one execution client on the same node, registered from configuration,
-with a new crate (`crates/tickbrew-ctrader`) holding the protocol code. The Gateway, authorization and the client
-do not change: a cTrader account is a resource path like the simulated ones. The `!Send` node thread already
-hosts async clients on its `LocalSet`.
+with simulated execution clients (`:325-337`, `OmsType::Netting`, `AccountType::Cash` at `:160-161`). A cTrader
+account becomes one more data client and one execution client, registered from configuration, with a new crate
+(`crates/tickbrew-ctrader`) holding the protocol code. What stays: the authorization model and the account
+namespace (a cTrader account is one more account path). What must grow, because v0 was built for one synthetic
+symbol and limit orders: accounts and instruments loaded from configuration instead of the static `ACCOUNTS` and
+`SYN` symbol (`node.rs:51`, `:70-79`); cancel, amend and more order types in the protocol and the Gateway; partial
+fills, which the Gateway's order state treats as terminal today (`crates/tickbrew-gateway/src/orders.rs:30-40`);
+and position resources with per-position ids for hedged accounts (risk 3). Open question: whether a live client can
+join the `Environment::Sandbox` node next to the simulated ones or needs an `Environment::Live` node
+(**unverified**). The `!Send` node thread already hosts async clients on its `LocalSet`.
 
 ## 8. Rate limits and existing crates
 
@@ -174,7 +189,7 @@ hosts async clients on its `LocalSet`.
 | Crate | Version | License | Assessment |
 | --- | --- | --- | --- |
 | `ctrader-rs` | 0.1.2 (2026-05-16) | MIT | young (242 downloads), no repository link; read for ideas only |
-| `ctrader-connector` | 0.3.10 (2026-11-14) | LGPL-3.0-or-later | Open API and FIX; LGPL in a statically linked Rust binary is a licensing burden; not adopted |
+| `ctrader-connector` | 0.3.10 (2026-11-14) | LGPL-3.0-or-later | Open API and FIX; license compatible with TickBrew, but it brings its own decimal mapping and a FIX surface TickBrew does not need; not adopted |
 
   Recommendation: generate the messages with `prost-build` from the pinned MIT `.proto` files and own the client
   code (a few hundred lines for framing, handshake, heartbeat and request correlation).
@@ -218,7 +233,8 @@ position adjustments (`:389-397`), and a closed position that reopens resets its
 ### Definition
 
 For one account and instrument, take every fill since the campaign start, with signed quantity `q` (buy positive)
-and price `p`, contract multiplier `m`, and costs `c` (commissions, fees, swaps) in the price currency. With open
+and price `p`, contract multiplier `m`, and costs `c` (commissions, fees, swaps) in the price (quote) currency,
+positive for a cost and negative for a credit (a swap paid to the trader). With open
 quantity `Q = Σq`, the total PnL at price `P` is `m·(Q·P − Σq·p) − c`. The **campaign breakeven** is the price
 where it is zero:
 
@@ -226,17 +242,19 @@ where it is zero:
 P* = (Σ q·p + c/m) / Q        defined only while Q ≠ 0
 ```
 
-Worked example (long, gross): buy 2 @ 100, buy 1 @ 106, sell 2 @ 110. `Σq·p = 200 + 106 − 220 = 86`, `Q = 1`, so
-`P* = 86`. The same campaign gives four different "entry" lines:
+Worked example (long, gross): buy 2 @ 100, buy 1 @ 106, sell 2 @ 110, buy 1 @ 114.
+`Σq·p = 200 + 106 − 220 + 114 = 200`, `Q = 2`, so `P* = 100`. Four definitions give four different lines:
 
 | Line | Value | Who shows it |
 | --- | --- | --- |
-| Remaining FIFO lot | 106 | a hedged cTrader account (the 2 @ 100 position is closed) |
-| Average cost of the open quantity | 102 | most netting platforms |
-| Average of all entry fills since flat | 102 | Sierra Chart "flat to flat" |
-| Campaign breakeven (PnL zero) | 86 | Sierra Chart "theoretical"; TickBrew's target |
+| Remaining lots, FIFO matching | 106 and 114 (average 110) | a hedged cTrader account: one line per open position |
+| Average cost of the open quantity, average-cost matching | 108 | netting platforms that keep an average cost |
+| Average of all entry fills since flat | 105 | Sierra Chart "flat to flat" |
+| Campaign breakeven (PnL zero) | 100 | Sierra Chart "theoretical"; TickBrew's target |
 
-Check: realized 2 × (110 − 100) = 20; the open lot at 86 loses 20; total 0.
+Check with FIFO matching: realized 2 × (110 − 100) = 20; at 100 the open lots lose 6 + 14 = 20; total 0. With
+average-cost matching, realized is 2 × (110 − 102) = 16 and the open quantity loses 2 × 8 = 16 at 100: the
+campaign breakeven does not depend on the matching method.
 
 When `Q = 0` with positions still open (a hedged long and short of equal size), PnL no longer depends on price:
 the line is hidden and the locked PnL is shown instead.
@@ -269,7 +287,7 @@ TickBrew therefore keeps **campaign breakeven** as the product name (VISION.md) 
 
 | Vendor | Primary-source finding | Status of L7's claim |
 | --- | --- | --- |
-| IBKR TWS | Average price = (execution price + commission) / quantity; realized PnL nets commissions on both sides; statements match FIFO; the Portfolio view resets realized PnL at a daily cut-off (20:30 ET for securities, two periods for futures). A "Break Even" figure exists in the Strategy Builder for option strategies at expiry. ([Position and P&L](https://ibkrguides.com/tws/usersguidebook/thetradingwindow/position%20and%20p%20_%20l.htm), [P&L FAQ](https://www.interactivebrokers.com/support/faq/content/profit-loss-calculated-86690221), [Portfolio Values](https://www.ibkrguides.com/traderworkstation/portfolio-values.htm), [TWS 970 notes](https://www.interactivebrokers.com/en/general/tws-notes-970.php)) | A chart line that absorbs realized PnL of partial closes: **unverified**; IBKR's documented average absorbs commissions, not realized PnL. |
+| IBKR TWS | Average price = cost / quantity, where cost is execution price × quantity plus commission; realized PnL nets commissions on both sides; statements match FIFO; the Portfolio view resets realized PnL at a daily cut-off (20:30 ET for securities, two periods for futures). A "Break Even" figure exists in the Strategy Builder for option strategies at expiry. ([Position and P&L](https://ibkrguides.com/tws/usersguidebook/thetradingwindow/position%20and%20p%20_%20l.htm), [P&L FAQ](https://www.interactivebrokers.com/support/faq/content/profit-loss-calculated-86690221), [Portfolio Values](https://www.ibkrguides.com/traderworkstation/portfolio-values.htm), [TWS 970 notes](https://www.interactivebrokers.com/en/general/tws-notes-970.php)) | A chart line that absorbs realized PnL of partial closes: **unverified**; IBKR's documented average absorbs commissions, not realized PnL. |
 | TradeStation | Chart Trading shows AvgPrice, VWAP and open P/L of the position; the "Breakeven Stop SX" strategy places a stop at entry plus a specified commission. ([Using Chart Trading](https://help.tradestation.com/09_01/tradestationhelp/charting/using_chart_trading.htm), [Breakeven Stop SX](https://help.tradestation.com/10_00/eng/tradestationhelp/elanalysis/signal/breakeven_stop_sx_signal_.htm)) | Realized PnL in the line: **unverified**. |
 | Sierra Chart | Theoretical average price = campaign breakeven, gross; position line P/L cannot include commissions ([support board](https://www.sierrachart.com/SupportBoard.php?ThreadID=60389)). | **Verified** for the gross line, with any data feed or broker Sierra Chart connects to. |
 | TradingView paper trading | Open P&L = (bid − average fill price) × quantity for longs; commissions are a setting. ([TradingView help](https://www.tradingview.com/support/solutions/43000719857-how-is-position-profit-and-loss-in-paper-trading-calculated/)) | How a partial close moves the average: **unverified**; testable in minutes on a paper account (open question 3). |
@@ -294,7 +312,11 @@ Names for the position-views feature (not built here):
 - `breakeven.scope` (L9): `campaign` (first open position to no open position on the instrument) or
   `session` (cut at a daily boundary, with a configurable cut time per instrument or venue).
 - `breakeven.costs`: `gross`, `net-reported` (connector-reported commissions, fees and swaps), `net-modeled`
-  (TickBrew's cost model, as in simulation).
+  (TickBrew's cost model, as in simulation). cTrader reports costs in the account's deposit currency with their
+  own sign convention; `net-reported` converts them to the instrument's quote currency (on cross pairs with the
+  rate the broker reports per closing deal, `quoteToDepositConversionRate`, `proto:OpenApiModelMessages.proto:566`)
+  and flips them to the cost-positive sign of the formula. Open-position costs converted at the live rate make the
+  net line an estimate until the campaign closes.
 - Every drawn line carries its source label: connector name or TickBrew ledger, method, scope and costs.
 
 ## 11. Risks
@@ -305,8 +327,8 @@ Names for the position-views feature (not built here):
    the client, the Gateway resources and the reconciliation.
 4. **Reconnect gaps:** without a Nautilus reconnect hook, the adapter owns re-sync; a missed deal means a wrong
    ledger. Deal history paging and the 5 req/s historical limit bound how fast it recovers.
-5. **Demo vs live drift:** demo servers can differ from live (symbol ids differ per server; the schema warns that
-   ids differ between servers). The prototype proves the protocol, not live execution quality.
+5. **Demo vs live drift:** demo servers can differ from live (the schema states that symbol
+   ids differ between servers, `proto:OpenApiModelMessages.proto:125`). The prototype proves the protocol, not live execution quality.
 6. **Token custody:** a refresh token does not expire; leaking it grants trading access until revoked.
 
 ## 12. Open questions

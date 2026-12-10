@@ -56,7 +56,7 @@ Forecast: T1 ~60 authored changed lines, T2 ~250 (document). Under the ~400-line
 
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | done, Neon pending | `9ab4e33` (L10) |
+| T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | done | `9ab4e33`, `dfc021f` (L10, L12) |
 | T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | written, Neon pending | L11 |
 
 Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's document. No parallel writers.
@@ -172,3 +172,25 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   (`broker`/`average`/`campaign`), `breakeven.scope` (`campaign`/`session`), `breakeven.costs`
   (`gross`/`net-reported`/`net-modeled`). Raw web pages and `.proto` copies in `/var/tmp/ctrader-web/` and
   `/var/tmp/ctrader-proto/`.
+- **L12 (2026-12-10, reviews):** T1 Neon pass 1 (`neon-t1-r1.md`): no blockers; 3 major + 1 minor (EPERM and
+  unsettled `start()`, re-signalling a reaped process group, a test that could pass without the grandchild, drain
+  budget). One correction batch on `tickbrew-writer`, commit `dfc021f` (RED for the new no-re-signal test: guard
+  removed → `expected [[-799296,'SIGTERM'],…] to deeply equal []`); `npm test` 66/66, typecheck OK, `test:real` 3/3
+  runs green, no process or `tbr-*` left. Pass 2 (`neon-t1-r2.md`): all four fixed, NO BLOCKERS; one new minor
+  (the no-re-signal test's `finally` SIGKILLs the group unconditionally) left as a follow-up, per the one-batch
+  rule. T2 Neon: two attempts were cancelled by denied tools (a command, then a read outside the repository); the
+  third, limited to repository files, found 2 blockers (uncited load-bearing claims, including the scout's "no
+  pure-Rust adapter"; section 7 understated the Gateway and protocol changes) and 3 major (reconnect missed
+  cancels and expiries, IBKR average formula, currency and sign of reported costs) plus minors. Correction batch:
+  citations added; NautilusTrader does publish `nautilus-okx` and `nautilus-bybit` 0.69.0 (crates.io), so the
+  claim now covers only TickBrew's dependencies; section 7 lists what must grow; reconnect adds the order list and
+  order details; new worked example with four distinct lines (buy 2@100, buy 1@106, sell 2@110, buy 1@114 →
+  110/108/105/100).
+- **L13 (2026-12-10, maintainer, cTrader registration, verbatim):** "Estoy llenando el formato que ctrader pide para
+  agilizar el registro de Tickbrew. Ayudame a llenar los campos y evalua si el URL que les publiquemos sea el propio
+  de github. Para este fin, debemos hacer público el repositorio y darle de ya un README.md inical con el logo y la
+  descripción de nuestro proyecto." Choice: "https://github.com/tickbrew (Recomendado)" (org profile; the code
+  repository stays private because its history carries the author email). Licensing: "Sobre las licencias,
+  conservemos las de legacy para nuestro actual proyecto, todo open-source..." → branch `chore/license-readme`
+  (`ac2c530`): AGPL-3.0-only code and docs, CC BY-SA 4.0 logo, README. Org profile repository prepared locally
+  (`../tickbrew-dotgithub`, noreply author), not yet on GitHub.
