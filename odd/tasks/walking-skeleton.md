@@ -68,7 +68,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
-| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | in progress: writer launched | contract `docs/protocol-v0.md` |
+| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | in progress: correction batch | `58d0441`; contract `docs/protocol-v0.md`; L10-L11 |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
@@ -159,4 +159,15 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   so external commands need a channel bridge on the node thread; synthetic quotes go through
   `get_data_event_sender()` as `DataEvent::Data(Data::Quote)`; order events via `subscribe_order_events` on
   `events.order.*`. 282 crates to build, including `aws-lc-sys` (C build). Contract written: `docs/protocol-v0.md`.
-- **Next:** writer implements T1; then `cargo test`, Neon review, commit.
+- **L10 (2026-12-09, T1 evidence):** writer (Sonnet) delivered `tickbrew-proto` and `tickbrew-engine`; all files
+  inside the declared surfaces; commit `58d0441`. Orchestrator spot check: `CARGO_BUILD_JOBS=2 cargo test --workspace`
+  passed (5 + 8 + 11 tests). Stop conditions not triggered: sandbox driven by in-process synthetic quotes, two
+  accounts on venues SIM1/SIM2. Denied reason comes from NautilusTrader
+  (`PRICE_PRECISION_EXCEEDS_MAXIMUM ...`). Measurements (debug, 2 jobs): first full build 1:13, peak single-process
+  RSS ~1.06 GiB; engine PSS ~29.6 MB (RSS 31.5 MB, 11 threads) with the random walk; startup ~0.25 s.
+- **L11 (2026-12-09):** Neon review of `58d0441`: 1 blocker (confirmed: `command_received` and the idempotency
+  entry were committed before NautilusTrader accepted the order, so a node-side failure answered both
+  `command_received` and `error`), 6 major (socket permission window, unconditional stale unlink, fault race,
+  case-sensitive UUID idempotency, lossy UTF-8, `ready` before the first quote), 6 minor. One correction batch sent
+  to the same writer.
+- **Next:** apply the correction batch, rerun tests, commit, re-check only the blockers with Neon, close T1.
