@@ -1,0 +1,94 @@
+// Starts the two `tickbrew serve` instances of the real project (no shell, ephemeral ports) and returns the teardown
+// that stops them and removes the scratch directory. Nothing here runs at import time.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { DIST_DIR, ENV, sawtooth, TICKBREW_BIN } from './env.ts';
+
+interface Instance { child: ChildProcess; url: string; stderr: () => string }
+
+const LISTENING = 'tickbrew: listening on http://';
+
+function start(name: string, args: string[]): Promise<Instance> {
+  const child = spawn(TICKBREW_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let err = '';
+  child.stderr!.setEncoding('utf8');
+  child.stderr!.on('data', (c: string) => { err += c; });
+  const stderr = () => err;
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    const fail = (why: string) => { clearTimeout(timer); child.kill('SIGKILL'); reject(new Error(`${name}: ${why}\nstderr:\n${err}`)); };
+    const timer = setTimeout(() => fail('no "listening on" line within 60 s'), 60_000);
+    child.on('error', (e) => fail(`cannot start ${TICKBREW_BIN}: ${e.message}`));
+    child.on('exit', (code, sig) => fail(`exited before listening (code ${code}, signal ${sig})`));
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (chunk: string) => {
+      buf += chunk;
+      for (const line of buf.split('\n')) {
+        if (line.startsWith(LISTENING)) {
+          clearTimeout(timer);
+          child.removeAllListeners('exit');
+          child.removeAllListeners('error');
+          child.stdout!.resume(); // keep draining so the child never blocks on a full pipe
+          resolve({ child, url: `http://${line.slice(LISTENING.length).trim()}`, stderr });
+          return;
+        }
+      }
+    });
+  });
+}
+
+function stop(i: Instance): Promise<void> {
+  return new Promise((resolve) => {
+    if (i.child.exitCode !== null || i.child.signalCode !== null) return resolve();
+    const kill = setTimeout(() => i.child.kill('SIGKILL'), 10_000);
+    i.child.once('exit', () => { clearTimeout(kill); resolve(); });
+    i.child.kill('SIGTERM');
+  });
+}
+
+export default async function globalSetup(): Promise<() => Promise<void>> {
+  if (!fs.existsSync(TICKBREW_BIN)) {
+    throw new Error(`release binary not found at ${TICKBREW_BIN}; run "cargo build --release -p tickbrew" first (set CARGO_TARGET_DIR if it lives elsewhere)`);
+  }
+  if (!fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+    throw new Error(`client build not found at ${DIST_DIR}; run "npm run build" first`);
+  }
+  // Short name: the runtime directories hold Unix sockets, whose paths are limited to about 100 bytes.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tbr-'));
+  const started: Instance[] = [];
+  const teardown = async (): Promise<void> => {
+    await Promise.all(started.map(stop));
+    fs.rmSync(root, { recursive: true, force: true });
+  };
+  try {
+    const script = path.join(root, 'sawtooth.txt');
+    fs.writeFileSync(script, sawtooth());
+    const normalLog = path.join(root, 'normal-commands.ndjson');
+    const faultLog = path.join(root, 'fault-commands.ndjson');
+    const serve = (runtime: string, engineArgs: string[]): string[] => {
+      fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+      const args = ['serve', '--listen', '127.0.0.1:0', '--static-dir', DIST_DIR, '--runtime-dir', runtime];
+      for (const a of engineArgs) args.push('--engine-arg', a);
+      return args;
+    };
+    // Normal instance: scripted quotes (deterministic fills) and an engine command log.
+    const normalP = start('normal', serve(path.join(root, 'n'), ['--script', script, '--command-log', normalLog]));
+    // Fault instance (AC5): the engine logs the first submit and exits without answering.
+    const faultP = start('fault', serve(path.join(root, 'f'), ['--fault', 'exit-after-receive', '--command-log', faultLog]));
+    const results = await Promise.allSettled([normalP, faultP]);
+    for (const r of results) if (r.status === 'fulfilled') started.push(r.value);
+    const bad = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (bad) throw bad.reason;
+    process.env[ENV.normalUrl] = started[0]!.url;
+    process.env[ENV.faultUrl] = started[1]!.url;
+    process.env[ENV.normalLog] = normalLog;
+    process.env[ENV.faultLog] = faultLog;
+  } catch (e) {
+    await teardown();
+    throw e;
+  }
+  return teardown;
+}

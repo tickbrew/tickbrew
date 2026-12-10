@@ -398,3 +398,13 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   missing cleanup on failure and an unbounded wait on the CLI; AC6b marker matched by price only; `demo.sh` ignores
   `CARGO_TARGET_DIR` and prints the wrong CLI server for a custom listen; cwd-relative paths and long socket paths;
   swallowed WebSocket and spawn errors. Out of scope: Windows quoting and `.exe` (the server is Unix-only today).
+- **L34 (2026-12-10, T5 correction):** `tools/agy/write.sh` stopped at once with 429 "Third-party quota reached
+  ... Resets in 26h32m" (the agy Claude weekly quota), no file touched; fallback `tickbrew-writer` fixed all nine
+  items: `globalSetup` spawns both serves without a shell on `127.0.0.1:0`, passes URLs via env, and its teardown
+  stops them and removes the `tbr-*` scratch root (nothing created at import or by `--list`); `App.connect()`
+  clears the account list and shows `connecting` while loading (RED Vitest `app-connect.test.ts`: "expected
+  'connected' not to be 'connected'"); `ordersReady` waits for the orders snapshot before submits; a `Scope` with
+  try/finally cleans contexts, CLI children and bob's grant; `cliExit` bounded at 5 s; markers and lines matched by
+  `command_id`; `demo.sh` honours `CARGO_TARGET_DIR` and prints `TICKBREW_SERVER`; paths from `import.meta.dirname`;
+  WebSocket and spawn errors surface. Orchestrator spot check: `bash -n` ok, typecheck ok, Vitest 51 passed,
+  `test:real` 5 passed, no scratch dir and no `tickbrew` process left.

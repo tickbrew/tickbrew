@@ -7,13 +7,14 @@
 # `tickbrew serve`, which supervises the simulation engine and serves the client from the same origin.
 # Ctrl-C (or SIGTERM) stops the Gateway and its engine. Nothing is installed outside this repository.
 #
-# Optional: TICKBREW_DEMO_LISTEN=<host:port> (default 127.0.0.1:7600), CARGO_BUILD_JOBS (default 2).
+# Optional: TICKBREW_DEMO_LISTEN=<host:port> (default 127.0.0.1:7600), CARGO_BUILD_JOBS (default 2),
+# CARGO_TARGET_DIR (where the release binary is built and looked up).
 
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 listen="${TICKBREW_DEMO_LISTEN:-127.0.0.1:7600}"
-bin="$root/target/release/tickbrew"
+bin="${CARGO_TARGET_DIR:-$root/target}/release/tickbrew"
 
 need() {
   command -v "$1" >/dev/null 2>&1 || { echo "demo: '$1' is required but was not found in PATH" >&2; exit 1; }
@@ -41,7 +42,7 @@ TickBrew demo (simulated orders on a synthetic instrument, SYN)
   Users:  alice  token dev-alice   (owns account SIM-001)
           bob    token dev-bob     (owns account SIM-002)
           Pick the user in the page header. Right-click the chart to place a limit order.
-  CLI:    TICKBREW_TOKEN=dev-alice ${bin} watch accounts/SIM-001/orders
+  CLI:    TICKBREW_SERVER=http://${listen} TICKBREW_TOKEN=dev-alice '${bin}' watch accounts/SIM-001/orders
   Stop:   press Ctrl-C (stops the Gateway and its engine)
 
 EOF

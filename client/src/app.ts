@@ -55,6 +55,9 @@ export class App {
     this.closeOrders?.(); this.closeOrders = null;
     this.banner(null);
     this.store.clear();
+    this.account = '';
+    ($('account') as HTMLSelectElement).innerHTML = ''; // the previous user's accounts are not this user's
+    this.setConn('connecting');
     const cfg = this.cfg();
     const base = api.baseUrl(cfg.serverUrl);
     if (base !== this.baseUrl) { // another server: its quote clock is unrelated to the candles held

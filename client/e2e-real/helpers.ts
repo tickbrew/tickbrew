@@ -3,10 +3,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { expect, request, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { WebSocket } from 'ws';
-import { SCRIPT_BAND, TICKBREW_BIN } from './env.ts';
-
-export const SHOTS = path.resolve('e2e-real/screenshots');
-fs.mkdirSync(SHOTS, { recursive: true });
+import { SCRIPT_BAND, SHOTS_DIR, TICKBREW_BIN } from './env.ts';
 
 export type Token = 'dev-alice' | 'dev-bob';
 export const VIEWPORT = { width: 1280, height: 720 };
@@ -18,12 +15,48 @@ export interface Order {
   history: Array<{ state: string; ts_event?: number; ts_gateway?: number }>;
 }
 
-export const shot = (page: Page, name: string) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+export async function shot(page: Page, name: string): Promise<void> {
+  fs.mkdirSync(SHOTS_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SHOTS_DIR, `${name}.png`) });
+}
 export const rows = (page: Page) => page.getByTestId('order-row');
 export const rowOf = (page: Page, commandId: string) => page.locator(`tr[data-command-id="${commandId}"]`);
 export const tb = (page: Page) => page.evaluate(() => (window as unknown as {
-  __tickbrew: { lines: Array<{ kind: string; price: string; label: string }>; markers: Array<{ price: string; label: string }> };
+  __tickbrew: {
+    lines: Array<{ id: string; kind: string; price: string; label: string }>;
+    markers: Array<{ id: string; price: string; label: string }>;
+  };
 }).__tickbrew);
+
+/**
+ * Collects what a test opens (API contexts, browser contexts, CLI children, best-effort undo steps) so a `finally`
+ * releases everything, in reverse order, even when the test failed half way. Cleanup errors never mask the test's.
+ */
+export class Scope {
+  private fns: Array<() => unknown> = [];
+  add(fn: () => unknown): void { this.fns.push(fn); }
+  async api(baseURL: string, token: Token | null): Promise<APIRequestContext> {
+    const ctx = await api(baseURL, token);
+    this.add(() => ctx.dispose());
+    return ctx;
+  }
+  async user(browser: Browser): Promise<{ context: BrowserContext; page: Page }> {
+    const u = await newUser(browser);
+    this.add(() => u.context.close());
+    return u;
+  }
+  cli(server: string, token: Token | null, args: string[]): Cli {
+    const c = runCli(server, token, args);
+    this.add(() => { if (c.child.exitCode === null && c.child.signalCode === null) c.child.kill('SIGKILL'); });
+    return c;
+  }
+  async close(): Promise<void> {
+    for (const fn of this.fns.reverse()) {
+      try { await fn(); } catch { /* best effort */ }
+    }
+    this.fns = [];
+  }
+}
 
 /** Same format as the client panel (HH:MM:SS.mmm, UTC). */
 export const formatTs = (ns: number): string => new Date(Math.round(ns / 1e6)).toISOString().slice(11, 23);
@@ -59,13 +92,51 @@ export function commandLog(file: string): Array<Record<string, unknown>> {
 /** A browser context (one user) with its page, not yet navigated, so callers can install routes first. */
 export async function newUser(browser: Browser): Promise<{ context: BrowserContext; page: Page }> {
   const context = await browser.newContext({ viewport: VIEWPORT });
-  return { context, page: await context.newPage() };
+  const page = await context.newPage();
+  trackOrdersWatches(page);
+  return { context, page };
 }
 
-/** Open the app as `token` and wait until the connection and the chart canvas are up. */
+// ---- the page's `orders` watch: has its snapshot been delivered? ----
+
+interface OrdersSocket { account: string; snapshot: boolean; closed: boolean }
+const ordersSockets = new WeakMap<Page, OrdersSocket[]>();
+
+function trackOrdersWatches(page: Page): void {
+  const list: OrdersSocket[] = [];
+  ordersSockets.set(page, list);
+  page.on('websocket', (ws) => {
+    const m = /\/accounts\/([^/]+)\/orders$/.exec(new URL(ws.url()).pathname);
+    if (!m) return;
+    const sock: OrdersSocket = { account: m[1]!, snapshot: false, closed: false };
+    list.push(sock);
+    ws.on('framereceived', (f) => {
+      try { if (typeof f.payload === 'string' && (JSON.parse(f.payload) as { type?: string }).type === 'snapshot') sock.snapshot = true; } catch { /* not JSON */ }
+    });
+    ws.on('close', () => { sock.closed = true; });
+  });
+}
+
+/**
+ * Wait until the page's current `orders` watch of `account` has delivered its `snapshot`. Submit only after this, so
+ * every state of the order reaches the page as a live `order_update` frame.
+ */
+export async function ordersReady(page: Page, account = 'SIM-001'): Promise<void> {
+  await expect.poll(() => {
+    const s = [...(ordersSockets.get(page) ?? [])].reverse().find((x) => x.account === account);
+    return s !== undefined && s.snapshot && !s.closed;
+  }, { timeout: 15_000, message: `orders watch of ${account} delivered its snapshot` }).toBe(true);
+}
+
+const OWN_ACCOUNT: Record<Token, string> = { 'dev-alice': 'SIM-001', 'dev-bob': 'SIM-002' };
+
+/** Open the app as `token` and wait until the connection, the user's own account and the chart canvas are up. */
 export async function openApp(page: Page, baseURL: string, token: Token): Promise<void> {
+  if (!baseURL) throw new Error('no server URL: the real project must run through its globalSetup');
   await page.goto(`${baseURL}/`);
   if (token !== 'dev-alice') await page.selectOption('#user', token);
+  // the page clears the previous user's accounts when the user changes, so this option is the new user's
+  await expect(page.locator(`#account option[value="${OWN_ACCOUNT[token]}"]`)).toBeAttached({ timeout: 15_000 });
   await expect(page.getByTestId('conn')).toHaveText('connected');
   await page.waitForSelector('#chart canvas', { timeout: 20_000 });
 }
@@ -123,10 +194,11 @@ export function tryWatch(baseURL: string, p: string, token: Token | null): Promi
   const protocols = token ? ['tickbrew.v0', `bearer.${token}`] : ['tickbrew.v0'];
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, protocols);
-    const timer = setTimeout(() => { ws.terminate(); reject(new Error('watch handshake timed out')); }, 10_000);
-    ws.on('unexpected-response', (_req, res) => { clearTimeout(timer); res.resume(); resolve({ status: res.statusCode ?? null, opened: false }); });
-    ws.on('open', () => { clearTimeout(timer); ws.close(); resolve({ status: 101, opened: true }); });
-    ws.on('error', () => { /* reported through unexpected-response or the timeout */ });
+    let settled = false;
+    const timer = setTimeout(() => { settled = true; ws.terminate(); reject(new Error('watch handshake timed out')); }, 10_000);
+    ws.on('unexpected-response', (_req, res) => { settled = true; clearTimeout(timer); res.resume(); resolve({ status: res.statusCode ?? null, opened: false }); });
+    ws.on('open', () => { settled = true; clearTimeout(timer); ws.close(); resolve({ status: 101, opened: true }); });
+    ws.on('error', (e) => { if (settled) return; settled = true; clearTimeout(timer); reject(e); });
   });
 }
 
@@ -146,6 +218,8 @@ export function runCli(server: string, token: Token | null, args: string[]): Cli
   delete env['TICKBREW_TOKEN'];
   if (token) env['TICKBREW_TOKEN'] = token;
   const child = spawn(TICKBREW_BIN, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let resolveExit: (code: number | null) => void = () => {};
+  const exited = new Promise<number | null>((resolve) => { resolveExit = resolve; });
   const lines: Cli['lines'] = [];
   let buf = '';
   let err = '';
@@ -163,6 +237,19 @@ export function runCli(server: string, token: Token | null, args: string[]): Cli
   });
   child.stderr!.setEncoding('utf8');
   child.stderr!.on('data', (c: string) => { err += c; });
-  const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)));
+  child.on('close', (code) => resolveExit(code));
+  child.on('error', (e) => { err += `spawn error: ${e.message}\n`; resolveExit(null); });
   return { lines, exited, child, stderr: () => err };
+}
+
+/** Wait for the CLI to exit, at most `ms`; a timeout names the CLI's stderr and kills the child. */
+export async function cliExit(cli: Cli, ms = 5_000): Promise<number | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      cli.child.kill('SIGKILL');
+      reject(new Error(`CLI did not exit within ${ms} ms; stderr: ${JSON.stringify(cli.stderr())}`));
+    }, ms);
+  });
+  try { return await Promise.race([cli.exited, timeout]); } finally { clearTimeout(timer); }
 }
