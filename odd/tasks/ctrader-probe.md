@@ -38,12 +38,33 @@ account. Branch: `feat/ctrader-probe`, stacked on `feat/ctrader-eval` (`83c0c5f`
   decimal arithmetic.
   - AC: buy 2 @ 100, buy 1 @ 106, sell 2 @ 110 → 86; adding buy 1 @ 114 → 100; a short campaign; a cost that
     raises a long's breakeven; equal long and short open → no breakeven.
-- **S5 — Probe binary** `ctrader-probe` (blocked until Spotware approves the application and the maintainer has a
-  token from the Playground): credentials read from a file outside the workspace (for example
-  `~/.config/tickbrew/ctrader-demo.toml`, mode 600, refused otherwise); application and account auth over
-  WebSocket to `demo.ctraderapi.com:5035`; heartbeat every 10 s; account type, one symbol, 60 s of spots, reconcile,
-  deals and deal offsets dumped as JSON lines; with an explicit flag, one minimum-volume limit order far from the
-  market placed, amended and cancelled, recording every execution event.
+- **S5 — Probe binary** `ctrader-probe`, a new crate `crates/tickbrew-ctrader-probe` (keeps the protocol crate
+  free of network and config dependencies). Written and tested now; run against the demo once the maintainer has a
+  token (L4).
+  - Credentials file, default `~/.config/tickbrew/ctrader-demo.toml` (`--config` overrides): `environment = "demo"`,
+    `client_id`, `client_secret`, `access_token`, `refresh_token`. Refused when the file is readable or writable by
+    group or others, or when `environment` is not `demo`. Secrets never appear in output, logs, errors or `Debug`.
+  - Transport: WebSocket over TLS to `wss://demo.ctraderapi.com:5035`, one Protobuf `ProtoMessage` per binary
+    WebSocket message (`tickbrew-ctrader` framing); `ProtoHeartbeatEvent` every 10 s; `clientMsgId` correlates
+    requests and responses; a request with no response before its timeout is reported as an unknown outcome and is
+    never resent.
+  - Flow: application auth; account list by access token; accounts with `isLive = true` are never used (listed
+    as refused). Without `--account`, print the demo accounts and exit. With `--account <ctidTraderAccountId>`:
+    account auth; trader info (account type, deposit asset, money digits); the symbol `--symbol` (default
+    `EURUSD`) with its digits, lot and volume limits; `--seconds` (default 60) of spots; reconcile; deals of the
+    last 7 days and the offsets of up to 20 of them.
+  - Trading only with `--trade`: one LIMIT order of the symbol's minimum volume, priced at least 10% away from the
+    market on the side that cannot fill (a buy below the bid), with a `clientOrderId`; once accepted, amend its
+    price by one tick away from the market; then cancel it. Every execution and order error event is recorded. No
+    market orders, ever.
+  - Output: JSON lines on stdout, one per event, with prices as decimal strings and times in integer nanoseconds
+    (`tickbrew-ctrader` conversions); diagnostics on stderr.
+  - Token expiry or invalidation (`ProtoOAAccountsTokenInvalidatedEvent`, an access-token error) stops the probe
+    with a message to refresh the token; the probe does not rewrite the credentials file.
+  - AC: tests run without network against a local WebSocket server on `127.0.0.1` that scripts the cTrader
+    responses: the handshake, a live account refused, spots converted, the trade sequence with an amend and a
+    cancel, a missing response reported as unknown, the token-invalidated stop. Config tests: permissions, a
+    non-demo environment, and `Debug` redaction. The live run against the demo is the maintainer's step.
 
 ## Tasks
 
@@ -52,7 +73,7 @@ Forecast: T1 ~350 authored lines plus the vendored `.proto` files (not authored)
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S3, S4 | `tickbrew-writer` (agy Claude quota 0% until 2026-12-11T15:27Z); Neon review | item 5 (new dependencies: `prost`, `prost-build`, `protox`) → independent verifier | done | `cc001b8`, `9d91d4c` (L3) |
-| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 | blocked: Spotware approval and demo token | |
+| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 (new dependencies) | in progress on `feat/ctrader-probe-run`; live run waits for the token | |
 
 Writer trigger: none (one unit); T1 is delegated because the orchestrator writes no source code (`CLAUDE.md`).
 
@@ -75,3 +96,10 @@ Writer trigger: none (one unit); T1 is delegated because the orchestrator writes
   did not tell banker's rounding apart). One batch `9d91d4c` (RED: negative multiplier `Some(99)` vs `None`; new
   `Option` signatures failed to compile in the old tests); tests 8/10/10 green, workspace green. Neon pass 2: all
   five fixed, NO BLOCKERS. Next: T2 waits for Spotware's approval email and a demo token from the Playground.
+- **L4 (2026-12-10, maintainer, verbatim):** "En mi página de cTrader de usuario ya tengo esto , en Credentials ya
+  cadenas de ClientID y Secret. En Sandbox me sale lo del segundo screenshot, me supongo debo pedirle por "Account
+  info & Trading" Token.." Application status: Submitted. Advice given: scope "Account info and trading", grant
+  only the Fusion Markets demo account, store the credentials in `~/.config/tickbrew/ctrader-demo.toml` (mode 600),
+  never in chat. Choices: "Sí, T2 primero y luego Gateway v1 (Recomendado)"; Gateway v1 client scope "API, motor y
+  CLI; gráfico después (Recomendado)". Whether the Playground token works before approval is unverified; the probe
+  will show it. T2 goes on branch `feat/ctrader-probe-run`, stacked on `feat/ctrader-probe` (PR #15).
