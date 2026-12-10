@@ -1,4 +1,4 @@
-// Types for the Gateway contract (docs/gateway-api-v0.md) and the client-local order view.
+// Types for the Gateway contract (docs/gateway-api-v1.md) and the client-local order view.
 
 export type OrderState =
   | 'forwarded' | 'received' | 'submitted' | 'accepted' | 'filled' | 'canceled' | 'expired'

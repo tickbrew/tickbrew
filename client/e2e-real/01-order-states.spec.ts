@@ -20,7 +20,7 @@ test('AC3: right-click Buy limit shows Submitted, Accepted and Filled, each from
     const held: string[] = [];
     let holding = false;
     let deliver: (frame: string) => void = () => { throw new Error('orders watch not routed yet'); };
-    await page.routeWebSocket(/\/v0\/ns\/accounts\/SIM-001\/orders$/, (ws) => {
+    await page.routeWebSocket(/\/v1\/ns\/accounts\/SIM-001\/orders$/, (ws) => {
       const server = ws.connectToServer();
       deliver = (frame) => ws.send(frame);
       ws.onMessage((m) => server.send(m));
@@ -107,17 +107,17 @@ test('AC4: an order denied by the engine shows the engine\'s reason', async ({ b
     await openApp(page, NORMAL_URL, 'dev-alice');
     await ordersReady(page);
 
-    // The menu only offers tick-aligned prices, so the denial is provoked through the contract: three decimals exceed
-    // the instrument's price precision and NautilusTrader's risk engine denies the order. The page watches the same account.
+    // The menu only offers small orders, so the denial is provoked through the contract: a quantity far beyond the
+    // account's free balance, which NautilusTrader's risk engine denies. The page watches the same account.
     const commandId = randomUUID();
-    const r = await alice.post('/v0/ns/accounts/SIM-001/orders', { data: submitBody('99.755', commandId) });
+    const r = await alice.post('/v1/ns/accounts/SIM-001/orders', { data: { ...submitBody('99.75', commandId), quantity: '100000000' } });
     expect(r.status()).toBe(202);
 
     const row = rowOf(page, commandId);
     await expect(row).toHaveAttribute('data-state', 'denied');
     const denied = (await orders(alice)).find((o) => o.command_id === commandId)!;
     expect(denied.state).toBe('denied');
-    expect(denied.reason).toContain('PRICE_PRECISION_EXCEEDS_MAXIMUM');
+    expect(denied.reason).toContain('NOTIONAL_EXCEEDS_FREE_BALANCE');
     await expect(row.getByTestId('order-reason')).toHaveText(denied.reason!);
     await expect(row).toHaveAttribute('data-tone', 'terminal-red');
     expect((await tb(page)).lines.find((l) => l.id === commandId)!.kind).toBe('red');

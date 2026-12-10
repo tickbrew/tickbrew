@@ -1,4 +1,4 @@
-//! API errors: `{"error":{"code":"...","message":"..."}}` (see `docs/gateway-api-v0.md`).
+//! API errors: `{"error":{"code":"...","message":"..."}}` (see `docs/gateway-api-v1.md`).
 
 use axum::{
     Json,

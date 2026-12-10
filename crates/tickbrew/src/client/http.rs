@@ -1,4 +1,4 @@
-//! One plain HTTP/1.1 request over TCP (no TLS in v0), with a precise answer to "did the Gateway get it?".
+//! One plain HTTP/1.1 request over TCP (no TLS in v1), with a precise answer to "did the Gateway get it?".
 
 use std::cell::Cell;
 

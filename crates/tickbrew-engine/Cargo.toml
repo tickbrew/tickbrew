@@ -1,6 +1,6 @@
 [package]
 name = "tickbrew-engine"
-description = "TickBrew engine: NautilusTrader LiveNode in sandbox mode behind the v0 NDJSON protocol"
+description = "TickBrew engine: NautilusTrader LiveNode in sandbox mode behind the v1 NDJSON protocol"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

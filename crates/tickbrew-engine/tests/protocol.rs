@@ -1,4 +1,4 @@
-//! Black-box tests: spawn the built engine binary on a temporary Unix socket and speak protocol v0.
+//! Black-box tests: spawn the built engine binary on a temporary Unix socket and speak protocol v1.
 //!
 //! Scratch state (socket, script, command log) lives in a `tempfile` directory under the system temp dir,
 //! never inside the worktree. Engines are heavy (a full NautilusTrader node), so tests run one at a time.
@@ -13,13 +13,15 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, GatewayMessage, OrderEventKind, decode_engine, encode_gateway,
+    AccountInfo, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind,
+    decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
 const ID1: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
 const ID2: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+const ID3: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03";
 
 struct Engine {
     child: Child,
@@ -196,7 +198,8 @@ fn script_engine(hold: usize, extra: &[&str]) -> Engine {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("script.txt");
     write_script(&script, hold);
-    let mut args = vec!["--script", script.to_str().unwrap(), "--interval-ms", "100"];
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+    let mut args = vec!["--script", script_arg.as_str(), "--interval-ms", "100"];
     args.extend_from_slice(extra);
     Engine::spawn_in(dir, &args)
 }
@@ -317,14 +320,37 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
     );
 }
 
+/// Reads until `done`, then keeps reading for `extra` so anything wrongly dispatched shows up too.
+fn read_settled(
+    c: &mut Client,
+    timeout: Duration,
+    done: impl FnMut(&[EngineMessage]) -> bool,
+    extra: Duration,
+) -> Vec<EngineMessage> {
+    let mut msgs = c.read_until(timeout, done);
+    msgs.extend(c.read_until(extra, |_| false));
+    msgs
+}
+
+fn error_codes(msgs: &[EngineMessage]) -> Vec<(Option<String>, ErrorCode)> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::Error {
+                command_id, code, ..
+            } => Some((command_id.clone(), *code)),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
-fn risk_engine_denies_a_price_with_too_many_decimals() {
+fn risk_engine_denies_an_order_the_account_cannot_afford() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let engine = script_engine(1000, &[]);
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
-    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.755"));
-
+    // 100,000,000 x 99.75 is far beyond the 1,000,000 USD of SIM-001.
+    c.send(&submit(ID1, "SIM-001", "buy", "100000000", "99.75"));
     let msgs = c.read_until(Duration::from_secs(20), |m| !order_events(m).is_empty());
     assert!(msgs.iter().any(|m| matches!(
         m,
@@ -345,13 +371,41 @@ fn risk_engine_denies_a_price_with_too_many_decimals() {
     };
     assert_eq!(command_id, ID1);
     assert!(venue_order_id.is_none());
-    // The text is NautilusTrader's own: `OrderDeniedReason::PricePrecisionExceedsMaximum` in
-    // nautilus-model-0.69.0 `events/order/denied_reason.rs:72`, passed through unchanged.
-    let reason = reason.as_deref().expect("denied carries a reason");
+    // The text is NautilusTrader's own risk engine reason, passed through unchanged.
     assert_eq!(
-        reason,
-        "PRICE_PRECISION_EXCEEDS_MAXIMUM: field=PRICE, price=99.755, precision=3, max_precision=2",
-        "NautilusTrader reason text"
+        reason.as_deref(),
+        Some("NOTIONAL_EXCEEDS_FREE_BALANCE: free=1000000.00 USD, notional=9975000000.00 USD")
+    );
+}
+
+#[test]
+fn a_price_off_the_tick_grid_or_a_quantity_off_the_size_increment_never_reaches_nautilus_trader() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.755"));
+    c.send(&submit(ID2, "SIM-001", "buy", "1", "99.80"));
+    c.send(&submit(ID3, "SIM-001", "buy", "1.5", "99.75"));
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(10),
+        |m| error_codes(m).len() >= 3,
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        error_codes(&msgs),
+        vec![
+            (Some(ID1.to_owned()), ErrorCode::InvalidValue),
+            (Some(ID2.to_owned()), ErrorCode::InvalidValue),
+            (Some(ID3.to_owned()), ErrorCode::InvalidValue),
+        ]
+    );
+    assert!(order_events(&msgs).is_empty(), "{msgs:?}");
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, EngineMessage::CommandReceived { .. }))
     );
 }
 
@@ -407,9 +461,9 @@ fn protocol_errors_never_reach_nautilus_trader() {
         *symbol = "NOPE".into();
     }
     c.send(&bad_symbol);
-    c.send_raw(r#"{"v":0,"type":"submit_order","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03","account":"SIM-001","symbol":"SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75"}"#);
+    c.send_raw(r#"{"v":1,"type":"submit_order","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03","account":"SIM-001","symbol":"SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75"}"#);
     c.send_raw("not json");
-    c.send_raw(r#"{"v":0,"type":"cancel_order"}"#);
+    c.send_raw(r#"{"v":1,"type":"frobnicate"}"#);
 
     let mut msgs = c.read_until(Duration::from_secs(10), |m| {
         m.iter()
@@ -586,7 +640,7 @@ fn command_log_records_each_received_submit_before_dispatch() {
         dir,
         &[
             "--script",
-            script.to_str().unwrap(),
+            &format!("SYN={}", script.to_str().unwrap()),
             "--interval-ms",
             "100",
             "--command-log",
@@ -636,14 +690,31 @@ fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
     else {
         panic!("{msgs:?}")
     };
-    assert_eq!(accounts, &["SIM-001", "SIM-002"]);
     assert_eq!(
-        (
-            instruments[0].symbol.as_str(),
-            instruments[0].tick_size.as_str(),
-            instruments[0].price_precision
-        ),
-        ("SYN", "0.25", 2)
+        accounts,
+        &[
+            AccountInfo {
+                account: "SIM-001".into(),
+                oms: "netting".into(),
+                currency: "USD".into()
+            },
+            AccountInfo {
+                account: "SIM-002".into(),
+                oms: "netting".into(),
+                currency: "USD".into()
+            }
+        ]
+    );
+    assert_eq!(
+        instruments,
+        &[InstrumentInfo {
+            symbol: "SYN".into(),
+            tick_size: "0.25".into(),
+            price_precision: 2,
+            size_increment: "1".into(),
+            size_precision: 0,
+            quote_currency: "USD".into()
+        }]
     );
     assert_eq!(nautilus, "0.69.0");
 
@@ -672,7 +743,7 @@ fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
     assert!(msgs.contains(&EngineMessage::Pong { nonce: 7 }));
 
     // Wrong version: error then close.
-    c.send_raw(r#"{"v":1,"type":"ping","nonce":1}"#);
+    c.send_raw(r#"{"v":0,"type":"ping","nonce":1}"#);
     let msgs = c.read_until(Duration::from_secs(5), |m| {
         m.iter().any(|x| matches!(x, EngineMessage::Error { .. }))
     });
@@ -774,9 +845,9 @@ fn invalid_utf8_is_malformed_and_crlf_lines_are_accepted() {
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     let s = c.reader.get_mut();
-    s.write_all(b"{\"v\":0,\"type\":\"ping\",\"nonce\":1,\"x\":\"\xff\"}\n")
+    s.write_all(b"{\"v\":1,\"type\":\"ping\",\"nonce\":1,\"x\":\"\xff\"}\n")
         .unwrap();
-    s.write_all(b"{\"v\":0,\"type\":\"ping\",\"nonce\":2}\r\n")
+    s.write_all(b"{\"v\":1,\"type\":\"ping\",\"nonce\":2}\r\n")
         .unwrap();
     let msgs = c.read_until(Duration::from_secs(5), |m| {
         m.contains(&EngineMessage::Pong { nonce: 2 })
@@ -847,6 +918,416 @@ fn an_unrepresentable_command_gets_only_error_and_can_be_retried() {
                 ..
             })
         ),
+        "{msgs:?}"
+    );
+}
+
+// ---- configuration (S3) ------------------------------------------------------------------------
+
+const TWO_INSTRUMENTS: &str = r#"{
+  "accounts":[
+    {"id":"NET-1","oms":"netting","currency":"USD","starting_balance":"500000"},
+    {"id":"HEDGE-1","oms":"hedging","currency":"USD","starting_balance":"500000"},
+    {"id":"DEFAULT-1","currency":"USD","starting_balance":"500000"}],
+  "instruments":[
+    {"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD","start_price":"50.00","top_size":"20"},
+    {"symbol":"EUR","tick_size":"0.0001","size_increment":"1000","quote_currency":"USD","start_price":"1.0850","top_size":"100000"}]}"#;
+
+/// An engine started with `--config` (and optional scripts), all files in its scratch directory.
+fn config_engine(config: &str, scripts: &[(&str, &str)], extra: &[&str]) -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("engine.json");
+    std::fs::write(&cfg, config).unwrap();
+    let mut args = vec![
+        "--config".to_owned(),
+        cfg.to_str().unwrap().to_owned(),
+        "--interval-ms".to_owned(),
+        "50".to_owned(),
+    ];
+    for (i, (symbol, text)) in scripts.iter().enumerate() {
+        let path = dir.path().join(format!("script{i}.txt"));
+        std::fs::write(&path, text).unwrap();
+        args.push("--script".into());
+        args.push(format!("{symbol}={}", path.to_str().unwrap()));
+    }
+    args.extend(extra.iter().map(|s| (*s).to_owned()));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    Engine::spawn_in(dir, &refs)
+}
+
+fn submit_for(
+    command_id: &str,
+    account: &str,
+    symbol: &str,
+    side: &str,
+    qty: &str,
+    price: &str,
+) -> GatewayMessage {
+    GatewayMessage::SubmitOrder {
+        command_id: command_id.into(),
+        account: account.into(),
+        symbol: symbol.into(),
+        side: side.into(),
+        order_type: "limit".into(),
+        quantity: qty.into(),
+        price: price.into(),
+    }
+}
+
+fn bids_of(msgs: &[EngineMessage], symbol: &str) -> Vec<String> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::Quote { symbol: s, bid, .. } if s == symbol => Some(bid.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn config_defines_accounts_and_instruments_in_hello_and_quotes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(TWO_INSTRUMENTS, &[], &[]);
+    let mut c = engine.client();
+    let msgs = c.read_until(Duration::from_secs(60), |m| {
+        bids_of(m, "AAA").len() >= 3 && bids_of(m, "EUR").len() >= 3
+    });
+    let Some(EngineMessage::Hello {
+        accounts,
+        instruments,
+        ..
+    }) = msgs.first()
+    else {
+        panic!("hello first: {msgs:?}")
+    };
+    let account = |id: &str, oms: &str| AccountInfo {
+        account: id.into(),
+        oms: oms.into(),
+        currency: "USD".into(),
+    };
+    assert_eq!(
+        accounts,
+        &[
+            account("NET-1", "netting"),
+            account("HEDGE-1", "hedging"),
+            account("DEFAULT-1", "netting")
+        ]
+    );
+    assert_eq!(
+        instruments,
+        &[
+            InstrumentInfo {
+                symbol: "AAA".into(),
+                tick_size: "0.05".into(),
+                price_precision: 2,
+                size_increment: "5".into(),
+                size_precision: 0,
+                quote_currency: "USD".into()
+            },
+            InstrumentInfo {
+                symbol: "EUR".into(),
+                tick_size: "0.0001".into(),
+                price_precision: 4,
+                size_increment: "1000".into(),
+                size_precision: 0,
+                quote_currency: "USD".into()
+            }
+        ]
+    );
+    // Each instrument quotes on its own grid, starting at its configured price with its configured size.
+    assert_eq!(bids_of(&msgs, "AAA")[0], "50.00");
+    assert_eq!(bids_of(&msgs, "EUR")[0], "1.0850");
+    let first_eur = msgs
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::Quote {
+                symbol,
+                ask,
+                bid_size,
+                ask_size,
+                ..
+            } if symbol == "EUR" => Some((ask.clone(), bid_size.clone(), ask_size.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        first_eur,
+        ("1.0851".into(), "100000".into(), "100000".into())
+    );
+    // SYN is no longer special: it is not configured here.
+    c.send(&submit_for(ID1, "NET-1", "SYN", "buy", "5", "50.00"));
+    let msgs = c.read_until(Duration::from_secs(10), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&msgs),
+        vec![(Some(ID1.to_owned()), ErrorCode::UnknownSymbol)]
+    );
+}
+
+#[test]
+fn instrument_number_i_walks_with_seed_plus_i() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let one = |symbol: &str| {
+        format!(
+            r#"{{"accounts":[{{"id":"A","currency":"USD","starting_balance":"1000"}}],
+              "instruments":[{{"symbol":"{symbol}","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}}]}}"#
+        )
+    };
+    let two = r#"{"accounts":[{"id":"A","currency":"USD","starting_balance":"1000"}],
+      "instruments":[
+        {"symbol":"I0","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"},
+        {"symbol":"I1","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
+    let series = |config: &str, symbol: &str, seed: &str| {
+        let engine = config_engine(config, &[], &["--seed", seed]);
+        let mut c = engine.client();
+        let msgs = c.read_until(Duration::from_secs(60), |m| bids_of(m, symbol).len() >= 25);
+        bids_of(&msgs, symbol)[..25].to_vec()
+    };
+    let seed5 = series(two, "I0", "5");
+    let both = {
+        let engine = config_engine(two, &[], &["--seed", "5"]);
+        let mut c = engine.client();
+        let msgs = c.read_until(Duration::from_secs(60), |m| {
+            bids_of(m, "I0").len() >= 25 && bids_of(m, "I1").len() >= 25
+        });
+        (
+            bids_of(&msgs, "I0")[..25].to_vec(),
+            bids_of(&msgs, "I1")[..25].to_vec(),
+        )
+    };
+    assert_eq!(both.0, seed5, "instrument 0 uses --seed");
+    assert_ne!(both.0, both.1, "instrument 1 walks another series");
+    assert_eq!(
+        both.1,
+        series(&one("X"), "X", "6"),
+        "instrument 1 uses --seed + 1"
+    );
+}
+
+#[test]
+fn every_account_can_open_a_short_position_from_flat() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Bid 100.00 / ask 100.25 forever: a sell limit at 99.75 is marketable and fills at once. The accounts
+    // cover netting, hedging and the default oms.
+    let engine = config_engine(
+        TWO_INSTRUMENTS,
+        &[("AAA", "100.00\n"), ("EUR", "1.0850\n")],
+        &[],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    for (n, account) in ["NET-1", "HEDGE-1", "DEFAULT-1"].into_iter().enumerate() {
+        let id = format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b1{n}");
+        c.send(&submit_for(&id, account, "AAA", "sell", "5", "99.75"));
+        let msgs = c.read_until(Duration::from_secs(30), |m| {
+            kinds(m).contains(&OrderEventKind::Filled) || kinds(m).contains(&OrderEventKind::Denied)
+        });
+        assert_eq!(
+            kinds(&msgs),
+            vec![
+                OrderEventKind::Submitted,
+                OrderEventKind::Accepted,
+                OrderEventKind::Filled
+            ],
+            "{account} must be able to sell from flat: {msgs:?}"
+        );
+        let EngineMessage::OrderEvent {
+            last_px, last_qty, ..
+        } = order_events(&msgs)[2]
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (last_px.as_deref(), last_qty.as_deref()),
+            (Some("100.00"), Some("5")),
+            "filled at the bid"
+        );
+    }
+}
+
+#[test]
+fn script_lines_may_set_the_quoted_size_and_default_to_top_size() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Long scripts: the first steps are consumed before the client connects, so every step is the same.
+    let engine = config_engine(
+        TWO_INSTRUMENTS,
+        &[
+            ("EUR", &"1.0850 3000\n".repeat(1000)),
+            ("AAA", &"50.00\n".repeat(1000)),
+        ],
+        &[],
+    );
+    let mut c = engine.client();
+    let msgs = c.read_until(Duration::from_secs(60), |m| {
+        bids_of(m, "EUR").len() >= 2 && bids_of(m, "AAA").len() >= 2
+    });
+    let top = |symbol: &str| {
+        msgs.iter()
+            .filter_map(|m| match m {
+                EngineMessage::Quote {
+                    symbol: s,
+                    bid,
+                    ask,
+                    bid_size,
+                    ask_size,
+                    ..
+                } if s == symbol => {
+                    Some((bid.clone(), ask.clone(), bid_size.clone(), ask_size.clone()))
+                }
+                _ => None,
+            })
+            .next()
+            .unwrap()
+    };
+    let s = |v: &str| v.to_owned();
+    assert_eq!(top("EUR"), (s("1.0850"), s("1.0851"), s("3000"), s("3000")));
+    assert_eq!(top("AAA"), (s("50.00"), s("50.05"), s("20"), s("20")));
+}
+
+fn exit_status_of_engine_with(config: Option<&str>, extra: &[&str]) -> (Option<i32>, String, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"));
+    cmd.arg("--socket").arg(&socket);
+    if let Some(text) = config {
+        let path = dir.path().join("engine.json");
+        std::fs::write(&path, text).unwrap();
+        cmd.arg("--config").arg(&path);
+    }
+    let out = cmd
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        socket.exists(),
+    )
+}
+
+#[test]
+fn an_invalid_configuration_exits_2_with_a_message_before_opening_the_socket() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let acc = r#"{"id":"A","currency":"USD","starting_balance":"1000"}"#;
+    let ins = r#"{"symbol":"S","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}"#;
+    let cases: Vec<(String, &str)> = vec![
+        ("not json".into(), "parsing"),
+        (
+            format!(r#"{{"accounts":[],"instruments":[{ins}]}}"#),
+            "account",
+        ),
+        (
+            format!(r#"{{"accounts":[{acc}],"instruments":[]}}"#),
+            "instrument",
+        ),
+        (
+            format!(r#"{{"accounts":[{acc},{acc}],"instruments":[{ins}]}}"#),
+            "duplicate",
+        ),
+        (
+            format!(r#"{{"accounts":[{acc}],"instruments":[{ins},{ins}]}}"#),
+            "duplicate",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("0.25", "0")
+            ),
+            "tick_size",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("100.00", "100.10")
+            ),
+            "start_price",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"S\"", "\"\"")
+            ),
+            "symbol",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("USD", "ZZZ")
+            ),
+            "currency",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"currency\"", "\"oms\":\"margin\",\"currency\"")
+            ),
+            "parsing",
+        ),
+        (
+            format!(
+                r#"{{"users":[{{"name":"a","token":"t"}}],"accounts":[{acc}],"instruments":[{ins}]}}"#
+            ),
+            "users",
+        ),
+    ];
+    for (text, needle) in &cases {
+        let (code, stderr, socket) = exit_status_of_engine_with(Some(text), &[]);
+        assert_eq!(code, Some(2), "{text}: {stderr}");
+        assert!(stderr.contains(needle), "{text}: {stderr}");
+        assert!(!socket, "the socket must not be opened for {text}");
+    }
+    // A missing config file and an unknown --script symbol are the same kind of failure.
+    let (code, stderr, socket) =
+        exit_status_of_engine_with(None, &["--config", "/nonexistent/engine.json"]);
+    assert_eq!((code, socket), (Some(2), false), "{stderr}");
+    let (code, stderr, socket) = exit_status_of_engine_with(None, &["--script", "NOPE=/dev/null"]);
+    assert_eq!((code, socket), (Some(2), false), "{stderr}");
+    assert!(stderr.contains("NOPE"), "{stderr}");
+    // A malformed --script argument is a usage error.
+    let (code, _, _) = exit_status_of_engine_with(None, &["--script", "/dev/null"]);
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn commands_are_validated_against_the_configured_instrument() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(TWO_INSTRUMENTS, &[("AAA", "100.00\n")], &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // AAA: tick 0.05, increment 5. EUR: tick 0.0001, increment 1000.
+    c.send(&submit_for(ID1, "NET-1", "AAA", "buy", "3", "49.95")); // size off the increment
+    c.send(&submit_for(ID2, "NET-1", "AAA", "buy", "5", "49.97")); // price off the tick
+    c.send(&submit_for(ID3, "NET-1", "EUR", "buy", "1000", "1.08505")); // price off the tick (4 dp)
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(10),
+        |m| error_codes(m).len() >= 3,
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        error_codes(&msgs),
+        vec![
+            (Some(ID1.to_owned()), ErrorCode::InvalidValue),
+            (Some(ID2.to_owned()), ErrorCode::InvalidValue),
+            (Some(ID3.to_owned()), ErrorCode::InvalidValue),
+        ]
+    );
+    assert!(order_events(&msgs).is_empty(), "{msgs:?}");
+    // Valid values on each instrument's own grid reach NautilusTrader.
+    c.send(&submit_for(
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b21",
+        "NET-1",
+        "AAA",
+        "buy",
+        "10",
+        "49.95",
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert_eq!(
+        kinds(&msgs),
+        vec![OrderEventKind::Submitted, OrderEventKind::Accepted],
         "{msgs:?}"
     );
 }

@@ -8,13 +8,14 @@ afterAll(async () => { await g.close(); });
 
 const ID = '11111111-2222-4333-8444-555555555555';
 const body = (o: object = {}) => ({ op: 'submit', command_id: ID, symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price: '99.75', ...o });
-const post = (acct: string, token: string, b: object) => fetch(`${base}/v0/ns/accounts/${acct}/orders`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(b) });
+const post = (acct: string, token: string, b: object) => fetch(`${base}/v1/ns/accounts/${acct}/orders`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(b) });
 const reset = async (scenario = 'manual') => { await fetch(`${base}/__mock/reset`, { method: 'POST' }); await fetch(`${base}/__mock/scenario`, { method: 'POST', body: JSON.stringify({ name: scenario }) }); };
 
 describe('mock Gateway follows the contract', () => {
   it('rejects bad types and values with 400 invalid', async () => {
     await reset();
-    for (const bad of [{ price: 99.75 }, { quantity: 1 }, { side: 'hold' }, { symbol: 'XYZ' }, { order_type: 'market' }, { price: 'abc' }, { command_id: 'nope' }]) {
+    for (const bad of [{ price: 99.75 }, { quantity: 1 }, { side: 'hold' }, { symbol: 'XYZ' }, { order_type: 'market' }, { price: 'abc' }, { command_id: 'nope' },
+      { price: '99.755' }, { price: '99.80' }, { price: '0' }, { quantity: '1.5' }, { quantity: '0' }]) {
       const r = await post('SIM-001', 'dev-alice', body(bad));
       expect(r.status, JSON.stringify(bad)).toBe(400);
       expect((await r.json()).error.code).toBe('invalid');
@@ -22,16 +23,20 @@ describe('mock Gateway follows the contract', () => {
     expect(g.submitLog.length).toBeGreaterThan(0);
     expect(await (await fetch(`${base}/__mock/orders`)).json()).toEqual({ orders: [] });
   });
+  it('reports oms and currency on an account, like the real Gateway', async () => {
+    const r = await fetch(`${base}/v1/ns/accounts/SIM-001`, { headers: { Authorization: 'Bearer dev-alice' } });
+    expect(await r.json()).toMatchObject({ account: 'SIM-001', owner: 'alice', oms: 'netting', currency: 'USD' });
+  });
   it('authorizes before looking the account up: an unknown id is 403 like another user\'s account', async () => {
     await reset();
     const h = { headers: { Authorization: 'Bearer dev-bob' } };
     for (const id of ['SIM-001', 'NOPE-999']) {
-      const r = await fetch(`${base}/v0/ns/accounts/${id}`, h);
+      const r = await fetch(`${base}/v1/ns/accounts/${id}`, h);
       expect([id, r.status, (await r.json()).error.code]).toEqual([id, 403, 'forbidden']);
       const p = await post(id, 'dev-bob', {});
       expect([id, p.status]).toEqual([id, 403]);
     }
-    const w = new WebSocket(`${base.replace('http', 'ws')}/v0/ns/accounts/NOPE-999/orders`, ['tickbrew.v0', 'bearer.dev-bob']);
+    const w = new WebSocket(`${base.replace('http', 'ws')}/v1/ns/accounts/NOPE-999/orders`, ['tickbrew.v1', 'bearer.dev-bob']);
     const status = await new Promise<number>((res) => { w.on('unexpected-response', (_q, r) => res(r.statusCode ?? 0)); w.on('open', () => res(0)); });
     expect(status).toBe(403);
   });
@@ -56,7 +61,7 @@ describe('mock Gateway follows the contract', () => {
   });
   it('broadcasts forwarded to watchers, and sets client_order_id only at received', async () => {
     await reset();
-    const ws = new WebSocket(`${base.replace('http', 'ws')}/v0/ns/accounts/SIM-001/orders`, ['tickbrew.v0', 'bearer.dev-alice']);
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/ns/accounts/SIM-001/orders`, ['tickbrew.v1', 'bearer.dev-alice']);
     const msgs: Array<{ type: string; order?: { state: string; client_order_id: string | null } }> = [];
     ws.on('message', (d) => msgs.push(JSON.parse(String(d))));
     await new Promise((r) => ws.once('open', r));

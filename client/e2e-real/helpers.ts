@@ -70,15 +70,15 @@ export function api(baseURL: string, token: Token | null): Promise<APIRequestCon
 }
 
 export async function orders(ctx: APIRequestContext, account = 'SIM-001'): Promise<Order[]> {
-  const r = await ctx.get(`/v0/ns/accounts/${account}/orders`);
+  const r = await ctx.get(`/v1/ns/accounts/${account}/orders`);
   expect(r.status()).toBe(200);
   return ((await r.json()) as { orders: Order[] }).orders;
 }
 
 export const grant = (ctx: APIRequestContext, user: string) =>
-  ctx.post('/v0/ns/accounts/SIM-001', { data: { op: 'grant', user, rights: ['read'] } });
+  ctx.post('/v1/ns/accounts/SIM-001', { data: { op: 'grant', user, rights: ['read'] } });
 export const revoke = (ctx: APIRequestContext, user: string) =>
-  ctx.post('/v0/ns/accounts/SIM-001', { data: { op: 'revoke', user } });
+  ctx.post('/v1/ns/accounts/SIM-001', { data: { op: 'revoke', user } });
 
 export function submitBody(price: string, commandId: string): Record<string, string> {
   return { op: 'submit', command_id: commandId, symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price };
@@ -191,8 +191,8 @@ export interface WsOutcome { status: number | null; opened: boolean }
 
 /** Try a watch handshake. Returns the HTTP status of a refusal, or `opened` when the upgrade succeeded. */
 export function tryWatch(baseURL: string, p: string, token: Token | null): Promise<WsOutcome> {
-  const url = `${baseURL.replace(/^http/, 'ws')}/v0/ns/${p}`;
-  const protocols = token ? ['tickbrew.v0', `bearer.${token}`] : ['tickbrew.v0'];
+  const url = `${baseURL.replace(/^http/, 'ws')}/v1/ns/${p}`;
+  const protocols = token ? ['tickbrew.v1', `bearer.${token}`] : ['tickbrew.v1'];
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url, protocols);
     let settled = false;

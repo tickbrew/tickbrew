@@ -1,4 +1,4 @@
-//! Unix-socket NDJSON server (protocol v0): one client at a time, command log, idempotency, fault switch.
+//! Unix-socket NDJSON server (protocol v1): one client at a time, command log, idempotency, fault switch.
 
 use std::{
     fs::OpenOptions,
@@ -12,8 +12,8 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, Side, decode_gateway,
-    encode_engine,
+    EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, Side, config::EngineConfig,
+    decode_gateway, encode_engine,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -24,14 +24,13 @@ use tokio::{
 
 use crate::{
     args::Fault,
-    node::{
-        self, ACCOUNTS, Commands, NAUTILUS_VERSION, NodeCommand, PRICE_PRECISION, QUOTE_CURRENCY,
-        SYMBOL, SubmitSpec, TICK_SIZE,
-    },
+    node::{self, AccountDef, Commands, NAUTILUS_VERSION, NodeCommand, SubmitSpec},
 };
 
 /// State shared by every connection for the lifetime of the process.
 pub struct Shared {
+    config: EngineConfig,
+    accounts: Vec<AccountDef>,
     node: mpsc::UnboundedSender<NodeCommand>,
     /// Lower-case `command_id` -> `client_order_id` (idempotency for the process lifetime).
     commands: Commands,
@@ -46,6 +45,7 @@ pub struct Shared {
 
 impl Shared {
     pub fn new(
+        config: EngineConfig,
         node: mpsc::UnboundedSender<NodeCommand>,
         command_log: Option<&Path>,
         fault: Option<Fault>,
@@ -61,6 +61,8 @@ impl Shared {
             })
             .transpose()?;
         Ok(Arc::new(Self {
+            accounts: node::account_defs(&config),
+            config,
             node,
             commands: Commands::default(),
             sequence: AtomicU64::new(0),
@@ -179,18 +181,13 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     result
 }
 
-fn hello() -> EngineMessage {
+fn hello(config: &EngineConfig) -> EngineMessage {
     EngineMessage::Hello {
         engine: "tickbrew-engine".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         nautilus: NAUTILUS_VERSION.into(),
-        accounts: ACCOUNTS.iter().map(|a| a.name.to_owned()).collect(),
-        instruments: vec![InstrumentInfo {
-            symbol: SYMBOL.into(),
-            tick_size: TICK_SIZE.into(),
-            price_precision: PRICE_PRECISION,
-            quote_currency: QUOTE_CURRENCY.into(),
-        }],
+        accounts: config.account_infos(),
+        instruments: config.instrument_infos(),
     }
 }
 
@@ -325,7 +322,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     }));
 
     // `hello` is queued before the connection is registered for quotes and order events.
-    if let Ok(line) = encode_engine(&hello()) {
+    if let Ok(line) = encode_engine(&hello(&shared.config)) {
         let _ = tx.send(line);
     }
     *shared.client.lock().unwrap() = Some(tx.clone());
@@ -422,17 +419,37 @@ fn handle_submit(
             message,
         });
     };
-    let Some(account_def) = node::find_account(&account) else {
+    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
         error(
             ErrorCode::UnknownAccount,
             format!("account {account} is not configured"),
         );
         return true;
     };
-    if symbol != SYMBOL {
+    let Some(instrument) = shared.config.instrument(&symbol) else {
         error(
             ErrorCode::UnknownSymbol,
             format!("symbol {symbol} is not configured"),
+        );
+        return true;
+    };
+    if !instrument.price_ok(&price) {
+        error(
+            ErrorCode::InvalidValue,
+            format!(
+                "price {price} is not a positive multiple of tick_size {}",
+                instrument.tick_size
+            ),
+        );
+        return true;
+    }
+    if !instrument.quantity_ok(&quantity) {
+        error(
+            ErrorCode::InvalidValue,
+            format!(
+                "quantity {quantity} is not a positive multiple of size_increment {}",
+                instrument.size_increment
+            ),
         );
         return true;
     }
@@ -467,6 +484,7 @@ fn handle_submit(
         command_id: command_id.clone(),
         client_order_id,
         account: account_def,
+        symbol,
         side,
         quantity,
         price,
@@ -491,7 +509,7 @@ mod tests {
 
     fn line(id: &str) -> String {
         format!(
-            r#"{{"v":0,"type":"submit_order","command_id":"{id}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}}"#
+            r#"{{"v":1,"type":"submit_order","command_id":"{id}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}}"#
         )
     }
 
@@ -501,8 +519,14 @@ mod tests {
         let log = dir.path().join("log.ndjson");
         let (node_tx, mut node_rx) = mpsc::unbounded_channel();
         let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
-        let shared =
-            Shared::new(node_tx, Some(&log), Some(Fault::ExitAfterReceive), exit_tx).unwrap();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Some(&log),
+            Some(Fault::ExitAfterReceive),
+            exit_tx,
+        )
+        .unwrap();
         let sent = std::cell::Cell::new(0);
         let send = |_: &EngineMessage| sent.set(sent.get() + 1);
         for id in [ID1, "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02"] {
@@ -522,7 +546,7 @@ mod tests {
         let (node_tx, node_rx) = mpsc::unbounded_channel();
         drop(node_rx);
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-        let shared = Shared::new(node_tx, None, None, exit_tx).unwrap();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
         let replies = std::cell::RefCell::new(Vec::new());
         let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
         for _ in 0..2 {

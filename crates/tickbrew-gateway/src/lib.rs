@@ -1,4 +1,4 @@
-//! TickBrew Gateway (`docs/gateway-api-v0.md`): bearer authentication, central authorization, a path-prefix
+//! TickBrew Gateway (`docs/gateway-api-v1.md`): bearer authentication, central authorization, a path-prefix
 //! module router, the engine link and watch fan-out.
 //!
 //! Authorization runs before dispatch. A module sits behind a prefix (`/market`, `/accounts`) and only sees
@@ -37,19 +37,85 @@ impl Gateway {
     }
 }
 
+/// Delay between connection attempts while the engine's `hello` does not match the configuration.
+const MISMATCH_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Logs a `hello` that does not match the configuration: both sides, once per distinct difference.
+fn log_mismatch(config: &Config, info: &link::EngineInfo, diff: &str, last: &mut Option<String>) {
+    if last.as_deref() == Some(diff) {
+        return;
+    }
+    eprintln!(
+        "tickbrew: the engine's hello does not match the configuration; the engine stays unavailable.\n  {diff}\n  \
+         configuration: accounts {:?}, instruments {:?}\n  hello: accounts {:?}, instruments {:?}",
+        config.engine.account_infos(),
+        config.engine.instrument_infos(),
+        info.accounts,
+        info.instruments,
+    );
+    *last = Some(diff.to_owned());
+}
+
 /// Connects to the engine (retrying while it starts), registers the built-in modules and returns the router.
+///
+/// The engine's `hello` must match the configuration. A mismatch is logged with both sides and the connection
+/// is closed: the Gateway still serves, but every `exec` is `503 engine_unavailable` until an engine with a
+/// matching `hello` connects (it keeps trying every [`MISMATCH_RETRY`]).
 pub async fn build(config: Config) -> anyhow::Result<Router> {
     let hub = Hub::default();
     let orders = Arc::new(OrderBook::new(hub.clone()));
     let handshake = link::handshake(&config.engine_socket, config.timing)
         .await
         .context("connecting to the engine")?;
-    let info = handshake.info.clone();
     let market = Arc::new(market::Market::new(
-        info.instruments.iter().map(|i| i.symbol.clone()).collect(),
+        config
+            .engine
+            .instruments
+            .iter()
+            .map(|i| i.symbol.clone())
+            .collect(),
         hub,
     ));
-    let link = handshake.run(config.timing, Arc::clone(&orders), Arc::clone(&market));
+    let link = link::EngineLink::detached();
+    let mut last_diff = None;
+    match config
+        .engine
+        .check_hello(&handshake.info.accounts, &handshake.info.instruments)
+    {
+        Ok(()) => handshake.run(
+            config.timing,
+            Arc::clone(&orders),
+            Arc::clone(&market),
+            &link,
+        ),
+        Err(diff) => {
+            log_mismatch(&config, &handshake.info, &diff, &mut last_diff);
+            drop(handshake);
+            let (socket, timing, engine) = (
+                config.engine_socket.clone(),
+                config.timing,
+                config.engine.clone(),
+            );
+            let (orders, market, link) = (Arc::clone(&orders), Arc::clone(&market), link.clone());
+            let config = config.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(MISMATCH_RETRY).await;
+                    let Ok(handshake) = link::handshake(&socket, timing).await else {
+                        continue;
+                    };
+                    match engine.check_hello(&handshake.info.accounts, &handshake.info.instruments)
+                    {
+                        Ok(()) => {
+                            handshake.run(timing, orders, market, &link);
+                            return;
+                        }
+                        Err(diff) => log_mismatch(&config, &handshake.info, &diff, &mut last_diff),
+                    }
+                }
+            });
+        }
+    }
 
     let access = Arc::new(AccessControl::new(
         config
@@ -75,7 +141,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         access,
         orders,
         link,
-        info,
+        config.engine.instruments.clone(),
         config.order_deadline,
     )));
     Ok(http::router(Arc::new(gateway), config.static_dir))

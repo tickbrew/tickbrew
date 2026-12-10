@@ -1,4 +1,4 @@
-// HTTP + WebSocket access to the Gateway (docs/gateway-api-v0.md). Bearer header for HTTP, subprotocols for WS.
+// HTTP + WebSocket access to the Gateway (docs/gateway-api-v1.md). Bearer header for HTTP, subprotocols for WS.
 
 import type { AccountInfo, Order, Quote } from './model.ts';
 import { submitBody, type SubmitIntent } from './gesture.ts';
@@ -10,7 +10,7 @@ export function baseUrl(serverUrl: string): string {
 }
 
 function nsUrl(cfg: Config, path: string): string {
-  return `${baseUrl(cfg.serverUrl)}/v0/ns/${path}`;
+  return `${baseUrl(cfg.serverUrl)}/v1/ns/${path}`;
 }
 
 function wsUrl(cfg: Config, path: string): string {
@@ -22,7 +22,7 @@ export function authHeaders(token: string): Record<string, string> {
 }
 
 export function wsProtocols(token: string): string[] {
-  return ['tickbrew.v0', `bearer.${token}`];
+  return ['tickbrew.v1', `bearer.${token}`];
 }
 
 export async function listAccounts(cfg: Config): Promise<AccountInfo[]> {

@@ -1,10 +1,10 @@
-//! TickBrew engine: NautilusTrader `LiveNode` (sandbox) behind the v0 NDJSON Unix-socket protocol.
+//! TickBrew engine: NautilusTrader `LiveNode` (sandbox) behind the v1 NDJSON Unix-socket protocol.
 //!
 //! NautilusTrader is the only authority for order state; the engine translates its events and never invents
-//! them. See `docs/protocol-v0.md`.
+//! them. See `docs/protocol-v1.md`.
 
 #[cfg(not(unix))]
-compile_error!("tickbrew-engine v0 requires a Unix target (Unix domain sockets)");
+compile_error!("tickbrew-engine v1 requires a Unix target (Unix domain sockets)");
 
 pub mod args;
 pub mod node;
@@ -15,24 +15,85 @@ use std::time::Duration;
 
 use anyhow::Context;
 use args::Args;
-use synth::QuoteSource;
+use synth::{Grid, QuoteSource};
+use tickbrew_proto::config::EngineConfig;
 use tokio::sync::mpsc;
+
+/// Everything the engine derives from its command line before it opens the socket.
+struct Setup {
+    config: EngineConfig,
+    sources: Vec<QuoteSource>,
+}
+
+/// Reads and validates `--config` (the development configuration when absent) and builds one quote source per
+/// instrument: instrument number `i` walks with seed `seed + i` unless `--script` replays it. `Err` is a
+/// configuration or usage problem (exit status 2); script file problems are plain errors (exit status 1).
+fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
+    let config = match &args.config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            serde_json::from_str::<EngineConfig>(&text)
+                .map_err(|e| format!("parsing {}: {e}", path.display()))?
+        }
+        None => EngineConfig::dev(),
+    };
+    config
+        .validate()
+        .map_err(|e| format!("invalid configuration: {e}"))?;
+    node::check_currencies(&config).map_err(|e| format!("invalid configuration: {e}"))?;
+    for (symbol, _) in &args.scripts {
+        if config.instrument(symbol).is_none() {
+            return Err(format!("--script: unknown symbol {symbol:?}"));
+        }
+    }
+    let mut sources = Vec::new();
+    for (i, instrument) in config.instruments.iter().enumerate() {
+        let grid = Grid::new(instrument)?;
+        let source = match args
+            .scripts
+            .iter()
+            .rev()
+            .find(|(s, _)| *s == instrument.symbol)
+        {
+            Some((_, path)) => {
+                let text = match std::fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        return Ok(Err(
+                            anyhow::Error::new(e).context(format!("reading {}", path.display()))
+                        ));
+                    }
+                };
+                match QuoteSource::script(&text, grid) {
+                    Ok(source) => source,
+                    Err(e) => {
+                        return Ok(Err(anyhow::anyhow!("{}: {e}", path.display())));
+                    }
+                }
+            }
+            None => QuoteSource::walk(args.seed.wrapping_add(i as u64), grid),
+        };
+        sources.push(source);
+    }
+    Ok(Ok(Setup { config, sources }))
+}
 
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
-    let source = match &args.script {
-        Some(path) => QuoteSource::script(
-            &std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?,
-        )
-        .map_err(anyhow::Error::msg)?,
-        None => QuoteSource::walk(args.seed),
+    let Setup { config, sources } = match setup(&args) {
+        Ok(setup) => setup?,
+        Err(message) => {
+            eprintln!("tickbrew-engine: {message}");
+            return Ok(2);
+        }
     };
     // Bind first: a live engine or a non-socket file at the path fails fast, before the node is started.
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
     let mut node = node::spawn(node::NodeConfig {
-        source,
+        config: config.clone(),
+        sources,
         interval: Duration::from_millis(args.interval_ms),
     });
     match (&mut node.ready).await {
@@ -51,6 +112,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         });
     }
     let shared = server::Shared::new(
+        config,
         node.commands.clone(),
         args.command_log.as_deref(),
         args.fault,

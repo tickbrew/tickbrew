@@ -3,13 +3,14 @@
 
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
 use tickbrew_proto::{
-    EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, decode_engine, encode_gateway,
+    AccountInfo, EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, decode_engine,
+    encode_gateway,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -22,7 +23,7 @@ use tokio::{
 
 use crate::{market::Market, orders::OrderBook};
 
-/// Timing of the link; the defaults match `docs/gateway-api-v0.md`.
+/// Timing of the link; the defaults match `docs/gateway-api-v1.md`.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkTiming {
     /// How long to retry the socket while the engine starts.
@@ -46,20 +47,34 @@ impl Default for LinkTiming {
 /// What `hello` told us.
 #[derive(Debug, Clone)]
 pub struct EngineInfo {
-    pub accounts: Vec<String>,
+    pub accounts: Vec<AccountInfo>,
     pub instruments: Vec<InstrumentInfo>,
 }
 
-/// Write side of an established link.
-#[derive(Clone)]
+/// Write side of the link. It starts detached (no engine connected yet, or none whose `hello` matched the
+/// configuration) and is attached by [`Handshake::run`].
+#[derive(Clone, Default)]
 pub struct EngineLink {
-    tx: mpsc::UnboundedSender<String>,
+    tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
 }
 
 impl EngineLink {
+    /// A link with no engine behind it: every send fails.
+    pub fn detached() -> Self {
+        Self::default()
+    }
+
+    fn attach(&self, tx: mpsc::UnboundedSender<String>) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
     /// Queues an already encoded command line for the engine. Never retried.
     pub fn send_line(&self, line: String) -> bool {
-        self.tx.send(line).is_ok()
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| tx.send(line).is_ok())
     }
 }
 
@@ -144,20 +159,22 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
 }
 
 impl Handshake {
-    /// Starts the link tasks. Engine `quote`, `command_received`, `order_event` and `error` messages are
+    /// Starts the link tasks and attaches them to `link`. Engine `quote`, `command_received`, `order_event` and `error` messages are
     /// applied to `market` and `orders`; when the connection ends every non-terminal order becomes `unknown`.
     pub fn run(
         self,
         timing: LinkTiming,
         orders: Arc<OrderBook>,
         market: Arc<Market>,
-    ) -> EngineLink {
+        link: &EngineLink,
+    ) {
         let Self {
             mut reader,
             mut write_half,
             ..
         } = self;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        link.attach(tx.clone());
         orders.set_link_up();
 
         let writer_orders = Arc::clone(&orders);
@@ -216,7 +233,5 @@ impl Handshake {
             pinger.abort();
             writer.abort();
         });
-
-        EngineLink { tx }
     }
 }

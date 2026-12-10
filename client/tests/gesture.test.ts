@@ -54,7 +54,7 @@ describe('one gesture, one request', () => {
       { commandId: 'c', account: 'SIM-001', side: 'buy', price: '99.75' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('http://h:1/v0/ns/accounts/SIM-001/orders');
+    expect(url).toBe('http://h:1/v1/ns/accounts/SIM-001/orders');
     expect(init.method).toBe('POST');
     expect(init.headers.Authorization).toBe('Bearer dev-alice');
     expect(r).toMatchObject({ kind: 'no_response' });
@@ -73,7 +73,7 @@ describe('one gesture, one request', () => {
     expect(await api.submitOrder({ serverUrl: 'http://h:1', token: 't' }, intent)).toMatchObject({ kind: 'no_response', reason: 'unusable response (HTTP 502)' });
   });
   it('websockets use the subprotocols, never a query token', () => {
-    expect(api.wsProtocols('dev-bob')).toEqual(['tickbrew.v0', 'bearer.dev-bob']);
+    expect(api.wsProtocols('dev-bob')).toEqual(['tickbrew.v1', 'bearer.dev-bob']);
     expect(api.authHeaders('dev-bob')).toEqual({ Authorization: 'Bearer dev-bob' });
   });
 });
