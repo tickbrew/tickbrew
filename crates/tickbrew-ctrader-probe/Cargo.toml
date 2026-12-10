@@ -1,0 +1,30 @@
+[package]
+name = "tickbrew-ctrader-probe"
+description = "ctrader-probe: demo-account probe of the cTrader Open API (handshake, spots, reconcile, deals, optional far limit order)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ctrader_probe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ctrader-probe"
+path = "src/main.rs"
+
+[dependencies]
+tickbrew-ctrader = { path = "../tickbrew-ctrader" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+prost = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rust_decimal = "1"
+toml = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tempfile = "3"

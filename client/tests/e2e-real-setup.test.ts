@@ -1,7 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
-import { awaitExit, closedOrTimeout, completeLineAfter, killAndWait, watchChild } from '../e2e-real/setup-util.ts';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import { awaitExit, closedOrTimeout, completeLineAfter, groupAlive, killAndWait, teardownGroups, watchChild } from '../e2e-real/setup-util.ts';
 
 const P = 'tickbrew: listening on http://';
 
@@ -78,5 +81,59 @@ describe('closedOrTimeout', () => {
     child.stderr!.on('data', (c: string) => { err += c; });
     await closedOrTimeout(child, 5_000);
     expect(err).toBe('first\nsecond\n');
+  });
+});
+
+describe('process-group teardown', () => {
+  const gone = (pid: number): boolean => { try { process.kill(pid, 0); return false; } catch (e) { return (e as NodeJS.ErrnoException).code === 'ESRCH'; } };
+  const standIn = (): ChildProcess => spawn('sh', ['-c', 'trap "" TERM; sleep 300 </dev/null >/dev/null 2>&1 & echo $!; wait'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const firstLine = (child: ChildProcess): Promise<string> => new Promise((resolve) => {
+    let buf = '';
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (c: string) => { buf += c; if (buf.includes('\n')) resolve(buf.split('\n')[0]!); });
+  });
+
+  it('kills a SIGTERM-ignoring leader and its grandchild, then removes the scratch root', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tbr-test-'));
+    // stand-in for serve + engine: the leader ignores SIGTERM and so does its grandchild (inherited)
+    const child = standIn();
+    const pgid = child.pid!;
+    let confirmed = false;
+    try {
+      const grandchild = Number(await firstLine(child));
+      expect(gone(grandchild)).toBe(false);
+      await teardownGroups([child], root, { termMs: 300 });
+      confirmed = true;
+      expect(child.signalCode).toBe('SIGKILL'); // SIGTERM was ignored, so teardown escalated
+      expect(groupAlive(pgid)).toBe(false);
+      expect(gone(grandchild)).toBe(true);
+      expect(fs.existsSync(root)).toBe(false);
+    } finally {
+      if (!confirmed) { try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ } }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('treats an already-gone group as success, promptly', async () => {
+    const child = spawn('sh', ['-c', 'exit 0'], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    await new Promise((r) => child.once('close', r));
+    const t0 = Date.now();
+    await killAndWait(child, 1_000, { group: true, termMs: 5_000 });
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(groupAlive(child.pid!)).toBe(false);
+  });
+  it('never re-signals a group already confirmed gone', async () => {
+    const child = standIn();
+    const pgid = child.pid!;
+    try {
+      await firstLine(child);
+      await killAndWait(child, 1_000, { group: true, termMs: 300 });
+      const spy = vi.spyOn(process, 'kill');
+      await killAndWait(child, 1_000, { group: true, termMs: 300 });
+      expect(spy.mock.calls.filter(([pid]) => pid === -pgid)).toEqual([]);
+      spy.mockRestore();
+    } finally {
+      vi.restoreAllMocks();
+      try { process.kill(-pgid, 'SIGKILL'); } catch { /* already gone */ }
+    }
   });
 });

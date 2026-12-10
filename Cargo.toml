@@ -5,12 +5,14 @@ members = [
     "crates/tickbrew-engine",
     "crates/tickbrew-gateway",
     "crates/tickbrew",
+    "crates/tickbrew-ctrader",
+    "crates/tickbrew-ctrader-probe",
 ]
 
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-license = "LGPL-3.0-only"
+license = "AGPL-3.0-only"
 publish = false
 
 [workspace.dependencies]
