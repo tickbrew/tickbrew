@@ -12,12 +12,18 @@ Vitest and `npm run typecheck` (client), Playwright `npm run test:real` (local o
   and the agy harness item from L29 (the denied command is investigated if it recurs).
 - **S2 — No account enumeration (L32).** Today an unknown account id answers 404 before authorization while another
   user's account answers 403, which lets a user enumerate account ids.
-  - Architect decision: under `/accounts/<id>`, authorization decides first for every id. A caller without the
-    required right gets the same 403 for an unknown account as for another user's account (same status, error code
-    and message shape). A 404 is returned only after authorization passed (for example, an unknown tail
-    under the caller's own account). The listing `/accounts` (read, filtered per caller) is unchanged.
-  - AC1: for `bob`, `read`, `watch` and `exec submit` on `/accounts/NOPE-999` and on `/accounts/SIM-001` give
-    byte-identical error bodies with status 403; the engine receives 0 commands.
+  - Architect decision (invariant): a caller without rights on `/accounts/<id>` observes the same response for an
+    unknown id as for another user's id: same status, same error code, and a message that differs only by the
+    path it echoes. Authorization decides on the path without looking the account up; existence is checked only
+    after authorization passed. Path-shape checks that run before authorization (an unknown tail, `watch` on the
+    bare account) stay allowed only because they answer the same for known and unknown ids. The `exec` rule
+    "`execute` checked before the body is parsed" (H1) applies to unknown ids too, so a malformed body never
+    turns into a 400 that a 403 would hide for an existing account. The listing `/accounts` (read, filtered per
+    caller) is unchanged. Contract: `docs/gateway-api-v0.md` (Authorization).
+  - AC1: for `bob`, `read`, `watch` on `/orders`, `exec submit` and `exec` with a malformed body on
+    `/accounts/NOPE-999` and on `/accounts/SIM-001` give status 403, code `forbidden`, and messages equal after
+    replacing the account id; the engine receives 0 commands. For `alice`, `read` on `/accounts/NOPE-999` is 403
+    too (nobody owns it), and her own account keeps working.
   - AC2: AC6a/b/c of the walking skeleton still hold (existing e2e and `test:real` stay green).
 - **S3 — Socket removal race (L23).** When `--engine-socket` points outside the runtime directory (for example into
   another serve's runtime dir), the runtime-dir lock does not cover it, and shutdown can remove a socket this serve
