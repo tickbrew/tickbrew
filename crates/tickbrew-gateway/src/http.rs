@@ -168,8 +168,9 @@ async fn ns_post(
     let caller = gw.authenticate(&headers, &uri, false)?;
     let (module, sub, full) = gw.route(&path)?;
     // On an owned resource every exec needs `execute` (owner-only ops need more, checked below), so a caller
-    // without it is refused before its body is even looked at.
-    if gw.access.owner_of(&full).is_some()
+    // without it is refused before its body is even looked at. Every path under `/accounts/<id>` counts, known
+    // id or not, so a malformed body cannot tell an unknown id from another user's account.
+    if (gw.access.owner_of(&full).is_some() || (module.prefix() == "/accounts" && !sub.is_empty()))
         && !gw
             .access
             .rights_of(&caller.user, &full)

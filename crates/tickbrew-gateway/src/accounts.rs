@@ -60,18 +60,25 @@ impl Accounts {
             .ok_or_else(|| ApiError::not_found(format!("unknown account {id}")))
     }
 
-    /// Splits `sub` into the account and the remainder (`""` or `"orders"`).
-    fn parse<'a>(&self, sub: &'a str) -> Result<(Option<&Account>, &'a str), ApiError> {
-        let rest = sub.strip_prefix('/').unwrap_or("");
+    /// Splits `sub` into the account id and the remainder (`""` or `"orders"`) without looking the account up,
+    /// so authorization never depends on whether the id exists.
+    fn split(sub: &str) -> Result<(Option<&str>, &str), ApiError> {
         if sub.is_empty() {
             return Ok((None, ""));
         }
+        let rest = sub.strip_prefix('/').unwrap_or("");
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
-        let account = self.account(id)?;
         match tail {
-            "" | "orders" => Ok((Some(account), tail)),
+            "" | "orders" => Ok((Some(id), tail)),
             _ => Err(ApiError::not_found("unknown accounts path")),
         }
+    }
+
+    /// Like [`Self::split`], then resolves the account. Runs after authorization only.
+    fn parse<'a>(&self, sub: &'a str) -> Result<(Option<&Account>, &'a str), ApiError> {
+        let (id, tail) = Self::split(sub)?;
+        let account = id.map(|id| self.account(id)).transpose()?;
+        Ok((account, tail))
     }
 
     fn path(account: &Account) -> String {
@@ -222,8 +229,8 @@ impl Module for Accounts {
         op: Op,
         body: Option<&Value>,
     ) -> Result<Requirement, ApiError> {
-        let (account, tail) = self.parse(sub)?;
-        let Some(_) = account else {
+        let (id, tail) = Self::split(sub)?;
+        let Some(_) = id else {
             // The listing is filtered per caller by `read`.
             return match op {
                 Op::Read => Ok(Requirement::Public),

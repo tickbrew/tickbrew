@@ -1110,3 +1110,74 @@ fn serve_lock_survives_restart_after_sigkill() {
     assert_eq!(status.code(), Some(0), "exits 0 on SIGTERM");
     assert!(runtime.join("serve.lock").exists(), "the lock file stays");
 }
+
+/// S2 / AC1: an unknown account id is indistinguishable from another user's account for a caller without
+/// rights, for every op, and nothing reaches the engine.
+#[test]
+fn unknown_account_is_indistinguishable_from_another_users_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let submit = json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy",
+                        "order_type":"limit","quantity":"1","price":"99.75"})
+    .to_string();
+
+    // (method, path suffix, raw body); `None` body on GET.
+    let post = |id: &str, tail: &str, raw: &str| {
+        http(
+            server.addr,
+            "POST",
+            &format!("/v0/ns/accounts/{id}{tail}"),
+            Some(bob),
+            Some(raw),
+        )
+    };
+    let outcome = |id: &str, kind: usize| -> (u16, String, String) {
+        let (status, body) = match kind {
+            0 => server.get(&format!("/v0/ns/accounts/{id}"), Some(bob)),
+            1 => match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}/orders"), bob) {
+                Err(tungstenite::Error::Http(r)) => (
+                    r.status().as_u16(),
+                    serde_json::from_slice(r.body().as_deref().unwrap_or(b"null"))
+                        .unwrap_or(Value::Null),
+                ),
+                other => panic!("watch should be refused: {:?}", other.map(|_| ())),
+            },
+            2 => post(id, "/orders", &submit),
+            3 => post(id, "/orders", "{}"),
+            4 => post(id, "/orders", "not json"),
+            5 => post(id, "", r#"{"op":"grant","user":"bob","rights":["read"]}"#),
+            _ => post(id, "", "{}"),
+        };
+        (
+            status,
+            body["error"]["code"].as_str().unwrap_or("").to_owned(),
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .replace(id, "<ID>"),
+        )
+    };
+    for kind in 0..7 {
+        let known = outcome("SIM-001", kind);
+        let unknown = outcome("NOPE-999", kind);
+        assert_eq!(known.0, 403, "kind {kind}: {known:?}");
+        assert_eq!(known.1, "forbidden", "kind {kind}");
+        assert_eq!(known, unknown, "kind {kind}");
+    }
+    assert_eq!(lines_in(&log), 0, "the engine received no command");
+
+    // Nobody owns an unknown id: alice is refused too, and her own account keeps working.
+    let (status, err) = server.get("/v0/ns/accounts/NOPE-999", Some(alice));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (403, Some("forbidden"))
+    );
+    let (status, body) = server.get("/v0/ns/accounts/SIM-001", Some(alice));
+    assert_eq!((status, body["account"].as_str()), (200, Some("SIM-001")));
+    // An unknown tail under her own account is unchanged; /market is unchanged.
+    let (status, _) = server.get("/v0/ns/accounts/SIM-001/nope", Some(alice));
+    assert_eq!(status, 404);
+    assert_eq!(server.get("/v0/ns/market/XYZ/quotes", Some(bob)).0, 404);
+}
