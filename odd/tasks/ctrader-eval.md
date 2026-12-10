@@ -34,7 +34,8 @@ Delivery: `ask-on-risk`. Test runner: `cargo test`, Vitest and `npm run typechec
     into TickBrew's engine;
   - rate limits and existing Rust crates;
   - risks, open questions, a verdict (go / no-go / conditional), and the smallest prototype with what the
-    maintainer must provide for it.
+    maintainer must provide for it. The prototype targets a cTrader demo account at Fusion Markets or FP Markets
+    (L4); the maintainer's funded live accounts are never used by this feature.
   - Every material claim cites a source URL or a `path:line`; unverified claims are marked unverified.
   - AC3: the document covers every point above, a Neon review finds no blocker, and the maintainer gets the
     prototype decision as a choice window.
@@ -86,3 +87,9 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   background (Gemini quota, no Claude quota): NautilusTrader 0.69.0 adapter traits and TickBrew's engine
   (`scout-nautilus-adapter.md`), and the cTrader Open API (`scout-ctrader-api.md`), both in the session scratchpad.
   Deferred to after the reset: launching the T1 writer, reading the scout output and writing T2.
+- **L4 (2026-12-10, maintainer input, verbatim):** "Para dato adicional a los scouts, cTrader lo podemos probar de ya
+  con data y cuentas demo pues cuento con 2 cuentas abiertas, con muy poco fondeo en fussion markets y en
+  FPmarkets, cualquiera de los dos puede ser valido para las pruebas en sus demos." Effect: S4's prototype targets
+  a demo account at either broker. Still to confirm in T2: whether the Open API application (client id and
+  secret) is registered per cTrader ID independently of the broker, and how long Spotware's approval takes.
+  Credentials stay outside the workspace (`CLAUDE.md` rule 7).
