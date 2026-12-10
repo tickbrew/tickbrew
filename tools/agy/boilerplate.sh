@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Boilerplate writer: Gemini Hydrogen through agy in auto mode, sandboxed.
+# Boilerplate writer: Gemini Hydrogen through agy in accept-edits mode.
 #
 # Usage: tools/agy/boilerplate.sh PROMPT_FILE
 #
@@ -29,7 +29,9 @@ system packages, or run repository-wide formatters. Do not call any memory or En
 When done, list every file you changed and every command you ran with its observed result."
 
 # --print takes the prompt as its value, so it goes last and attached.
-run_agy --model "$model" --mode auto --sandbox --disable-slash-commands \
+# accept-edits, not auto: agy has no auto mode on this account and would fall back to the default mode, where a
+# headless run cancels on the first file edit.
+run_agy --model "$model" --mode accept-edits --sandbox --disable-slash-commands \
   --print="$preamble
 
 $(cat -- "$prompt_file")"

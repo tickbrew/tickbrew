@@ -74,8 +74,9 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
     `scripts/demo.sh` is the single command of AC1.
 - **S11 — Role chain.** Opus orchestrates and writes orchestration artifacts only; agy Hydrogen scouts (plan mode,
   read-only); Sonnet (`tickbrew-writer`) writes code and tests; agy Hydrogen (auto) writes only specified
-  boilerplate; agy Neon reviews the diff before closing substantial tasks. Configured in this repository
-  (`CLAUDE.md`, `.claude/agents/`, `tools/agy/`).
+  boilerplate; agy Neon reviews the diff before closing substantial tasks; agy Claude Opus is the independent
+  verifier for units that name a high-risk item (L20). Configured in this repository (`CLAUDE.md`,
+  `.claude/agents/`, `tools/agy/`).
 - **S12 — Legacy.** Reuse only branding (logos, colours, graphics) from `../tickbrew-legacy`; no architecture or
   pinned versions.
 
@@ -87,7 +88,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
-| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier (risk items 2 and 4); Neon review | in progress | |
+| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier agy Opus (risk items 2 and 4); Neon review | in verification | `b2a97b3` |
 | T4 | S8 | delegated Sonnet (route changed L19: little repetitive code); Neon review | authorized, after H1 | |
 | T5 | S1, S9, S10 | delegated Sonnet; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
@@ -252,3 +253,32 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   clear message; shutdown removes the socket only while holding the lock); `exec` checks the `execute` right before
   validating the body (read-only grantee + malformed body → 403); engine retries stdin reads on `EINTR`. Each H1
   regression test must be shown to fail on the base code. No push.
+- **L20 (2026-12-09, maintainer, verbatim):**
+
+  > En mi cuenta Google AI Pro, tengo cuota separada para usar modelos Claude mediante 'agy' un poco mas limitados
+  > a este que usamos para orquestación y ejecución, el punto es que se quedan ociosos con su propio contador de 5h
+  > y semanal.  ¿Crees que podamos agregar su uso en algun tipo de delagación específica para nuestro actual
+  > arnés..?
+
+  > Includo creo hay también modelos GPT,  si es así GPT podría ser revisor adicional, no se que modelos cuente
+  > también.
+
+  Evidence: `agy models` lists Gemini and `claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-{low,medium,high}`;
+  no GPT. Codex CLI 0.166 is installed and logged in (GPT route). Maintainer chose "Verificador con agy Opus" and,
+  for GPT via Codex, "No por ahora". New `tools/agy/verify.sh`: `claude-opus-5-5-high`, auto mode, sandboxed, on
+  `git archive` copies of HEAD and the merge base (no `.git`, privacy rule) under `~/.cache/tickbrew-verify`
+  (`/tmp` is a 3.7 GiB tmpfs; a target dir is ~3 GiB), isolated `CARGO_TARGET_DIR`, offline cargo, shared verify
+  method copied in. Pilot: H1. First pilot run printed one line and exited 0: agy has no auto mode on this account
+  ("--mode auto is not available for this account; continuing in the default mode", also for Gemini, so
+  `boilerplate.sh` was affected too) and the default headless mode cancels on the first unapproved tool. A probe
+  showed `--mode accept-edits` with a `--settings` allow-list works, and that `--sandbox` does not confine writes
+  (a `bash -c touch` outside the workspace succeeded). Fix: both wrappers use `accept-edits`; the verifier gets
+  `tools/agy/verify-settings.json` (cargo, curl, kill, ps and read-only commands; no shell), writes multi-process
+  probes as cargo tests in its copies, and `verify.sh` exits 4 when the answer lacks a `## Verdict` line.
+- **L21 (2026-12-09, H1 evidence):** writer delivered the three fixes inside the surfaces (`Cargo.lock`
+  unchanged), RED shown on the base for the lock test (`serve.lock` missing), the 403 test (`(400, "invalid")`) and
+  the EINTR unit test (stopped after 1 of 3 reads). Accepted deviations: an existing test now starts its second
+  serve on another runtime dir with `--engine-socket` (the lock now refuses first); the 403 pre-check also refuses
+  `grant`/`revoke` from a read-only grantee (owner-only anyway). Orchestrator spot check: `cargo test -p tickbrew
+  --test e2e` 8 passed, fmt clean, no stray processes. Commit `b2a97b3` (with contract wording in
+  `docs/gateway-api-v0.md`). Verifier (agy Opus) and Neon review running.
