@@ -140,3 +140,12 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   abierta como IBKR y TradeStation, y por esto AMP u otros usando CQG no lo pueden hacer al no tener acceso directo
   al ledger oficial del portafolio del cliente menos sus comisiones contractuadas." Effect: S4 gains the naming
   bullet; researched in T2 with web sources. Claude 5h quota refreshed; the work continues in a fresh chat.
+- **L8 (2026-12-10, maintainer's Google AI research):** pasted summary saved verbatim (untrusted, unverified) to
+  `/var/tmp/tickbrew-ctrader-eval/google-ai-breakeven.md`. It classifies three models: isolated tickets by position
+  id (cTrader, MT4/MT5 hedging: one line per ticket, no global breakeven), standard netting (CQG, Tradovate,
+  NinjaTrader: one volume-weighted average line of the open position), and an "adjusted breakeven" (Sierra Chart,
+  IBKR TWS: the line absorbs session or cycle realized PnL, commissions, fees and swaps, and can aggregate by
+  account or strategy). It gives no single established name. Orchestrator notes for T2: the "VWAP average with
+  FIFO on partials" wording mixes two lot-matching methods (FIFO changes realized PnL, not the average of an
+  average-cost position); every vendor claim needs a primary source; its "session" scope differs from L6's
+  campaign (open until no position remains), so the setting must name the scope.
