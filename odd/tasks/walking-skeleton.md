@@ -88,8 +88,8 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | done | `58d0441`, fix `756843f`; contract `docs/protocol-v0.md` (`1aca42c`); 31 tests; Neon re-check NO BLOCKERS (L12) |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | done | `1350565`, `75dec3d`, fixes `f99cba5`, `bb67596`; 46 Rust tests; verifier + Neon re-check NO BLOCKERS (L18) |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | done | `731c38e`, fix `e81bc42`; Vitest 50, Playwright 8; Neon re-check NO BLOCKERS (L16) |
-| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet; independent verifier (risk items 2 and 4; pilot agy Opus, L20); Neon review | correction pending (L23) | `b2a97b3` |
-| T4 | S8 | agy Sonnet writer, `tickbrew-writer` fallback (L19, L22); Neon review | authorized, after H1 | |
+| H1 | S4, S7 (L18 follow-ups) | delegated Sonnet (fallback after agy 429); independent verifier Sonnet sub-agent (risk items 2 and 4); Neon review | done | `b2a97b3`, fix `59d905d`; e2e 9; verifier NO BLOCKERS, Neon re-check NO BLOCKERS (L25) |
+| T4 | S8 | `tickbrew-writer` (agy quota spent until ~01:30, L24); Neon review | in progress | |
 | T5 | S1, S9, S10 | agy Sonnet writer, `tickbrew-writer` fallback; orchestrator runs the demo and measurements; Neon review | authorized, after T4 | |
 
 ## Log
@@ -308,3 +308,15 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   spawning the engine (RED: "serve never reported its address"), `flock` retried on `EINTR` (no deterministic test).
   Deviation accepted: the new test's second serve talks to a stub engine because the real engine accepts one client.
   Orchestrator spot check: `cargo build -p tickbrew` ok, e2e 9 passed, fmt clean, no stray processes.
+- **L25 (2026-12-09, H1 close):** Neon re-check of the three L23 findings: all resolved, no regression, NO
+  BLOCKERS. Independent verifier (Claude Code Sonnet sub-agent, `git archive` copies under `~/.cache`, live worktree
+  clean before and after): all four H1 requirements met, NO BLOCKERS. Evidence: 5 racing runs with exactly one
+  winner and the loser exiting 1 in 2 ms without touching the socket, log or engine; `serve.lock` 0600, never
+  unlinked, absent from the engine child's fds; restart after `kill -9`; about 25 authorization requests on head and
+  base, the only differences being the intended 400 → 403 for a read-only grantee (malformed op, non-JSON, empty
+  body, malformed revoke) and the engine receiving exactly one command (alice's valid submit). Orchestrator spot
+  check of that claim against the verifier's raw results (head 403, base 400). Verifier scratch (3.0 GiB) removed.
+  Advisories: the deferred L23 socket race; a stale `engine.sock` after `kill -9` until the next serve (harmless).
+  Verifier probes to add as regression tests (handed to the T4 writer, committed separately from T4):
+  `grantee_is_forbidden_before_body_is_parsed_for_every_op` (S4), `engine_child_does_not_inherit_serve_lock` (S7),
+  `serve_lock_survives_restart_after_sigkill` (S7).
