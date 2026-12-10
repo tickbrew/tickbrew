@@ -23,6 +23,11 @@ describe('mock Gateway follows the contract', () => {
     expect(g.submitLog.length).toBeGreaterThan(0);
     expect(await (await fetch(`${base}/__mock/orders`)).json()).toEqual({ orders: [] });
   });
+  it('accepts trailing zeros that are still valid multiples', async () => {
+    await reset();
+    const r = await post('SIM-001', 'dev-alice', body({ price: '99.750', quantity: '1.0' }));
+    expect(r.status).toBe(202);
+  });
   it('reports oms and currency on an account, like the real Gateway', async () => {
     const r = await fetch(`${base}/v1/ns/accounts/SIM-001`, { headers: { Authorization: 'Bearer dev-alice' } });
     expect(await r.json()).toMatchObject({ account: 'SIM-001', owner: 'alice', oms: 'netting', currency: 'USD' });

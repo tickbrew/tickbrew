@@ -455,8 +455,14 @@ fn handle_submit(
     }
     let (Some(side), Ok(price), Ok(quantity)) = (
         Side::parse(&side),
-        node::parse_price(&price),
-        node::parse_quantity(&quantity),
+        instrument
+            .normalize_price(&price)
+            .ok_or(())
+            .and_then(|p| node::parse_price(&p).map_err(|_| ())),
+        instrument
+            .normalize_quantity(&quantity)
+            .ok_or(())
+            .and_then(|q| node::parse_quantity(&q).map_err(|_| ())),
     ) else {
         error(
             ErrorCode::InvalidValue,

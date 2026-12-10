@@ -42,6 +42,7 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         .validate()
         .map_err(|e| format!("invalid configuration: {e}"))?;
     node::check_currencies(&config).map_err(|e| format!("invalid configuration: {e}"))?;
+    node::check_nautilus(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     for (symbol, _) in &args.scripts {
         if config.instrument(symbol).is_none() {
             return Err(format!("--script: unknown symbol {symbol:?}"));

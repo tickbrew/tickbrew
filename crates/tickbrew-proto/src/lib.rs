@@ -344,15 +344,10 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
     Ok(())
 }
 
-/// `true` for strings like `1`, `0.25`, `100.25` that are strictly greater than zero.
+/// `true` for strings like `1`, `0.25`, `100.25` that are strictly greater than zero, with at most
+/// [`config::MAX_SCALE`] decimals and 30 digits (see [`config::Dec::parse`]).
 pub fn is_positive_decimal(s: &str) -> bool {
-    let (int, frac) = s.split_once('.').map_or((s, ""), |(i, f)| (i, f));
-    let digits_ok = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
-    if int.is_empty() || !digits_ok(int) || !digits_ok(frac) || (s.contains('.') && frac.is_empty())
-    {
-        return false;
-    }
-    int.bytes().chain(frac.bytes()).any(|b| b != b'0')
+    config::Dec::parse(s).is_some_and(|d| !d.is_zero())
 }
 
 /// `true` for the canonical 8-4-4-4-12 hexadecimal UUID form.
@@ -621,9 +616,33 @@ mod tests {
         for ok in ["1", "0.25", "100.25", "0.0001", "10"] {
             assert!(is_positive_decimal(ok), "{ok}");
         }
-        for bad in ["", "0", "0.00", ".5", "1.", "-1", "1e3", "1,5", " 1", "+1"] {
+        for bad in [
+            "",
+            "0",
+            "0.00",
+            ".5",
+            "1.",
+            "-1",
+            "1e3",
+            "1,5",
+            " 1",
+            "+1",
+            "0.0000000001",
+            "1234567890123456789012345678901",
+        ] {
             assert!(!is_positive_decimal(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_over_long_decimal_is_invalid_value() {
+        let line = encode_gateway(&submit())
+            .unwrap()
+            .replace("\"99.75\"", "\"99.7500000001\"");
+        assert_eq!(
+            decode_gateway(&line).unwrap_err().code,
+            ErrorCode::InvalidValue
+        );
     }
 
     #[test]

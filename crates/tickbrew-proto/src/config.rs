@@ -95,6 +95,31 @@ pub fn is_multiple_of(value: &str, step: &str) -> bool {
     }
 }
 
+/// Formats a decimal string with exactly `scale` decimals; `None` if that would drop a non-zero digit.
+fn fixed(s: &str, scale: u8) -> Option<String> {
+    let m = Dec::parse(s)?.at_scale(scale)?;
+    if scale == 0 {
+        return Some(m.to_string());
+    }
+    let unit = 10u128.pow(u32::from(scale));
+    Some(format!(
+        "{}.{:0w$}",
+        m / unit,
+        m % unit,
+        w = usize::from(scale)
+    ))
+}
+
+/// Whether `s` is a legal account id or symbol: ASCII letters, digits, `.`, `_` and `-`, not empty, not `.`
+/// and not `..`. Such an id is one path segment, so it can never be confused with a longer namespace path.
+pub fn is_valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Position handling of an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +183,21 @@ impl InstrumentConfig {
     pub fn quantity_ok(&self, quantity: &str) -> bool {
         Dec::parse(quantity).is_some_and(|d| !d.is_zero())
             && is_multiple_of(quantity, &self.size_increment)
+    }
+
+    /// `price` rewritten with exactly `price_precision` decimals (`"99.5"` and `"99.500"` become `"99.50"`);
+    /// `None` unless it is a positive price on the tick grid.
+    pub fn normalize_price(&self, price: &str) -> Option<String> {
+        self.price_ok(price)
+            .then(|| fixed(price, self.price_precision()))
+            .flatten()
+    }
+
+    /// `quantity` rewritten with exactly `size_precision` decimals; `None` unless it is a valid quantity.
+    pub fn normalize_quantity(&self, quantity: &str) -> Option<String> {
+        self.quantity_ok(quantity)
+            .then(|| fixed(quantity, self.size_precision()))
+            .flatten()
     }
 
     /// The `hello` description of this instrument.
@@ -230,8 +270,11 @@ impl EngineConfig {
         }
         let mut ids = std::collections::HashSet::new();
         for a in &self.accounts {
-            if a.id.is_empty() {
-                return Err("an account has an empty id".into());
+            if !is_valid_name(&a.id) {
+                return Err(format!(
+                    "account id {:?} must be non-empty ASCII letters, digits, '.', '_' or '-' (not '.' or '..')",
+                    a.id
+                ));
             }
             if !ids.insert(a.id.as_str()) {
                 return Err(format!("duplicate account id {}", a.id));
@@ -243,8 +286,11 @@ impl EngineConfig {
         }
         let mut symbols = std::collections::HashSet::new();
         for i in &self.instruments {
-            if i.symbol.is_empty() {
-                return Err("an instrument has an empty symbol".into());
+            if !is_valid_name(&i.symbol) {
+                return Err(format!(
+                    "instrument symbol {:?} must be non-empty ASCII letters, digits, '.', '_' or '-' (not '.' or '..')",
+                    i.symbol
+                ));
             }
             if !symbols.insert(i.symbol.as_str()) {
                 return Err(format!("duplicate instrument symbol {}", i.symbol));
@@ -371,6 +417,12 @@ mod tests {
         assert!(is_multiple_of("10", "0.5"));
         assert!(!is_multiple_of("0.5", "1"));
         assert!(same_decimal("0.250", "0.25"));
+        let i = &EngineConfig::dev().instruments[0];
+        assert_eq!(i.normalize_price("99.5").as_deref(), Some("99.50"));
+        assert_eq!(i.normalize_price("99.7500").as_deref(), Some("99.75"));
+        assert_eq!(i.normalize_price("99.751"), None);
+        assert_eq!(i.normalize_quantity("1.0").as_deref(), Some("1"));
+        assert_eq!(i.normalize_quantity("1.5"), None);
         assert!(!same_decimal("0.25", "0.5"));
     }
 
@@ -401,6 +453,17 @@ mod tests {
         assert!(mutate(&|c| c.instruments.clear()).is_err());
         assert!(mutate(&|c| c.accounts[1].id = "SIM-001".into()).is_err());
         assert!(mutate(&|c| c.accounts[0].id.clear()).is_err());
+        for bad in ["a/b", "a?b", "a#b", "a b", "..", ".", "a=b", "é", "a\n"] {
+            assert!(
+                mutate(&|c| c.accounts[0].id = bad.into()).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                mutate(&|c| c.instruments[0].symbol = bad.into()).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(mutate(&|c| c.accounts[0].id = "A.b_c-1".into()).is_ok());
         assert!(mutate(&|c| c.accounts[0].starting_balance = "0".into()).is_err());
         assert!(mutate(&|c| c.instruments[0].symbol.clear()).is_err());
         assert!(mutate(&|c| c.instruments[0].tick_size = "0".into()).is_err());

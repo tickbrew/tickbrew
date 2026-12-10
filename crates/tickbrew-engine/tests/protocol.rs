@@ -1213,6 +1213,90 @@ fn an_invalid_configuration_exits_2_with_a_message_before_opening_the_socket() {
     let cases: Vec<(String, &str)> = vec![
         ("not json".into(), "parsing"),
         (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"S\"", "\"A B\"")
+            ),
+            "symbol",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"S\"", "\"ÉX\"")
+            ),
+            "symbol",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"S\"", "\"A=B\"")
+            ),
+            "symbol",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("1000", "99999999999999999999999999")
+            ),
+            "starting_balance",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("1000", "100000000000000000000")
+            ),
+            "starting_balance",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"0.25\"", "\"99999999999\"")
+            ),
+            "instrument",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{acc}],"instruments":[{}]}}"#,
+                ins.replace("\"10\"", "\"99999999999999999999\"")
+            ),
+            "instrument",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"A\"", "\"a/b\"")
+            ),
+            "account id",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"A\"", "\"a?b\"")
+            ),
+            "account id",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"A\"", "\"a#b\"")
+            ),
+            "account id",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"A\"", "\"a b\"")
+            ),
+            "account id",
+        ),
+        (
+            format!(
+                r#"{{"accounts":[{}],"instruments":[{ins}]}}"#,
+                acc.replace("\"A\"", "\"..\"")
+            ),
+            "account id",
+        ),
+        (
             format!(r#"{{"accounts":[],"instruments":[{ins}]}}"#),
             "account",
         ),
@@ -1330,4 +1414,74 @@ fn commands_are_validated_against_the_configured_instrument() {
         vec![OrderEventKind::Submitted, OrderEventKind::Accepted],
         "{msgs:?}"
     );
+}
+
+#[test]
+fn trailing_zeros_are_accepted_and_normalized_so_risk_never_denies_them() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // SYN: tick 0.25 (2 decimals), increment 1 (0 decimals). "99.750" and "1.0" are valid multiples.
+    c.send(&submit(ID1, "SIM-001", "buy", "1.0", "99.750"));
+    let msgs = c.read_until(Duration::from_secs(20), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted) || kinds(m).contains(&OrderEventKind::Denied)
+    });
+    assert_eq!(
+        kinds(&msgs),
+        vec![OrderEventKind::Submitted, OrderEventKind::Accepted],
+        "{msgs:?}"
+    );
+    // Non-zero digits beyond the precision stay off-grid.
+    c.send(&submit(ID2, "SIM-001", "buy", "1.01", "99.75"));
+    c.send(&submit(ID3, "SIM-001", "buy", "1", "99.7501"));
+    let msgs = c.read_until(Duration::from_secs(10), |m| error_codes(m).len() >= 2);
+    assert_eq!(
+        error_codes(&msgs),
+        vec![
+            (Some(ID2.to_owned()), ErrorCode::InvalidValue),
+            (Some(ID3.to_owned()), ErrorCode::InvalidValue)
+        ]
+    );
+}
+
+#[test]
+fn an_over_long_decimal_is_invalid_value_even_for_an_unknown_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&submit(ID1, "NOPE-1", "buy", "1", "99.7500000001"));
+    let msgs = c.read_until(Duration::from_secs(10), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&msgs),
+        vec![(Some(ID1.to_owned()), ErrorCode::InvalidValue)]
+    );
+}
+
+#[test]
+fn a_script_path_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"s\xffcript.txt"));
+    std::fs::write(&path, "100.00\n".repeat(1000)).unwrap();
+    let mut spec = std::ffi::OsString::from("SYN=");
+    spec.push(path.as_os_str());
+    let socket = dir.path().join("engine.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--script")
+        .arg(&spec)
+        .args(["--interval-ms", "100"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let engine = Engine { child, dir, socket };
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
 }

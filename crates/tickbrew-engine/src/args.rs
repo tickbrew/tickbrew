@@ -72,12 +72,28 @@ impl Args {
                 "--exit-on-stdin-eof" => out.exit_on_stdin_eof = true,
                 "--config" => out.config = Some(PathBuf::from(value("--config")?)),
                 "--script" => {
-                    let spec = text(value("--script")?, "--script")?;
-                    match spec.split_once('=') {
-                        Some((symbol, file)) if !symbol.is_empty() && !file.is_empty() => {
-                            out.scripts.push((symbol.to_owned(), PathBuf::from(file)));
+                    // Split at the first `=` in the raw bytes: only the symbol must be UTF-8, the file path may not.
+                    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+                    let spec = value("--script")?;
+                    let bytes = spec.as_bytes();
+                    let parsed = bytes.iter().position(|&b| b == b'=').and_then(|i| {
+                        let symbol = std::str::from_utf8(&bytes[..i]).ok()?;
+                        let file = &bytes[i + 1..];
+                        (!symbol.is_empty() && !file.is_empty()).then(|| {
+                            (
+                                symbol.to_owned(),
+                                PathBuf::from(OsString::from_vec(file.to_vec())),
+                            )
+                        })
+                    });
+                    match parsed {
+                        Some(entry) => out.scripts.push(entry),
+                        None => {
+                            return Err(format!(
+                                "--script expects <symbol>=<file>, got {:?}",
+                                spec
+                            ));
                         }
-                        _ => return Err(format!("--script expects <symbol>=<file>, got {spec:?}")),
                     }
                 }
                 "--command-log" => out.command_log = Some(PathBuf::from(value("--command-log")?)),
@@ -144,6 +160,26 @@ mod tests {
             ]
         );
         assert!(parse(&["--socket", "s"]).unwrap().config.is_none());
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut raw = b"A=dir/\xff.txt".to_vec();
+        let a = Args::parse([
+            OsString::from("--socket"),
+            OsString::from("s"),
+            OsString::from("--script"),
+            OsString::from_vec(raw.clone()),
+        ])
+        .unwrap();
+        assert_eq!(a.scripts[0].1.as_os_str().as_bytes(), b"dir/\xff.txt");
+        raw[0] = 0xff; // a non-UTF-8 symbol is refused
+        assert!(
+            Args::parse([
+                OsString::from("--socket"),
+                OsString::from("s"),
+                OsString::from("--script"),
+                OsString::from_vec(raw)
+            ])
+            .is_err()
+        );
     }
 
     #[test]

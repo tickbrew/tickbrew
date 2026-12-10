@@ -1718,10 +1718,15 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
     for text in [
         "not json".to_owned(),
         CONFIG_FILE.replace("\"0.05\"", "\"0\""),
-        CONFIG_FILE
-            .replace("\"owner\":\"dan\"", "\"owner\":\"nobody\"")
-            .replace("\"owner\":\"dan\"", "\"owner\":\"nobody\""),
+        CONFIG_FILE.replace("\"owner\":\"dan\"", "\"owner\":\"nobody\""),
         CONFIG_FILE.replace("\"instruments\"", "\"extras\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"SIM/orders\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a?b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a#b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"..\""),
+        CONFIG_FILE.replace("\"AAA\"", "\"A=B\""),
+        CONFIG_FILE.replace("\"name\":\"dan\"", "\"nmae\":\"dan\""),
     ] {
         std::fs::write(&bad, text).unwrap();
         let out = run(&["--config", bad.to_str().unwrap()]);

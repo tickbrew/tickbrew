@@ -79,6 +79,27 @@ pub fn account_defs(config: &EngineConfig) -> Vec<AccountDef> {
         .collect()
 }
 
+/// Runs every NautilusTrader constructor the node will use, in checked form, over the configuration, so a
+/// value NautilusTrader cannot represent is a startup error (exit 2) and never a panic on the node thread.
+pub fn check_nautilus(config: &EngineConfig) -> Result<(), String> {
+    for (i, a) in config.accounts.iter().enumerate() {
+        let def = AccountDef {
+            name: a.id.clone(),
+            venue: format!("SIM{}", i + 1),
+            oms: a.oms,
+        };
+        sandbox_config(&def, a).map_err(|e| format!("account {}: {e:#}", a.id))?;
+    }
+    for i in &config.instruments {
+        Price::from_str(&i.start_price)
+            .map_err(|e| format!("instrument {} start_price: {e}", i.symbol))?;
+        Quantity::from_str(&i.top_size)
+            .map_err(|e| format!("instrument {} top_size: {e}", i.symbol))?;
+        build_instrument(i, "SIM1").map_err(|e| format!("instrument {}: {e:#}", i.symbol))?;
+    }
+    Ok(())
+}
+
 /// Checks what NautilusTrader must know before the node is built: every currency code is a known currency.
 pub fn check_currencies(config: &EngineConfig) -> Result<(), String> {
     let known = |code: &str, what: String| {
@@ -128,7 +149,7 @@ pub enum NodeCommand {
     Submit(SubmitSpec),
 }
 
-/// Parses a wire decimal into a NautilusTrader price (keeps the caller's precision, so risk can deny it).
+/// Parses a decimal into a NautilusTrader price. Callers normalize it to the instrument's precision first.
 pub fn parse_price(s: &str) -> Result<Price, String> {
     Price::from_str(s)
 }
@@ -153,6 +174,7 @@ struct OrderMeta {
 }
 
 fn instrument_id(symbol: &str, venue: &str) -> InstrumentId {
+    // Symbols were checked before the node was built (`check_nautilus`).
     InstrumentId::new(Symbol::new(symbol), Venue::new(venue))
 }
 
@@ -163,13 +185,16 @@ fn currency(code: &str) -> anyhow::Result<Currency> {
 fn build_instrument(def: &InstrumentConfig, venue: &str) -> anyhow::Result<InstrumentAny> {
     let cfd = Cfd::builder()
         .instrument_id(instrument_id(&def.symbol, venue))
-        .raw_symbol(Symbol::new(&def.symbol))
+        .raw_symbol(
+            Symbol::new_checked(&def.symbol)
+                .map_err(|e| anyhow::anyhow!("symbol {:?}: {e}", def.symbol))?,
+        )
         .asset_class(AssetClass::Equity)
         .quote_currency(currency(&def.quote_currency)?)
         .price_precision(def.price_precision())
         .size_precision(def.size_precision())
-        .price_increment(Price::from(def.tick_size.as_str()))
-        .size_increment(Quantity::from(def.size_increment.as_str()))
+        .price_increment(Price::from_str(&def.tick_size).map_err(anyhow::Error::msg)?)
+        .size_increment(Quantity::from_str(&def.size_increment).map_err(anyhow::Error::msg)?)
         .ts_event(UnixNanos::default())
         .ts_init(UnixNanos::default())
         .build()?;
@@ -189,7 +214,10 @@ fn sandbox_config(
         // NautilusTrader account ids need an `ISSUER-NUMBER` shape; a TickBrew account id is any non-empty text.
         account_id: AccountId::from(format!("{}-001", account.venue).as_str()),
         venue: Venue::new(&account.venue),
-        starting_balances: vec![Money::new(balance, cur)],
+        starting_balances: vec![
+            Money::new_checked(balance, cur)
+                .map_err(|e| anyhow::anyhow!("starting_balance {:?}: {e}", def.starting_balance))?,
+        ],
         base_currency: Some(cur),
         oms_type: match account.oms {
             Oms::Netting => OmsType::Netting,

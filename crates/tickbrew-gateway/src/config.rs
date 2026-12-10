@@ -10,6 +10,7 @@ use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms}
 use crate::{accounts::Account, link::LinkTiming};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
     pub token: String,
@@ -201,6 +202,22 @@ mod tests {
                 load(&file(&users, &accounts)).is_err(),
                 "{users} {accounts}"
             );
+        }
+    }
+
+    #[test]
+    fn a_misspelled_key_in_a_user_entry_is_refused() {
+        let text = file(r#"{"name":"a","token":"t","tokem":"x"}"#, &acc("X", "a"));
+        assert!(load(&text).is_err());
+    }
+
+    #[test]
+    fn ids_and_symbols_are_single_path_segments() {
+        for bad in ["SIM/orders", "a?b", "a#b", "a b", "..", ".", "a=b"] {
+            let users = r#"{"name":"a","token":"t"}"#;
+            assert!(load(&file(users, &acc(bad, "a"))).is_err(), "account {bad}");
+            let text = file(users, &acc("X", "a")).replace("\"SYN\"", &format!("\"{bad}\""));
+            assert!(load(&text).is_err(), "symbol {bad}");
         }
     }
 

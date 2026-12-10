@@ -225,8 +225,17 @@ export class MockGateway {
     if (body['symbol'] !== 'SYN') return this.err(res, 400, 'invalid', 'symbol must be SYN');
     if (body['order_type'] !== 'limit') return this.err(res, 400, 'invalid', 'order_type must be limit');
     // SYN: tick_size 0.25, size_increment 1 (the development configuration of the real Gateway).
-    if (!/^\d+$/.test(body['quantity']) || /^0+$/.test(body['quantity'])) return this.err(res, 400, 'invalid', "quantity must be a positive multiple of SYN's size_increment 1");
-    const cents = /^\d+(\.\d{1,2})?$/.test(body['price']) ? Math.round(parseFloat(body['price']) * 100) : NaN;
+    // Trailing zeros beyond the precision are fine (99.750, 1.0); other digits beyond it are off the grid.
+    const scaled = (v: string, decimals: number): number => {
+      const m = /^(\d+)(?:\.(\d+))?$/.exec(v);
+      if (!m) return NaN;
+      const frac = m[2] ?? '';
+      if (/[1-9]/.test(frac.slice(decimals))) return NaN;
+      return parseInt(m[1]! + frac.slice(0, decimals).padEnd(decimals, '0'), 10);
+    };
+    const qty = scaled(body['quantity'], 0);
+    if (!(qty > 0)) return this.err(res, 400, 'invalid', "quantity must be a positive multiple of SYN's size_increment 1");
+    const cents = scaled(body['price'], 2);
     if (!(cents > 0) || cents % 25 !== 0) return this.err(res, 400, 'invalid', "price must be a positive multiple of SYN's tick_size 0.25");
     const key = cid.toLowerCase();
     const existing = this.byKey.get(key);
