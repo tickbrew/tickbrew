@@ -248,3 +248,10 @@ they run one after another; no parallel writers.
   `an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable`;
   `serve_keeps_running_when_stdout_is_closed` holds `SERIAL`. Orchestrator: diff inside surfaces (+46/-8), cli 26
   passed, no process left. T3 done. Next: T4 and T5 wait for the agy Claude quota (L17).
+- **L23 (2026-12-10, maintainer correction, verbatim):** "'agy' no nos debe frenar, aunque fué declarado como el
+  ejecutor primario con claude-sonnet, esto es únicamente para ahorrar la cuota de calidad con la que contamos en
+  Claude Pro. La cuota en extremo reducida que nos "regala" Google vía 'agy' es solo para sacarle provecho y no
+  dejarla ociosa en dicho plan, por el momento todavía tenemos poco menos del 20% de cuota de 5h y 25% en la
+  semanal que vence hoy a las 5pm. Aprovechemos esa "gasolina" que aún nos queda." This supersedes L17's "T4 and T5
+  wait for the agy quota": T4 and T5 run now on `tickbrew-writer`; `CLAUDE.md` rule 6 now says agy is never a gate.
+  The work continues in a fresh session (context size).

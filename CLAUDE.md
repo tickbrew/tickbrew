@@ -42,7 +42,9 @@ Rules:
 6. **Writer order: agy first.** Launch every code unit with `tools/agy/write.sh <prompt-file>` (the same prompt a
    `tickbrew-writer` launch gets, with its `## Allowed edit surfaces`). It spends the agy Claude quota before the Claude
    Pro window. If it exits nonzero (no answer, no `## Report`, quota spent), check the diff it left, then relaunch the
-   unit, or its remainder, on the `tickbrew-writer` sub-agent. agy's `--sandbox` does not confine writes: check every
+   unit, or its remainder, on the `tickbrew-writer` sub-agent. agy is opportunistic: its small Google quota is
+   used so it does not sit idle, never as a gate. When its quota is known to be spent, launch on `tickbrew-writer`
+   directly and never pause or defer work waiting for agy to reset. agy's `--sandbox` does not confine writes: check every
    diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
    (same model family, little independent signal; L22).
 7. **Privacy.** For git state, pass agy only `git diff` output; never `git log`, `git show`, author emails, tokens or
