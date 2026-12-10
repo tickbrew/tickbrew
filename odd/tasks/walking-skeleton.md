@@ -68,7 +68,7 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
 | T0 | S11 | inline (orchestration artifacts) | done | `060e549` (main), T0 commit on `feat/walking-skeleton`; agy scout verified (L4); review check in L6 |
-| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | pending | |
+| T1 | S1, S3, S5, S6, S9 | delegated `tickbrew-writer` (Sonnet); scout via agy; review via agy Neon | in progress: writer launched | contract `docs/protocol-v0.md` |
 | T2 | S3, S4, S5, S7 | delegated Sonnet, parallel with T3 (writer trigger: independent units); independent verifier (security, risk item 2) | not yet authorized | |
 | T3 | S2, S3, S12 | delegated Sonnet, parallel with T2 | not yet authorized | |
 | T4 | S8 | boilerplate via agy where fully specified; logic via Sonnet | not yet authorized | |
@@ -152,4 +152,11 @@ sees the authoritative order state. Branch: `feat/walking-skeleton`. Delivery: `
   and the auto-mode classifier refuses rewritten calls (engram `docs/PLUGINS.md`, issue #2231). Fix approved and
   applied: `engram setup claude-code --allow-memory-writes` (24 exact allow entries, no delete or merge). `mem_save`
   verified working.
-- **Next:** re-check the T0 review findings, refresh the Engram mirror, then start T1.
+- **L9 (2026-12-09, T1):** T0 review re-check: NO BLOCKERS; Engram mirror refreshed. Scout (Hydrogen) mapped
+  nautilus 0.69: `LiveNode::builder(trader_id, Environment::Sandbox)`, `add_simulated_exec_client` with
+  `SandboxExecutionClientFactory` (requires an explicit fee model), one simulated exec client per venue (spot-checked
+  `builder.rs:535`, `:844`), so two accounts need two venues; `LiveNode` is `!Send` and the msgbus is thread-local,
+  so external commands need a channel bridge on the node thread; synthetic quotes go through
+  `get_data_event_sender()` as `DataEvent::Data(Data::Quote)`; order events via `subscribe_order_events` on
+  `events.order.*`. 282 crates to build, including `aws-lc-sys` (C build). Contract written: `docs/protocol-v0.md`.
+- **Next:** writer implements T1; then `cargo test`, Neon review, commit.
