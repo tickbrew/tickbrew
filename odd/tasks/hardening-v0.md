@@ -70,7 +70,7 @@ Forecast: ~540 authored changed lines (T1 ~80, T2 ~120, T3 ~200, T4 ~80, T5 ~60)
 | T1 | S2 | `tickbrew-writer` (agy 429, L5); Neon review | item 2 (authorization) | done | contract `70266d4`, `28f5266`, fix `0dfc201`; e2e 13, Vitest 52; Neon re-check NO BLOCKERS (L9) |
 | T2 | S3 | `tickbrew-writer` (agy 429); Neon review; V1 | item 4 (concurrent serves) | done | `464028c`, fixes `2216f0a`, `9cbe7a5`; e2e 21, cli 18; Neon re-check NO BLOCKERS (L13); V1 recheck resolved (L16) |
 | T3 | S4 | `tickbrew-writer` (agy 429); Neon review | none (item 3 checked: exit-code change requested) | done | `44f8034`, fixes `bd641dd` and the L22 commit; cli 26, e2e 21; Neon re-check NO BLOCKERS (L21) |
-| T4 | S5 | writer (agy first, `tickbrew-writer` fallback) | item 6 (test infrastructure) | open | |
+| T4 | S5 | `tickbrew-writer` (agy quota spent, L24); Neon review | item 6 (test infrastructure) | done | `ae84849`, fix `95a6a0a`; Vitest 63, `test:real` 3x 5/5; Neon re-check NO BLOCKERS (L28) |
 | T5 | S6 | writer (agy first, `tickbrew-writer` fallback); proof is the workflow run | item 5 (CI) | open | |
 | V1 | S2, S3 | one independent Sonnet verifier for T1 and T2 together, after both close | | done | S2 met, S3 met; 1 blocker fixed in `9cbe7a5`, recheck resolved (L14, L16) |
 
@@ -290,3 +290,5 @@ they run one after another; no parallel writers.
   and check `closedOrTimeout` captures all stderr; `Scope.cli` cleanup awaits `killAndWait`. No unit test for the
   late stdout line in `start()` (needs a spawned binary). Writer GREEN: Vitest 63, typecheck clean, `test:real`
   5/5, no `/tmp/tbr-*`, no process. Orchestrator: diff inside surfaces (+63/-31), spot check Vitest 63 passed.
+- **L28 (2026-12-10, T4 Neon re-check and close):** commit `95a6a0a`. All four L26 findings resolved, no regression,
+  NO BLOCKERS. T4 done. Next: T5 (S6) on `tickbrew-writer`; push and the pull request wait for the maintainer (L24).
