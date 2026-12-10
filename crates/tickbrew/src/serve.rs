@@ -372,7 +372,11 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("binding {}", options.listen))?;
     // Scripts and tests read this line to learn the (possibly ephemeral) port.
-    println!("tickbrew: listening on http://{}", listener.local_addr()?);
+    // A closed stdout must not stop the server, so a write error here is ignored.
+    let _ = crate::client::out_line(&format!(
+        "tickbrew: listening on http://{}",
+        listener.local_addr()?
+    ));
 
     // Open watches would keep a graceful shutdown waiting, so the signal simply ends the server.
     let served = tokio::select! {

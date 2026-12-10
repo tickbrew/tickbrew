@@ -217,3 +217,22 @@ they run one after another; no parallel writers.
   fmt clean; macOS `cargo check` not run (no rustup). Finding (follow-up): `serve`'s `listening on` `println!`
   (`serve.rs:375`) can panic on a closed stdout too. Orchestrator: diff inside surfaces (+167/-19), spot check cli
   23 passed, no process left.
+- **L19 (2026-12-10, T3 Neon review):** commit `44f8034`. Clean: uppercase hosts, ports 0 and 65535, trailing
+  slash, `+7600`, empty port, `[bad]`, control/DEL/non-ASCII hosts; non-UTF-8 token; `serve --help`; no ungated
+  `/proc` read left; token-file split loses no coverage. Accepted for one correction batch: (blocker) authorities
+  that `http::Uri` rejects (`a[b]`, `bad]`, `"<>\^`{|}`) still pass `parse_server`, so `read`/`exec` exit 4 and
+  `watch` 2; fix by validating `http://{host:port}/` with `hyper::Uri`. (major, regression) `[fe80::1%1]` (numeric
+  zone) parsed before and is now rejected; accept numeric zones only. (major) the whole supervisor test was gated to
+  Linux, dropping its portable mode and live-socket assertions; gate only its `/proc` block. (minor) non-UTF-8
+  `TICKBREW_SERVER` silently ignored: exit 2. (minor) three T2 tests gated to Linux without reading `/proc`.
+  (minor, L18 finding) `listening on` `println!` panics on a closed stdout: write it with `client::out_line` and
+  keep serving. Same writer.
+- **L20 (2026-12-10, T3 correction evidence):** `parse_server` validates `http://{host:port}/` with `hyper::Uri`
+  and, because `hyper::Uri` accepted `a[b]`, rejects ``[ ] " < > \ ^ ` { | }`` in a non-IPv6 host (RED: `read
+  http://a[b]:7600` exit 4); numeric IPv6 zones accepted again, named/empty/out-of-range zones rejected (RED:
+  `[fe80::1%1]` exit 2); supervisor test ungated except its `/proc` block; `TICKBREW_SERVER is not valid UTF-8` exit
+  2 (RED: exit 4); three T2 tests ungated (`kill_engine_of` stays gated); `listening on` written with
+  `client::out_line`, serve keeps running on a closed stdout (new `serve_keeps_running_when_stdout_is_closed`, RED:
+  exit 101; bind-then-drop port, rare flake possible). Writer GREEN: cli 25, e2e 21, build and fmt clean; macOS
+  check not run (no rustup). Orchestrator: diff inside surfaces (+152/-33), spot check cli 25 passed, no process
+  left.

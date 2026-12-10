@@ -697,6 +697,19 @@ fn malformed_servers_are_usage_errors_with_the_same_message_for_every_command() 
         "http://h\u{e9}st:7600",
         "http://127.0.0.1:+7600",
         "http://host:",
+        "http://a[b]:7600",
+        "http://bad]:7600",
+        "http://a{b}:7600",
+        "http://a\\b:7600",
+        "http://a|b",
+        "http://a^b",
+        "http://a`b",
+        "http://a<b>",
+        "http://a\"b",
+        "http://[fe80::1%eth0]:7600",
+        "http://[fe80::1%25eth0]:7600",
+        "http://[fe80::1%]:7600",
+        "http://[fe80::1%4294967296]:7600",
     ];
     for server in bad {
         let mut messages = Vec::new();
@@ -733,6 +746,7 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
         "HTTP://127.0.0.1:{port}",
         "http://127.0.0.1:{port}/",
         "http://localhost:{port}",
+        "http://LocalHost:{port}",
     ] {
         for command in ["read", "watch", "exec"] {
             let port = closed_port().port();
@@ -745,13 +759,20 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
             assert_eq!(code(&out), 4, "{command} {server}: {out:?}");
         }
     }
-    for command in ["read", "watch", "exec"] {
-        let mut args = vec![command, "--server", "http://[::1]:1", "accounts/SIM-001"];
-        if command == "exec" {
-            args.push("{}");
+    for server in [
+        "http://[::1]:1",
+        "http://[fe80::1%1]:1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:65535",
+    ] {
+        for command in ["read", "watch", "exec"] {
+            let mut args = vec![command, "--server", server, "accounts/SIM-001"];
+            if command == "exec" {
+                args.push("{}");
+            }
+            let out = run(&mut tickbrew(None, None, &args));
+            assert_ne!(code(&out), 2, "{command} {server}: {out:?}");
         }
-        let out = run(&mut tickbrew(None, None, &args));
-        assert_eq!(code(&out), 4, "{command}: {out:?}");
     }
     // A host without a port defaults to 80; it parses (the connection may fail, but never exit 2).
     let out = run(&mut tickbrew(
@@ -786,6 +807,79 @@ fn a_non_utf8_token_in_the_environment_is_a_usage_error_and_never_printed() {
     let mut cmd = tickbrew(Some(closed_port()), None, &["read", "accounts"]);
     cmd.env("TICKBREW_TOKEN", "");
     assert_eq!(code(&run(&mut cmd)), 4);
+}
+
+#[test]
+fn a_non_utf8_server_in_the_environment_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    for command in ["read", "watch", "exec"] {
+        let mut args = vec![command, "accounts/SIM-001"];
+        if command == "exec" {
+            args.push("{}");
+        }
+        let mut cmd = tickbrew(None, None, &args);
+        cmd.env(
+            "TICKBREW_SERVER",
+            std::ffi::OsStr::from_bytes(b"http://\xff"),
+        );
+        let out = run(&mut cmd);
+        assert_eq!(code(&out), 2, "{command}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("TICKBREW_SERVER is not valid UTF-8") && err.contains("usage: tickbrew"),
+            "{err}"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    // Empty still means the default (127.0.0.1:7600 is not served here, so never exit 2).
+    let mut cmd = tickbrew(None, None, &["read", "accounts"]);
+    cmd.env("TICKBREW_SERVER", "");
+    assert_ne!(code(&run(&mut cmd)), 2);
+}
+
+/// A closed stdout must not stop the server: scripts that stop reading the `listening on` line keep a live serve.
+#[test]
+fn serve_keeps_running_when_stdout_is_closed() {
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let addr = closed_port();
+    let child = tickbrew(None, None, &["serve"])
+        .args(["--listen", &addr.to_string()])
+        .arg("--runtime-dir")
+        .arg(dir.path().join("rt"))
+        .arg("--engine-log")
+        .arg(dir.path().join("engine.log"))
+        .stdout(closed_stdout())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut child = Kill(child);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("serve exited with {status} after its stdout was closed");
+        }
+        if let Ok(mut conn) = std::net::TcpStream::connect(addr) {
+            conn.write_all(b"GET /v0/whoami HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut reply = String::new();
+            let _ = conn.read_to_string(&mut reply);
+            assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "serve never listened");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "serve is still alive"
+    );
 }
 
 #[test]

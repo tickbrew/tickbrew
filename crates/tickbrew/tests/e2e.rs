@@ -796,7 +796,7 @@ fn gone(pid: u32) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
 #[test]
 fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -836,21 +836,24 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
     let (status, _) = server.submit("dev-alice", "SIM-001", ID_A, "99.75");
     assert_eq!(status, 202, "the first engine still serves");
 
-    // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
-    let engines = children_of(server.pid());
-    assert_eq!(engines.len(), 1, "{engines:?}");
-    let _ = Command::new("kill")
-        .args(["-KILL", &server.pid().to_string()])
-        .status();
-    let _ = server.child.wait();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !gone(engines[0]) {
-        assert!(
-            Instant::now() < deadline,
-            "engine {} survived SIGKILL of serve",
-            engines[0]
-        );
-        std::thread::sleep(Duration::from_millis(100));
+    #[cfg(target_os = "linux")]
+    {
+        // SIGKILL of serve: the engine child exits on its own (its stdin pipe closes).
+        let engines = children_of(server.pid());
+        assert_eq!(engines.len(), 1, "{engines:?}");
+        let _ = Command::new("kill")
+            .args(["-KILL", &server.pid().to_string()])
+            .status();
+        let _ = server.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gone(engines[0]) {
+            assert!(
+                Instant::now() < deadline,
+                "engine {} survived SIGKILL of serve",
+                engines[0]
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -1080,7 +1083,6 @@ fn kill_engine_of(server: &Server) {
 
 /// Runs `tickbrew serve` with its own runtime dir and `--engine-socket socket` until it exits. A serve that
 /// does not exit within 60 s is killed and the test fails: a serve that should refuse must not keep running.
-#[cfg(target_os = "linux")]
 fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
     let child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
         .arg("serve")
@@ -1226,7 +1228,6 @@ fn engine_child_does_not_inherit_socket_lock() {
 }
 
 /// An engine already listening on a socket nobody locked (started by hand) is never attached to or replaced.
-#[cfg(target_os = "linux")]
 #[test]
 fn serve_refuses_a_socket_an_unlocked_engine_listens_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -1330,7 +1331,6 @@ fn relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock()
 
 /// S3: the socket lock follows the file, not the spelling of its path (a symlinked directory), and a relative
 /// socket path is locked the same way.
-#[cfg(target_os = "linux")]
 #[test]
 fn serve_refuses_a_socket_reached_through_a_symlinked_dir() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

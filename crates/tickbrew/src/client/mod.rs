@@ -197,7 +197,16 @@ fn parse_server(url: &str) -> Result<String, String> {
             "" => None,
             _ => Some(after.strip_prefix(':').ok_or_else(invalid)?),
         };
-        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+        // An IPv6 literal with an optional numeric zone (`fe80::1%1`); named zones are not accepted.
+        let (addr, zone) = match inside.split_once('%') {
+            Some((addr, zone)) => (addr, Some(zone)),
+            None => (inside, None),
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err()
+            || zone.is_some_and(|z| {
+                z.is_empty() || !z.bytes().all(|b| b.is_ascii_digit()) || z.parse::<u32>().is_err()
+            })
+        {
             return Err(invalid());
         }
         (format!("[{inside}]"), port)
@@ -207,7 +216,12 @@ fn parse_server(url: &str) -> Result<String, String> {
             None => (rest.to_owned(), None),
         }
     };
-    if host.is_empty() || host == "[]" || (!host.starts_with('[') && host.contains(':')) {
+    // Outside an IPv6 literal, brackets and the printable characters no URI authority allows are invalid.
+    let stray = |c: char| "[]\"<>\\^`{|}".contains(c);
+    if host.is_empty()
+        || host == "[]"
+        || (!host.starts_with('[') && (host.contains(':') || host.contains(stray)))
+    {
         return Err(invalid());
     }
     let port = match port {
@@ -221,7 +235,12 @@ fn parse_server(url: &str) -> Result<String, String> {
                 format!("invalid server URL {url:?}: the port must be a number from 0 to 65535")
             })?,
     };
-    Ok(format!("{host}:{port}"))
+    let server = format!("{host}:{port}");
+    // The same parser `watch` uses for the URL: whatever it would reject is a usage error for every command.
+    if format!("http://{server}/").parse::<hyper::Uri>().is_err() {
+        return Err(invalid());
+    }
+    Ok(server)
 }
 
 fn normalize_path(path: &str) -> Result<String, String> {
@@ -280,10 +299,12 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
     let server = parsed
         .server
         .clone()
-        .or_else(|| {
-            std::env::var("TICKBREW_SERVER")
-                .ok()
-                .filter(|s| !s.is_empty())
+        .or(match std::env::var("TICKBREW_SERVER") {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("TICKBREW_SERVER is not valid UTF-8".into());
+            }
         })
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
     let timeout = match &parsed.timeout {
