@@ -149,3 +149,7 @@ Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's docum
   FIFO on partials" wording mixes two lot-matching methods (FIFO changes realized PnL, not the average of an
   average-cost position); every vendor claim needs a primary source; its "session" scope differs from L6's
   campaign (open until no position remains), so the setting must name the scope.
+- **L9 (2026-12-10, maintainer decision, verbatim):** "Si, sesión puede bien ser un día corriente de "corte" o
+  simplemente la campaña medida como "cualquier numero de posicion o posiciones abiertas al mismo tiempo hasta que
+  no exista ninguna". Creo que con esto ya dejamos claro el concepto." Effect: the breakeven scope is a setting
+  with two values, campaign or daily session cut; VISION.md updated. Concept closed.
