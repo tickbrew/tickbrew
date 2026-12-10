@@ -1,0 +1,88 @@
+# cTrader evaluation
+
+Objective: close the two hardening-v0 L34 follow-ups, then evaluate cTrader as the first broker adapter for
+NautilusTrader (study and design; a prototype is decided afterwards). Branch: `feat/ctrader-eval` (from `df6f4d8`).
+Delivery: `ask-on-risk`. Test runner: `cargo test`, Vitest and `npm run typecheck`, Playwright `npm run test:real`.
+
+## Specs
+
+- **S1 — Scope.** Maintainer chose "Evaluación cTrader + pendientes L34 como T1 (Recomendado)" and, for the
+  evaluation, "Estudio y diseño primero; prototipo después (Recomendado)". Out of scope: Windows and macOS server
+  support; any live connection to cTrader, and any credential (client id, secret, token) in the workspace.
+- **S2 — No engine left behind in e2e-real (L34 item 1).** Today a timed-out `tickbrew serve` that the e2e-real
+  setup kills with `SIGKILL` leaves its engine child, which exits only on stdin EOF after the scratch root is removed.
+  - Requirement: after the e2e-real setup or teardown kills a serve, no process of that serve (serve or engine)
+    remains, and the scratch root is removed only after they exited.
+  - Architect decision: fix it in the test harness, not in the server: spawn the serve as the leader of its own
+    process group and signal the whole group (`SIGTERM`, then `SIGKILL` on timeout). The server's shutdown
+    behavior is unchanged.
+  - AC1: a test where the serve ignores or outlives `SIGTERM` shows that after the kill no process of its group
+    remains; `npm run test:real` passes 3 runs in a row and leaves no `tbr-*` scratch directory and no `tickbrew`
+    process; `npm run typecheck` passes.
+- **S3 — Node types match the CI runtime (L34 item 2).** `@types/node` is 26 while CI runs Node `22.23.4`.
+  - Requirement: pin `@types/node` to the 22.x line in `client/package.json` and the lock file.
+  - AC2: `npm ci --ignore-scripts`, `npm test` and `npm run typecheck` pass; the CI run on the pull request is green.
+- **S4 — cTrader adapter evaluation.** A design contract `docs/ctrader-adapter-eval.md` that answers:
+  - the cTrader Open API transport, framing, heartbeat, and `.proto` source and license;
+  - application registration, the OAuth flow for account tokens, token refresh, and whether a demo account is
+    enough;
+  - market data, symbol metadata, and the encoding of prices and volumes against TickBrew's wire rule (decimal
+    strings, integer nanoseconds);
+  - order types, time in force, amend and cancel, execution events, client order ids, and hedging vs netting;
+  - reconciliation after reconnect, mapped to the NautilusTrader 0.69.0 report flow;
+  - the NautilusTrader 0.69.0 Rust traits and registration a custom adapter implements, and how it would plug
+    into TickBrew's engine;
+  - rate limits and existing Rust crates;
+  - risks, open questions, a verdict (go / no-go / conditional), and the smallest prototype with what the
+    maintainer must provide for it.
+  - Every material claim cites a source URL or a `path:line`; unverified claims are marked unverified.
+  - AC3: the document covers every point above, a Neon review finds no blocker, and the maintainer gets the
+    prototype decision as a choice window.
+- **S5 — Role chain.** As in `CLAUDE.md`: code, tests and lock files go to `tickbrew-writer` (agy Claude quota
+  spent until 2026-12-11 15:27Z; agy never a gate); agy Hydrogen scouts; agy Neon reviews; the orchestrator writes
+  the design contract in `docs/`.
+
+## Tasks
+
+Forecast: T1 ~60 authored changed lines, T2 ~250 (document). Under the ~400-line slice.
+
+| ID | Specs | Route | Risk | Status | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| T1 | S2, S3 | `tickbrew-writer`; Neon review | item 6 (test infrastructure), item 5 (dependency pin) | pending | |
+| T2 | S4 | orchestrator from two Hydrogen scouts; Neon review | none (passive document) | in progress | scouts launched (L3) |
+
+Writer trigger: T1 is one unit of about 60 lines; T2 is the orchestrator's document. No parallel writers.
+
+## Log
+
+- **L1 (2026-12-10, maintainer request, verbatim):**
+  > Retoma TickBrew en main (último commit df6f4d8, árbol limpio, sin PRs abiertos).
+  > Lee CLAUDE.md, VISION.md y odd/tasks/hardening-v0.md (cerrado, log L1–L34; mira
+  > sobre todo L34 con los pendientes). Recupera el contexto de Engram del proyecto
+  > tickbrew: el espejo odd/hardening-v0/tasks, config/github-remote, config/ci y
+  > workflow/merge-before-clear.
+  >
+  > Las features walking-skeleton (PRs #1–#6) y hardening-v0 (#7–#11) ya están en
+  > main con merge commits, y el CI de GitHub Actions corre en cada PR y en cada push
+  > a main.
+  >
+  > Propónme la siguiente feature con una ventana de opciones, con tu recomendación
+  > primero. Candidatas: soporte de servidor para Windows/macOS (excluido de
+  > hardening-v0), los pendientes de L34 (proceso del motor que sobrevive en
+  > e2e-real tras SIGKILL; @types/node 26 contra Node 22 en el CI) y los siguientes
+  > pasos de VISION.md (por ejemplo evaluar el adaptador de cTrader).
+  >
+  > Antes de lanzar writers revisa cómo va la cuota de agy; si está agotada, usa
+  > tickbrew-writer directo (regla 6: agy nunca nos frena). Mantén el ciclo commit →
+  > revisión de Neon → un solo lote de corrección → segunda revisión, y pídeme
+  > autorización antes de hacer push o abrir PRs. Antes de cerrar el chat, lístame
+  > los PRs pendientes en orden de merge.
+- **L2 (2026-12-10, choices, verbatim):** feature: "Evaluación cTrader + pendientes L34 como T1 (Recomendado)";
+  scope: "Estudio y diseño primero; prototipo después (Recomendado)". `agy usage`: Claude and GPT weekly 0% until
+  2026-12-11T15:27Z; Gemini weekly 72%, five-hour 59%.
+- **L3 (2026-12-10, quota pause, verbatim):** "La cuota en Claude tambien ya está cerca de solo un 10%, con el reset
+  de 5h en 39 minutos. Evalua que puedes hacer con este restante y que dejar pendiente para cuando tengamos
+  refresco en esos 40 mins." Done before the reset: this document, its mirror, two Hydrogen scouts launched in the
+  background (Gemini quota, no Claude quota): NautilusTrader 0.69.0 adapter traits and TickBrew's engine
+  (`scout-nautilus-adapter.md`), and the cTrader Open API (`scout-ctrader-api.md`), both in the session scratchpad.
+  Deferred to after the reset: launching the T1 writer, reading the scout output and writing T2.
