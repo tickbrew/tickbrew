@@ -128,8 +128,9 @@ export class MockGateway {
     const dir = this.opts.staticDir;
     if (!dir) { res.writeHead(404); res.end(); return; }
     let rel = p === '/' ? '/index.html' : p;
-    const file = path.join(dir, path.normalize(rel));
-    if (!file.startsWith(path.resolve(dir))) { res.writeHead(403); res.end(); return; }
+    const base = path.resolve(dir);
+    const file = path.resolve(base, '.' + path.normalize(rel));
+    if (file !== base && !file.startsWith(base + path.sep)) { res.writeHead(403); res.end(); return; }
     if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end(); return; }
     const ext = path.extname(file);
     const types: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' };
@@ -169,7 +170,7 @@ export class MockGateway {
         if (!this.canExec(user, account)) return this.err(res, 403, 'forbidden', 'no execute right');
         const body = await this.readBody(req);
         if (!am[2]) return this.accountOp(account, body, res);
-        return await this.submit(account, body, res, req);
+        return this.submit(account, body, res, req);
       }
     }
     const qm = /^\/market\/SYN\/quotes$/.exec(ns);
@@ -180,7 +181,7 @@ export class MockGateway {
   private accountOp(account: string, body: Json, res: http.ServerResponse): void {
     if (body['op'] === 'grant') {
       const rights = body['rights'] as string[];
-      if (!rights.every((r) => r === 'read')) return this.err(res, 400, 'grant_not_supported', 'only read can be granted');
+      if (!Array.isArray(rights) || rights.length === 0 || !rights.every((r) => r === 'read')) return this.err(res, 400, 'grant_not_supported', 'only read can be granted');
       this.revokeOrGrant(account, String(body['user']), true);
       return this.send(res, 200, {});
     }
@@ -205,28 +206,42 @@ export class MockGateway {
     return [...this.orders.values()].filter((o) => o.account === account);
   }
 
-  private async submit(account: string, body: Json, res: http.ServerResponse, req: http.IncomingMessage): Promise<void> {
+  /** postDelayMs models request latency: the Gateway sees the command only after the delay. */
+  private submit(account: string, body: Json, res: http.ServerResponse, req: http.IncomingMessage): void {
+    if (this.postDelayMs > 0) this.later(this.postDelayMs, () => this.doSubmit(account, body, res, req));
+    else this.doSubmit(account, body, res, req);
+  }
+
+  private doSubmit(account: string, body: Json, res: http.ServerResponse, req: http.IncomingMessage): void {
     this.submitLog.push({ ...body, account, authorization: req.headers['authorization'] });
     if (body['op'] !== 'submit') return this.err(res, 400, 'invalid', 'op must be submit');
-    const cid = String(body['command_id'] ?? '');
-    if (!/^[0-9a-f-]{36}$/i.test(cid)) return this.err(res, 400, 'invalid', 'command_id must be a uuid');
+    const cid = body['command_id'];
+    if (typeof cid !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cid)) return this.err(res, 400, 'invalid', 'command_id must be a uuid');
+    const dec = /^\d+(\.\d+)?$/;
+    if (typeof body['price'] !== 'string' || !dec.test(body['price'])) return this.err(res, 400, 'invalid', 'price must be a decimal string');
+    if (typeof body['quantity'] !== 'string' || !dec.test(body['quantity'])) return this.err(res, 400, 'invalid', 'quantity must be a decimal string');
+    if (body['side'] !== 'buy' && body['side'] !== 'sell') return this.err(res, 400, 'invalid', 'side must be buy or sell');
+    if (body['symbol'] !== 'SYN') return this.err(res, 400, 'invalid', 'symbol must be SYN');
+    if (body['order_type'] !== 'limit') return this.err(res, 400, 'invalid', 'order_type must be limit');
     const key = cid.toLowerCase();
     const existing = this.byKey.get(key);
-    if (existing) return this.send(res, 200, { order: this.orders.get(existing) });
+    if (existing) {
+      const prev = this.orders.get(existing)!;
+      // idempotency is scoped to the account; a collision on another account leaks nothing and is not forwarded
+      if (prev.account !== account) return this.err(res, 409, 'conflict', 'command_id already used');
+      return this.send(res, 200, { order: prev });
+    }
     if (this.scenario === 'post_failure') { req.socket.destroy(); return; }
     const o: MockOrder = {
-      command_id: cid, account, symbol: 'SYN', side: String(body['side']), order_type: 'limit', quantity: String(body['quantity']),
-      price: String(body['price']), state: 'forwarded', client_order_id: `O-20261209-${String(++this.seq).padStart(6, '0')}`,
-      venue_order_id: null, fill: null, reason: null, unknown_reason: null, late: false,
+      command_id: cid, account, symbol: 'SYN', side: body['side'], order_type: 'limit', quantity: body['quantity'],
+      price: body['price'], state: 'forwarded', client_order_id: null, venue_order_id: null, fill: null, reason: null, unknown_reason: null, late: false,
       history: [{ state: 'forwarded', ts_gateway: nowNs() }],
     };
     this.orders.set(key, o); this.byKey.set(key, key);
-    const respond = (): void => {
-      res.writeHead(202, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ order: o }));
-      this.script(o);
-    };
-    if (this.postDelayMs > 0) this.later(this.postDelayMs, respond); else respond();
+    this.broadcast(o);
+    res.writeHead(202, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ order: o }));
+    this.script(o);
   }
 
   private later(ms: number, fn: () => void): void {
@@ -241,6 +256,11 @@ export class MockGateway {
     if (late) o.late = true;
     o.history.push(state === 'unknown' || state === 'refused' || state === 'received'
       ? { state, ts_gateway: nowNs() } : { state, ts_event: nowNs() });
+    if (state === 'received' && !o.client_order_id) o.client_order_id = `O-20261209-${String(++this.seq).padStart(6, '0')}`;
+    this.broadcast(o);
+  }
+
+  private broadcast(o: MockOrder): void {
     const msg = JSON.stringify({ type: 'order_update', order: o });
     for (const w of this.orderWatchers) if (w.account === o.account && w.ws.readyState === 1) w.ws.send(msg);
   }
@@ -309,12 +329,14 @@ export class MockGateway {
     const user = this.userFromToken(bearer?.slice(7));
     const reject = (code: number): void => { socket.write(`HTTP/1.1 ${code} X\r\nConnection: close\r\n\r\n`); socket.destroy(); };
     if (!user || url.searchParams.has('token')) return reject(401);
+    if (!protos.includes('tickbrew.v0')) return reject(400);
     const m = /^\/v0\/ns\/(.*)$/.exec(url.pathname);
     if (!m) return reject(404);
     const ns = '/' + m[1]!;
     const am = /^\/accounts\/([^/]+)\/orders$/.exec(ns);
     if (am) {
       const account = am[1]!;
+      if (!(account in OWNERS)) return reject(404);
       if (!this.canRead(user, account)) return reject(403);
       this.wssOrders.handleUpgrade(req, socket, head, (ws) => {
         ws.send(JSON.stringify({ type: 'snapshot', orders: this.ordersOf(account) }));

@@ -45,5 +45,7 @@ export interface OrderView {
   /** Client-local state before a response, or after a request that failed without a response. */
   local?: 'sending' | 'unknown' | 'refused';
   localReason?: string;
+  /** The client showed Unknown before this authoritative state arrived: it is late for the user. */
+  localLate?: boolean;
   localTs: number; // ms epoch when the gesture happened
 }

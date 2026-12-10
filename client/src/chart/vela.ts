@@ -46,6 +46,7 @@ export class VelaChartPort implements ChartPort {
 
   setCandles(candles: readonly Candle[]): void {
     this.candles = candles.map((c) => ({ ...c }));
+    if (this.chart) { void this.chart.setMarket({ symbol: SYMBOL, timeframe: TIMEFRAME }); return; } // reload from the provider
     this.ensureChart();
   }
 

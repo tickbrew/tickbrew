@@ -68,6 +68,7 @@ export function watch<T extends { type?: string; reason?: string }>(cfg: Config,
   let revoked = false;
   let manual = false;
   ws.onmessage = (ev) => {
+    if (manual) return;
     let m: T;
     try { m = JSON.parse(String(ev.data)) as T; } catch { return; }
     if (m.type === 'closed' && m.reason === 'grant_revoked') revoked = true;
@@ -77,7 +78,7 @@ export function watch<T extends { type?: string; reason?: string }>(cfg: Config,
     if (manual) return;
     h.onClosed({ code: ev.code, reason: ev.reason, revoked: revoked || ev.code === 4403 });
   };
-  return () => { manual = true; ws.close(); };
+  return () => { manual = true; ws.onmessage = null; ws.onclose = null; ws.close(); };
 }
 
 export type OrdersMsg =

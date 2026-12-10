@@ -40,21 +40,27 @@ export class OrderStore {
 
   /** Apply an authoritative order (watch update, snapshot item, POST response). */
   applyOrder(o: Order, nowMs: number = Date.now()): void {
+    if (this.put(o, nowMs)) this.emit();
+  }
+
+  private put(o: Order, nowMs: number): boolean {
     const key = o.command_id.toLowerCase();
     const prev = this.views.get(key);
     // A POST response can arrive after a newer watch update: never go back in history.
-    if (prev?.order && prev.order.history.length > o.history.length) return;
+    if (prev?.order && prev.order.history.length > o.history.length) return false;
     const first = o.history[0];
     const ts = prev?.localTs ?? (first?.ts_gateway ?? first?.ts_event ?? nowMs * 1e6) / 1e6;
     this.views.set(key, {
       command_id: o.command_id, account: o.account, side: o.side, price: o.price, quantity: o.quantity,
-      order: o, localTs: ts,
+      order: o, localTs: ts, localLate: prev?.local === 'unknown' || prev?.localLate === true,
     });
-    this.emit();
+    return true;
   }
 
   applySnapshot(orders: Order[]): void {
-    for (const k of [...this.views.keys()]) if (this.views.get(k)!.order) this.views.delete(k);
-    for (const o of orders) this.applyOrder(o);
+    const keep = new Set(orders.map((o) => o.command_id.toLowerCase()));
+    for (const k of [...this.views.keys()]) if (this.views.get(k)!.order && !keep.has(k)) this.views.delete(k);
+    for (const o of orders) this.put(o, Date.now());
+    this.emit();
   }
 }

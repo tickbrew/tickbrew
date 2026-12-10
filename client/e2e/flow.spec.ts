@@ -124,6 +124,40 @@ test('revoking the grant shows that access was revoked', async ({ page, request 
   await shot(page, 'a-revoked');
 });
 
+test('switching account while a submit is in flight does not leak the order into the new account', async ({ page, request }) => {
+  await reset(request, 'manual', { postDelayMs: 1500 });
+  // bob lets alice read SIM-002, so alice can switch to it
+  const g = await request.post('/v0/ns/accounts/SIM-002', { headers: { Authorization: 'Bearer dev-bob' }, data: { op: 'grant', user: 'alice', rights: ['read'] } });
+  expect(g.ok()).toBeTruthy();
+  await open(page);
+  await placeBuy(page);
+  await expect(rows(page).first()).toHaveAttribute('data-state', 'sending');
+  await page.selectOption('#account', 'SIM-002');
+  await expect(rows(page)).toHaveCount(0);
+  await page.waitForTimeout(2500); // the SIM-001 response and its later updates arrive now
+  await expect(rows(page)).toHaveCount(0);
+  expect((await tb(page)).lines).toHaveLength(0);
+  await page.selectOption('#account', 'SIM-001'); // the order exists on SIM-001, delivered by its watch
+  await expect(rows(page)).toHaveCount(1);
+  await expect(rows(page).first()).toHaveAttribute('data-state', 'forwarded');
+});
+
+test('a slow connect for the previous user cannot overwrite the newly selected user', async ({ page, request }) => {
+  await reset(request, 'manual');
+  await page.route('**/v0/ns/accounts', async (route) => {
+    if (route.request().headers()['authorization'] === 'Bearer dev-alice') await new Promise((r) => setTimeout(r, 1500));
+    await route.continue();
+  });
+  await page.goto('/');
+  await page.selectOption('#user', 'dev-bob'); // while alice's account list is still in flight
+  await expect(page.locator('#account')).toHaveValue('SIM-002');
+  await page.waitForTimeout(2000); // alice's stale answer arrives
+  await expect(page.locator('#account')).toHaveValue('SIM-002');
+  await expect(page.locator('#account option')).toHaveCount(1);
+  await expect(page.getByTestId('conn')).toHaveText('connected');
+  await expect(page.locator('#banner')).toBeHidden();
+});
+
 test('measure: bundle size and Chromium memory during the run', async ({ page, request, browser }) => {
   await reset(request, 'fill', { stepDelayMs: 200 });
   await open(page);

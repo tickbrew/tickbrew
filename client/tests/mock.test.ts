@@ -1,0 +1,61 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { WebSocket } from 'ws';
+import { MockGateway } from '../mock/gateway.ts';
+
+let g: MockGateway; let base: string;
+beforeAll(async () => { g = new MockGateway({ stepDelayMs: 20 }); base = `http://127.0.0.1:${await g.listen()}`; });
+afterAll(async () => { await g.close(); });
+
+const ID = '11111111-2222-4333-8444-555555555555';
+const body = (o: object = {}) => ({ op: 'submit', command_id: ID, symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price: '99.75', ...o });
+const post = (acct: string, token: string, b: object) => fetch(`${base}/v0/ns/accounts/${acct}/orders`, { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: JSON.stringify(b) });
+const reset = async (scenario = 'manual') => { await fetch(`${base}/__mock/reset`, { method: 'POST' }); await fetch(`${base}/__mock/scenario`, { method: 'POST', body: JSON.stringify({ name: scenario }) }); };
+
+describe('mock Gateway follows the contract', () => {
+  it('rejects bad types and values with 400 invalid', async () => {
+    await reset();
+    for (const bad of [{ price: 99.75 }, { quantity: 1 }, { side: 'hold' }, { symbol: 'XYZ' }, { order_type: 'market' }, { price: 'abc' }, { command_id: 'nope' }]) {
+      const r = await post('SIM-001', 'dev-alice', body(bad));
+      expect(r.status, JSON.stringify(bad)).toBe(400);
+      expect((await r.json()).error.code).toBe('invalid');
+    }
+    expect(g.submitLog.length).toBeGreaterThan(0);
+    expect(await (await fetch(`${base}/__mock/orders`)).json()).toEqual({ orders: [] });
+  });
+  it('same account and command_id returns the existing order with 200 (case-insensitive)', async () => {
+    await reset();
+    const a = await post('SIM-001', 'dev-alice', body());
+    expect(a.status).toBe(202);
+    const b = await post('SIM-001', 'dev-alice', body({ command_id: ID.toUpperCase() }));
+    expect(b.status).toBe(200);
+    expect((await b.json()).order.command_id).toBe(ID);
+    expect((await (await fetch(`${base}/__mock/orders`)).json()).orders).toHaveLength(1);
+  });
+  it('a command_id used on another account is 409 conflict, leaks nothing and is not forwarded', async () => {
+    await reset();
+    await post('SIM-001', 'dev-alice', body());
+    const r = await post('SIM-002', 'dev-bob', body({ price: '50.00' }));
+    expect(r.status).toBe(409);
+    const j = await r.json();
+    expect(j.error.code).toBe('conflict');
+    expect(JSON.stringify(j)).not.toMatch(/SIM-001|99\.75|alice/);
+    expect((await (await fetch(`${base}/__mock/orders`)).json()).orders).toHaveLength(1);
+  });
+  it('broadcasts forwarded to watchers, and sets client_order_id only at received', async () => {
+    await reset();
+    const ws = new WebSocket(`${base.replace('http', 'ws')}/v0/ns/accounts/SIM-001/orders`, ['tickbrew.v0', 'bearer.dev-alice']);
+    const msgs: Array<{ type: string; order?: { state: string; client_order_id: string | null } }> = [];
+    ws.on('message', (d) => msgs.push(JSON.parse(String(d))));
+    await new Promise((r) => ws.once('open', r));
+    await post('SIM-001', 'dev-alice', body());
+    await new Promise((r) => setTimeout(r, 100));
+    const fwd = msgs.find((m) => m.type === 'order_update');
+    expect(fwd?.order).toMatchObject({ state: 'forwarded', client_order_id: null });
+    await fetch(`${base}/__mock/advance`, { method: 'POST', body: JSON.stringify({ state: 'received' }) });
+    await new Promise((r) => setTimeout(r, 100));
+    const rec = msgs.filter((m) => m.type === 'order_update').pop();
+    expect(rec?.order?.state).toBe('received');
+    expect(rec?.order?.client_order_id).toMatch(/^O-/);
+    ws.close();
+  });
+});

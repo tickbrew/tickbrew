@@ -6,8 +6,18 @@ export type Side = 'buy' | 'sell';
 
 export interface SubmitIntent { commandId: string; account: string; side: Side; price: string }
 
+/** RFC 4122 v4 UUID. `crypto.randomUUID` exists only in secure contexts; plain-HTTP remote clients (S7) need the fallback. */
+export function uuidV4(c: Pick<Crypto, 'getRandomValues'> & { randomUUID?: () => string } = crypto): string {
+  if (typeof c.randomUUID === 'function') return c.randomUUID();
+  const b = c.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 export function newCommandId(): string {
-  return crypto.randomUUID();
+  return uuidV4();
 }
 
 /** A context-menu session opened by one right-click. It can be chosen at most once; later choices are ignored. */

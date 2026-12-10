@@ -50,7 +50,7 @@ export function displayFor(view: OrderView): Display {
     return { label: 'Sending', tone: 'faint', line: 'dashed-faint', showLine: true, showMarker: false,
       reason: null, late: false, tsNs: view.localTs * 1e6 };
   }
-  const late = o.late === true;
+  const late = o.late === true || view.localLate === true;
   const tsNs = lastTs(view);
   switch (o.state) {
     case 'forwarded':
