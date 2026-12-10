@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / web client
+node_modules/
+/client/dist/
+
+# Local runtime state and secrets
+.env
+.env.*
+*.local.json
+/.tickbrew/
+
+# Editors and OS
+.DS_Store
+*.swp
