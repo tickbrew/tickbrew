@@ -1,11 +1,12 @@
 //! Order tracking. The Gateway records what it forwarded and what the engine reported; every state other than
-//! `forwarded`, `refused` and `unknown` comes from an engine message. Nothing is ever resent.
+//! `forwarded`, `refused`, `superseded` and `unknown` comes from an engine message. Nothing is ever resent.
+//! A cancel or modify is a `<command>` of its order (`docs/gateway-api-v1.md`) with a state of its own.
 
 use std::{collections::HashMap, sync::Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, OrderStatus};
+use tickbrew_proto::{EngineMessage, OrderEventKind, OrderStatus};
 
 use crate::module::Hub;
 
@@ -79,6 +80,75 @@ pub struct Fill {
     pub ts_event: u64,
 }
 
+/// What a command asks of its order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOp {
+    Cancel,
+    Modify,
+}
+
+impl CommandOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Modify => "modify",
+        }
+    }
+}
+
+/// State of a cancel or modify (`docs/gateway-api-v1.md` § `<command>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandState {
+    Forwarded,
+    Received,
+    Pending,
+    Applied,
+    Rejected,
+    Refused,
+    Superseded,
+    Unknown,
+}
+
+impl CommandState {
+    /// Still waiting for an authoritative answer, and not given up on.
+    fn is_open(self) -> bool {
+        matches!(self, Self::Forwarded | Self::Received | Self::Pending)
+    }
+}
+
+/// The values a modify asks for; absent ones are `null`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Requested {
+    pub quantity: Option<String>,
+    pub price: Option<String>,
+    pub trigger_price: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandHistoryEntry {
+    pub state: CommandState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts_gateway: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ts_event: Option<u64>,
+}
+
+/// A cancel or modify of an order.
+#[derive(Debug, Clone, Serialize)]
+pub struct Command {
+    pub command_id: String,
+    pub op: CommandOp,
+    /// A modify's values; `null` for a cancel.
+    pub requested: Option<Requested>,
+    pub state: CommandState,
+    pub reason: Option<String>,
+    pub unknown_reason: Option<UnknownReason>,
+    pub late: bool,
+    pub history: Vec<CommandHistoryEntry>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
     pub state: State,
@@ -109,6 +179,8 @@ pub struct Order {
     pub reason: Option<String>,
     pub unknown_reason: Option<UnknownReason>,
     pub late: bool,
+    /// Every cancel and modify of the order, in the order they were sent.
+    pub commands: Vec<Command>,
     pub history: Vec<HistoryEntry>,
 }
 
@@ -135,17 +207,37 @@ pub fn now_ns() -> u64 {
 pub enum Submitted {
     /// Recorded as `forwarded`; the caller must now write it to the engine.
     New(Box<Order>),
-    /// The `command_id` (case-insensitive) was seen before; nothing is forwarded.
+    /// The `command_id` (case-insensitive) was seen before as this submit; nothing is forwarded.
     Duplicate(Box<Order>),
-    /// The `command_id` is already used on a different account; nothing is returned or forwarded.
+    /// The `command_id` is already used on a different account, or for a cancel or modify; nothing is returned
+    /// or forwarded.
     Conflict,
+    /// The engine link is down; nothing was recorded.
+    LinkDown,
+}
+
+/// Outcome of [`OrderBook::dispatch`].
+pub enum Dispatched {
+    /// Recorded as `forwarded`; the caller must now write it to the engine.
+    New(Box<Order>, Box<Command>),
+    /// The same `command_id` was already used for this operation on this order; nothing is forwarded.
+    Duplicate(Box<Order>, Box<Command>),
+    /// The `command_id` is already used for anything else; nothing is returned or forwarded.
+    Conflict,
+    /// The account has no such order.
+    NotFound,
+    /// The order's state forbids the command; the message says why. Nothing is forwarded.
+    Refused(String),
     /// The engine link is down; nothing was recorded.
     LinkDown,
 }
 
 struct Inner {
     orders: Vec<Order>,
+    /// Lower-case `command_id` of a submit -> its order.
     by_command: HashMap<String, usize>,
+    /// Lower-case `command_id` of a cancel or modify -> (its order, its place in the order's `commands`).
+    by_sub_command: HashMap<String, (usize, usize)>,
     link_up: bool,
 }
 
@@ -160,6 +252,10 @@ fn topic(account: &str) -> String {
 
 fn update_message(order: &Order) -> Value {
     json!({"type": "order_update", "order": order})
+}
+
+fn key(command_id: &str) -> String {
+    command_id.to_ascii_lowercase()
 }
 
 impl Inner {
@@ -196,6 +292,72 @@ impl Inner {
         });
         Some(order)
     }
+
+    /// Moves a command to a state the engine or the Gateway decided. A command settled by an authoritative
+    /// answer (`applied`, `rejected`, `refused`) or by supersession never moves again; `received` only follows
+    /// `forwarded` (it is not an answer: it never resolves `unknown` and never moves `pending` back); `unknown`
+    /// only follows `forwarded` or `received` (a command that is `pending` was sent to the venue, so the Gateway
+    /// has no reason to doubt it). An authoritative answer after `unknown` marks the command `late`. Returns
+    /// whether the command changed.
+    fn move_command(
+        &mut self,
+        at: (usize, usize),
+        state: CommandState,
+        reason: Option<String>,
+        unknown_reason: Option<UnknownReason>,
+        ts_event: Option<u64>,
+    ) -> bool {
+        let command = &mut self.orders[at.0].commands[at.1];
+        let allowed = match state {
+            CommandState::Received => command.state == CommandState::Forwarded,
+            CommandState::Unknown => matches!(
+                command.state,
+                CommandState::Forwarded | CommandState::Received
+            ),
+            CommandState::Pending => {
+                command.state.is_open() && command.state != CommandState::Pending
+                    || command.state == CommandState::Unknown
+            }
+            CommandState::Applied | CommandState::Rejected | CommandState::Refused => {
+                command.state.is_open() || command.state == CommandState::Unknown
+            }
+            CommandState::Superseded => command.state.is_open(),
+            CommandState::Forwarded => false,
+        };
+        if !allowed {
+            return false;
+        }
+        if command.state == CommandState::Unknown {
+            command.late = true;
+        }
+        command.state = state;
+        if reason.is_some() {
+            command.reason = reason;
+        }
+        if unknown_reason.is_some() {
+            command.unknown_reason = unknown_reason;
+        }
+        command.history.push(CommandHistoryEntry {
+            state,
+            ts_gateway: ts_event.is_none().then(now_ns),
+            ts_event,
+        });
+        true
+    }
+
+    /// An order that reached a terminal state: its commands still waiting for an answer had no effect the
+    /// Gateway can observe.
+    fn supersede_open_commands(&mut self, idx: usize, ts_event: Option<u64>) {
+        for c in 0..self.orders[idx].commands.len() {
+            if self.orders[idx].commands[c].state.is_open() {
+                self.move_command((idx, c), CommandState::Superseded, None, None, ts_event);
+            }
+        }
+    }
+
+    fn command_at(&self, command_id: &str) -> Option<(usize, usize)> {
+        self.by_sub_command.get(&key(command_id)).copied()
+    }
 }
 
 impl OrderBook {
@@ -204,6 +366,7 @@ impl OrderBook {
             inner: Mutex::new(Inner {
                 orders: Vec::new(),
                 by_command: HashMap::new(),
+                by_sub_command: HashMap::new(),
                 link_up: false,
             }),
             hub,
@@ -228,10 +391,13 @@ impl OrderBook {
     }
 
     /// Records a new order as `forwarded`, returns the existing one for a repeated `command_id` on the same
-    /// account, or reports a conflict when another account already used it.
+    /// account, or reports a conflict when another account, or a cancel or modify, already used it.
     pub fn submit(&self, new: NewOrder) -> Submitted {
         let mut inner = self.lock();
-        let key = new.command_id.to_ascii_lowercase();
+        let key = key(&new.command_id);
+        if inner.by_sub_command.contains_key(&key) {
+            return Submitted::Conflict;
+        }
         if let Some(&idx) = inner.by_command.get(&key) {
             // Idempotency is per account: a foreign order is never returned, only refused.
             return if inner.orders[idx].account == new.account {
@@ -261,6 +427,7 @@ impl OrderBook {
             reason: None,
             unknown_reason: None,
             late: false,
+            commands: Vec::new(),
             history: vec![HistoryEntry {
                 state: State::Forwarded,
                 ts_gateway: Some(now_ns()),
@@ -272,6 +439,102 @@ impl OrderBook {
         inner.orders.push(order.clone());
         self.publish(&order);
         Submitted::New(Box::new(order))
+    }
+
+    /// The order `account` submitted with `command_id` (case-insensitive).
+    pub fn order_of_account(&self, account: &str, command_id: &str) -> Option<Order> {
+        let inner = self.lock();
+        let idx = *inner.by_command.get(&key(command_id))?;
+        (inner.orders[idx].account == account).then(|| inner.orders[idx].clone())
+    }
+
+    /// Records a cancel or modify of the order `account` submitted with `order_command_id`, subject to the
+    /// rules of `docs/gateway-api-v1.md` (§ Command ids and § `/accounts/<id>/orders/<order command_id>`):
+    /// a repeat of the same operation on the same order is returned; any other use of the `command_id` is a
+    /// conflict; a terminal order, a modify of an `unknown` order and a second command of the same operation
+    /// still `forwarded` or `received` are refused. Everything is decided under one lock, so two racing
+    /// commands cannot both be forwarded.
+    pub fn dispatch(
+        &self,
+        account: &str,
+        order_command_id: &str,
+        op: CommandOp,
+        command_id: &str,
+        requested: Option<Requested>,
+    ) -> Dispatched {
+        let mut inner = self.lock();
+        let Some(&idx) = inner.by_command.get(&key(order_command_id)) else {
+            return Dispatched::NotFound;
+        };
+        if inner.orders[idx].account != account {
+            return Dispatched::NotFound;
+        }
+        let id_key = key(command_id);
+        if inner.by_command.contains_key(&id_key) {
+            return Dispatched::Conflict;
+        }
+        if let Some((o, c)) = inner.by_sub_command.get(&id_key).copied() {
+            // Idempotent only for the same operation on the same order of this account.
+            return if o == idx && inner.orders[o].commands[c].op == op {
+                Dispatched::Duplicate(
+                    Box::new(inner.orders[o].clone()),
+                    Box::new(inner.orders[o].commands[c].clone()),
+                )
+            } else {
+                Dispatched::Conflict
+            };
+        }
+        let order = &inner.orders[idx];
+        if order.state.is_terminal() {
+            return Dispatched::Refused(format!(
+                "the order is {}: it cannot be {}",
+                serde_json::to_value(order.state)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                if op == CommandOp::Cancel {
+                    "canceled"
+                } else {
+                    "modified"
+                }
+            ));
+        }
+        if op == CommandOp::Modify && order.state == State::Unknown {
+            return Dispatched::Refused(
+                "the order is unknown: it cannot be modified until its state is established".into(),
+            );
+        }
+        if order.commands.iter().any(|c| {
+            c.op == op && matches!(c.state, CommandState::Forwarded | CommandState::Received)
+        }) {
+            return Dispatched::Refused(format!(
+                "a {} of this order is already in flight",
+                op.as_str()
+            ));
+        }
+        if !inner.link_up {
+            return Dispatched::LinkDown;
+        }
+        let command = Command {
+            command_id: command_id.to_owned(),
+            op,
+            requested,
+            state: CommandState::Forwarded,
+            reason: None,
+            unknown_reason: None,
+            late: false,
+            history: vec![CommandHistoryEntry {
+                state: CommandState::Forwarded,
+                ts_gateway: Some(now_ns()),
+                ts_event: None,
+            }],
+        };
+        let c = inner.orders[idx].commands.len();
+        inner.orders[idx].commands.push(command.clone());
+        inner.by_sub_command.insert(id_key, (idx, c));
+        let order = inner.orders[idx].clone();
+        self.publish(&order);
+        Dispatched::New(Box::new(order), Box::new(command))
     }
 
     /// Orders of `account` in submission order.
@@ -306,7 +569,7 @@ impl OrderBook {
     /// The engine did not answer a forwarded order in time.
     pub fn deadline_expired(&self, command_id: &str) {
         let mut inner = self.lock();
-        let Some(&idx) = inner.by_command.get(&command_id.to_ascii_lowercase()) else {
+        let Some(&idx) = inner.by_command.get(&key(command_id)) else {
             return;
         };
         // `received` is not an order state: only submitted/denied/rejected/refused satisfy the deadline.
@@ -318,43 +581,82 @@ impl OrderBook {
         }
     }
 
-    /// The engine connection closed: every order that is not terminal becomes unknown.
+    /// The engine did not answer a forwarded cancel or modify in time: the command is `unknown`; the order
+    /// keeps the last state the engine reported.
+    pub fn command_deadline_expired(&self, command_id: &str) {
+        let mut inner = self.lock();
+        let Some(at) = inner.command_at(command_id) else {
+            return;
+        };
+        if inner.move_command(
+            at,
+            CommandState::Unknown,
+            None,
+            Some(UnknownReason::DeadlineExpired),
+            None,
+        ) {
+            let order = inner.orders[at.0].clone();
+            self.publish(&order);
+        }
+    }
+
+    /// The engine connection closed: every order that is not terminal becomes unknown, and so does every
+    /// command still waiting for an answer.
     pub fn link_lost(&self) {
         let mut inner = self.lock();
         inner.link_up = false;
         for idx in 0..inner.orders.len() {
-            if let Some(order) = inner.mark_unknown(idx, UnknownReason::EngineLinkLost) {
-                let order = order.clone();
+            let mut changed = inner
+                .mark_unknown(idx, UnknownReason::EngineLinkLost)
+                .is_some();
+            for c in 0..inner.orders[idx].commands.len() {
+                if inner.orders[idx].commands[c].state.is_open() {
+                    changed |= inner.move_command(
+                        (idx, c),
+                        CommandState::Unknown,
+                        None,
+                        Some(UnknownReason::EngineLinkLost),
+                        None,
+                    );
+                }
+            }
+            if changed {
+                let order = inner.orders[idx].clone();
                 self.publish(&order);
             }
         }
     }
 
-    /// Maps an engine message about an order (`command_received`, `order_event`, `error`).
+    /// Maps an engine message about an order or one of its commands (`command_received`, `order_event`,
+    /// `error`).
     pub fn apply_engine(&self, msg: &EngineMessage) {
         let mut inner = self.lock();
-        let lookup =
-            |inner: &Inner, id: &str| inner.by_command.get(&id.to_ascii_lowercase()).copied();
         let changed = match msg {
             EngineMessage::CommandReceived {
                 command_id,
                 client_order_id,
                 ..
             } => {
-                let Some(idx) = lookup(&inner, command_id) else {
-                    return;
-                };
-                inner.orders[idx].client_order_id = Some(client_order_id.clone());
-                // Not an order state: it never resolves `unknown` and never moves a later state backwards.
-                if inner.orders[idx].state == State::Forwarded {
-                    inner.resolve(idx, State::Received, None).cloned()
+                if let Some(&idx) = inner.by_command.get(&key(command_id)) {
+                    inner.orders[idx].client_order_id = Some(client_order_id.clone());
+                    // Not an order state: it never resolves `unknown` and never moves a later state backwards.
+                    if inner.orders[idx].state == State::Forwarded {
+                        inner.resolve(idx, State::Received, None).cloned()
+                    } else {
+                        Some(inner.orders[idx].clone())
+                    }
+                } else if let Some(at) = inner.command_at(command_id) {
+                    inner.move_command(at, CommandState::Received, None, None, None);
+                    Some(inner.orders[at.0].clone())
                 } else {
-                    Some(inner.orders[idx].clone())
+                    return;
                 }
             }
             EngineMessage::OrderEvent {
+                event,
                 status,
                 command_id,
+                cause_command_id,
                 client_order_id,
                 venue_order_id,
                 last_px,
@@ -363,17 +665,21 @@ impl OrderBook {
                 position_id,
                 filled_qty,
                 avg_px,
+                quantity,
+                price,
+                trigger_price,
                 reason,
                 ts_event,
                 ..
             } => {
-                let Some(idx) = lookup(&inner, command_id) else {
+                let Some(&idx) = inner.by_command.get(&key(command_id)) else {
                     return;
                 };
                 let state = State::from(*status);
-                let Some(order) = inner.resolve(idx, state, Some(*ts_event)) else {
+                if inner.resolve(idx, state, Some(*ts_event)).is_none() {
                     return;
-                };
+                }
+                let order = &mut inner.orders[idx];
                 order.client_order_id = Some(client_order_id.clone());
                 if venue_order_id.is_some() {
                     order.venue_order_id = venue_order_id.clone();
@@ -393,28 +699,88 @@ impl OrderBook {
                 if avg_px.is_some() {
                     order.avg_px = avg_px.clone();
                 }
-                if reason.is_some() {
+                // A refused cancel or modify is the command's reason, never the order's.
+                let command_refusal = matches!(
+                    event,
+                    OrderEventKind::ModifyRejected | OrderEventKind::CancelRejected
+                );
+                if reason.is_some() && !command_refusal {
                     order.reason = reason.clone();
                 }
-                Some(order.clone())
+                if *event == OrderEventKind::Updated {
+                    if let Some(quantity) = quantity {
+                        order.quantity = quantity.clone();
+                    }
+                    if price.is_some() {
+                        order.price = price.clone();
+                    }
+                    if trigger_price.is_some() {
+                        order.trigger_price = trigger_price.clone();
+                    }
+                }
+                if let Some(at) = cause_command_id
+                    .as_deref()
+                    .and_then(|cause| inner.command_at(cause))
+                {
+                    let (to, why) = match event {
+                        OrderEventKind::PendingCancel | OrderEventKind::PendingUpdate => {
+                            (CommandState::Pending, None)
+                        }
+                        OrderEventKind::Canceled | OrderEventKind::Updated => {
+                            (CommandState::Applied, None)
+                        }
+                        OrderEventKind::CancelRejected | OrderEventKind::ModifyRejected => {
+                            (CommandState::Rejected, reason.clone())
+                        }
+                        _ => (CommandState::Pending, None),
+                    };
+                    if !matches!(
+                        event,
+                        OrderEventKind::PendingCancel
+                            | OrderEventKind::PendingUpdate
+                            | OrderEventKind::Canceled
+                            | OrderEventKind::Updated
+                            | OrderEventKind::CancelRejected
+                            | OrderEventKind::ModifyRejected
+                    ) {
+                        // An event that answers no command (a fill, say) never moves one.
+                    } else {
+                        inner.move_command(at, to, why, None, Some(*ts_event));
+                    }
+                }
+                if inner.orders[idx].state.is_terminal() {
+                    inner.supersede_open_commands(idx, Some(*ts_event));
+                }
+                Some(inner.orders[idx].clone())
             }
             EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
                 message,
             } => {
-                let Some(idx) = lookup(&inner, command_id) else {
-                    return;
-                };
-                let Some(order) = inner.resolve(idx, State::Refused, None) else {
-                    return;
-                };
                 let code = serde_json::to_value(code)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
-                order.reason = Some(format!("{code}: {message}"));
-                Some(order.clone())
+                if let Some(&idx) = inner.by_command.get(&key(command_id)) {
+                    let Some(order) = inner.resolve(idx, State::Refused, None) else {
+                        return;
+                    };
+                    order.reason = Some(format!("{code}: {message}"));
+                    Some(order.clone())
+                } else if let Some(at) = inner.command_at(command_id) {
+                    // The command never reached NautilusTrader; the order is exactly as it was.
+                    inner.move_command(
+                        at,
+                        CommandState::Refused,
+                        Some(format!("{code}: {message}")),
+                        None,
+                        None,
+                    );
+                    Some(inner.orders[at.0].clone())
+                } else {
+                    return;
+                }
             }
             _ => None,
         };
@@ -459,9 +825,246 @@ mod tests {
             leaves_qty: None,
             avg_px: None,
             reason: None,
+            cause_command_id: None,
+            quantity: None,
+            price: None,
+            trigger_price: None,
             ts_event: 5,
             ts_init: 5,
         }
+    }
+
+    fn cause(
+        kind: OrderEventKind,
+        status: OrderStatus,
+        cause: &str,
+        reason: Option<&str>,
+    ) -> EngineMessage {
+        let EngineMessage::OrderEvent {
+            event,
+            status: st,
+            command_id,
+            account,
+            symbol,
+            client_order_id,
+            ..
+        } = event(kind, status, "aa")
+        else {
+            unreachable!()
+        };
+        EngineMessage::OrderEvent {
+            event,
+            status: st,
+            command_id,
+            account,
+            symbol,
+            client_order_id,
+            venue_order_id: None,
+            last_px: None,
+            last_qty: None,
+            trade_id: None,
+            position_id: None,
+            filled_qty: None,
+            leaves_qty: None,
+            avg_px: None,
+            reason: reason.map(str::to_owned),
+            cause_command_id: Some(cause.into()),
+            quantity: (kind == OrderEventKind::Updated).then(|| "5".into()),
+            price: (kind == OrderEventKind::Updated).then(|| "99.50".into()),
+            trigger_price: None,
+            ts_event: 9,
+            ts_init: 9,
+        }
+    }
+
+    fn working(book: &OrderBook) {
+        book.set_link_up();
+        assert!(matches!(book.submit(new_order("aa")), Submitted::New(_)));
+        book.apply_engine(&event(
+            OrderEventKind::Accepted,
+            OrderStatus::Accepted,
+            "aa",
+        ));
+    }
+
+    fn cancel(book: &OrderBook, id: &str) -> Dispatched {
+        book.dispatch("SIM-001", "AA", CommandOp::Cancel, id, None)
+    }
+
+    fn modify(book: &OrderBook, id: &str) -> Dispatched {
+        let requested = Requested {
+            quantity: Some("5".into()),
+            price: Some("99.50".into()),
+            trigger_price: None,
+        };
+        book.dispatch("SIM-001", "aa", CommandOp::Modify, id, Some(requested))
+    }
+
+    fn the_command(book: &OrderBook, i: usize) -> Command {
+        book.orders_of("SIM-001")[0].commands[i].clone()
+    }
+
+    #[test]
+    fn a_cancel_is_forwarded_then_applied_by_the_canceled_event() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        assert!(matches!(cancel(&book, "C1"), Dispatched::Duplicate(..)));
+        assert_eq!(the_command(&book, 0).state, CommandState::Forwarded);
+        book.apply_engine(&EngineMessage::CommandReceived {
+            command_id: "c1".into(),
+            client_order_id: "O-1".into(),
+            duplicate: false,
+        });
+        assert_eq!(the_command(&book, 0).state, CommandState::Received);
+        book.apply_engine(&cause(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            "c1",
+            None,
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Canceled);
+        let states: Vec<_> = o.commands[0].history.iter().map(|h| h.state).collect();
+        assert_eq!(
+            states,
+            [
+                CommandState::Forwarded,
+                CommandState::Received,
+                CommandState::Applied
+            ]
+        );
+        assert!(!o.commands[0].late);
+        // A terminal order refuses everything, a repeat of the same command still answers.
+        assert!(matches!(cancel(&book, "c2"), Dispatched::Refused(_)));
+        assert!(matches!(modify(&book, "m1"), Dispatched::Refused(_)));
+        assert!(matches!(cancel(&book, "c1"), Dispatched::Duplicate(..)));
+    }
+
+    #[test]
+    fn command_ids_are_unique_across_submit_cancel_and_modify() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        assert!(matches!(modify(&book, "c1"), Dispatched::Conflict));
+        assert!(matches!(cancel(&book, "AA"), Dispatched::Conflict));
+        assert!(matches!(book.submit(new_order("c1")), Submitted::Conflict));
+        let other = book.dispatch("SIM-002", "aa", CommandOp::Cancel, "c9", None);
+        assert!(matches!(other, Dispatched::NotFound));
+        assert_eq!(book.orders_of("SIM-001")[0].commands.len(), 1);
+    }
+
+    #[test]
+    fn a_second_command_of_the_same_op_waits_until_the_first_is_answered() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(modify(&book, "m1"), Dispatched::New(..)));
+        assert!(matches!(modify(&book, "m2"), Dispatched::Refused(_)));
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.apply_engine(&cause(
+            OrderEventKind::Updated,
+            OrderStatus::Accepted,
+            "m1",
+            None,
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.commands[0].state, CommandState::Applied);
+        assert_eq!(
+            (o.quantity.as_str(), o.price.as_deref()),
+            ("5", Some("99.50"))
+        );
+        assert!(matches!(modify(&book, "m2"), Dispatched::New(..)));
+    }
+
+    #[test]
+    fn a_rejected_modify_keeps_the_order_state_and_its_reason_out_of_the_order() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(modify(&book, "m1"), Dispatched::New(..)));
+        book.apply_engine(&cause(
+            OrderEventKind::ModifyRejected,
+            OrderStatus::Accepted,
+            "m1",
+            Some("in the market"),
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Accepted);
+        assert_eq!(o.reason, None);
+        assert_eq!(o.commands[0].state, CommandState::Rejected);
+        assert_eq!(o.commands[0].reason.as_deref(), Some("in the market"));
+    }
+
+    #[test]
+    fn an_engine_error_refuses_the_command_and_leaves_the_order() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.apply_engine(&EngineMessage::Error {
+            command_id: Some("c1".into()),
+            code: tickbrew_proto::ErrorCode::InvalidState,
+            message: "closed".into(),
+        });
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Accepted);
+        assert_eq!(o.commands[0].state, CommandState::Refused);
+        assert!(o.commands[0].reason.as_deref().unwrap().contains("closed"));
+    }
+
+    #[test]
+    fn deadline_and_link_loss_make_a_command_unknown_and_the_order_keeps_its_state() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.command_deadline_expired("C1");
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Accepted);
+        assert_eq!(o.commands[0].state, CommandState::Unknown);
+        assert_eq!(
+            o.commands[0].unknown_reason,
+            Some(UnknownReason::DeadlineExpired)
+        );
+        // A cancel of an order that is not unknown but has an unknown cancel may be sent again; modify too.
+        assert!(matches!(modify(&book, "m1"), Dispatched::New(..)));
+        book.link_lost();
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Unknown);
+        assert_eq!(o.commands[1].state, CommandState::Unknown);
+        assert_eq!(
+            o.commands[1].unknown_reason,
+            Some(UnknownReason::EngineLinkLost)
+        );
+        // Late authoritative answer: the command takes it and is marked late.
+        book.apply_engine(&cause(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            "c1",
+            None,
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.commands[0].state, CommandState::Applied);
+        assert!(o.commands[0].late);
+        assert_eq!(o.state, State::Canceled);
+    }
+
+    #[test]
+    fn a_cancel_of_an_unknown_order_is_forwarded_and_a_modify_is_refused() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        book.link_lost();
+        book.set_link_up();
+        assert!(matches!(modify(&book, "m1"), Dispatched::Refused(_)));
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+    }
+
+    #[test]
+    fn an_order_that_ends_for_another_cause_supersedes_its_open_commands() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "aa"));
+        let c = the_command(&book, 0);
+        assert_eq!(c.state, CommandState::Superseded);
+        assert_eq!(c.history.last().unwrap().state, CommandState::Superseded);
     }
 
     #[test]
@@ -540,6 +1143,10 @@ mod tests {
                 leaves_qty: Some(leaves.into()),
                 avg_px: Some("99.75".into()),
                 reason: None,
+                cause_command_id: None,
+                quantity: None,
+                price: None,
+                trigger_price: None,
                 ts_event: ts,
                 ts_init: ts,
             }

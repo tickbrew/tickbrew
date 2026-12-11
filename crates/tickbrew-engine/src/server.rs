@@ -24,7 +24,10 @@ use tokio::{
 
 use crate::{
     args::Fault,
-    node::{self, AccountDef, Commands, NAUTILUS_VERSION, NodeCommand, SubmitSpec},
+    node::{
+        self, AccountDef, CancelSpec, CommandEntry, CommandKind, Commands, ModifySpec,
+        NAUTILUS_VERSION, NodeCommand, OrderRecord, SubmitSpec,
+    },
 };
 
 /// State shared by every connection for the lifetime of the process.
@@ -32,7 +35,7 @@ pub struct Shared {
     config: EngineConfig,
     accounts: Vec<AccountDef>,
     node: mpsc::UnboundedSender<NodeCommand>,
-    /// Lower-case `command_id` -> `client_order_id` (idempotency for the process lifetime).
+    /// Idempotency table and order records (for the process lifetime).
     commands: Commands,
     sequence: AtomicU64,
     command_log: Option<Mutex<std::fs::File>>,
@@ -90,6 +93,10 @@ impl Shared {
             let _ = writeln!(file, "{}", line.trim_end());
             let _ = file.flush();
         }
+    }
+
+    fn registry(&self) -> std::sync::MutexGuard<'_, node::Registry> {
+        self.commands.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn next_client_order_id(&self) -> String {
@@ -365,8 +372,12 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 }
             }
             Ok(GatewayMessage::Ping { nonce }) => send(&EngineMessage::Pong { nonce }),
-            Ok(msg @ GatewayMessage::SubmitOrder { .. }) => {
-                if !handle_submit(shared, &line, msg, &send) {
+            Ok(
+                msg @ (GatewayMessage::SubmitOrder { .. }
+                | GatewayMessage::CancelOrder { .. }
+                | GatewayMessage::ModifyOrder { .. }),
+            ) => {
+                if !handle_command(shared, &line, msg, &send) {
                     return; // fault: the process is exiting, no further answers
                 }
             }
@@ -403,16 +414,9 @@ fn handle_submit(
     else {
         return true;
     };
-    if shared.fault == Some(Fault::ExitAfterReceive) {
-        // Only the first command is logged; after the fault fired nothing is accepted.
-        if shared.fault_fired.swap(true, Ordering::SeqCst) {
-            return false;
-        }
-        shared.log_command(raw);
-        let _ = shared.exit.send(70);
+    if !admit(shared, raw) {
         return false;
     }
-    shared.log_command(raw);
     let error = |code, message: String| {
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
@@ -480,22 +484,47 @@ fn handle_submit(
 
     let key = node::command_key(&command_id);
     let client_order_id = {
-        let mut commands = shared.commands.lock().unwrap();
-        if let Some(existing) = commands.get(&key) {
-            send(&EngineMessage::CommandReceived {
-                command_id: command_id.clone(),
-                client_order_id: existing.clone(),
-                duplicate: true,
-            });
+        let mut registry = shared.registry();
+        if let Some(existing) = registry.commands.get(&key) {
+            // The same `command_id` for the same submit is a duplicate; for anything else it is a mistake.
+            if existing.kind == CommandKind::Submit {
+                send(&EngineMessage::CommandReceived {
+                    command_id: command_id.clone(),
+                    client_order_id: existing.client_order_id.clone(),
+                    duplicate: true,
+                });
+            } else {
+                error(
+                    ErrorCode::InvalidValue,
+                    "command_id is already used by another command".into(),
+                );
+            }
             return true;
         }
         let client_order_id = shared.next_client_order_id();
-        commands.insert(key.clone(), client_order_id.clone());
+        registry.commands.insert(
+            key.clone(),
+            CommandEntry {
+                kind: CommandKind::Submit,
+                client_order_id: client_order_id.clone(),
+            },
+        );
+        registry.orders.insert(
+            client_order_id.clone(),
+            OrderRecord {
+                account: account_def.name.clone(),
+                symbol: symbol.clone(),
+                order_type,
+                closed: false,
+                cancel: None,
+                modify: None,
+            },
+        );
         client_order_id
     };
     let spec = SubmitSpec {
         command_id: command_id.clone(),
-        client_order_id,
+        client_order_id: client_order_id.clone(),
         account: account_def,
         symbol,
         side,
@@ -506,7 +535,374 @@ fn handle_submit(
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Submit(spec)).is_err() {
-        shared.commands.lock().unwrap().remove(&key);
+        let mut registry = shared.registry();
+        registry.commands.remove(&key);
+        registry.orders.remove(&client_order_id);
+        drop(registry);
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
+    true
+}
+
+/// Logs a command before dispatch. `false` when the fault switch fired: only the first command is logged, the
+/// process is about to exit and nothing is answered or accepted any more.
+fn admit(shared: &Arc<Shared>, raw: &str) -> bool {
+    if shared.fault == Some(Fault::ExitAfterReceive) {
+        if shared.fault_fired.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        shared.log_command(raw);
+        let _ = shared.exit.send(70);
+        return false;
+    }
+    shared.log_command(raw);
+    true
+}
+
+/// Handles a decoded order command. Returns `false` when the fault switch fired.
+fn handle_command(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    match msg {
+        GatewayMessage::SubmitOrder { .. } => handle_submit(shared, raw, msg, send),
+        GatewayMessage::CancelOrder { .. } => handle_cancel(shared, raw, msg, send),
+        GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
+        GatewayMessage::Ping { .. } => true,
+    }
+}
+
+/// A price of a modify rewritten to the instrument's precision, as NautilusTrader sees it.
+fn modify_price(
+    instrument: &tickbrew_proto::config::InstrumentConfig,
+    value: &Option<String>,
+) -> Result<Option<nautilus_model::types::Price>, ()> {
+    value
+        .as_deref()
+        .map(|p| {
+            instrument
+                .normalize_price(p)
+                .ok_or(())
+                .and_then(|p| node::parse_price(&p).map_err(|_| ()))
+        })
+        .transpose()
+}
+
+/// Answers an idempotent repeat of a cancel or modify, or refuses a `command_id` used for something else.
+/// Returns `true` when `key` was already used (and answered).
+fn answer_repeat(
+    registry: &node::Registry,
+    key: &str,
+    kind: CommandKind,
+    client_order_id: &str,
+    command_id: &str,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let Some(existing) = registry.commands.get(key) else {
+        return false;
+    };
+    if existing.kind == kind && existing.client_order_id == client_order_id {
+        send(&EngineMessage::CommandReceived {
+            command_id: command_id.to_owned(),
+            client_order_id: client_order_id.to_owned(),
+            duplicate: true,
+        });
+    } else {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.to_owned()),
+            code: ErrorCode::InvalidValue,
+            message: "command_id is already used by another command or order".into(),
+        });
+    }
+    true
+}
+
+/// Reserves `command_id` as the order's command in flight, or answers why it cannot be: a closed order or a
+/// command of the same kind already in flight is `invalid_state`. Atomic with the idempotency check.
+#[allow(clippy::too_many_arguments)]
+fn reserve(
+    registry: &mut node::Registry,
+    key: &str,
+    kind: CommandKind,
+    client_order_id: &str,
+    command_id: &str,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let state_error = |message: String| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.to_owned()),
+            code: ErrorCode::InvalidState,
+            message,
+        });
+    };
+    let Some(record) = registry.orders.get_mut(client_order_id) else {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.to_owned()),
+            code: ErrorCode::UnknownOrder,
+            message: format!("order {client_order_id} is not known"),
+        });
+        return false;
+    };
+    if record.closed {
+        state_error(format!("order {client_order_id} is closed"));
+        return false;
+    }
+    let (slot, name) = match kind {
+        CommandKind::Cancel => (&mut record.cancel, "cancel"),
+        _ => (&mut record.modify, "modify"),
+    };
+    if slot.is_some() {
+        state_error(format!(
+            "a {name} of order {client_order_id} is already in flight"
+        ));
+        return false;
+    }
+    *slot = Some(command_id.to_owned());
+    registry.commands.insert(
+        key.to_owned(),
+        CommandEntry {
+            kind,
+            client_order_id: client_order_id.to_owned(),
+        },
+    );
+    true
+}
+
+/// Takes a reservation back when the node thread cannot be reached.
+fn release(shared: &Arc<Shared>, key: &str, kind: CommandKind, client_order_id: &str, id: &str) {
+    let mut registry = shared.registry();
+    registry.commands.remove(key);
+    if let Some(record) = registry.orders.get_mut(client_order_id) {
+        let slot = match kind {
+            CommandKind::Cancel => &mut record.cancel,
+            _ => &mut record.modify,
+        };
+        if slot.as_deref() == Some(id) {
+            *slot = None;
+        }
+    }
+}
+
+/// Handles a decoded `cancel_order`. Returns `false` when the fault switch fired.
+///
+/// Everything the protocol can decide without NautilusTrader is decided here: the account, the order, a
+/// repeated `command_id`, a closed order and a cancel already in flight. `command_received` for a new command
+/// is sent by the node thread right before it hands the command to NautilusTrader, or it sends `error`.
+fn handle_cancel(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let GatewayMessage::CancelOrder {
+        command_id,
+        account,
+        order_command_id,
+    } = msg
+    else {
+        return true;
+    };
+    if !admit(shared, raw) {
+        return false;
+    }
+    let error = |code, message: String| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code,
+            message,
+        });
+    };
+    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+        error(
+            ErrorCode::UnknownAccount,
+            format!("account {account} is not configured"),
+        );
+        return true;
+    };
+    let key = node::command_key(&command_id);
+    let client_order_id = {
+        let mut registry = shared.registry();
+        let Some(client_order_id) = registry.locate(&order_command_id, &account) else {
+            error(
+                ErrorCode::UnknownOrder,
+                format!("account {account} has no order {order_command_id}"),
+            );
+            return true;
+        };
+        if answer_repeat(
+            &registry,
+            &key,
+            CommandKind::Cancel,
+            &client_order_id,
+            &command_id,
+            send,
+        ) || !reserve(
+            &mut registry,
+            &key,
+            CommandKind::Cancel,
+            &client_order_id,
+            &command_id,
+            send,
+        ) {
+            return true;
+        }
+        client_order_id
+    };
+    let spec = CancelSpec {
+        command_id: command_id.clone(),
+        client_order_id: client_order_id.clone(),
+        account: account_def,
+        commands: Arc::clone(&shared.commands),
+    };
+    if shared.node.send(NodeCommand::Cancel(spec)).is_err() {
+        release(
+            shared,
+            &key,
+            CommandKind::Cancel,
+            &client_order_id,
+            &command_id,
+        );
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
+    true
+}
+
+/// Handles a decoded `modify_order`; see [`handle_cancel`]. A market order cannot be modified
+/// (`invalid_state`); the values must suit the order's type and the instrument (`invalid_value`).
+fn handle_modify(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let GatewayMessage::ModifyOrder {
+        command_id,
+        account,
+        order_command_id,
+        quantity,
+        price,
+        trigger_price,
+    } = msg
+    else {
+        return true;
+    };
+    if !admit(shared, raw) {
+        return false;
+    }
+    let error = |code, message: String| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code,
+            message,
+        });
+    };
+    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+        error(
+            ErrorCode::UnknownAccount,
+            format!("account {account} is not configured"),
+        );
+        return true;
+    };
+    let key = node::command_key(&command_id);
+    let (client_order_id, order_type, symbol) = {
+        let registry = shared.registry();
+        let Some(client_order_id) = registry.locate(&order_command_id, &account) else {
+            error(
+                ErrorCode::UnknownOrder,
+                format!("account {account} has no order {order_command_id}"),
+            );
+            return true;
+        };
+        let record = &registry.orders[&client_order_id];
+        (client_order_id, record.order_type, record.symbol.clone())
+    };
+    if order_type == tickbrew_proto::OrderType::Market {
+        error(
+            ErrorCode::InvalidState,
+            "a market order cannot be modified".into(),
+        );
+        return true;
+    }
+    let Some(instrument) = shared.config.instrument(&symbol) else {
+        error(
+            ErrorCode::UnknownSymbol,
+            format!("symbol {symbol} is not configured"),
+        );
+        return true;
+    };
+    if let Err(message) = instrument.check_modify(
+        order_type,
+        quantity.as_deref(),
+        price.as_deref(),
+        trigger_price.as_deref(),
+    ) {
+        error(ErrorCode::InvalidValue, message);
+        return true;
+    }
+    let (Ok(price), Ok(trigger_price), Ok(quantity)) = (
+        modify_price(instrument, &price),
+        modify_price(instrument, &trigger_price),
+        quantity
+            .as_deref()
+            .map(|q| {
+                instrument
+                    .normalize_quantity(q)
+                    .ok_or(())
+                    .and_then(|q| node::parse_quantity(&q).map_err(|_| ()))
+            })
+            .transpose(),
+    ) else {
+        error(
+            ErrorCode::InvalidValue,
+            "price, trigger_price or quantity cannot be represented".into(),
+        );
+        return true;
+    };
+    {
+        let mut registry = shared.registry();
+        if answer_repeat(
+            &registry,
+            &key,
+            CommandKind::Modify,
+            &client_order_id,
+            &command_id,
+            send,
+        ) || !reserve(
+            &mut registry,
+            &key,
+            CommandKind::Modify,
+            &client_order_id,
+            &command_id,
+            send,
+        ) {
+            return true;
+        }
+    }
+    let spec = ModifySpec {
+        command_id: command_id.clone(),
+        client_order_id: client_order_id.clone(),
+        account: account_def,
+        quantity,
+        price,
+        trigger_price,
+        commands: Arc::clone(&shared.commands),
+    };
+    if shared.node.send(NodeCommand::Modify(spec)).is_err() {
+        release(
+            shared,
+            &key,
+            CommandKind::Modify,
+            &client_order_id,
+            &command_id,
+        );
         error(
             ErrorCode::InvalidValue,
             "the NautilusTrader node is not running".into(),
@@ -556,6 +952,165 @@ mod tests {
         assert_eq!(sent.get(), 0, "nothing answered");
     }
 
+    const ORDER: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0f";
+    const CLIENT_ORDER: &str = "O-1";
+
+    fn shared_with_open_order() -> (Arc<Shared>, mpsc::UnboundedReceiver<NodeCommand>) {
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        {
+            let mut registry = shared.registry();
+            registry.commands.insert(
+                node::command_key(ORDER),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: CLIENT_ORDER.into(),
+                },
+            );
+            registry.orders.insert(
+                CLIENT_ORDER.into(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: tickbrew_proto::OrderType::Limit,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                },
+            );
+        }
+        (shared, node_rx)
+    }
+
+    /// Runs `msg` through the command handler and returns the answers.
+    fn answers(shared: &Arc<Shared>, msg: &tickbrew_proto::GatewayMessage) -> Vec<EngineMessage> {
+        let raw = tickbrew_proto::encode_gateway(msg).unwrap();
+        let replies = std::cell::RefCell::new(Vec::new());
+        let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
+        assert!(handle_command(
+            shared,
+            &raw,
+            decode_gateway(&raw).unwrap(),
+            &send
+        ));
+        replies.into_inner()
+    }
+
+    fn cancel(command_id: &str) -> tickbrew_proto::GatewayMessage {
+        tickbrew_proto::GatewayMessage::CancelOrder {
+            command_id: command_id.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+        }
+    }
+
+    fn modify(command_id: &str) -> tickbrew_proto::GatewayMessage {
+        tickbrew_proto::GatewayMessage::ModifyOrder {
+            command_id: command_id.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+            quantity: None,
+            price: Some("99.50".into()),
+            trigger_price: None,
+        }
+    }
+
+    fn code_of(replies: &[EngineMessage]) -> Vec<ErrorCode> {
+        replies
+            .iter()
+            .filter_map(|r| match r {
+                EngineMessage::Error { code, .. } => Some(*code),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_command_of_the_same_kind_waits_for_the_first_one_to_be_answered() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        const B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+        const C: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b13";
+        // The node thread never answers here, so the first command of each kind stays in flight.
+        for (first, second, third) in [
+            (
+                cancel as fn(&str) -> _,
+                cancel as fn(&str) -> _,
+                modify as fn(&str) -> _,
+            ),
+            (modify, modify, cancel),
+        ] {
+            let (shared, mut node_rx) = shared_with_open_order();
+            assert!(
+                answers(&shared, &first(A)).is_empty(),
+                "handed to the node, no answer yet"
+            );
+            assert!(node_rx.try_recv().is_ok());
+            let replies = answers(&shared, &second(B));
+            assert_eq!(code_of(&replies), [ErrorCode::InvalidState], "{replies:?}");
+            assert!(
+                node_rx.try_recv().is_err(),
+                "the second one never reached the node"
+            );
+            // A command of the other kind is not blocked.
+            assert!(answers(&shared, &third(C)).is_empty());
+            assert!(node_rx.try_recv().is_ok());
+            // Once the order's event answered the first one, the next of its kind goes through.
+            {
+                let mut registry = shared.registry();
+                let record = registry.orders.get_mut(CLIENT_ORDER).unwrap();
+                record.cancel = None;
+                record.modify = None;
+            }
+            assert!(
+                answers(&shared, &second(B)).is_empty(),
+                "B was never reserved"
+            );
+            assert!(node_rx.try_recv().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_closed_order_refuses_cancel_and_modify_but_not_a_repeat() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        const B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+        let (shared, mut node_rx) = shared_with_open_order();
+        assert!(answers(&shared, &cancel(A)).is_empty());
+        assert!(node_rx.try_recv().is_ok());
+        shared
+            .registry()
+            .orders
+            .get_mut(CLIENT_ORDER)
+            .unwrap()
+            .closed = true;
+        let replies = answers(&shared, &modify(B));
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidState], "{replies:?}");
+        // Idempotency wins over the closed order.
+        let replies = answers(&shared, &cancel(A));
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [EngineMessage::CommandReceived { duplicate: true, client_order_id, .. }] if client_order_id == CLIENT_ORDER
+            ),
+            "{replies:?}"
+        );
+        assert!(node_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_dead_node_channel_gives_the_cancel_slot_back() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        let (shared, node_rx) = shared_with_open_order();
+        drop(node_rx);
+        for _ in 0..2 {
+            let replies = answers(&shared, &cancel(A));
+            assert_eq!(code_of(&replies), [ErrorCode::InvalidValue], "{replies:?}");
+        }
+        let registry = shared.registry();
+        assert!(registry.orders[CLIENT_ORDER].cancel.is_none());
+        assert!(!registry.commands.contains_key(&node::command_key(A)));
+    }
+
     #[test]
     fn a_dead_node_channel_answers_error_and_releases_the_reservation() {
         let (node_tx, node_rx) = mpsc::unbounded_channel();
@@ -583,7 +1138,7 @@ mod tests {
                 "only error, never command_received or a duplicate: {r:?}"
             );
         }
-        assert!(shared.commands.lock().unwrap().is_empty());
+        assert!(shared.registry().is_empty());
     }
 }
 

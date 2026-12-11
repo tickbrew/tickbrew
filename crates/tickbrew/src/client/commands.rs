@@ -149,7 +149,7 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
     TRANSPORT
 }
 
-/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit` without `command_id` gets one.
+/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel` or `modify` without `command_id` gets one.
 pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         Some(a) if a != "-" => a.to_owned(),
@@ -170,8 +170,10 @@ pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let Some(object) = body.as_object_mut() else {
         return Err("the body must be a JSON object".into());
     };
-    if object.get("op").and_then(Value::as_str) == Some("submit")
-        && !object.contains_key("command_id")
+    if matches!(
+        object.get("op").and_then(Value::as_str),
+        Some("submit" | "cancel" | "modify")
+    ) && !object.contains_key("command_id")
     {
         object.insert("command_id".into(), uuid::Uuid::new_v4().to_string().into());
     }
@@ -192,8 +194,16 @@ fn in_flight(order: &Value) -> bool {
     matches!(order["state"].as_str(), Some("forwarded" | "received"))
 }
 
+fn command_open(command: &Value) -> bool {
+    matches!(
+        command["state"].as_str(),
+        Some("forwarded" | "received" | "pending")
+    )
+}
+
 /// Sends the request once. A submit is then followed (by reading the order list) until the order leaves
-/// `forwarded`/`received`, because the Gateway only decides `unknown` after its own deadline.
+/// `forwarded`/`received`, and a cancel or modify (by reading the order) until its command leaves
+/// `forwarded`/`received`/`pending`, because the Gateway only decides `unknown` after its own deadline.
 pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -> i32 {
     let command_id = body["command_id"].as_str().map(str::to_owned);
     let connected = Cell::new(false);
@@ -265,6 +275,51 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                 );
                 return unknown_line(path, command_id.as_deref());
             }
+        }
+        if let (Some(id), true) = (&command_id, reply_json["command"].is_object()) {
+            while command_open(&reply_json["command"]) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let poll =
+                    http::send(&config.server, token, "GET", &uri(path), None, &connected).await;
+                let followed = poll.ok().filter(|r| r.status == 200).and_then(|r| {
+                    let single: Value = serde_json::from_slice(&r.body).ok()?;
+                    let order = single["order"].clone();
+                    let command = order["commands"]
+                        .as_array()?
+                        .iter()
+                        .find(|c| {
+                            c["command_id"]
+                                .as_str()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(id))
+                        })
+                        .cloned()?;
+                    Some((order, command))
+                });
+                let Some((order, command)) = followed else {
+                    eprintln!(
+                        "tickbrew exec: the command can no longer be followed; the outcome is unknown"
+                    );
+                    return unknown_line(path, command_id.as_deref());
+                };
+                reply_json = json!({"order": order, "command": command});
+            }
+            if reply_json["command"]["state"] == "unknown" {
+                eprintln!(
+                    "tickbrew exec: the command is unknown ({}); nothing was resent",
+                    reply_json["command"]["unknown_reason"]
+                        .as_str()
+                        .unwrap_or("no reason given")
+                );
+                return unknown_line(path, command_id.as_deref());
+            }
+            let printed = out_line(&reply_json.to_string());
+            if matches!(
+                reply_json["command"]["state"].as_str(),
+                Some("rejected" | "superseded" | "refused")
+            ) {
+                return DENIED;
+            }
+            return printed.err().unwrap_or(OK);
         }
         let printed = out_line(&reply_json.to_string());
         if matches!(

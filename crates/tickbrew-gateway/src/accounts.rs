@@ -16,7 +16,7 @@ use crate::{
     error::ApiError,
     link::EngineLink,
     module::{Caller, ExecReply, Module, Op, WatchSource},
-    orders::{NewOrder, OrderBook, Submitted},
+    orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted},
 };
 
 /// A configured account, its owner and how it handles positions.
@@ -77,7 +77,7 @@ impl Accounts {
             .ok_or_else(|| ApiError::not_found(format!("unknown account {id}")))
     }
 
-    /// Splits `sub` into the account id and the remainder (`""` or `"orders"`) without looking the account up,
+    /// Splits `sub` into the account id and the remainder (`""`, `"orders"` or `"orders/<order command_id>"`) without looking the account up,
     /// so authorization never depends on whether the id exists.
     fn split(sub: &str) -> Result<(Option<&str>, &str), ApiError> {
         if sub.is_empty() {
@@ -87,6 +87,12 @@ impl Accounts {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         match tail {
             "" | "orders" => Ok((Some(id), tail)),
+            t if t
+                .strip_prefix("orders/")
+                .is_some_and(|o| !o.is_empty() && !o.contains('/')) =>
+            {
+                Ok((Some(id), tail))
+            }
             _ => Err(ApiError::not_found("unknown accounts path")),
         }
     }
@@ -207,7 +213,7 @@ impl Accounts {
                 body: json!({"order": order}),
             }),
             Submitted::Conflict => Err(ApiError::conflict(
-                "command_id is already in use on another account",
+                "command_id is already in use for another command",
             )),
             Submitted::LinkDown => Err(ApiError::engine_unavailable(
                 "the engine link is down; the command was not forwarded",
@@ -225,6 +231,100 @@ impl Accounts {
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order}),
+                })
+            }
+        }
+    }
+
+    /// A cancel or modify of the order this account submitted with `order_command_id`. Order of checks: the body
+    /// shape (`400`), the order (`404`), the modify fields against the order's type (`400`), then the
+    /// command id and the order's state under one lock (`200`, `409`), then the engine link (`503`).
+    fn command(
+        &self,
+        account: &Account,
+        order_command_id: &str,
+        op: CommandOp,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let quantity = body_opt_str(body, "quantity")?;
+        let price = body_opt_str(body, "price")?;
+        let trigger_price = body_opt_str(body, "trigger_price")?;
+        let order = self
+            .orders
+            .order_of_account(&account.id, order_command_id)
+            .ok_or_else(|| ApiError::not_found(format!("unknown order {order_command_id}")))?;
+        let requested = match op {
+            CommandOp::Cancel => None,
+            CommandOp::Modify => {
+                let kind = OrderType::parse(&order.order_type)
+                    .ok_or_else(|| ApiError::invalid("the order has an unknown type"))?;
+                let instrument = self
+                    .instruments
+                    .iter()
+                    .find(|i| i.symbol == order.symbol)
+                    .ok_or_else(|| ApiError::invalid("the order's symbol is not configured"))?;
+                instrument
+                    .check_modify(kind, quantity, price, trigger_price)
+                    .map_err(|e| ApiError::invalid(format!("{}: {e}", order.symbol)))?;
+                Some(Requested {
+                    quantity: quantity.map(str::to_owned),
+                    price: price.map(str::to_owned),
+                    trigger_price: trigger_price.map(str::to_owned),
+                })
+            }
+        };
+        let message = match op {
+            CommandOp::Cancel => GatewayMessage::CancelOrder {
+                command_id: command_id.to_owned(),
+                account: account.id.clone(),
+                order_command_id: order.command_id.clone(),
+            },
+            CommandOp::Modify => GatewayMessage::ModifyOrder {
+                command_id: command_id.to_owned(),
+                account: account.id.clone(),
+                order_command_id: order.command_id.clone(),
+                quantity: quantity.map(str::to_owned),
+                price: price.map(str::to_owned),
+                trigger_price: trigger_price.map(str::to_owned),
+            },
+        };
+        let line = encode_gateway(&message).map_err(|e| {
+            ApiError::invalid(format!("the command is too large for the engine: {e}"))
+        })?;
+        match self
+            .orders
+            .dispatch(&account.id, order_command_id, op, command_id, requested)
+        {
+            Dispatched::Duplicate(order, command) => Ok(ExecReply {
+                status: StatusCode::OK,
+                body: json!({"order": order, "command": command}),
+            }),
+            Dispatched::Conflict => Err(ApiError::conflict(
+                "command_id is already in use for another command",
+            )),
+            Dispatched::NotFound => Err(ApiError::not_found(format!(
+                "unknown order {order_command_id}"
+            ))),
+            Dispatched::Refused(why) => Err(ApiError::conflict(why)),
+            Dispatched::LinkDown => Err(ApiError::engine_unavailable(
+                "the engine link is down; the command was not forwarded",
+            )),
+            Dispatched::New(order, command) => {
+                self.engine.send_line(line);
+                let orders = Arc::clone(&self.orders);
+                let deadline = self.deadline;
+                let id = command_id.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(deadline).await;
+                    orders.command_deadline_expired(&id);
+                });
+                Ok(ExecReply {
+                    status: StatusCode::ACCEPTED,
+                    body: json!({"order": order, "command": command}),
                 })
             }
         }
@@ -274,9 +374,9 @@ impl Module for Accounts {
             // the path is rejected by `exec`, after authorization.
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
                 Some("grant" | "revoke") => Ok(Requirement::Owner),
-                Some("submit") => Ok(Requirement::Right(Right::Execute)),
+                Some("submit" | "cancel" | "modify") => Ok(Requirement::Right(Right::Execute)),
                 _ => Err(ApiError::invalid(
-                    "op must be \"grant\", \"revoke\" or \"submit\"",
+                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\" or \"modify\"",
                 )),
             },
         }
@@ -308,6 +408,12 @@ impl Module for Accounts {
         if tail == "orders" {
             return Ok(json!({"orders": self.orders.orders_of(&account.id)}));
         }
+        if let Some(order_id) = tail.strip_prefix("orders/") {
+            return match self.orders.order_of_account(&account.id, order_id) {
+                Some(order) => Ok(json!({"order": order})),
+                None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
+            };
+        }
         let mut out = json!({
             "account": account.id, "owner": account.owner,
             "oms": account.oms.as_str(), "currency": account.currency,
@@ -335,6 +441,14 @@ impl Module for Accounts {
             (Some("grant"), "") => self.grant(account, &body),
             (Some("revoke"), "") => self.revoke(account, &body),
             (Some("submit"), "orders") => self.submit(account, &body),
+            (Some(op @ ("cancel" | "modify")), t) if t.starts_with("orders/") => {
+                let op = if op == "cancel" {
+                    CommandOp::Cancel
+                } else {
+                    CommandOp::Modify
+                };
+                self.command(account, &t["orders/".len()..], op, &body)
+            }
             _ => Err(ApiError::invalid("this op is not available on this path")),
         }
     }

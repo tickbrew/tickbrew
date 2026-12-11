@@ -1204,3 +1204,232 @@ fn cli_read_exec_watch_same_exit_for_unknown_and_foreign_account() {
         assert_eq!(known, unknown, "kind {kind}");
     }
 }
+
+const ORDER_PATH_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a";
+
+fn order_path() -> String {
+    format!("{ORDERS}/{ORDER_PATH_ID}")
+}
+
+fn limit_json(id: &str) -> String {
+    let mut body: Value = serde_json::from_str(&submit_json("99.75")).unwrap();
+    body["command_id"] = id.into();
+    body.to_string()
+}
+
+/// A server that answers each connection, in turn, with the next of `replies` (`status line`, `body`), and sends
+/// every request head and body down the channel.
+fn sequence_server(
+    replies: Vec<(&'static str, String)>,
+) -> (SocketAddr, mpsc::Receiver<(String, String)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, body) in replies {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+                head += &line;
+            }
+            let mut sent = vec![0u8; length];
+            let _ = reader.read_exact(&mut sent);
+            let _ = tx.send((head, String::from_utf8_lossy(&sent).into_owned()));
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (addr, rx)
+}
+
+#[test]
+fn cancel_and_modify_are_followed_and_print_the_order_and_the_command() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let addr = Some(server.addr);
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &limit_json(ID_A)],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let path = format!("{ORDERS}/{ID_A}");
+
+    // Modify without a command_id: one is generated; the command is followed to `applied`.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &[
+            "exec",
+            &path,
+            r#"{"op":"modify","quantity":"3","price":"99.50"}"#,
+        ],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["command"]["state"], "applied", "{line}");
+    assert_eq!(line["command"]["op"], "modify");
+    assert!(
+        line["command"]["command_id"].as_str().unwrap().len() == 36,
+        "{line}"
+    );
+    assert_eq!(
+        (&line["order"]["quantity"], &line["order"]["price"]),
+        (&json!("3"), &json!("99.50"))
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+
+    // A modify off the quantity grid is refused by the Gateway (400): exit 3, nothing on stdout.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"modify","quantity":"0.5"}"#],
+    ));
+    assert_eq!(
+        code(&out),
+        3,
+        "a quantity off the grid is refused (400): {out:?}"
+    );
+    assert!(out.stdout.is_empty());
+
+    // Cancel: applied, exit 0, the order is `canceled`.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"cancel"}"#],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["order"]["state"], "canceled", "{line}");
+    assert_eq!(line["command"]["state"], "applied");
+    assert_eq!(line["command"]["op"], "cancel");
+
+    // A terminal order refuses another cancel: exit 3, the contract error on stderr, nothing forwarded.
+    let before = lines_in(&log);
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"cancel"}"#],
+    ));
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_json(&out)["error"]["code"], "conflict");
+    assert_eq!(lines_in(&log), before);
+}
+
+#[test]
+fn a_modify_rejected_by_nautilustrader_exits_6_with_its_reason() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    let stop =
+        json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy","order_type":"stop",
+                      "quantity":"1","trigger_price":"101.00"})
+        .to_string();
+    let out = run(&mut tickbrew(addr, Some(ALICE), &["exec", ORDERS, &stop]));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let path = format!("{ORDERS}/{ID_A}");
+    server.wait_order(ALICE, "SIM-001", ID_A, |o| o["state"] == "accepted");
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"modify","trigger_price":"100.25"}"#],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["command"]["state"], "rejected", "{line}");
+    assert!(
+        line["command"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("was in the market"),
+        "{line}"
+    );
+    assert_eq!(line["order"]["state"], "accepted");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_command_that_never_resolves_is_unknown_exit_5_and_is_never_resent() {
+    let order = |command: Value| json!({"order": {"command_id": ORDER_PATH_ID, "state": "accepted", "commands": [command]}});
+    let command = |state: &str, extra: Value| {
+        let mut c = json!({"command_id": ID_B, "op": "cancel", "state": state});
+        c.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        c
+    };
+    let forwarded = {
+        let c = command("forwarded", json!({}));
+        json!({"order": order(c.clone())["order"], "command": c}).to_string()
+    };
+    // The reply of the POST says `forwarded`; the follow-up read shows `unknown`.
+    let unknown = order(command(
+        "unknown",
+        json!({"unknown_reason":"deadline_expired"}),
+    ))
+    .to_string();
+    let (addr, requests) = sequence_server(vec![
+        ("202 Accepted", forwarded.clone()),
+        ("200 OK", unknown),
+    ]);
+    let body = json!({"op":"cancel","command_id":ID_B}).to_string();
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", &order_path(), &body],
+    ));
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(
+        stdout_json(&out),
+        json!({"state":"unknown","command_id":ID_B,"path":order_path()})
+    );
+    let (first, sent) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(first.starts_with("POST "), "{first}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent).unwrap()["op"],
+        "cancel"
+    );
+    let (second, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(second.starts_with("GET "), "following only reads: {second}");
+    assert!(requests.try_recv().is_err(), "nothing was resent");
+
+    // A command that ends `superseded` is an outcome: printed, exit 6.
+    let superseded = order(command("superseded", json!({}))).to_string();
+    let (addr, _requests) =
+        sequence_server(vec![("202 Accepted", forwarded), ("200 OK", superseded)]);
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", &order_path(), &body],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    assert_eq!(stdout_json(&out)["command"]["state"], "superseded");
+}
+
+#[test]
+fn exec_help_documents_cancel_and_modify() {
+    let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("cancel") && text.contains("modify"), "{text}");
+    assert!(text.contains("forwarded/received/pending"), "{text}");
+    assert!(
+        text.contains("6 the order was denied") && text.contains("5 unknown"),
+        "{text}"
+    );
+}
