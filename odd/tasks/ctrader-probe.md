@@ -73,7 +73,7 @@ Forecast: T1 ~350 authored lines plus the vendored `.proto` files (not authored)
 | ID | Specs | Route | Risk | Status | Evidence |
 | --- | --- | --- | --- | --- | --- |
 | T1 | S2, S3, S4 | `tickbrew-writer` (agy Claude quota 0% until 2026-12-11T15:27Z); Neon review | item 5 (new dependencies: `prost`, `prost-build`, `protox`) → independent verifier | done | `cc001b8`, `9d91d4c` (L3) |
-| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 (new dependencies) | done in code on `feat/ctrader-probe-run`; live run pending (app not Active) | `096a4a1`, `32f2871` (L5) |
+| T2 | S5 | `tickbrew-writer`; Neon review; independent verifier | item 2 (credential handling), item 5 (new dependencies) | done; live demo run passed (L6) | `096a4a1`, `32f2871` (L5); live run L6 |
 
 Writer trigger: none (one unit); T1 is delegated because the orchestrator writes no source code (`CLAUDE.md`).
 
@@ -115,3 +115,16 @@ Neon pass 2 (`neon-probe-t2-r2.md`): all 8 fixed, NO BLOCKERS. Verifier F1 kept 
 and may be authenticated, but `--trade` requires an explicit `false`. Live demo run blocked: the cTrader app status is
 "Submitted" and the Sandbox token with "Account info and trading" is available only when it is "Active" (KYC up to 3
 business days).
+
+**L6 (2026-12-11):** Live run against `wss://demo.ctraderapi.com:5035` from `main` at `3611030`, credentials in
+`~/.config/tickbrew/ctrader-demo.toml` (mode 600, directory 700; never read by the agent), all three runs exit 0 with
+an empty stderr. (1) Without `--account`: application authenticated; Fusion Markets demo `49906084` (traderLogin
+10161651) listed; two live accounts (Fusion Markets 42642909, fpmarketssc 46518233) listed as `account_refused`, never
+authenticated. They appear because the token's grant includes them; re-granting the token to the demo account only
+is recommended. (2) `--account 49906084`: account `HEDGED`, balance `1000.00`, deposit asset 15, money digits 2;
+EURUSD symbol 1, digits 5, lot `100000.00`, volume min `1000.00`, step `1000.00`, max `10000000.00`; 35 spots in 60
+s, every one with bid equal to ask (zero-spread demo feed; the probe reads both fields separately, `conn.rs:153-167`);
+reconcile empty. (3) With the maintainer's confirmation ("Sí, corre --trade en la demo (Recomendado)"): LIMIT buy of
+the minimum volume at `0.96993` → `ORDER_ACCEPTED` (orderId 35999899; cTrader already assigns `positionId` 53572511
+to the pending order on a hedged account), amend to `0.96992` → `ORDER_REPLACED`, cancel → `ORDER_CANCELLED`; no
+error events. A read-only reconcile afterwards: no orders, no positions, balance unchanged. T2 done.
