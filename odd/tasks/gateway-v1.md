@@ -62,16 +62,30 @@ and the new order types without breaking. No new chart gestures.
 position state. Unknown outcomes stay visible; nothing is resent. Prices and quantities are decimal strings;
 timestamps are integer nanoseconds. Authorization happens before dispatch.
 
+**S12. Stop moved or placed into the market (user, L10).** A user setting chooses what happens when a stop or
+stop-limit is submitted, or modified, with a trigger already through the market: `reject` (default, the natural
+NautilusTrader, CQG and cTrader answer) or execute it at once as a market order, as IBKR, TradeStation and TradingView
+paper do. TickBrew applies the choice even when the broker does the opposite: it converts internally when the broker
+rejects, and refuses (labeled as its own check) when the broker would execute and the user chose `reject`. User
+words: "este comportamiento debe poder ser siempre seleccionado por el usuario en nuestra terminal, si el broker de su
+lado lo prohibe, tickbrew debe poder transformarlo internamente en market order si así está seleccionado en estos
+settings." Scope of the setting: "El setting debe poder quedar fijo globalmente por el usuario, o que el usuario lo
+pueda fijar por cuenta." Target user: "Nuestra terminal debe ser muy amigable al scalper discresional ... Estos
+settings deben poder ser ampliamente configurables por cada usuario." The conversion mechanism waits on research
+(L10): "si el trader es un scalper y lo que busca es rapidéz en el gráfico moviendo los stops como si fueran market
+orders, entonces debemos ser rapidos en este tipo de ejecuciones."
+
 ## Tasks
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
-| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in progress (relaunched from WIP; L9) | |
+| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in review (Neon pass 1) | `0eba79f` (L11) |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
+| T6 | S12 | tickbrew-writer (after T3; mechanism pending research, L10) | todo | |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -151,3 +165,28 @@ trigger is already in the market is `command_received` then `order_event` `rejec
 neither the Gateway nor the engine pre-checks triggers against quotes. A modify moving a trigger into the market is
 `modify_rejected` (T3). `agy usage` at session start: Claude and GPT weekly 0% until 2026-12-11 15:27Z, Gemini weekly
 63%; T2 relaunched on tickbrew-writer starting from the L8 WIP (backup `t2-wip.patch`).
+
+**L10 (2026-12-10, user):** On a stop moved past its trigger price: "Si un stop es modificado y se mueve mas allá de su
+threshold permitido, Tickbrew debe tener un setting para permitir o bloquear que este comportamiento ejecute
+inmediatamente a mercado la orden si es modificada de esta manera, el default puede ser el modo natural de rejected."
+Placement: "Nueva tarea en gateway-v1 tras T3 (Recomendado)". Mechanism (instead of the offered cancel-confirm-market
+option): "Ve si puedes averiguar como logra este fenomeno IBKR, TradeStation o el mismo paper engine de TradingView.
+El fenomeno natural es "proteger al trader" mandano un reject, pero si el trader es un scalper y lo que busca es
+rapidéz en el gráfico moviendo los stops como si fueran market orders, entonces debemos ser rapidos en este tipo de
+ejecuciones." Scope: "El setting debe poder quedar fijo globalmente por el usuario, o que el usuario lo pueda fijar
+por cuenta. Nuestra terminal debe ser muy amigable al scalper discresional, este tipo de protecciones generalmente
+estan diseñadas al trader posicional o swing-trader. Estos settings deben poder ser ampliamente configurables por
+cada usuario." S12 and T6 added. Source fact: in NautilusTrader 0.69 the submit case is configurable
+(`reject_stop_orders`), the modify case is always `modify_rejected` (`mod.rs:7352-7375`), so the execute-at-market
+choice must be implemented by TickBrew. Research launched on the Gemini scout
+(`/var/tmp/tickbrew-gateway-v1/scout-stop-into-market.md`).
+
+**L11 (2026-12-10):** T2 committed as `0eba79f` (9 files, +1653/-144, all inside the declared surfaces). Writer
+report: all four order types end to end with one shared check (`InstrumentConfig::check_order` in
+`crates/tickbrew-proto/src/config.rs`); partial fills with `fills[]`, `filled_quantity`, `avg_px`; L6 follow-up done.
+NautilusTrader 0.69's sandbox applies `OrderTriggered` to the cache before dispatching it, so the execution engine
+drops it as a repeated transition; the engine reads it from the cached order's history and sends it once before the
+order's next event, or at the next quote step (up to one interval late) when the order rests. Spot-checked at
+`mod.rs:8059-8072`. RED observed for the two stop_limit engine tests. Tests: engine protocol 33, e2e 28, all suites
+0 failures; clippy not installed. Known break until T5: the Gateway order has `fills[]` instead of `fill`, and the web
+client still reads `order.fill`. Neon pass 1 launched.
