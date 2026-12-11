@@ -1,0 +1,32 @@
+use tickbrew_ctrader::url::{UrlNotAllowed, validate_url};
+
+#[test]
+fn only_the_demo_endpoint_and_loopback_are_allowed() {
+    for url in [
+        "wss://live.ctraderapi.com:5036",
+        "ws://demo.ctraderapi.com:5035",
+        "ws://example.com:80",
+        "wss://127.0.0.1:5035",
+        "ws://127.0.0.1",
+        "wss://demo.ctraderapi.com.evil.com",
+        "wss://demo.ctraderapi.com@evil.com",
+        "http://127.0.0.1:1",
+        "ws://localhost:1",
+        "ws://127.0.0.1:99999",
+        "wss://demo.ctraderapi.com:",
+    ] {
+        assert_eq!(validate_url(url), Err(UrlNotAllowed(url.to_string())), "{url}");
+    }
+    for url in ["wss://demo.ctraderapi.com", "wss://demo.ctraderapi.com:5035", "wss://DEMO.ctraderapi.com:5035/", "ws://127.0.0.1:9", "ws://[::1]:9"] {
+        validate_url(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+    }
+}
+
+#[test]
+fn the_message_names_the_allowed_endpoints() {
+    let e = validate_url("wss://live.ctraderapi.com:5036").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "url not allowed: wss://live.ctraderapi.com:5036 (only wss://demo.ctraderapi.com[:port], ws://127.0.0.1:<port> or ws://[::1]:<port>)"
+    );
+}
