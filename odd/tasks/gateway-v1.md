@@ -288,3 +288,12 @@ proto 23, engine protocol 55, gateway lib 27, cli 33, e2e 36, 0 failures. Contra
 `opened` starts a record keyed by (`position_id`, `ts_opened`), closed cycles stay listed. Contract updated in
 `docs/gateway-api-v1.md` and `docs/protocol-v1.md` (also the opaque `position_id` format); the code change goes into
 the T4 fix batch with the Neon findings. Neon pass 1 launched.
+
+**L20 (2026-12-11):** Neon T4 pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t4-r1.md`): NO BLOCKERS; 1 major, 2 minor.
+(1) `position_message` rounded `avg_px_open`/`avg_px_close` to the tick precision (`fixed`, `node.rs` ~653),
+confirmed: a buy of 12 on `SYN` gives order `avg_px` `"100.291666667"` but `avg_px_open` `"100.29"`; the contract
+now states one averages rule (at most 9 decimals, trailing zeros removed) for both. (2) position protocol tests drain
+a fixed 1500 ms; (3) `watch --help` marks only the order path read-only. Pre-existing follow-up, not fixed here: on a
+socket write error `link.rs` marks orders and positions lost while the reader can still apply buffered events (same
+as orders). One fix batch launched on tickbrew-writer (`t4-fix-prompt.md`): the three findings plus the per-cycle
+records of L19. T5 note: the client must key positions by `position_id` and `ts_opened`.

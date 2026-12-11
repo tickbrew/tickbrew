@@ -131,6 +131,9 @@ One per NautilusTrader order event, in emission order for that order.
 - `last_px`, `last_qty`, `trade_id` and `position_id` only on fills. `filled_qty`, `leaves_qty` and `avg_px` on every
   event once known. `quantity`, `price` and `trigger_price` only on `updated` (the new values). `reason` on `denied`,
   `rejected`, `modify_rejected` and `cancel_rejected`, with NautilusTrader's text unchanged.
+- Averages are not prices on the tick grid: `avg_px` here and `avg_px_open`/`avg_px_close` in `position_event` carry
+  NautilusTrader's value rounded to at most 9 decimal places, trailing zeros removed (fills of 10 at `100.25` and 2
+  at `100.50` give `"100.291666667"`).
 
 #### Stop orders
 
