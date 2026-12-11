@@ -68,7 +68,7 @@ timestamps are integer nanoseconds. Authorization happens before dispatch.
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
-| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0%) | in progress (stopped, WIP uncommitted; L8) | |
+| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in progress (relaunched from WIP; L9) | |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
@@ -141,3 +141,13 @@ buy when ask >= trigger, sell when bid <= trigger (inclusive). STOP_LIMIT emits 
 STOP_MARKET emits no `OrderTriggered`, only fills. `reject_stop_orders` (default true) rejects a stop already in the
 market at submission. The contract must say whether `triggered` appears for `stop` orders (it does not in
 NautilusTrader) and how an in-the-market stop is answered; check both before relaunching T2.
+
+**L9 (2026-12-10):** L8's two questions settled in the contract from NautilusTrader 0.69 source
+(`nautilus-execution-0.69.0/src/matching_engine/mod.rs:4630-4675`, `4713-4720`, `7352-7375`): new
+`docs/protocol-v1.md` § Stop orders and one note in `docs/gateway-api-v1.md`. `triggered` appears only for
+`stop_limit`; a `stop` goes from `accepted` to its fills. The engine keeps `reject_stop_orders: true`: a stop whose
+trigger is already in the market is `command_received` then `order_event` `rejected` with NautilusTrader's reason
+(`"<TYPE> <SIDE> order stop px of <px> was in the market: bid=…, ask=…, but rejected because of configuration"`);
+neither the Gateway nor the engine pre-checks triggers against quotes. A modify moving a trigger into the market is
+`modify_rejected` (T3). `agy usage` at session start: Claude and GPT weekly 0% until 2026-12-11 15:27Z, Gemini weekly
+63%; T2 relaunched on tickbrew-writer starting from the L8 WIP (backup `t2-wip.patch`).
