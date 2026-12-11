@@ -47,7 +47,7 @@ test('right-click, Buy limit, states progress Sending to Filled (one gesture, on
   expect(t.lines).toHaveLength(0); // line removed
   expect(t.markers).toHaveLength(1);
   expect(t.markers[0]!.price).toBe(price);
-  await expect(rows(page).first()).toContainText(`fill ${price}`);
+  await expect(rows(page).first()).toContainText(`fill 1 @ ${price}`);
   await shot(page, '5-filled');
 
   // exactly one request, with bearer auth and a uuid command_id; websockets use subprotocols and no query token
@@ -156,6 +156,47 @@ test('a slow connect for the previous user cannot overwrite the newly selected u
   await expect(page.locator('#account option')).toHaveCount(1);
   await expect(page.getByTestId('conn')).toHaveText('connected');
   await expect(page.locator('#banner')).toBeHidden();
+});
+
+test('partial fill: partial label and one marker per fill, then filled; stop-limit shows trigger and limit', async ({ page, request }) => {
+  await reset(request, 'partial', { stepDelayMs: 300 });
+  await open(page);
+  await placeBuy(page);
+  const row = rows(page).first();
+  await expect(row).toHaveAttribute('data-state', 'partially_filled');
+  await expect(row.getByTestId('order-state')).toHaveText('Partially filled 5/10');
+  let t = await tb(page);
+  expect(t.lines).toHaveLength(1); // still working
+  expect(t.lines[0]!.label).toContain('Partially filled 5/10');
+  expect(t.markers).toHaveLength(1);
+  await expect(row.getByTestId('fill-entry')).toHaveCount(1);
+  await shot(page, '6-partially-filled');
+
+  await expect(row).toHaveAttribute('data-state', 'filled');
+  t = await tb(page);
+  expect(t.lines).toHaveLength(0);
+  expect(t.markers).toHaveLength(2);
+  expect(new Set(t.markers.map((m) => m.id)).size).toBe(2);
+  await expect(row.getByTestId('fill-entry')).toHaveCount(2);
+});
+
+test('v1 states and order types render without breaking', async ({ page, request }) => {
+  await reset(request, 'manual');
+  await open(page);
+  await placeBuy(page);
+  const row = rows(page).first();
+  await expect(row).toHaveAttribute('data-state', 'forwarded');
+  await mock(request, 'advance', { state: 'accepted', order_type: 'stop_limit', price: '100.50', trigger_price: '100.75' });
+  await expect(row).toHaveAttribute('data-state', 'accepted');
+  await expect(row.locator('td').first()).toHaveText(/stop-limit 1 trigger 100\.75 limit 100\.50/);
+  expect((await tb(page)).lines[0]!.label).toContain('stop-limit trigger 100.75 limit 100.50');
+  await mock(request, 'advance', { state: 'pending_update' });
+  await expect(row.getByTestId('order-state')).toHaveText('Pending update');
+  await mock(request, 'advance', { state: 'halted_by_venue' }); // a future state: neutral, no crash
+  await expect(row.getByTestId('order-state')).toHaveText('Halted by venue');
+  await mock(request, 'advance', { state: 'canceled' });
+  await expect(row).toHaveAttribute('data-state', 'canceled');
+  expect((await tb(page)).lines).toHaveLength(0);
 });
 
 test('measure: bundle size and Chromium memory during the run', async ({ page, request, browser }) => {

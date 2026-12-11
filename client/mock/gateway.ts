@@ -9,7 +9,7 @@ import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 type Json = Record<string, unknown>;
-export type Scenario = 'fill' | 'denied' | 'rejected' | 'unknown' | 'manual' | 'post_failure';
+export type Scenario = 'fill' | 'partial' | 'denied' | 'rejected' | 'unknown' | 'manual' | 'post_failure';
 
 const TOKENS: Record<string, string> = { 'dev-alice': 'alice', 'dev-bob': 'bob' };
 const OWNERS: Record<string, string> = { 'SIM-001': 'alice', 'SIM-002': 'bob' };
@@ -17,12 +17,13 @@ const OWNERS: Record<string, string> = { 'SIM-001': 'alice', 'SIM-002': 'bob' };
 interface HistoryEntry { state: string; ts_gateway?: number; ts_event?: number }
 interface MockOrder extends Json {
   command_id: string; account: string; state: string; price: string; side: string;
-  fill: Json | null; reason: string | null; unknown_reason: string | null; late: boolean; history: HistoryEntry[];
+  fills: Json[]; filled_quantity: string; avg_px: string | null; trigger_price: string | null; commands: Json[]; reason: string | null; unknown_reason: string | null; late: boolean; history: HistoryEntry[];
 }
 
 export interface MockOptions { port?: number; staticDir?: string; quoteIntervalMs?: number; stepDelayMs?: number }
 
 const nowNs = (): number => Date.now() * 1e6;
+const half = (q: string): string => String(Math.max(1, Math.floor(Number(q) / 2)));
 
 export class MockGateway {
   server: http.Server;
@@ -248,7 +249,7 @@ export class MockGateway {
     if (this.scenario === 'post_failure') { req.socket.destroy(); return; }
     const o: MockOrder = {
       command_id: cid, account, symbol: 'SYN', side: body['side'], order_type: 'limit', quantity: body['quantity'],
-      price: body['price'], state: 'forwarded', client_order_id: null, venue_order_id: null, fill: null, reason: null, unknown_reason: null, late: false,
+      price: body['price'], trigger_price: null, state: 'forwarded', client_order_id: null, venue_order_id: null, fills: [], filled_quantity: '0', avg_px: null, commands: [], reason: null, unknown_reason: null, late: false,
       history: [{ state: 'forwarded', ts_gateway: nowNs() }],
     };
     this.orders.set(key, o); this.byKey.set(key, key);
@@ -279,6 +280,13 @@ export class MockGateway {
     for (const w of this.orderWatchers) if (w.account === o.account && w.ws.readyState === 1) w.ws.send(msg);
   }
 
+  /** Append a fill of `qty` at the order price and move to partially_filled or filled by the totals. */
+  fillOf(o: MockOrder, qty: string): void {
+    const total = Number(o.filled_quantity) + Number(qty);
+    const fills = [...o.fills, { price: o.price, quantity: qty, ts_event: nowNs(), trade_id: `SIM1-1-${o.fills.length + 1}`, position_id: 'SYN.SIM1-TICKBREW-001' }];
+    this.advance(o, total >= Number(o.quantity) ? 'filled' : 'partially_filled', { fills, filled_quantity: String(total), avg_px: o.price });
+  }
+
   private script(o: MockOrder): void {
     const d = this.stepDelayMs;
     switch (this.scenario) {
@@ -286,7 +294,14 @@ export class MockGateway {
         this.later(d, () => this.advance(o, 'received'));
         this.later(2 * d, () => this.advance(o, 'submitted'));
         this.later(3 * d, () => this.advance(o, 'accepted', { venue_order_id: 'SIM1-1' }));
-        this.later(4 * d, () => this.advance(o, 'filled', { fill: { price: o.price, quantity: o.quantity, ts_event: nowNs() } }));
+        this.later(4 * d, () => this.fillOf(o, String(o.quantity)));
+        break;
+      case 'partial': // the order becomes 10 lots; a fill of 5, then the other 5
+        this.later(d, () => this.advance(o, 'received', { quantity: '10' }));
+        this.later(2 * d, () => this.advance(o, 'submitted'));
+        this.later(3 * d, () => this.advance(o, 'accepted', { venue_order_id: 'SIM1-1' }));
+        this.later(4 * d, () => this.fillOf(o, half(String(o.quantity))));
+        this.later(6 * d, () => this.fillOf(o, String(Number(o.quantity) - Number(half(String(o.quantity))))));
         break;
       case 'denied':
         this.later(d, () => this.advance(o, 'received'));
@@ -316,12 +331,18 @@ export class MockGateway {
         if (typeof body['postDelayMs'] === 'number') this.postDelayMs = body['postDelayMs'];
         if (typeof body['stepDelayMs'] === 'number') this.stepDelayMs = body['stepDelayMs'];
         return this.send(res, 200, {});
-      case '/__mock/advance': { // {state, command_id?, late?, fill?, reason?, unknown_reason?}
+      case '/__mock/advance': { // {state, command_id?, late?, fills?, filled_quantity?, order_type?, price?, trigger_price?, quantity?, reason?, unknown_reason?}
         const all = [...this.orders.values()];
         const o = body['command_id'] ? this.orders.get(String(body['command_id']).toLowerCase()) : all[all.length - 1];
         if (!o) return this.err(res, 404, 'not_found', 'no order');
         const extra: Partial<MockOrder> = {};
-        if (body['state'] === 'filled') extra.fill = { price: o.price, quantity: '1', ts_event: nowNs() };
+        if (Array.isArray(body['fills'])) extra.fills = body['fills'] as Json[];
+        else if (body['state'] === 'filled' || body['state'] === 'partially_filled') {
+          extra.fills = [...o.fills, { price: o.price, quantity: '1', ts_event: nowNs(), trade_id: `SIM1-1-${o.fills.length + 1}`, position_id: 'SYN.SIM1-TICKBREW-001' }];
+        }
+        if (typeof body['filled_quantity'] === 'string') extra.filled_quantity = body['filled_quantity'];
+        else if (extra.fills) extra.filled_quantity = String(extra.fills.reduce((a, f) => a + Number(f['quantity']), 0));
+        for (const k of ['order_type', 'price', 'trigger_price', 'quantity'] as const) if (typeof body[k] === 'string') extra[k] = body[k] as never;
         if (body['reason']) extra.reason = String(body['reason']);
         if (body['unknown_reason']) extra.unknown_reason = String(body['unknown_reason']);
         this.advance(o, String(body['state']), extra, body['late'] === true);

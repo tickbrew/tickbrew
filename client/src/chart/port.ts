@@ -7,7 +7,11 @@ export interface OrderLine {
   id: string; price: string; kind: LineKind; label: string; side: 'buy' | 'sell';
 }
 export interface FillMarker {
-  id: string; price: string; timeMs: number; side: 'buy' | 'sell'; label: string;
+  /** Unique per fill (`<command_id>#<index>`). */
+  id: string;
+  /** command_id of the order the fill belongs to. */
+  orderId: string;
+  price: string; timeMs: number; side: 'buy' | 'sell'; label: string;
 }
 
 export interface ChartPort {

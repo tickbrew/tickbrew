@@ -1,24 +1,45 @@
 // Types for the Gateway contract (docs/gateway-api-v1.md) and the client-local order view.
 
 export type OrderState =
-  | 'forwarded' | 'received' | 'submitted' | 'accepted' | 'filled' | 'canceled' | 'expired'
-  | 'denied' | 'rejected' | 'refused' | 'unknown';
+  | 'forwarded' | 'received' | 'submitted' | 'accepted' | 'triggered' | 'pending_update' | 'pending_cancel'
+  | 'partially_filled' | 'filled' | 'canceled' | 'expired' | 'denied' | 'rejected' | 'refused' | 'unknown';
+
+export type OrderType = 'market' | 'limit' | 'stop' | 'stop_limit';
 
 export interface HistoryEntry { state: string; ts_gateway?: number; ts_event?: number }
-export interface Fill { price: string; quantity: string; ts_event: number }
+export interface Fill {
+  price: string; quantity: string; ts_event: number; trade_id?: string | null; position_id?: string | null;
+}
+
+/** A cancel or modify command of an order (docs/gateway-api-v1.md `<command>`); shown read-only. */
+export interface OrderCommand {
+  command_id: string;
+  op: 'cancel' | 'modify' | string;
+  requested?: { quantity?: string | null; price?: string | null; trigger_price?: string | null } | null;
+  state: string;
+  reason?: string | null;
+  unknown_reason?: string | null;
+  late?: boolean;
+  history?: HistoryEntry[];
+}
 
 export interface Order {
   command_id: string;
   account: string;
   symbol: string;
   side: 'buy' | 'sell';
-  order_type: string;
+  order_type: OrderType | string;
   quantity: string;
-  price: string;
-  state: OrderState;
+  /** Limit price; null for market and stop orders. */
+  price: string | null;
+  trigger_price?: string | null;
+  state: OrderState | string;
   client_order_id?: string | null;
   venue_order_id?: string | null;
-  fill?: Fill | null;
+  filled_quantity?: string | null;
+  avg_px?: string | null;
+  fills?: Fill[];
+  commands?: OrderCommand[];
   reason?: string | null;
   unknown_reason?: string | null;
   late?: boolean;

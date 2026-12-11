@@ -46,4 +46,4 @@ export async function placeBuy(page: Page) {
 
 export const rows = (page: Page) => page.getByTestId('order-row');
 export const shot = (page: Page, name: string) => page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
-export const tb = (page: Page) => page.evaluate(() => (window as unknown as { __tickbrew: { lines: Array<{ kind: string; price: string; label: string }>; markers: Array<{ price: string; label: string }> } }).__tickbrew);
+export const tb = (page: Page) => page.evaluate(() => (window as unknown as { __tickbrew: { lines: Array<{ kind: string; price: string; label: string }>; markers: Array<{ id: string; price: string; label: string }> } }).__tickbrew);
