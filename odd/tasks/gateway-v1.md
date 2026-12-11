@@ -89,7 +89,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
 | T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
-| T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | in progress (L15) | |
+| T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | in review (Neon pass 1; L16) | `b802823`; docs `b0719bc` (L16) |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
@@ -241,3 +241,16 @@ introduced by the fix and confirmed at `node.rs:560`: `driver` runs on `spawn_lo
 panic there is swallowed, the engine keeps answering `ping`, and open orders freeze instead of becoming `unknown`;
 two minor remainders (a per-tick wait and scan when no `stop_limit` is open; test helpers that still hang on a slow
 start). To save a writer launch, all three go into T3 as step 0. T2 closes; T3 launched on tickbrew-writer.
+
+**L16 (2026-12-10):** T3 committed as `b802823` (11 files, +3792/-191, all inside the declared surfaces). Step 0:
+a driver or order-event invariant failure now records a fatal error, stops the node and exits the engine nonzero
+(RED observed: a driver panic was swallowed before the fix); the fault hook `TICKBREW_ENGINE_FAULT` exists only under
+`debug_assertions`; quote steps wait and scan only while an untriggered `stop_limit` is open; test helpers fail fast.
+NautilusTrader 0.69 sandbox facts: cancel goes straight to `canceled` and modify to `updated` (no `pending_*`);
+`updated` keeps status `accepted`; a cancel must go to the execution engine (the risk engine ignores `CancelOrder`);
+modify below the filled quantity is `modify_rejected`. Writer deviations accepted into the contract (`b0719bc`):
+risk denials `CancelDenied`/`ModifyDenied` are sent as `cancel_rejected`/`modify_rejected`; a command `refused` by the
+engine after the `202` exits the CLI with `6`. Other deviations: market-order modify is `400` even when the order is
+terminal; second-command-in-flight and `superseded` are deterministic only with the stub engine. RED for the
+cancel/modify tests was compile-level or partial. `cargo test --workspace`: 0 failures (proto 21, engine lib 18,
+engine protocol 49, gateway lib 21, cli 30, e2e 33). Neon pass 1 launched.
