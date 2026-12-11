@@ -2,7 +2,7 @@
 
 import { CandleAggregator } from './candles.ts';
 import type { ChartPort, FillMarker, OrderLine } from './chart/port.ts';
-import { displayFor, formatTs } from './display.ts';
+import { displayFor, formatTs, orderLineLabel, orderSummary } from './display.ts';
 import * as api from './api.ts';
 import { MenuSession, type SubmitIntent } from './gesture.ts';
 import type { AccountInfo, OrderView } from './model.ts';
@@ -170,10 +170,10 @@ export class App {
     tbody.innerHTML = '';
     for (const v of views) {
       const d = displayFor(v);
-      if (d.showLine) lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: lineLabel(v, d.label, d.late) });
-      if (d.showMarker && v.order?.fill) {
-        markers.push({ id: v.command_id, price: v.order.fill.price, timeMs: Math.round(v.order.fill.ts_event / 1e6), side: v.side,
-          label: `Fill ${v.order.fill.price} ${formatTs(v.order.fill.ts_event)}${d.late ? ' (late)' : ''}` });
+      if (d.showLine && v.price !== '') lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: orderLineLabel(v, d.label, d.late) });
+      for (const [i, f] of d.fills.entries()) {
+        markers.push({ id: `${v.command_id}#${i}`, orderId: v.command_id, price: f.price, timeMs: Math.round(f.ts_event / 1e6), side: v.side,
+          label: `Fill ${f.quantity} @ ${f.price} ${formatTs(f.ts_event)}${d.late ? ' (late)' : ''}` });
       }
       tbody.appendChild(rowFor(v, d));
     }
@@ -183,19 +183,15 @@ export class App {
   }
 }
 
-function lineLabel(v: OrderView, label: string, late: boolean): string {
-  return `${v.side === 'buy' ? 'Buy' : 'Sell'} ${v.quantity} @ ${v.price} · ${label}${late ? ' (late)' : ''}`;
-}
-
 function rowFor(v: OrderView, d: ReturnType<typeof displayFor>): HTMLTableRowElement {
   const tr = document.createElement('tr');
   tr.dataset['testid'] = 'order-row';
   tr.setAttribute('data-testid', 'order-row');
   tr.dataset['commandId'] = v.command_id;
-  tr.dataset['state'] = d.label.toLowerCase();
+  tr.dataset['state'] = d.key;
   tr.dataset['tone'] = d.tone;
   const c1 = document.createElement('td');
-  c1.textContent = `${v.side === 'buy' ? 'Buy' : 'Sell'} limit ${v.quantity} @ ${v.price}`;
+  c1.textContent = orderSummary(v);
   const c2 = document.createElement('td');
   const st = document.createElement('div');
   st.className = 'state';
@@ -212,9 +208,10 @@ function rowFor(v: OrderView, d: ReturnType<typeof displayFor>): HTMLTableRowEle
       line.textContent = `${h.state} ${formatTs(h.ts_event ?? h.ts_gateway ?? null)}`;
       c3.appendChild(line);
     }
-    if (v.order.fill) {
+    for (const fl of d.fills) {
       const f = document.createElement('div');
-      f.textContent = `fill ${v.order.fill.price} @ ${formatTs(v.order.fill.ts_event)}`;
+      f.setAttribute('data-testid', 'fill-entry');
+      f.textContent = `fill ${fl.quantity} @ ${fl.price} ${formatTs(fl.ts_event)}`;
       c3.appendChild(f);
     }
   } else {

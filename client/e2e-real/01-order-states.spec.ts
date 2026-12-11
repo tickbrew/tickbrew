@@ -69,13 +69,14 @@ test('AC3: right-click Buy limit shows Submitted, Accepted and Filled, each from
       await shot(page, `ac3-${n}-${state}`);
 
       if (state === 'filled') {
-        const fill = order.fill!;
+        expect(order.fills.length).toBeGreaterThan(0);
+        const fill = order.fills[0]!;
         expect(Number.isInteger(fill.ts_event)).toBe(true);
         expect(Number(fill.price)).toBeLessThanOrEqual(Number(price));
-        await expect(row.locator('td.hist')).toContainText(`fill ${fill.price} @ ${formatTs(fill.ts_event)}`);
+        for (const fl of order.fills) await expect(row.locator('td.hist')).toContainText(`fill ${fl.quantity} @ ${fl.price} ${formatTs(fl.ts_event)}`);
         const t = await tb(page);
         expect(t.lines.filter((l) => l.id === commandId)).toHaveLength(0); // working line removed
-        expect(t.markers.find((m) => m.id === commandId)!.price).toBe(fill.price); // marker at the engine's fill price
+        expect(t.markers.filter((m) => m.orderId === commandId).map((m) => m.price)).toEqual(order.fills.map((f) => f.price)); // one marker per fill, at the engine's fill price
         break;
       }
     }

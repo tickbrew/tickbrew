@@ -9,20 +9,38 @@ import path from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 
 type Json = Record<string, unknown>;
-export type Scenario = 'fill' | 'denied' | 'rejected' | 'unknown' | 'manual' | 'post_failure';
+export type Scenario = 'fill' | 'partial' | 'denied' | 'rejected' | 'unknown' | 'manual' | 'post_failure';
 
 const TOKENS: Record<string, string> = { 'dev-alice': 'alice', 'dev-bob': 'bob' };
 const OWNERS: Record<string, string> = { 'SIM-001': 'alice', 'SIM-002': 'bob' };
 
 interface HistoryEntry { state: string; ts_gateway?: number; ts_event?: number }
 interface MockOrder extends Json {
-  command_id: string; account: string; state: string; price: string; side: string;
-  fill: Json | null; reason: string | null; unknown_reason: string | null; late: boolean; history: HistoryEntry[];
+  command_id: string; account: string; state: string; price: string | null; side: string;
+  fills: Json[]; filled_quantity: string; avg_px: string | null; trigger_price: string | null; commands: Json[]; reason: string | null; unknown_reason: string | null; late: boolean; history: HistoryEntry[];
 }
 
 export interface MockOptions { port?: number; staticDir?: string; quoteIntervalMs?: number; stepDelayMs?: number }
 
 const nowNs = (): number => Date.now() * 1e6;
+
+/** Exact decimal helpers on non-negative decimal strings (BigInt on a common scale; no float math). */
+function scaled(a: string, b: string): [bigint, bigint, number] {
+  const fa = a.split('.')[1] ?? '', fb = b.split('.')[1] ?? '';
+  const scale = Math.max(fa.length, fb.length);
+  const to = (t: string): bigint => { const [i, f = ''] = t.split('.'); return BigInt(i! + f.padEnd(scale, '0')); };
+  return [to(a), to(b), scale];
+}
+function fromScaled(v: bigint, scale: number): string {
+  const neg = v < 0n; const t = (neg ? -v : v).toString().padStart(scale + 1, '0');
+  const i = t.slice(0, t.length - scale), f = t.slice(t.length - scale).replace(/0+$/, '');
+  return `${neg ? '-' : ''}${i}${f ? '.' + f : ''}`;
+}
+export const decAdd = (a: string, b: string): string => { const [x, y, s] = scaled(a, b); return fromScaled(x + y, s); };
+export const decSub = (a: string, b: string): string => { const [x, y, s] = scaled(a, b); return fromScaled(x - y, s); };
+export const decGte = (a: string, b: string): boolean => { const [x, y] = scaled(a, b); return x >= y; };
+/** Half of a whole-number quantity, at least 1. */
+const half = (q: string): string => { const h = BigInt(q.split('.')[0]!) / 2n; return String(h < 1n ? 1n : h); };
 
 export class MockGateway {
   server: http.Server;
@@ -67,7 +85,7 @@ export class MockGateway {
 
   reset(): void {
     this.orders.clear(); this.byKey.clear(); this.submitLog = []; this.grants.clear();
-    this.scenario = 'fill'; this.postDelayMs = 0; this.seq = 0;
+    this.scenario = 'fill'; this.postDelayMs = 0; this.seq = 0; this.stepDelayMs = this.opts.stepDelayMs ?? 250;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
   }
@@ -248,7 +266,7 @@ export class MockGateway {
     if (this.scenario === 'post_failure') { req.socket.destroy(); return; }
     const o: MockOrder = {
       command_id: cid, account, symbol: 'SYN', side: body['side'], order_type: 'limit', quantity: body['quantity'],
-      price: body['price'], state: 'forwarded', client_order_id: null, venue_order_id: null, fill: null, reason: null, unknown_reason: null, late: false,
+      price: body['price'], trigger_price: null, state: 'forwarded', client_order_id: null, venue_order_id: null, fills: [], filled_quantity: '0', avg_px: null, commands: [], reason: null, unknown_reason: null, late: false,
       history: [{ state: 'forwarded', ts_gateway: nowNs() }],
     };
     this.orders.set(key, o); this.byKey.set(key, key);
@@ -279,6 +297,13 @@ export class MockGateway {
     for (const w of this.orderWatchers) if (w.account === o.account && w.ws.readyState === 1) w.ws.send(msg);
   }
 
+  /** Append a fill of `qty` at the order price and move to partially_filled or filled by the totals. */
+  fillOf(o: MockOrder, qty: string): void {
+    const total = decAdd(o.filled_quantity, qty);
+    const fills = [...o.fills, { price: o.price, quantity: qty, ts_event: nowNs(), trade_id: `SIM1-1-${o.fills.length + 1}`, position_id: 'SYN.SIM1-TICKBREW-001' }];
+    this.advance(o, decGte(total, String(o.quantity)) ? 'filled' : 'partially_filled', { fills, filled_quantity: total, avg_px: o.price });
+  }
+
   private script(o: MockOrder): void {
     const d = this.stepDelayMs;
     switch (this.scenario) {
@@ -286,7 +311,14 @@ export class MockGateway {
         this.later(d, () => this.advance(o, 'received'));
         this.later(2 * d, () => this.advance(o, 'submitted'));
         this.later(3 * d, () => this.advance(o, 'accepted', { venue_order_id: 'SIM1-1' }));
-        this.later(4 * d, () => this.advance(o, 'filled', { fill: { price: o.price, quantity: o.quantity, ts_event: nowNs() } }));
+        this.later(4 * d, () => this.fillOf(o, String(o.quantity)));
+        break;
+      case 'partial': // the order becomes 10 lots; a fill of 5, then the other 5
+        this.later(d, () => this.advance(o, 'received', { quantity: '10' }));
+        this.later(2 * d, () => this.advance(o, 'submitted'));
+        this.later(3 * d, () => this.advance(o, 'accepted', { venue_order_id: 'SIM1-1' }));
+        this.later(4 * d, () => this.fillOf(o, half(String(o.quantity))));
+        this.later(6 * d, () => this.fillOf(o, decSub(String(o.quantity), half(String(o.quantity)))));
         break;
       case 'denied':
         this.later(d, () => this.advance(o, 'received'));
@@ -316,12 +348,21 @@ export class MockGateway {
         if (typeof body['postDelayMs'] === 'number') this.postDelayMs = body['postDelayMs'];
         if (typeof body['stepDelayMs'] === 'number') this.stepDelayMs = body['stepDelayMs'];
         return this.send(res, 200, {});
-      case '/__mock/advance': { // {state, command_id?, late?, fill?, reason?, unknown_reason?}
+      case '/__mock/advance': { // {state, command_id?, late?, fills?, filled_quantity?, order_type?, price?, trigger_price?, quantity?, reason?, unknown_reason?}
         const all = [...this.orders.values()];
         const o = body['command_id'] ? this.orders.get(String(body['command_id']).toLowerCase()) : all[all.length - 1];
         if (!o) return this.err(res, 404, 'not_found', 'no order');
         const extra: Partial<MockOrder> = {};
-        if (body['state'] === 'filled') extra.fill = { price: o.price, quantity: '1', ts_event: nowNs() };
+        for (const k of ['order_type', 'price', 'trigger_price', 'quantity'] as const) {
+          if (typeof body[k] === 'string' || ((k === 'price' || k === 'trigger_price') && body[k] === null)) extra[k] = body[k] as never;
+        }
+        const price = 'price' in extra ? extra.price ?? null : o.price;
+        if (Array.isArray(body['fills'])) extra.fills = body['fills'] as Json[];
+        else if (body['state'] === 'filled' || body['state'] === 'partially_filled') {
+          extra.fills = [...o.fills, { price, quantity: '1', ts_event: nowNs(), trade_id: `SIM1-1-${o.fills.length + 1}`, position_id: 'SYN.SIM1-TICKBREW-001' }];
+        }
+        if (typeof body['filled_quantity'] === 'string') extra.filled_quantity = body['filled_quantity'];
+        else if (extra.fills) extra.filled_quantity = extra.fills.reduce((a, f) => decAdd(a, String(f['quantity'])), '0');
         if (body['reason']) extra.reason = String(body['reason']);
         if (body['unknown_reason']) extra.unknown_reason = String(body['unknown_reason']);
         this.advance(o, String(body['state']), extra, body['late'] === true);

@@ -16,6 +16,15 @@ describe('order store', () => {
     expect(s.all()).toHaveLength(1);
     expect(s.all()[0]!.order?.state).toBe('forwarded');
   });
+  it('the line price is the limit price, the trigger for a stop, and fills[] are kept as received', () => {
+    const s = new OrderStore();
+    const fills = [{ price: '99.75', quantity: '1', ts_event: 5, trade_id: 't', position_id: 'p' }];
+    s.applyOrder(mk('partially_filled', 2, { quantity: '3', filled_quantity: '1', fills }));
+    expect(s.all()[0]!.price).toBe('99.75');
+    expect(s.all()[0]!.order?.fills).toEqual(fills);
+    s.applyOrder(mk('accepted', 3, { order_type: 'stop', price: null, trigger_price: '100.75' }));
+    expect(s.all()[0]!.price).toBe('100.75');
+  });
   it('a stale POST response never overwrites a newer watch update', () => {
     const s = new OrderStore();
     s.applyOrder(mk('accepted', 3));

@@ -12,7 +12,8 @@ export const VIEWPORT = { width: 1280, height: 720 };
 export interface Order {
   command_id: string; account: string; symbol: string; side: string; price: string; state: string;
   reason: string | null; unknown_reason: string | null; late: boolean;
-  fill: { price: string; quantity: string; ts_event: number } | null;
+  order_type?: string; quantity?: string; filled_quantity?: string; avg_px?: string | null;
+  fills: Array<{ price: string; quantity: string; ts_event: number; trade_id?: string; position_id?: string }>;
   history: Array<{ state: string; ts_event?: number; ts_gateway?: number }>;
 }
 
@@ -25,7 +26,7 @@ export const rowOf = (page: Page, commandId: string) => page.locator(`tr[data-co
 export const tb = (page: Page) => page.evaluate(() => (window as unknown as {
   __tickbrew: {
     lines: Array<{ id: string; kind: string; price: string; label: string }>;
-    markers: Array<{ id: string; price: string; label: string }>;
+    markers: Array<{ id: string; orderId: string; price: string; label: string }>;
   };
 }).__tickbrew);
 

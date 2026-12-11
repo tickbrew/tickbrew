@@ -91,7 +91,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
-| T5 | S10 | tickbrew-writer | todo | |
+| T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
@@ -307,3 +307,37 @@ netting and flip unit tests fail) and B (`"100.29"`); D had no RED. Trailing-zer
 pass 2 (`/var/tmp/tickbrew-gateway-v1/neon-t4-r2.md`): all three FIXED, per-cycle book checked, no new defects, NO
 BLOCKERS. T4 done. Next: T5 (S10, client to `/v1`, `fills[]`, positions keyed by `position_id` and `ts_opened` if the
 client shows them).
+
+**L22 (2026-12-11):** Cut point agreed with the maintainer: "Hacer T5 y cortar antes de T6 (Recomendado)"; T6 starts
+in a new chat after 2026-12-11 15:27Z, when agy Claude has quota. T5 launched on tickbrew-writer
+(`/var/tmp/tickbrew-gateway-v1/t5-prompt.md`). The client already uses `/v1/ns/...`, `tickbrew.v1` and the `/v1` vite
+proxy; what remains is the v0 single `order.fill` (model, app, display, mock, e2e-real) and the v1 states and order
+types in `display.ts`. No positions panel in T5 (S10 does not ask for one).
+
+**L23 (2026-12-11):** T5 committed as `f1093d1` (13 files, +279/-58, all inside `client/**`). Writer report: `Order` with
+`fills[]`, `filled_quantity`, `avg_px`, `order_type`, `trigger_price`, `commands` (typed, not rendered); `display.ts`
+treats `partially_filled`, `pending_cancel`, `pending_update`, `triggered` as working, `canceled`/`expired` hide the
+line, one marker per fill, stop/stop-limit labels, an unknown state string renders neutral; `data-state` is the raw
+state; the mock emits v1 orders and a partial scenario. Open UX choice for the chart feature (not decided here): a
+stop-limit line is drawn at its limit price with the trigger in the label. RED observed in `display.test.ts` (15
+failed). Verification: typecheck ok, vitest 84 passed, Playwright mock 10/10, `npm run test:real` 5/5 (run by the
+orchestrator after the release build; the first waits used `pgrep -f`, which matches its own command line and never
+ends). Neon pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t5-r1.md`): NO BLOCKERS; 2 major (a market order draws a line
+at price 0, confirmed at `client/src/display.ts:138` and `client/src/app.ts:173`; a racy 600 ms window in the
+partial-fill Playwright test), 1 minor (float math and `null` prices in the mock), 2 pre-existing (mock `stepDelayMs`
+not reset, taken into the batch; `(late)` label not refreshed on existing fill markers, follow-up). One fix batch
+launched on tickbrew-writer (`t5-fix-prompt.md`).
+
+**L24 (2026-12-11):** T5 fix batch committed as `920b485` (6 files, +125/-13, inside `client/**`): a view without a
+line price never draws a line (`displayFor`, and a guard in `app.ts`); the partial-fill Playwright test is driven by
+manual mock steps; the mock does BigInt-scaled quantity math, accepts `null` prices, uses the advanced price on its
+default fill, and restores `stepDelayMs` on reset. RED observed for items 1 (9 vitest cases), 3 and 4. Verification
+by the writer: typecheck ok, vitest 98 passed, Playwright mock 11/11, `test:real` 5/5. Neon pass 2
+(`/var/tmp/tickbrew-gateway-v1/neon-t5-r2.md`; the first attempt exited 3 because agy may not read `/var/tmp`, so the
+findings now go inline in the focus): all four FIXED, NO BLOCKERS. Two new minor findings in test-only code, left as
+follow-ups (no second correction for new findings): the mock builds a default fill with a `null` price after an
+order was advanced to market with `price: null`; `client/tests/mock.test.ts:110` asserts `avg_px ?? '101.00'`, which
+is vacuous. Follow-ups so far: the `link.rs` write-error race (L20), the `(late)` label on existing fill markers (L23),
+these two mock items, the unused `mut` in `crates/tickbrew/tests/e2e.rs`. T5 done. Session cut here (L22); next: T6
+(S12) in a new chat, on agy `write.sh` if its Claude quota is back after 2026-12-11 15:27Z. Branch: 27 commits over
+`origin/main` (+11410/-1077), not pushed, no PR; publishing needs the `ask-on-risk` chain decision.

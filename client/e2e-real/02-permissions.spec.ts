@@ -91,8 +91,9 @@ test('AC6b, AC6c and AC7: a read grant shares live order events (browser and CLI
     expect(final.state).toBe('filled');
     for (const p of [a.page, b.page]) {
       const t = await tb(p);
-      expect(t.markers.find((m) => m.id === commandId)!.price).toBe(final.fill!.price);
-      expect(t.markers.find((m) => m.id === commandId)!.label).toContain(final.fill!.price);
+      const ms = t.markers.filter((m) => m.orderId === commandId);
+      expect(ms.map((m) => m.price)).toEqual(final.fills.map((f) => f.price));
+      ms.forEach((m, i) => expect(m.label).toContain(final.fills[i]!.price));
       expect(t.lines.filter((l) => l.id === commandId)).toHaveLength(0);
     }
     await shot(b.page, 'ac6b-bob-sees-alice-order');
@@ -110,7 +111,7 @@ test('AC6b, AC6c and AC7: a read grant shares live order events (browser and CLI
     expect(states.indexOf('filled')).toBeGreaterThan(states.indexOf('accepted'));
     const cliFilled = updates[updates.length - 1]!;
     expect(cliFilled).toEqual(final);
-    await expect(bobRow.locator('td.hist')).toContainText(`fill ${cliFilled.fill!.price} @ ${formatTs(cliFilled.fill!.ts_event)}`);
+    await expect(bobRow.locator('td.hist')).toContainText(`fill ${cliFilled.fills[0]!.quantity} @ ${cliFilled.fills[0]!.price} ${formatTs(cliFilled.fills[0]!.ts_event)}`);
     for (const h of cliFilled.history) {
       if (h.ts_event != null) await expect(bobRow.locator('td.hist')).toContainText(`${h.state} ${formatTs(h.ts_event)}`);
     }
