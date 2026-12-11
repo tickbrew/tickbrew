@@ -6,7 +6,9 @@ use std::{collections::HashMap, sync::Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, OrderEventKind, OrderStatus};
+use tickbrew_proto::{
+    ConversionRoute, ConversionStage, EngineMessage, OrderEventKind, OrderStatus, StopInMarket,
+};
 
 use crate::module::Hub;
 
@@ -107,6 +109,8 @@ pub enum CommandState {
     Applied,
     Rejected,
     Refused,
+    /// A modify that moved a stop's trigger into the market and began converting the order.
+    Converted,
     Superseded,
     Unknown,
 }
@@ -118,12 +122,13 @@ impl CommandState {
     }
 }
 
-/// The values a modify asks for; absent ones are `null`.
+/// The values a modify asks for; absent ones are `null`, and the `stop_in_market` that applies to it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Requested {
     pub quantity: Option<String>,
     pub price: Option<String>,
     pub trigger_price: Option<String>,
+    pub stop_in_market: StopInMarket,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -179,6 +184,14 @@ pub struct Order {
     pub reason: Option<String>,
     pub unknown_reason: Option<UnknownReason>,
     pub late: bool,
+    /// The choice resolved for the submit (for a market order a conversion created, the choice that made it).
+    pub stop_in_market: StopInMarket,
+    /// `true` only for a market order created by a `together` conversion.
+    pub reduce_only: bool,
+    /// The `command_id` of the stop this market order replaced.
+    pub converted_from: Option<String>,
+    /// The `command_id` of the market order this stop became.
+    pub converted_to: Option<String>,
     /// Every cancel and modify of the order, in the order they were sent.
     pub commands: Vec<Command>,
     pub history: Vec<HistoryEntry>,
@@ -195,6 +208,7 @@ pub struct NewOrder {
     pub quantity: String,
     pub price: Option<String>,
     pub trigger_price: Option<String>,
+    pub stop_in_market: StopInMarket,
 }
 
 pub fn now_ns() -> u64 {
@@ -324,6 +338,14 @@ impl Inner {
             CommandState::Applied | CommandState::Rejected | CommandState::Refused => {
                 command.state.is_open() || command.state == CommandState::Unknown
             }
+            // The conversion follows the `modify_rejected` that NautilusTrader answered first.
+            CommandState::Converted => {
+                command.state.is_open()
+                    || matches!(
+                        command.state,
+                        CommandState::Unknown | CommandState::Rejected
+                    )
+            }
             CommandState::Superseded => command.state.is_open(),
             CommandState::Forwarded => false,
         };
@@ -356,6 +378,55 @@ impl Inner {
                 self.move_command((idx, c), CommandState::Superseded, None, None, ts_event);
             }
         }
+    }
+
+    /// Records the market order of a conversion of the stop at `stop` as `received`, at `<stop command_id>.m`,
+    /// and links the two. Returns the new order; `None` when it already exists (a repeated line changes nothing).
+    fn create_market(
+        &mut self,
+        stop: usize,
+        market_command_id: &str,
+        quantity: &str,
+        reduce_only: bool,
+    ) -> Option<Order> {
+        let market_key = key(market_command_id);
+        if self.by_command.contains_key(&market_key) {
+            return None;
+        }
+        let from = &mut self.orders[stop];
+        from.converted_to = Some(market_command_id.to_owned());
+        let order = Order {
+            command_id: market_command_id.to_owned(),
+            account: from.account.clone(),
+            symbol: from.symbol.clone(),
+            side: from.side.clone(),
+            order_type: "market".to_owned(),
+            quantity: quantity.to_owned(),
+            price: None,
+            trigger_price: None,
+            state: State::Received,
+            client_order_id: None,
+            venue_order_id: None,
+            filled_quantity: None,
+            avg_px: None,
+            fills: Vec::new(),
+            reason: None,
+            unknown_reason: None,
+            late: false,
+            stop_in_market: StopInMarket::Market,
+            reduce_only,
+            converted_from: Some(from.command_id.clone()),
+            converted_to: None,
+            commands: Vec::new(),
+            history: vec![HistoryEntry {
+                state: State::Received,
+                ts_gateway: Some(now_ns()),
+                ts_event: None,
+            }],
+        };
+        self.by_command.insert(market_key, self.orders.len());
+        self.orders.push(order.clone());
+        Some(order)
     }
 
     fn command_at(&self, command_id: &str) -> Option<(usize, usize)> {
@@ -430,6 +501,10 @@ impl OrderBook {
             reason: None,
             unknown_reason: None,
             late: false,
+            stop_in_market: new.stop_in_market,
+            reduce_only: false,
+            converted_from: None,
+            converted_to: None,
             commands: Vec::new(),
             history: vec![HistoryEntry {
                 state: State::Forwarded,
@@ -787,6 +862,73 @@ impl OrderBook {
                     return;
                 }
             }
+            EngineMessage::Conversion {
+                stage,
+                order_command_id,
+                cause_command_id,
+                market_command_id,
+                route,
+                quantity,
+                reduce_only,
+                reason,
+                ..
+            } => {
+                let Some(&idx) = inner.by_command.get(&key(order_command_id)) else {
+                    return;
+                };
+                let mut updated = Vec::new();
+                let market_now = matches!(
+                    (stage, route),
+                    (
+                        ConversionStage::Started,
+                        ConversionRoute::Direct | ConversionRoute::Together
+                    ) | (ConversionStage::MarketSubmitted, _)
+                );
+                if market_now && let Some(quantity) = quantity {
+                    if let Some(market) = inner.create_market(
+                        idx,
+                        market_command_id,
+                        quantity,
+                        *reduce_only == Some(true),
+                    ) {
+                        updated.push(market);
+                    }
+                    updated.push(inner.orders[idx].clone());
+                }
+                // A converted modify is `converted` from the moment the engine begins; an `aborted` conversion
+                // says why no market order follows.
+                if let Some(at) = inner.command_at(cause_command_id) {
+                    let changed = match stage {
+                        ConversionStage::Started => {
+                            let moved =
+                                inner.move_command(at, CommandState::Converted, None, None, None);
+                            if moved {
+                                // The refusal NautilusTrader sent first is superseded: from here on `reason`
+                                // is set only if the conversion is aborted.
+                                inner.orders[at.0].commands[at.1].reason = None;
+                            }
+                            moved
+                        }
+                        ConversionStage::Aborted => {
+                            let command = &mut inner.orders[at.0].commands[at.1];
+                            let settled = command.state == CommandState::Converted
+                                && command.reason.is_none();
+                            if settled {
+                                command.reason = reason.clone();
+                            }
+                            settled
+                        }
+                        ConversionStage::MarketSubmitted => false,
+                    };
+                    if changed {
+                        updated.push(inner.orders[at.0].clone());
+                    }
+                }
+                for order in &updated {
+                    self.publish(order);
+                }
+                return;
+            }
             _ => None,
         };
         if let Some(order) = changed {
@@ -810,6 +952,7 @@ mod tests {
             quantity: "1".into(),
             price: Some("99.75".into()),
             trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
         }
     }
 
@@ -901,6 +1044,7 @@ mod tests {
             quantity: Some("5".into()),
             price: Some("99.50".into()),
             trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
         };
         book.dispatch("SIM-001", "aa", CommandOp::Modify, id, Some(requested))
     }
@@ -1244,5 +1388,270 @@ mod tests {
             "aa",
         ));
         assert_eq!(book.orders_of("SIM-001")[0].state, State::Triggered);
+    }
+
+    fn conversion(
+        stage: ConversionStage,
+        route: ConversionRoute,
+        cause: &str,
+        quantity: Option<&str>,
+        reduce_only: Option<bool>,
+        reason: Option<&str>,
+    ) -> EngineMessage {
+        EngineMessage::Conversion {
+            stage,
+            account: "SIM-001".into(),
+            order_command_id: "aa".into(),
+            cause_command_id: cause.into(),
+            market_command_id: "aa.m".into(),
+            route,
+            quantity: quantity.map(str::to_owned),
+            reduce_only,
+            reason: reason.map(str::to_owned),
+        }
+    }
+
+    fn modify_with_choice(book: &OrderBook, id: &str, choice: StopInMarket) {
+        let requested = Requested {
+            quantity: None,
+            price: None,
+            trigger_price: Some("100.00".into()),
+            stop_in_market: choice,
+        };
+        assert!(matches!(
+            book.dispatch("SIM-001", "aa", CommandOp::Modify, id, Some(requested)),
+            Dispatched::New(..)
+        ));
+        book.apply_engine(&cause(
+            OrderEventKind::ModifyRejected,
+            OrderStatus::Accepted,
+            id,
+            Some("STOP_MARKET SELL order new stop px of 100.00 was in the market: bid=100.00, ask=100.25"),
+        ));
+    }
+
+    fn order_of(book: &OrderBook, id: &str) -> Order {
+        book.order_of_account("SIM-001", id).unwrap()
+    }
+
+    #[test]
+    fn a_converted_submit_creates_the_market_order_as_received_and_links_both() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let mut new = new_order("aa");
+        new.order_type = "stop".into();
+        new.price = None;
+        new.trigger_price = Some("100.25".into());
+        new.stop_in_market = StopInMarket::Market;
+        assert!(matches!(book.submit(new), Submitted::New(_)));
+        book.apply_engine(&event(
+            OrderEventKind::Rejected,
+            OrderStatus::Rejected,
+            "aa",
+        ));
+        assert_eq!(order_of(&book, "aa").state, State::Rejected);
+        book.apply_engine(&conversion(
+            ConversionStage::Started,
+            ConversionRoute::Direct,
+            "aa",
+            Some("3"),
+            Some(false),
+            None,
+        ));
+        let stop = order_of(&book, "aa");
+        assert_eq!(
+            stop.state,
+            State::Rejected,
+            "the stop keeps NautilusTrader's answer"
+        );
+        assert_eq!(stop.converted_to.as_deref(), Some("aa.m"));
+        assert_eq!(stop.stop_in_market, StopInMarket::Market);
+        let market = order_of(&book, "aa.m");
+        assert_eq!(
+            (
+                market.state,
+                market.order_type.as_str(),
+                market.side.as_str(),
+                market.symbol.as_str(),
+                market.quantity.as_str(),
+                market.reduce_only,
+                market.converted_from.as_deref(),
+                market.converted_to.as_deref()
+            ),
+            (
+                State::Received,
+                "market",
+                "buy",
+                "SYN",
+                "3",
+                false,
+                Some("aa"),
+                None
+            )
+        );
+        assert_eq!(market.history.len(), 1);
+        assert_eq!(
+            book.orders_of("SIM-001")
+                .iter()
+                .map(|o| o.command_id.clone())
+                .collect::<Vec<_>>(),
+            ["aa", "aa.m"]
+        );
+        // The market order follows its own engine events, case-insensitively, and the stop is not touched.
+        book.apply_engine(&event(
+            OrderEventKind::Submitted,
+            OrderStatus::Submitted,
+            "aa.m",
+        ));
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "AA.m"));
+        assert_eq!(order_of(&book, "aa.m").state, State::Filled);
+        assert_eq!(order_of(&book, "aa").state, State::Rejected);
+        // A repeated line creates nothing more.
+        book.apply_engine(&conversion(
+            ConversionStage::Started,
+            ConversionRoute::Direct,
+            "aa",
+            Some("3"),
+            Some(false),
+            None,
+        ));
+        assert_eq!(book.orders_of("SIM-001").len(), 2);
+        assert_eq!(order_of(&book, "aa.m").state, State::Filled);
+    }
+
+    #[test]
+    fn a_together_conversion_marks_the_market_order_reduce_only_and_the_modify_converted_after_rejected()
+     {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        modify_with_choice(&book, "m1", StopInMarket::Market);
+        assert_eq!(the_command(&book, 0).state, CommandState::Rejected);
+        book.apply_engine(&conversion(
+            ConversionStage::Started,
+            ConversionRoute::Together,
+            "m1",
+            Some("4"),
+            Some(true),
+            None,
+        ));
+        let command = the_command(&book, 0);
+        assert_eq!(command.state, CommandState::Converted);
+        assert_eq!(
+            command.history.iter().map(|h| h.state).collect::<Vec<_>>(),
+            [
+                CommandState::Forwarded,
+                CommandState::Rejected,
+                CommandState::Converted
+            ]
+        );
+        assert_eq!(
+            command.reason, None,
+            "the refusal is superseded by the conversion"
+        );
+        assert!(order_of(&book, "aa.m").reduce_only);
+        assert_eq!(order_of(&book, "aa").converted_to.as_deref(), Some("aa.m"));
+        // The stop then follows the engine's own cancel; the converted command is terminal and stays so.
+        book.apply_engine(&event(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            "aa",
+        ));
+        let stop = order_of(&book, "aa");
+        assert_eq!(stop.state, State::Canceled);
+        assert_eq!(stop.commands[0].state, CommandState::Converted);
+        assert!(!stop.commands[0].late);
+    }
+
+    #[test]
+    fn a_cancel_first_conversion_links_the_orders_only_when_the_market_order_is_submitted() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        modify_with_choice(&book, "m1", StopInMarket::Market);
+        book.apply_engine(&conversion(
+            ConversionStage::Started,
+            ConversionRoute::CancelFirst,
+            "m1",
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(the_command(&book, 0).state, CommandState::Converted);
+        assert!(order_of(&book, "aa").converted_to.is_none());
+        assert!(book.order_of_account("SIM-001", "aa.m").is_none());
+        book.apply_engine(&event(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            "aa",
+        ));
+        book.apply_engine(&conversion(
+            ConversionStage::MarketSubmitted,
+            ConversionRoute::CancelFirst,
+            "m1",
+            Some("6"),
+            Some(false),
+            None,
+        ));
+        let market = order_of(&book, "aa.m");
+        assert_eq!(
+            (market.state, market.quantity.as_str(), market.reduce_only),
+            (State::Received, "6", false)
+        );
+        assert_eq!(order_of(&book, "aa").converted_to.as_deref(), Some("aa.m"));
+        assert_eq!(the_command(&book, 0).state, CommandState::Converted);
+    }
+
+    #[test]
+    fn an_aborted_conversion_leaves_the_modify_converted_with_a_reason_and_no_market_order() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        modify_with_choice(&book, "m1", StopInMarket::Market);
+        book.apply_engine(&conversion(
+            ConversionStage::Started,
+            ConversionRoute::CancelFirst,
+            "m1",
+            None,
+            None,
+            None,
+        ));
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "aa"));
+        book.apply_engine(&conversion(
+            ConversionStage::Aborted,
+            ConversionRoute::CancelFirst,
+            "m1",
+            None,
+            None,
+            Some("stop_filled"),
+        ));
+        let stop = order_of(&book, "aa");
+        assert_eq!(stop.state, State::Filled);
+        assert!(stop.converted_to.is_none());
+        let command = &stop.commands[0];
+        assert_eq!(
+            (command.state, command.reason.as_deref()),
+            (CommandState::Converted, Some("stop_filled"))
+        );
+        assert!(book.order_of_account("SIM-001", "aa.m").is_none());
+    }
+
+    #[test]
+    fn a_conversion_of_an_unknown_order_or_for_an_unknown_command_changes_nothing() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        let lines = |cause: &str, order: &str| EngineMessage::Conversion {
+            stage: ConversionStage::Started,
+            account: "SIM-001".into(),
+            order_command_id: order.into(),
+            cause_command_id: cause.into(),
+            market_command_id: format!("{order}.m"),
+            route: ConversionRoute::Direct,
+            quantity: Some("1".into()),
+            reduce_only: Some(false),
+            reason: None,
+        };
+        book.apply_engine(&lines("zz", "zz"));
+        assert_eq!(book.orders_of("SIM-001").len(), 1);
+        // A known stop whose cause is no command of the book still gets its market order.
+        book.apply_engine(&lines("other", "aa"));
+        assert_eq!(book.orders_of("SIM-001").len(), 2);
     }
 }

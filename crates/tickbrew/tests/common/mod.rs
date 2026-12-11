@@ -95,6 +95,27 @@ impl Server {
         Self::start_in(dir, &args)
     }
 
+    /// `tickbrew serve --config` with `config_text` and a real engine replaying `script_text` for `SYN` every
+    /// 100 ms (the config must configure `SYN`).
+    pub fn configured(config_text: &str, script_text: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.txt");
+        std::fs::write(&script, script_text).unwrap();
+        let config = dir.path().join("gateway.json");
+        std::fs::write(&config, config_text).unwrap();
+        let mut args: Vec<String> =
+            ["--config".to_owned(), config.to_str().unwrap().to_owned()].into();
+        for a in [
+            "--script",
+            &format!("SYN={}", script.to_str().unwrap()),
+            "--interval-ms",
+            "100",
+        ] {
+            args.extend(["--engine-arg".to_owned(), a.to_owned()]);
+        }
+        Self::start_in(dir, &args)
+    }
+
     pub fn command_log(&self) -> PathBuf {
         self.dir.path().join("commands.ndjson")
     }

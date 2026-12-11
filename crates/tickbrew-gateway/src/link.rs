@@ -229,6 +229,7 @@ impl Handshake {
                     Ok(
                         msg @ (EngineMessage::CommandReceived { .. }
                         | EngineMessage::OrderEvent { .. }
+                        | EngineMessage::Conversion { .. }
                         | EngineMessage::Error { .. }),
                     ) => orders.apply_engine(&msg),
                     Ok(_) | Err(_) => {}

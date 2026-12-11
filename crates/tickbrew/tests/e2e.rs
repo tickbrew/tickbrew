@@ -2003,7 +2003,7 @@ fn cancel_and_modify_through_the_gateway_with_a_real_engine() {
     assert_eq!(body["command"]["state"], "forwarded");
     assert_eq!(
         body["command"]["requested"],
-        json!({"quantity":"3","price":"99.50","trigger_price":null})
+        json!({"quantity":"3","price":"99.50","trigger_price":null,"stop_in_market":"reject"})
     );
     let order = server.wait_order(alice, "SIM-001", ID_A, |o| {
         o["commands"][0]["state"] == "applied"
@@ -2722,4 +2722,483 @@ fn the_latest_event_of_a_cycle_wins_in_opening_order_and_link_loss_makes_open_po
         ["unknown", "closed", "unknown"]
     );
     assert_eq!(after[1], list[1], "a closed position is unchanged");
+}
+
+// ---- stop moved or placed into the market (gateway-v1 T6: S12) ----
+
+const STOP_CONFIG: &str = r#"{
+  "users":[
+    {"name":"carol","token":"tok-carol",
+     "settings":{"stop_in_market":"market","accounts":{"ACC-1":{"stop_in_market":"reject"}}}},
+    {"name":"dan","token":"tok-dan"}],
+  "accounts":[
+    {"id":"ACC-1","owner":"carol","currency":"USD","starting_balance":"1000000"},
+    {"id":"ACC-2","owner":"carol","currency":"USD","starting_balance":"1000000"},
+    {"id":"ACC-3","owner":"dan","currency":"USD","starting_balance":"1000000"}],
+  "instruments":[
+    {"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
+
+fn orders_path(account: &str) -> String {
+    format!("/v1/ns/accounts/{account}/orders")
+}
+
+/// A buy stop whose trigger (100.25) is in the market at the script's constant 100.00 bid / 100.25 ask.
+fn in_market_stop(
+    server: &Server,
+    token: &str,
+    account: &str,
+    id: &str,
+    extra: Value,
+) -> (u16, Value) {
+    let mut fields = json!({"order_type":"stop","quantity":"2","trigger_price":"100.25"});
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    server.submit_with(token, account, id, fields)
+}
+
+#[test]
+fn stop_in_market_resolves_request_then_account_then_global_then_reject() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::configured(STOP_CONFIG, &"100.00\n".repeat(4000));
+    let (carol, dan) = ("tok-carol", "tok-dan");
+    // (token, account, request field, resolved value, is the stop converted)
+    let cases = [
+        (carol, "ACC-1", None, "reject", false), // the account override wins over the global choice
+        (carol, "ACC-1", Some("market"), "market", true), // the request wins over the override
+        (carol, "ACC-2", None, "market", true),  // no override: the user's global choice
+        (carol, "ACC-2", Some("reject"), "reject", false), // the request wins over the global choice
+        (dan, "ACC-3", None, "reject", false),             // no settings at all: reject
+        (dan, "ACC-3", Some("market"), "market", true),
+    ];
+    let ids = [
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b13",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b14",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b15",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b16",
+    ];
+    for ((token, account, field, resolved, converted), id) in cases.into_iter().zip(ids) {
+        let extra = field.map_or(json!({}), |f| json!({"stop_in_market": f}));
+        let (status, body) = in_market_stop(&server, token, account, id, extra);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(
+            body["order"]["stop_in_market"], resolved,
+            "{account} {field:?}: {body}"
+        );
+        let stop = server.wait_order(token, account, id, |o| o["state"] == "rejected");
+        assert_eq!(stop["stop_in_market"], resolved);
+        if converted {
+            let stop = server.wait_order(token, account, id, |o| !o["converted_to"].is_null());
+            assert_eq!(stop["converted_to"], format!("{id}.m"));
+        } else {
+            std::thread::sleep(Duration::from_millis(800));
+            let (_, list) = server.get(&orders_path(account), Some(token));
+            let stop = list["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["command_id"] == id)
+                .unwrap();
+            assert!(stop["converted_to"].is_null(), "{stop}");
+            assert!(
+                list["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|o| o["command_id"] != format!("{id}.m")),
+                "{list}"
+            );
+        }
+    }
+    // The request field is validated: only "reject" and "market".
+    for bad in [
+        json!("convert"),
+        json!("Market"),
+        json!(true),
+        json!(1),
+        json!(""),
+    ] {
+        let (status, body) = in_market_stop(
+            &server,
+            carol,
+            "ACC-2",
+            "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b17",
+            json!({"stop_in_market": bad}),
+        );
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{bad}: {body}"
+        );
+    }
+    // A user's settings never reach another user's orders, and no refusal created an order.
+    let (_, list) = server.get(&orders_path("ACC-3"), Some(dan));
+    assert_eq!(
+        list["orders"].as_array().unwrap().len(),
+        3,
+        "dan's two stops and the one market order: {list}"
+    );
+}
+
+#[test]
+fn a_converted_submit_creates_the_market_order_at_dot_m_and_both_orders_are_watched() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::configured(STOP_CONFIG, &"100.00\n".repeat(4000));
+    let carol = "tok-carol";
+    let mut ws = server.ws(&orders_path("ACC-2"), carol);
+    ws.next_of_type("snapshot", Duration::from_secs(10));
+    let (status, _) = in_market_stop(&server, carol, "ACC-2", ID_A, json!({}));
+    assert_eq!(status, 202);
+    let market_id = format!("{ID_A}.m");
+    let stop = server.wait_order(carol, "ACC-2", ID_A, |o| !o["converted_to"].is_null());
+    assert_eq!(
+        stop["state"], "rejected",
+        "NautilusTrader's answer stays: {stop}"
+    );
+    assert!(
+        stop["reason"]
+            .as_str()
+            .unwrap()
+            .contains("was in the market"),
+        "{stop}"
+    );
+    assert_eq!(stop["converted_to"], market_id);
+    assert!(stop["converted_from"].is_null());
+    let market = server.wait_order(carol, "ACC-2", &market_id, |o| o["state"] == "filled");
+    assert_eq!(
+        (
+            market["converted_from"].clone(),
+            market["converted_to"].clone(),
+            market["order_type"].clone(),
+            market["side"].clone(),
+            market["symbol"].clone(),
+            market["quantity"].clone(),
+            market["reduce_only"].clone()
+        ),
+        (
+            json!(ID_A),
+            Value::Null,
+            json!("market"),
+            json!("buy"),
+            json!("SYN"),
+            json!("2"),
+            json!(false)
+        ),
+        "{market}"
+    );
+    let states = states_of(&market);
+    assert_eq!(states[0], "received", "{states:?}");
+    assert_eq!(states.last().unwrap(), "filled");
+    assert!(market["fills"].as_array().unwrap().len() >= 1);
+    assert_eq!(market["fills"][0]["price"], "100.25");
+    // Readable by its own path, and in the order list after the stop.
+    let (status, single) = server.get(
+        &format!("{}/{market_id}", orders_path("ACC-2")),
+        Some(carol),
+    );
+    assert_eq!(
+        (status, &single["order"]["command_id"]),
+        (200, &json!(market_id))
+    );
+    let (_, list) = server.get(&orders_path("ACC-2"), Some(carol));
+    let ids: Vec<_> = list["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["command_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids, [ID_A.to_owned(), market_id.clone()]);
+    // The watcher saw updates for both orders: the stop linked to the market order, and the market order's states.
+    let mut seen_stop_link = false;
+    let mut market_states = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && market_states.last().map(String::as_str) != Some("filled") {
+        if let Frame::Json(v) = ws.next(Duration::from_millis(500))
+            && v["type"] == "order_update"
+        {
+            let o = &v["order"];
+            if o["command_id"] == ID_A && o["converted_to"] == market_id {
+                seen_stop_link = true;
+            }
+            if o["command_id"] == market_id {
+                market_states.push(o["state"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert!(
+        seen_stop_link,
+        "no order_update linked the stop to its market order"
+    );
+    assert_eq!(market_states.first().map(String::as_str), Some("received"));
+    assert_eq!(market_states.last().map(String::as_str), Some("filled"));
+    // The `.m` id is no client command id: a `command_id` must be a UUID, and the market order is terminal.
+    let (status, body) = server.post(
+        &orders_path("ACC-2"),
+        carol,
+        &json!({"op":"submit","command_id":market_id,"symbol":"SYN","side":"buy","order_type":"market","quantity":"1"}),
+    );
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid")),
+        "{body}"
+    );
+    let (status, body) = server.post(
+        &format!("{}/{market_id}", orders_path("ACC-2")),
+        carol,
+        &json!({"op":"cancel","command_id":ID_B}),
+    );
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict")),
+        "{body}"
+    );
+    let (status, body) = server.post(
+        &format!("{}/{market_id}", orders_path("ACC-2")),
+        carol,
+        &json!({"op":"modify","command_id":ID_C,"quantity":"1"}),
+    );
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid")),
+        "{body}"
+    );
+    // Another account never sees it.
+    assert_eq!(
+        server
+            .get(
+                &format!("{}/{market_id}", orders_path("ACC-1")),
+                Some(carol)
+            )
+            .0,
+        404
+    );
+}
+
+/// Waits until the command `command_id` of `order` satisfies `pred`; returns the order.
+fn wait_command(
+    server: &Server,
+    token: &str,
+    account: &str,
+    order: &str,
+    command_id: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
+    server.wait_order(token, account, order, |o| {
+        o["commands"]
+            .as_array()
+            .and_then(|c| c.iter().find(|c| c["command_id"] == command_id))
+            .is_some_and(&pred)
+    })
+}
+
+fn command_of<'a>(order: &'a Value, command_id: &str) -> &'a Value {
+    order["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["command_id"] == command_id)
+        .unwrap()
+}
+
+#[test]
+fn a_converted_modify_ends_converted_and_a_pure_exit_goes_together_with_a_reduce_only_market_order()
+{
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::configured(STOP_CONFIG, &"100.00\n".repeat(4000));
+    let carol = "tok-carol";
+    // Long 4 on ACC-2, then a resting sell stop of 4 at 99.00.
+    let (status, body) = server.submit_with(
+        carol,
+        "ACC-2",
+        ID_A,
+        json!({"order_type":"market","quantity":"4"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(carol, "ACC-2", ID_A, |o| o["state"] == "filled");
+    let (status, body) = server.submit_with(
+        carol,
+        "ACC-2",
+        ID_B,
+        json!({"side":"sell","order_type":"stop","quantity":"4","trigger_price":"99.00"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(carol, "ACC-2", ID_B, |o| o["state"] == "accepted");
+    // Modify the trigger into the market (the bid is 100.00); ACC-2 falls back to carol's global `market`.
+    let path = format!("{}/{ID_B}", orders_path("ACC-2"));
+    let (status, body) = server.post(
+        &path,
+        carol,
+        &json!({"op":"modify","command_id":ID_C,"trigger_price":"100.00"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        body["command"]["requested"]["stop_in_market"], "market",
+        "{body}"
+    );
+    let stop = wait_command(&server, carol, "ACC-2", ID_B, ID_C, |c| {
+        c["state"] == "converted"
+    });
+    let command = command_of(&stop, ID_C);
+    assert_eq!(command["reason"], Value::Null);
+    let history: Vec<_> = states_of(command);
+    assert_eq!(
+        history,
+        ["forwarded", "received", "rejected", "converted"],
+        "{command}"
+    );
+    assert!(
+        command["history"][2]["state"] == "rejected",
+        "NautilusTrader's refusal came first: {command}"
+    );
+    assert_eq!(
+        command["requested"],
+        json!({"quantity":null,"price":null,"trigger_price":"100.00","stop_in_market":"market"})
+    );
+    let market_id = format!("{ID_B}.m");
+    let stop = server.wait_order(carol, "ACC-2", ID_B, |o| {
+        o["state"] == "canceled" && o["converted_to"] == market_id
+    });
+    assert_eq!(stop["converted_to"], market_id);
+    assert_eq!(
+        stop["quantity"], "4",
+        "the stop itself never changed: {stop}"
+    );
+    let market = server.wait_order(carol, "ACC-2", &market_id, |o| o["state"] == "filled");
+    assert_eq!(
+        (
+            market["reduce_only"].clone(),
+            market["converted_from"].clone(),
+            market["quantity"].clone(),
+            market["side"].clone()
+        ),
+        (json!(true), json!(ID_B), json!("4"), json!("sell")),
+        "{market}"
+    );
+    assert_eq!(market["fills"][0]["price"], "100.00");
+    // The position closed flat and never went short.
+    let (_, positions) = server.get("/v1/ns/accounts/ACC-2/positions", Some(carol));
+    let positions = positions["positions"].as_array().unwrap();
+    assert_eq!(positions.len(), 1, "{positions:?}");
+    assert_eq!(
+        (
+            positions[0]["state"].clone(),
+            positions[0]["side"].clone(),
+            positions[0]["quantity"].clone()
+        ),
+        (json!("closed"), json!("flat"), json!("0"))
+    );
+}
+
+#[test]
+fn a_converted_modify_of_a_stop_larger_than_the_position_cancels_first() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::configured(STOP_CONFIG, &"100.00\n".repeat(4000));
+    let carol = "tok-carol";
+    // Flat: an entry stop is not a pure exit; the request asks for `market` explicitly on ACC-1 (override reject).
+    let (status, body) = server.submit_with(
+        carol,
+        "ACC-1",
+        ID_A,
+        json!({"order_type":"stop","quantity":"3","trigger_price":"101.00"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(carol, "ACC-1", ID_A, |o| o["state"] == "accepted");
+    let path = format!("{}/{ID_A}", orders_path("ACC-1"));
+    // Without a request field the account's `reject` applies: only modify_rejected.
+    let (status, body) = server.post(
+        &path,
+        carol,
+        &json!({"op":"modify","command_id":ID_B,"trigger_price":"100.25"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["requested"]["stop_in_market"], "reject");
+    let stop = wait_command(&server, carol, "ACC-1", ID_A, ID_B, |c| {
+        c["state"] == "rejected"
+    });
+    std::thread::sleep(Duration::from_millis(800));
+    let (_, single) = server.get(&path, Some(carol));
+    assert_eq!(
+        command_of(&single["order"], ID_B)["state"],
+        "rejected",
+        "{stop}"
+    );
+    assert!(single["order"]["converted_to"].is_null());
+    // With `market` on the request: canceled first, then a market order for what was left.
+    let (status, body) = server.post(
+        &path,
+        carol,
+        &json!({"op":"modify","command_id":ID_C,"trigger_price":"100.25","stop_in_market":"market"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["requested"]["stop_in_market"], "market");
+    let market_id = format!("{ID_A}.m");
+    let stop = server.wait_order(carol, "ACC-1", ID_A, |o| {
+        o["state"] == "canceled" && o["converted_to"] == market_id
+    });
+    let command = command_of(&stop, ID_C);
+    assert_eq!(command["state"], "converted", "{command}");
+    assert_eq!(command["reason"], Value::Null);
+    let market = server.wait_order(carol, "ACC-1", &market_id, |o| o["state"] == "filled");
+    assert_eq!(
+        (
+            market["reduce_only"].clone(),
+            market["quantity"].clone(),
+            market["converted_from"].clone()
+        ),
+        (json!(false), json!("3"), json!(ID_A)),
+        "{market}"
+    );
+}
+
+#[test]
+fn settings_with_unknown_keys_values_or_accounts_stop_serve_before_an_engine_is_spawned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let good = STOP_CONFIG;
+    assert!(good.contains(r#""stop_in_market":"market""#));
+    let bad_configs = [
+        good.replace(
+            r#""stop_in_market":"market","accounts""#,
+            r#""stop_in_market":"convert","accounts""#,
+        ),
+        good.replace(
+            r#""stop_in_market":"market","accounts""#,
+            r#""stop_in_markets":"market","accounts""#,
+        ),
+        good.replace(
+            r#""ACC-1":{"stop_in_market":"reject"}"#,
+            r#""ACC-9":{"stop_in_market":"reject"}"#,
+        ),
+        good.replace(
+            r#"{"stop_in_market":"reject"}"#,
+            r#"{"stop_in_market":"nope"}"#,
+        ),
+        good.replace(r#"{"stop_in_market":"reject"}"#, r#"{"extra":"reject"}"#),
+    ];
+    for bad in bad_configs {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gateway.json");
+        std::fs::write(&config, &bad).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--config"])
+            .arg(&config)
+            .arg("--runtime-dir")
+            .arg(dir.path().join("rt"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "accepted: {bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("tickbrew serve:") && stderr.contains("gateway.json")
+                || stderr.contains("settings"),
+            "{stderr}"
+        );
+        assert!(
+            !dir.path().join("rt/engine-config.json").exists(),
+            "no engine config was written"
+        );
+    }
 }

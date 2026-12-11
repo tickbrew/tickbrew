@@ -3,7 +3,7 @@
 use std::{
     cell::Cell,
     io::{IsTerminal, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -190,6 +190,118 @@ fn unknown_line(path: &str, command_id: Option<&str>) -> i32 {
     UNKNOWN
 }
 
+/// How long a stop that NautilusTrader refused is waited for before it is taken as not converted: the engine's
+/// `conversion` follows the refusal within a few milliseconds, but the Gateway publishes the two separately.
+const CONVERSION_GRACE: Duration = Duration::from_secs(1);
+
+/// The path of the order `command_id` of the same account as `path` (`accounts/<id>/orders[/<order>]`).
+fn order_path(path: &str, command_id: &str) -> String {
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').take(3).collect();
+    format!("{}/{command_id}", segments.join("/"))
+}
+
+/// Reads one order at `path`; `None` unless the Gateway answered `200` with an order.
+async fn read_order(
+    config: &Config,
+    token: Option<&str>,
+    path: &str,
+    connected: &Cell<bool>,
+) -> Option<Value> {
+    let reply = http::send(&config.server, token, "GET", &uri(path), None, connected)
+        .await
+        .ok()
+        .filter(|r| r.status == 200)?;
+    let single: Value = serde_json::from_slice(&reply.body).ok()?;
+    single["order"].is_object().then(|| single["order"].clone())
+}
+
+/// A submitted stop that NautilusTrader refused and whose choice is `market`: the engine converts it, so a
+/// `converted_to` follows the refusal.
+fn conversion_expected(order: &Value) -> bool {
+    order["state"] == "rejected"
+        && order["stop_in_market"] == "market"
+        && matches!(order["order_type"].as_str(), Some("stop" | "stop_limit"))
+}
+
+/// Follows the market order `market_id` of a converted stop until it leaves `forwarded`/`received`, prints
+/// `{"order":<stop>,"market_order":<market>}` (plus `"command"` for a modify) and returns the exit code of the
+/// market order.
+async fn follow_market(
+    config: &Config,
+    path: &str,
+    market_id: &str,
+    stop: &Value,
+    command: Option<&Value>,
+    connected: &Cell<bool>,
+    command_id: Option<&str>,
+) -> i32 {
+    let token = config.token.as_deref();
+    let market_path = order_path(path, market_id);
+    let market = loop {
+        match read_order(config, token, &market_path, connected).await {
+            Some(order) if !in_flight(&order) => break order,
+            Some(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            None => {
+                eprintln!(
+                    "tickbrew exec: the market order can no longer be followed; the outcome is unknown"
+                );
+                return unknown_line(path, command_id);
+            }
+        }
+    };
+    if market["state"] == "unknown" {
+        eprintln!(
+            "tickbrew exec: the market order is unknown ({}); nothing was resent",
+            market["unknown_reason"]
+                .as_str()
+                .unwrap_or("no reason given")
+        );
+        return unknown_line(path, command_id);
+    }
+    // The stop as it is now: a converted modify cancels it after the conversion started.
+    let stop_id = stop["command_id"].as_str().unwrap_or_default();
+    let stop = read_order(config, token, &order_path(path, stop_id), connected)
+        .await
+        .unwrap_or_else(|| stop.clone());
+    let mut line = json!({"order": stop, "market_order": market});
+    if let Some(command) = command {
+        line["command"] = command["command_id"]
+            .as_str()
+            .and_then(|id| {
+                stop["commands"]
+                    .as_array()?
+                    .iter()
+                    .find(|c| c["command_id"].as_str() == Some(id))
+                    .cloned()
+            })
+            .unwrap_or_else(|| command.clone());
+    }
+    let printed = out_line(&line.to_string());
+    if matches!(market["state"].as_str(), Some("denied" | "rejected")) {
+        return DENIED;
+    }
+    printed.err().unwrap_or(OK)
+}
+
+/// Whether a modify command still has a conversion step to wait for: a `rejected` modify whose choice is
+/// `market` (the conversion follows within `CONVERSION_GRACE`), or a `converted` one that has neither a market
+/// order (`converted_to`) nor an abort reason yet.
+fn awaiting_conversion(
+    order: &Value,
+    command: &Value,
+    rejected_since: &mut Option<Instant>,
+) -> bool {
+    match command["state"].as_str() {
+        Some("rejected")
+            if command["op"] == "modify" && command["requested"]["stop_in_market"] == "market" =>
+        {
+            rejected_since.get_or_insert_with(Instant::now).elapsed() < CONVERSION_GRACE
+        }
+        Some("converted") => order["converted_to"].is_null() && command["reason"].is_null(),
+        _ => false,
+    }
+}
+
 fn in_flight(order: &Value) -> bool {
     matches!(order["state"].as_str(), Some("forwarded" | "received"))
 }
@@ -279,9 +391,40 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                 );
                 return unknown_line(path, command_id.as_deref());
             }
+            // A stop in the market with the choice `market` is converted: follow the market order instead.
+            let stop_path = order_path(path, id);
+            let waited = Instant::now();
+            while conversion_expected(&reply_json["order"])
+                && reply_json["order"]["converted_to"].is_null()
+                && waited.elapsed() < CONVERSION_GRACE
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(order) = read_order(config, token, &stop_path, &connected).await {
+                    reply_json = json!({"order": order});
+                }
+            }
+            if let Some(market_id) = reply_json["order"]["converted_to"].as_str() {
+                return follow_market(
+                    config,
+                    path,
+                    market_id,
+                    &reply_json["order"],
+                    None,
+                    &connected,
+                    command_id.as_deref(),
+                )
+                .await;
+            }
         }
         if let (Some(id), true) = (&command_id, reply_json["command"].is_object()) {
-            while command_open(&reply_json["command"]) {
+            let mut rejected_since = None;
+            while command_open(&reply_json["command"])
+                || awaiting_conversion(
+                    &reply_json["order"],
+                    &reply_json["command"],
+                    &mut rejected_since,
+                )
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let poll =
                     http::send(&config.server, token, "GET", &uri(path), None, &connected).await;
@@ -315,6 +458,23 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                         .unwrap_or("no reason given")
                 );
                 return unknown_line(path, command_id.as_deref());
+            }
+            if reply_json["command"]["state"] == "converted" {
+                if let Some(market_id) = reply_json["order"]["converted_to"].as_str() {
+                    return follow_market(
+                        config,
+                        path,
+                        market_id,
+                        &reply_json["order"],
+                        Some(&reply_json["command"]),
+                        &connected,
+                        command_id.as_deref(),
+                    )
+                    .await;
+                }
+                // Aborted: no market order was sent; the command says why.
+                let _ = out_line(&reply_json.to_string());
+                return DENIED;
             }
             let printed = out_line(&reply_json.to_string());
             if matches!(

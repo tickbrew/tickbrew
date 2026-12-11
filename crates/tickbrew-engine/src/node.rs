@@ -43,8 +43,9 @@ use nautilus_model::{
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 use rust_decimal::Decimal;
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, OrderEventKind, OrderStatus as WireStatus, OrderType,
-    PositionEventKind, PositionSide as WireSide, Side,
+    ConversionRoute, ConversionStage, EngineMessage, ErrorCode, MARKET_ORDER_SUFFIX,
+    OrderEventKind, OrderStatus as WireStatus, OrderType, PositionEventKind,
+    PositionSide as WireSide, Side, StopInMarket,
     config::{AccountConfig, EngineConfig, InstrumentConfig, Oms},
 };
 use tokio::{
@@ -170,9 +171,17 @@ pub struct Registry {
     pub commands: HashMap<String, CommandEntry>,
     /// `client_order_id` -> the order.
     pub orders: HashMap<String, OrderRecord>,
+    /// Orders numbered so far (submits and the market orders of conversions share one sequence).
+    sequence: u64,
 }
 
 impl Registry {
+    /// The next `client_order_id` (`O-YYYYMMDD-NNNNNN`).
+    pub fn next_client_order_id(&mut self) -> String {
+        self.sequence += 1;
+        format!("O-{}-{:06}", utc_date(), self.sequence)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.orders.is_empty()
     }
@@ -186,6 +195,23 @@ impl Registry {
             .filter(|rec| rec.account == account)
             .map(|_| entry.client_order_id.clone())
     }
+}
+
+/// `YYYYMMDD` of the current UTC day.
+fn utc_date() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let z = i64::try_from(secs / 86_400).unwrap_or(0) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}")
 }
 
 pub type Commands = Arc<Mutex<Registry>>;
@@ -213,6 +239,8 @@ pub struct SubmitSpec {
     pub price: Option<Price>,
     /// Present exactly for `stop` and `stop_limit`.
     pub trigger_price: Option<Price>,
+    /// What to do if NautilusTrader refuses a stop because its trigger is in the market.
+    pub stop_in_market: StopInMarket,
     /// Idempotency table; the node thread releases the reservation if the order cannot be handed over.
     pub commands: Commands,
 }
@@ -235,6 +263,8 @@ pub struct ModifySpec {
     pub quantity: Option<Quantity>,
     pub price: Option<Price>,
     pub trigger_price: Option<Price>,
+    /// What to do if NautilusTrader refuses this modify because the new trigger is in the market.
+    pub stop_in_market: StopInMarket,
     pub commands: Commands,
 }
 
@@ -271,6 +301,13 @@ struct OrderMeta {
     symbol: String,
     /// The table the server answers cancels and modifies from; updated as order events are sent.
     commands: Commands,
+    order_type: OrderType,
+    /// What to do if NautilusTrader refuses this order's submit because its trigger is in the market.
+    stop_in_market: StopInMarket,
+    /// The `stop_in_market` of each modify handed to NautilusTrader, by the modify's `command_id`.
+    modify_policy: RefCell<HashMap<String, StopInMarket>>,
+    /// Where the order stands in its conversion to a market order (at most one per order).
+    conversion: RefCell<Conversion>,
     /// Only a `stop_limit` order has a `triggered` event of its own (see [`triggered_from_history`]).
     stop_limit: bool,
     /// `triggered` was already sent for this order.
@@ -279,6 +316,163 @@ struct OrderMeta {
     closed: Cell<bool>,
     /// How many events of the order's history were already handled (the highest handled position plus one).
     handled: Cell<usize>,
+}
+
+/// Where an order stands in its conversion to a market order. An order is converted at most once.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Conversion {
+    /// Not converted.
+    #[default]
+    None,
+    /// A conversion job is queued; the order's events are not looked at for another one.
+    Queued,
+    /// `cancel_first`: the engine's cancel is in flight and the stop's terminal event is awaited. `cause` is the
+    /// converted modify.
+    Waiting { cause: String },
+    /// The conversion has no further step to wait for.
+    Done,
+}
+
+/// A step of a conversion. It is queued from the order-event callback and run by the driver, because the
+/// callback holds the order cache and must not submit or cancel orders itself.
+#[derive(Debug)]
+enum Job {
+    /// NautilusTrader refused the stop because its trigger is in the market, and the order's choice is `market`.
+    /// `submit` is the rejected `submit_order`; otherwise `cause` is the rejected `modify_order`.
+    Start {
+        order: ClientOrderId,
+        cause: String,
+        submit: bool,
+    },
+    /// The `cancel_first` stop was canceled: the market order for what was left follows.
+    Canceled {
+        order: ClientOrderId,
+        cause: String,
+        leaves: Option<String>,
+    },
+    /// The `cancel_first` stop ended some other way, or its cancel was rejected: no market order.
+    Abort {
+        order: ClientOrderId,
+        cause: String,
+        reason: String,
+    },
+}
+
+/// Whether `reason` is NautilusTrader 0.69's rejection of a `stop` or `stop_limit` **submit** whose trigger is in
+/// the market (`matching_engine/mod.rs`, `in_market_rejection`):
+/// `"STOP_MARKET BUY order stop px of 100.25 was in the market: bid=100.00, ask=100.25, but rejected because of
+/// configuration"`.
+pub fn is_in_market_submit_rejection(reason: &str) -> bool {
+    is_stop_text(reason)
+        && reason.contains(" order stop px of ")
+        && reason.contains(" was in the market: bid=")
+        && reason.ends_with(", but rejected because of configuration")
+}
+
+/// Whether `reason` is NautilusTrader 0.69's `modify_rejected` of a `stop` or `stop_limit` whose new trigger is
+/// in the market (`update_stop_market_order`, `update_stop_limit_order`):
+/// `"STOP_MARKET SELL order new stop px of 100.00 was in the market: bid=100.00, ask=100.25"`.
+pub fn is_in_market_modify_rejection(reason: &str) -> bool {
+    is_stop_text(reason)
+        && reason.contains(" order new stop px of ")
+        && reason.contains(" was in the market: bid=")
+}
+
+/// The text names the order type of a stop or stop-limit (`STOP_MARKET`, `STOP_LIMIT`).
+fn is_stop_text(reason: &str) -> bool {
+    reason.starts_with("STOP_MARKET ") || reason.starts_with("STOP_LIMIT ")
+}
+
+/// The conversion step an order event brings about, if any, and the bookkeeping that follows from it. `msg` is
+/// the event as it was sent. Only NautilusTrader's own answer starts a conversion, and only for an order whose
+/// choice (the submit's, or the modify's) is `market`.
+fn conversion_job(msg: &EngineMessage, meta: &OrderMeta) -> Option<Job> {
+    let EngineMessage::OrderEvent {
+        event,
+        status,
+        reason,
+        cause_command_id,
+        leaves_qty,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    let order = ClientOrderId::from(meta.client_order_id.as_str());
+    let state = meta.conversion.borrow().clone();
+    match state {
+        Conversion::Done | Conversion::Queued => None,
+        Conversion::Waiting { cause } => {
+            let job = match event {
+                OrderEventKind::Canceled => Job::Canceled {
+                    order,
+                    cause,
+                    leaves: leaves_qty.clone(),
+                },
+                OrderEventKind::CancelRejected => Job::Abort {
+                    order,
+                    cause,
+                    reason: format!("cancel_rejected: {}", reason.as_deref().unwrap_or_default()),
+                },
+                OrderEventKind::Filled => Job::Abort {
+                    order,
+                    cause,
+                    reason: "stop_filled".into(),
+                },
+                _ if matches!(
+                    status,
+                    WireStatus::Denied | WireStatus::Rejected | WireStatus::Expired
+                ) =>
+                {
+                    Job::Abort {
+                        order,
+                        cause,
+                        reason: format!("stop_{}", status_name(*status)),
+                    }
+                }
+                _ => return None,
+            };
+            *meta.conversion.borrow_mut() = Conversion::Done;
+            Some(job)
+        }
+        Conversion::None => {
+            if !matches!(meta.order_type, OrderType::Stop | OrderType::StopLimit) {
+                return None;
+            }
+            let reason = reason.as_deref()?;
+            let (cause, submit) = match event {
+                OrderEventKind::Rejected
+                    if meta.stop_in_market == StopInMarket::Market
+                        && is_in_market_submit_rejection(reason) =>
+                {
+                    (meta.command_id.clone(), true)
+                }
+                OrderEventKind::ModifyRejected if is_in_market_modify_rejection(reason) => {
+                    let cause = cause_command_id.clone()?;
+                    let choice = meta.modify_policy.borrow().get(&cause).copied();
+                    if choice != Some(StopInMarket::Market) {
+                        return None;
+                    }
+                    (cause, false)
+                }
+                _ => return None,
+            };
+            *meta.conversion.borrow_mut() = Conversion::Queued;
+            Some(Job::Start {
+                order,
+                cause,
+                submit,
+            })
+        }
+    }
+}
+
+/// The wire name of an order status, for a reason text.
+fn status_name(status: WireStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 fn instrument_id(symbol: &str, venue: &str) -> InstrumentId {
@@ -437,6 +631,32 @@ fn report(
 }
 
 impl OrderMeta {
+    fn new(
+        command_id: &str,
+        client_order_id: &str,
+        commands: &Commands,
+        account: &str,
+        symbol: &str,
+        order_type: OrderType,
+        stop_in_market: StopInMarket,
+    ) -> Self {
+        Self {
+            command_id: command_id.to_owned(),
+            client_order_id: client_order_id.to_owned(),
+            account: account.to_owned(),
+            symbol: symbol.to_owned(),
+            commands: Arc::clone(commands),
+            order_type,
+            stop_in_market,
+            modify_policy: RefCell::default(),
+            conversion: RefCell::default(),
+            stop_limit: order_type == OrderType::StopLimit,
+            triggered_sent: Cell::new(false),
+            closed: Cell::new(false),
+            handled: Cell::new(0),
+        }
+    }
+
     /// Updates the shared order record for an event about to be sent and returns the cancel or modify command
     /// the event answers: `pending_cancel`, `cancel_rejected` and a `canceled` carry the order's cancel in
     /// flight, `pending_update`, `updated` and `modify_rejected` its modify. A terminal event closes the order
@@ -910,6 +1130,8 @@ async fn run_node(
     let injected = injected_fault();
     let meta: Meta = Rc::default();
     let watch: Watch = Rc::default();
+    // Conversion steps queued by the order-event callback, run by the driver.
+    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
     {
         let meta = Rc::clone(&meta);
         let out = out.clone();
@@ -970,7 +1192,12 @@ async fn run_node(
                 }
                 match report(&history, position, m) {
                     Ok(Some(msg)) => {
+                        // The event goes out unchanged; the conversion it may bring about follows it.
+                        let job = conversion_job(&msg, m);
                         let _ = out.send(msg);
+                        if let Some(job) = job {
+                            let _ = jobs_tx.send(job);
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => fatal.raise(e),
@@ -1007,6 +1234,7 @@ async fn run_node(
         config,
         accounts,
         cmd_rx,
+        jobs_rx,
         out,
         ready.take().unwrap(),
         handle.clone(),
@@ -1037,6 +1265,7 @@ async fn driver(
     mut config: NodeConfig,
     accounts: Vec<AccountDef>,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
+    mut jobs_rx: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<EngineMessage>,
     ready: oneshot::Sender<Result<(), String>>,
     handle: nautilus_live::node::LiveNodeHandle,
@@ -1146,7 +1375,7 @@ async fn driver(
                     match command {
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
-                        NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &out),
+                        NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
                     }
                 }
                 None => {
@@ -1154,6 +1383,12 @@ async fn driver(
                     return;
                 }
             },
+            Some(job) = jobs_rx.recv() => {
+                let env = Env { cache: &cache, trader_id, meta: &meta, accounts: &accounts, out: &out };
+                if let Err(e) = convert(job, &env) {
+                    fatal.raise(e);
+                }
+            }
         }
         if stopping() {
             return;
@@ -1260,6 +1495,344 @@ fn flush_triggered(
     Ok(())
 }
 
+/// What a conversion step needs from the node thread.
+struct Env<'a> {
+    cache: &'a Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &'a Meta,
+    accounts: &'a [AccountDef],
+    out: &'a mpsc::UnboundedSender<EngineMessage>,
+}
+
+/// What a conversion step knows about the stop it converts.
+struct Stop {
+    command_id: String,
+    account: AccountDef,
+    symbol: String,
+    commands: Commands,
+}
+
+impl Env<'_> {
+    fn stop(&self, order: &ClientOrderId) -> Result<Stop, String> {
+        let meta = self
+            .meta
+            .try_borrow()
+            .map_err(|_| "the order table is borrowed during a conversion".to_owned())?;
+        let m = meta
+            .get(order)
+            .ok_or_else(|| format!("converted order {order} has no record"))?;
+        let account = self
+            .accounts
+            .iter()
+            .find(|a| a.name == m.account)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "converted order {order} is on unknown account {}",
+                    m.account
+                )
+            })?;
+        Ok(Stop {
+            command_id: m.command_id.clone(),
+            account,
+            symbol: m.symbol.clone(),
+            commands: Arc::clone(&m.commands),
+        })
+    }
+
+    fn cached(&self, order: &ClientOrderId) -> Result<OrderAny, String> {
+        self.cache
+            .try_borrow()
+            .map_err(|_| "the order cache is borrowed during a conversion".to_owned())?
+            .order(order)
+            .map(|o| o.clone())
+            .ok_or_else(|| format!("converted order {order} is not in the cache"))
+    }
+
+    /// A `conversion` line of `stop`.
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &self,
+        stop: &Stop,
+        stage: ConversionStage,
+        cause: &str,
+        route: ConversionRoute,
+        quantity: Option<String>,
+        reduce_only: Option<bool>,
+        reason: Option<String>,
+    ) -> EngineMessage {
+        EngineMessage::Conversion {
+            stage,
+            account: stop.account.name.clone(),
+            order_command_id: stop.command_id.clone(),
+            cause_command_id: cause.to_owned(),
+            market_command_id: format!("{}{MARKET_ORDER_SUFFIX}", stop.command_id),
+            route,
+            quantity,
+            reduce_only,
+            reason,
+        }
+    }
+
+    /// Whether a modify of `order` into the market is a pure exit that the venue's reduce-only protects: the
+    /// account is `netting`, the account's open position on the instrument is opposite to the stop's side, and
+    /// the stop's open quantity is at most the position's. The position is read from NautilusTrader's cache as
+    /// of now.
+    fn is_pure_exit(&self, account: &AccountDef, order: &OrderAny) -> bool {
+        if account.oms != Oms::Netting {
+            return false;
+        }
+        let Ok(cache) = self.cache.try_borrow() else {
+            return false;
+        };
+        let nautilus_account = AccountId::from(account.nautilus_account().as_str());
+        let open = cache.positions_open(
+            None,
+            Some(&order.instrument_id()),
+            None,
+            Some(&nautilus_account),
+            None,
+        );
+        let [position] = open.as_slice() else {
+            return false;
+        };
+        let opposite = matches!(
+            (position.side, order.order_side()),
+            (PositionSide::Long, OrderSide::Sell) | (PositionSide::Short, OrderSide::Buy)
+        );
+        opposite && order.leaves_qty() <= position.quantity
+    }
+
+    /// Submits the market order of a conversion for `stop`: the order is registered under
+    /// `<order_command_id>.m` like any submit, `announce` (the `conversion` line) goes out, and then the order
+    /// is handed to NautilusTrader through the same dispatch a client's submit uses.
+    fn place_market(
+        &self,
+        stop: &Stop,
+        side: OrderSide,
+        quantity: Quantity,
+        reduce_only: bool,
+        announce: EngineMessage,
+    ) -> Result<(), String> {
+        let market_command_id = format!("{}{MARKET_ORDER_SUFFIX}", stop.command_id);
+        let client_order_id = {
+            let mut registry = registry(&stop.commands);
+            let id = registry.next_client_order_id();
+            registry.commands.insert(
+                command_key(&market_command_id),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: id.clone(),
+                },
+            );
+            registry.orders.insert(
+                id.clone(),
+                OrderRecord {
+                    account: stop.account.name.clone(),
+                    symbol: stop.symbol.clone(),
+                    order_type: OrderType::Market,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                },
+            );
+            id
+        };
+        let id = ClientOrderId::from(client_order_id.as_str());
+        let client_id = ClientId::new(stop.account.venue.as_str());
+        let order = new_order(&OrderParams {
+            trader_id: self.trader_id,
+            strategy_id: StrategyId::from(STRATEGY_ID),
+            instrument_id: instrument_id(&stop.symbol, &stop.account.venue),
+            client_order_id: id,
+            side,
+            quantity,
+            order_type: OrderType::Market,
+            price: None,
+            trigger_price: None,
+            reduce_only,
+            init_id: UUID4::new(),
+            ts_init: UnixNanos::from(now_ns()),
+        })
+        .map_err(|e| match e {
+            NewOrderError::MissingPrice(ty) => format!("{} order lacks a price", ty.as_str()),
+            NewOrderError::Invalid(e) => format!("market order of a conversion: {e}"),
+        })?;
+        self.meta
+            .try_borrow_mut()
+            .map_err(|_| "the order table is borrowed during a conversion".to_owned())?
+            .insert(
+                id,
+                OrderMeta::new(
+                    &market_command_id,
+                    &client_order_id,
+                    &stop.commands,
+                    &stop.account.name,
+                    &stop.symbol,
+                    OrderType::Market,
+                    StopInMarket::Reject,
+                ),
+            );
+        self.cache
+            .try_borrow_mut()
+            .map_err(|_| "the order cache is borrowed during a conversion".to_owned())?
+            .add_order(order.clone(), None, Some(client_id), false)
+            .map_err(|e| format!("market order of a conversion: {e}"))?;
+        let _ = self.out.send(announce);
+        dispatch_submit(&order, self.trader_id, client_id);
+        Ok(())
+    }
+}
+
+/// Runs one conversion step (`docs/protocol-v1.md` § Stop moved or placed into the market). An `Err` is an
+/// invariant failure of the node thread, which stops the engine.
+fn convert(job: Job, env: &Env) -> Result<(), String> {
+    match job {
+        Job::Start {
+            order,
+            cause,
+            submit,
+        } => {
+            let stop = env.stop(&order)?;
+            let stopped = env.cached(&order)?;
+            if submit {
+                // No stop exists: the market order is for the submit's quantity.
+                let announce = env.line(
+                    &stop,
+                    ConversionStage::Started,
+                    &cause,
+                    ConversionRoute::Direct,
+                    Some(stopped.quantity().to_string()),
+                    Some(false),
+                    None,
+                );
+                mark_done(env, &order);
+                return env.place_market(
+                    &stop,
+                    stopped.order_side(),
+                    stopped.quantity(),
+                    false,
+                    announce,
+                );
+            }
+            if stopped.is_closed() {
+                // It ended between the rejection and this step: there is nothing to cancel or wait for.
+                let _ = env.out.send(env.line(
+                    &stop,
+                    ConversionStage::Started,
+                    &cause,
+                    ConversionRoute::CancelFirst,
+                    None,
+                    None,
+                    None,
+                ));
+                let _ = env.out.send(env.line(
+                    &stop,
+                    ConversionStage::Aborted,
+                    &cause,
+                    ConversionRoute::CancelFirst,
+                    None,
+                    None,
+                    Some(closed_reason(&stopped)),
+                ));
+                mark_done(env, &order);
+                return Ok(());
+            }
+            if env.is_pure_exit(&stop.account, &stopped) {
+                // Reduce-only market and cancel, no wait between them: if the stop fills first, the venue
+                // caps the reduce-only order at what is left of the position.
+                let leaves = stopped.leaves_qty();
+                let announce = env.line(
+                    &stop,
+                    ConversionStage::Started,
+                    &cause,
+                    ConversionRoute::Together,
+                    Some(leaves.to_string()),
+                    Some(true),
+                    None,
+                );
+                mark_done(env, &order);
+                env.place_market(&stop, stopped.order_side(), leaves, true, announce)?;
+                dispatch_cancel(env.trader_id, &stop.account, &stopped);
+                return Ok(());
+            }
+            let _ = env.out.send(env.line(
+                &stop,
+                ConversionStage::Started,
+                &cause,
+                ConversionRoute::CancelFirst,
+                None,
+                None,
+                None,
+            ));
+            // Armed before the dispatch: NautilusTrader may answer the cancel synchronously.
+            set_conversion(env, &order, Conversion::Waiting { cause });
+            dispatch_cancel(env.trader_id, &stop.account, &stopped);
+            Ok(())
+        }
+        Job::Canceled {
+            order,
+            cause,
+            leaves,
+        } => {
+            let stop = env.stop(&order)?;
+            let stopped = env.cached(&order)?;
+            let Some(quantity) = leaves.as_deref().and_then(|q| Quantity::from_str(q).ok()) else {
+                return Err(format!(
+                    "the canceled stop {order} carries no leaves quantity"
+                ));
+            };
+            let announce = env.line(
+                &stop,
+                ConversionStage::MarketSubmitted,
+                &cause,
+                ConversionRoute::CancelFirst,
+                Some(quantity.to_string()),
+                Some(false),
+                None,
+            );
+            env.place_market(&stop, stopped.order_side(), quantity, false, announce)
+        }
+        Job::Abort {
+            order,
+            cause,
+            reason,
+        } => {
+            let stop = env.stop(&order)?;
+            let _ = env.out.send(env.line(
+                &stop,
+                ConversionStage::Aborted,
+                &cause,
+                ConversionRoute::CancelFirst,
+                None,
+                None,
+                Some(reason),
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// Why a conversion found its stop already closed.
+fn closed_reason(order: &OrderAny) -> String {
+    match order.status() {
+        OrderStatus::Filled => "stop_filled".to_owned(),
+        other => wire_status(other).map_or_else(|e| e, |s| format!("stop_{}", status_name(s))),
+    }
+}
+
+fn set_conversion(env: &Env, order: &ClientOrderId, state: Conversion) {
+    if let Ok(meta) = env.meta.try_borrow()
+        && let Some(m) = meta.get(order)
+    {
+        *m.conversion.borrow_mut() = state;
+    }
+}
+
+fn mark_done(env: &Env, order: &ClientOrderId) {
+    set_conversion(env, order, Conversion::Done);
+}
+
 /// Answers a submit that never reached NautilusTrader with `error` and releases its reservation.
 pub fn reject(spec: &SubmitSpec, out: &mpsc::UnboundedSender<EngineMessage>, message: String) {
     {
@@ -1352,12 +1925,18 @@ fn cancel(
         client_order_id: spec.client_order_id.clone(),
         duplicate: false,
     });
+    dispatch_cancel(trader_id, &spec.account, &order);
+}
+
+/// Hands a cancel of `order` to NautilusTrader. The command path of a client's cancel and of a conversion's own
+/// cancel.
+fn dispatch_cancel(trader_id: TraderId, account: &AccountDef, order: &OrderAny) {
     let cmd = CancelOrder::new(
         trader_id,
-        Some(ClientId::new(spec.account.venue.as_str())),
+        Some(ClientId::new(account.venue.as_str())),
         StrategyId::from(STRATEGY_ID),
         order.instrument_id(),
-        client_order_id,
+        order.client_order_id(),
         order.venue_order_id(),
         UUID4::new(),
         UnixNanos::from(now_ns()),
@@ -1376,6 +1955,7 @@ fn modify(
     spec: &ModifySpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
+    meta: &Meta,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
@@ -1399,6 +1979,12 @@ fn modify(
         client_order_id: spec.client_order_id.clone(),
         duplicate: false,
     });
+    // Remembered before the dispatch: NautilusTrader may refuse the modify synchronously.
+    if let Some(m) = meta.borrow().get(&client_order_id) {
+        m.modify_policy
+            .borrow_mut()
+            .insert(spec.command_id.clone(), spec.stop_in_market);
+    }
     let cmd = ModifyOrder::new(
         trader_id,
         Some(ClientId::new(spec.account.venue.as_str())),
@@ -1420,26 +2006,47 @@ fn modify(
     );
 }
 
-fn submit(
-    spec: &SubmitSpec,
-    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+/// What a new NautilusTrader order is built from.
+struct OrderParams {
     trader_id: TraderId,
-    meta: &Meta,
-    watch: &Watch,
-    out: &mpsc::UnboundedSender<EngineMessage>,
-) {
-    let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
-    let client_id = ClientId::new(spec.account.venue.as_str());
-    let side = match spec.side {
-        Side::Buy => OrderSide::Buy,
-        Side::Sell => OrderSide::Sell,
-    };
-    let (price, trigger_price) = (spec.price, spec.trigger_price);
-    let instrument_id = instrument_id(&spec.symbol, &spec.account.venue);
-    let strategy_id = StrategyId::from(STRATEGY_ID);
-    let (quantity, init_id, ts_init) = (spec.quantity, UUID4::new(), UnixNanos::from(now_ns()));
-    // All orders are GTC with the default trigger type.
-    let order = match (spec.order_type, price, trigger_price) {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    side: OrderSide,
+    quantity: Quantity,
+    order_type: OrderType,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    reduce_only: bool,
+    init_id: UUID4,
+    ts_init: UnixNanos,
+}
+
+enum NewOrderError {
+    /// The order type needs a price (or trigger price) the caller did not give.
+    MissingPrice(OrderType),
+    /// NautilusTrader refused to build the order.
+    Invalid(anyhow::Error),
+}
+
+/// Builds the NautilusTrader order of a submit or of a conversion's market order. All orders are GTC with the
+/// default trigger type.
+fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
+    let OrderParams {
+        trader_id,
+        strategy_id,
+        instrument_id,
+        client_order_id,
+        side,
+        quantity,
+        order_type,
+        price,
+        trigger_price,
+        reduce_only,
+        init_id,
+        ts_init,
+    } = *p;
+    let built = match (order_type, price, trigger_price) {
         (OrderType::Market, _, _) => MarketOrder::new_checked(
             trader_id,
             strategy_id,
@@ -1450,7 +2057,7 @@ fn submit(
             TimeInForce::Gtc,
             init_id,
             ts_init,
-            false,
+            reduce_only,
             false,
             None,
             None,
@@ -1548,7 +2155,46 @@ fn submit(
             ts_init,
         )
         .map(OrderAny::StopLimit),
-        (ty, _, _) => {
+        (ty, _, _) => return Err(NewOrderError::MissingPrice(ty)),
+    };
+    built.map_err(|e| NewOrderError::Invalid(e.into()))
+}
+
+fn submit(
+    spec: &SubmitSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    watch: &Watch,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+) {
+    let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
+    let client_id = ClientId::new(spec.account.venue.as_str());
+    let side = match spec.side {
+        Side::Buy => OrderSide::Buy,
+        Side::Sell => OrderSide::Sell,
+    };
+    let (price, trigger_price) = (spec.price, spec.trigger_price);
+    let instrument_id = instrument_id(&spec.symbol, &spec.account.venue);
+    let strategy_id = StrategyId::from(STRATEGY_ID);
+    let (quantity, init_id, ts_init) = (spec.quantity, UUID4::new(), UnixNanos::from(now_ns()));
+    let params = OrderParams {
+        trader_id,
+        strategy_id,
+        instrument_id,
+        client_order_id,
+        side,
+        quantity,
+        order_type: spec.order_type,
+        price,
+        trigger_price,
+        reduce_only: false,
+        init_id,
+        ts_init,
+    };
+    let order = match new_order(&params) {
+        Ok(order) => order,
+        Err(NewOrderError::MissingPrice(ty)) => {
             reject(
                 spec,
                 out,
@@ -1556,27 +2202,22 @@ fn submit(
             );
             return;
         }
-    };
-    let order = match order {
-        Ok(o) => o,
-        Err(e) => {
+        Err(NewOrderError::Invalid(e)) => {
             reject(spec, out, e.to_string());
             return;
         }
     };
     meta.borrow_mut().insert(
         client_order_id,
-        OrderMeta {
-            command_id: spec.command_id.clone(),
-            client_order_id: spec.client_order_id.clone(),
-            commands: Arc::clone(&spec.commands),
-            account: spec.account.name.clone(),
-            symbol: spec.symbol.clone(),
-            stop_limit: spec.order_type == OrderType::StopLimit,
-            triggered_sent: Cell::new(false),
-            closed: Cell::new(false),
-            handled: Cell::new(0),
-        },
+        OrderMeta::new(
+            &spec.command_id,
+            &spec.client_order_id,
+            &spec.commands,
+            &spec.account.name,
+            &spec.symbol,
+            spec.order_type,
+            spec.stop_in_market,
+        ),
     );
     if let Err(e) = cache
         .borrow_mut()
@@ -1596,8 +2237,14 @@ fn submit(
         client_order_id: spec.client_order_id.clone(),
         duplicate: false,
     });
+    dispatch_submit(&order, trader_id, client_id);
+}
+
+/// Hands a new order to NautilusTrader's risk engine. The command path of a client's submit and of a
+/// conversion's market order.
+fn dispatch_submit(order: &OrderAny, trader_id: TraderId, client_id: ClientId) {
     let cmd = SubmitOrder::from_order(
-        &order,
+        order,
         trader_id,
         Some(client_id),
         None,
@@ -1627,17 +2274,15 @@ mod tests {
     }
 
     fn meta_of(id: &str) -> OrderMeta {
-        OrderMeta {
-            command_id: format!("cmd-{id}"),
-            client_order_id: id.into(),
-            commands: Commands::default(),
-            account: "SIM-001".into(),
-            symbol: "SYN".into(),
-            stop_limit: true,
-            triggered_sent: Cell::new(false),
-            closed: Cell::new(false),
-            handled: Cell::new(0),
-        }
+        OrderMeta::new(
+            &format!("cmd-{id}"),
+            id,
+            &Commands::default(),
+            "SIM-001",
+            "SYN",
+            OrderType::StopLimit,
+            StopInMarket::Reject,
+        )
     }
 
     #[test]
@@ -1687,5 +2332,220 @@ mod tests {
             assert!(wire_status(status).is_ok(), "{status:?}");
         }
         assert!(wire_status(OrderStatus::Initialized).is_err());
+    }
+
+    const SUBMIT_TEXT: &str = "STOP_MARKET BUY order stop px of 100.25 was in the market: bid=100.00, ask=100.25, but rejected because of configuration";
+    const MODIFY_TEXT: &str =
+        "STOP_LIMIT SELL order new stop px of 100.00 was in the market: bid=100.00, ask=100.25";
+
+    #[test]
+    fn nautilus_traders_in_market_texts_are_told_apart_from_every_other_refusal() {
+        assert!(is_in_market_submit_rejection(SUBMIT_TEXT));
+        assert!(is_in_market_submit_rejection(
+            &SUBMIT_TEXT.replace("STOP_MARKET BUY", "STOP_LIMIT SELL")
+        ));
+        assert!(is_in_market_modify_rejection(MODIFY_TEXT));
+        assert!(is_in_market_modify_rejection(
+            &MODIFY_TEXT.replace("STOP_LIMIT", "STOP_MARKET")
+        ));
+        // A text of one kind is not the other's, and neither is any other refusal.
+        assert!(!is_in_market_modify_rejection(SUBMIT_TEXT));
+        assert!(!is_in_market_submit_rejection(MODIFY_TEXT));
+        for other in [
+            "",
+            "MARKET_IF_TOUCHED BUY order trigger px of 100.25 was in the market: bid=100.00, ask=100.25, but rejected because of configuration",
+            "LIMIT BUY order new price of 100.25 was in the market",
+            "quantity 1 is below the filled quantity 4",
+            "CANCEL_REJECTED: order not found",
+            "STOP_MARKET BUY order stop px of 100.25 was in the market: bid=100.00, ask=100.25",
+        ] {
+            assert!(!is_in_market_submit_rejection(other), "{other}");
+            assert!(
+                !is_in_market_modify_rejection(other) || other.contains("new stop px"),
+                "{other}"
+            );
+        }
+    }
+
+    fn order_event(
+        event: OrderEventKind,
+        status: WireStatus,
+        cause: Option<&str>,
+        reason: Option<&str>,
+    ) -> EngineMessage {
+        EngineMessage::OrderEvent {
+            event,
+            status,
+            command_id: "cmd-O-1".into(),
+            cause_command_id: cause.map(str::to_owned),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            client_order_id: "O-1".into(),
+            venue_order_id: None,
+            last_px: None,
+            last_qty: None,
+            trade_id: None,
+            position_id: None,
+            filled_qty: None,
+            leaves_qty: Some("6".into()),
+            avg_px: None,
+            quantity: None,
+            price: None,
+            trigger_price: None,
+            reason: reason.map(str::to_owned),
+            ts_event: 1,
+            ts_init: 1,
+        }
+    }
+
+    #[test]
+    fn only_an_in_market_refusal_of_a_stop_with_the_choice_market_starts_a_conversion_and_only_once()
+     {
+        let reject = order_event(
+            OrderEventKind::Rejected,
+            WireStatus::Rejected,
+            None,
+            Some(SUBMIT_TEXT),
+        );
+        let other = order_event(
+            OrderEventKind::Rejected,
+            WireStatus::Rejected,
+            None,
+            Some("INSUFFICIENT_MARGIN"),
+        );
+        let meta = |ty, choice| {
+            OrderMeta::new(
+                "cmd-O-1",
+                "O-1",
+                &Commands::default(),
+                "SIM-001",
+                "SYN",
+                ty,
+                choice,
+            )
+        };
+        // A choice of `reject`, another order type or another reason: nothing.
+        assert!(conversion_job(&reject, &meta(OrderType::Stop, StopInMarket::Reject)).is_none());
+        assert!(conversion_job(&reject, &meta(OrderType::Limit, StopInMarket::Market)).is_none());
+        assert!(conversion_job(&other, &meta(OrderType::Stop, StopInMarket::Market)).is_none());
+        // Market, stop, NautilusTrader's own text: a direct conversion, once.
+        let m = meta(OrderType::StopLimit, StopInMarket::Market);
+        assert!(matches!(
+            conversion_job(&reject, &m),
+            Some(Job::Start { submit: true, ref cause, .. }) if cause == "cmd-O-1"
+        ));
+        assert!(
+            conversion_job(&reject, &m).is_none(),
+            "at most one conversion per order"
+        );
+    }
+
+    #[test]
+    fn a_modify_refusal_converts_only_for_the_modify_whose_choice_is_market() {
+        let refused = |cause: &str, reason: &str| {
+            order_event(
+                OrderEventKind::ModifyRejected,
+                WireStatus::Accepted,
+                Some(cause),
+                Some(reason),
+            )
+        };
+        let m = OrderMeta::new(
+            "cmd-O-1",
+            "O-1",
+            &Commands::default(),
+            "SIM-001",
+            "SYN",
+            OrderType::Stop,
+            StopInMarket::Market, // the submit's choice never decides a modify
+        );
+        m.modify_policy
+            .borrow_mut()
+            .insert("mod-reject".into(), StopInMarket::Reject);
+        m.modify_policy
+            .borrow_mut()
+            .insert("mod-market".into(), StopInMarket::Market);
+        assert!(conversion_job(&refused("mod-reject", MODIFY_TEXT), &m).is_none());
+        assert!(conversion_job(&refused("unknown-modify", MODIFY_TEXT), &m).is_none());
+        assert!(conversion_job(&refused("mod-market", "quantity below filled"), &m).is_none());
+        assert!(matches!(
+            conversion_job(&refused("mod-market", MODIFY_TEXT), &m),
+            Some(Job::Start { submit: false, ref cause, .. }) if cause == "mod-market"
+        ));
+        assert!(conversion_job(&refused("mod-market", MODIFY_TEXT), &m).is_none());
+    }
+
+    #[test]
+    fn a_cancel_first_stop_waits_for_its_terminal_event_and_aborts_on_anything_but_canceled() {
+        let waiting = || {
+            let m = OrderMeta::new(
+                "cmd-O-1",
+                "O-1",
+                &Commands::default(),
+                "SIM-001",
+                "SYN",
+                OrderType::Stop,
+                StopInMarket::Market,
+            );
+            *m.conversion.borrow_mut() = Conversion::Waiting {
+                cause: "mod".into(),
+            };
+            m
+        };
+        let ev = |kind, status, reason: Option<&str>| order_event(kind, status, None, reason);
+        // Not terminal: still waiting.
+        let m = waiting();
+        for e in [
+            ev(
+                OrderEventKind::PendingCancel,
+                WireStatus::PendingCancel,
+                None,
+            ),
+            ev(
+                OrderEventKind::PartiallyFilled,
+                WireStatus::PartiallyFilled,
+                None,
+            ),
+        ] {
+            assert!(conversion_job(&e, &m).is_none());
+        }
+        assert!(matches!(
+            conversion_job(&ev(OrderEventKind::Canceled, WireStatus::Canceled, None), &m),
+            Some(Job::Canceled { leaves: Some(ref q), .. }) if q == "6"
+        ));
+        assert!(
+            conversion_job(
+                &ev(OrderEventKind::Canceled, WireStatus::Canceled, None),
+                &m
+            )
+            .is_none(),
+            "a step is queued once"
+        );
+        for (event, expected) in [
+            (
+                ev(OrderEventKind::Filled, WireStatus::Filled, None),
+                "stop_filled".to_owned(),
+            ),
+            (
+                ev(OrderEventKind::Expired, WireStatus::Expired, None),
+                "stop_expired".to_owned(),
+            ),
+            (
+                ev(
+                    OrderEventKind::CancelRejected,
+                    WireStatus::Accepted,
+                    Some("too late"),
+                ),
+                "cancel_rejected: too late".to_owned(),
+            ),
+        ] {
+            let m = waiting();
+            match conversion_job(&event, &m) {
+                Some(Job::Abort { reason, cause, .. }) => {
+                    assert_eq!((reason, cause), (expected, "mod".to_owned()));
+                }
+                other => panic!("{event:?}: {other:?}"),
+            }
+        }
     }
 }

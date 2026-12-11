@@ -85,6 +85,62 @@ pub enum OrderStatus {
     Expired,
 }
 
+/// What the engine does with a stop or stop-limit whose trigger NautilusTrader refuses because it is in the market
+/// (`docs/protocol-v1.md` § Stop moved or placed into the market).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopInMarket {
+    /// Forward NautilusTrader's answer and do nothing else.
+    #[default]
+    Reject,
+    /// Convert the order into a market order.
+    Market,
+}
+
+impl StopInMarket {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "reject" => Some(Self::Reject),
+            "market" => Some(Self::Market),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reject => "reject",
+            Self::Market => "market",
+        }
+    }
+}
+
+/// The step of a conversion a `conversion` message reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversionStage {
+    /// The conversion begins (`direct` and `together` submit the market order with it).
+    Started,
+    /// `cancel_first` only: the stop was canceled and the market order is submitted.
+    MarketSubmitted,
+    /// `cancel_first` only: no market order was sent.
+    Aborted,
+}
+
+/// How a stop became a market order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversionRoute {
+    /// A converted submit: no stop exists, the market order is for the submit's quantity.
+    Direct,
+    /// A pure exit: a reduce-only market order and the cancel of the stop, with no wait between them.
+    Together,
+    /// Cancel the stop, wait for its terminal event, then a market order for what was left.
+    CancelFirst,
+}
+
+/// Suffix of the `order_command_id` of the market order a conversion creates.
+pub const MARKET_ORDER_SUFFIX: &str = ".m";
+
 /// Order types of `submit_order` (`docs/protocol-v1.md` section Value rules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderType {
@@ -251,6 +307,24 @@ pub enum EngineMessage {
         ts_event: u64,
         ts_init: u64,
     },
+    /// One step of a stop's conversion into a market order, after the event that caused it.
+    Conversion {
+        stage: ConversionStage,
+        account: String,
+        /// The converted stop order.
+        order_command_id: String,
+        /// The converted `submit_order` (equal to `order_command_id`) or `modify_order`.
+        cause_command_id: String,
+        /// The `order_command_id` of the market order (`<order_command_id>.m`).
+        market_command_id: String,
+        route: ConversionRoute,
+        /// The market order's quantity; `null` for `started` of `cancel_first` and for `aborted`.
+        quantity: Option<String>,
+        /// Whether the market order is reduce-only; `null` when no market order is submitted yet.
+        reduce_only: Option<bool>,
+        /// Why the conversion was aborted; `null` otherwise.
+        reason: Option<String>,
+    },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
@@ -279,6 +353,8 @@ pub enum GatewayMessage {
         /// Present exactly for `stop` and `stop_limit`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger_price: Option<String>,
+        /// Required; only acts on `stop` and `stop_limit` orders.
+        stop_in_market: StopInMarket,
     },
     CancelOrder {
         command_id: String,
@@ -297,6 +373,8 @@ pub enum GatewayMessage {
         price: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger_price: Option<String>,
+        /// Required; only acts when the modify moves a stop's trigger into the market.
+        stop_in_market: StopInMarket,
     },
     Ping {
         nonce: u64,
@@ -559,13 +637,13 @@ fn validate_cancel_or_modify(msg: &GatewayMessage) -> Result<(), String> {
         ),
         _ => return Ok(()),
     };
-    for (name, id) in [
-        ("command_id", command_id),
-        ("order_command_id", order_command_id),
-    ] {
-        if !is_uuid(id) {
-            return Err(format!("{name} {id:?} is not a UUID"));
-        }
+    if !is_uuid(command_id) {
+        return Err(format!("command_id {command_id:?} is not a UUID"));
+    }
+    if !is_order_command_id(order_command_id) {
+        return Err(format!(
+            "order_command_id {order_command_id:?} is not a UUID (optionally followed by \"{MARKET_ORDER_SUFFIX}\")"
+        ));
     }
     if let Some(fields) = fields {
         if fields.iter().all(|(_, v)| v.is_none()) {
@@ -586,6 +664,12 @@ fn validate_cancel_or_modify(msg: &GatewayMessage) -> Result<(), String> {
 /// [`config::MAX_SCALE`] decimals and 30 digits (see [`config::Dec::parse`]).
 pub fn is_positive_decimal(s: &str) -> bool {
     config::Dec::parse(s).is_some_and(|d| !d.is_zero())
+}
+
+/// `true` for the `command_id` of an order: a UUID, or a UUID followed by [`MARKET_ORDER_SUFFIX`] (the market
+/// order a conversion created). A client-chosen `command_id` is always a plain UUID, so the two never collide.
+pub fn is_order_command_id(s: &str) -> bool {
+    is_uuid(s.strip_suffix(MARKET_ORDER_SUFFIX).unwrap_or(s))
 }
 
 /// `true` for the canonical 8-4-4-4-12 hexadecimal UUID form.
@@ -614,6 +698,7 @@ mod tests {
             quantity: "1".into(),
             price: Some("99.75".into()),
             trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
         }
     }
 
@@ -639,6 +724,7 @@ mod tests {
             quantity: quantity.map(Into::into),
             price: price.map(Into::into),
             trigger_price: trigger_price.map(Into::into),
+            stop_in_market: StopInMarket::Market,
         }
     }
 
@@ -652,6 +738,7 @@ mod tests {
             quantity: "1".into(),
             price: price.map(Into::into),
             trigger_price: trigger.map(Into::into),
+            stop_in_market: StopInMarket::Reject,
         };
         encode_gateway(&msg).unwrap()
     }
@@ -926,6 +1013,7 @@ mod tests {
             quantity: "1".into(),
             price: Some("1".into()),
             trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
         };
         assert!(encode_gateway(&big).is_err());
         let long = format!(
@@ -1210,5 +1298,126 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(side).unwrap(), name);
         }
+    }
+
+    #[test]
+    fn stop_in_market_is_required_and_has_two_values_on_submit_and_modify() {
+        let submit_line = encode_gateway(&submit()).unwrap();
+        assert!(
+            submit_line.ends_with("\"stop_in_market\":\"reject\"}"),
+            "{submit_line}"
+        );
+        let modify_line = encode_gateway(&modify(Some("5"), None, None)).unwrap();
+        assert!(
+            modify_line.ends_with("\"stop_in_market\":\"market\"}"),
+            "{modify_line}"
+        );
+        for line in [&submit_line, &modify_line] {
+            let without = line
+                .replace(",\"stop_in_market\":\"reject\"", "")
+                .replace(",\"stop_in_market\":\"market\"", "");
+            assert_eq!(
+                decode_gateway(&without).unwrap_err().code,
+                ErrorCode::Malformed,
+                "{without}"
+            );
+            for bad in ["\"Market\"", "\"convert\"", "null", "true", "\"\""] {
+                let bad_line = line.replace("\"reject\"", bad).replace("\"market\"", bad);
+                let err = decode_gateway(&bad_line).unwrap_err();
+                assert_eq!(err.code, ErrorCode::Malformed, "{bad_line}");
+                assert_eq!(err.command_id.as_deref(), Some(ID));
+            }
+        }
+        assert_eq!(StopInMarket::default(), StopInMarket::Reject);
+        for (v, name) in [
+            (StopInMarket::Reject, "reject"),
+            (StopInMarket::Market, "market"),
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), name);
+            assert_eq!((v.as_str(), StopInMarket::parse(name)), (name, Some(v)));
+        }
+        assert_eq!(StopInMarket::parse("Market"), None);
+    }
+
+    #[test]
+    fn conversion_wire_shape_matches_the_contract() {
+        let line = r#"{"v":1,"type":"conversion","stage":"started","account":"SIM-001","order_command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a","cause_command_id":"5a2d3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a","market_command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a.m","route":"together","quantity":"4","reduce_only":true,"reason":null}"#;
+        let msg = decode_engine(line).unwrap();
+        assert_eq!(
+            msg,
+            EngineMessage::Conversion {
+                stage: ConversionStage::Started,
+                account: "SIM-001".into(),
+                order_command_id: ID.into(),
+                cause_command_id: "5a2d3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a".into(),
+                market_command_id: format!("{ID}.m"),
+                route: ConversionRoute::Together,
+                quantity: Some("4".into()),
+                reduce_only: Some(true),
+                reason: None,
+            }
+        );
+        // The nulls are part of the shape: they are sent, not omitted, and the key order is the contract's.
+        assert_eq!(encode_engine(&msg).unwrap(), line);
+        for (stage, name) in [
+            (ConversionStage::Started, "started"),
+            (ConversionStage::MarketSubmitted, "market_submitted"),
+            (ConversionStage::Aborted, "aborted"),
+        ] {
+            assert_eq!(serde_json::to_value(stage).unwrap(), name);
+        }
+        for (route, name) in [
+            (ConversionRoute::Direct, "direct"),
+            (ConversionRoute::Together, "together"),
+            (ConversionRoute::CancelFirst, "cancel_first"),
+        ] {
+            assert_eq!(serde_json::to_value(route).unwrap(), name);
+        }
+        let aborted = r#"{"v":1,"type":"conversion","stage":"aborted","account":"A","order_command_id":"o","cause_command_id":"c","market_command_id":"o.m","route":"cancel_first","quantity":null,"reduce_only":null,"reason":"stop_filled"}"#;
+        assert!(matches!(
+            decode_engine(aborted).unwrap(),
+            EngineMessage::Conversion {
+                stage: ConversionStage::Aborted,
+                quantity: None,
+                reduce_only: None,
+                reason: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_market_order_of_a_conversion_is_addressed_by_its_dot_m_id() {
+        assert!(is_order_command_id(ORDER));
+        assert!(is_order_command_id(&format!("{ORDER}.m")));
+        for bad in [
+            "",
+            ".m",
+            "nope",
+            &format!("{ORDER}.M"),
+            &format!("{ORDER}.m.m"),
+            &format!("{ORDER}.x"),
+        ] {
+            assert!(!is_order_command_id(bad), "{bad}");
+        }
+        let cancel_m = encode_gateway(&cancel())
+            .unwrap()
+            .replace(ORDER, &format!("{ORDER}.m"));
+        assert!(decode_gateway(&cancel_m).is_ok(), "{cancel_m}");
+        // A client `command_id` is a plain UUID: the `.m` form never collides with one.
+        let bad = encode_gateway(&cancel())
+            .unwrap()
+            .replace(ID, &format!("{ID}.m"));
+        assert_eq!(
+            decode_gateway(&bad).unwrap_err().code,
+            ErrorCode::InvalidValue
+        );
+        let bad_submit = encode_gateway(&submit())
+            .unwrap()
+            .replace(ID, &format!("{ID}.m"));
+        assert_eq!(
+            decode_gateway(&bad_submit).unwrap_err().code,
+            ErrorCode::InvalidValue
+        );
     }
 }

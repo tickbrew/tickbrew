@@ -5,9 +5,11 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+
 use tickbrew_proto::{
-    GatewayMessage, OrderType, Side,
-    config::{AccountConfig, InstrumentConfig, Oms},
+    GatewayMessage, OrderType, Side, StopInMarket,
+    config::{AccountConfig, InstrumentConfig, Oms, UserSettings},
     encode_gateway, is_uuid,
 };
 
@@ -43,6 +45,8 @@ impl Account {
 pub struct Accounts {
     accounts: Vec<Account>,
     users: Vec<String>,
+    /// Each user's settings, by user name.
+    settings: HashMap<String, UserSettings>,
     access: Arc<AccessControl>,
     orders: Arc<OrderBook>,
     positions: Arc<PositionBook>,
@@ -55,6 +59,7 @@ impl Accounts {
     pub fn new(
         accounts: Vec<Account>,
         users: Vec<String>,
+        settings: HashMap<String, UserSettings>,
         access: Arc<AccessControl>,
         orders: Arc<OrderBook>,
         positions: Arc<PositionBook>,
@@ -65,6 +70,7 @@ impl Accounts {
         Self {
             accounts,
             users,
+            settings,
             access,
             orders,
             positions,
@@ -165,7 +171,16 @@ impl Accounts {
         })
     }
 
-    fn submit(&self, account: &Account, body: &Value) -> Result<ExecReply, ApiError> {
+    fn stop_in_market(
+        &self,
+        user: &str,
+        account: &Account,
+        body: &Value,
+    ) -> Result<StopInMarket, ApiError> {
+        resolve_stop_in_market(&self.settings, user, &account.id, body)
+    }
+
+    fn submit(&self, user: &str, account: &Account, body: &Value) -> Result<ExecReply, ApiError> {
         let command_id = body_str(body, "command_id")?;
         if !is_uuid(command_id) {
             return Err(ApiError::invalid("command_id must be a UUID"));
@@ -190,6 +205,7 @@ impl Accounts {
         instrument
             .check_order(kind, quantity, price, trigger_price)
             .map_err(|e| ApiError::invalid(format!("{symbol}: {e}")))?;
+        let stop_in_market = self.stop_in_market(user, account, body)?;
         let new = NewOrder {
             command_id: command_id.to_owned(),
             account: account.id.clone(),
@@ -199,6 +215,7 @@ impl Accounts {
             quantity: quantity.to_owned(),
             price: price.map(str::to_owned),
             trigger_price: trigger_price.map(str::to_owned),
+            stop_in_market,
         };
         // Encode before recording anything: a command that cannot be written must not become `forwarded`.
         let line = encode_gateway(&GatewayMessage::SubmitOrder {
@@ -210,6 +227,7 @@ impl Accounts {
             quantity: new.quantity.clone(),
             price: new.price.clone(),
             trigger_price: new.trigger_price.clone(),
+            stop_in_market: new.stop_in_market,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
         match self.orders.submit(new.clone()) {
@@ -246,6 +264,7 @@ impl Accounts {
     /// command id and the order's state under one lock (`200`, `409`), then the engine link (`503`).
     fn command(
         &self,
+        user: &str,
         account: &Account,
         order_command_id: &str,
         op: CommandOp,
@@ -262,6 +281,7 @@ impl Accounts {
             .orders
             .order_of_account(&account.id, order_command_id)
             .ok_or_else(|| ApiError::not_found(format!("unknown order {order_command_id}")))?;
+        let mut stop_in_market = StopInMarket::default();
         let requested = match op {
             CommandOp::Cancel => None,
             CommandOp::Modify => {
@@ -275,10 +295,12 @@ impl Accounts {
                 instrument
                     .check_modify(kind, quantity, price, trigger_price)
                     .map_err(|e| ApiError::invalid(format!("{}: {e}", order.symbol)))?;
+                stop_in_market = self.stop_in_market(user, account, body)?;
                 Some(Requested {
                     quantity: quantity.map(str::to_owned),
                     price: price.map(str::to_owned),
                     trigger_price: trigger_price.map(str::to_owned),
+                    stop_in_market,
                 })
             }
         };
@@ -295,6 +317,7 @@ impl Accounts {
                 quantity: quantity.map(str::to_owned),
                 price: price.map(str::to_owned),
                 trigger_price: trigger_price.map(str::to_owned),
+                stop_in_market,
             },
         };
         let line = encode_gateway(&message).map_err(|e| {
@@ -334,6 +357,28 @@ impl Accounts {
             }
         }
     }
+}
+
+/// The `stop_in_market` that applies to a command of `user` on `account`: the request's optional field (`400`
+/// `invalid` when it is not `"reject"` or `"market"`), the user's override for the account, the user's global
+/// choice, then `reject`. `user` is the authenticated caller, also when acting on another owner's account.
+fn resolve_stop_in_market(
+    settings: &HashMap<String, UserSettings>,
+    user: &str,
+    account: &str,
+    body: &Value,
+) -> Result<StopInMarket, ApiError> {
+    let requested = body_opt_str(body, "stop_in_market")?
+        .map(|v| {
+            StopInMarket::parse(v)
+                .ok_or_else(|| ApiError::invalid("stop_in_market must be \"reject\" or \"market\""))
+        })
+        .transpose()?;
+    Ok(settings
+        .get(user)
+        .map_or(requested.unwrap_or_default(), |s| {
+            s.resolve_stop_in_market(account, requested)
+        }))
 }
 
 /// An optional string field: absent and `null` are the same; any other non-string value is invalid.
@@ -451,22 +496,127 @@ impl Module for Accounts {
         })
     }
 
-    async fn exec(&self, _: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError> {
+    async fn exec(&self, caller: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError> {
         let (account, tail) = self.parse(sub)?;
         let account = account.ok_or_else(|| ApiError::not_found("not executable"))?;
         match (body.get("op").and_then(Value::as_str), tail) {
             (Some("grant"), "") => self.grant(account, &body),
             (Some("revoke"), "") => self.revoke(account, &body),
-            (Some("submit"), "orders") => self.submit(account, &body),
+            (Some("submit"), "orders") => self.submit(&caller.user, account, &body),
             (Some(op @ ("cancel" | "modify")), t) if t.starts_with("orders/") => {
                 let op = if op == "cancel" {
                     CommandOp::Cancel
                 } else {
                     CommandOp::Modify
                 };
-                self.command(account, &t["orders/".len()..], op, &body)
+                self.command(&caller.user, account, &t["orders/".len()..], op, &body)
             }
             _ => Err(ApiError::invalid("this op is not available on this path")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> HashMap<String, UserSettings> {
+        let parse = |text: &str| serde_json::from_str::<UserSettings>(text).unwrap();
+        HashMap::from([
+            // carol: global market, SIM-002 stays reject.
+            (
+                "carol".to_owned(),
+                parse(
+                    r#"{"stop_in_market":"market","accounts":{"SIM-002":{"stop_in_market":"reject"}}}"#,
+                ),
+            ),
+            // dan: nothing global, SIM-003 market.
+            (
+                "dan".to_owned(),
+                parse(r#"{"accounts":{"SIM-003":{"stop_in_market":"market"}}}"#),
+            ),
+            ("erin".to_owned(), UserSettings::default()),
+        ])
+    }
+
+    fn resolve(user: &str, account: &str, body: Value) -> Result<StopInMarket, ApiError> {
+        resolve_stop_in_market(&settings(), user, account, &body)
+    }
+
+    #[test]
+    fn the_request_beats_the_account_override_which_beats_the_global_choice_which_beats_reject() {
+        use StopInMarket::{Market, Reject};
+        let none = json!({});
+        assert_eq!(
+            resolve("carol", "SIM-001", none.clone()).unwrap(),
+            Market,
+            "global"
+        );
+        assert_eq!(
+            resolve("carol", "SIM-002", none.clone()).unwrap(),
+            Reject,
+            "override"
+        );
+        assert_eq!(
+            resolve("carol", "SIM-002", json!({"stop_in_market":"market"})).unwrap(),
+            Market,
+            "request over override"
+        );
+        assert_eq!(
+            resolve("carol", "SIM-001", json!({"stop_in_market":"reject"})).unwrap(),
+            Reject,
+            "request over global"
+        );
+        assert_eq!(
+            resolve("dan", "SIM-001", none.clone()).unwrap(),
+            Reject,
+            "default"
+        );
+        assert_eq!(resolve("dan", "SIM-003", none.clone()).unwrap(), Market);
+        assert_eq!(resolve("erin", "SIM-003", none.clone()).unwrap(), Reject);
+        assert_eq!(
+            resolve("erin", "SIM-003", json!({"stop_in_market":null})).unwrap(),
+            Reject,
+            "null is absent"
+        );
+    }
+
+    #[test]
+    fn a_grantee_acting_on_another_owners_account_uses_the_grantees_own_settings() {
+        use StopInMarket::{Market, Reject};
+        // SIM-002 belongs to carol (override: reject); dan acting on it gets dan's settings, not carol's.
+        assert_eq!(resolve("carol", "SIM-002", json!({})).unwrap(), Reject);
+        assert_eq!(
+            resolve("dan", "SIM-002", json!({})).unwrap(),
+            Reject,
+            "dan's default"
+        );
+        // SIM-003 is dan's override; carol acting there gets her global choice.
+        assert_eq!(resolve("dan", "SIM-003", json!({})).unwrap(), Market);
+        assert_eq!(
+            resolve("carol", "SIM-003", json!({})).unwrap(),
+            Market,
+            "carol's global"
+        );
+        assert_eq!(resolve("erin", "SIM-003", json!({})).unwrap(), Reject);
+    }
+
+    #[test]
+    fn an_invalid_request_value_is_400_invalid() {
+        for bad in [
+            json!("convert"),
+            json!("Market"),
+            json!(""),
+            json!(true),
+            json!(1),
+            json!([]),
+        ] {
+            let err = resolve("carol", "SIM-001", json!({"stop_in_market": bad})).unwrap_err();
+            assert_eq!(
+                (err.status, err.code),
+                (StatusCode::BAD_REQUEST, "invalid"),
+                "{bad}"
+            );
         }
     }
 }

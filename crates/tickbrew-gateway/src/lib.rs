@@ -147,6 +147,11 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     gateway.register(Arc::new(accounts::Accounts::new(
         config.accounts,
         users,
+        config
+            .users
+            .iter()
+            .map(|u| (u.name.clone(), u.settings.clone()))
+            .collect(),
         access,
         orders,
         positions,
