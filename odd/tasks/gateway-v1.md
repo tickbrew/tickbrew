@@ -96,7 +96,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
 | T6 | S12 | tickbrew-writer (agy exit 4, then agy 5-hour limit mid-fix; L26-L28) | done (2 minor follow-ups, L28) | `f65be41`, `e408a4d`; docs `603facd`, `f64c291` |
-| T7 | S12 (L28 F1, F2) | tickbrew-writer (agy Claude 5-hour 0% until 20:44Z; L29) | in progress | |
+| T7 | S12 (L28 F1, F2) | tickbrew-writer (agy Claude 5-hour 0% until 20:44Z; L29) | done | `f5ff998`; docs `0ff8e39` (L30) |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -413,3 +413,29 @@ Next: feature-wide independent verifier, then the PR chain decision (branch well
 the engine's own cancel is `cancel_rejected` with the stop still open, and is checked when the command is handled, so
 a queued `modify_order` never reaches NautilusTrader (F1). `agy usage`: Claude 5-hour 0% until 20:44Z, so T7 goes to
 tickbrew-writer. After T7: one independent verifier over the whole feature (base `3611030`), then the chain.
+
+**L30 (2026-12-11):** T7 committed as `f5ff998` (engine `node.rs`, `server.rs`, inside the surfaces): `node::cancel` and
+`node::modify` call `refuse_if_converting` under the registry lock (same `converting_message` as `server::reserve`);
+`settle` clears `converting` on a non-terminal `cancel_rejected` of the engine's own cancel. RED observed for the F2
+unit test; the F1 unit test was compile-level RED (its two call sites need a live NautilusTrader cache). Writer:
+`cargo test --workspace` 0 failures; parent spot check: engine `--lib` 28 passed. Neon recheck
+(`/var/tmp/tickbrew-gateway-v1/neon-t7-r1.md`): F1 and F2 FIXED, NO BLOCKERS; one minor defect introduced: the test
+`a_conversion_marks_the_stop_converting_until_it_is_terminal` settles `CancelRejected` before the terminal
+`Canceled`, so it no longer proves that the terminal event clears `converting` (confirmed at `node.rs:2632-2650`).
+Independent verifier (Sonnet, base `3611030`, candidate `f5ff998`, real `serve` and CLI in a scratch copy): S1-S12
+met (S12 for the v1 simulation scope; `cancel_first` and the L29 refusal through the suite and code reading), NO
+BLOCKERS, no new durable probes (its probes are already covered by `cli.rs`, `e2e.rs`, `protocol.rs`). Advisories:
+A1 the Gateway echoes `"99.750"` unnormalized (the engine normalizes); A2 the `op` error text on a positions path
+lists order ops; A3 the hedging `position_id` example was stale (`P-20261211-171346-001-001-1` observed), fixed in
+`docs/gateway-api-v1.md`; A4 the recorded follow-ups were not reproduced, the unused `mut` was confirmed. A
+test-only writer fixes the Neon minor and the unused `mut`. Verifier scratch removed.
+
+**L31 (2026-12-11):** Test-only follow-up (tickbrew-writer): the converting test settles only `PendingCancel` before
+the terminal `Canceled` and asserts `converting` stays set, then cleared; RED observed by mutation (removing
+`record.converting = false` on terminal fails it at `node.rs:2645`); unused `mut` removed in `e2e.rs`. Parent check:
+engine `--lib` 28 passed. Feature closed. Chain (`stacked-to-main`, L29), one PR per task at its closing commit,
+without lockfiles: (1) T0+T1 to `79a10b5` +3478/-817; (2) T2 to `c24b440` +2026/-145; (3) T3 to `da40c31`
++4041/-194; (4) T4 to `5a3613a` +1658/-27; (5) T5 to `72aff17` +408/-61; (6) T6+T7 to the branch head, about
++4290/-150. Every slice but (5) is over 400 lines; splitting further would separate tests from their code, so each
+carries a `size:exception` recommendation. Between merges of (2) and (5) the web client on `main` still reads
+`order.fill`; merge the chain without a pause. Push and PR creation wait for the maintainer's authorization.
