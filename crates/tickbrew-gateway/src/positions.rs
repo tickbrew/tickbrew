@@ -38,9 +38,10 @@ pub struct Position {
 
 #[derive(Default)]
 struct Inner {
-    /// In the order each `(account, position_id)` was first seen.
+    /// One record per position cycle, in the order each cycle was first seen.
     positions: Vec<Position>,
-    index: HashMap<(String, String), usize>,
+    /// `(account, position_id, ts_opened)` to the record's place in `positions`.
+    index: HashMap<(String, String, u64), usize>,
 }
 
 pub struct PositionBook {
@@ -97,8 +98,11 @@ impl PositionBook {
         (positions, rx)
     }
 
-    /// Maps a `position_event`: the position takes the engine's values and state, whatever it was before
-    /// (including `unknown`). An event that changes nothing is not published.
+    /// Maps a `position_event`. A cycle is one `(position_id, ts_opened)`: `opened` starts a record, `changed`
+    /// and `closed` update the record of their cycle (creating it when the Gateway never saw `opened`), so a
+    /// netting position that closes and opens again, or flips, gives two records. The record takes the engine's
+    /// values and state, whatever it was before (including `unknown`). An event that changes nothing is not
+    /// published.
     pub fn apply_engine(&self, msg: &EngineMessage) {
         let EngineMessage::PositionEvent {
             event,
@@ -138,7 +142,7 @@ impl PositionBook {
             ts_event: *ts_event,
         };
         let mut inner = self.lock();
-        let key = (account.clone(), position_id.clone());
+        let key = (account.clone(), position_id.clone(), *ts_opened);
         match inner.index.get(&key).copied() {
             Some(at) if inner.positions[at] == position => return,
             Some(at) => inner.positions[at] = position.clone(),
@@ -171,6 +175,15 @@ mod tests {
     use super::*;
 
     fn event(kind: PositionEventKind, id: &str, quantity: &str) -> EngineMessage {
+        event_at(kind, id, quantity, 10)
+    }
+
+    fn event_at(
+        kind: PositionEventKind,
+        id: &str,
+        quantity: &str,
+        ts_opened: u64,
+    ) -> EngineMessage {
         let closed = kind == PositionEventKind::Closed;
         EngineMessage::PositionEvent {
             event: kind,
@@ -187,7 +200,7 @@ mod tests {
             avg_px_close: closed.then(|| "100.00".to_owned()),
             realized_pnl: "0.00".into(),
             currency: "USD".into(),
-            ts_opened: 10,
+            ts_opened,
             ts_closed: closed.then_some(30),
             ts_event: 20,
             ts_init: 20,
@@ -202,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_event_wins_and_the_opening_order_is_kept() {
+    fn changed_and_closed_update_their_own_record_and_the_opening_order_is_kept() {
         let book = PositionBook::new(Hub::default());
         for (kind, id, qty) in [
             (PositionEventKind::Opened, "P-1", "4"),
@@ -223,25 +236,82 @@ mod tests {
         assert!(book.positions_of("SIM-002").is_empty());
     }
 
+    fn summary(book: &PositionBook) -> Vec<(String, u64, PositionState, String)> {
+        book.positions_of("SIM-001")
+            .into_iter()
+            .map(|p| (p.position_id, p.ts_opened, p.state, p.quantity))
+            .collect()
+    }
+
     #[test]
-    fn a_netting_position_that_opens_again_reuses_its_record_in_its_place() {
-        // NautilusTrader netting keeps one position_id per instrument: closed, then opened again.
+    fn a_netting_position_that_closes_and_opens_again_gives_two_records() {
+        // NautilusTrader netting keeps one position_id per instrument: one record per cycle.
         let book = PositionBook::new(Hub::default());
-        book.apply_engine(&event(PositionEventKind::Opened, "P-1", "4"));
-        book.apply_engine(&event(PositionEventKind::Opened, "P-2", "1"));
-        book.apply_engine(&event(PositionEventKind::Closed, "P-1", "0"));
-        book.apply_engine(&event(PositionEventKind::Opened, "P-1", "2"));
-        let list = book.positions_of("SIM-001");
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-1", "4", 10));
+        book.apply_engine(&event_at(PositionEventKind::Closed, "P-1", "0", 10));
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-1", "2", 50));
+        book.apply_engine(&event_at(PositionEventKind::Changed, "P-1", "3", 50));
         assert_eq!(
-            list.iter()
-                .map(|p| (p.position_id.as_str(), p.state, p.quantity.as_str()))
-                .collect::<Vec<_>>(),
+            summary(&book),
             [
-                ("P-1", PositionState::Open, "2"),
-                ("P-2", PositionState::Open, "1")
+                ("P-1".to_owned(), 10, PositionState::Closed, "0".to_owned()),
+                ("P-1".to_owned(), 50, PositionState::Open, "3".to_owned()),
             ]
         );
-        assert_eq!(list[0].ts_closed, None);
+        let list = book.positions_of("SIM-001");
+        assert_eq!(list[0].ts_closed, Some(30));
+        assert_eq!(list[1].ts_closed, None);
+        // Each event published the whole record of its own cycle.
+        let ts: Vec<u64> = (0..4)
+            .map(|_| {
+                rx.try_recv().unwrap()["position"]["ts_opened"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ts, [10, 10, 50, 50]);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_flip_gives_two_records_on_the_same_id() {
+        let book = PositionBook::new(Hub::default());
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-1", "4", 10));
+        book.apply_engine(&event_at(PositionEventKind::Closed, "P-1", "0", 10));
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-1", "4", 30));
+        assert_eq!(
+            summary(&book),
+            [
+                ("P-1".to_owned(), 10, PositionState::Closed, "0".to_owned()),
+                ("P-1".to_owned(), 30, PositionState::Open, "4".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_hedging_account_keeps_one_record_per_id() {
+        let book = PositionBook::new(Hub::default());
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-1", "4", 10));
+        book.apply_engine(&event_at(PositionEventKind::Opened, "P-2", "1", 10));
+        book.apply_engine(&event_at(PositionEventKind::Changed, "P-2", "2", 10));
+        assert_eq!(
+            summary(&book),
+            [
+                ("P-1".to_owned(), 10, PositionState::Open, "4".to_owned()),
+                ("P-2".to_owned(), 10, PositionState::Open, "2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_changed_event_without_an_opened_creates_the_record() {
+        let book = PositionBook::new(Hub::default());
+        book.apply_engine(&event_at(PositionEventKind::Changed, "P-1", "5", 10));
+        assert_eq!(
+            summary(&book),
+            [("P-1".to_owned(), 10, PositionState::Open, "5".to_owned())]
+        );
     }
 
     #[test]

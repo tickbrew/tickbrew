@@ -42,8 +42,8 @@ exit codes:
 
 /// The namespace paths `read` and `watch` take (`docs/gateway-api-v1.md` § Namespace).
 const RESOURCES: &str = "paths:
-  accounts                         the accounts you can read
-  accounts/<id>                    one account
+  accounts                         the accounts you can read (read only)
+  accounts/<id>                    one account (read only)
   accounts/<id>/orders             orders (watch: snapshot, then order_update)
   accounts/<id>/orders/<order command_id>   one order (read only)
   accounts/<id>/positions          positions, open and closed (watch: snapshot, then position_update)

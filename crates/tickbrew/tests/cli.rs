@@ -1556,5 +1556,12 @@ fn read_and_watch_help_list_the_resources_including_positions() {
         ] {
             assert!(text.contains(path), "{command} help lacks {path}: {text}");
         }
+        // Accounts answer 404 on watch: the help says they are read only.
+        for line in text.lines().filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("accounts ") || t.starts_with("accounts/<id> ")
+        }) {
+            assert!(line.contains("(read only)"), "{command} help: {line}");
+        }
     }
 }

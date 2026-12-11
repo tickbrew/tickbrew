@@ -2510,7 +2510,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
             json!("flat"),
             json!("0"),
             json!("100.25"),
-            json!("100.00"),
+            json!("100"),
             json!("-1.50"),
             json!("USD"),
         )
@@ -2549,6 +2549,40 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
         server.get(POSITIONS, Some(bob)),
         (200, json!({"positions": list}))
     );
+}
+
+#[test]
+fn a_netting_position_that_closes_and_opens_again_is_two_records_of_the_same_id() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    let mut watch = server.ws(POSITIONS, alice);
+    watch.next_of_type("snapshot", Duration::from_secs(10));
+
+    market(&server, alice, "SIM-001", "SYN", "buy", "4", ID_A);
+    let first = next_position_update(&mut watch, |p| p["quantity"] == "4");
+    market(&server, alice, "SIM-001", "SYN", "sell", "4", ID_B);
+    let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
+    assert_eq!(closed["position_id"], first["position_id"]);
+    assert_eq!(closed["ts_opened"], first["ts_opened"]);
+    market(&server, alice, "SIM-001", "SYN", "buy", "3", ID_C);
+    let second = next_position_update(&mut watch, |p| p["quantity"] == "3");
+    // Netting keeps one position_id for the instrument; the new cycle is a new record.
+    assert_eq!(second["position_id"], first["position_id"]);
+    assert_ne!(second["ts_opened"], first["ts_opened"]);
+    assert_eq!(second["state"], "open");
+
+    let list = wait_positions(&server, POSITIONS, alice, |l| l.len() == 2);
+    assert_eq!(list, [closed.clone(), second.clone()], "opening order");
+    assert_eq!(
+        (
+            &list[0]["state"],
+            &list[0]["realized_pnl"],
+            &list[0]["quantity"]
+        ),
+        (&json!("closed"), &json!("-1.00"), &json!("0"))
+    );
+    assert_eq!(list[1]["ts_closed"], Value::Null);
 }
 
 #[test]
@@ -2619,7 +2653,7 @@ fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) ->
 }
 
 #[test]
-fn the_latest_engine_event_wins_in_opening_order_and_link_loss_makes_open_positions_unknown() {
+fn the_latest_event_of_a_cycle_wins_in_opening_order_and_link_loss_makes_open_positions_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut stub, _listener) = stub_server(dir.path());
     let alice = "dev-alice";
@@ -2648,7 +2682,7 @@ fn the_latest_engine_event_wins_in_opening_order_and_link_loss_makes_open_positi
             ("P-2", "closed", "0"),
             ("P-3", "open", "2")
         ],
-        "opening order, latest event per id"
+        "opening order, latest event per cycle"
     );
     assert_eq!(list[1]["avg_px_close"], "100.00");
 

@@ -611,9 +611,7 @@ fn translate(
     let (filled_qty, leaves_qty, avg_px) = (
         Some(order.filled_qty().to_string()),
         Some(order.leaves_qty().to_string()),
-        order
-            .avg_px()
-            .map(|d| d.round_dp(9).normalize().to_string()),
+        order.avg_px().map(average),
     );
     let (quantity, price, trigger_price) = match event {
         OrderEventAny::Updated(e) => (
@@ -649,6 +647,12 @@ fn translate(
     }))
 }
 
+/// An average price as the wire carries it: not a price on the tick grid, so rounded to at most 9 decimal
+/// places with trailing zeros removed. Used by `order_event.avg_px` and `position_event.avg_px_open/close`.
+fn average(value: Decimal) -> String {
+    value.round_dp(9).normalize().to_string()
+}
+
 /// A decimal with `precision` places, as the wire carries prices and money.
 fn fixed(value: Decimal, precision: u8) -> String {
     format!("{value:.*}", usize::from(precision))
@@ -661,53 +665,41 @@ fn position_message(
     event: &PositionEvent,
     accounts: &[AccountDef],
 ) -> Result<Option<EngineMessage>, String> {
-    let (
-        kind,
-        e_account,
-        instrument,
-        position_id,
-        side,
-        quantity,
-        last_px,
-        avg_px_open,
-        avg_px_close,
-    ) = match event {
-        PositionEvent::PositionOpened(e) => (
-            PositionEventKind::Opened,
-            e.account_id,
-            e.instrument_id,
-            e.position_id,
-            e.side,
-            e.quantity,
-            e.last_px,
-            e.avg_px_open,
-            None,
-        ),
-        PositionEvent::PositionChanged(e) => (
-            PositionEventKind::Changed,
-            e.account_id,
-            e.instrument_id,
-            e.position_id,
-            e.side,
-            e.quantity,
-            e.last_px,
-            e.avg_px_open,
-            e.avg_px_close,
-        ),
-        PositionEvent::PositionClosed(e) => (
-            PositionEventKind::Closed,
-            e.account_id,
-            e.instrument_id,
-            e.position_id,
-            e.side,
-            e.quantity,
-            e.last_px,
-            e.avg_px_open,
-            e.avg_px_close,
-        ),
-        // A commission adjustment is not a position event of the protocol.
-        PositionEvent::PositionAdjusted(_) => return Ok(None),
-    };
+    let (kind, e_account, instrument, position_id, side, quantity, avg_px_open, avg_px_close) =
+        match event {
+            PositionEvent::PositionOpened(e) => (
+                PositionEventKind::Opened,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                None,
+            ),
+            PositionEvent::PositionChanged(e) => (
+                PositionEventKind::Changed,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                e.avg_px_close,
+            ),
+            PositionEvent::PositionClosed(e) => (
+                PositionEventKind::Closed,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                e.avg_px_close,
+            ),
+            // A commission adjustment is not a position event of the protocol.
+            PositionEvent::PositionAdjusted(_) => return Ok(None),
+        };
     let account = accounts
         .iter()
         .find(|a| a.nautilus_account() == e_account.to_string())
@@ -744,7 +736,6 @@ fn position_message(
         PositionSide::Short => WireSide::Short,
         PositionSide::Flat => WireSide::Flat,
     };
-    let precision = last_px.precision;
     // The PnL is in the position's cost currency; a missing one is zero in it.
     let (realized_pnl, pnl_currency) = match realized {
         Some(m) => (fixed(m.as_decimal(), m.currency.precision), m.currency),
@@ -757,8 +748,8 @@ fn position_message(
         position_id: position_id.to_string(),
         side,
         quantity: quantity.to_string(),
-        avg_px_open: fixed(avg_px_open, precision),
-        avg_px_close: avg_px_close.map(|d| fixed(d, precision)),
+        avg_px_open: average(avg_px_open),
+        avg_px_close: avg_px_close.map(average),
         realized_pnl,
         currency: pnl_currency.code.to_string(),
         ts_opened: ts_opened.as_u64(),
