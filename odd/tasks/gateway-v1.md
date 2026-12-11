@@ -71,9 +71,16 @@ words: "este comportamiento debe poder ser siempre seleccionado por el usuario e
 lado lo prohibe, tickbrew debe poder transformarlo internamente en market order si así está seleccionado en estos
 settings." Scope of the setting: "El setting debe poder quedar fijo globalmente por el usuario, o que el usuario lo
 pueda fijar por cuenta." Target user: "Nuestra terminal debe ser muy amigable al scalper discresional ... Estos
-settings deben poder ser ampliamente configurables por cada usuario." The conversion mechanism waits on research
-(L10): "si el trader es un scalper y lo que busca es rapidéz en el gráfico moviendo los stops como si fueran market
-orders, entonces debemos ser rapidos en este tipo de ejecuciones."
+settings deben poder ser ampliamente configurables por cada usuario." Mechanism (L12), a ladder per connector capability:
+(1) the broker triggers a stop through the market itself: send the modify or submit unchanged; (2) the broker can
+replace the order type to market in one request: one replace; (3) otherwise, for a stop that reduces a position:
+a reduce-only market (or close by `position_id` on hedging accounts) for the open quantity and the cancel of the stop,
+sent together, so the position can never flip; for an entry stop: cancel, wait for the authoritative `canceled`,
+then market. Detection: TickBrew's last quote shows the trigger through the market, or the broker answers with a
+rejection the connector classifies as stop-in-market. The user's words: "si el trader es un scalper y lo que busca es
+rapidéz en el gráfico moviendo los stops como si fueran market orders, entonces debemos ser rapidos en este tipo de
+ejecuciones." Acceptance: "en pruebas con los builds útiles para las cuentas demo pueda demostrar la eficacia de estos
+mismos y si en algo no me siento agusto, poder modificar el behaviour."
 
 ## Tasks
 
@@ -81,11 +88,11 @@ orders, entonces debemos ser rapidos en este tipo de ejecuciones."
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
-| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in review (Neon pass 1) | `0eba79f` (L11) |
+| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in review (Neon pass 1 done, fix batch; L13) | `0eba79f` (L11) |
 | T3 | S6, S7, S9 | tickbrew-writer | todo | |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
-| T6 | S12 | tickbrew-writer (after T3; mechanism pending research, L10) | todo | |
+| T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -190,3 +197,23 @@ order's next event, or at the next quote step (up to one interval late) when the
 `mod.rs:8059-8072`. RED observed for the two stop_limit engine tests. Tests: engine protocol 33, e2e 28, all suites
 0 failures; clippy not installed. Known break until T5: the Gateway order has `fills[]` instead of `fill`, and the web
 client still reads `order.fill`. Neon pass 1 launched.
+
+**L12 (2026-12-10, user):** Research by the Gemini scout (`/var/tmp/tickbrew-gateway-v1/scout-stop-into-market.md`,
+sources not verified): IBKR triggers server-side; TradeStation Chart Trading has a "Convert invalid stop..." setting
+and its API can replace the order type to market; CQG usually triggers; cTrader rejects (`TRADING_BAD_STOPS`) with no
+flag. The scout said TradingView paper rejects; the maintainer's first-hand observation contradicts it. User answer:
+"Tu recomendación primera "Escalera por conector" parece ser la mas adecuada, aplicala así con la salvedad de que en
+pruebas con los builds útiles para las cuentas demo pueda demostrar la eficacia de estos mismos y si en algo no me
+siento agusto, poder modificar el behaviour. Como dato, yo mismo uso mucho la paper account de TradingView en
+contratos futuros de CME como MNQ y su comportamiento al mover un stop (modify order) y soltarlo mas allá del precio
+permitido, este es ejecutado no rechazado, como si lo hace AMP Futures usando CQG o Fusion Markets usando cTrader
+accoutns en el mismo TradingView. Estos últimos rechazan el modify y la orden nunca se ejecuta, regresa a su lugar
+original quitando tiempo de salir de la posición y es muy molesto en mi caso que soy scalper." S12 mechanism set.
+
+**L13 (2026-12-10):** Neon T2 pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t2-r1.md`): NO BLOCKERS; 2 major, 2 minor.
+(1) `triggered` can be emitted before `accepted` or after a fill, and `translate` reads the cached order's current
+status, so an `accepted` event can carry a later status; (2) `triggered` hardcodes `filled_qty` `"0"`, and a missing
+cached order falls back to a status from the event kind (a partial fill could become terminal `filled`); (3)
+`flush_triggered` runs before the quote of the same step is processed and scans every order on every tick; (4)
+scripted e2e and protocol tests depend on startup finishing within the pre-event hold. Finding 2 confirmed at
+`crates/tickbrew-engine/src/node.rs:358-389`. One fix batch launched on tickbrew-writer.
