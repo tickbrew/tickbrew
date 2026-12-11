@@ -439,3 +439,11 @@ without lockfiles: (1) T0+T1 to `79a10b5` +3478/-817; (2) T2 to `c24b440` +2026/
 +4290/-150. Every slice but (5) is over 400 lines; splitting further would separate tests from their code, so each
 carries a `size:exception` recommendation. Between merges of (2) and (5) the web client on `main` still reads
 `order.fill`; merge the chain without a pause. Push and PR creation wait for the maintainer's authorization.
+
+**L32 (2026-12-11, user):** "Sí, push y los 7 PRs (Recomendado)". Pushed and opened (no labels; the repository has no
+`size:exception` label, so the recommendation is in each body): #17 `feat/gateway-v1-1-protocol` → `main`
+(+3478/-817), #18 `-2-orders` (+2026/-145), #19 `-3-cancel-modify` (+4041/-194), #20 `-4-positions` (+1658/-27),
+#21 `-5-client` (+408/-61), #22 `feat/gateway-v1` at `a674aec` (+4285/-137), each based on the previous branch;
+#23 `docs/vision-ai-native` → `main`. Merges are the maintainer's, in order, with merge commits; after each merge
+the next PR is retargeted to `main`. This entry is a local commit on `feat/gateway-v1`, pushed with the next change
+to #22.
