@@ -89,7 +89,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
 | T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
-| T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | in review (Neon pass 1; L16) | `b802823`; docs `b0719bc` (L16) |
+| T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
@@ -254,3 +254,16 @@ engine after the `202` exits the CLI with `6`. Other deviations: market-order mo
 terminal; second-command-in-flight and `superseded` are deterministic only with the stub engine. RED for the
 cancel/modify tests was compile-level or partial. `cargo test --workspace`: 0 failures (proto 21, engine lib 18,
 engine protocol 49, gateway lib 21, cli 30, e2e 33). Neon pass 1 launched.
+
+**L17 (2026-12-10):** T3 review. Neon pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t3-r1.md`): 1 blocker (the CLI
+followed a cancel/modify reply as a submit, `crates/tickbrew/src/client/commands.rs:244`, confirmed), 2 major (link
+loss could not move a `pending` command to `unknown`, `crates/tickbrew-gateway/src/orders.rs:313`, confirmed;
+debug-only fault tests failed under `--release`), 2 minor (a reused `command_id` must be `invalid_value` before target
+or type refusals, also a repeated submit for another account, a pre-existing gap; an unchanged `order_update` was
+published). One fix batch `4b87470` (5 files); RED observed for items 1, 2, 4 (first case) and 5; item 3 confirmed by
+reading and by a green release run. Verification: `cargo test --workspace` all ok (engine protocol 50, cli 31,
+gateway lib 23); e2e rerun by the orchestrator: 33 passed; `cargo test --release -p tickbrew-engine --test protocol`:
+49 passed. Neon pass 2 (`neon-t3-r2.md`): all five FIXED, no new defects, NO BLOCKERS. Worker scratch removed. Open
+pre-existing warning: an unneeded `mut` in `crates/tickbrew/tests/e2e.rs`. T3 done. The session stops here by the
+maintainer's choice (context budget); next: T4 (S8 positions) in a new chat. Branch: 22 commits over `main`, not
+pushed, no PR; publishing needs the `ask-on-risk` chain decision (well over 400 lines).
