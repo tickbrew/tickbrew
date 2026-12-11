@@ -163,6 +163,11 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
 ```
 
 - `side` is `long`, `short` or `flat` (closed).
+- On a `netting` account one `position_id` covers every cycle of the instrument: a close then a reopen gives
+  `closed` then `opened` with the same id, and a flip (long 4, sell 6) gives `closed` (flat) then `opened` (short 2)
+  with no `changed` between them. On a `hedging` account every opening fill gets its own `position_id`, and an
+  opposite order without a `position_id` opens a new position instead of reducing one. `ts_opened` tells cycles of
+  one id apart.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
 

@@ -90,7 +90,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
 | T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
-| T4 | S8 | tickbrew-writer | todo | |
+| T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | in review | `7061228` (L19) |
 | T5 | S10 | tickbrew-writer | todo | |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
 
@@ -267,3 +267,24 @@ gateway lib 23); e2e rerun by the orchestrator: 33 passed; `cargo test --release
 pre-existing warning: an unneeded `mut` in `crates/tickbrew/tests/e2e.rs`. T3 done. The session stops here by the
 maintainer's choice (context budget); next: T4 (S8 positions) in a new chat. Branch: 22 commits over `main`, not
 pushed, no PR; publishing needs the `ask-on-risk` chain decision (well over 400 lines).
+
+**L18 (2026-12-11):** New session. `agy usage` at 04:54Z: Claude and GPT weekly 0% until 2026-12-11 15:27Z, Gemini
+weekly 57%. T4 launched on tickbrew-writer (`/var/tmp/tickbrew-gateway-v1/t4-prompt.md`). Code facts for T4: `oms`
+already flows from the configuration to NautilusTrader's `OmsType`; fills already carry `position_id`; no
+`position_event`, no positions book or resource yet. The writer must report what NautilusTrader 0.69 emits for a
+netting flip, a netting close-and-reopen (reused `position_id`?) and hedging; the Gateway keys positions by
+`position_id`, latest engine event wins.
+
+**L19 (2026-12-11):** T4 committed as `7061228` (10 files, +1119/-20, all inside the declared surfaces). Writer report:
+`events.position.*` subscription in `run_node`, values from the event (PositionAdjusted ignored); `AccountDef::nautilus_account()`
+shared with `sandbox_config`; Gateway `positions.rs` (`PositionBook` on the existing `Hub`, topic `positions:<account>`),
+`link_lost` at both existing sites, `read` right through the existing central check (403 like orders, exec `400`).
+NautilusTrader 0.69, pinned by tests: netting flip = `opened` long 4, `closed` flat, `opened` short 2 (no `changed`),
+same `position_id`; netting close-and-reopen reuses the `position_id` and restarts realized PnL; hedging ids are
+`SIM1-0-<n>` per opening fill, and a sell without `position_id` opens a separate short. RED observed for proto,
+engine, e2e and CLI tests; `PositionBook` unit tests and the hedging `--config` e2e were written with the code. Tests:
+proto 23, engine protocol 55, gateway lib 27, cli 33, e2e 36, 0 failures. Contract gap: latest-wins per
+`position_id` erased closed netting cycles and their PnL. User choice: "Un registro por ciclo (Recomendado)": each
+`opened` starts a record keyed by (`position_id`, `ts_opened`), closed cycles stay listed. Contract updated in
+`docs/gateway-api-v1.md` and `docs/protocol-v1.md` (also the opaque `position_id` format); the code change goes into
+the T4 fix batch with the Neon findings. Neon pass 1 launched.
