@@ -5,32 +5,47 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Context;
 use serde::Deserialize;
 
+use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms};
+
 use crate::{accounts::Account, link::LinkTiming};
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct User {
     pub name: String,
     pub token: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AccountEntry {
     id: String,
     owner: String,
+    #[serde(default)]
+    oms: Oms,
+    currency: String,
+    starting_balance: String,
 }
 
-/// File format of `--dev-users`:
-/// `{"users":[{"name":"alice","token":"dev-alice"}],"accounts":[{"id":"SIM-001","owner":"alice"}]}`.
+/// File format of `serve --config` (`docs/gateway-api-v1.md` § Configuration):
+/// `{"users":[{"name":"alice","token":"dev-alice"}],
+///   "accounts":[{"id":"SIM-001","owner":"alice","oms":"netting","currency":"USD","starting_balance":"1000000"}],
+///   "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
+///                   "start_price":"100.00","top_size":"10"}]}`.
 #[derive(Debug, Deserialize)]
-struct UsersFile {
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
     users: Vec<User>,
     accounts: Vec<AccountEntry>,
+    instruments: Vec<InstrumentConfig>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub users: Vec<User>,
     pub accounts: Vec<Account>,
+    /// What the engine must be configured with: the accounts (without owners) and the instruments.
+    pub engine: EngineConfig,
     pub engine_socket: PathBuf,
     pub timing: LinkTiming,
     /// How long a forwarded order may wait for `submitted`/`denied`/`rejected`/`refused` (3 s).
@@ -45,13 +60,17 @@ impl Config {
             name: name.into(),
             token: format!("dev-{name}"),
         };
-        let account = |id: &str, owner: &str| Account {
-            id: id.into(),
-            owner: owner.into(),
-        };
+        let engine = EngineConfig::dev();
+        let owners = ["alice", "bob"];
         Self {
             users: vec![user("alice"), user("bob")],
-            accounts: vec![account("SIM-001", "alice"), account("SIM-002", "bob")],
+            accounts: engine
+                .accounts
+                .iter()
+                .zip(owners)
+                .map(|(a, owner)| Account::new(a, owner))
+                .collect(),
+            engine,
             engine_socket,
             timing: LinkTiming::default(),
             order_deadline: Duration::from_secs(3),
@@ -59,11 +78,11 @@ impl Config {
         }
     }
 
-    /// Replaces the identities and owners with the contents of a `--dev-users` file.
-    pub fn load_users(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
+    /// Replaces the identities, accounts and instruments with the contents of a `--config` file.
+    pub fn load_file(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let file: UsersFile =
+        let file: ConfigFile =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         let mut names = std::collections::HashSet::new();
         let mut tokens = std::collections::HashSet::new();
@@ -101,16 +120,35 @@ impl Config {
                 account.owner
             );
         }
+        let engine = EngineConfig {
+            accounts: file
+                .accounts
+                .iter()
+                .map(|a| AccountConfig {
+                    id: a.id.clone(),
+                    oms: a.oms,
+                    currency: a.currency.clone(),
+                    starting_balance: a.starting_balance.clone(),
+                })
+                .collect(),
+            instruments: file.instruments,
+        };
+        engine.validate().map_err(anyhow::Error::msg)?;
         self.users = file.users;
         self.accounts = file
             .accounts
-            .into_iter()
-            .map(|a| Account {
-                id: a.id,
-                owner: a.owner,
-            })
+            .iter()
+            .zip(&engine.accounts)
+            .map(|(a, cfg)| Account::new(cfg, &a.owner))
             .collect();
+        self.engine = engine;
         Ok(())
+    }
+
+    /// The engine's part of the configuration as JSON: accounts without owners and instruments; never users
+    /// or tokens. A spawning `serve` writes this to `<runtime-dir>/engine-config.json`.
+    pub fn engine_config_json(&self) -> String {
+        serde_json::to_string_pretty(&self.engine).expect("a plain data structure serializes")
     }
 }
 
@@ -118,26 +156,128 @@ impl Config {
 mod tests {
     use super::*;
 
-    fn load(text: &str) -> anyhow::Result<()> {
+    fn load(text: &str) -> anyhow::Result<Config> {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("users.json");
+        let path = dir.path().join("config.json");
         std::fs::write(&path, text).unwrap();
-        Config::dev(PathBuf::from("s")).load_users(&path)
+        let mut config = Config::dev(PathBuf::from("s"));
+        config.load_file(&path)?;
+        Ok(config)
+    }
+
+    const INS: &str = r#"{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}"#;
+
+    fn file(users: &str, accounts: &str) -> String {
+        format!(r#"{{"users":[{users}],"accounts":[{accounts}],"instruments":[{INS}]}}"#)
+    }
+
+    fn acc(id: &str, owner: &str) -> String {
+        format!(r#"{{"id":"{id}","owner":"{owner}","currency":"USD","starting_balance":"1000"}}"#)
     }
 
     #[test]
     fn rejects_empty_and_duplicate_identities() {
-        let ok = r#"{"users":[{"name":"a","token":"t1"},{"name":"b","token":"t2"}],"accounts":[{"id":"X","owner":"a"}]}"#;
-        assert!(load(ok).is_ok());
-        for bad in [
-            r#"{"users":[{"name":"a","token":""}],"accounts":[]}"#,
-            r#"{"users":[{"name":"a","token":"t"},{"name":"b","token":"t"}],"accounts":[]}"#,
-            r#"{"users":[{"name":"a","token":"t"},{"name":"a","token":"u"}],"accounts":[]}"#,
-            r#"{"users":[{"name":"","token":"t"}],"accounts":[]}"#,
-            r#"{"users":[{"name":"a","token":"t"}],"accounts":[{"id":"X","owner":"a"},{"id":"X","owner":"a"}]}"#,
-            r#"{"users":[{"name":"a","token":"t"}],"accounts":[{"id":"","owner":"a"}]}"#,
+        let ok = file(
+            r#"{"name":"a","token":"t1"},{"name":"b","token":"t2"}"#,
+            &acc("X", "a"),
+        );
+        assert!(load(&ok).is_ok());
+        let one = acc("X", "a");
+        for (users, accounts) in [
+            (r#"{"name":"a","token":""}"#.to_owned(), one.clone()),
+            (
+                r#"{"name":"a","token":"t"},{"name":"b","token":"t"}"#.into(),
+                one.clone(),
+            ),
+            (
+                r#"{"name":"a","token":"t"},{"name":"a","token":"u"}"#.into(),
+                one.clone(),
+            ),
+            (r#"{"name":"","token":"t"}"#.into(), one.clone()),
+            (r#"{"name":"a","token":"t"}"#.into(), format!("{one},{one}")),
+            (r#"{"name":"a","token":"t"}"#.into(), acc("", "a")),
+            (r#"{"name":"a","token":"t"}"#.into(), acc("X", "nobody")),
         ] {
-            assert!(load(bad).is_err(), "{bad}");
+            assert!(
+                load(&file(&users, &accounts)).is_err(),
+                "{users} {accounts}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_misspelled_key_in_a_user_entry_is_refused() {
+        let text = file(r#"{"name":"a","token":"t","tokem":"x"}"#, &acc("X", "a"));
+        assert!(load(&text).is_err());
+    }
+
+    #[test]
+    fn ids_and_symbols_are_single_path_segments() {
+        for bad in ["SIM/orders", "a?b", "a#b", "a b", "..", ".", "a=b"] {
+            let users = r#"{"name":"a","token":"t"}"#;
+            assert!(load(&file(users, &acc(bad, "a"))).is_err(), "account {bad}");
+            let text = file(users, &acc("X", "a")).replace("\"SYN\"", &format!("\"{bad}\""));
+            assert!(load(&text).is_err(), "symbol {bad}");
+        }
+    }
+
+    #[test]
+    fn accounts_and_instruments_come_from_the_file() {
+        let text = format!(
+            r#"{{"users":[{{"name":"a","token":"t"}}],
+              "accounts":[{{"id":"H-1","owner":"a","oms":"hedging","currency":"EUR","starting_balance":"5"}},
+                          {acct}],
+              "instruments":[{INS}]}}"#,
+            acct = acc("N-1", "a")
+        );
+        let config = load(&text).unwrap();
+        assert_eq!(config.engine.accounts.len(), 2);
+        assert_eq!(config.accounts[0].oms, Oms::Hedging);
+        assert_eq!(config.accounts[0].currency, "EUR");
+        assert_eq!(
+            config.accounts[1].oms,
+            Oms::Netting,
+            "netting is the default"
+        );
+        assert_eq!(config.engine.instruments[0].symbol, "SYN");
+        // The engine part never carries users, tokens or owners.
+        let json = config.engine_config_json();
+        for secret in ["\"t\"", "owner", "users", "token", "\"a\""] {
+            assert!(!json.contains(secret), "{secret} leaked into {json}");
+        }
+        let engine: EngineConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(engine, config.engine);
+        engine.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_accounts_instruments_and_unknown_fields() {
+        let users = r#"{"name":"a","token":"t"}"#;
+        let a = acc("X", "a");
+        let bad_instruments = [
+            "[]".to_owned(),
+            format!("[{INS},{INS}]"),
+            format!("[{}]", INS.replace("0.25", "0")),
+            format!("[{}]", INS.replace("100.00", "100.10")),
+        ];
+        for ins in bad_instruments {
+            let text = format!(r#"{{"users":[{users}],"accounts":[{a}],"instruments":{ins}}}"#);
+            assert!(load(&text).is_err(), "{ins}");
+        }
+        for text in [
+            // v0's file had no instruments.
+            format!(r#"{{"users":[{users}],"accounts":[{{"id":"X","owner":"a"}}]}}"#),
+            format!(r#"{{"users":[{users}],"accounts":[{a}],"instruments":[{INS}],"extra":1}}"#),
+            format!(
+                r#"{{"users":[{users}],"accounts":[{}],"instruments":[{INS}]}}"#,
+                a.replace("\"currency\"", "\"oms\":\"margin\",\"currency\"")
+            ),
+            format!(
+                r#"{{"users":[{users}],"accounts":[{}],"instruments":[{INS}]}}"#,
+                a.replace("\"1000\"", "\"0\"")
+            ),
+        ] {
+            assert!(load(&text).is_err(), "{text}");
         }
     }
 }

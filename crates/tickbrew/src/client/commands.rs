@@ -16,10 +16,10 @@ use super::{
     out_line, refusal,
 };
 
-const SUBPROTOCOL: &str = "tickbrew.v0";
+const SUBPROTOCOL: &str = "tickbrew.v1";
 
 fn uri(path: &str) -> String {
-    format!("/v0/ns/{path}")
+    format!("/v1/ns/{path}")
 }
 
 pub async fn read(config: &Config, path: &str) -> i32 {

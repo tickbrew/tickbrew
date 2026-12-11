@@ -1,5 +1,5 @@
 //! The command line client: `read`, `watch` and `exec` over the Gateway's plain HTTP/WebSocket API
-//! (`docs/gateway-api-v0.md`). Exit codes: 0 success, 1 transport failure, 2 usage, 3 refused, 4 known not
+//! (`docs/gateway-api-v1.md`). Exit codes: 0 success, 1 transport failure, 2 usage, 3 refused, 4 known not
 //! forwarded, 5 unknown outcome of `exec` (never resent), 6 order denied or rejected.
 
 mod commands;
@@ -251,7 +251,7 @@ fn normalize_path(path: &str) -> Result<String, String> {
     if path.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#')) {
         return Err(format!("invalid path {path:?}"));
     }
-    if format!("/v0/ns/{path}").parse::<hyper::Uri>().is_err() {
+    if format!("/v1/ns/{path}").parse::<hyper::Uri>().is_err() {
         return Err(format!("invalid path {path:?}"));
     }
     Ok(path.to_owned())

@@ -1,4 +1,4 @@
-//! Command line of the engine (see `docs/protocol-v0.md`, "Engine command line").
+//! Command line of the engine (see `docs/protocol-v1.md`, "Engine command line").
 
 use std::{ffi::OsString, path::PathBuf};
 
@@ -15,7 +15,10 @@ pub struct Args {
     pub socket: PathBuf,
     pub seed: u64,
     pub interval_ms: u64,
-    pub script: Option<PathBuf>,
+    /// `--config <file>`: accounts and instruments; the development configuration when absent.
+    pub config: Option<PathBuf>,
+    /// `--script <symbol>=<file>`, repeatable: a scripted series instead of the random walk for that symbol.
+    pub scripts: Vec<(String, PathBuf)>,
     pub command_log: Option<PathBuf>,
     pub fault: Option<Fault>,
     /// Exit (status 0) when standard input reaches EOF: the supervisor holds the write end of the pipe, so
@@ -23,8 +26,9 @@ pub struct Args {
     pub exit_on_stdin_eof: bool,
 }
 
-pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--seed <u64>] [--interval-ms <ms>] [--script <file>]\n\
-                         \x20                      [--command-log <file>] [--fault exit-after-receive] [--exit-on-stdin-eof]";
+pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]\n\
+                         \x20                      [--script <symbol>=<file>]... [--command-log <file>]\n\
+                         \x20                      [--fault exit-after-receive] [--exit-on-stdin-eof]";
 
 impl Args {
     /// Parses arguments (without the program name).
@@ -35,7 +39,8 @@ impl Args {
             socket: PathBuf::new(),
             seed: 42,
             interval_ms: 250,
-            script: None,
+            config: None,
+            scripts: Vec::new(),
             command_log: None,
             fault: None,
             exit_on_stdin_eof: false,
@@ -65,7 +70,32 @@ impl Args {
                     }
                 }
                 "--exit-on-stdin-eof" => out.exit_on_stdin_eof = true,
-                "--script" => out.script = Some(PathBuf::from(value("--script")?)),
+                "--config" => out.config = Some(PathBuf::from(value("--config")?)),
+                "--script" => {
+                    // Split at the first `=` in the raw bytes: only the symbol must be UTF-8, the file path may not.
+                    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+                    let spec = value("--script")?;
+                    let bytes = spec.as_bytes();
+                    let parsed = bytes.iter().position(|&b| b == b'=').and_then(|i| {
+                        let symbol = std::str::from_utf8(&bytes[..i]).ok()?;
+                        let file = &bytes[i + 1..];
+                        (!symbol.is_empty() && !file.is_empty()).then(|| {
+                            (
+                                symbol.to_owned(),
+                                PathBuf::from(OsString::from_vec(file.to_vec())),
+                            )
+                        })
+                    });
+                    match parsed {
+                        Some(entry) => out.scripts.push(entry),
+                        None => {
+                            return Err(format!(
+                                "--script expects <symbol>=<file>, got {:?}",
+                                spec
+                            ));
+                        }
+                    }
+                }
                 "--command-log" => out.command_log = Some(PathBuf::from(value("--command-log")?)),
                 "--fault" => match text(value("--fault")?, "--fault")?.as_str() {
                     "exit-after-receive" => out.fault = Some(Fault::ExitAfterReceive),
@@ -109,12 +139,63 @@ mod tests {
     }
 
     #[test]
+    fn config_and_repeatable_scripts() {
+        let a = parse(&[
+            "--socket",
+            "s",
+            "--config",
+            "c.json",
+            "--script",
+            "A=a.txt",
+            "--script",
+            "B=dir/b=2.txt",
+        ])
+        .unwrap();
+        assert_eq!(a.config, Some(PathBuf::from("c.json")));
+        assert_eq!(
+            a.scripts,
+            vec![
+                ("A".to_owned(), PathBuf::from("a.txt")),
+                ("B".to_owned(), PathBuf::from("dir/b=2.txt"))
+            ]
+        );
+        assert!(parse(&["--socket", "s"]).unwrap().config.is_none());
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut raw = b"A=dir/\xff.txt".to_vec();
+        let a = Args::parse([
+            OsString::from("--socket"),
+            OsString::from("s"),
+            OsString::from("--script"),
+            OsString::from_vec(raw.clone()),
+        ])
+        .unwrap();
+        assert_eq!(a.scripts[0].1.as_os_str().as_bytes(), b"dir/\xff.txt");
+        raw[0] = 0xff; // a non-UTF-8 symbol is refused
+        assert!(
+            Args::parse([
+                OsString::from("--socket"),
+                OsString::from("s"),
+                OsString::from("--script"),
+                OsString::from_vec(raw)
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_bad_input() {
         assert!(parse(&[]).is_err());
         assert!(parse(&["--socket", "s", "--bogus"]).is_err());
         assert!(parse(&["--socket", "s", "--interval-ms", "0"]).is_err());
         assert!(parse(&["--socket", "s", "--fault", "nope"]).is_err());
         assert!(parse(&["--socket"]).is_err());
+        for bad in ["SYN", "=file", "SYN=", ""] {
+            assert!(
+                parse(&["--socket", "s", "--script", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(parse(&["--socket", "s", "--config"]).is_err());
         assert!(
             parse(&["--socket", "s", "--exit-on-stdin-eof"])
                 .unwrap()

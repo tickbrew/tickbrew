@@ -28,58 +28,95 @@ use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_live::node::{LiveNode, NodeRunMode, NodeState};
 use nautilus_model::{
     data::{Data, QuoteTick},
-    enums::{AccountType, BookType, OmsType, OrderSide, TimeInForce},
+    enums::{AccountType, AssetClass, BookType, OmsType, OrderSide, TimeInForce},
     events::OrderEventAny,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
     },
-    instruments::{Equity, InstrumentAny},
+    instruments::{Cfd, InstrumentAny},
     orders::{LimitOrder, OrderAny},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 use rust_decimal::Decimal;
-use tickbrew_proto::{EngineMessage, ErrorCode, OrderEventKind, Side};
+use tickbrew_proto::{
+    EngineMessage, ErrorCode, OrderEventKind, Side,
+    config::{AccountConfig, EngineConfig, InstrumentConfig, Oms},
+};
 use tokio::{
     sync::{mpsc, oneshot},
     task::LocalSet,
 };
 
-use crate::synth::{QuoteSource, Top, fmt_price};
+use crate::synth::QuoteSource;
 
-/// The only synthetic instrument of v0.
-pub const SYMBOL: &str = "SYN";
-pub const TICK_SIZE: &str = "0.25";
-pub const PRICE_PRECISION: u8 = 2;
-pub const QUOTE_CURRENCY: &str = "USD";
 /// NautilusTrader version this engine is pinned to.
 pub const NAUTILUS_VERSION: &str = "0.69.0";
 
-const STARTING_BALANCE: f64 = 1_000_000.0;
 const STRATEGY_ID: &str = "TICKBREW-001";
-const BID_ASK_SIZE: &str = "10";
 
-/// A TickBrew account: its own sandbox venue and NautilusTrader account.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A TickBrew account: its own sandbox venue and NautilusTrader account. NautilusTrader 0.69 allows one
+/// simulated execution client per venue, so account number `n` (from 1, in configuration order) trades on
+/// venue `SIM<n>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountDef {
-    pub name: &'static str,
-    pub venue: &'static str,
+    pub name: String,
+    pub venue: String,
+    pub oms: Oms,
 }
 
-/// Static account table of v0. NautilusTrader 0.69 allows one simulated execution client per venue.
-pub const ACCOUNTS: [AccountDef; 2] = [
-    AccountDef {
-        name: "SIM-001",
-        venue: "SIM1",
-    },
-    AccountDef {
-        name: "SIM-002",
-        venue: "SIM2",
-    },
-];
+/// The accounts of `config` with their venues.
+pub fn account_defs(config: &EngineConfig) -> Vec<AccountDef> {
+    config
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| AccountDef {
+            name: a.id.clone(),
+            venue: format!("SIM{}", i + 1),
+            oms: a.oms,
+        })
+        .collect()
+}
 
-pub fn find_account(name: &str) -> Option<AccountDef> {
-    ACCOUNTS.iter().copied().find(|a| a.name == name)
+/// Runs every NautilusTrader constructor the node will use, in checked form, over the configuration, so a
+/// value NautilusTrader cannot represent is a startup error (exit 2) and never a panic on the node thread.
+pub fn check_nautilus(config: &EngineConfig) -> Result<(), String> {
+    for (i, a) in config.accounts.iter().enumerate() {
+        let def = AccountDef {
+            name: a.id.clone(),
+            venue: format!("SIM{}", i + 1),
+            oms: a.oms,
+        };
+        sandbox_config(&def, a).map_err(|e| format!("account {}: {e:#}", a.id))?;
+    }
+    for i in &config.instruments {
+        Price::from_str(&i.start_price)
+            .map_err(|e| format!("instrument {} start_price: {e}", i.symbol))?;
+        Quantity::from_str(&i.top_size)
+            .map_err(|e| format!("instrument {} top_size: {e}", i.symbol))?;
+        build_instrument(i, "SIM1").map_err(|e| format!("instrument {}: {e:#}", i.symbol))?;
+    }
+    Ok(())
+}
+
+/// Checks what NautilusTrader must know before the node is built: every currency code is a known currency.
+pub fn check_currencies(config: &EngineConfig) -> Result<(), String> {
+    let known = |code: &str, what: String| {
+        Currency::from_str(code)
+            .map(|_| ())
+            .map_err(|_| format!("{what} {code:?} is not a known currency"))
+    };
+    for a in &config.accounts {
+        known(&a.currency, format!("account {} currency", a.id))?;
+    }
+    for i in &config.instruments {
+        known(
+            &i.quote_currency,
+            format!("instrument {} quote_currency", i.symbol),
+        )?;
+    }
+    Ok(())
 }
 
 /// A validated order submission handed to the node thread.
@@ -88,6 +125,7 @@ pub struct SubmitSpec {
     pub command_id: String,
     pub client_order_id: String,
     pub account: AccountDef,
+    pub symbol: String,
     pub side: Side,
     pub quantity: Quantity,
     pub price: Price,
@@ -111,7 +149,7 @@ pub enum NodeCommand {
     Submit(SubmitSpec),
 }
 
-/// Parses a wire decimal into a NautilusTrader price (keeps the caller's precision, so risk can deny it).
+/// Parses a decimal into a NautilusTrader price. Callers normalize it to the instrument's precision first.
 pub fn parse_price(s: &str) -> Result<Price, String> {
     Price::from_str(s)
 }
@@ -123,41 +161,71 @@ pub fn parse_quantity(s: &str) -> Result<Quantity, String> {
 
 /// Configuration of the node thread.
 pub struct NodeConfig {
-    pub source: QuoteSource,
+    pub config: EngineConfig,
+    /// One series per instrument, in the order of `config.instruments`.
+    pub sources: Vec<QuoteSource>,
     pub interval: Duration,
 }
 
 struct OrderMeta {
     command_id: String,
-    account: &'static str,
+    account: String,
+    symbol: String,
 }
 
-fn instrument_id(venue: &str) -> InstrumentId {
-    InstrumentId::new(Symbol::new(SYMBOL), Venue::new(venue))
+fn instrument_id(symbol: &str, venue: &str) -> InstrumentId {
+    // Symbols were checked before the node was built (`check_nautilus`).
+    InstrumentId::new(Symbol::new(symbol), Venue::new(venue))
 }
 
-fn build_instrument(venue: &str) -> anyhow::Result<InstrumentAny> {
-    let equity = Equity::builder()
-        .instrument_id(instrument_id(venue))
-        .raw_symbol(Symbol::new(SYMBOL))
-        .currency(Currency::USD())
-        .price_precision(PRICE_PRECISION)
-        .price_increment(Price::from(TICK_SIZE))
-        .lot_size(Quantity::from("1"))
+fn currency(code: &str) -> anyhow::Result<Currency> {
+    Currency::from_str(code).map_err(|e| anyhow::anyhow!("currency {code:?}: {e}"))
+}
+
+fn build_instrument(def: &InstrumentConfig, venue: &str) -> anyhow::Result<InstrumentAny> {
+    let cfd = Cfd::builder()
+        .instrument_id(instrument_id(&def.symbol, venue))
+        .raw_symbol(
+            Symbol::new_checked(&def.symbol)
+                .map_err(|e| anyhow::anyhow!("symbol {:?}: {e}", def.symbol))?,
+        )
+        .asset_class(AssetClass::Equity)
+        .quote_currency(currency(&def.quote_currency)?)
+        .price_precision(def.price_precision())
+        .size_precision(def.size_precision())
+        .price_increment(Price::from_str(&def.tick_size).map_err(anyhow::Error::msg)?)
+        .size_increment(Quantity::from_str(&def.size_increment).map_err(anyhow::Error::msg)?)
         .ts_event(UnixNanos::default())
         .ts_init(UnixNanos::default())
         .build()?;
-    Ok(InstrumentAny::Equity(equity))
+    Ok(InstrumentAny::Cfd(cfd))
 }
 
-fn sandbox_config(account: AccountDef) -> SandboxExecutionClientConfig {
-    let usd = Currency::USD();
-    SandboxExecutionClientConfig {
-        account_id: AccountId::from(account.name),
-        venue: Venue::new(account.venue),
-        starting_balances: vec![Money::new(STARTING_BALANCE, usd)],
-        base_currency: Some(usd),
-        oms_type: OmsType::Netting,
+fn sandbox_config(
+    account: &AccountDef,
+    def: &AccountConfig,
+) -> anyhow::Result<SandboxExecutionClientConfig> {
+    let cur = currency(&def.currency)?;
+    let balance: f64 = def
+        .starting_balance
+        .parse()
+        .map_err(|e| anyhow::anyhow!("starting_balance {:?}: {e}", def.starting_balance))?;
+    Ok(SandboxExecutionClientConfig {
+        // NautilusTrader account ids need an `ISSUER-NUMBER` shape; a TickBrew account id is any non-empty text.
+        account_id: AccountId::from(format!("{}-001", account.venue).as_str()),
+        venue: Venue::new(&account.venue),
+        starting_balances: vec![
+            Money::new_checked(balance, cur)
+                .map_err(|e| anyhow::anyhow!("starting_balance {:?}: {e}", def.starting_balance))?,
+        ],
+        base_currency: Some(cur),
+        oms_type: match account.oms {
+            Oms::Netting => OmsType::Netting,
+            Oms::Hedging => OmsType::Hedging,
+        },
+        // Cash keeps NautilusTrader's free-balance risk check (an unaffordable buy is `denied`). Selling from
+        // flat opens a short position all the same: instruments here are CFDs without a base currency, so
+        // the cash check has no holdings to look for (`every_account_can_open_a_short_position_from_flat`).
         account_type: AccountType::Cash,
         default_leverage: Decimal::ONE,
         leverages: AHashMap::new(),
@@ -184,7 +252,7 @@ fn sandbox_config(account: AccountDef) -> SandboxExecutionClientConfig {
         price_protection_points: 0,
         order_priority_reset_policy:
             nautilus_execution::matching_engine::config::OrderPriorityResetPolicy::PriceChange,
-    }
+    })
 }
 
 fn now_ns() -> u64 {
@@ -258,8 +326,8 @@ fn translate(event: &OrderEventAny, meta: &OrderMeta) -> Option<EngineMessage> {
     Some(EngineMessage::OrderEvent {
         event: kind,
         command_id: meta.command_id.clone(),
-        account: meta.account.to_owned(),
-        symbol: SYMBOL.to_owned(),
+        account: meta.account.clone(),
+        symbol: meta.symbol.clone(),
         client_order_id: event.client_order_id().to_string(),
         venue_order_id,
         last_px,
@@ -321,6 +389,7 @@ async fn run_node(
 ) -> anyhow::Result<()> {
     let mut ready = Some(ready);
     let trader_id = TraderId::from("TICKBREW-001");
+    let accounts = account_defs(&config.config);
     let built = (|| -> anyhow::Result<LiveNode> {
         let mut builder = LiveNode::builder(trader_id, Environment::Sandbox)?
             .with_name("TICKBREW")
@@ -328,19 +397,21 @@ async fn run_node(
             .with_save_state(false)
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0);
-        for account in ACCOUNTS {
+        for (account, def) in accounts.iter().zip(&config.config.accounts) {
             builder = builder.add_simulated_exec_client(
-                Some(account.venue.to_owned()),
+                Some(account.venue.clone()),
                 Box::new(SandboxExecutionClientFactory::new()),
-                Box::new(sandbox_config(account)),
+                Box::new(sandbox_config(account, def)?),
             )?;
         }
         let node = builder.build()?;
-        for account in ACCOUNTS {
-            node.kernel()
-                .cache()
-                .borrow_mut()
-                .add_instrument(build_instrument(account.venue)?)?;
+        for account in &accounts {
+            for def in &config.config.instruments {
+                node.kernel()
+                    .cache()
+                    .borrow_mut()
+                    .add_instrument(build_instrument(def, &account.venue)?)?;
+            }
         }
         Ok(node)
     })();
@@ -374,6 +445,7 @@ async fn run_node(
     let cache = node.kernel().cache();
     tokio::task::spawn_local(driver(
         config,
+        accounts,
         cmd_rx,
         out,
         ready.take().unwrap(),
@@ -390,6 +462,7 @@ async fn run_node(
 #[allow(clippy::too_many_arguments)]
 async fn driver(
     mut config: NodeConfig,
+    accounts: Vec<AccountDef>,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     out: mpsc::UnboundedSender<EngineMessage>,
     ready: oneshot::Sender<Result<(), String>>,
@@ -409,41 +482,56 @@ async fn driver(
     }
 
     let mut last_ts = 0u64;
-    let mut emit_quote = |top: Top| {
-        last_ts = now_ns().max(last_ts + 1);
-        let ts = UnixNanos::from(last_ts);
-        let sender = get_data_event_sender();
-        for account in ACCOUNTS {
-            let quote = QuoteTick::new(
-                instrument_id(account.venue),
-                Price::from(fmt_price(top.bid).as_str()),
-                Price::from(fmt_price(top.ask).as_str()),
-                Quantity::from(BID_ASK_SIZE),
-                Quantity::from(BID_ASK_SIZE),
-                ts,
-                ts,
+    let mut emit_quotes = |config: &mut NodeConfig| {
+        for (source, instrument) in config.sources.iter_mut().zip(&config.config.instruments) {
+            let top = source.next_top();
+            last_ts = now_ns().max(last_ts + 1);
+            let ts = UnixNanos::from(last_ts);
+            let sender = get_data_event_sender();
+            let grid = source.grid();
+            let (bid, ask, size) = (
+                grid.fmt_price(top.bid),
+                grid.fmt_price(top.ask),
+                grid.fmt_size(top.size),
             );
-            let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
+            let symbol = &instrument.symbol;
+            for account in &accounts {
+                let quote = QuoteTick::new(
+                    instrument_id(symbol, &account.venue),
+                    Price::from(bid.as_str()),
+                    Price::from(ask.as_str()),
+                    Quantity::from(size.as_str()),
+                    Quantity::from(size.as_str()),
+                    ts,
+                    ts,
+                );
+                let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
+            }
+            let _ = out.send(EngineMessage::Quote {
+                symbol: symbol.clone(),
+                bid,
+                ask,
+                bid_size: size.clone(),
+                ask_size: size,
+                ts_event: last_ts,
+            });
         }
-        let _ = out.send(EngineMessage::Quote {
-            symbol: SYMBOL.to_owned(),
-            bid: fmt_price(top.bid),
-            ask: fmt_price(top.ask),
-            bid_size: BID_ASK_SIZE.to_owned(),
-            ask_size: BID_ASK_SIZE.to_owned(),
-            ts_event: last_ts,
-        });
     };
 
-    // First quote before any command so the sandbox matching engines exist before orders arrive.
-    emit_quote(config.source.next_top());
-    let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>| {
-        ACCOUNTS
-            .iter()
-            .all(|a| cache.borrow().quote(&instrument_id(a.venue)).is_some())
+    // First quotes before any command so the sandbox matching engines exist before orders arrive.
+    emit_quotes(&mut config);
+    let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>, config: &NodeConfig| {
+        accounts.iter().all(|a| {
+            config.config.instruments.iter().all(|i| {
+                cache
+                    .borrow()
+                    .quote(&instrument_id(&i.symbol, &a.venue))
+                    .is_some()
+            })
+        })
     };
     let waited = tokio::time::Instant::now();
-    while !quoted(&cache) {
+    while !quoted(&cache, &config) {
         if waited.elapsed() > Duration::from_secs(10) {
             handle.stop();
             let _ = ready.send(Err("initial quotes never reached the cache".into()));
@@ -458,7 +546,7 @@ async fn driver(
     ticker.tick().await; // the first tick completes immediately
     loop {
         tokio::select! {
-            _ = ticker.tick() => emit_quote(config.source.next_top()),
+            _ = ticker.tick() => emit_quotes(&mut config),
             cmd = cmd_rx.recv() => match cmd {
                 Some(NodeCommand::Submit(spec)) => submit(&spec, &cache, trader_id, &meta, &out),
                 None => {
@@ -494,7 +582,7 @@ fn submit(
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
-    let client_id = ClientId::new(spec.account.venue);
+    let client_id = ClientId::new(spec.account.venue.as_str());
     let side = match spec.side {
         Side::Buy => OrderSide::Buy,
         Side::Sell => OrderSide::Sell,
@@ -502,7 +590,7 @@ fn submit(
     let order = LimitOrder::new_checked(
         trader_id,
         StrategyId::from(STRATEGY_ID),
-        instrument_id(spec.account.venue),
+        instrument_id(&spec.symbol, &spec.account.venue),
         client_order_id,
         side,
         spec.quantity,
@@ -537,7 +625,8 @@ fn submit(
         client_order_id,
         OrderMeta {
             command_id: spec.command_id.clone(),
-            account: spec.account.name,
+            account: spec.account.name.clone(),
+            symbol: spec.symbol.clone(),
         },
     );
     if let Err(e) = cache

@@ -22,15 +22,15 @@ test('AC6a: without a grant bob is refused 403 on watch and exec over /accounts/
     // account module answers 404 "only /orders can be watched" to everybody, before authorization; /orders is the watch.)
     expect(await tryWatch(NORMAL_URL, 'accounts/SIM-001/orders', 'dev-bob')).toEqual({ status: 403, opened: false });
     // exec: submit, with a valid body and with a malformed one (authorization comes before parsing), and grant
-    expect((await bob.post('/v0/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(403);
-    expect((await bob.post('/v0/ns/accounts/SIM-001/orders', { data: { op: 'submit' } })).status()).toBe(403);
-    expect((await bob.post('/v0/ns/accounts/SIM-001', { data: { op: 'grant', user: 'bob', rights: ['read'] } })).status()).toBe(403);
+    expect((await bob.post('/v1/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(403);
+    expect((await bob.post('/v1/ns/accounts/SIM-001/orders', { data: { op: 'submit' } })).status()).toBe(403);
+    expect((await bob.post('/v1/ns/accounts/SIM-001', { data: { op: 'grant', user: 'bob', rights: ['read'] } })).status()).toBe(403);
     // read is refused too
-    expect((await bob.get('/v0/ns/accounts/SIM-001/orders')).status()).toBe(403);
+    expect((await bob.get('/v1/ns/accounts/SIM-001/orders')).status()).toBe(403);
     // no token: 401 on every operation
-    expect((await anon.get('/v0/whoami')).status()).toBe(401);
-    expect((await anon.get('/v0/ns/accounts/SIM-001/orders')).status()).toBe(401);
-    expect((await anon.post('/v0/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(401);
+    expect((await anon.get('/v1/whoami')).status()).toBe(401);
+    expect((await anon.get('/v1/ns/accounts/SIM-001/orders')).status()).toBe(401);
+    expect((await anon.post('/v1/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(401);
     expect(await tryWatch(NORMAL_URL, 'accounts/SIM-001/orders', null)).toEqual({ status: 401, opened: false });
 
     expect(commands()).toBe(baseline); // 0 commands reached the engine
@@ -55,10 +55,10 @@ test('AC6b, AC6c and AC7: a read grant shares live order events (browser and CLI
     scope.add(() => revoke(aliceApi, 'bob'));
 
     // AC6b: bob can read and watch alice's account now; exec submit stays 403 (valid or malformed body)
-    expect((await bobApi.get('/v0/ns/accounts/SIM-001/orders')).status()).toBe(200);
+    expect((await bobApi.get('/v1/ns/accounts/SIM-001/orders')).status()).toBe(200);
     expect(await tryWatch(NORMAL_URL, 'accounts/SIM-001/orders', 'dev-bob')).toEqual({ status: 101, opened: true });
-    expect((await bobApi.post('/v0/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(403);
-    expect((await bobApi.post('/v0/ns/accounts/SIM-001/orders', { data: { op: 'submit' } })).status()).toBe(403);
+    expect((await bobApi.post('/v1/ns/accounts/SIM-001/orders', { data: { ...SUBMIT_FIELDS, command_id: randomUUID() } })).status()).toBe(403);
+    expect((await bobApi.post('/v1/ns/accounts/SIM-001/orders', { data: { op: 'submit' } })).status()).toBe(403);
     expect(commands()).toBe(baseline);
 
     // bob's browser, in its own context, looks at alice's account; AC7: the CLI watches the same path as bob
@@ -116,7 +116,7 @@ test('AC6b, AC6c and AC7: a read grant shares live order events (browser and CLI
     }
 
     // bob still cannot exec; the engine received alice's one command and nothing else
-    expect((await bobApi.post('/v0/ns/accounts/SIM-001/orders', { data: { ...submitBody('100.50', randomUUID()) } })).status()).toBe(403);
+    expect((await bobApi.post('/v1/ns/accounts/SIM-001/orders', { data: { ...submitBody('100.50', randomUUID()) } })).status()).toBe(403);
     expect(commands()).toBe(baseline + 1);
 
     // AC6c: revoke closes bob's watches with grant_revoked within 1 s (browser and CLI)
@@ -131,7 +131,7 @@ test('AC6b, AC6c and AC7: a read grant shares live order events (browser and CLI
     expect(closed.at - t0).toBeLessThan(1_000);
     expect(code).toBe(3); // refused: the grant is gone
     // and the access is really gone
-    expect((await bobApi.get('/v0/ns/accounts/SIM-001/orders')).status()).toBe(403);
+    expect((await bobApi.get('/v1/ns/accounts/SIM-001/orders')).status()).toBe(403);
     expect(await tryWatch(NORMAL_URL, 'accounts/SIM-001/orders', 'dev-bob')).toEqual({ status: 403, opened: false });
     expect(commands()).toBe(baseline + 1);
   } finally {

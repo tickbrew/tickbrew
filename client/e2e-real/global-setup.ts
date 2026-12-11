@@ -82,7 +82,7 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       return args;
     };
     // Normal instance: scripted quotes (deterministic fills) and an engine command log.
-    const normalP = start('normal', serve(path.join(root, 'n'), ['--script', script, '--command-log', normalLog]), spawned);
+    const normalP = start('normal', serve(path.join(root, 'n'), ['--script', `SYN=${script}`, '--command-log', normalLog]), spawned);
     // Fault instance (AC5): the engine logs the first submit and exits without answering.
     const faultP = start('fault', serve(path.join(root, 'f'), ['--fault', 'exit-after-receive', '--command-log', faultLog]), spawned);
     const results = await Promise.allSettled([normalP, faultP]);

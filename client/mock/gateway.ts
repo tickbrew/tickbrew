@@ -1,4 +1,4 @@
-// Mock Gateway for development and tests. Implements docs/gateway-api-v0.md (auth, accounts, orders, quotes,
+// Mock Gateway for development and tests. Implements docs/gateway-api-v1.md (auth, accounts, orders, quotes,
 // watch, grant/revoke) plus a /__mock control API for scenarios. Not part of the product.
 //
 // Run: node mock/run.ts [--port 7600] [--static-dir dist]
@@ -26,8 +26,8 @@ const nowNs = (): number => Date.now() * 1e6;
 
 export class MockGateway {
   server: http.Server;
-  private wssOrders = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has('tickbrew.v0') ? 'tickbrew.v0' : false) });
-  private wssQuotes = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has('tickbrew.v0') ? 'tickbrew.v0' : false) });
+  private wssOrders = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has('tickbrew.v1') ? 'tickbrew.v1' : false) });
+  private wssQuotes = new WebSocketServer({ noServer: true, handleProtocols: (p) => (p.has('tickbrew.v1') ? 'tickbrew.v1' : false) });
   scenario: Scenario = 'fill';
   postDelayMs = 0;
   stepDelayMs: number;
@@ -117,7 +117,7 @@ export class MockGateway {
     const p = url.pathname;
     try {
       if (p.startsWith('/__mock/')) return await this.control(p, req, res);
-      if (p.startsWith('/v0/')) return await this.api(p, req, res);
+      if (p.startsWith('/v1/')) return await this.api(p, req, res);
       return this.serveStatic(p, res);
     } catch (e) {
       this.err(res, 400, 'invalid', e instanceof Error ? e.message : String(e));
@@ -143,8 +143,8 @@ export class MockGateway {
     const token = auth?.startsWith('Bearer ') ? auth.slice(7) : undefined;
     const user = this.userFromToken(token);
     if (!user) return this.err(res, 401, 'unauthenticated', 'missing or unknown token');
-    if (p === '/v0/whoami') return this.send(res, 200, { user });
-    const m = /^\/v0\/ns\/(.*)$/.exec(p);
+    if (p === '/v1/whoami') return this.send(res, 200, { user });
+    const m = /^\/v1\/ns\/(.*)$/.exec(p);
     if (!m) return this.err(res, 404, 'not_found', 'no such path');
     const ns = '/' + m[1]!.replace(/\/+$/, '');
     const method = req.method ?? 'GET';
@@ -164,7 +164,7 @@ export class MockGateway {
         if (am[2]) return this.send(res, 200, { orders: this.ordersOf(account) });
         const grants = OWNERS[account] === user
           ? [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) : undefined;
-        return this.send(res, 200, { account, owner: OWNERS[account], ...(grants ? { grants } : {}) });
+        return this.send(res, 200, { account, owner: OWNERS[account], oms: 'netting', currency: 'USD', ...(grants ? { grants } : {}) });
       }
       if (method === 'POST') {
         if (!this.canExec(user, account)) return this.err(res, 403, 'forbidden', 'no execute right');
@@ -224,6 +224,19 @@ export class MockGateway {
     if (body['side'] !== 'buy' && body['side'] !== 'sell') return this.err(res, 400, 'invalid', 'side must be buy or sell');
     if (body['symbol'] !== 'SYN') return this.err(res, 400, 'invalid', 'symbol must be SYN');
     if (body['order_type'] !== 'limit') return this.err(res, 400, 'invalid', 'order_type must be limit');
+    // SYN: tick_size 0.25, size_increment 1 (the development configuration of the real Gateway).
+    // Trailing zeros beyond the precision are fine (99.750, 1.0); other digits beyond it are off the grid.
+    const scaled = (v: string, decimals: number): number => {
+      const m = /^(\d+)(?:\.(\d+))?$/.exec(v);
+      if (!m) return NaN;
+      const frac = m[2] ?? '';
+      if (/[1-9]/.test(frac.slice(decimals))) return NaN;
+      return parseInt(m[1]! + frac.slice(0, decimals).padEnd(decimals, '0'), 10);
+    };
+    const qty = scaled(body['quantity'], 0);
+    if (!(qty > 0)) return this.err(res, 400, 'invalid', "quantity must be a positive multiple of SYN's size_increment 1");
+    const cents = scaled(body['price'], 2);
+    if (!(cents > 0) || cents % 25 !== 0) return this.err(res, 400, 'invalid', "price must be a positive multiple of SYN's tick_size 0.25");
     const key = cid.toLowerCase();
     const existing = this.byKey.get(key);
     if (existing) {
@@ -330,8 +343,8 @@ export class MockGateway {
     const user = this.userFromToken(bearer?.slice(7));
     const reject = (code: number): void => { socket.write(`HTTP/1.1 ${code} X\r\nConnection: close\r\n\r\n`); socket.destroy(); };
     if (!user || url.searchParams.has('token')) return reject(401);
-    if (!protos.includes('tickbrew.v0')) return reject(400);
-    const m = /^\/v0\/ns\/(.*)$/.exec(url.pathname);
+    if (!protos.includes('tickbrew.v1')) return reject(400);
+    const m = /^\/v1\/ns\/(.*)$/.exec(url.pathname);
     if (!m) return reject(404);
     const ns = '/' + m[1]!;
     const am = /^\/accounts\/([^/]+)\/orders$/.exec(ns);

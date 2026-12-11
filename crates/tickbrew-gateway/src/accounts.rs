@@ -5,21 +5,38 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tickbrew_proto::{GatewayMessage, Side, encode_gateway, is_positive_decimal, is_uuid};
+use tickbrew_proto::{
+    GatewayMessage, Side,
+    config::{AccountConfig, InstrumentConfig, Oms},
+    encode_gateway, is_uuid,
+};
 
 use crate::{
     access::{AccessControl, Requirement, Right},
     error::ApiError,
-    link::{EngineInfo, EngineLink},
+    link::EngineLink,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     orders::{NewOrder, OrderBook, Submitted},
 };
 
-/// A configured account and its owner.
+/// A configured account, its owner and how it handles positions.
 #[derive(Debug, Clone)]
 pub struct Account {
     pub id: String,
     pub owner: String,
+    pub oms: Oms,
+    pub currency: String,
+}
+
+impl Account {
+    pub fn new(config: &AccountConfig, owner: &str) -> Self {
+        Self {
+            id: config.id.clone(),
+            owner: owner.to_owned(),
+            oms: config.oms,
+            currency: config.currency.clone(),
+        }
+    }
 }
 
 pub struct Accounts {
@@ -28,7 +45,7 @@ pub struct Accounts {
     access: Arc<AccessControl>,
     orders: Arc<OrderBook>,
     engine: EngineLink,
-    info: EngineInfo,
+    instruments: Vec<InstrumentConfig>,
     deadline: Duration,
 }
 
@@ -39,7 +56,7 @@ impl Accounts {
         access: Arc<AccessControl>,
         orders: Arc<OrderBook>,
         engine: EngineLink,
-        info: EngineInfo,
+        instruments: Vec<InstrumentConfig>,
         deadline: Duration,
     ) -> Self {
         Self {
@@ -48,7 +65,7 @@ impl Accounts {
             access,
             orders,
             engine,
-            info,
+            instruments,
             deadline,
         }
     }
@@ -116,7 +133,7 @@ impl Accounts {
                 .ok_or_else(|| ApiError::invalid(format!("unknown right {name}")))?;
             if right != Right::Read {
                 return Err(ApiError::grant_not_supported(
-                    "only \"read\" can be granted on accounts in v0",
+                    "only \"read\" can be granted on accounts in v1",
                 ));
             }
             rights.push(right);
@@ -143,23 +160,30 @@ impl Accounts {
             return Err(ApiError::invalid("command_id must be a UUID"));
         }
         let symbol = body_str(body, "symbol")?;
-        if !self.info.instruments.iter().any(|i| i.symbol == symbol) {
+        let Some(instrument) = self.instruments.iter().find(|i| i.symbol == symbol) else {
             return Err(ApiError::invalid(format!("unknown symbol {symbol:?}")));
-        }
+        };
         let side = body_str(body, "side")?;
         if Side::parse(side).is_none() {
             return Err(ApiError::invalid("side must be \"buy\" or \"sell\""));
         }
         let order_type = body_str(body, "order_type")?;
         if order_type != "limit" {
-            return Err(ApiError::invalid("order_type must be \"limit\" in v0"));
+            return Err(ApiError::invalid("order_type must be \"limit\""));
         }
         let quantity = body_str(body, "quantity")?;
         let price = body_str(body, "price")?;
-        if !is_positive_decimal(quantity) || !is_positive_decimal(price) {
-            return Err(ApiError::invalid(
-                "quantity and price must be positive decimal strings",
-            ));
+        if !instrument.quantity_ok(quantity) {
+            return Err(ApiError::invalid(format!(
+                "quantity must be a positive multiple of {symbol}'s size_increment {}",
+                instrument.size_increment
+            )));
+        }
+        if !instrument.price_ok(price) {
+            return Err(ApiError::invalid(format!(
+                "price must be a positive multiple of {symbol}'s tick_size {}",
+                instrument.tick_size
+            )));
         }
         let new = NewOrder {
             command_id: command_id.to_owned(),
@@ -279,7 +303,10 @@ impl Module for Accounts {
         if tail == "orders" {
             return Ok(json!({"orders": self.orders.orders_of(&account.id)}));
         }
-        let mut out = json!({"account": account.id, "owner": account.owner});
+        let mut out = json!({
+            "account": account.id, "owner": account.owner,
+            "oms": account.oms.as_str(), "currency": account.currency,
+        });
         if account.owner == caller.user {
             out["grants"] = Value::Array(self.grants_json(account));
         }

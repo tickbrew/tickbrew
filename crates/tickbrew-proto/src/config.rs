@@ -1,0 +1,475 @@
+//! Accounts and instruments from configuration (`docs/protocol-v1.md` § Engine configuration).
+//!
+//! The same types describe the engine's `--config` file and the engine part of the Gateway's `serve --config`
+//! file. Decimals stay strings; [`Dec`] only compares and aligns them, it never rounds.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{AccountInfo, InstrumentInfo};
+
+/// Largest number of decimals accepted in a configured or submitted decimal.
+pub const MAX_SCALE: u8 = 9;
+/// Largest number of digits (integer and fraction together) of a decimal.
+const MAX_DIGITS: usize = 30;
+
+/// A non-negative decimal: `mantissa / 10^scale`.
+#[derive(Debug, Clone, Copy)]
+pub struct Dec {
+    pub mantissa: u128,
+    pub scale: u8,
+}
+
+impl Dec {
+    /// Parses `1`, `0.25`, `100.25`. No sign, no exponent, no empty part, at most [`MAX_SCALE`] decimals.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (int, frac) = s.split_once('.').map_or((s, ""), |(i, f)| (i, f));
+        let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+        if int.is_empty()
+            || !digits(int)
+            || !digits(frac)
+            || (s.contains('.') && frac.is_empty())
+            || frac.len() > usize::from(MAX_SCALE)
+            || int.len() + frac.len() > MAX_DIGITS
+        {
+            return None;
+        }
+        let mantissa = format!("{int}{frac}").parse().ok()?;
+        Some(Self {
+            mantissa,
+            scale: u8::try_from(frac.len()).ok()?,
+        })
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.mantissa == 0
+    }
+
+    /// The mantissa at `scale` decimals; `None` if the value is not exactly representable there.
+    pub fn at_scale(&self, scale: u8) -> Option<u128> {
+        if scale >= self.scale {
+            self.mantissa
+                .checked_mul(10u128.checked_pow(u32::from(scale - self.scale))?)
+        } else {
+            let div = 10u128.checked_pow(u32::from(self.scale - scale))?;
+            (self.mantissa % div == 0).then(|| self.mantissa / div)
+        }
+    }
+
+    /// Whether `self` is a whole multiple of `step` (`step` must not be zero).
+    pub fn is_multiple_of(&self, step: &Dec) -> bool {
+        if step.is_zero() {
+            return false;
+        }
+        let scale = self.scale.max(step.scale);
+        match (self.at_scale(scale), step.at_scale(scale)) {
+            (Some(a), Some(b)) => a % b == 0,
+            _ => false,
+        }
+    }
+
+    /// Numeric equality (`0.250 == 0.25`).
+    pub fn same_value(&self, other: &Dec) -> bool {
+        let scale = self.scale.max(other.scale);
+        self.at_scale(scale) == other.at_scale(scale)
+    }
+}
+
+/// Number of decimals of a decimal string (`"0.25"` is 2, `"1"` is 0); `None` if it is not a decimal.
+pub fn decimals(s: &str) -> Option<u8> {
+    Dec::parse(s).map(|d| d.scale)
+}
+
+/// `true` if `value` and `other` are decimal strings of the same numeric value.
+pub fn same_decimal(value: &str, other: &str) -> bool {
+    match (Dec::parse(value), Dec::parse(other)) {
+        (Some(a), Some(b)) => a.same_value(&b),
+        _ => false,
+    }
+}
+
+/// `true` if `value` is a decimal string that is a whole multiple of the decimal string `step`.
+pub fn is_multiple_of(value: &str, step: &str) -> bool {
+    match (Dec::parse(value), Dec::parse(step)) {
+        (Some(v), Some(s)) => v.is_multiple_of(&s),
+        _ => false,
+    }
+}
+
+/// Formats a decimal string with exactly `scale` decimals; `None` if that would drop a non-zero digit.
+fn fixed(s: &str, scale: u8) -> Option<String> {
+    let m = Dec::parse(s)?.at_scale(scale)?;
+    if scale == 0 {
+        return Some(m.to_string());
+    }
+    let unit = 10u128.pow(u32::from(scale));
+    Some(format!(
+        "{}.{:0w$}",
+        m / unit,
+        m % unit,
+        w = usize::from(scale)
+    ))
+}
+
+/// Whether `s` is a legal account id or symbol: ASCII letters, digits, `.`, `_` and `-`, not empty, not `.`
+/// and not `..`. Such an id is one path segment, so it can never be confused with a longer namespace path.
+pub fn is_valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Position handling of an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Oms {
+    /// One position per instrument.
+    #[default]
+    Netting,
+    /// A new position per opening fill.
+    Hedging,
+}
+
+impl Oms {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Netting => "netting",
+            Self::Hedging => "hedging",
+        }
+    }
+}
+
+/// One simulated account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountConfig {
+    pub id: String,
+    #[serde(default)]
+    pub oms: Oms,
+    pub currency: String,
+    pub starting_balance: String,
+}
+
+/// One instrument with its own synthetic series.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstrumentConfig {
+    pub symbol: String,
+    pub tick_size: String,
+    pub size_increment: String,
+    pub quote_currency: String,
+    pub start_price: String,
+    pub top_size: String,
+}
+
+impl InstrumentConfig {
+    /// Decimals of `tick_size` (valid after [`EngineConfig::validate`]).
+    pub fn price_precision(&self) -> u8 {
+        decimals(&self.tick_size).unwrap_or(0)
+    }
+
+    /// Decimals of `size_increment` (valid after [`EngineConfig::validate`]).
+    pub fn size_precision(&self) -> u8 {
+        decimals(&self.size_increment).unwrap_or(0)
+    }
+
+    /// Whether `price` is a positive decimal on this instrument's tick grid.
+    pub fn price_ok(&self, price: &str) -> bool {
+        Dec::parse(price).is_some_and(|d| !d.is_zero()) && is_multiple_of(price, &self.tick_size)
+    }
+
+    /// Whether `quantity` is a positive multiple of this instrument's size increment.
+    pub fn quantity_ok(&self, quantity: &str) -> bool {
+        Dec::parse(quantity).is_some_and(|d| !d.is_zero())
+            && is_multiple_of(quantity, &self.size_increment)
+    }
+
+    /// `price` rewritten with exactly `price_precision` decimals (`"99.5"` and `"99.500"` become `"99.50"`);
+    /// `None` unless it is a positive price on the tick grid.
+    pub fn normalize_price(&self, price: &str) -> Option<String> {
+        self.price_ok(price)
+            .then(|| fixed(price, self.price_precision()))
+            .flatten()
+    }
+
+    /// `quantity` rewritten with exactly `size_precision` decimals; `None` unless it is a valid quantity.
+    pub fn normalize_quantity(&self, quantity: &str) -> Option<String> {
+        self.quantity_ok(quantity)
+            .then(|| fixed(quantity, self.size_precision()))
+            .flatten()
+    }
+
+    /// The `hello` description of this instrument.
+    pub fn info(&self) -> InstrumentInfo {
+        InstrumentInfo {
+            symbol: self.symbol.clone(),
+            tick_size: self.tick_size.clone(),
+            price_precision: self.price_precision(),
+            size_increment: self.size_increment.clone(),
+            size_precision: self.size_precision(),
+            quote_currency: self.quote_currency.clone(),
+        }
+    }
+}
+
+/// Accounts and instruments; never users or tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    pub accounts: Vec<AccountConfig>,
+    pub instruments: Vec<InstrumentConfig>,
+}
+
+fn positive(name: &str, what: &str, value: &str) -> Result<Dec, String> {
+    match Dec::parse(value) {
+        Some(d) if !d.is_zero() => Ok(d),
+        _ => Err(format!(
+            "{name}: {what} {value:?} is not a positive decimal with at most {MAX_SCALE} decimals"
+        )),
+    }
+}
+
+impl EngineConfig {
+    /// The development setup: `SIM-001` and `SIM-002` (netting, USD 1,000,000) and the instrument `SYN`.
+    pub fn dev() -> Self {
+        let account = |id: &str| AccountConfig {
+            id: id.into(),
+            oms: Oms::Netting,
+            currency: "USD".into(),
+            starting_balance: "1000000".into(),
+        };
+        Self {
+            accounts: vec![account("SIM-001"), account("SIM-002")],
+            instruments: vec![InstrumentConfig {
+                symbol: "SYN".into(),
+                tick_size: "0.25".into(),
+                size_increment: "1".into(),
+                quote_currency: "USD".into(),
+                start_price: "100.00".into(),
+                top_size: "10".into(),
+            }],
+        }
+    }
+
+    pub fn instrument(&self, symbol: &str) -> Option<&InstrumentConfig> {
+        self.instruments.iter().find(|i| i.symbol == symbol)
+    }
+
+    pub fn account(&self, id: &str) -> Option<&AccountConfig> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    /// Validation of `docs/protocol-v1.md` § Engine configuration.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.accounts.is_empty() {
+            return Err("at least one account is required".into());
+        }
+        if self.instruments.is_empty() {
+            return Err("at least one instrument is required".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for a in &self.accounts {
+            if !is_valid_name(&a.id) {
+                return Err(format!(
+                    "account id {:?} must be non-empty ASCII letters, digits, '.', '_' or '-' (not '.' or '..')",
+                    a.id
+                ));
+            }
+            if !ids.insert(a.id.as_str()) {
+                return Err(format!("duplicate account id {}", a.id));
+            }
+            if a.currency.is_empty() {
+                return Err(format!("account {}: currency is empty", a.id));
+            }
+            positive(&a.id, "starting_balance", &a.starting_balance)?;
+        }
+        let mut symbols = std::collections::HashSet::new();
+        for i in &self.instruments {
+            if !is_valid_name(&i.symbol) {
+                return Err(format!(
+                    "instrument symbol {:?} must be non-empty ASCII letters, digits, '.', '_' or '-' (not '.' or '..')",
+                    i.symbol
+                ));
+            }
+            if !symbols.insert(i.symbol.as_str()) {
+                return Err(format!("duplicate instrument symbol {}", i.symbol));
+            }
+            if i.quote_currency.is_empty() {
+                return Err(format!("instrument {}: quote_currency is empty", i.symbol));
+            }
+            let tick = positive(&i.symbol, "tick_size", &i.tick_size)?;
+            let step = positive(&i.symbol, "size_increment", &i.size_increment)?;
+            let start = positive(&i.symbol, "start_price", &i.start_price)?;
+            let top = positive(&i.symbol, "top_size", &i.top_size)?;
+            if !start.is_multiple_of(&tick) {
+                return Err(format!(
+                    "instrument {}: start_price {} is not a multiple of tick_size {}",
+                    i.symbol, i.start_price, i.tick_size
+                ));
+            }
+            if !top.is_multiple_of(&step) {
+                return Err(format!(
+                    "instrument {}: top_size {} is not a multiple of size_increment {}",
+                    i.symbol, i.top_size, i.size_increment
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `hello` descriptions of the configured accounts.
+    pub fn account_infos(&self) -> Vec<AccountInfo> {
+        self.accounts
+            .iter()
+            .map(|a| AccountInfo {
+                account: a.id.clone(),
+                oms: a.oms.as_str().into(),
+                currency: a.currency.clone(),
+            })
+            .collect()
+    }
+
+    /// The `hello` descriptions of the configured instruments.
+    pub fn instrument_infos(&self) -> Vec<InstrumentInfo> {
+        self.instruments
+            .iter()
+            .map(InstrumentConfig::info)
+            .collect()
+    }
+
+    /// Compares an engine's `hello` with this configuration: account ids, `oms`, `currency`; instrument
+    /// symbols, `tick_size`, `size_increment`, `quote_currency`. `Err` describes every difference.
+    pub fn check_hello(
+        &self,
+        accounts: &[AccountInfo],
+        instruments: &[InstrumentInfo],
+    ) -> Result<(), String> {
+        let mut diffs = Vec::new();
+        let mut want: Vec<_> = self
+            .accounts
+            .iter()
+            .map(|a| (a.id.as_str(), a.oms.as_str(), a.currency.as_str()))
+            .collect();
+        let mut got: Vec<_> = accounts
+            .iter()
+            .map(|a| (a.account.as_str(), a.oms.as_str(), a.currency.as_str()))
+            .collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        if want != got {
+            diffs.push(format!("accounts: configured {want:?}, engine {got:?}"));
+        }
+        let mut want: Vec<_> = self
+            .instruments
+            .iter()
+            .map(|i| {
+                (
+                    i.symbol.as_str(),
+                    i.tick_size.as_str(),
+                    i.size_increment.as_str(),
+                    i.quote_currency.as_str(),
+                )
+            })
+            .collect();
+        let mut got: Vec<_> = instruments
+            .iter()
+            .map(|i| {
+                (
+                    i.symbol.as_str(),
+                    i.tick_size.as_str(),
+                    i.size_increment.as_str(),
+                    i.quote_currency.as_str(),
+                )
+            })
+            .collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        let same = want.len() == got.len()
+            && want.iter().zip(&got).all(|(w, g)| {
+                w.0 == g.0 && same_decimal(w.1, g.1) && same_decimal(w.2, g.2) && w.3 == g.3
+            });
+        if !same {
+            diffs.push(format!("instruments: configured {want:?}, engine {got:?}"));
+        }
+        if diffs.is_empty() {
+            Ok(())
+        } else {
+            Err(diffs.join("; "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimals_parse_align_and_compare() {
+        assert_eq!(decimals("0.25"), Some(2));
+        assert_eq!(decimals("1"), Some(0));
+        for bad in ["", "-1", "1.", ".5", "1e3", "0.0000000001", " 1"] {
+            assert!(Dec::parse(bad).is_none(), "{bad}");
+        }
+        assert!(is_multiple_of("99.75", "0.25"));
+        assert!(!is_multiple_of("99.755", "0.25"));
+        assert!(!is_multiple_of("99.80", "0.25"));
+        assert!(is_multiple_of("10", "0.5"));
+        assert!(!is_multiple_of("0.5", "1"));
+        assert!(same_decimal("0.250", "0.25"));
+        let i = &EngineConfig::dev().instruments[0];
+        assert_eq!(i.normalize_price("99.5").as_deref(), Some("99.50"));
+        assert_eq!(i.normalize_price("99.7500").as_deref(), Some("99.75"));
+        assert_eq!(i.normalize_price("99.751"), None);
+        assert_eq!(i.normalize_quantity("1.0").as_deref(), Some("1"));
+        assert_eq!(i.normalize_quantity("1.5"), None);
+        assert!(!same_decimal("0.25", "0.5"));
+    }
+
+    #[test]
+    fn dev_configuration_is_valid_and_hello_matches_itself() {
+        let dev = EngineConfig::dev();
+        dev.validate().unwrap();
+        dev.check_hello(&dev.account_infos(), &dev.instrument_infos())
+            .unwrap();
+        let mut other = dev.clone();
+        other.accounts[0].oms = Oms::Hedging;
+        assert!(
+            other
+                .check_hello(&dev.account_infos(), &dev.instrument_infos())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validation_rules() {
+        let ok = EngineConfig::dev();
+        let mutate = |f: &dyn Fn(&mut EngineConfig)| {
+            let mut c = ok.clone();
+            f(&mut c);
+            c.validate()
+        };
+        assert!(mutate(&|c| c.accounts.clear()).is_err());
+        assert!(mutate(&|c| c.instruments.clear()).is_err());
+        assert!(mutate(&|c| c.accounts[1].id = "SIM-001".into()).is_err());
+        assert!(mutate(&|c| c.accounts[0].id.clear()).is_err());
+        for bad in ["a/b", "a?b", "a#b", "a b", "..", ".", "a=b", "é", "a\n"] {
+            assert!(
+                mutate(&|c| c.accounts[0].id = bad.into()).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                mutate(&|c| c.instruments[0].symbol = bad.into()).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(mutate(&|c| c.accounts[0].id = "A.b_c-1".into()).is_ok());
+        assert!(mutate(&|c| c.accounts[0].starting_balance = "0".into()).is_err());
+        assert!(mutate(&|c| c.instruments[0].symbol.clear()).is_err());
+        assert!(mutate(&|c| c.instruments[0].tick_size = "0".into()).is_err());
+        assert!(mutate(&|c| c.instruments[0].size_increment = "-1".into()).is_err());
+        assert!(mutate(&|c| c.instruments[0].start_price = "100.10".into()).is_err());
+        assert!(mutate(&|c| c.instruments[0].top_size = "0".into()).is_err());
+        assert!(mutate(&|c| c.instruments[0].top_size = "0.5".into()).is_err());
+    }
+}

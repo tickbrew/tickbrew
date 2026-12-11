@@ -1,14 +1,16 @@
-//! TickBrew engine protocol v0 (see `docs/protocol-v0.md`).
+//! TickBrew engine protocol v1 (see `docs/protocol-v1.md`).
 //!
 //! Newline-delimited JSON messages exchanged between the Gateway and the engine. Every message carries
-//! `"v": 0` and a `"type"`. Prices, quantities and money are decimal strings; timestamps are integer
+//! `"v": 1` and a `"type"`. Prices, quantities and money are decimal strings; timestamps are integer
 //! nanoseconds. This crate has no NautilusTrader dependency.
+
+pub mod config;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Protocol version carried in every message.
-pub const PROTOCOL_VERSION: u64 = 0;
+pub const PROTOCOL_VERSION: u64 = 1;
 
 /// Maximum size of one NDJSON line, excluding the trailing newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -39,12 +41,23 @@ pub enum OrderEventKind {
     Expired,
 }
 
+/// Account description sent in `hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub account: String,
+    /// `netting` or `hedging`.
+    pub oms: String,
+    pub currency: String,
+}
+
 /// Instrument description sent in `hello`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentInfo {
     pub symbol: String,
     pub tick_size: String,
     pub price_precision: u8,
+    pub size_increment: String,
+    pub size_precision: u8,
     pub quote_currency: String,
 }
 
@@ -56,7 +69,7 @@ pub enum EngineMessage {
         engine: String,
         version: String,
         nautilus: String,
-        accounts: Vec<String>,
+        accounts: Vec<AccountInfo>,
         instruments: Vec<InstrumentInfo>,
     },
     Quote {
@@ -318,9 +331,7 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
         return Err(format!("side must be \"buy\" or \"sell\", got {side:?}"));
     }
     if order_type != "limit" {
-        return Err(format!(
-            "order_type must be \"limit\" in v0, got {order_type:?}"
-        ));
+        return Err(format!("order_type must be \"limit\", got {order_type:?}"));
     }
     if !is_positive_decimal(quantity) {
         return Err(format!(
@@ -333,15 +344,10 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
     Ok(())
 }
 
-/// `true` for strings like `1`, `0.25`, `100.25` that are strictly greater than zero.
+/// `true` for strings like `1`, `0.25`, `100.25` that are strictly greater than zero, with at most
+/// [`config::MAX_SCALE`] decimals and 30 digits (see [`config::Dec::parse`]).
 pub fn is_positive_decimal(s: &str) -> bool {
-    let (int, frac) = s.split_once('.').map_or((s, ""), |(i, f)| (i, f));
-    let digits_ok = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
-    if int.is_empty() || !digits_ok(int) || !digits_ok(frac) || (s.contains('.') && frac.is_empty())
-    {
-        return false;
-    }
-    int.bytes().chain(frac.bytes()).any(|b| b != b'0')
+    config::Dec::parse(s).is_some_and(|d| !d.is_zero())
 }
 
 /// `true` for the canonical 8-4-4-4-12 hexadecimal UUID form.
@@ -376,7 +382,7 @@ mod tests {
     fn gateway_round_trip_carries_v_and_type_first() {
         for msg in [submit(), GatewayMessage::Ping { nonce: 7 }] {
             let line = encode_gateway(&msg).unwrap();
-            assert!(line.starts_with("{\"v\":0,\"type\":\""), "{line}");
+            assert!(line.starts_with("{\"v\":1,\"type\":\""), "{line}");
             assert!(!line.contains('\n'));
             assert_eq!(decode_gateway(&line).unwrap(), msg);
         }
@@ -389,11 +395,24 @@ mod tests {
                 engine: "tickbrew-engine".into(),
                 version: "0.1.0".into(),
                 nautilus: "0.69.0".into(),
-                accounts: vec!["SIM-001".into(), "SIM-002".into()],
+                accounts: vec![
+                    AccountInfo {
+                        account: "SIM-001".into(),
+                        oms: "netting".into(),
+                        currency: "USD".into(),
+                    },
+                    AccountInfo {
+                        account: "SIM-002".into(),
+                        oms: "hedging".into(),
+                        currency: "USD".into(),
+                    },
+                ],
                 instruments: vec![InstrumentInfo {
                     symbol: "SYN".into(),
                     tick_size: "0.25".into(),
                     price_precision: 2,
+                    size_increment: "1".into(),
+                    size_precision: 0,
                     quote_currency: "USD".into(),
                 }],
             },
@@ -470,7 +489,7 @@ mod tests {
             ts_init: 6,
         };
         let v: Value = serde_json::from_str(&encode_engine(&msg).unwrap()).unwrap();
-        assert_eq!(v["v"], 0);
+        assert_eq!(v["v"], 1);
         assert_eq!(v["type"], "order_event");
         assert_eq!(v["event"], "accepted");
         assert_eq!(v["reason"], Value::Null);
@@ -481,8 +500,8 @@ mod tests {
     #[test]
     fn wrong_version_is_unsupported_version_and_closes() {
         for line in [
-            r#"{"v":1,"type":"ping","nonce":1}"#,
-            r#"{"v":"0","type":"ping","nonce":1}"#,
+            r#"{"v":0,"type":"ping","nonce":1}"#,
+            r#"{"v":"1","type":"ping","nonce":1}"#,
         ] {
             let err = decode_gateway(line).unwrap_err();
             assert_eq!(err.code, ErrorCode::UnsupportedVersion, "{line}");
@@ -503,9 +522,9 @@ mod tests {
             "not json",
             "[]",
             "42",
-            r#"{"v":0}"#,
-            r#"{"v":0,"type":"ping"}"#,
-            r#"{"v":0,"type":7}"#,
+            r#"{"v":1}"#,
+            r#"{"v":1,"type":"ping"}"#,
+            r#"{"v":1,"type":7}"#,
         ] {
             let err = decode_gateway(line).unwrap_err();
             assert_eq!(err.code, ErrorCode::Malformed, "{line}");
@@ -516,7 +535,7 @@ mod tests {
     #[test]
     fn unknown_type_keeps_the_command_id() {
         let err = decode_gateway(&format!(
-            r#"{{"v":0,"type":"cancel_order","command_id":"{ID}"}}"#
+            r#"{{"v":1,"type":"cancel_order","command_id":"{ID}"}}"#
         ))
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownType);
@@ -549,7 +568,7 @@ mod tests {
     #[test]
     fn json_numbers_are_not_accepted_as_decimals() {
         let line = format!(
-            r#"{{"v":0,"type":"submit_order","command_id":"{ID}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":1,"price":99.75}}"#
+            r#"{{"v":1,"type":"submit_order","command_id":"{ID}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":1,"price":99.75}}"#
         );
         assert_eq!(
             decode_gateway(&line).unwrap_err().code,
@@ -570,7 +589,7 @@ mod tests {
         };
         assert!(encode_gateway(&big).is_err());
         let long = format!(
-            "{{\"v\":0,\"type\":\"ping\",\"nonce\":1,\"pad\":\"{}\"}}",
+            "{{\"v\":1,\"type\":\"ping\",\"nonce\":1,\"pad\":\"{}\"}}",
             "x".repeat(MAX_LINE_BYTES)
         );
         assert_eq!(
@@ -578,7 +597,7 @@ mod tests {
             ErrorCode::Malformed
         );
         // Exactly at the limit decodes.
-        let head = "{\"v\":0,\"type\":\"ping\",\"nonce\":1,\"pad\":\"";
+        let head = "{\"v\":1,\"type\":\"ping\",\"nonce\":1,\"pad\":\"";
         let pad = "x".repeat(MAX_LINE_BYTES - head.len() - 2);
         let exact = format!("{head}{pad}\"}}");
         assert_eq!(exact.len(), MAX_LINE_BYTES);
@@ -597,13 +616,37 @@ mod tests {
         for ok in ["1", "0.25", "100.25", "0.0001", "10"] {
             assert!(is_positive_decimal(ok), "{ok}");
         }
-        for bad in ["", "0", "0.00", ".5", "1.", "-1", "1e3", "1,5", " 1", "+1"] {
+        for bad in [
+            "",
+            "0",
+            "0.00",
+            ".5",
+            "1.",
+            "-1",
+            "1e3",
+            "1,5",
+            " 1",
+            "+1",
+            "0.0000000001",
+            "1234567890123456789012345678901",
+        ] {
             assert!(!is_positive_decimal(bad), "{bad}");
         }
     }
 
     #[test]
+    fn an_over_long_decimal_is_invalid_value() {
+        let line = encode_gateway(&submit())
+            .unwrap()
+            .replace("\"99.75\"", "\"99.7500000001\"");
+        assert_eq!(
+            decode_gateway(&line).unwrap_err().code,
+            ErrorCode::InvalidValue
+        );
+    }
+
+    #[test]
     fn decode_tolerates_a_trailing_newline() {
-        assert!(decode_gateway("{\"v\":0,\"type\":\"ping\",\"nonce\":1}\r\n").is_ok());
+        assert!(decode_gateway("{\"v\":1,\"type\":\"ping\",\"nonce\":1}\r\n").is_ok());
     }
 }

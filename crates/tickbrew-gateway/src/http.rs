@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// WebSocket subprotocol the server selects.
-const SUBPROTOCOL: &str = "tickbrew.v0";
+const SUBPROTOCOL: &str = "tickbrew.v1";
 /// Close code of a watch whose grant was revoked.
 const CLOSE_GRANT_REVOKED: u16 = 4403;
 /// Largest request body.
@@ -34,8 +34,8 @@ const MAX_BODY: usize = 64 * 1024;
 
 pub fn router(gateway: Arc<Gateway>, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
-        .route("/v0/whoami", get(whoami))
-        .route("/v0/ns/{*path}", get(ns_get).post(ns_post))
+        .route("/v1/whoami", get(whoami))
+        .route("/v1/ns/{*path}", get(ns_get).post(ns_post))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(gateway);
     match static_dir {

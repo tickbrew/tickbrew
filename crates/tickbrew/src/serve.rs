@@ -13,13 +13,15 @@ use anyhow::{Context, bail};
 use tickbrew_gateway::config::Config;
 
 const USAGE: &str =
-    "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--dev-users <file>]
+    "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
                       [--engine-arg <arg>]... [--runtime-dir <dir>] [--engine-log <file>]
                       [--engine-socket <path> [--no-spawn-engine]]
 
   --listen <addr>         address to bind (default 127.0.0.1:7600)
   --static-dir <dir>      serve the built web client at /
-  --dev-users <file>      JSON identities instead of the built-in alice and bob
+  --config <file>         JSON users, accounts and instruments instead of the built-in development setup
+                          (alice and bob, SIM-001 and SIM-002, SYN); the engine is started with the
+                          accounts and instruments only (<runtime-dir>/engine-config.json, never users)
   --engine-arg <arg>      extra argument for the engine child (repeatable)
   --runtime-dir <dir>     private directory for the engine socket and log
   --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log)
@@ -30,7 +32,7 @@ const USAGE: &str =
 struct Options {
     listen: SocketAddr,
     static_dir: Option<PathBuf>,
-    dev_users: Option<PathBuf>,
+    config: Option<PathBuf>,
     engine_args: Vec<OsString>,
     runtime_dir: Option<PathBuf>,
     engine_log: Option<PathBuf>,
@@ -48,7 +50,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
     let mut out = Options {
         listen: SocketAddr::from(([127, 0, 0, 1], 7600)),
         static_dir: None,
-        dev_users: None,
+        config: None,
         engine_args: Vec::new(),
         runtime_dir: None,
         engine_log: None,
@@ -69,7 +71,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
                     .map_err(|e| format!("--listen: {e}"))?;
             }
             "--static-dir" => out.static_dir = Some(value()?.into()),
-            "--dev-users" => out.dev_users = Some(value()?.into()),
+            "--config" => out.config = Some(value()?.into()),
             "--engine-arg" => out.engine_args.push(value()?),
             "--runtime-dir" => out.runtime_dir = Some(value()?.into()),
             "--engine-log" => out.engine_log = Some(value()?.into()),
@@ -242,7 +244,28 @@ impl Drop for EngineChild {
     }
 }
 
-fn spawn_engine(socket: &Path, extra: &[OsString], log: &Path) -> anyhow::Result<EngineChild> {
+/// Writes the engine's part of the configuration (accounts and instruments; never users or tokens) to
+/// `<runtime-dir>/engine-config.json` with mode 0600, whatever the file's previous mode was.
+fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(config.engine_config_json().as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn spawn_engine(
+    socket: &Path,
+    engine_config: &Path,
+    extra: &[OsString],
+    log: &Path,
+) -> anyhow::Result<EngineChild> {
     use std::os::unix::fs::OpenOptionsExt;
     let log_file = std::fs::OpenOptions::new()
         .write(true)
@@ -259,6 +282,8 @@ fn spawn_engine(socket: &Path, extra: &[OsString], log: &Path) -> anyhow::Result
             .arg("engine")
             .arg("--socket")
             .arg(socket)
+            .arg("--config")
+            .arg(engine_config)
             .arg("--exit-on-stdin-eof")
             .args(extra)
             .stdin(Stdio::piped())
@@ -321,18 +346,25 @@ async fn run(options: Options) -> anyhow::Result<()> {
             socket.display()
         );
     }
+    let mut config = Config::dev(socket.clone());
+    if let Some(path) = &options.config {
+        config.load_file(path)?;
+    }
+    config.static_dir = options.static_dir.clone();
+
     let mut child = if options.spawn_engine {
+        let engine_config = runtime_dir.join("engine-config.json");
+        write_engine_config(&engine_config, &config)?;
         eprintln!("tickbrew: engine log: {}", log.display());
-        Some(spawn_engine(&socket, &options.engine_args, &log)?)
+        Some(spawn_engine(
+            &socket,
+            &engine_config,
+            &options.engine_args,
+            &log,
+        )?)
     } else {
         None
     };
-
-    let mut config = Config::dev(socket.clone());
-    if let Some(path) = &options.dev_users {
-        config.load_users(path)?;
-    }
-    config.static_dir = options.static_dir.clone();
 
     // Build the Gateway (connect to the engine, read hello) unless the child dies first.
     let router = {

@@ -55,7 +55,7 @@ test('right-click, Buy limit, states progress Sending to Filled (one gesture, on
   expect(log.submits).toHaveLength(1);
   expect(log.submits[0]).toMatchObject({ op: 'submit', symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price, account: 'SIM-001', authorization: 'Bearer dev-alice' });
   expect(log.submits[0]!['command_id']).toMatch(/^[0-9a-f-]{36}$/);
-  expect(log.upgrade.protocols).toEqual(expect.arrayContaining(['tickbrew.v0', 'bearer.dev-alice']));
+  expect(log.upgrade.protocols).toEqual(expect.arrayContaining(['tickbrew.v1', 'bearer.dev-alice']));
   expect(log.upgrade.url).not.toContain('token');
 });
 
@@ -114,12 +114,12 @@ test('a POST that fails without a response becomes Unknown (client-side) and is 
 test('revoking the grant shows that access was revoked', async ({ page, request }) => {
   await reset(request, 'manual');
   // alice grants bob read on SIM-001 through the contract
-  const g = await request.post('/v0/ns/accounts/SIM-001', { headers: { Authorization: 'Bearer dev-alice' }, data: { op: 'grant', user: 'bob', rights: ['read'] } });
+  const g = await request.post('/v1/ns/accounts/SIM-001', { headers: { Authorization: 'Bearer dev-alice' }, data: { op: 'grant', user: 'bob', rights: ['read'] } });
   expect(g.ok()).toBeTruthy();
   await open(page, 'dev-bob');
   await page.selectOption('#account', 'SIM-001');
   await expect(page.locator('#banner')).toBeHidden();
-  await request.post('/v0/ns/accounts/SIM-001', { headers: { Authorization: 'Bearer dev-alice' }, data: { op: 'revoke', user: 'bob' } });
+  await request.post('/v1/ns/accounts/SIM-001', { headers: { Authorization: 'Bearer dev-alice' }, data: { op: 'revoke', user: 'bob' } });
   await expect(page.locator('#banner')).toContainText('revoked');
   await shot(page, 'a-revoked');
 });
@@ -127,7 +127,7 @@ test('revoking the grant shows that access was revoked', async ({ page, request 
 test('switching account while a submit is in flight does not leak the order into the new account', async ({ page, request }) => {
   await reset(request, 'manual', { postDelayMs: 1500 });
   // bob lets alice read SIM-002, so alice can switch to it
-  const g = await request.post('/v0/ns/accounts/SIM-002', { headers: { Authorization: 'Bearer dev-bob' }, data: { op: 'grant', user: 'alice', rights: ['read'] } });
+  const g = await request.post('/v1/ns/accounts/SIM-002', { headers: { Authorization: 'Bearer dev-bob' }, data: { op: 'grant', user: 'alice', rights: ['read'] } });
   expect(g.ok()).toBeTruthy();
   await open(page);
   await placeBuy(page);
@@ -144,7 +144,7 @@ test('switching account while a submit is in flight does not leak the order into
 
 test('a slow connect for the previous user cannot overwrite the newly selected user', async ({ page, request }) => {
   await reset(request, 'manual');
-  await page.route('**/v0/ns/accounts', async (route) => {
+  await page.route('**/v1/ns/accounts', async (route) => {
     if (route.request().headers()['authorization'] === 'Bearer dev-alice') await new Promise((r) => setTimeout(r, 1500));
     await route.continue();
   });

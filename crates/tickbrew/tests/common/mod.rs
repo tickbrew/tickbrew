@@ -74,7 +74,7 @@ impl Server {
         let log = dir.path().join("commands.ndjson");
         let mut args: Vec<String> = [
             "--script",
-            script.to_str().unwrap(),
+            &format!("SYN={}", script.to_str().unwrap()),
             "--interval-ms",
             "100",
             "--command-log",
@@ -124,7 +124,7 @@ impl Server {
         price: &str,
     ) -> (u16, Value) {
         self.post(
-            &format!("/v0/ns/accounts/{account}/orders"),
+            &format!("/v1/ns/accounts/{account}/orders"),
             token,
             &json!({"op":"submit","command_id":command_id,"symbol":"SYN","side":"buy",
                     "order_type":"limit","quantity":"1","price":price}),
@@ -141,7 +141,7 @@ impl Server {
     ) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (_, body) = self.get(&format!("/v0/ns/accounts/{account}/orders"), Some(token));
+            let (_, body) = self.get(&format!("/v1/ns/accounts/{account}/orders"), Some(token));
             if let Some(order) = body["orders"]
                 .as_array()
                 .and_then(|o| o.iter().find(|o| o["command_id"] == command_id))
@@ -249,7 +249,7 @@ pub struct Ws {
 
 impl Ws {
     pub fn open(addr: SocketAddr, path: &str, token: &str) -> Result<Self, tungstenite::Error> {
-        Self::open_with(addr, path, Some(&format!("tickbrew.v0, bearer.{token}")))
+        Self::open_with(addr, path, Some(&format!("tickbrew.v1, bearer.{token}")))
     }
 
     pub fn open_with(
@@ -266,8 +266,8 @@ impl Ws {
         let (socket, response) = tungstenite::connect(request)?;
         assert_eq!(
             response.headers().get("Sec-WebSocket-Protocol").unwrap(),
-            "tickbrew.v0",
-            "the server selects tickbrew.v0"
+            "tickbrew.v1",
+            "the server selects tickbrew.v1"
         );
         Ok(Self { socket })
     }

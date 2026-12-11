@@ -457,7 +457,7 @@ fn a_lost_reply_or_an_expired_client_deadline_is_unknown_and_never_resent() {
     assert_eq!(stdout_json(&out), expected);
     let head = head.recv().unwrap();
     assert!(
-        head.starts_with("POST /v0/ns/accounts/SIM-001/orders HTTP/1.1"),
+        head.starts_with("POST /v1/ns/accounts/SIM-001/orders HTTP/1.1"),
         "{head}"
     );
     assert!(
@@ -904,7 +904,7 @@ fn serve_keeps_running_when_stdout_is_closed() {
             panic!("serve exited with {status} after its stdout was closed");
         }
         if let Ok(mut conn) = std::net::TcpStream::connect(addr) {
-            conn.write_all(b"GET /v0/whoami HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            conn.write_all(b"GET /v1/whoami HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
                 .unwrap();
             let mut reply = String::new();
             let _ = conn.read_to_string(&mut reply);
@@ -1133,14 +1133,21 @@ fn a_denied_order_is_printed_with_its_reason_and_exits_6() {
     let out = run(&mut tickbrew(
         Some(server.addr),
         Some(ALICE),
-        &["exec", ORDERS, &submit_json("99.755")],
+        // Far beyond the 1,000,000 USD of SIM-001: NautilusTrader's risk engine denies it.
+        &[
+            "exec",
+            ORDERS,
+            &json!({"op":"submit","symbol":"SYN","side":"buy","order_type":"limit",
+                    "quantity":"100000000","price":"99.75"})
+            .to_string(),
+        ],
     ));
     assert_eq!(code(&out), 6, "{out:?}");
     let line = stdout_json(&out);
     assert_eq!(line["order"]["state"], "denied");
     assert_eq!(
         line["order"]["reason"],
-        "PRICE_PRECISION_EXCEEDS_MAXIMUM: field=PRICE, price=99.755, precision=3, max_precision=2"
+        "NOTIONAL_EXCEEDS_FREE_BALANCE: free=1000000.00 USD, notional=9975000000.00 USD"
     );
     assert!(out.stderr.is_empty(), "{out:?}");
     // An accepted order still exits 0.

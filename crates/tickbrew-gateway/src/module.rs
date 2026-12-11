@@ -12,7 +12,7 @@ use tokio::sync::broadcast;
 
 use crate::{access::Requirement, error::ApiError};
 
-/// Operations of the namespace (`docs/gateway-api-v0.md`).
+/// Operations of the namespace (`docs/gateway-api-v1.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Read,

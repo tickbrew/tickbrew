@@ -14,7 +14,7 @@ use std::{
 
 use common::*;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, InstrumentInfo, OrderEventKind, encode_engine};
+use tickbrew_proto::{EngineMessage, OrderEventKind, config::EngineConfig, encode_engine};
 
 #[test]
 fn real_engine_authentication_orders_grants_and_market() {
@@ -25,39 +25,39 @@ fn real_engine_authentication_orders_grants_and_market() {
     let bob = "dev-bob";
 
     // Authentication: 401 without a token, with an unknown token, and with a `?token=` query.
-    assert_eq!(server.get("/v0/whoami", None).0, 401);
-    let (status, body) = server.get("/v0/ns/accounts", None);
+    assert_eq!(server.get("/v1/whoami", None).0, 401);
+    let (status, body) = server.get("/v1/ns/accounts", None);
     assert_eq!(
         (status, body["error"]["code"].as_str()),
         (401, Some("unauthenticated"))
     );
-    assert_eq!(server.get("/v0/ns/accounts", Some("nope")).0, 401);
-    assert_eq!(server.get("/v0/ns/accounts?token=dev-alice", None).0, 401);
+    assert_eq!(server.get("/v1/ns/accounts", Some("nope")).0, 401);
+    assert_eq!(server.get("/v1/ns/accounts?token=dev-alice", None).0, 401);
     assert_eq!(
-        server.get("/v0/ns/accounts?token=dev-alice", Some(alice)).0,
+        server.get("/v1/ns/accounts?token=dev-alice", Some(alice)).0,
         401
     );
     assert_eq!(
-        server.get("/v0/whoami", Some(alice)),
+        server.get("/v1/whoami", Some(alice)),
         (200, json!({"user": "alice"}))
     );
     assert!(matches!(
-        Ws::open(server.addr, "/v0/ns/market/SYN/quotes?token=dev-alice", "nope"),
+        Ws::open(server.addr, "/v1/ns/market/SYN/quotes?token=dev-alice", "nope"),
         Err(tungstenite::Error::Http(r)) if r.status() == 401
     ));
 
     // /market/SYN/quotes: read and watch work for every authenticated user.
-    let mut quotes = server.ws("/v0/ns/market/SYN/quotes", bob);
+    let mut quotes = server.ws("/v1/ns/market/SYN/quotes", bob);
     let quote = quotes.next_of_type("quote", Duration::from_secs(10));
     for key in ["bid", "ask", "bid_size", "ask_size"] {
         assert!(quote[key].is_string(), "{key} is a decimal string: {quote}");
     }
     assert_eq!(quote["symbol"], "SYN");
     assert!(quote["ts_event"].is_u64());
-    let (status, last) = server.get("/v0/ns/market/SYN/quotes", Some(bob));
+    let (status, last) = server.get("/v1/ns/market/SYN/quotes", Some(bob));
     assert_eq!(status, 200);
     assert!(last["bid"].is_string() && last["ts_event"].is_u64() && last.get("type").is_none());
-    assert_eq!(server.get("/v0/ns/market/XYZ/quotes", Some(bob)).0, 404);
+    assert_eq!(server.get("/v1/ns/market/XYZ/quotes", Some(bob)).0, 404);
     std::thread::sleep(Duration::from_secs(1));
     #[cfg(target_os = "linux")]
     eprintln!(
@@ -67,7 +67,7 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // AC6a: bob has no grant on SIM-001: watch and exec are 403 and the engine receives 0 commands.
     assert!(matches!(
-        Ws::open(server.addr, "/v0/ns/accounts/SIM-001/orders", bob),
+        Ws::open(server.addr, "/v1/ns/accounts/SIM-001/orders", bob),
         Err(tungstenite::Error::Http(r)) if r.status() == 403
     ));
     let (status, body) = server.submit(bob, "SIM-001", ID_A, "99.75");
@@ -76,13 +76,13 @@ fn real_engine_authentication_orders_grants_and_market() {
         (403, Some("forbidden"))
     );
     assert_eq!(
-        server.get("/v0/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
         403
     );
     assert_eq!(
         server
             .post(
-                "/v0/ns/accounts/SIM-001",
+                "/v1/ns/accounts/SIM-001",
                 bob,
                 &json!({"op":"grant","user":"bob","rights":["read"]})
             )
@@ -92,7 +92,7 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert_eq!(lines_in(&log), 0, "the engine received no command from bob");
 
     // AC3: alice's buy limit goes forwarded -> received -> submitted -> accepted -> filled.
-    let mut watch = server.ws("/v0/ns/accounts/SIM-001/orders", alice);
+    let mut watch = server.ws("/v1/ns/accounts/SIM-001/orders", alice);
     let snapshot = watch.next_of_type("snapshot", Duration::from_secs(5));
     assert_eq!(snapshot["orders"], json!([]));
     let (status, body) = server.submit(alice, "SIM-001", ID_A, "100.25");
@@ -144,7 +144,7 @@ fn real_engine_authentication_orders_grants_and_market() {
         json!({"op":"submit","command_id":ID_D,"symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":99.75}),
         json!({"op":"nonsense"}),
     ] {
-        let (status, err) = server.post("/v0/ns/accounts/SIM-001/orders", alice, &body);
+        let (status, err) = server.post("/v1/ns/accounts/SIM-001/orders", alice, &body);
         assert_eq!(
             (status, err["error"]["code"].as_str()),
             (400, Some("invalid")),
@@ -154,19 +154,24 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert_eq!(lines_in(&log), 1);
 
     // AC4: NautilusTrader's own denial reason is shown.
-    let (status, _) = server.submit(alice, "SIM-001", ID_B, "99.755");
-    assert_eq!(status, 202);
+    let (status, body) = server.post(
+        "/v1/ns/accounts/SIM-001/orders",
+        alice,
+        &json!({"op":"submit","command_id":ID_B,"symbol":"SYN","side":"buy","order_type":"limit",
+                "quantity":"100000000","price":"99.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
     let denied = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "denied");
     assert_eq!(
         denied["reason"],
-        "PRICE_PRECISION_EXCEEDS_MAXIMUM: field=PRICE, price=99.755, precision=3, max_precision=2"
+        "NOTIONAL_EXCEEDS_FREE_BALANCE: free=999899.75 USD, notional=9975000000.00 USD"
     );
     assert_eq!(states_of(&denied), ["forwarded", "received", "denied"]);
     assert_eq!(lines_in(&log), 2);
 
     // Grants: execute grants are not supported; only the owner can grant.
     let (status, err) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["execute"]}),
     );
@@ -175,7 +180,7 @@ fn real_engine_authentication_orders_grants_and_market() {
         (400, Some("grant_not_supported"))
     );
     let (status, err) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read","execute"]}),
     );
@@ -184,31 +189,32 @@ fn real_engine_authentication_orders_grants_and_market() {
         (400, Some("grant_not_supported"))
     );
     assert_eq!(
-        server.get("/v0/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
         403,
         "a refused grant grants nothing"
     );
 
     // AC6b: alice grants bob `read`; bob sees alice's order updates live, and his submit is still 403.
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let (status, info) = server.get("/v0/ns/accounts/SIM-001", Some(alice));
+    let (status, info) = server.get("/v1/ns/accounts/SIM-001", Some(alice));
     assert_eq!(status, 200);
     assert_eq!(
         info,
-        json!({"account":"SIM-001","owner":"alice","grants":[{"user":"bob","rights":["read"]}]})
+        json!({"account":"SIM-001","owner":"alice","oms":"netting","currency":"USD",
+               "grants":[{"user":"bob","rights":["read"]}]})
     );
-    let (_, info) = server.get("/v0/ns/accounts/SIM-001", Some(bob));
+    let (_, info) = server.get("/v1/ns/accounts/SIM-001", Some(bob));
     assert_eq!(
         info,
-        json!({"account":"SIM-001","owner":"alice"}),
+        json!({"account":"SIM-001","owner":"alice","oms":"netting","currency":"USD"}),
         "grants are only shown to the owner"
     );
-    let (_, list) = server.get("/v0/ns/accounts", Some(bob));
+    let (_, list) = server.get("/v1/ns/accounts", Some(bob));
     assert_eq!(
         list,
         json!({"accounts":[
@@ -216,7 +222,7 @@ fn real_engine_authentication_orders_grants_and_market() {
             {"account":"SIM-002","owner":"bob","rights":["read","execute"]},
         ]})
     );
-    let mut bob_watch = server.ws("/v0/ns/accounts/SIM-001/orders", bob);
+    let mut bob_watch = server.ws("/v1/ns/accounts/SIM-001/orders", bob);
     let snapshot = bob_watch.next_of_type("snapshot", Duration::from_secs(5));
     assert_eq!(
         snapshot["orders"].as_array().unwrap().len(),
@@ -234,13 +240,13 @@ fn real_engine_authentication_orders_grants_and_market() {
     let (status, _) = server.submit(bob, "SIM-001", ID_D, "99.75");
     assert_eq!(status, 403, "read does not allow exec");
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         bob,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 403, "grantees cannot re-grant");
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         bob,
         &json!({"op":"revoke","user":"bob"}),
     );
@@ -256,14 +262,14 @@ fn real_engine_authentication_orders_grants_and_market() {
     server.wait_order(bob, "SIM-002", ID_D, |o| o["state"] == "accepted");
     assert_eq!(lines_in(&log), 4);
     assert_eq!(
-        server.get("/v0/ns/accounts/SIM-002/orders", Some(alice)).0,
+        server.get("/v1/ns/accounts/SIM-002/orders", Some(alice)).0,
         403
     );
 
     // AC6c: alice revokes; bob's watch is told and closed with 4403 within 1 s.
     let started = Instant::now();
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"revoke","user":"bob"}),
     );
@@ -285,11 +291,11 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert_eq!(seen, [json!({"type":"closed","reason":"grant_revoked"})]);
     assert_eq!(close, Some(4403));
     assert_eq!(
-        server.get("/v0/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
         403
     );
     // alice's own watch is unaffected.
-    let (status, _) = server.get("/v0/ns/accounts/SIM-001/orders", Some(alice));
+    let (status, _) = server.get("/v1/ns/accounts/SIM-001/orders", Some(alice));
     assert_eq!(status, 200);
 
     // Stop: the engine child dies with the Gateway (observed through /proc, so Linux only).
@@ -340,7 +346,7 @@ fn engine_killed_after_receive_is_unknown_and_logged_once() {
         (503, Some("engine_unavailable"))
     );
     assert_eq!(lines_in(&log), 1);
-    let (_, orders) = server.get("/v0/ns/accounts/SIM-001/orders", Some("dev-alice"));
+    let (_, orders) = server.get("/v1/ns/accounts/SIM-001/orders", Some("dev-alice"));
     assert_eq!(
         orders["orders"].as_array().unwrap().len(),
         1,
@@ -368,13 +374,8 @@ impl Stub {
                 engine: "stub".into(),
                 version: "0".into(),
                 nautilus: "0".into(),
-                accounts: vec!["SIM-001".into(), "SIM-002".into()],
-                instruments: vec![InstrumentInfo {
-                    symbol: "SYN".into(),
-                    tick_size: "0.25".into(),
-                    price_precision: 2,
-                    quote_currency: "USD".into(),
-                }],
+                accounts: EngineConfig::dev().account_infos(),
+                instruments: EngineConfig::dev().instrument_infos(),
             };
             writeln!(writer, "{}", encode_engine(&hello).unwrap()).unwrap();
             let (ctx, crx) = mpsc::channel();
@@ -502,38 +503,38 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     // 401 table over HTTP.
     let bearer = |t: &str| format!("Bearer {t}");
     let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
-        ("/v0/ns/accounts", vec![]),
-        ("/v0/ns/accounts?token=dev-alice", vec![]),
+        ("/v1/ns/accounts", vec![]),
+        ("/v1/ns/accounts?token=dev-alice", vec![]),
         (
-            "/v0/ns/accounts?token=dev-alice",
+            "/v1/ns/accounts?token=dev-alice",
             vec![("Authorization", bearer(alice))],
         ),
         (
-            "/v0/ns/accounts?x=1&token=",
+            "/v1/ns/accounts?x=1&token=",
             vec![("Authorization", bearer(alice))],
         ),
         (
-            "/v0/ns/accounts",
+            "/v1/ns/accounts",
             vec![("Authorization", bearer("unknown"))],
         ),
-        ("/v0/ns/accounts", vec![("Authorization", "Bearer ".into())]),
+        ("/v1/ns/accounts", vec![("Authorization", "Bearer ".into())]),
         (
-            "/v0/ns/accounts",
+            "/v1/ns/accounts",
             vec![("Authorization", "Basic dev-alice".into())],
         ),
         // A `bearer.` subprotocol only authenticates a WebSocket upgrade, never a plain GET.
         (
-            "/v0/ns/accounts",
+            "/v1/ns/accounts",
             vec![(
                 "Sec-WebSocket-Protocol",
-                "tickbrew.v0, bearer.dev-alice".into(),
+                "tickbrew.v1, bearer.dev-alice".into(),
             )],
         ),
         (
-            "/v0/whoami",
+            "/v1/whoami",
             vec![(
                 "Sec-WebSocket-Protocol",
-                "tickbrew.v0, bearer.dev-alice".into(),
+                "tickbrew.v1, bearer.dev-alice".into(),
             )],
         ),
     ];
@@ -549,23 +550,23 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, _) = http_with(
         addr,
         "POST",
-        "/v0/ns/accounts/SIM-001/orders",
+        "/v1/ns/accounts/SIM-001/orders",
         &[],
         Some("{\"op\":\"submit\"}"),
     );
     assert_eq!(status, 401);
 
     // 401 table over WebSocket.
-    let watch = "/v0/ns/accounts/SIM-001/orders";
+    let watch = "/v1/ns/accounts/SIM-001/orders";
     for (path, protocols) in [
         (watch.to_owned(), None),
-        (watch.to_owned(), Some("tickbrew.v0")),
-        (watch.to_owned(), Some("tickbrew.v0, bearer.unknown")),
-        (watch.to_owned(), Some("tickbrew.v0, bearer.")),
-        (format!("{watch}?token=dev-alice"), Some("tickbrew.v0")),
+        (watch.to_owned(), Some("tickbrew.v1")),
+        (watch.to_owned(), Some("tickbrew.v1, bearer.unknown")),
+        (watch.to_owned(), Some("tickbrew.v1, bearer.")),
+        (format!("{watch}?token=dev-alice"), Some("tickbrew.v1")),
         (
             format!("{watch}?token=dev-alice"),
-            Some("tickbrew.v0, bearer.dev-alice"),
+            Some("tickbrew.v1, bearer.dev-alice"),
         ),
     ] {
         let r = Ws::open_with(addr, &path, protocols);
@@ -596,7 +597,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         "the colliding commands were not forwarded"
     );
     assert_eq!(
-        server.get("/v0/ns/accounts/SIM-002/orders", Some(bob)).1["orders"],
+        server.get("/v1/ns/accounts/SIM-002/orders", Some(bob)).1["orders"],
         json!([])
     );
     // The same account still gets idempotency.
@@ -608,18 +609,18 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
 
     // Path tricks never give bob SIM-001.
     for path in [
-        "/v0/ns/accounts%2FSIM-001/orders",
-        "/v0/ns/accounts/SIM-001%2Forders",
-        "/v0/ns/accounts/../accounts/SIM-001/orders",
-        "/v0/ns/accounts/%2e%2e/accounts/SIM-001/orders",
-        "/v0/ns/accounts//SIM-001/orders",
-        "/v0/ns/accounts/SIM-001/orders/",
-        "/v0/ns/accounts/SIM-001/",
-        "/v0/ns/accounts/sim-001/orders",
-        "/v0/ns/accounts/SIM-001%00/orders",
-        "/v0/ns/accounts/SIM-001/orders%00",
-        "/v0/ns/market/../accounts/SIM-001/orders",
-        "/v0/ns/market/SYN/quotes/../../../accounts/SIM-001/orders",
+        "/v1/ns/accounts%2FSIM-001/orders",
+        "/v1/ns/accounts/SIM-001%2Forders",
+        "/v1/ns/accounts/../accounts/SIM-001/orders",
+        "/v1/ns/accounts/%2e%2e/accounts/SIM-001/orders",
+        "/v1/ns/accounts//SIM-001/orders",
+        "/v1/ns/accounts/SIM-001/orders/",
+        "/v1/ns/accounts/SIM-001/",
+        "/v1/ns/accounts/sim-001/orders",
+        "/v1/ns/accounts/SIM-001%00/orders",
+        "/v1/ns/accounts/SIM-001/orders%00",
+        "/v1/ns/market/../accounts/SIM-001/orders",
+        "/v1/ns/market/SYN/quotes/../../../accounts/SIM-001/orders",
     ] {
         let (status, body) = server.get(path, Some(bob));
         assert_ne!(status, 200, "{path}: {body}");
@@ -642,7 +643,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         json!({"x": 1}),
         json!({"op":"grant"}),
     ] {
-        let (status, err) = server.post("/v0/ns/accounts/SIM-001", bob, &body);
+        let (status, err) = server.post("/v1/ns/accounts/SIM-001", bob, &body);
         assert_eq!(
             (status, err["error"]["code"].as_str()),
             (403, Some("forbidden")),
@@ -652,30 +653,30 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, _) = http(
         addr,
         "POST",
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         Some(bob),
         Some("not json"),
     );
     assert_eq!(status, 403);
     // The owner still gets validation errors.
-    let (status, err) = server.post("/v0/ns/accounts/SIM-001", alice, &json!({"op":"submit"}));
+    let (status, err) = server.post("/v1/ns/accounts/SIM-001", alice, &json!({"op":"submit"}));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (400, Some("invalid"))
     );
-    let (status, err) = server.post("/v0/ns/accounts/SIM-001", alice, &json!({"x": 1}));
+    let (status, err) = server.post("/v1/ns/accounts/SIM-001", alice, &json!({"x": 1}));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (400, Some("invalid"))
     );
     // A grantee with `read` but not `execute` is still refused.
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let (status, _) = server.post("/v0/ns/accounts/SIM-001", bob, &json!({"op":"submit"}));
+    let (status, _) = server.post("/v1/ns/accounts/SIM-001", bob, &json!({"op":"submit"}));
     assert_eq!(status, 403);
     let (status, _) = server.submit(bob, "SIM-001", ID_D, "99.75");
     assert_eq!(status, 403);
@@ -694,7 +695,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, err) = http(
         addr,
         "POST",
-        "/v0/ns/accounts/SIM-001/orders",
+        "/v1/ns/accounts/SIM-001/orders",
         Some(alice),
         Some(&body),
     );
@@ -704,7 +705,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         "{err}"
     );
     assert_eq!(lines_in(&log), 1);
-    let (_, orders) = server.get("/v0/ns/accounts/SIM-001/orders", Some(alice));
+    let (_, orders) = server.get("/v1/ns/accounts/SIM-001/orders", Some(alice));
     assert_eq!(
         orders["orders"].as_array().unwrap().len(),
         1,
@@ -720,12 +721,12 @@ fn nothing_reaches_a_watcher_after_the_revoke_returned() {
     let mut next_id = 1000;
     for round in 0..6 {
         let (status, _) = server.post(
-            "/v0/ns/accounts/SIM-001",
+            "/v1/ns/accounts/SIM-001",
             alice,
             &json!({"op":"grant","user":"bob","rights":["read"]}),
         );
         assert_eq!(status, 200);
-        let mut watch = server.ws("/v0/ns/accounts/SIM-001/orders", bob);
+        let mut watch = server.ws("/v1/ns/accounts/SIM-001/orders", bob);
         watch.next_of_type("snapshot", Duration::from_secs(5));
         let reader = std::thread::spawn(move || {
             let mut frames = Vec::new();
@@ -749,7 +750,7 @@ fn nothing_reaches_a_watcher_after_the_revoke_returned() {
             assert_eq!(status, 202);
             if i == 9 {
                 let (status, _) = server.post(
-                    "/v0/ns/accounts/SIM-001",
+                    "/v1/ns/accounts/SIM-001",
                     alice,
                     &json!({"op":"revoke","user":"bob"}),
                 );
@@ -832,7 +833,7 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
         "no second engine was spawned"
     );
     assert!(socket.exists());
-    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert_eq!(server.get("/v1/whoami", Some("dev-alice")).0, 200);
     let (status, _) = server.submit("dev-alice", "SIM-001", ID_A, "99.75");
     assert_eq!(status, 202, "the first engine still serves");
 
@@ -864,12 +865,12 @@ fn read_grantee_gets_403_before_validation_of_a_malformed_exec() {
     let log = server.command_log();
     let (alice, bob) = ("dev-alice", "dev-bob");
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let url = "/v0/ns/accounts/SIM-001/orders";
+    let url = "/v1/ns/accounts/SIM-001/orders";
     for raw in [
         "not json",
         "{}",
@@ -919,7 +920,7 @@ fn second_serve_on_the_same_runtime_dir_fails_fast_and_the_lock_is_released_on_e
     );
     assert!(!other.path().join("engine2.log").exists());
     assert!(socket.exists(), "the first serve's socket is untouched");
-    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert_eq!(server.get("/v1/whoami", Some("dev-alice")).0, 200);
 
     // After the first one shuts down, a new serve on the same directory starts.
     server.terminate();
@@ -968,9 +969,9 @@ fn serve_without_an_engine_to_spawn_does_not_take_the_runtime_dir_lock() {
     .map(|s| (*s).to_owned())
     .collect();
     let second = Server::start(&extra);
-    assert_eq!(second.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert_eq!(second.get("/v1/whoami", Some("dev-alice")).0, 200);
     assert!(own_socket.exists(), "the first serve's socket is untouched");
-    assert_eq!(first.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert_eq!(first.get("/v1/whoami", Some("dev-alice")).0, 200);
 }
 
 #[test]
@@ -980,14 +981,14 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     let log = server.command_log();
     let (alice, bob) = ("dev-alice", "dev-bob");
     let (status, _) = server.post(
-        "/v0/ns/accounts/SIM-001",
+        "/v1/ns/accounts/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
     let before = lines_in(&log);
-    let orders = "/v0/ns/accounts/SIM-001/orders";
-    let account = "/v0/ns/accounts/SIM-001";
+    let orders = "/v1/ns/accounts/SIM-001/orders";
+    let account = "/v1/ns/accounts/SIM-001";
     for (url, raw) in [
         (orders, r#"{"op":"nonsense"}"#),
         (orders, "not json"),
@@ -1023,7 +1024,7 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     let (status, err) = http(
         server.addr,
         "POST",
-        "/v0/ns/accounts/SIM-002/orders",
+        "/v1/ns/accounts/SIM-002/orders",
         Some(bob),
         Some(r#"{"op":"nonsense"}"#),
     );
@@ -1258,7 +1259,7 @@ fn engine_socket_named_serve_in_the_runtime_dir_does_not_clash_with_its_lock() {
         dir,
         &["--engine-socket".into(), socket.display().to_string()],
     );
-    assert_eq!(server.get("/v0/whoami", Some("dev-alice")).0, 200);
+    assert_eq!(server.get("/v1/whoami", Some("dev-alice")).0, 200);
 }
 
 /// Baseline behaviour kept: a socket directory that does not exist is the engine's error, not a lock error.
@@ -1453,16 +1454,16 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
         http(
             server.addr,
             "POST",
-            &format!("/v0/ns/accounts/{id}{tail}"),
+            &format!("/v1/ns/accounts/{id}{tail}"),
             Some(bob),
             Some(raw),
         )
     };
     let outcome = |id: &str, kind: usize| -> (u16, String, String) {
         let (status, body) = match kind {
-            0 => server.get(&format!("/v0/ns/accounts/{id}"), Some(bob)),
-            7 => server.get(&format!("/v0/ns/accounts/{id}/orders"), Some(bob)),
-            1 => match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}/orders"), bob) {
+            0 => server.get(&format!("/v1/ns/accounts/{id}"), Some(bob)),
+            7 => server.get(&format!("/v1/ns/accounts/{id}/orders"), Some(bob)),
+            1 => match Ws::open(server.addr, &format!("/v1/ns/accounts/{id}/orders"), bob) {
                 Err(tungstenite::Error::Http(r)) => (
                     r.status().as_u16(),
                     serde_json::from_slice(r.body().as_deref().unwrap_or(b"null"))
@@ -1496,8 +1497,8 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
 
     // Path-shape errors run before authorization and answer the same for known and unknown ids.
     let shape = |id: &str| {
-        let (gs, g) = server.get(&format!("/v0/ns/accounts/{id}/nope"), Some(bob));
-        let w = match Ws::open(server.addr, &format!("/v0/ns/accounts/{id}"), bob) {
+        let (gs, g) = server.get(&format!("/v1/ns/accounts/{id}/nope"), Some(bob));
+        let w = match Ws::open(server.addr, &format!("/v1/ns/accounts/{id}"), bob) {
             Err(tungstenite::Error::Http(r)) => (
                 r.status().as_u16(),
                 serde_json::from_slice::<Value>(r.body().as_deref().unwrap_or(b"null"))
@@ -1523,7 +1524,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     assert_eq!(known.2, 404, "bare-account WS status");
     assert_eq!(known.3.0, "not_found");
     // The pre-check must not reach the listing or /market: a malformed body is still a 400 there.
-    for url in ["/v0/ns/accounts", "/v0/ns/market/SYN/quotes"] {
+    for url in ["/v1/ns/accounts", "/v1/ns/market/SYN/quotes"] {
         let (status, err) = http(server.addr, "POST", url, Some(bob), Some("not json"));
         assert_eq!(
             (status, err["error"]["code"].as_str()),
@@ -1533,15 +1534,209 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     }
 
     // Nobody owns an unknown id: alice is refused too, and her own account keeps working.
-    let (status, err) = server.get("/v0/ns/accounts/NOPE-999", Some(alice));
+    let (status, err) = server.get("/v1/ns/accounts/NOPE-999", Some(alice));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (403, Some("forbidden"))
     );
-    let (status, body) = server.get("/v0/ns/accounts/SIM-001", Some(alice));
+    let (status, body) = server.get("/v1/ns/accounts/SIM-001", Some(alice));
     assert_eq!((status, body["account"].as_str()), (200, Some("SIM-001")));
     // An unknown tail under her own account is unchanged; /market is unchanged.
-    let (status, _) = server.get("/v0/ns/accounts/SIM-001/nope", Some(alice));
+    let (status, _) = server.get("/v1/ns/accounts/SIM-001/nope", Some(alice));
     assert_eq!(status, 404);
-    assert_eq!(server.get("/v0/ns/market/XYZ/quotes", Some(bob)).0, 404);
+    assert_eq!(server.get("/v1/ns/market/XYZ/quotes", Some(bob)).0, 404);
+}
+
+const CONFIG_FILE: &str = r#"{
+  "users":[{"name":"carol","token":"tok-carol"},{"name":"dan","token":"tok-dan"}],
+  "accounts":[
+    {"id":"ACC-1","owner":"carol","oms":"hedging","currency":"USD","starting_balance":"250000"},
+    {"id":"ACC-2","owner":"dan","currency":"USD","starting_balance":"250000"}],
+  "instruments":[
+    {"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD","start_price":"50.00","top_size":"20"},
+    {"symbol":"EUR","tick_size":"0.0001","size_increment":"1000","quote_currency":"USD","start_price":"1.0850","top_size":"100000"}]}"#;
+
+#[test]
+fn serve_config_declares_users_accounts_and_instruments_and_the_engine_gets_only_the_last_two() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.json");
+    std::fs::write(&config, CONFIG_FILE).unwrap();
+    let server = Server::start_in(dir, &["--config".into(), config.to_str().unwrap().into()]);
+    let (carol, dan) = ("tok-carol", "tok-dan");
+
+    // Users and accounts come from the file; the built-in alice and bob are gone.
+    assert_eq!(
+        server.get("/v1/whoami", Some(carol)),
+        (200, json!({"user": "carol"}))
+    );
+    assert_eq!(server.get("/v1/whoami", Some("dev-alice")).0, 401);
+    let (_, list) = server.get("/v1/ns/accounts", Some(carol));
+    assert_eq!(
+        list,
+        json!({"accounts":[{"account":"ACC-1","owner":"carol","rights":["read","execute"]}]})
+    );
+    assert_eq!(
+        server.get("/v1/ns/accounts/ACC-1", Some(carol)).1,
+        json!({"account":"ACC-1","owner":"carol","oms":"hedging","currency":"USD","grants":[]})
+    );
+    assert_eq!(
+        server.get("/v1/ns/accounts/ACC-2", Some(dan)).1,
+        json!({"account":"ACC-2","owner":"dan","oms":"netting","currency":"USD","grants":[]}),
+        "netting is the default"
+    );
+
+    // Each configured instrument has its own quotes on its own grid; SYN is no longer configured.
+    let mut aaa = server.ws("/v1/ns/market/AAA/quotes", dan);
+    let quote = aaa.next_of_type("quote", Duration::from_secs(10));
+    assert_eq!(quote["symbol"], "AAA");
+    assert_eq!(quote["bid_size"], "20");
+    let mut eur = server.ws("/v1/ns/market/EUR/quotes", dan);
+    let quote = eur.next_of_type("quote", Duration::from_secs(10));
+    assert_eq!(
+        (quote["symbol"].as_str(), quote["bid_size"].as_str()),
+        (Some("EUR"), Some("100000"))
+    );
+    let bid = quote["bid"].as_str().unwrap();
+    assert_eq!(
+        bid.split('.').nth(1).map(str::len),
+        Some(4),
+        "four decimals: {bid}"
+    );
+    assert_eq!(server.get("/v1/ns/market/SYN/quotes", Some(dan)).0, 404);
+
+    // The Gateway validates against the configured instrument; the engine's hello matched or this would be 503.
+    let submit = |symbol: &str, qty: &str, price: &str, id: &str| {
+        server.post(
+            "/v1/ns/accounts/ACC-1/orders",
+            carol,
+            &json!({"op":"submit","command_id":id,"symbol":symbol,"side":"buy","order_type":"limit",
+                    "quantity":qty,"price":price}),
+        )
+    };
+    for (symbol, qty, price) in [
+        ("AAA", "3", "49.95"),      // size off the increment
+        ("AAA", "5", "49.97"),      // price off the tick
+        ("EUR", "1000", "1.08505"), // price off the tick
+        ("EUR", "500", "1.0850"),   // size off the increment
+        ("SYN", "1", "99.75"),      // not configured
+        ("AAA", "0", "49.95"),      // not positive
+    ] {
+        let (status, body) = submit(symbol, qty, price, ID_A);
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{symbol} {qty} {price}: {body}"
+        );
+    }
+    let (status, body) = submit("AAA", "10", "10.00", ID_B);
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(carol, "ACC-1", ID_B, |o| o["state"] == "accepted");
+    let (_, orders) = server.get("/v1/ns/accounts/ACC-1/orders", Some(carol));
+    assert_eq!(
+        orders["orders"].as_array().unwrap().len(),
+        1,
+        "refused submits created no order"
+    );
+
+    // The engine's configuration file: mode 0600, accounts and instruments only.
+    let file = server.dir.path().join("rt/engine-config.json");
+    assert_eq!(mode(&file), 0o600);
+    let text = std::fs::read_to_string(&file).unwrap();
+    for secret in [
+        "tok-carol",
+        "tok-dan",
+        "carol",
+        "dan",
+        "owner",
+        "users",
+        "token",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "{secret} leaked into the engine config: {text}"
+        );
+    }
+    let engine: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        engine["accounts"][0],
+        json!({"id":"ACC-1","oms":"hedging","currency":"USD","starting_balance":"250000"})
+    );
+    assert_eq!(engine["instruments"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn serve_without_config_keeps_the_development_setup_and_still_writes_an_engine_config() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    assert_eq!(
+        server.get("/v1/whoami", Some("dev-bob")),
+        (200, json!({"user": "bob"}))
+    );
+    assert_eq!(
+        server.get("/v1/ns/accounts/SIM-002", Some("dev-bob")).1,
+        json!({"account":"SIM-002","owner":"bob","oms":"netting","currency":"USD","grants":[]})
+    );
+    server
+        .ws("/v1/ns/market/SYN/quotes", "dev-alice")
+        .next_of_type("quote", Duration::from_secs(10));
+    assert_eq!(
+        server.get("/v1/ns/market/SYN/quotes", Some("dev-alice")).0,
+        200
+    );
+    let file = server.dir.path().join("rt/engine-config.json");
+    assert_eq!(mode(&file), 0o600);
+    let engine: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(engine["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(engine["instruments"][0]["symbol"], "SYN");
+    assert!(engine.get("users").is_none());
+}
+
+#[test]
+fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawned() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .arg("serve")
+            .args(["--listen", "127.0.0.1:0", "--runtime-dir"])
+            .arg(dir.path().join("rt"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let out = run(&["--dev-users", "x.json"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--dev-users"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--config"),
+        "usage names --config"
+    );
+
+    let bad = dir.path().join("bad.json");
+    for text in [
+        "not json".to_owned(),
+        CONFIG_FILE.replace("\"0.05\"", "\"0\""),
+        CONFIG_FILE.replace("\"owner\":\"dan\"", "\"owner\":\"nobody\""),
+        CONFIG_FILE.replace("\"instruments\"", "\"extras\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"SIM/orders\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a?b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a#b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"a b\""),
+        CONFIG_FILE.replace("\"ACC-1\"", "\"..\""),
+        CONFIG_FILE.replace("\"AAA\"", "\"A=B\""),
+        CONFIG_FILE.replace("\"name\":\"dan\"", "\"nmae\":\"dan\""),
+    ] {
+        std::fs::write(&bad, text).unwrap();
+        let out = run(&["--config", bad.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).is_empty());
+    }
+    assert!(
+        !dir.path().join("rt/engine-config.json").exists(),
+        "no engine configuration is written for an invalid file"
+    );
+    let missing = run(&["--config", "/nonexistent/gateway.json"]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
 }
