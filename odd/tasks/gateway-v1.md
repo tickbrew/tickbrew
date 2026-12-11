@@ -88,8 +88,8 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | --- | --- | --- | --- | --- |
 | T0 | S2-S9 | inline (orchestrator: docs contract) | done | b27fadd |
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
-| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | in review (Neon pass 1 done, fix batch; L13) | `0eba79f` (L11) |
-| T3 | S6, S7, S9 | tickbrew-writer | todo | |
+| T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
+| T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | in progress (L15) | |
 | T4 | S8 | tickbrew-writer | todo | |
 | T5 | S10 | tickbrew-writer | todo | |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
@@ -229,3 +229,15 @@ held on the user's machine and sent when price conditions are met, deleted when 
 is lost (spot-checked in `github.com/quantower/quantowerkb`,
 `trading-panels/order-entry/order-placing-strategies/local-sl-tp.md`). Consequence for T6: the ladder stands; a
 TickBrew-held ("local") stop is a possible further rung, with the same weakness Quantower documents.
+
+**L15 (2026-12-10):** T2 fix batch committed as `eeae6eb` (3 files, +324/-95): every `order_event` is built from the
+order's applied history replayed up to that event (`order_as_of`); a missing `triggered` is sent before the next
+event or after the step's quote is processed (`quotes_processed`); only open `stop_limit` orders are checked; a
+missing cached order is an explicit `expect` instead of a guessed status; scripted holds 60 steps with a fail-fast
+guard. RED observed for `every_event_carries_the_orders_values_as_of_that_event` (old code gave `"0"` instead of
+`"0.00"` and `triggered` one step late). `cargo test --workspace` twice: 0 failures (engine protocol 34, e2e 28).
+Neon pass 2 (`/var/tmp/tickbrew-gateway-v1/neon-t2-r2.md`): NO BLOCKERS; findings 1 and 3 fixed; one new major
+introduced by the fix and confirmed at `node.rs:560`: `driver` runs on `spawn_local` with its handle dropped, so a
+panic there is swallowed, the engine keeps answering `ping`, and open orders freeze instead of becoming `unknown`;
+two minor remainders (a per-tick wait and scan when no `stop_limit` is open; test helpers that still hang on a slow
+start). To save a writer launch, all three go into T3 as step 0. T2 closes; T3 launched on tickbrew-writer.
