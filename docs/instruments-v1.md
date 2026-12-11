@@ -33,13 +33,17 @@ before it becomes a dependency. Recording is not part of this contract's first i
   segment (`BTC%2FUSD`).
 - **Instrument path:** `/instruments/<source>/<symbol>`. The same symbol at two sources is two instruments: two
   brokers quote different prices, and cTrader symbol ids differ between servers.
-- **NautilusTrader id:** `<symbol>.<SOURCE>`, where `SOURCE` is the source name in uppercase (`EURUSD.FUSION-DEMO`).
-  The mapping is one to one in both directions; the engine is the only place that applies it.
+- **NautilusTrader id:** the engine is the only place that maps paths to ids. For a broker source it is
+  `<symbol>.<SOURCE>`, where `SOURCE` is the source name in uppercase (`EURUSD.FUSION-DEMO`), one to one in both
+  directions. For `sim`, every simulated account is its own venue (`SIM1`, `SIM2`, ...) and the same synthetic
+  instrument exists on each, so `/instruments/sim/<symbol>` stands for `<symbol>.SIM1`, `<symbol>.SIM2`, ... and
+  an order on a simulated account uses that account's venue.
 - An account belongs to one source; its orders and positions name instruments of that source.
 
 ## Namespace
 
 ### `/instruments`
+
 - read with query parameters → search results:
   `GET /v1/ns/instruments?q=eur&provider=ctrader&source=fusion-demo&limit=20`.
   - `q`: case-insensitive match on symbol and description; ranking exact symbol, then symbol prefix, then
@@ -54,15 +58,18 @@ before it becomes a dependency. Recording is not part of this contract's first i
   chart's symbol picker, the CLI, later scanners and journals): no module keeps its own instrument list.
 
 ### `/instruments/<source>/<symbol>`
+
 - read → the `<entry>` above. Unknown, or not readable: see Authorization.
 
 ### `/instruments/<source>/<symbol>/quotes`
+
 - read → last quote `{"path":"instruments/<source>/<symbol>","bid":"…","ask":"…","bid_size":"…","ask_size":"…",
   "ts_event":…}` (`404` `not_found` before the first quote).
 - watch → `{"type":"quote", ...}` per quote. Zero spread is valid.
 - Later data kinds hang under the same path (`/bars/<timeframe>`, `/history/...` from the catalog).
 
 ### `/market/<symbol>/quotes` (deprecated)
+
 - Kept as an alias of `/instruments/sim/<symbol>/quotes` until every client uses the new path; removed in the next
   contract version.
 
