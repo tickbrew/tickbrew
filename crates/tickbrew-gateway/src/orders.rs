@@ -706,8 +706,9 @@ impl OrderBook {
     }
 
     /// Maps an engine message about an order or one of its commands (`command_received`, `order_event`,
-    /// `error`).
-    pub fn apply_engine(&self, msg: &EngineMessage) {
+    /// `conversion`, `error`). Returns the `command_id` of every market order the message created: each one
+    /// needs the same deadline as a submit, counted from its creation (see [`OrderBook::deadline_expired`]).
+    pub fn apply_engine(&self, msg: &EngineMessage) -> Vec<String> {
         let mut inner = self.lock();
         let changed = match msg {
             EngineMessage::CommandReceived {
@@ -728,7 +729,7 @@ impl OrderBook {
                         .move_command(at, CommandState::Received, None, None, None)
                         .then(|| inner.orders[at.0].clone())
                 } else {
-                    return;
+                    return Vec::new();
                 }
             }
             EngineMessage::OrderEvent {
@@ -752,11 +753,11 @@ impl OrderBook {
                 ..
             } => {
                 let Some(&idx) = inner.by_command.get(&key(command_id)) else {
-                    return;
+                    return Vec::new();
                 };
                 let state = State::from(*status);
                 if inner.resolve(idx, state, Some(*ts_event)).is_none() {
-                    return;
+                    return Vec::new();
                 }
                 let order = &mut inner.orders[idx];
                 order.client_order_id = Some(client_order_id.clone());
@@ -843,7 +844,7 @@ impl OrderBook {
                     .unwrap_or_default();
                 if let Some(&idx) = inner.by_command.get(&key(command_id)) {
                     let Some(order) = inner.resolve(idx, State::Refused, None) else {
-                        return;
+                        return Vec::new();
                     };
                     order.reason = Some(format!("{code}: {message}"));
                     Some(order.clone())
@@ -859,7 +860,7 @@ impl OrderBook {
                         )
                         .then(|| inner.orders[at.0].clone())
                 } else {
-                    return;
+                    return Vec::new();
                 }
             }
             EngineMessage::Conversion {
@@ -874,9 +875,12 @@ impl OrderBook {
                 ..
             } => {
                 let Some(&idx) = inner.by_command.get(&key(order_command_id)) else {
-                    return;
+                    return Vec::new();
                 };
-                let mut updated = Vec::new();
+                // Apply every mutation of the line first, then publish each changed order once, as it
+                // stands after all of them: a watcher never sees the stop half updated.
+                let mut changed_orders: Vec<usize> = Vec::new();
+                let mut created = Vec::new();
                 let market_now = matches!(
                     (stage, route),
                     (
@@ -885,15 +889,15 @@ impl OrderBook {
                     ) | (ConversionStage::MarketSubmitted, _)
                 );
                 if market_now && let Some(quantity) = quantity {
-                    if let Some(market) = inner.create_market(
-                        idx,
-                        market_command_id,
-                        quantity,
-                        *reduce_only == Some(true),
-                    ) {
-                        updated.push(market);
+                    // A repeated line creates nothing and so changes nothing.
+                    if inner
+                        .create_market(idx, market_command_id, quantity, *reduce_only == Some(true))
+                        .is_some()
+                    {
+                        changed_orders.push(inner.orders.len() - 1);
+                        changed_orders.push(idx);
+                        created.push(market_command_id.clone());
                     }
-                    updated.push(inner.orders[idx].clone());
                 }
                 // A converted modify is `converted` from the moment the engine begins; an `aborted` conversion
                 // says why no market order follows.
@@ -920,20 +924,22 @@ impl OrderBook {
                         }
                         ConversionStage::MarketSubmitted => false,
                     };
-                    if changed {
-                        updated.push(inner.orders[at.0].clone());
+                    if changed && !changed_orders.contains(&at.0) {
+                        changed_orders.push(at.0);
                     }
                 }
-                for order in &updated {
-                    self.publish(order);
+                for index in changed_orders {
+                    let order = inner.orders[index].clone();
+                    self.publish(&order);
                 }
-                return;
+                return created;
             }
             _ => None,
         };
         if let Some(order) = changed {
             self.publish(&order);
         }
+        Vec::new()
     }
 }
 
@@ -1631,6 +1637,83 @@ mod tests {
             (CommandState::Converted, Some("stop_filled"))
         );
         assert!(book.order_of_account("SIM-001", "aa.m").is_none());
+    }
+
+    /// Every `order_update` published so far to a subscriber of the account's orders.
+    fn drain(rx: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            out.push(update.as_ref().clone());
+        }
+        out
+    }
+
+    #[test]
+    fn a_conversion_line_publishes_each_changed_order_once_with_every_change_applied() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        modify_with_choice(&book, "m1", StopInMarket::Market);
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        assert!(drain(&mut rx).is_empty());
+        let line = conversion(
+            ConversionStage::Started,
+            ConversionRoute::Together,
+            "m1",
+            Some("4"),
+            Some(true),
+            None,
+        );
+        let created = book.apply_engine(&line);
+        assert_eq!(created, ["aa.m"], "the market order that needs a deadline");
+        // One update per changed order: the market order, then the stop, already linked and with its modify
+        // `converted` (never a stop that is linked but whose command is still `rejected`).
+        let updates = drain(&mut rx);
+        let ids: Vec<_> = updates
+            .iter()
+            .map(|u| u["order"]["command_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, ["aa.m", "aa"], "{updates:?}");
+        assert_eq!(updates[0]["order"]["state"], "received");
+        assert_eq!(updates[1]["order"]["converted_to"], "aa.m");
+        assert_eq!(updates[1]["order"]["commands"][0]["state"], "converted");
+        // A repeated line changes nothing, publishes nothing and creates nothing.
+        assert!(book.apply_engine(&line).is_empty());
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn a_converted_submit_publishes_the_market_order_and_the_linked_stop_once_each() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let mut new = new_order("aa");
+        new.order_type = "stop".into();
+        new.price = None;
+        new.trigger_price = Some("100.25".into());
+        new.stop_in_market = StopInMarket::Market;
+        assert!(matches!(book.submit(new), Submitted::New(_)));
+        book.apply_engine(&event(
+            OrderEventKind::Rejected,
+            OrderStatus::Rejected,
+            "aa",
+        ));
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        let line = conversion(
+            ConversionStage::Started,
+            ConversionRoute::Direct,
+            "aa",
+            Some("3"),
+            Some(false),
+            None,
+        );
+        assert_eq!(book.apply_engine(&line), ["aa.m"]);
+        let updates = drain(&mut rx);
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(updates[1]["order"]["converted_to"], "aa.m");
+        assert!(book.apply_engine(&line).is_empty());
+        assert!(
+            drain(&mut rx).is_empty(),
+            "a repeated line publishes nothing"
+        );
     }
 
     #[test]

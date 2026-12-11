@@ -291,6 +291,13 @@ fn awaiting_conversion(
     command: &Value,
     rejected_since: &mut Option<Instant>,
 ) -> bool {
+    // Only a stop or stop-limit is ever converted; an order that became `unknown` ends the wait (the caller
+    // reports it as an unknown outcome).
+    if !matches!(order["order_type"].as_str(), Some("stop" | "stop_limit"))
+        || order["state"] == "unknown"
+    {
+        return false;
+    }
     match command["state"].as_str() {
         Some("rejected")
             if command["op"] == "modify" && command["requested"]["stop_in_market"] == "market" =>
@@ -300,6 +307,20 @@ fn awaiting_conversion(
         Some("converted") => order["converted_to"].is_null() && command["reason"].is_null(),
         _ => false,
     }
+}
+
+/// Whether the stop became `unknown` while a conversion was still expected of its modify: the outcome of the
+/// conversion cannot be established.
+fn conversion_unknown(order: &Value, command: &Value) -> bool {
+    order["state"] == "unknown"
+        && matches!(order["order_type"].as_str(), Some("stop" | "stop_limit"))
+        && match command["state"].as_str() {
+            Some("rejected") => {
+                command["op"] == "modify" && command["requested"]["stop_in_market"] == "market"
+            }
+            Some("converted") => order["converted_to"].is_null() && command["reason"].is_null(),
+            _ => false,
+        }
 }
 
 fn in_flight(order: &Value) -> bool {
@@ -399,9 +420,22 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                 && waited.elapsed() < CONVERSION_GRACE
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(order) = read_order(config, token, &stop_path, &connected).await {
-                    reply_json = json!({"order": order});
-                }
+                let Some(order) = read_order(config, token, &stop_path, &connected).await else {
+                    eprintln!(
+                        "tickbrew exec: the order can no longer be followed; the outcome is unknown"
+                    );
+                    return unknown_line(path, command_id.as_deref());
+                };
+                reply_json = json!({"order": order});
+            }
+            if reply_json["order"]["state"] == "unknown" {
+                eprintln!(
+                    "tickbrew exec: the order is unknown ({}); nothing was resent",
+                    reply_json["order"]["unknown_reason"]
+                        .as_str()
+                        .unwrap_or("no reason given")
+                );
+                return unknown_line(path, command_id.as_deref());
             }
             if let Some(market_id) = reply_json["order"]["converted_to"].as_str() {
                 return follow_market(
@@ -454,6 +488,15 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                 eprintln!(
                     "tickbrew exec: the command is unknown ({}); nothing was resent",
                     reply_json["command"]["unknown_reason"]
+                        .as_str()
+                        .unwrap_or("no reason given")
+                );
+                return unknown_line(path, command_id.as_deref());
+            }
+            if conversion_unknown(&reply_json["order"], &reply_json["command"]) {
+                eprintln!(
+                    "tickbrew exec: the order is unknown ({}); the conversion outcome is unknown and nothing was resent",
+                    reply_json["order"]["unknown_reason"]
                         .as_str()
                         .unwrap_or("no reason given")
                 );

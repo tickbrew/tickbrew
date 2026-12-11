@@ -161,10 +161,12 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
 impl Handshake {
     /// Starts the link tasks and attaches them to `link`. Engine `quote`, `command_received`, `order_event`,
     /// `position_event` and `error` messages are applied to `market`, `orders` and `positions`; when the
-    /// connection ends every non-terminal order and every open position becomes `unknown`.
+    /// connection ends every non-terminal order and every open position becomes `unknown`. A market order a
+    /// conversion creates gets the same `order_deadline` as a submit, counted from its creation.
     pub fn run(
         self,
         timing: LinkTiming,
+        order_deadline: Duration,
         orders: Arc<OrderBook>,
         positions: Arc<PositionBook>,
         market: Arc<Market>,
@@ -231,7 +233,15 @@ impl Handshake {
                         | EngineMessage::OrderEvent { .. }
                         | EngineMessage::Conversion { .. }
                         | EngineMessage::Error { .. }),
-                    ) => orders.apply_engine(&msg),
+                    ) => {
+                        for id in orders.apply_engine(&msg) {
+                            let orders = Arc::clone(&orders);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(order_deadline).await;
+                                orders.deadline_expired(&id);
+                            });
+                        }
+                    }
                     Ok(_) | Err(_) => {}
                 }
             }

@@ -499,6 +499,7 @@ fn handle_submit(
                 closed: false,
                 cancel: None,
                 modify: None,
+                converting: false,
             },
         );
         client_order_id
@@ -651,6 +652,12 @@ fn reserve(
     };
     if record.closed {
         state_error(format!("order {client_order_id} is closed"));
+        return false;
+    }
+    if record.converting {
+        state_error(format!(
+            "order {client_order_id} is being converted to a market order"
+        ));
         return false;
     }
     let (slot, name) = match kind {
@@ -1002,6 +1009,7 @@ mod tests {
                     closed: false,
                     cancel: None,
                     modify: None,
+                    converting: false,
                 },
             );
         }
@@ -1094,6 +1102,40 @@ mod tests {
             );
             assert!(node_rx.try_recv().is_ok());
         }
+    }
+
+    #[test]
+    fn a_stop_being_converted_refuses_cancel_and_modify_with_invalid_state() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        const B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+        let (shared, mut node_rx) = shared_with_open_order();
+        shared
+            .registry()
+            .orders
+            .get_mut(CLIENT_ORDER)
+            .unwrap()
+            .converting = true;
+        for (id, command) in [(A, cancel(A)), (B, modify(B))] {
+            let replies = answers(&shared, &command);
+            assert_eq!(code_of(&replies), [ErrorCode::InvalidState], "{replies:?}");
+            assert!(node_rx.try_recv().is_err(), "{id}: never reached the node");
+            assert!(
+                !shared
+                    .registry()
+                    .commands
+                    .contains_key(&node::command_key(id)),
+                "{id}: nothing was reserved"
+            );
+        }
+        // Once the stop is terminal the refusal is the closed one, and the conversion flag is gone.
+        shared
+            .registry()
+            .orders
+            .get_mut(CLIENT_ORDER)
+            .unwrap()
+            .converting = false;
+        assert!(answers(&shared, &cancel(A)).is_empty());
+        assert!(node_rx.try_recv().is_ok());
     }
 
     #[test]

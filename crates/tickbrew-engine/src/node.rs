@@ -160,6 +160,9 @@ pub struct OrderRecord {
     pub cancel: Option<String>,
     /// The `command_id` of the modify in flight, if any.
     pub modify: Option<String>,
+    /// A conversion of this stop started and the stop is not terminal yet: a client `cancel_order` or
+    /// `modify_order` of it is `invalid_state`, and the engine's own cancel answers no client command.
+    pub converting: bool,
 }
 
 /// Idempotency table and order records shared with the server. A command entry is a reservation from the
@@ -457,6 +460,18 @@ fn conversion_job(msg: &EngineMessage, meta: &OrderMeta) -> Option<Job> {
                 }
                 _ => return None,
             };
+            // Atomic with the server's reservation of a client cancel or modify (both under the registry
+            // lock): a client cancel already in flight stops the conversion (the modify stays rejected and
+            // no `conversion` line follows); otherwise the stop is `converting` and refuses further ones.
+            if let Some(record) = registry(&meta.commands)
+                .orders
+                .get_mut(&meta.client_order_id)
+            {
+                if record.cancel.is_some() {
+                    return None;
+                }
+                record.converting = true;
+            }
             *meta.conversion.borrow_mut() = Conversion::Queued;
             Some(Job::Start {
                 order,
@@ -665,6 +680,14 @@ impl OrderMeta {
         let mut registry = registry(&self.commands);
         let record = registry.orders.get_mut(&self.client_order_id)?;
         let cause = match kind {
+            // The cancel of a conversion is the engine's own: it answers no client command.
+            OrderEventKind::PendingCancel
+            | OrderEventKind::CancelRejected
+            | OrderEventKind::Canceled
+                if record.converting =>
+            {
+                None
+            }
             OrderEventKind::PendingCancel => record.cancel.clone(),
             OrderEventKind::CancelRejected | OrderEventKind::Canceled => record.cancel.take(),
             OrderEventKind::PendingUpdate => record.modify.clone(),
@@ -675,6 +698,7 @@ impl OrderMeta {
             record.closed = true;
             record.cancel = None;
             record.modify = None;
+            record.converting = false;
         }
         cause
     }
@@ -1634,6 +1658,7 @@ impl Env<'_> {
                     closed: false,
                     cancel: None,
                     modify: None,
+                    converting: false,
                 },
             );
             id
@@ -2473,6 +2498,135 @@ mod tests {
             Some(Job::Start { submit: false, ref cause, .. }) if cause == "mod-market"
         ));
         assert!(conversion_job(&refused("mod-market", MODIFY_TEXT), &m).is_none());
+    }
+
+    /// A stop whose record is in `commands`, with the choice `market` for the modify `mod-market`.
+    fn registered_stop(commands: &Commands) -> OrderMeta {
+        registry(commands).orders.insert(
+            "O-1".into(),
+            OrderRecord {
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                order_type: OrderType::Stop,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+            },
+        );
+        let m = OrderMeta::new(
+            "cmd-O-1",
+            "O-1",
+            commands,
+            "SIM-001",
+            "SYN",
+            OrderType::Stop,
+            StopInMarket::Reject,
+        );
+        m.modify_policy
+            .borrow_mut()
+            .insert("mod-market".into(), StopInMarket::Market);
+        m
+    }
+
+    #[test]
+    fn no_conversion_starts_while_a_client_cancel_of_the_stop_is_in_flight() {
+        let commands = Commands::default();
+        let m = registered_stop(&commands);
+        registry(&commands).orders.get_mut("O-1").unwrap().cancel = Some("client-cancel".into());
+        let refused = order_event(
+            OrderEventKind::ModifyRejected,
+            WireStatus::Accepted,
+            Some("mod-market"),
+            Some(MODIFY_TEXT),
+        );
+        assert!(conversion_job(&refused, &m).is_none(), "no job, so no line");
+        assert_eq!(*m.conversion.borrow(), Conversion::None);
+        let registry = registry(&commands);
+        let record = &registry.orders["O-1"];
+        assert!(
+            !record.converting,
+            "a stop that is not converted stays open to clients"
+        );
+        assert_eq!(
+            record.cancel.as_deref(),
+            Some("client-cancel"),
+            "the client cancel is untouched"
+        );
+    }
+
+    #[test]
+    fn a_conversion_marks_the_stop_converting_until_it_is_terminal() {
+        let commands = Commands::default();
+        let m = registered_stop(&commands);
+        let refused = order_event(
+            OrderEventKind::ModifyRejected,
+            WireStatus::Accepted,
+            Some("mod-market"),
+            Some(MODIFY_TEXT),
+        );
+        assert!(matches!(
+            conversion_job(&refused, &m),
+            Some(Job::Start { .. })
+        ));
+        assert!(registry(&commands).orders["O-1"].converting);
+        // The engine's own cancel answers no client command and consumes no in-flight command.
+        {
+            let mut r = registry(&commands);
+            let record = r.orders.get_mut("O-1").unwrap();
+            record.modify = Some("client-modify".into());
+        }
+        for kind in [
+            OrderEventKind::PendingCancel,
+            OrderEventKind::CancelRejected,
+            OrderEventKind::Canceled,
+        ] {
+            let terminal = kind == OrderEventKind::Canceled;
+            if terminal {
+                continue;
+            }
+            assert_eq!(m.settle(kind, false), None, "{kind:?}");
+        }
+        assert_eq!(
+            registry(&commands).orders["O-1"].modify.as_deref(),
+            Some("client-modify"),
+            "an engine cancel event never consumes the modify"
+        );
+        assert_eq!(m.settle(OrderEventKind::Canceled, true), None);
+        let r = registry(&commands);
+        assert!(r.orders["O-1"].closed && !r.orders["O-1"].converting);
+    }
+
+    #[test]
+    fn the_engines_own_cancel_events_never_consume_a_client_cancel() {
+        let commands = Commands::default();
+        let m = registered_stop(&commands);
+        registry(&commands)
+            .orders
+            .get_mut("O-1")
+            .unwrap()
+            .converting = true;
+        registry(&commands).orders.get_mut("O-1").unwrap().cancel = Some("c".into());
+        assert_eq!(m.settle(OrderEventKind::PendingCancel, false), None);
+        assert_eq!(m.settle(OrderEventKind::CancelRejected, false), None);
+        assert_eq!(
+            registry(&commands).orders["O-1"].cancel.as_deref(),
+            Some("c")
+        );
+        // A stop that is not converting still answers its client cancel.
+        registry(&commands)
+            .orders
+            .get_mut("O-1")
+            .unwrap()
+            .converting = false;
+        assert_eq!(
+            m.settle(OrderEventKind::PendingCancel, false).as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            m.settle(OrderEventKind::Canceled, true).as_deref(),
+            Some("c")
+        );
     }
 
     #[test]

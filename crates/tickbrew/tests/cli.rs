@@ -1805,6 +1805,122 @@ fn a_rejected_modify_that_is_never_converted_exits_6_after_a_short_wait() {
     );
 }
 
+/// The requests a sequence server received, as HTTP methods, after the CLI exited.
+fn methods_of(requests: &mpsc::Receiver<(String, String)>) -> Vec<String> {
+    std::iter::from_fn(|| requests.recv_timeout(Duration::from_millis(300)).ok())
+        .map(|(head, _)| head.split_whitespace().next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_read_failure_while_waiting_for_a_conversion_after_a_submit_is_unknown_exit_5() {
+    // The stop was refused with the choice `market`, so the CLI waits for the conversion; the Gateway then stops
+    // answering. The outcome of the order is unknown, not a plain rejection.
+    let stop = json!({"command_id": ORDER_PATH_ID, "state": "rejected", "order_type": "stop",
+                      "stop_in_market": "market", "converted_to": null, "commands": []});
+    let (addr, requests) =
+        sequence_server(vec![("202 Accepted", json!({"order": stop}).to_string())]);
+    let body = in_market_stop_json(ORDER_PATH_ID, Some("market"));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, &body],
+    ));
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(
+        stdout_json(&out),
+        json!({"state": "unknown", "command_id": ORDER_PATH_ID, "path": ORDERS})
+    );
+    assert!(!out.stderr.is_empty(), "a note on stderr: {out:?}");
+    assert_eq!(methods_of(&requests), ["POST"], "nothing was resent");
+}
+
+#[test]
+fn a_rejected_modify_waits_for_a_conversion_only_for_stop_orders() {
+    let command = |state: &str| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": "refused",
+               "requested": {"quantity": "9", "price": null, "trigger_price": null, "stop_in_market": "market"}})
+    };
+    let order = |order_type: &str, state: &str| {
+        json!({"command_id": ORDER_PATH_ID, "state": "accepted", "order_type": order_type,
+               "converted_to": null, "commands": [command(state)]})
+    };
+    for order_type in ["limit", "market"] {
+        let mut replies = vec![(
+            "202 Accepted",
+            json!({"order": order(order_type, "forwarded"), "command": command("forwarded")})
+                .to_string(),
+        )];
+        replies.extend((0..30).map(|_| {
+            (
+                "200 OK",
+                json!({"order": order(order_type, "rejected")}).to_string(),
+            )
+        }));
+        let (addr, requests) = sequence_server(replies);
+        let body =
+            json!({"op": "modify", "command_id": ID_B, "quantity": "9", "stop_in_market": "market"})
+                .to_string();
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", &order_path(), &body],
+        ));
+        assert_eq!(code(&out), 6, "{order_type}: {out:?}");
+        assert_eq!(stdout_json(&out)["command"]["state"], "rejected");
+        assert_eq!(
+            methods_of(&requests),
+            ["POST", "GET"],
+            "{order_type}: no wait for a conversion that cannot come"
+        );
+    }
+}
+
+#[test]
+fn a_stop_that_becomes_unknown_ends_the_conversion_wait_with_exit_5() {
+    let command = |state: &str, reason: Value| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": reason,
+               "requested": {"quantity": null, "price": null, "trigger_price": "100.00", "stop_in_market": "market"}})
+    };
+    let order = |order_state: &str, command: Value| {
+        json!({"command_id": ORDER_PATH_ID, "state": order_state, "order_type": "stop",
+               "unknown_reason": "engine_link_lost", "converted_to": null, "commands": [command]})
+    };
+    for waiting in [
+        command("rejected", json!("in the market")),
+        command("converted", Value::Null),
+    ] {
+        let mut replies = vec![(
+            "202 Accepted",
+            json!({"order": order("accepted", command("forwarded", Value::Null)),
+                       "command": command("forwarded", Value::Null)})
+            .to_string(),
+        )];
+        // The Gateway keeps answering: only the CLI's own decision can end the wait.
+        replies.extend((0..30).map(|_| {
+            (
+                "200 OK",
+                json!({"order": order("unknown", waiting.clone())}).to_string(),
+            )
+        }));
+        let (addr, requests) = sequence_server(replies);
+        let body = json!({"op": "modify", "command_id": ID_B, "trigger_price": "100.00", "stop_in_market": "market"})
+            .to_string();
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", &order_path(), &body],
+        ));
+        assert_eq!(code(&out), 5, "{waiting}: {out:?}");
+        assert_eq!(
+            stdout_json(&out),
+            json!({"state": "unknown", "command_id": ID_B, "path": order_path()})
+        );
+        assert!(!out.stderr.is_empty(), "a note on stderr: {out:?}");
+        assert_eq!(methods_of(&requests), ["POST", "GET"], "nothing was resent");
+    }
+}
+
 #[test]
 fn exec_help_documents_the_stop_in_market_field_and_the_aborted_conversion() {
     let out = run(&mut tickbrew(None, None, &["exec", "--help"]));

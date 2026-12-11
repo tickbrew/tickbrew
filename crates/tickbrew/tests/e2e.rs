@@ -15,8 +15,8 @@ use std::{
 use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    EngineMessage, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
-    config::EngineConfig, encode_engine,
+    ConversionRoute, ConversionStage, EngineMessage, OrderEventKind, OrderStatus,
+    PositionEventKind, PositionSide, config::EngineConfig, encode_engine,
 };
 
 #[test]
@@ -2841,6 +2841,73 @@ fn stop_in_market_resolves_request_then_account_then_global_then_reject() {
         3,
         "dan's two stops and the one market order: {list}"
     );
+}
+
+/// The market order a conversion creates gets the same 3 s deadline as a submit, counted from its creation: an
+/// engine that never says anything about it leaves it `unknown` (`deadline_expired`), and a late event resolves it.
+#[test]
+fn the_market_order_of_a_conversion_becomes_unknown_after_the_deadline_and_a_late_event_resolves_it()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    let (status, body) = in_market_stop(
+        &server,
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"stop_in_market":"market"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    stub.send(&EngineMessage::CommandReceived {
+        command_id: ID_A.into(),
+        client_order_id: "O-1".into(),
+        duplicate: false,
+    });
+    let mut rejected = stub_event(OrderEventKind::Rejected, OrderStatus::Rejected, ID_A, None);
+    if let EngineMessage::OrderEvent { reason, .. } = &mut rejected {
+        *reason = Some("STOP_MARKET BUY order stop px of 100.25 was in the market".into());
+    }
+    stub.send(&rejected);
+    let market_id = format!("{ID_A}.m");
+    let created = Instant::now();
+    stub.send(&EngineMessage::Conversion {
+        stage: ConversionStage::Started,
+        account: "SIM-001".into(),
+        order_command_id: ID_A.into(),
+        cause_command_id: ID_A.into(),
+        market_command_id: market_id.clone(),
+        route: ConversionRoute::Direct,
+        quantity: Some("2".into()),
+        reduce_only: Some(false),
+        reason: None,
+    });
+    let market = server.wait_order(alice, "SIM-001", &market_id, |_| true);
+    assert_eq!(market["state"], "received", "{market}");
+    // The engine says nothing more about it: unknown after the deadline, not before.
+    let market = server.wait_order(alice, "SIM-001", &market_id, |o| o["state"] == "unknown");
+    assert!(
+        created.elapsed() >= Duration::from_secs(3),
+        "{:?}",
+        created.elapsed()
+    );
+    assert_eq!(market["unknown_reason"], "deadline_expired");
+    assert_eq!(market["late"], false);
+    // Nothing was resent, and the stop is not touched.
+    assert!(stub.commands.try_recv().is_err());
+    let stop = server.wait_order(alice, "SIM-001", ID_A, |_| true);
+    assert_eq!(stop["state"], "rejected");
+    assert_eq!(stop["converted_to"], market_id);
+    // A late authoritative event resolves it and marks it late.
+    stub.send(&stub_event(
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        &market_id,
+        None,
+    ));
+    let market = server.wait_order(alice, "SIM-001", &market_id, |o| o["state"] == "accepted");
+    assert_eq!(market["late"], true);
 }
 
 #[test]

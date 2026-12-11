@@ -543,6 +543,18 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             )
         });
     }
+    // `stop_in_market`: a missing or non-string value is `malformed` (serde below); any other string is
+    // `invalid_value`, validated after the message decoded, like `side` and `order_type`. The unknown string is set
+    // aside and replaced by a valid placeholder so serde does not reject it as `malformed`.
+    let mut obj = obj;
+    let mut bad_stop_in_market = None;
+    if matches!(ty.as_str(), "submit_order" | "modify_order")
+        && let Some(Value::String(s)) = obj.get("stop_in_market")
+        && StopInMarket::parse(s).is_none()
+    {
+        bad_stop_in_market = Some(s.clone());
+        obj.insert("stop_in_market".into(), Value::String("reject".into()));
+    }
     let msg: GatewayMessage =
         serde_json::from_value(Value::Object(obj)).map_err(|e| DecodeError {
             command_id: command_id.clone(),
@@ -554,7 +566,13 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             validate_cancel_or_modify(&msg)
         }
         GatewayMessage::Ping { .. } => Ok(()),
-    };
+    }
+    .and_then(|()| match bad_stop_in_market {
+        Some(s) => Err(format!(
+            "stop_in_market must be \"reject\" or \"market\", got {s:?}"
+        )),
+        None => Ok(()),
+    });
     valid.map_err(|message| DecodeError {
         command_id,
         ..DecodeError::new(ErrorCode::InvalidValue, message)
@@ -1321,10 +1339,19 @@ mod tests {
                 ErrorCode::Malformed,
                 "{without}"
             );
-            for bad in ["\"Market\"", "\"convert\"", "null", "true", "\"\""] {
+            // Missing or not a string: `malformed`. Any other string: `invalid_value`, as for `side` and
+            // `order_type`.
+            for (bad, code) in [
+                ("\"Market\"", ErrorCode::InvalidValue),
+                ("\"convert\"", ErrorCode::InvalidValue),
+                ("\"\"", ErrorCode::InvalidValue),
+                ("null", ErrorCode::Malformed),
+                ("true", ErrorCode::Malformed),
+                ("7", ErrorCode::Malformed),
+            ] {
                 let bad_line = line.replace("\"reject\"", bad).replace("\"market\"", bad);
                 let err = decode_gateway(&bad_line).unwrap_err();
-                assert_eq!(err.code, ErrorCode::Malformed, "{bad_line}");
+                assert_eq!(err.code, code, "{bad_line}");
                 assert_eq!(err.command_id.as_deref(), Some(ID));
             }
         }
