@@ -68,9 +68,14 @@ impl Server {
 
     /// A real engine with a scripted series and a command log.
     pub fn real(fault: Option<&str>) -> Self {
+        Self::scripted(&"100.00\n".repeat(2000), fault)
+    }
+
+    /// A real engine replaying `script` (`<bid>` or `<bid> <size>` lines for `SYN`, then held) every 100 ms.
+    pub fn scripted(script_text: &str, fault: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("script.txt");
-        std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
+        std::fs::write(&script, script_text).unwrap();
         let log = dir.path().join("commands.ndjson");
         let mut args: Vec<String> = [
             "--script",
@@ -129,6 +134,21 @@ impl Server {
             &json!({"op":"submit","command_id":command_id,"symbol":"SYN","side":"buy",
                     "order_type":"limit","quantity":"1","price":price}),
         )
+    }
+
+    /// Submits `fields` (the body after `"op":"submit"`) for `symbol` SYN.
+    pub fn submit_with(
+        &self,
+        token: &str,
+        account: &str,
+        command_id: &str,
+        fields: Value,
+    ) -> (u16, Value) {
+        let mut body = json!({"op":"submit","command_id":command_id,"symbol":"SYN","side":"buy"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        self.post(&format!("/v1/ns/accounts/{account}/orders"), token, &body)
     }
 
     /// Polls the order list until `pred` holds for the order with `command_id`.

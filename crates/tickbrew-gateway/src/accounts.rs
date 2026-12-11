@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    GatewayMessage, Side,
+    GatewayMessage, OrderType, Side,
     config::{AccountConfig, InstrumentConfig, Oms},
     encode_gateway, is_uuid,
 };
@@ -168,23 +168,17 @@ impl Accounts {
             return Err(ApiError::invalid("side must be \"buy\" or \"sell\""));
         }
         let order_type = body_str(body, "order_type")?;
-        if order_type != "limit" {
-            return Err(ApiError::invalid("order_type must be \"limit\""));
-        }
+        let Some(kind) = OrderType::parse(order_type) else {
+            return Err(ApiError::invalid(
+                "order_type must be \"market\", \"limit\", \"stop\" or \"stop_limit\"",
+            ));
+        };
         let quantity = body_str(body, "quantity")?;
-        let price = body_str(body, "price")?;
-        if !instrument.quantity_ok(quantity) {
-            return Err(ApiError::invalid(format!(
-                "quantity must be a positive multiple of {symbol}'s size_increment {}",
-                instrument.size_increment
-            )));
-        }
-        if !instrument.price_ok(price) {
-            return Err(ApiError::invalid(format!(
-                "price must be a positive multiple of {symbol}'s tick_size {}",
-                instrument.tick_size
-            )));
-        }
+        let price = body_opt_str(body, "price")?;
+        let trigger_price = body_opt_str(body, "trigger_price")?;
+        instrument
+            .check_order(kind, quantity, price, trigger_price)
+            .map_err(|e| ApiError::invalid(format!("{symbol}: {e}")))?;
         let new = NewOrder {
             command_id: command_id.to_owned(),
             account: account.id.clone(),
@@ -192,7 +186,8 @@ impl Accounts {
             side: side.to_owned(),
             order_type: order_type.to_owned(),
             quantity: quantity.to_owned(),
-            price: price.to_owned(),
+            price: price.map(str::to_owned),
+            trigger_price: trigger_price.map(str::to_owned),
         };
         // Encode before recording anything: a command that cannot be written must not become `forwarded`.
         let line = encode_gateway(&GatewayMessage::SubmitOrder {
@@ -203,6 +198,7 @@ impl Accounts {
             order_type: new.order_type.clone(),
             quantity: new.quantity.clone(),
             price: new.price.clone(),
+            trigger_price: new.trigger_price.clone(),
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
         match self.orders.submit(new.clone()) {
@@ -232,6 +228,15 @@ impl Accounts {
                 })
             }
         }
+    }
+}
+
+/// An optional string field: absent and `null` are the same; any other non-string value is invalid.
+fn body_opt_str<'a>(body: &'a Value, key: &str) -> Result<Option<&'a str>, ApiError> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ApiError::invalid(format!("\"{key}\" must be a string"))),
     }
 }
 

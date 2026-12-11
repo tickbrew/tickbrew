@@ -14,7 +14,9 @@ use std::{
 
 use common::*;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, OrderEventKind, config::EngineConfig, encode_engine};
+use tickbrew_proto::{
+    EngineMessage, OrderEventKind, OrderStatus, config::EngineConfig, encode_engine,
+};
 
 #[test]
 fn real_engine_authentication_orders_grants_and_market() {
@@ -109,8 +111,22 @@ fn real_engine_authentication_orders_grants_and_market() {
         states_of(&order),
         ["forwarded", "received", "submitted", "accepted", "filled"]
     );
-    assert!(order["fill"]["price"].is_string(), "{order}");
-    assert!(order["fill"]["ts_event"].is_u64() && order["fill"]["quantity"] == "1");
+    // Regression (T2): a plain limit submit still ends `filled`, now with `fills` and the cumulative values.
+    let fills = order["fills"].as_array().unwrap();
+    assert_eq!(fills.len(), 1, "{order}");
+    assert!(fills[0]["price"].is_string(), "{order}");
+    assert!(fills[0]["ts_event"].is_u64() && fills[0]["quantity"] == "1");
+    assert!(fills[0]["trade_id"].is_string() && fills[0]["position_id"].is_string());
+    assert_eq!(
+        (order["filled_quantity"].clone(), order["avg_px"].clone()),
+        (json!("1"), fills[0]["price"].clone())
+    );
+    assert_eq!(order["price"], "100.25");
+    assert_eq!(order["trigger_price"], Value::Null);
+    assert!(
+        order.get("fill").is_none(),
+        "the single `fill` is gone: {order}"
+    );
     assert!(order["client_order_id"].as_str().unwrap().starts_with("O-"));
     assert!(order["venue_order_id"].is_string());
     assert_eq!(
@@ -445,6 +461,7 @@ fn unanswered_order_becomes_unknown_after_the_deadline_and_a_late_event_resolves
     // A late authoritative event resolves the unknown order and marks it late.
     stub.send(&EngineMessage::OrderEvent {
         event: OrderEventKind::Accepted,
+        status: OrderStatus::Accepted,
         command_id: ID_A.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -452,6 +469,11 @@ fn unanswered_order_becomes_unknown_after_the_deadline_and_a_late_event_resolves
         venue_order_id: Some("SIM1-1".into()),
         last_px: None,
         last_qty: None,
+        trade_id: None,
+        position_id: None,
+        filled_qty: None,
+        leaves_qty: None,
+        avg_px: None,
         reason: None,
         ts_event: 1_765_000_000_000_000_000,
         ts_init: 1_765_000_000_000_000_000,
@@ -1739,4 +1761,183 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
     );
     let missing = run(&["--config", "/nonexistent/gateway.json"]);
     assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+}
+
+// ---- order types and partial fills (gateway-v1 T2: S4, S5) ----
+
+const ORDERS: &str = "/v1/ns/accounts/SIM-001/orders";
+
+#[test]
+fn every_order_type_is_accepted_and_invalid_combinations_are_400_and_never_forwarded() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let alice = "dev-alice";
+    let bad = [
+        json!({"order_type":"market","quantity":"1","price":"100.25"}),
+        json!({"order_type":"market","quantity":"1","trigger_price":"100.75"}),
+        json!({"order_type":"limit","quantity":"1"}),
+        json!({"order_type":"limit","quantity":"1","price":"99.75","trigger_price":"100.75"}),
+        json!({"order_type":"stop","quantity":"1"}),
+        json!({"order_type":"stop","quantity":"1","price":"99.75","trigger_price":"100.75"}),
+        json!({"order_type":"stop_limit","quantity":"1","price":"101.00"}),
+        json!({"order_type":"stop_limit","quantity":"1","trigger_price":"100.75"}),
+        json!({"order_type":"stop","quantity":"1","trigger_price":"100.80"}),
+        json!({"order_type":"stop_limit","quantity":"1","price":"101.10","trigger_price":"100.75"}),
+        json!({"order_type":"stop_limit","quantity":"1","price":"101.00","trigger_price":"100.80"}),
+        json!({"order_type":"stop","quantity":"1","trigger_price":"0"}),
+        json!({"order_type":"stop","quantity":"1","trigger_price":100.75}),
+        json!({"order_type":"market","quantity":"1.5"}),
+        json!({"order_type":"market","quantity":"0"}),
+        json!({"order_type":"iceberg","quantity":"1","price":"99.75"}),
+    ];
+    for fields in &bad {
+        let (status, body) = server.submit_with(alice, "SIM-001", ID_A, fields.clone());
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{fields}: {body}"
+        );
+    }
+    assert_eq!(lines_in(&log), 0, "nothing invalid reached the engine");
+    // Null counts as absent, as on the engine wire.
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"market","quantity":"1","price":null,"trigger_price":null}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["order_type"], "market");
+    assert_eq!(body["order"]["price"], Value::Null);
+    assert_eq!(body["order"]["trigger_price"], Value::Null);
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "filled");
+    assert_eq!(order["fills"].as_array().unwrap().len(), 1, "{order}");
+    // Each remaining type is accepted with its own fields; the engine received them.
+    for (id, fields) in [
+        (
+            ID_B,
+            json!({"order_type":"limit","quantity":"1","price":"99.75"}),
+        ),
+        (
+            ID_C,
+            json!({"order_type":"stop","quantity":"1","trigger_price":"101.00"}),
+        ),
+        (
+            ID_D,
+            json!({"order_type":"stop_limit","quantity":"1","price":"101.25","trigger_price":"101.00"}),
+        ),
+    ] {
+        let (status, body) = server.submit_with(alice, "SIM-001", id, fields.clone());
+        assert_eq!(status, 202, "{fields}: {body}");
+        assert_eq!(body["order"]["trigger_price"], fields["trigger_price"]);
+        server.wait_order(alice, "SIM-001", id, |o| o["state"] == "accepted");
+    }
+    assert_eq!(lines_in(&log), 4);
+}
+
+#[test]
+fn a_fill_larger_than_the_top_of_book_shows_partially_filled_with_every_fill() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Ask 99.75 offers 4 once, then the book moves away: the rest of the order keeps working.
+    let script = "100.00\n".repeat(25) + "99.50 4\n" + &"100.00\n".repeat(2000);
+    let server = Server::scripted(&script, None);
+    let alice = "dev-alice";
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"limit","quantity":"10","price":"99.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "partially_filled");
+    assert_eq!(order["filled_quantity"], "4");
+    assert_eq!(order["avg_px"], "99.75");
+    let fills = order["fills"].as_array().unwrap();
+    assert_eq!(fills.len(), 1, "{order}");
+    assert_eq!(
+        (fills[0]["price"].clone(), fills[0]["quantity"].clone()),
+        (json!("99.75"), json!("4"))
+    );
+    assert!(fills[0]["trade_id"].is_string() && fills[0]["position_id"].is_string());
+    assert!(fills[0]["ts_event"].is_u64());
+    assert_eq!(
+        states_of(&order),
+        [
+            "forwarded",
+            "received",
+            "submitted",
+            "accepted",
+            "partially_filled"
+        ]
+    );
+    // Not terminal: it stays partially filled while the market is away.
+    std::thread::sleep(Duration::from_secs(2));
+    let (_, again) = server.get(&format!("{ORDERS}"), Some(alice));
+    assert_eq!(again["orders"][0]["state"], "partially_filled", "{again}");
+}
+
+#[test]
+fn a_stop_limit_order_shows_triggered_and_a_stop_order_does_not() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The ask rises from 100.25 to 100.75 after 30 steps and stays there.
+    let script = "100.00\n".repeat(30) + &"100.50\n".repeat(2000);
+    let server = Server::scripted(&script, None);
+    let alice = "dev-alice";
+    let mut watch = server.ws(ORDERS, alice);
+    watch.next_of_type("snapshot", Duration::from_secs(5));
+    // Limit 100.25 does not cross the 100.75 ask that fires the trigger: triggered, then resting.
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"stop_limit","quantity":"2","price":"100.25","trigger_price":"100.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    // A stop-market goes from accepted straight to its fill.
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_B,
+        json!({"order_type":"stop","quantity":"2","trigger_price":"100.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let states = watch.order_states(ID_A, "triggered", Duration::from_secs(30));
+    assert_eq!(
+        states,
+        [
+            "forwarded",
+            "received",
+            "submitted",
+            "accepted",
+            "triggered"
+        ]
+    );
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "triggered");
+    assert_eq!(order["fills"], json!([]));
+    let order = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "filled");
+    assert_eq!(
+        states_of(&order),
+        ["forwarded", "received", "submitted", "accepted", "filled"],
+        "{order}"
+    );
+    assert_eq!(order["fills"][0]["price"], "100.75");
+}
+
+#[test]
+fn a_stop_already_in_the_market_ends_rejected_with_nautilus_traders_reason() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"stop","quantity":"1","trigger_price":"100.25"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "rejected");
+    let reason = order["reason"].as_str().unwrap();
+    assert!(reason.contains("was in the market"), "{reason}");
+    assert_eq!(order["fills"], json!([]));
 }

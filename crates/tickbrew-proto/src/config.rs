@@ -200,6 +200,36 @@ impl InstrumentConfig {
             .flatten()
     }
 
+    /// Checks the `price`, `trigger_price` and `quantity` of a submit against the field-presence table of
+    /// `order_type` and this instrument's grid (`docs/protocol-v1.md` section Value rules). The error text is the
+    /// reason a refusal carries.
+    pub fn check_order(
+        &self,
+        order_type: crate::OrderType,
+        quantity: &str,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        order_type.check_fields(price, trigger_price)?;
+        if !self.quantity_ok(quantity) {
+            return Err(format!(
+                "quantity {quantity} is not a positive multiple of size_increment {}",
+                self.size_increment
+            ));
+        }
+        for (name, value) in [("price", price), ("trigger_price", trigger_price)] {
+            if let Some(value) = value
+                && !self.price_ok(value)
+            {
+                return Err(format!(
+                    "{name} {value} is not a positive multiple of tick_size {}",
+                    self.tick_size
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The `hello` description of this instrument.
     pub fn info(&self) -> InstrumentInfo {
         InstrumentInfo {

@@ -34,11 +34,94 @@ pub enum ErrorCode {
 pub enum OrderEventKind {
     Submitted,
     Accepted,
+    Triggered,
+    PartiallyFilled,
     Filled,
     Denied,
     Rejected,
     Canceled,
     Expired,
+}
+
+/// NautilusTrader's order status after an event (`order_event.status`): the authoritative order state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    Submitted,
+    Accepted,
+    Denied,
+    Rejected,
+    Triggered,
+    PendingUpdate,
+    PendingCancel,
+    PartiallyFilled,
+    Filled,
+    Canceled,
+    Expired,
+}
+
+/// Order types of `submit_order` (`docs/protocol-v1.md` section Value rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderType {
+    Market,
+    Limit,
+    /// Stop-market: needs `trigger_price`.
+    Stop,
+    StopLimit,
+}
+
+impl OrderType {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "market" => Some(Self::Market),
+            "limit" => Some(Self::Limit),
+            "stop" => Some(Self::Stop),
+            "stop_limit" => Some(Self::StopLimit),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Market => "market",
+            Self::Limit => "limit",
+            Self::Stop => "stop",
+            Self::StopLimit => "stop_limit",
+        }
+    }
+
+    /// Whether the type takes a `price`.
+    pub fn takes_price(self) -> bool {
+        matches!(self, Self::Limit | Self::StopLimit)
+    }
+
+    /// Whether the type takes a `trigger_price`.
+    pub fn takes_trigger_price(self) -> bool {
+        matches!(self, Self::Stop | Self::StopLimit)
+    }
+
+    /// The field-presence table: `price` and `trigger_price` must be present exactly where the type takes them.
+    pub fn check_fields(
+        self,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        for (name, takes, value) in [
+            ("price", self.takes_price(), price),
+            ("trigger_price", self.takes_trigger_price(), trigger_price),
+        ] {
+            match (takes, value.is_some()) {
+                (true, false) => {
+                    return Err(format!("{} orders require {name}", self.as_str()));
+                }
+                (false, true) => {
+                    return Err(format!("{} orders take no {name}", self.as_str()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Account description sent in `hello`.
@@ -87,6 +170,7 @@ pub enum EngineMessage {
     },
     OrderEvent {
         event: OrderEventKind,
+        status: OrderStatus,
         command_id: String,
         account: String,
         symbol: String,
@@ -97,6 +181,16 @@ pub enum EngineMessage {
         last_px: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_qty: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trade_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filled_qty: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leaves_qty: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        avg_px: Option<String>,
         #[serde(default)]
         reason: Option<String>,
         ts_event: u64,
@@ -124,7 +218,12 @@ pub enum GatewayMessage {
         side: String,
         order_type: String,
         quantity: String,
-        price: String,
+        /// Present exactly for `limit` and `stop_limit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<String>,
+        /// Present exactly for `stop` and `stop_limit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_price: Option<String>,
     },
     Ping {
         nonce: u64,
@@ -319,6 +418,7 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
         order_type,
         quantity,
         price,
+        trigger_price,
         ..
     } = msg
     else {
@@ -330,16 +430,23 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
     if Side::parse(side).is_none() {
         return Err(format!("side must be \"buy\" or \"sell\", got {side:?}"));
     }
-    if order_type != "limit" {
-        return Err(format!("order_type must be \"limit\", got {order_type:?}"));
-    }
+    let Some(order_type) = OrderType::parse(order_type) else {
+        return Err(format!(
+            "order_type must be \"market\", \"limit\", \"stop\" or \"stop_limit\", got {order_type:?}"
+        ));
+    };
     if !is_positive_decimal(quantity) {
         return Err(format!(
             "quantity {quantity:?} is not a positive decimal string"
         ));
     }
-    if !is_positive_decimal(price) {
-        return Err(format!("price {price:?} is not a positive decimal string"));
+    order_type.check_fields(price.as_deref(), trigger_price.as_deref())?;
+    for (name, value) in [("price", price), ("trigger_price", trigger_price)] {
+        if let Some(value) = value
+            && !is_positive_decimal(value)
+        {
+            return Err(format!("{name} {value:?} is not a positive decimal string"));
+        }
     }
     Ok(())
 }
@@ -374,8 +481,23 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             quantity: "1".into(),
-            price: "99.75".into(),
+            price: Some("99.75".into()),
+            trigger_price: None,
         }
+    }
+
+    fn typed(order_type: &str, price: Option<&str>, trigger: Option<&str>) -> String {
+        let msg = GatewayMessage::SubmitOrder {
+            command_id: ID.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: order_type.into(),
+            quantity: "1".into(),
+            price: price.map(Into::into),
+            trigger_price: trigger.map(Into::into),
+        };
+        encode_gateway(&msg).unwrap()
     }
 
     #[test]
@@ -431,6 +553,7 @@ mod tests {
             },
             EngineMessage::OrderEvent {
                 event: OrderEventKind::Filled,
+                status: OrderStatus::Filled,
                 command_id: ID.into(),
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
@@ -438,12 +561,18 @@ mod tests {
                 venue_order_id: Some("SIM1-1".into()),
                 last_px: Some("99.75".into()),
                 last_qty: Some("1".into()),
+                trade_id: Some("SIM1-1-1".into()),
+                position_id: Some("SYN.SIM1-TICKBREW-001".into()),
+                filled_qty: Some("1".into()),
+                leaves_qty: Some("0".into()),
+                avg_px: Some("99.75".into()),
                 reason: None,
                 ts_event: 1_765_000_000_250_000_000,
                 ts_init: 1_765_000_000_250_000_000,
             },
             EngineMessage::OrderEvent {
                 event: OrderEventKind::Denied,
+                status: OrderStatus::Denied,
                 command_id: ID.into(),
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
@@ -451,6 +580,11 @@ mod tests {
                 venue_order_id: None,
                 last_px: None,
                 last_qty: None,
+                trade_id: None,
+                position_id: None,
+                filled_qty: None,
+                leaves_qty: None,
+                avg_px: None,
                 reason: Some("some reason".into()),
                 ts_event: 1,
                 ts_init: 2,
@@ -477,6 +611,7 @@ mod tests {
     fn order_event_wire_shape_matches_the_contract() {
         let msg = EngineMessage::OrderEvent {
             event: OrderEventKind::Accepted,
+            status: OrderStatus::Accepted,
             command_id: ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -484,6 +619,11 @@ mod tests {
             venue_order_id: Some("V-1".into()),
             last_px: None,
             last_qty: None,
+            trade_id: None,
+            position_id: None,
+            filled_qty: None,
+            leaves_qty: None,
+            avg_px: None,
             reason: None,
             ts_event: 5,
             ts_init: 6,
@@ -492,8 +632,18 @@ mod tests {
         assert_eq!(v["v"], 1);
         assert_eq!(v["type"], "order_event");
         assert_eq!(v["event"], "accepted");
+        assert_eq!(v["status"], "accepted");
         assert_eq!(v["reason"], Value::Null);
         assert!(v.get("last_px").is_none() && v.get("last_qty").is_none());
+        for key in [
+            "trade_id",
+            "position_id",
+            "filled_qty",
+            "leaves_qty",
+            "avg_px",
+        ] {
+            assert!(v.get(key).is_none(), "{key} only appears once known");
+        }
         assert_eq!(v["ts_event"], 5);
     }
 
@@ -547,7 +697,7 @@ mod tests {
         let base = encode_gateway(&submit()).unwrap();
         for (from, to) in [
             ("\"buy\"", "\"hold\""),
-            ("\"limit\"", "\"market\""),
+            ("\"limit\"", "\"iceberg\""),
             ("\"1\"", "\"0\""),
             ("\"1\"", "\"-1\""),
             ("\"99.75\"", "\"99.\""),
@@ -585,7 +735,8 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             quantity: "1".into(),
-            price: "1".into(),
+            price: Some("1".into()),
+            trigger_price: None,
         };
         assert!(encode_gateway(&big).is_err());
         let long = format!(
@@ -648,5 +799,102 @@ mod tests {
     #[test]
     fn decode_tolerates_a_trailing_newline() {
         assert!(decode_gateway("{\"v\":1,\"type\":\"ping\",\"nonce\":1}\r\n").is_ok());
+    }
+
+    #[test]
+    fn order_types_follow_the_field_presence_table() {
+        for (ty, price, trigger) in [
+            ("market", None, None),
+            ("limit", Some("99.75"), None),
+            ("stop", None, Some("100.75")),
+            ("stop_limit", Some("101.00"), Some("100.75")),
+        ] {
+            let line = typed(ty, price, trigger);
+            let GatewayMessage::SubmitOrder {
+                order_type,
+                price: p,
+                trigger_price: t,
+                ..
+            } = decode_gateway(&line).unwrap_or_else(|e| panic!("{ty}: {e}"))
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                (order_type.as_str(), p.as_deref(), t.as_deref()),
+                (ty, price, trigger)
+            );
+        }
+        for (ty, price, trigger) in [
+            ("market", Some("99.75"), None),
+            ("market", None, Some("100.75")),
+            ("limit", None, None),
+            ("limit", Some("99.75"), Some("100.75")),
+            ("limit", None, Some("100.75")),
+            ("stop", None, None),
+            ("stop", Some("99.75"), Some("100.75")),
+            ("stop", Some("99.75"), None),
+            ("stop_limit", Some("101.00"), None),
+            ("stop_limit", None, Some("100.75")),
+            ("stop_limit", None, None),
+        ] {
+            let err = decode_gateway(&typed(ty, price, trigger)).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidValue,
+                "{ty} {price:?} {trigger:?}"
+            );
+            assert_eq!(err.command_id.as_deref(), Some(ID));
+        }
+    }
+
+    #[test]
+    fn a_trigger_price_must_be_a_positive_decimal_string() {
+        for bad in ["0", "-1", "abc", "100.", "0.0000000001"] {
+            let err = decode_gateway(&typed("stop", None, Some(bad))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidValue, "{bad}");
+        }
+    }
+
+    #[test]
+    fn absent_prices_are_not_serialized_and_null_counts_as_absent() {
+        let line = typed("market", None, None);
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert!(v.get("price").is_none() && v.get("trigger_price").is_none());
+        let with_nulls = line.replace(
+            "\"quantity\":\"1\"",
+            "\"quantity\":\"1\",\"price\":null,\"trigger_price\":null",
+        );
+        assert!(decode_gateway(&with_nulls).is_ok(), "{with_nulls}");
+    }
+
+    #[test]
+    fn partially_filled_and_triggered_are_wire_names() {
+        let line = r#"{"v":1,"type":"order_event","event":"partially_filled","status":"partially_filled","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","last_px":"99.75","last_qty":"4","trade_id":"T-1","position_id":"P-1","filled_qty":"4","leaves_qty":"6","avg_px":"99.75","reason":null,"ts_event":1,"ts_init":2}"#;
+        let EngineMessage::OrderEvent {
+            event,
+            status,
+            leaves_qty,
+            ..
+        } = decode_engine(line).unwrap()
+        else {
+            panic!("not an order event");
+        };
+        assert_eq!(
+            (event, status, leaves_qty.as_deref()),
+            (
+                OrderEventKind::PartiallyFilled,
+                OrderStatus::PartiallyFilled,
+                Some("6")
+            )
+        );
+        let triggered = r#"{"v":1,"type":"order_event","event":"triggered","status":"triggered","command_id":"c","account":"A","symbol":"S","client_order_id":"O","reason":null,"ts_event":1,"ts_init":2}"#;
+        assert!(matches!(
+            decode_engine(triggered).unwrap(),
+            EngineMessage::OrderEvent {
+                event: OrderEventKind::Triggered,
+                status: OrderStatus::Triggered,
+                ..
+            }
+        ));
     }
 }

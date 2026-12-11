@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, OrderEventKind};
+use tickbrew_proto::{EngineMessage, OrderStatus};
 
 use crate::module::Hub;
 
@@ -16,6 +16,10 @@ pub enum State {
     Received,
     Submitted,
     Accepted,
+    Triggered,
+    PendingUpdate,
+    PendingCancel,
+    PartiallyFilled,
     Filled,
     Canceled,
     Expired,
@@ -40,16 +44,21 @@ impl State {
     }
 }
 
-impl From<OrderEventKind> for State {
-    fn from(kind: OrderEventKind) -> Self {
-        match kind {
-            OrderEventKind::Submitted => Self::Submitted,
-            OrderEventKind::Accepted => Self::Accepted,
-            OrderEventKind::Filled => Self::Filled,
-            OrderEventKind::Denied => Self::Denied,
-            OrderEventKind::Rejected => Self::Rejected,
-            OrderEventKind::Canceled => Self::Canceled,
-            OrderEventKind::Expired => Self::Expired,
+/// The Gateway copies the engine's `status`; it computes no order transitions of its own.
+impl From<OrderStatus> for State {
+    fn from(status: OrderStatus) -> Self {
+        match status {
+            OrderStatus::Submitted => Self::Submitted,
+            OrderStatus::Accepted => Self::Accepted,
+            OrderStatus::Triggered => Self::Triggered,
+            OrderStatus::PendingUpdate => Self::PendingUpdate,
+            OrderStatus::PendingCancel => Self::PendingCancel,
+            OrderStatus::PartiallyFilled => Self::PartiallyFilled,
+            OrderStatus::Filled => Self::Filled,
+            OrderStatus::Canceled => Self::Canceled,
+            OrderStatus::Expired => Self::Expired,
+            OrderStatus::Denied => Self::Denied,
+            OrderStatus::Rejected => Self::Rejected,
         }
     }
 }
@@ -65,6 +74,8 @@ pub enum UnknownReason {
 pub struct Fill {
     pub price: String,
     pub quantity: String,
+    pub trade_id: Option<String>,
+    pub position_id: Option<String>,
     pub ts_event: u64,
 }
 
@@ -85,11 +96,16 @@ pub struct Order {
     pub side: String,
     pub order_type: String,
     pub quantity: String,
-    pub price: String,
+    pub price: Option<String>,
+    pub trigger_price: Option<String>,
     pub state: State,
     pub client_order_id: Option<String>,
     pub venue_order_id: Option<String>,
-    pub fill: Option<Fill>,
+    /// NautilusTrader's cumulative filled quantity and average price, from the last event that carried them.
+    pub filled_quantity: Option<String>,
+    pub avg_px: Option<String>,
+    /// Every fill, in order.
+    pub fills: Vec<Fill>,
     pub reason: Option<String>,
     pub unknown_reason: Option<UnknownReason>,
     pub late: bool,
@@ -105,7 +121,8 @@ pub struct NewOrder {
     pub side: String,
     pub order_type: String,
     pub quantity: String,
-    pub price: String,
+    pub price: Option<String>,
+    pub trigger_price: Option<String>,
 }
 
 pub fn now_ns() -> u64 {
@@ -234,10 +251,13 @@ impl OrderBook {
             order_type: new.order_type,
             quantity: new.quantity,
             price: new.price,
+            trigger_price: new.trigger_price,
             state: State::Forwarded,
             client_order_id: None,
             venue_order_id: None,
-            fill: None,
+            filled_quantity: None,
+            avg_px: None,
+            fills: Vec::new(),
             reason: None,
             unknown_reason: None,
             late: false,
@@ -333,12 +353,16 @@ impl OrderBook {
                 }
             }
             EngineMessage::OrderEvent {
-                event,
+                status,
                 command_id,
                 client_order_id,
                 venue_order_id,
                 last_px,
                 last_qty,
+                trade_id,
+                position_id,
+                filled_qty,
+                avg_px,
                 reason,
                 ts_event,
                 ..
@@ -346,7 +370,7 @@ impl OrderBook {
                 let Some(idx) = lookup(&inner, command_id) else {
                     return;
                 };
-                let state = State::from(*event);
+                let state = State::from(*status);
                 let Some(order) = inner.resolve(idx, state, Some(*ts_event)) else {
                     return;
                 };
@@ -354,14 +378,20 @@ impl OrderBook {
                 if venue_order_id.is_some() {
                     order.venue_order_id = venue_order_id.clone();
                 }
-                if state == State::Filled
-                    && let (Some(price), Some(quantity)) = (last_px, last_qty)
-                {
-                    order.fill = Some(Fill {
+                if let (Some(price), Some(quantity)) = (last_px, last_qty) {
+                    order.fills.push(Fill {
                         price: price.clone(),
                         quantity: quantity.clone(),
+                        trade_id: trade_id.clone(),
+                        position_id: position_id.clone(),
                         ts_event: *ts_event,
                     });
+                }
+                if filled_qty.is_some() {
+                    order.filled_quantity = filled_qty.clone();
+                }
+                if avg_px.is_some() {
+                    order.avg_px = avg_px.clone();
                 }
                 if reason.is_some() {
                     order.reason = reason.clone();
@@ -397,6 +427,7 @@ impl OrderBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tickbrew_proto::OrderEventKind;
 
     fn new_order(id: &str) -> NewOrder {
         NewOrder {
@@ -406,13 +437,15 @@ mod tests {
             side: "buy".into(),
             order_type: "limit".into(),
             quantity: "1".into(),
-            price: "99.75".into(),
+            price: Some("99.75".into()),
+            trigger_price: None,
         }
     }
 
-    fn event(kind: OrderEventKind, id: &str) -> EngineMessage {
+    fn event(kind: OrderEventKind, status: OrderStatus, id: &str) -> EngineMessage {
         EngineMessage::OrderEvent {
             event: kind,
+            status,
             command_id: id.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -420,6 +453,11 @@ mod tests {
             venue_order_id: None,
             last_px: None,
             last_qty: None,
+            trade_id: None,
+            position_id: None,
+            filled_qty: None,
+            leaves_qty: None,
+            avg_px: None,
             reason: None,
             ts_event: 5,
             ts_init: 5,
@@ -435,7 +473,11 @@ mod tests {
         let o = &book.orders_of("SIM-001")[0];
         assert_eq!(o.state, State::Unknown);
         assert_eq!(o.unknown_reason, Some(UnknownReason::EngineLinkLost));
-        book.apply_engine(&event(OrderEventKind::Accepted, "aa"));
+        book.apply_engine(&event(
+            OrderEventKind::Accepted,
+            OrderStatus::Accepted,
+            "aa",
+        ));
         let o = &book.orders_of("SIM-001")[0];
         assert_eq!((o.state, o.late), (State::Accepted, true));
     }
@@ -462,5 +504,91 @@ mod tests {
             Submitted::Duplicate(_)
         ));
         assert_eq!(book.orders_of("SIM-001").len(), 1);
+    }
+
+    #[test]
+    fn partial_fills_are_kept_in_order_and_the_order_stays_working() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(matches!(book.submit(new_order("aa")), Submitted::New(_)));
+        let fill = |kind, status, qty: &str, filled: &str, leaves: &str, trade: &str, ts| {
+            let EngineMessage::OrderEvent {
+                event,
+                status: st,
+                command_id,
+                account,
+                symbol,
+                client_order_id,
+                ..
+            } = event(kind, status, "aa")
+            else {
+                unreachable!()
+            };
+            EngineMessage::OrderEvent {
+                event,
+                status: st,
+                command_id,
+                account,
+                symbol,
+                client_order_id,
+                venue_order_id: Some("SIM1-0-1".into()),
+                last_px: Some("99.75".into()),
+                last_qty: Some(qty.into()),
+                trade_id: Some(trade.into()),
+                position_id: Some("SYN.SIM1-TICKBREW-001".into()),
+                filled_qty: Some(filled.into()),
+                leaves_qty: Some(leaves.into()),
+                avg_px: Some("99.75".into()),
+                reason: None,
+                ts_event: ts,
+                ts_init: ts,
+            }
+        };
+        book.apply_engine(&fill(
+            OrderEventKind::PartiallyFilled,
+            OrderStatus::PartiallyFilled,
+            "4",
+            "4",
+            "6",
+            "T-1",
+            10,
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::PartiallyFilled);
+        assert!(!o.state.is_terminal());
+        assert_eq!(o.fills.len(), 1);
+        assert_eq!(o.filled_quantity.as_deref(), Some("4"));
+        book.apply_engine(&fill(
+            OrderEventKind::Filled,
+            OrderStatus::Filled,
+            "6",
+            "10",
+            "0",
+            "T-2",
+            20,
+        ));
+        let o = &book.orders_of("SIM-001")[0];
+        assert_eq!(o.state, State::Filled);
+        let fills: Vec<_> = o
+            .fills
+            .iter()
+            .map(|f| (f.quantity.as_str(), f.trade_id.as_deref(), f.ts_event))
+            .collect();
+        assert_eq!(fills, [("4", Some("T-1"), 10), ("6", Some("T-2"), 20)]);
+        assert_eq!(o.filled_quantity.as_deref(), Some("10"));
+        assert_eq!(o.avg_px.as_deref(), Some("99.75"));
+    }
+
+    #[test]
+    fn the_engine_status_is_copied_for_triggered_orders() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(matches!(book.submit(new_order("aa")), Submitted::New(_)));
+        book.apply_engine(&event(
+            OrderEventKind::Triggered,
+            OrderStatus::Triggered,
+            "aa",
+        ));
+        assert_eq!(book.orders_of("SIM-001")[0].state, State::Triggered);
     }
 }
