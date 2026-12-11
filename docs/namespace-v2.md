@@ -54,6 +54,9 @@ adapter:/<adapter>/<broker>/<environment>/<account>/
     instruments
     instruments/<kind>/<symbol>
     instruments/<kind>/<symbol>/quotes
+    instruments/<kind>/<symbol>/trades      (later, where the venue reports prints)
+    instruments/<kind>/<symbol>/depth       (later, book changes)
+    instruments/<kind>/<symbol>/bars/...    (later, derived by TickBrew from ticks)
 ```
 
 - `<adapter>`: the name the adapter declares: `cTrader`, `sim`.
@@ -91,6 +94,26 @@ Operations:
   valid.
 - `exec` `submit` on `orders` names the instrument by `"instrument":"<kind>/<symbol>"` (relative to the account)
   instead of v1 `"symbol"`; other fields unchanged.
+
+## Data streams: tick level
+
+- TickBrew works at tick level. An adapter delivers every tick its venue sends (each quote change, each print, each
+  book change) with the venue's timestamp; the engine forwards every tick NautilusTrader receives; nothing
+  aggregates, samples or drops ticks on the way by default.
+- Streams under an instrument: `quotes` (every top-of-book change) now; `trades` (every print, where the venue
+  reports them; cTrader spot FX has none) and `depth` (book changes; cTrader `ProtoOADepthEvent`) later.
+- Every tick message carries `ts_event` (venue time) and `ts_init` (when TickBrew received it), integer
+  nanoseconds, so latency is visible.
+- Bars of any kind (time, range, tick, volume) and order-flow views are derived by TickBrew from ticks, never
+  requested pre-aggregated from an adapter for live data. They hang under the instrument (`bars/range/10`,
+  `bars/time/1m`, ...) when added, and the chart renders them (Vela plugins for range bars and order flow).
+- **Throttling is TickBrew's decision and always explicit.** A watch is raw by default: every tick, in order. A
+  consumer that wants less asks for it: `watch .../quotes?conflate_ms=100` delivers the last tick of each interval,
+  and each message says how many ticks it folded (`"conflated":7`). Conflation applies to `quotes` only; `trades`
+  and `depth` are never conflated. A raw watcher that falls behind is closed with code `1013` `lagged` (Gateway v1
+  rule) and re-subscribes; no stream ever has silent gaps.
+- Rendering rate is the client's concern: a chart may draw at its frame rate, but the data it receives is the
+  stream it asked for.
 
 ## `search:`
 
@@ -143,4 +166,4 @@ first.
 ## Non-goals in v2
 
 `settings:`, `modules:`, `accounts:` views, searching orders and positions, recording and history, symbol aliases
-across brokers.
+across brokers, `trades`, `depth` and derived bars (named here so the hierarchy is fixed; built later).

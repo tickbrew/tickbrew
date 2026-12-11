@@ -129,6 +129,21 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
   - AC: Playwright tests against the mock for searching, choosing an instrument and seeing its quotes; the existing
     client tests stay green.
 
+- **S10 — Tick-level streams and explicit throttling**, `docs/namespace-v2.md` § Data streams. Maintainer,
+  verbatim (L7): "bars o ticks, la idea es que manejemos data a nivel tick.. en un futuro podriamos agregar a Vela
+  nuestro propio plugin para orderFlow, barras de rango, etc. La idea de ser nuestra propia terminal de trading es
+  que nosotros administremos que hace throttling y que no del datastream que nos entregue cada adaptador, exchange,
+  etc..."
+  - Every tick from the adapter reaches a raw watcher in order: no sampling, coalescing or dropping between the
+    cTrader session, NautilusTrader, the engine link and the Gateway (audit each hop; the synthetic generator's
+    own step is a simulation parameter, not throttling).
+  - Quote messages carry `ts_event` and `ts_init`; cTrader spots carry the server timestamp (requested with
+    `subscribeToSpotTimestamp`).
+  - `watch .../quotes?conflate_ms=N` (N 10-10000, else `400` `invalid`) delivers the last tick per interval with
+    `"conflated":k`; raw is the default; a lagging raw watcher is closed `1013` `lagged`, never silently thinned.
+  - AC: a test that N quotes injected at the engine reach a raw watcher as N messages in order; a conflated watch
+    test (count and last value per interval); `conflate_ms` bounds; the lagged close; `ts_init` present.
+
 ## Tasks
 
 | ID | Specs | Route | Status | Commit |
@@ -140,6 +155,7 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | open (first agy attempt stashed, superseded) | |
 | T6 | S9 | writer (agy, then tickbrew-writer) | open | |
+| T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
@@ -218,3 +234,14 @@ moved probe suites; the orchestrator re-ran `cargo test -p tickbrew-ctrader -p t
 and committed `a04d5ea`. `cargo clippy` is not installed on this machine (Fedora `rust` without the `clippy`
 package) and CI does not run it, so clippy is not part of the checks. Neon review and the independent verifier of
 T1 are running.
+
+**L7 (2026-12-11):** Maintainer, verbatim: "bars o ticks, la idea es que manejemos data a nivel tick.. en un
+futuro podriamos agregar a Vela nuestro propio plugin para orderFlow, barras de rango, etc. La idea de ser nuestra
+propia terminal de trading es que nosotros administremos que hace throttling y que no del datastream que nos
+entregue cada adaptador, exchange, etc..." S10 and T8 added; namespace v2 gains § Data streams (raw by default,
+explicit `conflate_ms`, `1013` `lagged` already in Gateway v1, derived bars, `trades`/`depth` named for later).
+T1 review: verifier (partial: allow-list, unknown request written after reconnect, connect without demo check) and
+Neon (blocker: same unknown-request race; majors: missing `subscribeToSpotTimestamp`, spot-set race, token-bearing
+events, historical limit blocking other requests, environment check; minors) — the orchestrator confirmed the spot
+timestamp, the inverted rate test and the probe treating an absent `isLive` as demo (pre-existing). One correction
+batch sent to the T1 writer with all items and the verifier's probes as regression tests.
