@@ -71,13 +71,16 @@ words: "este comportamiento debe poder ser siempre seleccionado por el usuario e
 lado lo prohibe, tickbrew debe poder transformarlo internamente en market order si así está seleccionado en estos
 settings." Scope of the setting: "El setting debe poder quedar fijo globalmente por el usuario, o que el usuario lo
 pueda fijar por cuenta." Target user: "Nuestra terminal debe ser muy amigable al scalper discresional ... Estos
-settings deben poder ser ampliamente configurables por cada usuario." Mechanism (L12), a ladder per connector capability:
-(1) the broker triggers a stop through the market itself: send the modify or submit unchanged; (2) the broker can
-replace the order type to market in one request: one replace; (3) otherwise, for a stop that reduces a position:
-a reduce-only market (or close by `position_id` on hedging accounts) for the open quantity and the cancel of the stop,
-sent together, so the position can never flip; for an entry stop: cancel, wait for the authoritative `canceled`,
-then market. Detection: TickBrew's last quote shows the trigger through the market, or the broker answers with a
-rejection the connector classifies as stop-in-market. The user's words: "si el trader es un scalper y lo que busca es
+settings deben poder ser ampliamente configurables por cada usuario." Mechanism (L12, revised L25 by venue capability): (1) the broker triggers a stop through the market itself: send the
+modify or submit unchanged; (2) the broker can replace the order type to market in one request: one replace; (3)
+otherwise, for a converted modify: "Según capacidad del venue": a reduce-only market for the stop's open quantity
+and the cancel of the stop sent together only for a pure exit (netting, stop opposite to the position, no larger
+than it) on a venue that enforces reduce-only (the NautilusTrader sandbox does; CME routes do not); in any other
+case cancel, wait for the authoritative `canceled`, then market for what was left; if the cancel is rejected because
+the stop already filled, no market order. A converted submit is a market order for its quantity. In v1 (simulation)
+detection is NautilusTrader's classified rejection; rungs 1-2, close by `position_id`, and a last-quote pre-check
+with a tick margin come with each real connector. Contract: `docs/protocol-v1.md` § Stop moved or placed into the
+market, § `conversion`; `docs/gateway-api-v1.md` § Configuration, § Stop moved or placed into the market. The user's words: "si el trader es un scalper y lo que busca es
 rapidéz en el gráfico moviendo los stops como si fueran market orders, entonces debemos ser rapidos en este tipo de
 ejecuciones." Acceptance: "en pruebas con los builds útiles para las cuentas demo pueda demostrar la eficacia de estos
 mismos y si en algo no me siento agusto, poder modificar el behaviour."
@@ -92,7 +95,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
-| T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
+| T6 | S12 | agy write.sh (Claude quota back; L25) | in progress | contract in docs (L25) |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -341,3 +344,26 @@ is vacuous. Follow-ups so far: the `link.rs` write-error race (L20), the `(late)
 these two mock items, the unused `mut` in `crates/tickbrew/tests/e2e.rs`. T5 done. Session cut here (L22); next: T6
 (S12) in a new chat, on agy `write.sh` if its Claude quota is back after 2026-12-11 15:27Z. Branch: 27 commits over
 `origin/main` (+11410/-1077), not pushed, no PR; publishing needs the `ask-on-risk` chain decision.
+
+**L25 (2026-12-11, user):** New session. The maintainer's Google AI browser findings
+(`/var/tmp/tickbrew-gateway-v1/scout-findings-verify.md` holds the Gemini scout check, sources unverified) were
+checked against S12 and NautilusTrader 0.69 source. Valid: the "together" rung can flip a position where the venue
+does not enforce reduce-only (CME via IBKR, CQG, Rithmic, Tradovate; IBKR's TWS order has no reduce-only); the
+0.69 sandbox does enforce it (`matching_engine/mod.rs:3846-3870`, `use_reduce_only`). CME rejects stops through the
+last trade (iLink 2060/2061). cTrader stop losses are position attributes (`ProtoOAAmendPositionSLTPReq`,
+`TRADING_BAD_STOPS` 126), so its conversion is `ProtoOAClosePositionReq`. Contradicted: "no API replaces Stop to
+Market in one request" (TradeStation v3 replace can). Errors in the browser document: its campaign breakeven formula
+has the wrong sign (P_BE = avg_px_open − (realized_pnl − estimated closing commission)/(signed_qty × point_value);
+NautilusTrader's `realized_pnl` already subtracts paid commissions); its campaign rule "net 0 to non-zero" is
+netting-only. OCO/brackets do not exist in v1; the bracket feature must define conversion against siblings. User
+answer on S12 step 3: "Según capacidad del venue (Recomendado)". On the vision changes (branch
+`docs/vision-ai-native`, separate PR): "Tu recomendación de Dejarla para un PR aparte está bien, tengo solo estas
+observaciones: La terminal no es exclusiva para scalpers, pero debe ser amigable para ellos, al estilo de plataformas
+como Atas o Quantower. Todo lo que el usuario agregue, quite, y/o opere en los charts debe poder tener un registro
+claro para que un agente IA lo entienda con fluidez, igualmetne si es un agente quien los crea, modifica, y/o opere a
+petición explicita del usuario. Me parece la terminal comercial SaaS de LuxAlgo "Vela" ya opera en esta dirección
+para usarlos como modelo." Applied as `e7b0366` on that branch. S12 rewritten; T6 contract written by the
+orchestrator: `stop_in_market` per user, per account and per command; engine `conversion` line with routes
+`direct`, `together`, `cancel_first`; market order at `<order command_id>.m` with `converted_from`/`converted_to`;
+modify command state `converted`; CLI follows the market order. `agy usage`: Claude 100%, so T6 goes to
+`tools/agy/write.sh`.

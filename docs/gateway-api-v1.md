@@ -26,7 +26,8 @@ what the engine reported.
 `tickbrew serve --config <file>` (JSON) replaces v0's `--dev-users`:
 
 ```json
-{"users":[{"name":"alice","token":"dev-alice"}],
+{"users":[{"name":"alice","token":"dev-alice",
+           "settings":{"stop_in_market":"market","accounts":{"SIM-002":{"stop_in_market":"reject"}}}}],
  "accounts":[{"id":"SIM-001","owner":"alice","oms":"netting","currency":"USD","starting_balance":"1000000"}],
  "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
                  "start_price":"100.00","top_size":"10"}]}
@@ -34,6 +35,10 @@ what the engine reported.
 
 - `users`, account `id` and `owner` are validated as in v0 (non-empty, unique names, ids and tokens; known owners).
   Account and instrument fields follow `docs/protocol-v1.md` § Engine configuration.
+- `settings` is optional per user. `stop_in_market` (`"reject"` or `"market"`) is the user's global choice for a stop
+  or stop-limit submitted or modified with its trigger in the market; `settings.accounts.<id>.stop_in_market`
+  overrides it for one account, which must be a configured account. Unknown keys and values are a configuration
+  error. See § Stop moved or placed into the market.
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
@@ -102,7 +107,8 @@ forwarded, known not to have reached the engine).
 - watch → first `{"type":"snapshot","orders":[...]}`, then `{"type":"order_update","order":<order>}` on every
   change of an order or of one of its commands.
 - exec `{"op":"submit","command_id":"<uuid>","symbol":"SYN","side":"buy","order_type":"stop_limit","quantity":"10",
-  "price":"101.00","trigger_price":"100.75"}` → `202 {"order":<order>}`. Field rules per `order_type` are those of
+  "price":"101.00","trigger_price":"100.75","stop_in_market":"market"}` → `202 {"order":<order>}`. `stop_in_market`
+  is optional (§ Stop moved or placed into the market). Field rules per `order_type` are those of
   `docs/protocol-v1.md` § Value rules, checked against the configured instrument (`400` `invalid`; an unconfigured
   symbol is `400` `invalid`).
 
@@ -110,12 +116,31 @@ forwarded, known not to have reached the engine).
 - read → `{"order":<order>}`; `404` `not_found` for an order this account does not have.
 - exec `{"op":"cancel","command_id":"<uuid>"}` → `202 {"order":<order>,"command":<command>}`.
 - exec `{"op":"modify","command_id":"<uuid>","quantity":"5","price":"99.50"}` → `202 {"order":<order>,"command":<command>}`.
+  An optional `stop_in_market` applies to this modify only.
   At least one of `quantity`, `price`, `trigger_price`, each valid for the order's type (`400` `invalid`). A market
   order cannot be modified (`400` `invalid`).
 - Refused with `409` `conflict` and not forwarded: cancel or modify of an order in a terminal state (`filled`,
   `canceled`, `expired`, `denied`, `rejected`, `refused`); modify of an `unknown` order; a cancel while another cancel
   of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order is
   forwarded: cancelling never adds exposure.
+
+### Stop moved or placed into the market
+
+The choice that applies to a submit or modify is, in order: the request's optional `stop_in_market` field, the
+acting user's `settings.accounts.<id>.stop_in_market`, the user's `settings.stop_in_market`, then `"reject"`. The
+acting user is the authenticated caller, also when acting on another owner's account through a grant. The Gateway
+sends the resolved value to the engine, which converts the order as `docs/protocol-v1.md` § Stop moved or placed
+into the market describes. The Gateway never checks a trigger against quotes.
+
+- On `conversion` `started` (`direct`, `together`) or `market_submitted` (`cancel_first`) the Gateway creates the
+  market order at `/accounts/<id>/orders/<market_command_id>` in state `received`, with `converted_from` set to the
+  stopped order's `command_id`, and sets that order's `converted_to`. From then on the market order follows its own
+  engine events like any order, and it can be read, watched and cancelled at its path.
+- A converted submit leaves the stop order `rejected` (NautilusTrader's answer) with `converted_to` set.
+- A converted modify sets the modify command to `converted` (it may follow `rejected`, which NautilusTrader's
+  `modify_rejected` set first). The stop order then follows the engine's cancel: `canceled` for `together` and
+  `cancel_first`, or its fill if it filled first.
+- `aborted` leaves the modify command `converted` with `reason` from the engine and no `converted_to` on the order.
 
 ### Command ids
 
@@ -132,13 +157,16 @@ data about the other command, and is not forwarded.
  "venue_order_id":"SIM1-0-1","filled_quantity":"4","avg_px":"99.75",
  "fills":[{"price":"99.75","quantity":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
            "ts_event":1765000000250000000}],
- "reason":null,"unknown_reason":null,"late":false,
+ "reason":null,"unknown_reason":null,"late":false,"stop_in_market":"reject","reduce_only":false,
+ "converted_from":null,"converted_to":null,
  "commands":[<command>...],
  "history":[{"state":"forwarded","ts_gateway":1765000000000000000},
             {"state":"submitted","ts_event":1765000000100000000}]}
 ```
 
 - `quantity`, `price` and `trigger_price` are the current values: an `updated` event replaces them.
+- `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
+  `together` conversion; `converted_from` and `converted_to` link a stop order and the market order it became.
 - `fills` keeps every fill in order; `filled_quantity` and `avg_px` are NautilusTrader's values from the last event.
 
 `state` values:
@@ -173,7 +201,8 @@ data about the other command, and is not forwarded.
                          {"state":"applied","ts_event":1765000001020000000}]}
 ```
 
-`requested` holds a modify's `quantity`, `price` and `trigger_price` (absent ones `null`); `null` for a cancel.
+`requested` holds a modify's `quantity`, `price` and `trigger_price` (absent ones `null`) and its resolved
+`stop_in_market`; `null` for a cancel.
 
 | Command state | Source | Meaning |
 | --- | --- | --- |
@@ -183,6 +212,7 @@ data about the other command, and is not forwarded.
 | `applied` | engine `canceled` / `updated` with this `cause_command_id` | Authoritative: the order was canceled or updated. |
 | `rejected` | engine `cancel_rejected` / `modify_rejected` | Authoritative refusal; `reason` has NautilusTrader's text. |
 | `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message. |
+| `converted` | engine `conversion` with this `cause_command_id` | The modify moved the trigger into the market and, per `stop_in_market`, the engine began converting the order to market; the order's `converted_to` names the market order, or `reason` says why the conversion was `aborted`. Terminal. |
 | `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received` or `pending`; the command had no effect the Gateway can observe. |
 | `unknown` | Gateway | `unknown_reason` is `deadline_expired` (no `pending`, `applied`, `rejected` or `refused` within 3 s of `forwarded`) or `engine_link_lost`. |
 
@@ -232,7 +262,10 @@ data about the other command, and is not forwarded.
   A `submit`, `cancel` or `modify` without `command_id` gets a generated UUID v4. A submit is followed (by reading
   the order) until the order leaves `forwarded`/`received`; the final `{"order":...}` is printed. A cancel or
   modify is followed until its command leaves `forwarded`/`received`/`pending`; the final
-  `{"order":...,"command":...}` is printed.
+  `{"order":...,"command":...}` is printed. When the submit's order or the modify's command ends converted (the order
+  has `converted_to`), the CLI follows the market order instead until it leaves `forwarded`/`received` and prints
+  `{"order":<stop order>,"market_order":<market order>}` (plus `"command"` for a modify); the exit code is that of
+  the market order. A modify whose conversion was `aborted` exits `6`.
 - `<path>` may start with or without `/`.
 - Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
 - Token: `TICKBREW_TOKEN` or `--token-file <path>` (one trailing newline trimmed). A token is never accepted as an

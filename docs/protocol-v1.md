@@ -119,7 +119,8 @@ One per NautilusTrader order event, in emission order for that order.
 - `status` is NautilusTrader's order status after the event (`submitted`, `accepted`, `denied`, `rejected`,
   `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`). It is the
   authoritative order state; the Gateway copies it and computes no transitions.
-- `command_id` is always the order's `submit_order` command.
+- `command_id` is always the order's `submit_order` command, or the `market_command_id` of a conversion for the
+  market order it created.
 - NautilusTrader's risk-engine denials of a cancel or modify (`CancelDenied`, `ModifyDenied`) are sent as
   `cancel_rejected` and `modify_rejected` with NautilusTrader's reason; the wire has no separate `*_denied` events.
 - The NautilusTrader 0.69 sandbox answers a cancel with `canceled` and a modify with `updated` directly, without
@@ -150,9 +151,58 @@ The engine keeps NautilusTrader 0.69's sandbox defaults (`L1_MBP` book, no fill 
   configuration"`. It is not an `error`: neither the Gateway nor the engine checks a trigger against the market,
   because only NautilusTrader knows the book at that instant.
 - A modify that moves a trigger into the market is answered `modify_rejected`; the order keeps working unchanged.
+- What happens next depends on the command's `stop_in_market` (§ Stop moved or placed into the market).
 - On the L1 book a market or stop-market quantity larger than the top size fills the top size, then the remainder at
   one tick of slippage (two fills, ending `filled`). A marketable limit larger than the top size fills the top size
   and stays `partially_filled`; the next quote offers its full size again.
+
+#### Stop moved or placed into the market
+
+`submit_order` and `modify_order` carry `stop_in_market`: `"reject"` or `"market"`, resolved by the Gateway from the
+user's settings. With `"reject"` the engine forwards NautilusTrader's answer and does nothing else (the behavior
+above). With `"market"`, a stop or stop-limit that NautilusTrader refuses **because its trigger is in the market**
+becomes a market order:
+
+- **Detection.** Only NautilusTrader's own answer: a `rejected` of a `stop`/`stop_limit` submit, or a
+  `modify_rejected`, whose reason is NautilusTrader 0.69's text for a trigger in the market. The engine forwards that
+  event unchanged first. Any other rejection is not converted. The sandbox book lives in the engine's process, so
+  this detection is exact; a pre-check against the last quote belongs to remote connectors.
+- **Market order.** A NautilusTrader market order on the same account, symbol and side. Its `order_command_id` is the
+  stopped order's `order_command_id` followed by `.m` (`"0b9c....m"`); its `order_event`s carry that `command_id`.
+  At most one conversion per order.
+- **Route** (`route` below):
+  - `direct`: a converted submit. No stop exists; the market order is for the submit's `quantity`.
+  - `together`: a converted modify that is a pure exit: the account is `netting`, the stop's side is opposite to the
+    open position, the stop's `leaves_qty` is at most the position's quantity, and the venue enforces reduce-only
+    (the 0.69 sandbox does: `use_reduce_only`). The engine submits a **reduce-only** market order for `leaves_qty`,
+    then cancels the stop, without waiting between them. If the stop fills first, the venue caps the reduce-only
+    order at what is left of the position, so the position never flips.
+  - `cancel_first`: any other converted modify (an entry stop, a stop larger than the position, a `hedging` account,
+    or a venue without reduce-only). The engine cancels the stop and waits for its terminal event. On `canceled` it
+    submits a market order (not reduce-only) for the `leaves_qty` of that event. On any other terminal event (for
+    example the stop filled), or on `cancel_rejected`, it submits nothing and reports `aborted`.
+- The engine's own cancel produces the stop's `pending_cancel`/`canceled`/`cancel_rejected` events with
+  `cause_command_id` `null`. Nothing is resent; a market order that is denied or rejected stays so.
+
+### `conversion`
+
+One per conversion step, after the event that caused it:
+
+```json
+{"v":1,"type":"conversion","stage":"started","account":"SIM-001","order_command_id":"0b9c...",
+ "cause_command_id":"5a2d...","market_command_id":"0b9c....m","route":"together","quantity":"4",
+ "reduce_only":true,"reason":null}
+```
+
+- `stage` `started`: the conversion begins. For `direct` and `together` the market order is submitted with it, so
+  this line comes before the market order's first `order_event`. For `cancel_first`, `quantity` and `reduce_only` are
+  `null` and only the cancel is sent.
+- `stage` `market_submitted`: `cancel_first` only; the stop was canceled and the market order for `quantity` is
+  submitted. Comes before its first `order_event`.
+- `stage` `aborted`: `cancel_first` only; no market order was sent. `reason` says why (`stop_filled`,
+  `cancel_rejected` with NautilusTrader's text, or the stop's terminal status).
+- `cause_command_id` is the converted command: the `submit_order` (equal to `order_command_id`) or the
+  `modify_order`.
 
 ### `position_event`
 
@@ -197,8 +247,11 @@ cancel or modify while one of the same kind is in flight), `busy` (second connec
 
 ```json
 {"v":1,"type":"submit_order","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
- "side":"buy","order_type":"stop_limit","quantity":"10","price":"101.00","trigger_price":"100.75"}
+ "side":"buy","order_type":"stop_limit","quantity":"10","price":"101.00","trigger_price":"100.75",
+ "stop_in_market":"reject"}
 ```
+
+`stop_in_market` is required (`"reject"` or `"market"`) and only acts on `stop` and `stop_limit` orders.
 
 ### `cancel_order`
 
@@ -210,8 +263,10 @@ cancel or modify while one of the same kind is in flight), `busy` (second connec
 
 ```json
 {"v":1,"type":"modify_order","command_id":"5a2d...","account":"SIM-001","order_command_id":"0b9c...",
- "quantity":"5","price":"99.50","trigger_price":null}
+ "quantity":"5","price":"99.50","trigger_price":null,"stop_in_market":"market"}
 ```
+
+`stop_in_market` is required, as in `submit_order`.
 
 At least one of `quantity`, `price`, `trigger_price` is present, each valid for the order's type.
 
