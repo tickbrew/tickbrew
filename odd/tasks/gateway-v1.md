@@ -95,7 +95,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
-| T6 | S12 | agy write.sh (Claude quota back; L25) | in progress | contract in docs (L25) |
+| T6 | S12 | tickbrew-writer (agy exit 4, then agy 5-hour limit mid-fix; L26-L28) | done (2 minor follow-ups, L28) | `f65be41`, `e408a4d`; docs `603facd`, `f64c291` |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -389,3 +389,18 @@ order, and does not end the wait when the stop becomes `unknown`; (6) invalid `s
 `malformed`, unlike `side` and `order_type`. Accepted deviations: `reason` cleared on `converted`, `canceled` may
 precede the market order's events on `together`, `Registry` owns client order ids. Contract updated for (1), (2),
 (5), (6) and the CLI 1 s wait. One fix batch launched.
+
+**L28 (2026-12-11):** T6 fix batch: agy started it and hit its 5-hour Claude limit mid-run (0% until 20:44Z) with a
+partial diff (Gateway, CLI, proto); tickbrew-writer reviewed it (fixed a `take(0)` that disabled the market order
+deadline) and implemented item 1 in the engine (`OrderRecord.converting`; no conversion with a client cancel in
+flight; `invalid_state` while converting; the engine's own cancel events never consume the client's cancel).
+Committed as `e408a4d` (9 files, +578/-34, inside the surfaces). `cargo test --workspace` 0 failures; RED observed
+by mutation for the 4 engine unit tests only (the other tests were written by agy). Neon pass 2
+(`/var/tmp/tickbrew-gateway-v1/neon-t6-r2.md`): all six findings FIXED, NO BLOCKERS; two minor defects introduced
+by the fix, left as follow-ups (correction bound reached): (F1) `settle` and the `converting` transition take the
+registry lock separately, so a pipelined second `modify_order` can slip in between and reach NautilusTrader during
+the conversion (`node.rs:466-474`; fix: check `converting` in `node::modify`/`node::cancel` or do both under one
+lock); (F2) a non-terminal `cancel_rejected` of the engine's own cancel leaves `converting` set, so the live stop
+refuses every client cancel and modify until it closes (latent: the 0.69 sandbox only rejects cancels of closed
+orders); fix together with the contract text "until the stop is terminal or the conversion is `aborted`". T6 done.
+Next: feature-wide independent verifier, then the PR chain decision (branch well over 400 lines).
