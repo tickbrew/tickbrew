@@ -217,3 +217,15 @@ cached order falls back to a status from the event kind (a partial fill could be
 `flush_triggered` runs before the quote of the same step is processed and scans every order on every tick; (4)
 scripted e2e and protocol tests depend on startup finishing within the pre-event hold. Finding 2 confirmed at
 `crates/tickbrew-engine/src/node.rs:358-389`. One fix batch launched on tickbrew-writer.
+
+**L14 (2026-12-10, user):** "aparentemente QuantTower si aplica en sus internals metodologías para hacer override de
+estos rechazos del exchange o broker como CQG o cTrader, y se comporta tal cual al mover los stops mas allá de mercado
+ejecutandolos si en sus settings están apagados los warning messages. Puedes indagar si es que está abierto al público
+como lo hace. Esto te lo digo porque lo he probado." Gemini scout (`/var/tmp/tickbrew-gateway-v1/scout-quantower-stops.md`):
+the drag-past-market mechanism is not public (closed-source UI; no ConvertToMarket in the public API
+`TradingPlatform.BusinessLayer`). Public facts: a "Change to Market" action on working orders; confirmations in
+General Settings → Confirmations (`Confirm order/position modification`, etc.); platform-side "Local SL/TP" orders,
+held on the user's machine and sent when price conditions are met, deleted when the platform closes or the connection
+is lost (spot-checked in `github.com/quantower/quantowerkb`,
+`trading-panels/order-entry/order-placing-strategies/local-sl-tp.md`). Consequence for T6: the ladder stands; a
+TickBrew-held ("local") stop is a possible further rung, with the same weakness Quantower documents.
