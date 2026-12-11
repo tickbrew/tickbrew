@@ -24,7 +24,9 @@ pub enum ErrorCode {
     UnknownType,
     UnknownAccount,
     UnknownSymbol,
+    UnknownOrder,
     InvalidValue,
+    InvalidState,
     Busy,
 }
 
@@ -39,6 +41,11 @@ pub enum OrderEventKind {
     Filled,
     Denied,
     Rejected,
+    PendingUpdate,
+    PendingCancel,
+    Updated,
+    ModifyRejected,
+    CancelRejected,
     Canceled,
     Expired,
 }
@@ -172,6 +179,9 @@ pub enum EngineMessage {
         event: OrderEventKind,
         status: OrderStatus,
         command_id: String,
+        /// The cancel or modify command this event answers; `null` for every other event.
+        #[serde(default)]
+        cause_command_id: Option<String>,
         account: String,
         symbol: String,
         client_order_id: String,
@@ -191,6 +201,13 @@ pub enum EngineMessage {
         leaves_qty: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         avg_px: Option<String>,
+        /// The order's new values; only on `updated`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quantity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_price: Option<String>,
         #[serde(default)]
         reason: Option<String>,
         ts_event: u64,
@@ -222,6 +239,24 @@ pub enum GatewayMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         price: Option<String>,
         /// Present exactly for `stop` and `stop_limit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger_price: Option<String>,
+    },
+    CancelOrder {
+        command_id: String,
+        account: String,
+        /// The `command_id` of the `submit_order` that created the order.
+        order_command_id: String,
+    },
+    /// At least one of `quantity`, `price` and `trigger_price` is present.
+    ModifyOrder {
+        command_id: String,
+        account: String,
+        order_command_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quantity: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        price: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger_price: Option<String>,
     },
@@ -380,7 +415,10 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             });
         }
     };
-    if !matches!(ty.as_str(), "submit_order" | "ping") {
+    if !matches!(
+        ty.as_str(),
+        "submit_order" | "cancel_order" | "modify_order" | "ping"
+    ) {
         return Err(DecodeError {
             command_id,
             ..DecodeError::new(
@@ -394,12 +432,17 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             command_id: command_id.clone(),
             ..DecodeError::new(ErrorCode::Malformed, format!("invalid {ty}: {e}"))
         })?;
-    if let GatewayMessage::SubmitOrder { .. } = &msg {
-        validate_submit(&msg).map_err(|message| DecodeError {
-            command_id,
-            ..DecodeError::new(ErrorCode::InvalidValue, message)
-        })?;
-    }
+    let valid = match &msg {
+        GatewayMessage::SubmitOrder { .. } => validate_submit(&msg),
+        GatewayMessage::CancelOrder { .. } | GatewayMessage::ModifyOrder { .. } => {
+            validate_cancel_or_modify(&msg)
+        }
+        GatewayMessage::Ping { .. } => Ok(()),
+    };
+    valid.map_err(|message| DecodeError {
+        command_id,
+        ..DecodeError::new(ErrorCode::InvalidValue, message)
+    })?;
     Ok(msg)
 }
 
@@ -451,6 +494,56 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
     Ok(())
 }
 
+/// Value rules for `cancel_order` and `modify_order`: UUID command and order ids; a modify carries at least one
+/// of `quantity`, `price` and `trigger_price`, each a positive decimal string.
+fn validate_cancel_or_modify(msg: &GatewayMessage) -> Result<(), String> {
+    let (command_id, order_command_id, fields) = match msg {
+        GatewayMessage::CancelOrder {
+            command_id,
+            order_command_id,
+            ..
+        } => (command_id, order_command_id, None),
+        GatewayMessage::ModifyOrder {
+            command_id,
+            order_command_id,
+            quantity,
+            price,
+            trigger_price,
+            ..
+        } => (
+            command_id,
+            order_command_id,
+            Some([
+                ("quantity", quantity),
+                ("price", price),
+                ("trigger_price", trigger_price),
+            ]),
+        ),
+        _ => return Ok(()),
+    };
+    for (name, id) in [
+        ("command_id", command_id),
+        ("order_command_id", order_command_id),
+    ] {
+        if !is_uuid(id) {
+            return Err(format!("{name} {id:?} is not a UUID"));
+        }
+    }
+    if let Some(fields) = fields {
+        if fields.iter().all(|(_, v)| v.is_none()) {
+            return Err("a modify needs at least one of quantity, price and trigger_price".into());
+        }
+        for (name, value) in fields {
+            if let Some(value) = value
+                && !is_positive_decimal(value)
+            {
+                return Err(format!("{name} {value:?} is not a positive decimal string"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `true` for strings like `1`, `0.25`, `100.25` that are strictly greater than zero, with at most
 /// [`config::MAX_SCALE`] decimals and 30 digits (see [`config::Dec::parse`]).
 pub fn is_positive_decimal(s: &str) -> bool {
@@ -486,6 +579,31 @@ mod tests {
         }
     }
 
+    const ORDER: &str = "1f2e3d4c-5b6a-4c7d-8e9f-0a1b2c3d4e5f";
+
+    fn cancel() -> GatewayMessage {
+        GatewayMessage::CancelOrder {
+            command_id: ID.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+        }
+    }
+
+    fn modify(
+        quantity: Option<&str>,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> GatewayMessage {
+        GatewayMessage::ModifyOrder {
+            command_id: ID.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+            quantity: quantity.map(Into::into),
+            price: price.map(Into::into),
+            trigger_price: trigger_price.map(Into::into),
+        }
+    }
+
     fn typed(order_type: &str, price: Option<&str>, trigger: Option<&str>) -> String {
         let msg = GatewayMessage::SubmitOrder {
             command_id: ID.into(),
@@ -502,7 +620,12 @@ mod tests {
 
     #[test]
     fn gateway_round_trip_carries_v_and_type_first() {
-        for msg in [submit(), GatewayMessage::Ping { nonce: 7 }] {
+        for msg in [
+            submit(),
+            cancel(),
+            modify(Some("5"), Some("99.50"), None),
+            GatewayMessage::Ping { nonce: 7 },
+        ] {
             let line = encode_gateway(&msg).unwrap();
             assert!(line.starts_with("{\"v\":1,\"type\":\""), "{line}");
             assert!(!line.contains('\n'));
@@ -555,6 +678,7 @@ mod tests {
                 event: OrderEventKind::Filled,
                 status: OrderStatus::Filled,
                 command_id: ID.into(),
+                cause_command_id: None,
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 client_order_id: "O-1".into(),
@@ -566,6 +690,9 @@ mod tests {
                 filled_qty: Some("1".into()),
                 leaves_qty: Some("0".into()),
                 avg_px: Some("99.75".into()),
+                quantity: None,
+                price: None,
+                trigger_price: None,
                 reason: None,
                 ts_event: 1_765_000_000_250_000_000,
                 ts_init: 1_765_000_000_250_000_000,
@@ -574,6 +701,7 @@ mod tests {
                 event: OrderEventKind::Denied,
                 status: OrderStatus::Denied,
                 command_id: ID.into(),
+                cause_command_id: None,
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 client_order_id: "O-2".into(),
@@ -585,6 +713,9 @@ mod tests {
                 filled_qty: None,
                 leaves_qty: None,
                 avg_px: None,
+                quantity: None,
+                price: None,
+                trigger_price: None,
                 reason: Some("some reason".into()),
                 ts_event: 1,
                 ts_init: 2,
@@ -613,6 +744,7 @@ mod tests {
             event: OrderEventKind::Accepted,
             status: OrderStatus::Accepted,
             command_id: ID.into(),
+            cause_command_id: None,
             account: "SIM-001".into(),
             symbol: "SYN".into(),
             client_order_id: "O-1".into(),
@@ -624,6 +756,9 @@ mod tests {
             filled_qty: None,
             leaves_qty: None,
             avg_px: None,
+            quantity: None,
+            price: None,
+            trigger_price: None,
             reason: None,
             ts_event: 5,
             ts_init: 6,
@@ -685,7 +820,7 @@ mod tests {
     #[test]
     fn unknown_type_keeps_the_command_id() {
         let err = decode_gateway(&format!(
-            r#"{{"v":1,"type":"cancel_order","command_id":"{ID}"}}"#
+            r#"{{"v":1,"type":"close_position","command_id":"{ID}"}}"#
         ))
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownType);
@@ -896,5 +1031,85 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cancel_and_modify_follow_their_value_rules() {
+        // Absent fields are not serialized; null counts as absent.
+        let line = encode_gateway(&modify(None, Some("99.50"), None)).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["type"], "modify_order");
+        assert!(v.get("quantity").is_none() && v.get("trigger_price").is_none());
+        let with_nulls = line.replace(
+            "\"price\":\"99.50\"",
+            "\"price\":\"99.50\",\"quantity\":null,\"trigger_price\":null",
+        );
+        assert_eq!(
+            decode_gateway(&with_nulls).unwrap(),
+            modify(None, Some("99.50"), None)
+        );
+        for bad in [
+            encode_gateway(&modify(None, None, None)).unwrap(),
+            encode_gateway(&modify(Some("0"), None, None)).unwrap(),
+            encode_gateway(&modify(None, Some("abc"), None)).unwrap(),
+            encode_gateway(&modify(None, None, Some("-1"))).unwrap(),
+            encode_gateway(&cancel()).unwrap().replace(ID, "not-a-uuid"),
+            encode_gateway(&cancel()).unwrap().replace(ORDER, "nope"),
+            encode_gateway(&modify(Some("1"), None, None))
+                .unwrap()
+                .replace(ORDER, "nope"),
+        ] {
+            let err = decode_gateway(&bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidValue, "{bad}");
+        }
+        // The `command_id` survives a refusal.
+        let err = decode_gateway(&encode_gateway(&modify(None, None, None)).unwrap()).unwrap_err();
+        assert_eq!(err.command_id.as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn the_new_order_events_and_error_codes_are_wire_names() {
+        let line = r#"{"v":1,"type":"order_event","event":"updated","status":"accepted","command_id":"c","cause_command_id":"m","account":"A","symbol":"S","client_order_id":"O","quantity":"5","price":"99.50","reason":null,"ts_event":1,"ts_init":2}"#;
+        let EngineMessage::OrderEvent {
+            event,
+            cause_command_id,
+            quantity,
+            price,
+            trigger_price,
+            ..
+        } = decode_engine(line).unwrap()
+        else {
+            panic!("not an order event");
+        };
+        assert_eq!(
+            (
+                event,
+                cause_command_id.as_deref(),
+                quantity.as_deref(),
+                price.as_deref(),
+                trigger_price
+            ),
+            (
+                OrderEventKind::Updated,
+                Some("m"),
+                Some("5"),
+                Some("99.50"),
+                None
+            )
+        );
+        for (kind, name) in [
+            (OrderEventKind::PendingUpdate, "pending_update"),
+            (OrderEventKind::PendingCancel, "pending_cancel"),
+            (OrderEventKind::ModifyRejected, "modify_rejected"),
+            (OrderEventKind::CancelRejected, "cancel_rejected"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        }
+        for (code, name) in [
+            (ErrorCode::UnknownOrder, "unknown_order"),
+            (ErrorCode::InvalidState, "invalid_state"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), name);
+        }
     }
 }

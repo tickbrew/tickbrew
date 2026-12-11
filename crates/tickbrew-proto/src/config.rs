@@ -230,6 +230,55 @@ impl InstrumentConfig {
         Ok(())
     }
 
+    /// Checks the fields of a modify against the order's type and this instrument's grid: at least one field,
+    /// `price` only where the type takes one, `trigger_price` likewise, and every value on the grid. A market
+    /// order cannot be modified at all.
+    pub fn check_modify(
+        &self,
+        order_type: crate::OrderType,
+        quantity: Option<&str>,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        if order_type == crate::OrderType::Market {
+            return Err("a market order cannot be modified".into());
+        }
+        if quantity.is_none() && price.is_none() && trigger_price.is_none() {
+            return Err("a modify needs at least one of quantity, price and trigger_price".into());
+        }
+        for (name, takes, value) in [
+            ("price", order_type.takes_price(), price),
+            (
+                "trigger_price",
+                order_type.takes_trigger_price(),
+                trigger_price,
+            ),
+        ] {
+            if value.is_some() && !takes {
+                return Err(format!("{} orders take no {name}", order_type.as_str()));
+            }
+        }
+        if let Some(quantity) = quantity
+            && !self.quantity_ok(quantity)
+        {
+            return Err(format!(
+                "quantity {quantity} is not a positive multiple of size_increment {}",
+                self.size_increment
+            ));
+        }
+        for (name, value) in [("price", price), ("trigger_price", trigger_price)] {
+            if let Some(value) = value
+                && !self.price_ok(value)
+            {
+                return Err(format!(
+                    "{name} {value} is not a positive multiple of tick_size {}",
+                    self.tick_size
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The `hello` description of this instrument.
     pub fn info(&self) -> InstrumentInfo {
         InstrumentInfo {

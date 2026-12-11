@@ -31,11 +31,16 @@ struct Engine {
 
 impl Engine {
     fn spawn_in(dir: tempfile::TempDir, extra: &[&str]) -> Self {
+        Self::spawn_env(dir, extra, &[])
+    }
+
+    fn spawn_env(dir: tempfile::TempDir, extra: &[&str], env: &[(&str, &str)]) -> Self {
         let socket = dir.path().join("engine.sock");
         let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
             .arg("--socket")
             .arg(&socket)
             .args(extra)
+            .envs(env.iter().copied())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -143,6 +148,37 @@ impl Client {
                 if done(&all) {
                     break;
                 }
+            }
+        }
+        all
+    }
+
+    /// For an order that must rest before a scripted price event: reads until the order is accepted (or
+    /// refused), fails fast with a clear message if it was not accepted or the event already passed (a slow
+    /// start, not a defect), then keeps reading until `done`. `bid` is the price the script holds before the event.
+    fn read_resting_then(
+        &mut self,
+        bid: &str,
+        timeout: Duration,
+        mut done: impl FnMut(&[EngineMessage]) -> bool,
+    ) -> Vec<EngineMessage> {
+        let deadline = Instant::now() + timeout;
+        let mut all = self.read_until(timeout, |m| {
+            kinds(m).iter().any(|k| {
+                matches!(
+                    k,
+                    OrderEventKind::Accepted | OrderEventKind::Rejected | OrderEventKind::Denied
+                )
+            })
+        });
+        assert!(
+            kinds(&all).contains(&OrderEventKind::Accepted),
+            "the order was never accepted (rejected, denied, or no event in time): {all:?}"
+        );
+        assert_rested_before_the_price_event(&all, bid);
+        while !done(&all) && Instant::now() < deadline {
+            if let Some(m) = self.next(Duration::from_millis(500)) {
+                all.push(m);
             }
         }
         all
@@ -264,6 +300,10 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             filled_qty,
             leaves_qty,
             avg_px,
+            cause_command_id,
+            quantity,
+            price,
+            trigger_price,
             reason,
             ts_event,
             ts_init,
@@ -272,6 +312,13 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             unreachable!()
         };
         assert_eq!(command_id, ID1);
+        assert!(
+            cause_command_id.is_none()
+                && quantity.is_none()
+                && price.is_none()
+                && trigger_price.is_none(),
+            "a plain submit flow has no command cause and no updated values"
+        );
         assert_eq!(
             (account.as_str(), symbol.as_str(), coid),
             ("SIM-001", "SYN", client_order_id)
@@ -1636,7 +1683,7 @@ fn a_market_order_fills_at_the_top_of_book_without_resting() {
     assert!(position_id.is_some());
 }
 
-/// Quotes sit at ask 100.25 for 30 steps, then the ask rises to 100.75 and stays there.
+/// Quotes sit at ask 100.25 for 60 steps, then the ask rises to 100.75 and stays there.
 fn rising_script() -> String {
     script_text(&[("100.00", 60), ("100.50", 2000)])
 }
@@ -1648,10 +1695,9 @@ fn a_stop_market_order_rests_until_triggered_then_fills_as_a_market_order() {
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     c.send(&typed(ID1, "buy", "2", "stop", None, Some("100.75")));
-    let msgs = c.read_until(Duration::from_secs(30), |m| {
+    let msgs = c.read_resting_then("100.00", Duration::from_secs(30), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
-    assert_rested_before_the_price_event(&msgs, "100.00");
     // NautilusTrader emits no `triggered` for a stop-market order: accepted goes straight to the fill.
     assert_eq!(
         statuses(&msgs),
@@ -1710,10 +1756,9 @@ fn a_stop_limit_order_triggers_then_fills_when_its_limit_allows() {
         Some("101.00"),
         Some("100.75"),
     ));
-    let msgs = c.read_until(Duration::from_secs(30), |m| {
+    let msgs = c.read_resting_then("100.00", Duration::from_secs(30), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
-    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1742,13 +1787,10 @@ fn a_triggered_stop_limit_order_keeps_working_when_its_limit_does_not_cross() {
         Some("100.25"),
         Some("100.75"),
     ));
-    let msgs = read_settled(
-        &mut c,
-        Duration::from_secs(30),
-        |m| kinds(m).contains(&OrderEventKind::Triggered),
-        Duration::from_secs(2),
-    );
-    assert_rested_before_the_price_event(&msgs, "100.00");
+    let mut msgs = c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Triggered)
+    });
+    msgs.extend(c.read_until(Duration::from_secs(2), |_| false));
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1842,10 +1884,9 @@ fn a_fill_larger_than_the_top_of_book_is_partial_and_the_order_keeps_working() {
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
-    let msgs = c.read_until(Duration::from_secs(60), |m| {
+    let msgs = c.read_resting_then("100.00", Duration::from_secs(60), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
-    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1970,13 +2011,10 @@ fn a_partial_fill_alone_is_not_terminal_and_nothing_else_follows() {
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
-    let msgs = read_settled(
-        &mut c,
-        Duration::from_secs(60),
-        |m| kinds(m).contains(&OrderEventKind::PartiallyFilled),
-        Duration::from_secs(2),
-    );
-    assert_rested_before_the_price_event(&msgs, "100.00");
+    let mut msgs = c.read_resting_then("100.00", Duration::from_secs(60), |m| {
+        kinds(m).contains(&OrderEventKind::PartiallyFilled)
+    });
+    msgs.extend(c.read_until(Duration::from_secs(2), |_| false));
     assert_eq!(
         statuses(&msgs).last(),
         Some(&(
@@ -2158,13 +2196,10 @@ fn every_event_carries_the_orders_values_as_of_that_event() {
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
     c.send(&typed_for_fractional());
-    let msgs = read_settled(
-        &mut c,
-        Duration::from_secs(30),
-        |m| kinds(m).contains(&OrderEventKind::Triggered),
-        Duration::from_secs(1),
-    );
-    assert_rested_before_the_price_event(&msgs, "100.00");
+    let mut msgs = c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Triggered)
+    });
+    msgs.extend(c.read_until(Duration::from_secs(1), |_| false));
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -2249,4 +2284,844 @@ fn typed_for_fractional() -> GatewayMessage {
         price,
         trigger_price,
     }
+}
+
+// ---- engine failures end the process (gateway-v1 T3, step 0a) ----------------------------------
+
+/// Starts an engine with a debug-build-only fault (`TICKBREW_ENGINE_FAULT`, compiled out of release builds), lets
+/// a client connect, sends one order and returns the engine and the client.
+fn faulty_engine_after_one_order(fault: &str) -> (Engine, Client) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.txt");
+    std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+    let engine = Engine::spawn_env(
+        dir,
+        &["--script", script_arg.as_str(), "--interval-ms", "100"],
+        &[("TICKBREW_ENGINE_FAULT", fault)],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.75"));
+    (engine, c)
+}
+
+#[cfg(debug_assertions)]
+fn assert_engine_ended_with_failure(mut engine: Engine, mut c: Client) {
+    let code = engine.wait_exit(Duration::from_secs(20));
+    assert!(
+        matches!(code, Some(code) if code != 0),
+        "a failed driver or an order-event invariant must end the engine with a nonzero status, got {code:?}"
+    );
+    // The socket closed: whatever was queued is drained and then the stream ends.
+    let _ = c.read_until(Duration::from_secs(5), |_| false);
+    assert!(
+        c.next(Duration::from_millis(500)).is_none(),
+        "the connection must be closed"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_driver_panic_ends_the_engine_with_a_nonzero_status() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (engine, c) = faulty_engine_after_one_order("driver-panic");
+    assert_engine_ended_with_failure(engine, c);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn an_order_event_invariant_failure_ends_the_engine_with_a_nonzero_status() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (engine, c) = faulty_engine_after_one_order("order-invariant");
+    assert_engine_ended_with_failure(engine, c);
+}
+
+/// Release builds compile the fault hook out: the variable is ignored and the engine keeps running.
+#[cfg(not(debug_assertions))]
+#[test]
+fn the_fault_variable_is_ignored_in_release_builds() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut engine, mut c) = faulty_engine_after_one_order("driver-panic");
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(kinds(&msgs).contains(&OrderEventKind::Accepted), "{msgs:?}");
+    assert_eq!(engine.wait_exit(Duration::from_secs(2)), None);
+}
+
+#[test]
+fn without_a_fault_the_same_order_leaves_the_engine_running() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.txt");
+    std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+    let mut engine = Engine::spawn_in(
+        dir,
+        &["--script", script_arg.as_str(), "--interval-ms", "100"],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&submit(ID1, "SIM-001", "buy", "1", "99.75"));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(kinds(&msgs).contains(&OrderEventKind::Accepted), "{msgs:?}");
+    assert_eq!(engine.wait_exit(Duration::from_secs(2)), None);
+}
+
+// ---- cancel and modify (gateway-v1 T3: S6, S7) ---------------------------------------------------
+
+const ID4: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04";
+const ID5: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b05";
+
+fn cancel_msg(command_id: &str, order_command_id: &str) -> GatewayMessage {
+    GatewayMessage::CancelOrder {
+        command_id: command_id.into(),
+        account: "SIM-001".into(),
+        order_command_id: order_command_id.into(),
+    }
+}
+
+fn modify_msg(
+    command_id: &str,
+    order_command_id: &str,
+    quantity: Option<&str>,
+    price: Option<&str>,
+    trigger_price: Option<&str>,
+) -> GatewayMessage {
+    GatewayMessage::ModifyOrder {
+        command_id: command_id.into(),
+        account: "SIM-001".into(),
+        order_command_id: order_command_id.into(),
+        quantity: quantity.map(Into::into),
+        price: price.map(Into::into),
+        trigger_price: trigger_price.map(Into::into),
+    }
+}
+
+/// A resting buy limit of 10 at 99.75 (the script holds 100.00 for a long time), a client that saw it accepted,
+/// and the order's `client_order_id`.
+fn resting_limit() -> (Engine, Client, String) {
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    let msgs = c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    let client_order_id = received_for(&msgs, ID1).expect("the submit was received").0;
+    (engine, c, client_order_id)
+}
+
+/// `(client_order_id, duplicate)` of the `command_received` that answers `command_id`.
+fn received_for(msgs: &[EngineMessage], command_id: &str) -> Option<(String, bool)> {
+    msgs.iter().find_map(|m| match m {
+        EngineMessage::CommandReceived {
+            command_id: id,
+            client_order_id,
+            duplicate,
+        } if id.eq_ignore_ascii_case(command_id) => Some((client_order_id.clone(), *duplicate)),
+        _ => None,
+    })
+}
+
+/// `(code, message)` of every `error` that answers `command_id`.
+fn errors_for(msgs: &[EngineMessage], command_id: &str) -> Vec<(ErrorCode, String)> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::Error {
+                command_id: Some(id),
+                code,
+                message,
+            } if id.eq_ignore_ascii_case(command_id) => Some((*code, message.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first order event of `kind`.
+fn first_event(msgs: &[EngineMessage], kind: OrderEventKind) -> &EngineMessage {
+    order_events(msgs)
+        .into_iter()
+        .find(|m| matches!(m, EngineMessage::OrderEvent { event, .. } if *event == kind))
+        .unwrap_or_else(|| panic!("no {kind:?} event in {msgs:?}"))
+}
+
+/// The cause, status and reason of an order event.
+fn cause_status_reason(m: &EngineMessage) -> (Option<&str>, OrderStatus, Option<&str>) {
+    let EngineMessage::OrderEvent {
+        cause_command_id,
+        status,
+        reason,
+        ..
+    } = m
+    else {
+        panic!("not an order event: {m:?}");
+    };
+    (cause_command_id.as_deref(), *status, reason.as_deref())
+}
+
+/// Nothing but quotes arrives for a while.
+fn assert_quiet(c: &mut Client, window: Duration) {
+    let msgs = c.read_until(window, |_| false);
+    let rest: Vec<_> = msgs
+        .iter()
+        .filter(|m| !matches!(m, EngineMessage::Quote { .. }))
+        .collect();
+    assert!(rest.is_empty(), "unexpected messages: {rest:?}");
+}
+
+#[test]
+fn cancel_of_a_resting_limit_is_received_then_canceled_with_its_cause() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    c.send(&cancel_msg(ID2, ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert_eq!(received_for(&msgs, ID2), Some((order, false)));
+    // The 0.69 sandbox goes straight to `canceled`: it emits no `pending_cancel`.
+    assert_eq!(
+        statuses(&msgs),
+        vec![(OrderEventKind::Canceled, OrderStatus::Canceled)],
+        "{msgs:?}"
+    );
+    let canceled = first_event(&msgs, OrderEventKind::Canceled);
+    assert_eq!(
+        cause_status_reason(canceled),
+        (Some(ID2), OrderStatus::Canceled, None)
+    );
+    let EngineMessage::OrderEvent {
+        command_id,
+        filled_qty,
+        venue_order_id,
+        ..
+    } = canceled
+    else {
+        unreachable!()
+    };
+    assert_eq!(command_id, ID1, "events carry the order's submit command");
+    assert_eq!(filled_qty.as_deref(), Some("0"));
+    assert_eq!(venue_order_id.as_deref(), Some("SIM1-0-1"));
+    let received_at = msgs
+        .iter()
+        .position(|m| matches!(m, EngineMessage::CommandReceived { .. }))
+        .unwrap();
+    let canceled_at = msgs
+        .iter()
+        .position(|m| matches!(m, EngineMessage::OrderEvent { .. }))
+        .unwrap();
+    assert!(received_at < canceled_at, "command_received comes first");
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn cancel_of_a_filled_order_is_invalid_state_and_reaches_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "1", "market", None, None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    c.send(&cancel_msg(ID2, ID1));
+    let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, ID2).is_empty());
+    assert_eq!(
+        errors_for(&msgs, ID2)
+            .iter()
+            .map(|(code, _)| *code)
+            .collect::<Vec<_>>(),
+        [ErrorCode::InvalidState],
+        "{msgs:?}"
+    );
+    assert!(received_for(&msgs, ID2).is_none(), "{msgs:?}");
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn modify_of_a_resting_limit_updates_it_with_the_new_values() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    c.send(&modify_msg(ID2, ID1, Some("5"), Some("99.50"), None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    assert_eq!(received_for(&msgs, ID2), Some((order, false)));
+    // The 0.69 sandbox goes straight to `updated`: it emits no `pending_update`.
+    assert_eq!(
+        statuses(&msgs),
+        vec![(OrderEventKind::Updated, OrderStatus::Accepted)],
+        "{msgs:?}"
+    );
+    let updated = first_event(&msgs, OrderEventKind::Updated);
+    assert_eq!(
+        cause_status_reason(updated),
+        (Some(ID2), OrderStatus::Accepted, None)
+    );
+    let EngineMessage::OrderEvent {
+        quantity,
+        price,
+        trigger_price,
+        leaves_qty,
+        ..
+    } = updated
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            quantity.as_deref(),
+            price.as_deref(),
+            trigger_price.as_deref(),
+            leaves_qty.as_deref()
+        ),
+        (Some("5"), Some("99.50"), None, Some("5"))
+    );
+    // The order keeps working: a cancel is still accepted, and a second modify while none is in flight too.
+    c.send(&modify_msg(ID3, ID1, None, Some("99.25"), None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let EngineMessage::OrderEvent {
+        quantity, price, ..
+    } = first_event(&msgs, OrderEventKind::Updated)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (quantity.as_deref(), price.as_deref()),
+        (Some("5"), Some("99.25")),
+        "a modify without a quantity keeps the current one"
+    );
+}
+
+#[test]
+fn modify_of_a_resting_stop_moves_its_trigger() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "2", "stop", None, Some("100.75")));
+    c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    c.send(&modify_msg(ID2, ID1, None, None, Some("101.25")));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let updated = first_event(&msgs, OrderEventKind::Updated);
+    assert_eq!(
+        cause_status_reason(updated),
+        (Some(ID2), OrderStatus::Accepted, None)
+    );
+    let EngineMessage::OrderEvent {
+        quantity,
+        price,
+        trigger_price,
+        ..
+    } = updated
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            quantity.as_deref(),
+            price.as_deref(),
+            trigger_price.as_deref()
+        ),
+        (Some("2"), None, Some("101.25"))
+    );
+}
+
+#[test]
+fn modify_moving_a_stop_trigger_into_the_market_is_rejected_and_the_order_keeps_working() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "2", "stop", None, Some("100.75")));
+    c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    // The ask is 100.25: a buy stop at 100.25 is already in the market.
+    c.send(&modify_msg(ID2, ID1, None, None, Some("100.25")));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::ModifyRejected)
+    });
+    assert!(received_for(&msgs, ID2).is_some(), "{msgs:?}");
+    let rejected = first_event(&msgs, OrderEventKind::ModifyRejected);
+    let (cause, status, reason) = cause_status_reason(rejected);
+    assert_eq!((cause, status), (Some(ID2), OrderStatus::Accepted));
+    let reason = reason.expect("NautilusTrader's reason");
+    assert!(
+        reason.contains("new stop px of 100.25 was in the market"),
+        "{reason}"
+    );
+    assert!(!kinds(&msgs).contains(&OrderEventKind::Updated), "{msgs:?}");
+    // Unchanged: it still fires at its original 100.75 when the ask gets there.
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert_eq!(
+        fill_of(order_events(&msgs).last().unwrap()),
+        (Some("100.75"), Some("2"))
+    );
+}
+
+#[test]
+fn modify_below_the_filled_quantity_is_rejected_with_nautilus_traders_reason() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // One dip offers 4 at 99.75, then the book moves away for good: the order stays partially filled.
+    let engine = engine_with_script(&script_text(&[
+        ("100.00", 60),
+        ("99.50 4", 1),
+        ("100.00", 4000),
+    ]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    c.read_resting_then("100.00", Duration::from_secs(60), |m| {
+        kinds(m).contains(&OrderEventKind::PartiallyFilled)
+    });
+    c.send(&modify_msg(ID2, ID1, Some("3"), None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::ModifyRejected)
+    });
+    let (cause, status, reason) =
+        cause_status_reason(first_event(&msgs, OrderEventKind::ModifyRejected));
+    assert_eq!((cause, status), (Some(ID2), OrderStatus::PartiallyFilled));
+    assert!(
+        reason.is_some_and(|r| r.contains("below filled quantity")),
+        "{reason:?}"
+    );
+    // A cancel of a partially filled order cancels what is left and keeps what was filled.
+    c.send(&cancel_msg(ID3, ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    let canceled = first_event(&msgs, OrderEventKind::Canceled);
+    assert_eq!(
+        cause_status_reason(canceled),
+        (Some(ID3), OrderStatus::Canceled, None)
+    );
+    let EngineMessage::OrderEvent { filled_qty, .. } = canceled else {
+        unreachable!()
+    };
+    assert_eq!(filled_qty.as_deref(), Some("4"));
+}
+
+#[test]
+fn a_modify_the_order_cannot_take_is_refused_before_nautilus_trader() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    // A market order (already filled here) cannot be modified: invalid_state, whatever the fields are.
+    c.send(&typed(ID4, "buy", "1", "market", None, None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    let cases = [
+        (
+            modify_msg(ID2, ID4, None, Some("99.50"), None),
+            ErrorCode::InvalidState,
+        ),
+        // The limit order takes no trigger price; the grid and the increment are the instrument's.
+        (
+            modify_msg(ID3, ID1, None, None, Some("101.00")),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            modify_msg(ID3, ID1, None, Some("99.80"), None),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            modify_msg(ID3, ID1, Some("1.5"), None, None),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            modify_msg(ID3, ID1, None, None, None),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            modify_msg(ID3, ID1, Some("0"), None, None),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            modify_msg(ID3, ID5, None, Some("99.50"), None),
+            ErrorCode::UnknownOrder,
+        ),
+    ];
+    for (msg, code) in cases {
+        let GatewayMessage::ModifyOrder { command_id, .. } = &msg else {
+            unreachable!()
+        };
+        let command_id = command_id.clone();
+        c.send(&msg);
+        let msgs = c.read_until(Duration::from_secs(5), |m| {
+            !errors_for(m, &command_id).is_empty()
+        });
+        assert_eq!(
+            errors_for(&msgs, &command_id)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
+            [code],
+            "{msg:?}: {msgs:?}"
+        );
+        assert!(received_for(&msgs, &command_id).is_none(), "{msg:?}");
+    }
+    // Nothing above reserved a place: the same order takes a valid modify at once.
+    c.send(&modify_msg(ID3, ID1, None, Some("99.50"), None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    assert!(received_for(&msgs, ID3).is_some(), "{msgs:?}");
+    // Stop orders take no price.
+    c.send(&typed(ID5, "buy", "1", "stop", None, Some("100.75")));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m)
+            .iter()
+            .filter(|k| **k == OrderEventKind::Accepted)
+            .count()
+            >= 1
+    });
+    let stop_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b06";
+    c.send(&modify_msg(stop_id, ID5, None, Some("99.50"), None));
+    let msgs = c.read_until(Duration::from_secs(5), |m| {
+        !errors_for(m, stop_id).is_empty()
+    });
+    assert_eq!(
+        errors_for(&msgs, stop_id)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<Vec<_>>(),
+        [ErrorCode::InvalidValue]
+    );
+}
+
+#[test]
+fn a_second_cancel_while_one_is_in_flight_is_invalid_state() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    // Back to back: whether or not the first has already been answered, only one cancel is ever accepted.
+    c.send(&cancel_msg(ID2, ID1));
+    c.send(&cancel_msg(ID3, ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled) && !errors_for(m, ID3).is_empty()
+    });
+    assert!(received_for(&msgs, ID2).is_some(), "{msgs:?}");
+    assert!(received_for(&msgs, ID3).is_none(), "{msgs:?}");
+    assert_eq!(
+        errors_for(&msgs, ID3)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect::<Vec<_>>(),
+        [ErrorCode::InvalidState]
+    );
+    assert_eq!(
+        cause_status_reason(first_event(&msgs, OrderEventKind::Canceled)).0,
+        Some(ID2)
+    );
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn a_repeated_cancel_or_modify_command_id_is_a_duplicate_with_no_other_effect() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    c.send(&modify_msg(ID2, ID1, None, Some("99.50"), None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    // The same modify again (any case, other values): answered as a duplicate, never applied again.
+    c.send(&modify_msg(
+        &ID2.to_ascii_uppercase(),
+        ID1,
+        None,
+        Some("99.25"),
+        None,
+    ));
+    let msgs = c.read_until(Duration::from_secs(5), |m| received_for(m, ID2).is_some());
+    assert_eq!(received_for(&msgs, ID2), Some((order.clone(), true)));
+    assert_quiet(&mut c, Duration::from_secs(1));
+    c.send(&cancel_msg(ID3, ID1));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    // Idempotency wins over the order being closed now.
+    c.send(&cancel_msg(ID3, ID1));
+    let msgs = c.read_until(Duration::from_secs(5), |m| received_for(m, ID3).is_some());
+    assert_eq!(received_for(&msgs, ID3), Some((order, true)));
+    assert!(errors_for(&msgs, ID3).is_empty(), "{msgs:?}");
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn a_command_id_cannot_be_reused_for_another_type_or_target() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    c.send(&typed(ID4, "buy", "10", "limit", Some("99.75"), None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    c.send(&cancel_msg(ID2, ID1));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    let invalid_value = |msgs: &[EngineMessage], id: &str| {
+        assert_eq!(
+            errors_for(msgs, id)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
+            [ErrorCode::InvalidValue],
+            "{id}: {msgs:?}"
+        );
+        assert!(received_for(msgs, id).is_none(), "{id}: {msgs:?}");
+    };
+    // The cancel's id on another order, as a modify, and as a new submit; the submit's id as a cancel.
+    for msg in [
+        cancel_msg(ID2, ID4),
+        modify_msg(ID2, ID4, None, Some("99.50"), None),
+        typed(ID2, "buy", "1", "limit", Some("99.75"), None),
+        cancel_msg(ID1, ID4),
+        modify_msg(ID1, ID4, None, Some("99.50"), None),
+    ] {
+        let id = match &msg {
+            GatewayMessage::CancelOrder { command_id, .. }
+            | GatewayMessage::ModifyOrder { command_id, .. }
+            | GatewayMessage::SubmitOrder { command_id, .. } => command_id.clone(),
+            GatewayMessage::Ping { .. } => unreachable!(),
+        };
+        c.send(&msg);
+        let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
+        invalid_value(&msgs, &id);
+    }
+    // The second order was never touched.
+    c.send(&cancel_msg(ID3, ID4));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert_eq!(
+        cause_status_reason(first_event(&msgs, OrderEventKind::Canceled)).0,
+        Some(ID3)
+    );
+}
+
+#[test]
+fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    // A market order: it cannot be modified.
+    c.send(&typed(ID4, "buy", "1", "market", None, None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    c.send(&modify_msg(ID2, ID1, None, Some("99.50"), None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let unknown_order = fresh(0x7e);
+    let other_account = |msg: GatewayMessage| match msg {
+        GatewayMessage::SubmitOrder {
+            command_id,
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+            ..
+        } => GatewayMessage::SubmitOrder {
+            command_id,
+            account: "SIM-002".into(),
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+        },
+        other => other,
+    };
+    for msg in [
+        // The modify's id as a cancel of an order that does not exist (was `unknown_order`).
+        cancel_msg(ID2, &unknown_order),
+        // ... and as a modify of the market order (was `invalid_state`).
+        modify_msg(ID2, ID4, None, Some("99.50"), None),
+        // The first submit's id again, for another account.
+        other_account(submit(ID1, "SIM-001", "buy", "10", "99.75")),
+    ] {
+        let id = match &msg {
+            GatewayMessage::CancelOrder { command_id, .. }
+            | GatewayMessage::ModifyOrder { command_id, .. }
+            | GatewayMessage::SubmitOrder { command_id, .. } => command_id.clone(),
+            GatewayMessage::Ping { .. } => unreachable!(),
+        };
+        c.send(&msg);
+        let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
+        assert_eq!(
+            errors_for(&msgs, &id)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
+            [ErrorCode::InvalidValue],
+            "{id}: {msgs:?}"
+        );
+        assert!(received_for(&msgs, &id).is_none(), "{id}: {msgs:?}");
+    }
+    // The same kind on the same target is still a duplicate, whatever else is true now.
+    c.send(&modify_msg(ID2, ID1, None, Some("99.25"), None));
+    let msgs = c.read_until(Duration::from_secs(5), |m| received_for(m, ID2).is_some());
+    assert_eq!(received_for(&msgs, ID2).map(|r| r.1), Some(true));
+}
+
+/// A fresh UUID per `n`.
+fn fresh(n: u8) -> String {
+    format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b{n:02x}")
+}
+
+#[test]
+fn cancel_and_modify_of_an_unknown_order_or_account_are_errors() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    let other_account = |msg: GatewayMessage, account: &str| match msg {
+        GatewayMessage::CancelOrder {
+            command_id,
+            order_command_id,
+            ..
+        } => GatewayMessage::CancelOrder {
+            command_id,
+            account: account.into(),
+            order_command_id,
+        },
+        GatewayMessage::ModifyOrder {
+            command_id,
+            order_command_id,
+            quantity,
+            price,
+            trigger_price,
+            ..
+        } => GatewayMessage::ModifyOrder {
+            command_id,
+            account: account.into(),
+            order_command_id,
+            quantity,
+            price,
+            trigger_price,
+        },
+        other => other,
+    };
+    // A modify that names the order, to have a command id that is not an order's.
+    c.send(&modify_msg(ID2, ID1, None, Some("99.50"), None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let cases = [
+        (cancel_msg(&fresh(0x10), ID5), ErrorCode::UnknownOrder),
+        // The order exists, but not on that account.
+        (
+            other_account(cancel_msg(&fresh(0x11), ID1), "SIM-002"),
+            ErrorCode::UnknownOrder,
+        ),
+        (
+            other_account(cancel_msg(&fresh(0x12), ID1), "SIM-009"),
+            ErrorCode::UnknownAccount,
+        ),
+        (
+            other_account(
+                modify_msg(&fresh(0x13), ID1, None, Some("99.50"), None),
+                "SIM-002",
+            ),
+            ErrorCode::UnknownOrder,
+        ),
+        (
+            other_account(
+                modify_msg(&fresh(0x14), ID1, None, Some("99.50"), None),
+                "SIM-009",
+            ),
+            ErrorCode::UnknownAccount,
+        ),
+        // The id of a modify names no order.
+        (cancel_msg(&fresh(0x15), ID2), ErrorCode::UnknownOrder),
+    ];
+    for (msg, code) in cases {
+        let (GatewayMessage::CancelOrder { command_id, .. }
+        | GatewayMessage::ModifyOrder { command_id, .. }) = &msg
+        else {
+            unreachable!()
+        };
+        let id = command_id.clone();
+        c.send(&msg);
+        let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
+        assert_eq!(
+            errors_for(&msgs, &id)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
+            [code],
+            "{msg:?}"
+        );
+    }
+    // Refusals reserved nothing: the order is still cancelable, with an id a refusal used.
+    c.send(&cancel_msg(&fresh(0x10), ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert!(received_for(&msgs, &fresh(0x10)).is_some(), "{msgs:?}");
+}
+
+#[test]
+fn every_cancel_and_modify_is_logged_before_dispatch_even_when_refused() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.txt");
+    std::fs::write(&script, "100.00\n".repeat(4000)).unwrap();
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+    let log = dir.path().join("commands.ndjson");
+    let log_arg = log.to_str().unwrap().to_owned();
+    let engine = Engine::spawn_in(
+        dir,
+        &[
+            "--script",
+            script_arg.as_str(),
+            "--interval-ms",
+            "100",
+            "--command-log",
+            log_arg.as_str(),
+        ],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    c.send(&modify_msg(ID2, ID1, None, Some("99.50"), None));
+    c.send(&cancel_msg(ID3, ID5)); // refused: unknown order
+    c.send(&cancel_msg(ID4, ID1));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    let text = std::fs::read_to_string(&log).unwrap();
+    let types: Vec<String> = text
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "submit_order",
+            "modify_order",
+            "cancel_order",
+            "cancel_order"
+        ]
+    );
 }

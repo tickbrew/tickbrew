@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     str::FromStr,
     sync::{Arc, Mutex},
@@ -19,7 +19,7 @@ use nautilus_common::{
     live::runner::get_data_event_sender,
     messages::{
         DataEvent,
-        execution::{SubmitOrder, TradingCommand},
+        execution::{CancelOrder, ModifyOrder, SubmitOrder, TradingCommand},
     },
     msgbus::{self, MessagingSwitchboard, TypedHandler},
 };
@@ -122,6 +122,75 @@ pub fn check_currencies(config: &EngineConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// What a `command_id` was used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Submit,
+    Cancel,
+    Modify,
+}
+
+/// One entry of the idempotency table: the kind of the command and the order it applies to (for a submit, the
+/// order it created).
+#[derive(Debug, Clone)]
+pub struct CommandEntry {
+    pub kind: CommandKind,
+    pub client_order_id: String,
+}
+
+/// What the server needs to know about an order to answer a cancel or modify without asking the node thread.
+/// The node thread keeps it current from the order events it translates.
+#[derive(Debug, Clone)]
+pub struct OrderRecord {
+    pub account: String,
+    pub symbol: String,
+    pub order_type: OrderType,
+    /// A terminal event was sent for the order.
+    pub closed: bool,
+    /// The `command_id` of the cancel in flight (accepted, no authoritative answer yet), if any.
+    pub cancel: Option<String>,
+    /// The `command_id` of the modify in flight, if any.
+    pub modify: Option<String>,
+}
+
+/// Idempotency table and order records shared with the server. A command entry is a reservation from the
+/// moment the server accepts the command until the node thread either hands it to NautilusTrader (the entry
+/// stays for the process lifetime) or refuses it (the entry is removed).
+#[derive(Debug, Default)]
+pub struct Registry {
+    /// Lower-case `command_id` -> what the command was.
+    pub commands: HashMap<String, CommandEntry>,
+    /// `client_order_id` -> the order.
+    pub orders: HashMap<String, OrderRecord>,
+}
+
+impl Registry {
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.orders.is_empty()
+    }
+
+    /// The `client_order_id` of the order `order_command_id` created, when `account` owns it.
+    pub fn locate(&self, order_command_id: &str, account: &str) -> Option<String> {
+        let entry = self.commands.get(&command_key(order_command_id))?;
+        (entry.kind == CommandKind::Submit)
+            .then(|| self.orders.get(&entry.client_order_id))
+            .flatten()
+            .filter(|rec| rec.account == account)
+            .map(|_| entry.client_order_id.clone())
+    }
+}
+
+pub type Commands = Arc<Mutex<Registry>>;
+
+fn registry(commands: &Commands) -> std::sync::MutexGuard<'_, Registry> {
+    commands.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Key under which a `command_id` is stored (UUIDs compare case-insensitively).
+pub fn command_key(command_id: &str) -> String {
+    command_id.to_ascii_lowercase()
+}
+
 /// A validated order submission handed to the node thread.
 #[derive(Debug, Clone)]
 pub struct SubmitSpec {
@@ -140,20 +209,33 @@ pub struct SubmitSpec {
     pub commands: Commands,
 }
 
-/// Idempotency table shared with the server: lower-case `command_id` -> `client_order_id`. An entry is a
-/// reservation from the moment the server accepts the command until the node thread either hands the order
-/// to NautilusTrader (the entry stays for the process lifetime) or fails (the entry is removed).
-pub type Commands = Arc<Mutex<HashMap<String, String>>>;
+/// A validated cancel handed to the node thread.
+#[derive(Debug, Clone)]
+pub struct CancelSpec {
+    pub command_id: String,
+    pub client_order_id: String,
+    pub account: AccountDef,
+    pub commands: Commands,
+}
 
-/// Key under which a `command_id` is stored (UUIDs compare case-insensitively).
-pub fn command_key(command_id: &str) -> String {
-    command_id.to_ascii_lowercase()
+/// A validated modify handed to the node thread. At least one of the values is present.
+#[derive(Debug, Clone)]
+pub struct ModifySpec {
+    pub command_id: String,
+    pub client_order_id: String,
+    pub account: AccountDef,
+    pub quantity: Option<Quantity>,
+    pub price: Option<Price>,
+    pub trigger_price: Option<Price>,
+    pub commands: Commands,
 }
 
 /// Commands accepted by the node thread.
 #[derive(Debug)]
 pub enum NodeCommand {
     Submit(SubmitSpec),
+    Cancel(CancelSpec),
+    Modify(ModifySpec),
 }
 
 /// Parses a decimal into a NautilusTrader price. Callers normalize it to the instrument's precision first.
@@ -176,8 +258,11 @@ pub struct NodeConfig {
 
 struct OrderMeta {
     command_id: String,
+    client_order_id: String,
     account: String,
     symbol: String,
+    /// The table the server answers cancels and modifies from; updated as order events are sent.
+    commands: Commands,
     /// Only a `stop_limit` order has a `triggered` event of its own (see [`triggered_from_history`]).
     stop_limit: bool,
     /// `triggered` was already sent for this order.
@@ -279,42 +364,102 @@ fn now_ns() -> u64 {
 /// The order as it was right after `history[position]`, rebuilt by NautilusTrader from the order's own events.
 /// The cached order may have moved on since (NautilusTrader applies `OrderTriggered` to it ahead of the events
 /// still on their way), so what an event reports must never be read from the cached order's current state.
-fn order_as_of(history: &[&OrderEventAny], position: usize) -> OrderAny {
+fn order_as_of(history: &[&OrderEventAny], position: usize) -> Result<OrderAny, String> {
     OrderAny::from_events(history[..=position].iter().map(|e| (*e).clone()).collect())
-        .unwrap_or_else(|e| {
-            // These events were all applied to the cached order by NautilusTrader, in this order.
-            panic!("an order's own applied events do not replay: {e}")
-        })
+        // These events were all applied to the cached order by NautilusTrader, in this order.
+        .map_err(|e| format!("an order's own applied events do not replay: {e}"))
+}
+
+/// NautilusTrader's order status as the protocol's `status`; the statuses of an order that is not yet (or no
+/// longer) NautilusTrader's to report have no wire name.
+fn wire_status(status: OrderStatus) -> Result<WireStatus, String> {
+    Ok(match status {
+        OrderStatus::Submitted => WireStatus::Submitted,
+        OrderStatus::Accepted => WireStatus::Accepted,
+        OrderStatus::Triggered => WireStatus::Triggered,
+        OrderStatus::PendingUpdate => WireStatus::PendingUpdate,
+        OrderStatus::PendingCancel => WireStatus::PendingCancel,
+        OrderStatus::PartiallyFilled => WireStatus::PartiallyFilled,
+        OrderStatus::Filled => WireStatus::Filled,
+        OrderStatus::Canceled => WireStatus::Canceled,
+        OrderStatus::Expired => WireStatus::Expired,
+        OrderStatus::Denied => WireStatus::Denied,
+        OrderStatus::Rejected => WireStatus::Rejected,
+        other => return Err(format!("order status {other:?} has no protocol name")),
+    })
 }
 
 /// The wire message of the order event at `history[position]`, with the order's values as of that event, and
-/// the bookkeeping that follows from sending it.
-fn report(history: &[&OrderEventAny], position: usize, meta: &OrderMeta) -> Option<EngineMessage> {
+/// the bookkeeping that follows from sending it: `triggered` and terminal markers, and the cancel or modify
+/// command the event answers (see [`OrderMeta::settle`]).
+fn report(
+    history: &[&OrderEventAny],
+    position: usize,
+    meta: &OrderMeta,
+) -> Result<Option<EngineMessage>, String> {
     let event = history[position];
-    let msg = translate(event, &order_as_of(history, position), meta)?;
-    match &msg {
-        EngineMessage::OrderEvent {
-            event: OrderEventKind::Triggered,
-            ..
-        } => meta.triggered_sent.set(true),
-        EngineMessage::OrderEvent {
-            status:
-                WireStatus::Filled
+    let order = order_as_of(history, position)?;
+    let Some(mut msg) = translate(event, &order, meta)? else {
+        return Ok(None);
+    };
+    if let EngineMessage::OrderEvent {
+        event: kind,
+        status,
+        cause_command_id,
+        ..
+    } = &mut msg
+    {
+        if *kind == OrderEventKind::Triggered {
+            meta.triggered_sent.set(true);
+        }
+        let terminal = matches!(
+            status,
+            WireStatus::Filled
                 | WireStatus::Denied
                 | WireStatus::Rejected
                 | WireStatus::Canceled
-                | WireStatus::Expired,
-            ..
-        } => meta.closed.set(true),
-        _ => {}
+                | WireStatus::Expired
+        );
+        if terminal {
+            meta.closed.set(true);
+        }
+        *cause_command_id = meta.settle(*kind, terminal);
     }
-    Some(msg)
+    Ok(Some(msg))
+}
+
+impl OrderMeta {
+    /// Updates the shared order record for an event about to be sent and returns the cancel or modify command
+    /// the event answers: `pending_cancel`, `cancel_rejected` and a `canceled` carry the order's cancel in
+    /// flight, `pending_update`, `updated` and `modify_rejected` its modify. A terminal event closes the order
+    /// and ends whatever was in flight for it.
+    fn settle(&self, kind: OrderEventKind, terminal: bool) -> Option<String> {
+        let mut registry = registry(&self.commands);
+        let record = registry.orders.get_mut(&self.client_order_id)?;
+        let cause = match kind {
+            OrderEventKind::PendingCancel => record.cancel.clone(),
+            OrderEventKind::CancelRejected | OrderEventKind::Canceled => record.cancel.take(),
+            OrderEventKind::PendingUpdate => record.modify.clone(),
+            OrderEventKind::Updated | OrderEventKind::ModifyRejected => record.modify.take(),
+            _ => None,
+        };
+        if terminal {
+            record.closed = true;
+            record.cancel = None;
+            record.modify = None;
+        }
+        cause
+    }
 }
 
 /// Translates a NautilusTrader order event; `None` for events the protocol does not carry. `order` is the
 /// order as of that event (see [`order_as_of`]): its cumulative quantity and average price are what the wire
 /// carries, and it decides whether a fill leaves the order partially filled.
-fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Option<EngineMessage> {
+fn translate(
+    event: &OrderEventAny,
+    order: &OrderAny,
+    meta: &OrderMeta,
+) -> Result<Option<EngineMessage>, String> {
     let (mut kind, venue_order_id, reason, ts_event, ts_init) = match event {
         OrderEventAny::Submitted(e) => {
             (OrderEventKind::Submitted, None, None, e.ts_event, e.ts_init)
@@ -368,7 +513,57 @@ fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Optio
             e.ts_event,
             e.ts_init,
         ),
-        _ => return None,
+        OrderEventAny::PendingUpdate(e) => (
+            OrderEventKind::PendingUpdate,
+            e.venue_order_id.map(|v| v.to_string()),
+            None,
+            e.ts_event,
+            e.ts_init,
+        ),
+        OrderEventAny::PendingCancel(e) => (
+            OrderEventKind::PendingCancel,
+            e.venue_order_id.map(|v| v.to_string()),
+            None,
+            e.ts_event,
+            e.ts_init,
+        ),
+        OrderEventAny::Updated(e) => (
+            OrderEventKind::Updated,
+            e.venue_order_id.map(|v| v.to_string()),
+            None,
+            e.ts_event,
+            e.ts_init,
+        ),
+        // A modify the risk engine denied is, for the caller, a modify NautilusTrader refused.
+        OrderEventAny::ModifyRejected(e) => (
+            OrderEventKind::ModifyRejected,
+            e.venue_order_id.map(|v| v.to_string()),
+            Some(e.reason.to_string()),
+            e.ts_event,
+            e.ts_init,
+        ),
+        OrderEventAny::ModifyDenied(e) => (
+            OrderEventKind::ModifyRejected,
+            e.venue_order_id.map(|v| v.to_string()),
+            Some(e.reason.to_string()),
+            e.ts_event,
+            e.ts_init,
+        ),
+        OrderEventAny::CancelRejected(e) => (
+            OrderEventKind::CancelRejected,
+            e.venue_order_id.map(|v| v.to_string()),
+            Some(e.reason.to_string()),
+            e.ts_event,
+            e.ts_init,
+        ),
+        OrderEventAny::CancelDenied(e) => (
+            OrderEventKind::CancelRejected,
+            e.venue_order_id.map(|v| v.to_string()),
+            Some(e.reason.to_string()),
+            e.ts_event,
+            e.ts_init,
+        ),
+        _ => return Ok(None),
     };
     // Every status but a fill's follows from the event; NautilusTrader decides, from the order as of the event,
     // whether a fill leaves quantity open (partial, not terminal) or completes the order.
@@ -389,6 +584,12 @@ fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Optio
         OrderEventKind::Rejected => WireStatus::Rejected,
         OrderEventKind::Canceled => WireStatus::Canceled,
         OrderEventKind::Expired => WireStatus::Expired,
+        // The order's own status as of the event: a rejection restores the status from before the pending one.
+        OrderEventKind::PendingUpdate
+        | OrderEventKind::PendingCancel
+        | OrderEventKind::Updated
+        | OrderEventKind::ModifyRejected
+        | OrderEventKind::CancelRejected => wire_status(order.status())?,
     };
     let (last_px, last_qty, trade_id, position_id) = match event {
         OrderEventAny::Filled(e) => (
@@ -406,10 +607,23 @@ fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Optio
             .avg_px()
             .map(|d| d.round_dp(9).normalize().to_string()),
     );
-    Some(EngineMessage::OrderEvent {
+    let (quantity, price, trigger_price) = match event {
+        OrderEventAny::Updated(e) => (
+            Some(e.quantity.to_string()),
+            e.price.map(|p| p.to_string()),
+            e.trigger_price.map(|p| p.to_string()),
+        ),
+        _ => (None, None, None),
+    };
+    Ok(Some(EngineMessage::OrderEvent {
         event: kind,
         status,
         command_id: meta.command_id.clone(),
+        // Filled in by `report`, which knows the order's commands in flight.
+        cause_command_id: None,
+        quantity,
+        price,
+        trigger_price,
         account: meta.account.clone(),
         symbol: meta.symbol.clone(),
         client_order_id: event.client_order_id().to_string(),
@@ -424,7 +638,7 @@ fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Optio
         reason,
         ts_event: ts_event.as_u64(),
         ts_init: ts_init.as_u64(),
-    })
+    }))
 }
 
 /// Handle to the node thread.
@@ -470,6 +684,64 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
     }
 }
 
+/// The first invariant failure of the node thread. NautilusTrader's callbacks and the driver task must never
+/// carry on after one: it is recorded here and the node is stopped, so [`run_node`] returns it as an error and
+/// the engine process exits with a nonzero status. The socket then closes and the Gateway marks the open orders
+/// `unknown`, instead of an engine that still answers `ping` while its orders are frozen.
+#[derive(Clone)]
+struct Fatal {
+    message: Rc<RefCell<Option<String>>>,
+    handle: nautilus_live::node::LiveNodeHandle,
+}
+
+impl Fatal {
+    fn raise(&self, message: String) {
+        if let Ok(mut slot) = self.message.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(message);
+        }
+        self.handle.stop();
+    }
+
+    fn raised(&self) -> bool {
+        self.message.try_borrow().map_or(true, |m| m.is_some())
+    }
+
+    fn take(&self) -> Option<String> {
+        self.message
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut m| m.take())
+    }
+}
+
+/// A fault a debug build can be told to inject through `TICKBREW_ENGINE_FAULT`, so tests prove that a failed
+/// driver or order-event invariant ends the engine. Release builds compile the lookup out: the variable is
+/// never read there, so the faults are unreachable in normal use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Injected {
+    None,
+    DriverPanic,
+    OrderInvariant,
+}
+
+fn injected_fault() -> Injected {
+    #[cfg(debug_assertions)]
+    {
+        match std::env::var("TICKBREW_ENGINE_FAULT").as_deref() {
+            Ok("driver-panic") => return Injected::DriverPanic,
+            Ok("order-invariant") => return Injected::OrderInvariant,
+            _ => {}
+        }
+    }
+    Injected::None
+}
+
+type Meta = Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>;
+/// The `stop_limit` orders whose `triggered` may still have to be reported (see [`flush_triggered`]).
+type Watch = Rc<RefCell<HashSet<ClientOrderId>>>;
+
 async fn run_node(
     config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
@@ -512,27 +784,54 @@ async fn run_node(
         }
     };
 
-    let meta: Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>> = Rc::default();
+    let handle = node.handle();
+    let fatal = Fatal {
+        message: Rc::default(),
+        handle: handle.clone(),
+    };
+    let injected = injected_fault();
+    let meta: Meta = Rc::default();
+    let watch: Watch = Rc::default();
     {
         let meta = Rc::clone(&meta);
         let out = out.clone();
         let cache = node.kernel().cache();
+        let fatal = fatal.clone();
         msgbus::subscribe_order_events(
             "events.order.*".into(),
             TypedHandler::from_with_id("tickbrew-order-events", move |event: &OrderEventAny| {
-                let meta = meta.borrow();
+                if fatal.raised() {
+                    return;
+                }
+                let Ok(meta) = meta.try_borrow() else {
+                    fatal.raise(
+                        "the order table is borrowed while an order event is published".into(),
+                    );
+                    return;
+                };
                 let Some(m) = meta.get(&event.client_order_id()) else {
                     return;
                 };
+                if injected == Injected::OrderInvariant {
+                    fatal.raise("injected fault: order-event invariant".into());
+                    return;
+                }
                 // NautilusTrader applies an event to the cached order before it publishes it, and the cache
-                // is never borrowed while it publishes: neither can fail, so a failure stops the node loudly
-                // instead of a status being guessed.
-                let cache = cache
-                    .try_borrow()
-                    .expect("the order cache is never borrowed while an order event is published");
-                let order = cache
-                    .order(&event.client_order_id())
-                    .expect("an order with an event is in the cache");
+                // is never borrowed while it publishes: if either does not hold, the node stops instead of a
+                // status being guessed.
+                let Ok(cache) = cache.try_borrow() else {
+                    fatal.raise(
+                        "the order cache is borrowed while an order event is published".into(),
+                    );
+                    return;
+                };
+                let Some(order) = cache.order(&event.client_order_id()) else {
+                    fatal.raise(format!(
+                        "order {} has an event but is not in the cache",
+                        event.client_order_id()
+                    ));
+                    return;
+                };
                 let history = order.events();
                 // An event NautilusTrader did not apply to the order (a declined fill) is not the order's.
                 let Some(position) = history.iter().position(|e| *e == event) else {
@@ -541,23 +840,30 @@ async fn run_node(
                 m.handled.set(m.handled.get().max(position + 1));
                 // A `triggered` NautilusTrader applied but never published goes out before the event that
                 // follows it in the order's history.
-                if let Some(msg) = triggered_before(&history, position, m) {
-                    let _ = out.send(msg);
+                match triggered_before(&history, position, m) {
+                    Ok(Some(msg)) => {
+                        let _ = out.send(msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => return fatal.raise(e),
                 }
                 if matches!(event, OrderEventAny::Triggered(_)) && m.triggered_sent.get() {
                     return;
                 }
-                if let Some(msg) = report(&history, position, m) {
-                    let _ = out.send(msg);
+                match report(&history, position, m) {
+                    Ok(Some(msg)) => {
+                        let _ = out.send(msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => fatal.raise(e),
                 }
             }),
             None,
         );
     }
 
-    let handle = node.handle();
     let cache = node.kernel().cache();
-    tokio::task::spawn_local(driver(
+    let driver_task = tokio::task::spawn_local(driver(
         config,
         accounts,
         cmd_rx,
@@ -567,10 +873,23 @@ async fn run_node(
         cache,
         trader_id,
         meta,
+        watch,
+        fatal.clone(),
+        injected,
     ));
+    // A panic in the driver would otherwise vanish with its dropped `JoinHandle`.
+    let watcher = fatal.clone();
+    tokio::task::spawn_local(async move {
+        if let Err(e) = driver_task.await {
+            watcher.raise(format!("the node driver failed: {e}"));
+        }
+    });
     let result = node.run_with_mode(NodeRunMode::Hosted).await;
     handle.stop();
-    result
+    match fatal.take() {
+        Some(message) => Err(anyhow::anyhow!(message)),
+        None => result,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -583,7 +902,10 @@ async fn driver(
     handle: nautilus_live::node::LiveNodeHandle,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
-    meta: Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>,
+    meta: Meta,
+    watch: Watch,
+    fatal: Fatal,
+    injected: Injected,
 ) {
     let started = tokio::time::Instant::now();
     while handle.state() != NodeState::Running {
@@ -659,6 +981,7 @@ async fn driver(
     }
     let _ = ready.send(Ok(()));
 
+    let stopping = || fatal.raised() || handle.state() == NodeState::Stopped;
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // the first tick completes immediately
@@ -666,33 +989,49 @@ async fn driver(
         tokio::select! {
             _ = ticker.tick() => {
                 let sent = emit_quotes(&mut config);
-                // NautilusTrader decides what the step's quote triggers; look only after it processed it.
-                quotes_processed(&cache, &sent, config.interval).await;
-                flush_triggered(&cache, &meta, &out);
+                // Only a `stop_limit` order that may still trigger needs a look at what the step did.
+                if open_stop_limits(&meta, &watch) {
+                    // NautilusTrader decides what the step's quote triggers; look only after it processed it.
+                    quotes_processed(&cache, &sent, config.interval, &stopping).await;
+                    if let Err(e) = flush_triggered(&cache, &meta, &watch, &out) {
+                        fatal.raise(e);
+                    }
+                }
             }
             cmd = cmd_rx.recv() => match cmd {
-                Some(NodeCommand::Submit(spec)) => submit(&spec, &cache, trader_id, &meta, &out),
+                Some(command) => {
+                    if injected == Injected::DriverPanic {
+                        panic!("injected fault: driver panic");
+                    }
+                    match command {
+                        NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
+                        NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
+                        NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &out),
+                    }
+                }
                 None => {
                     handle.stop();
                     return;
                 }
             },
         }
-        if handle.state() == NodeState::Stopped {
+        if stopping() {
             return;
         }
     }
 }
 
 /// Waits, up to `limit`, until NautilusTrader's cache holds every quote of `sent`: the data engine has handed
-/// them to the matching engines by then. A step that is not seen in time is simply looked at on the next one.
+/// them to the matching engines by then. A step that is not seen in time is simply looked at on the next one,
+/// and a node that is stopping is not waited for.
 async fn quotes_processed(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     sent: &[(InstrumentId, u64)],
     limit: Duration,
+    stopping: &dyn Fn() -> bool,
 ) {
     let started = tokio::time::Instant::now();
-    while started.elapsed() < limit {
+    while started.elapsed() < limit && !stopping() {
         let done = cache.try_borrow().is_ok_and(|c| {
             sent.iter()
                 .all(|(id, ts)| c.quote(id).is_some_and(|q| q.ts_event.as_u64() >= *ts))
@@ -714,31 +1053,53 @@ fn triggered_before(
     history: &[&OrderEventAny],
     position: usize,
     meta: &OrderMeta,
-) -> Option<EngineMessage> {
+) -> Result<Option<EngineMessage>, String> {
     if !meta.stop_limit || meta.triggered_sent.get() {
-        return None;
+        return Ok(None);
     }
-    let at = history[..position]
+    let Some(at) = history[..position]
         .iter()
-        .position(|e| matches!(e, OrderEventAny::Triggered(_)))?;
+        .position(|e| matches!(e, OrderEventAny::Triggered(_)))
+    else {
+        return Ok(None);
+    };
     report(history, at, meta)
+}
+
+/// Whether any `stop_limit` order may still trigger without an event of its own to say so. The set only ever
+/// holds such orders: one that triggered or closed is dropped here.
+fn open_stop_limits(meta: &Meta, watch: &Watch) -> bool {
+    let (Ok(meta), Ok(mut watch)) = (meta.try_borrow(), watch.try_borrow_mut()) else {
+        return false;
+    };
+    watch.retain(|id| {
+        meta.get(id)
+            .is_some_and(|m| !m.triggered_sent.get() && !m.closed.get())
+    });
+    !watch.is_empty()
 }
 
 /// Reports every `triggered` found in the history of an open `stop_limit` order (see [`triggered_before`]); run
 /// once per quote step, after NautilusTrader processed the step's quote, so an order that triggers and rests is
-/// reported without waiting for another event. Orders that triggered or closed are not looked at.
+/// reported without waiting for another event. Only the orders of `watch` are looked at.
 fn flush_triggered(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
-    meta: &Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>,
+    meta: &Meta,
+    watch: &Watch,
     out: &mpsc::UnboundedSender<EngineMessage>,
-) {
-    let (Ok(cache), Ok(meta)) = (cache.try_borrow(), meta.try_borrow()) else {
-        return;
+) -> Result<(), String> {
+    let (Ok(cache), Ok(meta), Ok(watch)) =
+        (cache.try_borrow(), meta.try_borrow(), watch.try_borrow())
+    else {
+        return Ok(());
     };
-    let open = meta
-        .iter()
-        .filter(|(_, m)| m.stop_limit && !m.triggered_sent.get() && !m.closed.get());
-    for (id, m) in open {
+    for id in watch.iter() {
+        let Some(m) = meta.get(id) else {
+            continue;
+        };
+        if m.triggered_sent.get() || m.closed.get() {
+            continue;
+        }
         let Some(order) = cache.order(id) else {
             continue;
         };
@@ -751,19 +1112,21 @@ fn flush_triggered(
             continue;
         };
         if m.handled.get() >= at
-            && let Some(msg) = report(&history, at, m)
+            && let Some(msg) = report(&history, at, m)?
         {
             let _ = out.send(msg);
         }
     }
+    Ok(())
 }
 
-/// Answers a command that never reached NautilusTrader with `error` and releases its reservation.
+/// Answers a submit that never reached NautilusTrader with `error` and releases its reservation.
 pub fn reject(spec: &SubmitSpec, out: &mpsc::UnboundedSender<EngineMessage>, message: String) {
-    spec.commands
-        .lock()
-        .unwrap()
-        .remove(&command_key(&spec.command_id));
+    {
+        let mut registry = registry(&spec.commands);
+        registry.commands.remove(&command_key(&spec.command_id));
+        registry.orders.remove(&spec.client_order_id);
+    }
     let _ = out.send(EngineMessage::Error {
         command_id: Some(spec.command_id.clone()),
         code: ErrorCode::InvalidValue,
@@ -771,11 +1134,158 @@ pub fn reject(spec: &SubmitSpec, out: &mpsc::UnboundedSender<EngineMessage>, mes
     });
 }
 
+/// Answers a cancel or modify that never reached NautilusTrader with `error` and releases its reservation and
+/// its place as the order's command in flight.
+fn refuse(
+    commands: &Commands,
+    command_id: &str,
+    client_order_id: &str,
+    kind: CommandKind,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+    code: ErrorCode,
+    message: String,
+) {
+    {
+        let mut registry = registry(commands);
+        registry.commands.remove(&command_key(command_id));
+        if let Some(record) = registry.orders.get_mut(client_order_id) {
+            let slot = match kind {
+                CommandKind::Cancel => &mut record.cancel,
+                CommandKind::Modify => &mut record.modify,
+                CommandKind::Submit => return,
+            };
+            if slot.as_deref() == Some(command_id) {
+                *slot = None;
+            }
+        }
+    }
+    let _ = out.send(EngineMessage::Error {
+        command_id: Some(command_id.to_owned()),
+        code,
+        message,
+    });
+}
+
+/// The cached order a cancel or modify applies to, or the refusal that answers it.
+fn open_order(
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    client_order_id: &ClientOrderId,
+) -> Result<OrderAny, (ErrorCode, String)> {
+    let order = cache.borrow().order(client_order_id).map(|o| o.clone());
+    match order {
+        None => Err((
+            ErrorCode::UnknownOrder,
+            format!("order {client_order_id} is not known to NautilusTrader"),
+        )),
+        Some(order) if order.is_closed() => Err((
+            ErrorCode::InvalidState,
+            format!("order {client_order_id} is closed ({:?})", order.status()),
+        )),
+        Some(order) => Ok(order),
+    }
+}
+
+fn cancel(
+    spec: &CancelSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+) {
+    let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
+    let order = match open_order(cache, &client_order_id) {
+        Ok(order) => order,
+        Err((code, message)) => {
+            refuse(
+                &spec.commands,
+                &spec.command_id,
+                &spec.client_order_id,
+                CommandKind::Cancel,
+                out,
+                code,
+                message,
+            );
+            return;
+        }
+    };
+    let _ = out.send(EngineMessage::CommandReceived {
+        command_id: spec.command_id.clone(),
+        client_order_id: spec.client_order_id.clone(),
+        duplicate: false,
+    });
+    let cmd = CancelOrder::new(
+        trader_id,
+        Some(ClientId::new(spec.account.venue.as_str())),
+        StrategyId::from(STRATEGY_ID),
+        order.instrument_id(),
+        client_order_id,
+        order.venue_order_id(),
+        UUID4::new(),
+        UnixNanos::from(now_ns()),
+        None,
+        None,
+    );
+    // The risk engine only checks submits and modifies: NautilusTrader's own strategies send a cancel straight
+    // to the execution engine, and the risk engine refuses to handle one.
+    msgbus::send_trading_command(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::CancelOrder(cmd),
+    );
+}
+
+fn modify(
+    spec: &ModifySpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+) {
+    let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
+    let order = match open_order(cache, &client_order_id) {
+        Ok(order) => order,
+        Err((code, message)) => {
+            refuse(
+                &spec.commands,
+                &spec.command_id,
+                &spec.client_order_id,
+                CommandKind::Modify,
+                out,
+                code,
+                message,
+            );
+            return;
+        }
+    };
+    let _ = out.send(EngineMessage::CommandReceived {
+        command_id: spec.command_id.clone(),
+        client_order_id: spec.client_order_id.clone(),
+        duplicate: false,
+    });
+    let cmd = ModifyOrder::new(
+        trader_id,
+        Some(ClientId::new(spec.account.venue.as_str())),
+        StrategyId::from(STRATEGY_ID),
+        order.instrument_id(),
+        client_order_id,
+        order.venue_order_id(),
+        spec.quantity,
+        spec.price,
+        spec.trigger_price,
+        UUID4::new(),
+        UnixNanos::from(now_ns()),
+        None,
+        None,
+    );
+    msgbus::send_trading_command(
+        MessagingSwitchboard::risk_engine_execute(),
+        TradingCommand::ModifyOrder(cmd),
+    );
+}
+
 fn submit(
     spec: &SubmitSpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
-    meta: &Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>,
+    meta: &Meta,
+    watch: &Watch,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
@@ -918,6 +1428,8 @@ fn submit(
         client_order_id,
         OrderMeta {
             command_id: spec.command_id.clone(),
+            client_order_id: spec.client_order_id.clone(),
+            commands: Arc::clone(&spec.commands),
             account: spec.account.name.clone(),
             symbol: spec.symbol.clone(),
             stop_limit: spec.order_type == OrderType::StopLimit,
@@ -933,6 +1445,9 @@ fn submit(
         meta.borrow_mut().remove(&client_order_id);
         reject(spec, out, e.to_string());
         return;
+    }
+    if spec.order_type == OrderType::StopLimit {
+        watch.borrow_mut().insert(client_order_id);
     }
     // Everything that can fail has succeeded: `command_received` goes out immediately before the dispatch,
     // so it always precedes the first order event, and a command gets exactly one of it or `error`.
@@ -969,5 +1484,68 @@ mod tests {
         }
         def.symbol = "SYN".into();
         assert!(build_instrument(&def, "SIM1").is_ok());
+    }
+
+    fn meta_of(id: &str) -> OrderMeta {
+        OrderMeta {
+            command_id: format!("cmd-{id}"),
+            client_order_id: id.into(),
+            commands: Commands::default(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            stop_limit: true,
+            triggered_sent: Cell::new(false),
+            closed: Cell::new(false),
+            handled: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn quote_steps_look_at_stop_limit_orders_only_while_one_may_still_trigger() {
+        let meta: Meta = Rc::default();
+        let watch: Watch = Rc::default();
+        assert!(
+            !open_stop_limits(&meta, &watch),
+            "no order, nothing to look at"
+        );
+        for id in ["O-1", "O-2", "O-3"] {
+            meta.borrow_mut()
+                .insert(ClientOrderId::from(id), meta_of(id));
+            watch.borrow_mut().insert(ClientOrderId::from(id));
+        }
+        assert!(open_stop_limits(&meta, &watch));
+        meta.borrow()[&ClientOrderId::from("O-1")]
+            .triggered_sent
+            .set(true);
+        meta.borrow()[&ClientOrderId::from("O-2")].closed.set(true);
+        assert!(open_stop_limits(&meta, &watch), "O-3 is still open");
+        assert_eq!(
+            watch.borrow().len(),
+            1,
+            "the others were dropped from the set"
+        );
+        meta.borrow()[&ClientOrderId::from("O-3")].closed.set(true);
+        assert!(!open_stop_limits(&meta, &watch));
+        assert!(watch.borrow().is_empty());
+    }
+
+    #[test]
+    fn wire_names_exist_for_every_status_an_order_event_can_leave_behind() {
+        for status in [
+            OrderStatus::Submitted,
+            OrderStatus::Accepted,
+            OrderStatus::Triggered,
+            OrderStatus::PendingUpdate,
+            OrderStatus::PendingCancel,
+            OrderStatus::PartiallyFilled,
+            OrderStatus::Filled,
+            OrderStatus::Canceled,
+            OrderStatus::Expired,
+            OrderStatus::Denied,
+            OrderStatus::Rejected,
+        ] {
+            assert!(wire_status(status).is_ok(), "{status:?}");
+        }
+        assert!(wire_status(OrderStatus::Initialized).is_err());
     }
 }

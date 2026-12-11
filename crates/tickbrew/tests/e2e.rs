@@ -402,7 +402,10 @@ impl Stub {
             .unwrap();
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 let value: Value = serde_json::from_str(&line).unwrap();
-                if value["type"] == "submit_order" {
+                if matches!(
+                    value["type"].as_str(),
+                    Some("submit_order" | "cancel_order" | "modify_order")
+                ) {
                     let _ = ctx.send(value);
                 }
             }
@@ -475,6 +478,10 @@ fn unanswered_order_becomes_unknown_after_the_deadline_and_a_late_event_resolves
         leaves_qty: None,
         avg_px: None,
         reason: None,
+        cause_command_id: None,
+        quantity: None,
+        price: None,
+        trigger_price: None,
         ts_event: 1_765_000_000_000_000_000,
         ts_init: 1_765_000_000_000_000_000,
     });
@@ -1011,6 +1018,7 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     let before = lines_in(&log);
     let orders = "/v1/ns/accounts/SIM-001/orders";
     let account = "/v1/ns/accounts/SIM-001";
+    let order_url = format!("{orders}/{ID_A}");
     for (url, raw) in [
         (orders, r#"{"op":"nonsense"}"#),
         (orders, "not json"),
@@ -1018,6 +1026,9 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
         (account, r#"{"op":"grant"}"#),
         (account, r#"{"op":"revoke","user":"bob"}"#),
         (account, "zzz"),
+        (&order_url, r#"{"op":"cancel","command_id":"x"}"#),
+        (&order_url, r#"{"op":"modify"}"#),
+        (&order_url, "not json"),
     ] {
         let (status, err) = http(server.addr, "POST", url, Some(bob), Some(raw));
         assert_eq!(
@@ -1836,8 +1847,9 @@ fn every_order_type_is_accepted_and_invalid_combinations_are_400_and_never_forwa
     assert_eq!(lines_in(&log), 4);
 }
 
-/// Waits until the order is past `submitted` and fails fast, with a clear message, if it is already beyond
-/// `accepted`: the scripted price event came before the order rested, which is a slow start, not a defect.
+/// Waits until the order is past `submitted` and fails fast, with a clear message, if its history never shows
+/// `accepted`: the scripted price event came before the order rested, which is a slow start, not a defect. The
+/// history, not the polled state, decides: by the time it is polled the order may already have moved on.
 fn assert_rested_before_the_price_event(server: &Server, token: &str, command_id: &str) {
     let order = server.wait_order(token, "SIM-001", command_id, |o| {
         !matches!(
@@ -1845,8 +1857,8 @@ fn assert_rested_before_the_price_event(server: &Server, token: &str, command_id
             Some("forwarded" | "received" | "submitted")
         )
     });
-    assert_eq!(
-        order["state"], "accepted",
+    assert!(
+        states_of(&order).iter().any(|s| s == "accepted"),
         "startup was too slow: the scripted price event passed before the order rested: {order}"
     );
 }
@@ -1958,4 +1970,398 @@ fn a_stop_already_in_the_market_ends_rejected_with_nautilus_traders_reason() {
     let reason = order["reason"].as_str().unwrap();
     assert!(reason.contains("was in the market"), "{reason}");
     assert_eq!(order["fills"], json!([]));
+}
+
+fn order_url(id: &str) -> String {
+    format!("{ORDERS}/{id}")
+}
+
+#[test]
+fn cancel_and_modify_through_the_gateway_with_a_real_engine() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let log = server.command_log();
+    let alice = "dev-alice";
+    let mut watch = server.ws(ORDERS, alice);
+    watch.next_of_type("snapshot", Duration::from_secs(5));
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"limit","quantity":"2","price":"99.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "accepted");
+
+    // Modify: 202 with the order and a `forwarded` command; the engine confirms with `updated`.
+    let (m1, m2, c1) = (uuid(1), uuid(2), uuid(3));
+    let modify = json!({"op":"modify","command_id":m1,"quantity":"3","price":"99.50"});
+    let (status, body) = server.post(&order_url(ID_A), alice, &modify);
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["op"], "modify");
+    assert_eq!(body["command"]["state"], "forwarded");
+    assert_eq!(
+        body["command"]["requested"],
+        json!({"quantity":"3","price":"99.50","trigger_price":null})
+    );
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| {
+        o["commands"][0]["state"] == "applied"
+    });
+    assert_eq!(
+        (&order["quantity"], &order["price"], &order["state"]),
+        (&json!("3"), &json!("99.50"), &json!("accepted")),
+        "{order}"
+    );
+    let command = &order["commands"][0];
+    assert_eq!(
+        (command["late"].clone(), command["reason"].clone()),
+        (json!(false), Value::Null)
+    );
+    let states: Vec<_> = command["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["state"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(states, ["forwarded", "received", "applied"], "{command}");
+
+    // The watcher saw the command move: an `order_update` for each change.
+    let mut seen = Vec::new();
+    while !seen.contains(&"applied".to_owned()) {
+        let update = watch.next_of_type("order_update", Duration::from_secs(10));
+        if let Some(c) = update["order"]["commands"].get(0) {
+            seen.push(c["state"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(seen.first().map(String::as_str), Some("forwarded"));
+
+    // The same command_id for the same operation answers 200 with the existing command and is not forwarded.
+    let before = lines_in(&log);
+    let (status, again) = server.post(&order_url(ID_A), alice, &modify);
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["command"]["command_id"], m1);
+    assert_eq!(again["command"]["state"], "applied");
+    // The same id for another operation, or as a submit, is a conflict that leaks nothing.
+    for (url, body) in [
+        (order_url(ID_A), json!({"op":"cancel","command_id":m1})),
+        (
+            ORDERS.to_owned(),
+            json!({"op":"submit","command_id":m1,"symbol":"SYN","side":"buy","order_type":"market","quantity":"1"}),
+        ),
+        (order_url(ID_A), json!({"op":"cancel","command_id":ID_A})),
+    ] {
+        let (status, err) = server.post(&url, alice, &body);
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (409, Some("conflict")),
+            "{body}"
+        );
+        assert!(err.get("order").is_none() && err.get("command").is_none());
+    }
+    // Invalid modifies are 400 and never forwarded; a stranger's or unknown order is 404.
+    for body in [
+        json!({"op":"modify","command_id":m2}),
+        json!({"op":"modify","command_id":m2,"trigger_price":"100.00"}),
+        json!({"op":"modify","command_id":m2,"price":"99.51"}),
+        json!({"op":"modify","command_id":m2,"quantity":"1.5"}),
+        json!({"op":"modify","command_id":m2,"price":99.5}),
+        json!({"op":"cancel","command_id":"nope"}),
+    ] {
+        let (status, err) = server.post(&order_url(ID_A), alice, &body);
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{body}"
+        );
+    }
+    let (status, err) = server.post(
+        &order_url(&uuid(77)),
+        alice,
+        &json!({"op":"cancel","command_id":c1}),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (404, Some("not_found"))
+    );
+    assert_eq!(lines_in(&log), before, "none of these reached the engine");
+    let (status, one) = server.get(&order_url(ID_A), Some(alice));
+    assert_eq!(
+        (status, one["order"]["command_id"].clone()),
+        (200, json!(ID_A))
+    );
+
+    // Cancel: the order ends `canceled`, the command `applied`.
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"cancel","command_id":c1}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["requested"], Value::Null);
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "canceled");
+    assert_eq!(order["commands"][1]["state"], "applied", "{order}");
+    assert_eq!(order["commands"].as_array().unwrap().len(), 2);
+
+    // A terminal order refuses both, without forwarding.
+    let before = lines_in(&log);
+    for body in [
+        json!({"op":"cancel","command_id":uuid(4)}),
+        json!({"op":"modify","command_id":uuid(5),"price":"99.00"}),
+    ] {
+        let (status, err) = server.post(&order_url(ID_A), alice, &body);
+        assert_eq!(
+            (status, err["error"]["code"].as_str()),
+            (409, Some("conflict")),
+            "{body}"
+        );
+    }
+    assert_eq!(lines_in(&log), before);
+    // A market order cannot be modified (400, checked before the state), whatever its state.
+    let (status, _) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_B,
+        json!({"order_type":"market","quantity":"1"}),
+    );
+    assert_eq!(status, 202);
+    server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "filled");
+    let (status, err) = server.post(
+        &order_url(ID_B),
+        alice,
+        &json!({"op":"modify","command_id":uuid(6),"quantity":"2"}),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (400, Some("invalid")),
+        "{err}"
+    );
+    // submit, modify, cancel and the market submit: the refused modify added nothing.
+    assert_eq!(lines_in(&log), 4);
+}
+
+#[test]
+fn a_modify_into_the_market_is_rejected_and_the_order_keeps_working() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"stop","quantity":"1","trigger_price":"101.00"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "accepted");
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"modify","command_id":uuid(1),"trigger_price":"100.25"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| {
+        o["commands"][0]["state"] == "rejected"
+    });
+    let reason = order["commands"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("was in the market"), "{reason}");
+    assert_eq!(order["state"], "accepted");
+    assert_eq!(order["trigger_price"], "101.00");
+    assert_eq!(order["reason"], Value::Null, "the order carries no reason");
+    // A rejected command settles the slot: another modify is accepted by the Gateway.
+    let (status, _) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"modify","command_id":uuid(2),"trigger_price":"101.25"}),
+    );
+    assert_eq!(status, 202);
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| {
+        o["commands"][1]["state"] == "applied"
+    });
+    assert_eq!(order["trigger_price"], "101.25");
+}
+
+fn stub_event(
+    kind: OrderEventKind,
+    status: OrderStatus,
+    order: &str,
+    cause: Option<&str>,
+) -> EngineMessage {
+    EngineMessage::OrderEvent {
+        event: kind,
+        status,
+        command_id: order.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "O-1".into(),
+        venue_order_id: Some("SIM1-1".into()),
+        last_px: None,
+        last_qty: None,
+        trade_id: None,
+        position_id: None,
+        filled_qty: None,
+        leaves_qty: None,
+        avg_px: None,
+        reason: None,
+        cause_command_id: cause.map(str::to_owned),
+        quantity: None,
+        price: None,
+        trigger_price: None,
+        ts_event: 1_765_000_000_000_000_000,
+        ts_init: 1_765_000_000_000_000_000,
+    }
+}
+
+fn stub_server(dir: &Path) -> (Server, Stub, UnixListener) {
+    let socket = dir.join("stub.sock");
+    let (listener, stubs) = Stub::start(&socket);
+    let server = Server::start(&[
+        "--no-spawn-engine".into(),
+        "--engine-socket".into(),
+        socket.to_str().unwrap().into(),
+    ]);
+    let stub = stubs.recv_timeout(Duration::from_secs(10)).unwrap();
+    (server, stub, listener)
+}
+
+/// An order the stub engine accepted.
+fn stub_accepted(server: &Server, stub: &mut Stub, id: &str) {
+    let (status, body) = server.submit("dev-alice", "SIM-001", id, "99.75");
+    assert_eq!(status, 202, "{body}");
+    stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    stub.send(&stub_event(
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        id,
+        None,
+    ));
+    server.wait_order("dev-alice", "SIM-001", id, |o| o["state"] == "accepted");
+}
+
+#[test]
+fn commands_in_flight_refuse_a_second_one_of_the_same_kind_and_an_unanswered_one_is_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    stub_accepted(&server, &mut stub, ID_A);
+    let (c1, c2, m1, m2) = (uuid(1), uuid(2), uuid(3), uuid(4));
+    let cancel = |id: &str| json!({"op":"cancel","command_id":id});
+    let modify = |id: &str| json!({"op":"modify","command_id":id,"price":"99.50"});
+
+    let started = Instant::now();
+    let (status, _) = server.post(&order_url(ID_A), alice, &cancel(&c1));
+    assert_eq!(status, 202);
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        (sent["type"].clone(), sent["order_command_id"].clone()),
+        (json!("cancel_order"), json!(ID_A))
+    );
+    // A second cancel while the first is forwarded: 409, not forwarded. A modify is another operation.
+    let (status, err) = server.post(&order_url(ID_A), alice, &cancel(&c2));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    let (status, _) = server.post(&order_url(ID_A), alice, &modify(&m1));
+    assert_eq!(status, 202);
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "modify_order");
+    stub.send(&EngineMessage::CommandReceived {
+        command_id: m1.clone(),
+        client_order_id: "O-1".into(),
+        duplicate: false,
+    });
+    server.wait_order(alice, "SIM-001", ID_A, |o| {
+        o["commands"][1]["state"] == "received"
+    });
+    let (status, err) = server.post(&order_url(ID_A), alice, &modify(&m2));
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(
+        stub.commands.try_recv().is_err(),
+        "the refused commands were not forwarded"
+    );
+
+    // No answer within 3 s: both commands are unknown and the order keeps its last authoritative state.
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| {
+        o["commands"][0]["state"] == "unknown" && o["commands"][1]["state"] == "unknown"
+    });
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(order["state"], "accepted");
+    assert_eq!(order["unknown_reason"], Value::Null);
+    for c in order["commands"].as_array().unwrap() {
+        assert_eq!(c["unknown_reason"], "deadline_expired");
+        assert_eq!(c["late"], false);
+    }
+    // Nothing was resent; an unknown cancel does not block a new one.
+    assert!(stub.commands.try_recv().is_err());
+    let (status, _) = server.post(&order_url(ID_A), alice, &cancel(&c2));
+    assert_eq!(status, 202);
+    stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // A late authoritative answer settles the command and marks it late; the order follows the event.
+    stub.send(&stub_event(
+        OrderEventKind::Canceled,
+        OrderStatus::Canceled,
+        ID_A,
+        Some(&c1),
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "canceled");
+    assert_eq!(order["commands"][0]["state"], "applied");
+    assert_eq!(order["commands"][0]["late"], true);
+    // The cancel c2 (still open) and the modify m1 (unknown) cannot be told apart from "no effect": the order
+    // reached a terminal state, so the open one is superseded; an unknown one stays unknown.
+    assert_eq!(order["commands"][2]["state"], "superseded", "{order}");
+    assert_eq!(order["commands"][1]["state"], "unknown");
+}
+
+#[test]
+fn a_cancel_of_an_unknown_order_is_forwarded_and_a_modify_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    let (status, _) = server.submit(alice, "SIM-001", ID_A, "99.75");
+    assert_eq!(status, 202);
+    stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "unknown");
+    let (status, err) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"modify","command_id":uuid(1),"price":"99.50"}),
+    );
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(stub.commands.try_recv().is_err());
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"cancel","command_id":uuid(2)}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["state"], "unknown");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "cancel_order");
+}
+
+#[test]
+fn losing_the_engine_makes_an_open_command_unknown_and_the_order_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    stub_accepted(&server, &mut stub, ID_A);
+    let (status, _) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"cancel","command_id":uuid(1)}),
+    );
+    assert_eq!(status, 202);
+    stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "unknown");
+    assert_eq!(order["unknown_reason"], "engine_link_lost");
+    let command = &order["commands"][0];
+    assert_eq!(command["state"], "unknown");
+    assert_eq!(command["unknown_reason"], "engine_link_lost");
 }
