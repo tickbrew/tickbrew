@@ -51,6 +51,17 @@ Rules:
    local secrets. Keep secret files out of the workspace and of any `--add-dir` directory given to agy, because agy
    can read files there.
 
+## Maintainer testing
+
+The maintainer tests what each feature delivers, as a user, before the project grows further, and steers the next
+changes from that. At the close of every feature:
+
+1. Leave a TickBrew session running (Gateway, engine and web client, started in the background from the feature
+   worktree) with the configuration that exercises the feature.
+2. Ask which browser the maintainer will use, then give step-by-step instructions for it: URL, user, what to
+   click and what each step should show, including the feature's failure and `unknown` states.
+3. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
+
 ## Architecture invariants
 
 - NautilusTrader owns orders, executions, positions and risk. TickBrew never fabricates an order state.
