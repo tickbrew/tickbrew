@@ -1,94 +1,146 @@
-# Instruments v1: identity, catalog and search
+# Namespace v2: one name for every object
 
-Status: contract for feature `ctrader-adapter` (S8). Owner: architect. Implemented by `crates/tickbrew-proto`,
-`crates/tickbrew-engine`, `crates/tickbrew-gateway` and the web client.
+Status: contract for feature `ctrader-adapter` (S8). Replaces the namespace sections of `docs/gateway-api-v1.md`
+(`/accounts/...`, `/market/...`); everything else in Gateway v1 (operations, bodies, messages, errors, rights)
+stays. Owner: architect. Implemented by `crates/tickbrew-proto`, `crates/tickbrew-engine`, `crates/tickbrew-gateway`,
+`crates/tickbrew` (CLI) and the web client.
 
-Every connector (the simulator, cTrader, later others) brings instruments. This contract says how TickBrew names
-them, how any module or client finds them, and who stores their data. It follows the Gateway's namespace design
-(VISION: "Plan 9 namespaces and Redox schemes are references for addressing resources"): an instrument is a path,
-and everything about it hangs under that path.
+Every object in TickBrew (an account, an instrument, a quote stream, an order, a position, later a setting or a
+module) has exactly one canonical name. Any client or module can find it, reach it, follow it and be authorized on
+it the same way. The model follows Redox schemes and Plan 9 namespaces (VISION): a scheme names who serves the
+object, the path names the object, and the kernel arranges the hierarchy.
 
-## Division of work
+## Principles
 
-| Concern | Owner |
-| --- | --- |
-| Instrument definitions (precision, increments, currency) and their operational use | NautilusTrader (cache, `InstrumentAny`) |
-| Stored time series (quotes, trades, bars) and stored instrument definitions | NautilusTrader `ParquetDataCatalog` (`nautilus-persistence`), when recording is added; TickBrew defines no file format of its own |
-| Names, paths, the searchable catalog, authorization and display | TickBrew |
+- **NautilusTrader is the authority; TickBrew translates.** Names never expose NautilusTrader ids (`AccountId`,
+  `Venue`, `InstrumentId`, `ClientOrderId`, `PositionId`). The engine is the only place that maps names to those ids,
+  so a future engine core (even a NautilusTrader fork) changes no name.
+- **Names come from whoever delivers the object.** Each path level carries the exact string the adapter reports
+  (the broker's own name, the account number the broker shows). TickBrew invents no alias in a canonical name.
+- **The kernel owns the hierarchy below an account** (groups such as `orders`, `positions`, `instruments`), so
+  names never collide and every level can be listed.
+- **One search for everything** (`search:`), filtered by the caller's rights.
+- **Every message carries the canonical name of its object** (`path`), so an event can be traced back to it.
 
-NautilusTrader 0.69 ships `ParquetDataCatalog` in Rust (`nautilus-persistence` 0.69.0,
-`backend/parquet/catalog/mod.rs:238`), organized as `data/{data_type}/{instrument_id}/{start_ts}-{end_ts}.parquet`,
-queried by instrument id and time range (`query.rs:963`). It has no text search, so TickBrew owns search. Adopting
-the crate brings `datafusion` and `arrow`; it needs a build-time and memory measurement on the reference machine
-before it becomes a dependency. Recording is not part of this contract's first implementation.
+## Syntax
 
-## Names
+- Canonical form: `<scheme>:/<segment>/<segment>/...`, for example
+  `adapter:/cTrader/Fusion%20Markets/demo/10161651/instruments/cfd/EURUSD/quotes`.
+- A segment is the delivered string, case-sensitive, percent-encoded per RFC 3986 (anything outside unreserved
+  characters, so a space is `%20` and `/` is `%2F`). Empty segments are invalid. Clients display segments decoded:
+  "Fusion Markets".
+- HTTP: `<scheme>:/<path>` is `/v1/ns/<scheme>/<path>`. Query parameters follow the path.
+- CLI: `tickbrew read|watch|exec` accept the canonical form and the HTTP path form (`adapter/cTrader/...`).
 
-- **Provider:** the connector kind: `sim`, `ctrader` (later `ib`, `ironbeam`, ...).
-- **Source:** one configured connection of a provider, named by its owner in the configuration, for example
-  `sim` or `fusion-demo`. Unique in the installation. Lowercase ASCII letters, digits and `-`, 1-32 characters.
-  A source records its provider, its venue (the broker or exchange, for display: "Fusion Markets"), its environment
-  (`demo`, `live`, `sim`) and its owner (the user who configured it; none for `sim`).
-- **Symbol:** the venue's own spelling (`EURUSD`, `ESZ6`, `BTC/USD`). In a path it is percent-encoded as one
-  segment (`BTC%2FUSD`).
-- **Instrument path:** `/instruments/<source>/<symbol>`. The same symbol at two sources is two instruments: two
-  brokers quote different prices, and cTrader symbol ids differ between servers.
-- **NautilusTrader id:** the engine is the only place that maps paths to ids. For a broker source it is
-  `<symbol>.<SOURCE>`, where `SOURCE` is the source name in uppercase (`EURUSD.FUSION-DEMO`), one to one in both
-  directions. For `sim`, every simulated account is its own venue (`SIM1`, `SIM2`, ...) and the same synthetic
-  instrument exists on each, so `/instruments/sim/<symbol>` stands for `<symbol>.SIM1`, `<symbol>.SIM2`, ... and
-  an order on a simulated account uses that account's venue.
-- An account belongs to one source; its orders and positions name instruments of that source.
+## Schemes
 
-## Namespace
+| Scheme | Serves | In this feature |
+| --- | --- | --- |
+| `adapter:` | what adapters deliver: accounts, their instruments and data, orders, positions | yes |
+| `search:` | search across every scheme | yes |
+| `users:` | identities (`users:/me` = `GET /v1/whoami`) | `users:/me` only |
+| `settings:` | configuration editable from any client (L3) | reserved |
+| `modules:` | registered modules (journal, scanners, ...) | reserved |
+| `accounts:` | kernel view: union of every account the caller can read, each entry pointing to its `adapter:` name (Plan 9 union) | reserved |
 
-### `/instruments`
+## `adapter:`
 
-- read with query parameters → search results:
-  `GET /v1/ns/instruments?q=eur&provider=ctrader&source=fusion-demo&limit=20`.
-  - `q`: case-insensitive match on symbol and description; ranking exact symbol, then symbol prefix, then
-    substring of symbol or description; ties by source, then symbol. Empty `q` lists everything readable.
-  - `provider`, `source`: optional exact filters. `limit`: 1-200, default 50.
-  - Response: `{"instruments":[<entry>...],"truncated":false}`.
-- `<entry>`: `{"path":"instruments/fusion-demo/EURUSD","symbol":"EURUSD","description":"Euro vs US Dollar",
-  "source":"fusion-demo","provider":"ctrader","venue":"Fusion Markets","environment":"demo","asset_class":"fx",
-  "quote_currency":"USD","price_precision":5,"tick_size":"0.00001","size_increment":"1000","lot_size":"100000"}`.
-  Values follow the wire rules (decimal strings). Fields a source does not know are omitted, never invented.
-- Results contain only instruments the caller can read. This search is the one every client and module uses (the
-  chart's symbol picker, the CLI, later scanners and journals): no module keeps its own instrument list.
+```text
+adapter:/<adapter>/<broker>/<environment>/<account>/
+    balance
+    orders                      (v1 /accounts/<id>/orders)
+    orders/<order command_id>   (v1 /accounts/<id>/orders/<order command_id>)
+    positions                   (v1 /accounts/<id>/positions)
+    instruments
+    instruments/<kind>/<symbol>
+    instruments/<kind>/<symbol>/quotes
+```
 
-### `/instruments/<source>/<symbol>`
+- `<adapter>`: the name the adapter declares: `cTrader`, `sim`.
+- `<broker>`: as delivered (cTrader: `brokerTitleShort` of the account, for example `Fusion Markets`; sim:
+  `TickBrew`).
+- `<environment>`: `demo`, `live` or `sim` (cTrader: from `isLive`).
+- `<account>`: the account number the broker shows (cTrader: `traderLogin`, unique per broker server; sim: the
+  configured id, `SIM-001`). The cTrader `ctidTraderAccountId` stays an internal attribute.
+- `<kind>`: the NautilusTrader instrument kind in snake case (`cfd`, `currency_pair`, `futures_contract`, `equity`,
+  ...), the same vocabulary for every adapter. The broker's own classification (cTrader asset class and symbol
+  category) is an attribute.
+- `<symbol>`: the venue's spelling (`EURUSD`, `ESZ6`, `BTC/USD` → `BTC%2FUSD`).
+- An instrument lives under the account that trades it: its quotes and metadata come from that account's
+  connection, and a broker's market data is licensed to that account.
+- A name whose parts are known only after connecting (cTrader broker and account number) appears once the adapter
+  reports them; before that it does not exist, never a placeholder.
 
-- read → the `<entry>` above. Unknown, or not readable: see Authorization.
+Operations:
 
-### `/instruments/<source>/<symbol>/quotes`
+- Any level above an account (`adapter:/`, `adapter:/cTrader`, `adapter:/cTrader/Fusion%20Markets`, ...): read →
+  `{"path":"adapter:/cTrader","children":[{"name":"Fusion Markets","path":"adapter:/cTrader/Fusion%20Markets"}]}`,
+  listing only children that lead to an account the caller can read.
+- Account: read and the owner's `grant`/`revoke` exec as v1 `/accounts/<id>`, plus `"path"`, `"adapter"`,
+  `"broker"`, `"environment"`. `balance`: read/watch `{"path":...,"currency":"USD","balance":"1000.00",
+  "ts_event":...}` from the engine's account state (absent until reported).
+- `orders`, `orders/<order command_id>`, `positions`: bodies, messages, rules and errors exactly as v1, with
+  `"account"` replaced by `"path"` (the account's canonical name) in every record.
+- `instruments`: read → `{"instruments":[<entry>...]}`. `instruments/<kind>/<symbol>`: read → `<entry>`.
+- `<entry>`: `{"path":"adapter:/cTrader/Fusion%20Markets/demo/10161651/instruments/cfd/EURUSD","symbol":"EURUSD",
+  "kind":"cfd","description":"Euro vs US Dollar","quote_currency":"USD","price_precision":5,"tick_size":"0.00001",
+  "size_increment":"1000","lot_size":"100000","attributes":{"asset_class":"Forex","category":"Majors"}}`. Fields an
+  adapter does not report are omitted, never invented.
+- `.../quotes`: read → last quote `{"path":<instrument path>,"bid":"…","ask":"…","bid_size":"…","ask_size":"…",
+  "ts_event":…}` (`404` `not_found` before the first quote); watch → `{"type":"quote", ...}` per quote. Zero spread is
+  valid.
+- `exec` `submit` on `orders` names the instrument by `"instrument":"<kind>/<symbol>"` (relative to the account)
+  instead of v1 `"symbol"`; other fields unchanged.
 
-- read → last quote `{"path":"instruments/<source>/<symbol>","bid":"…","ask":"…","bid_size":"…","ask_size":"…",
-  "ts_event":…}` (`404` `not_found` before the first quote).
-- watch → `{"type":"quote", ...}` per quote. Zero spread is valid.
-- Later data kinds hang under the same path (`/bars/<timeframe>`, `/history/...` from the catalog).
+## `search:`
 
-### `/market/<symbol>/quotes` (deprecated)
-
-- Kept as an alias of `/instruments/sim/<symbol>/quotes` until every client uses the new path; removed in the next
-  contract version.
+- read `search:?q=eur&kind=instrument&adapter=cTrader&environment=demo&instrument_kind=cfd&limit=20` →
+  `{"results":[{"path":...,"kind":"instrument","title":"EURUSD — Euro vs US Dollar","adapter":"cTrader",
+  "broker":"Fusion Markets","environment":"demo"}],"truncated":false}`.
+- `q`: case-insensitive match on the last segment and the title; ranking exact, then prefix, then substring; ties by
+  path. Empty `q` lists everything readable of the filtered kinds.
+- `kind`: `account` or `instrument` in this feature (orders and positions later). Filters are optional and exact.
+  `limit` 1-200, default 50; out of range `400` `invalid`.
+- Results include only objects the caller can read. Every client and module uses this search (the chart's symbol
+  picker, the CLI, later scanners and journals); no module keeps its own list.
 
 ## Authorization
 
-- `/instruments/sim/**` is readable by every authenticated user (as `/market/**` in Gateway v1).
-- A broker source's instruments and quotes are readable by its owner and by users the owner granted `read` on
-  `/instruments/<source>` (same grant rules as accounts: grantees cannot re-grant). Market data from a broker
-  account is licensed to that account's holder, so it is never public by default.
-- Sources cannot be enumerated: a caller without rights gets `403` `forbidden` for an unknown source and for
-  another user's source alike; search omits them silently.
+- The owner of an account holds `read` and `execute` on its canonical name and on everything below it, and alone
+  grants or revokes there (v1 rules: grantees cannot re-grant; only `read` can be granted).
+- There is no public market data: an instrument's quotes are readable by whoever can read its account.
+- Names cannot be enumerated: below the listing levels, a caller without rights gets `403` `forbidden` for an
+  unknown account and for another user's account alike; listings and search omit what the caller cannot read.
+- Authorization stays central and runs before dispatch.
 
-## Configuration
+## Engine mapping (internal)
 
-A source is configuration, like accounts. Today it is written in the configuration file; the same fields will be
-editable from TickBrew's own UI in any client (maintainer, L3), so they stay plain data the Gateway can serve and,
-later, change, never values compiled into code.
+- The engine announces each account with its name parts, and later account updates when an adapter resolves them
+  at connect time (`docs/protocol-v1.md`).
+- sim: one NautilusTrader venue per account (`SIM1`, `SIM2`, ...), the same synthetic instruments on each.
+- cTrader: one venue per connected account, internal to the engine.
 
-## Non-goals in v1
+## Migration from Gateway v1
 
-Recording and history queries (catalog adoption), symbol aliases across sources ("EURUSD everywhere"), continuous
-futures, option chains, editing sources from the UI.
+| v1 | v2 |
+| --- | --- |
+| `/accounts` | `search:?kind=account` (and `accounts:` later) |
+| `/accounts/<id>` | `adapter:/<adapter>/<broker>/<environment>/<account>` |
+| `/accounts/<id>/orders[/<cmd>]` | `<account name>/orders[/<cmd>]` |
+| `/accounts/<id>/positions` | `<account name>/positions` |
+| `/market/<symbol>/quotes` | `<account name>/instruments/<kind>/<symbol>/quotes` |
+
+v1 paths are removed, not aliased: only TickBrew's own client and CLI consume them, and both move in this feature.
+
+## Data storage
+
+NautilusTrader stores time series and instrument definitions (`ParquetDataCatalog` in `nautilus-persistence`
+0.69.0, laid out as `data/{data_type}/{instrument_id}/{start_ts}-{end_ts}.parquet`, queried by instrument id and
+time range, no text search). TickBrew defines no file format; it names, catalogs, searches and displays. Adopting
+the crate brings `datafusion` and `arrow` and needs a build-time and memory measurement on the reference machine
+first.
+
+## Non-goals in v2
+
+`settings:`, `modules:`, `accounts:` views, searching orders and positions, recording and history, symbol aliases
+across brokers.

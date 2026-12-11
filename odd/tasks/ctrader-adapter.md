@@ -57,9 +57,9 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
   - Instruments: the configured symbol names are resolved with `ProtoOASymbolsListReq` and `ProtoOASymbolByIdReq`;
     each becomes an `InstrumentAny::Cfd` (same type the engine uses for simulated instruments) with price
     precision `digits`, size increment `stepVolume` and lot size `lotSize` in units (volume cents ÷ 100), and is
-    published to the cache. Its NautilusTrader id is `<symbol>.<SOURCE>` per `docs/instruments-v1.md` (S8); the
-    symbol's description and asset class from the venue feed the catalog entry. An unknown symbol fails startup
-    with its name.
+    published to the cache under the account's internal venue (`docs/namespace-v2.md` § Engine mapping). The
+    symbol's description, asset class and category from the venue feed the instrument entry and its attributes
+    (S8). An unknown symbol fails startup with its name.
   - Quotes: `subscribe_quotes` sends `ProtoOASubscribeSpotsReq`; each `ProtoOASpotEvent` becomes a `QuoteTick`
     through `convert::price_from_e5` with nanosecond timestamps; a spot carrying only bid or only ask reuses the
     last known other side, and none is published until both are known. Zero spread (bid == ask) is valid.
@@ -79,10 +79,10 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
   - AC: scripted-server tests for a hedged account with one pending order and two open positions on the same
     symbol, a netted account, an empty account, money with `moneyDigits` 2 and 8, and the local refusal.
 - **S6 — Engine and Gateway integration.**
-  - `EngineConfig` gains an optional `ctrader` list (at most one entry in this slice): the source name and venue
-    display name (S8), the TickBrew account id (its Gateway path), the credentials file path, the
-    `ctidTraderAccountId` and the symbol names. The simulated instruments form the source `sim`. Existing
-    configurations without it load and behave exactly as before.
+  - `EngineConfig` gains an optional `ctrader` list (at most one entry in this slice): the credentials file path,
+    the `ctidTraderAccountId`, the symbol names, and (Gateway configuration) the owner. The account's canonical
+    name `adapter:/cTrader/<brokerTitleShort>/<demo|live>/<traderLogin>` is resolved from the venue at connect time
+    (S8). Configurations without the list load and behave exactly as before.
   - The node registers the cTrader data and execution clients next to the simulated ones; startup reconciliation
     runs for the cTrader client without changing the simulated accounts' behavior.
   - Through the Gateway, with the existing central authorization: `read`/`watch` of the account's quotes, orders,
@@ -97,25 +97,35 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
     `## Log`. No `exec` is sent to the live run.
   - Maintainer test (L3): leave a TickBrew session running with the demo source and give step-by-step instructions
     to test it from the browser the maintainer chooses (ask which one): search EURUSD, watch its chart, see
-    balance and positions, and see an order attempt rejected with the S5 reason.
+    balance and positions under the account's `adapter:` name, and see an order attempt rejected with the S5
+    reason.
   - Docs: the configuration entry, the credentials rules and the read-only limitation, in the existing docs that
     describe engine configuration and the Gateway API.
 
-- **S8 — Instrument identity, catalog and search**, contract `docs/instruments-v1.md`. Maintainer, verbatim (L3):
-  "debemos dejar claros los contratos de como guardar, catalogar, buscar y/o desplegar data en tickbrew
-  (provedor/exchange/symbolname/etc.... [...] Creo que un ticker debe poderse facilmente buscar desde cualquier
-  search o modulo de tickbrew y podriamos bien usar el lenguaje de schemas que propusimos tipo RedoxOS".
-  - Implement in this slice: sources (`sim` and the cTrader source), instrument paths
-    `/instruments/<source>/<symbol>`, the NautilusTrader id mapping, search `read /instruments?q=...`,
-    entry read, quotes read/watch under the instrument path, the deprecated `/market/<symbol>/quotes` alias, and
-    the source authorization (owner and `read` grants; `sim` public; no enumeration).
+- **S8 — Namespace v2: one name for every object**, contract `docs/namespace-v2.md` (replaces the namespace
+  sections of Gateway v1). Maintainer, verbatim (L3): "debemos dejar claros los contratos de como guardar,
+  catalogar, buscar y/o desplegar data en tickbrew (provedor/exchange/symbolname/etc.... [...] Creo que un ticker
+  debe poderse facilmente buscar desde cualquier search o modulo de tickbrew y podriamos bien usar el lenguaje de
+  schemas que propusimos tipo RedoxOS". And (L5): "este contrato debe aplicar a TODO en TickBrew, no solo a los
+  instrumentos [...] debemos usar estrictamente el nombre que el adapter entregue y en otro nivel catalogar si es
+  live o demo (adapter:/cTrader/Fusion_Markets/demo/10161651/cfd/EURUSD/dataStream)". Choices (L5): NautilusTrader
+  instrument kind for the class level; kernel groups below the account; `traderLogin` as the cTrader account
+  segment; namespace v2 inside this feature, v1 paths removed without aliases.
+  - Implement: canonical names and their HTTP and CLI forms; `adapter:` with listing levels, account (read, grant,
+    revoke), `balance`, `orders`, `positions`, `instruments`, instrument entries and `quotes`; `search:` for accounts
+    and instruments; `users:/me`; v1 `/accounts/...` and `/market/...` removed; every record carries `path`; submit
+    names `"instrument":"<kind>/<symbol>"`; authorization by account name with no enumeration; the engine
+    announces name parts (sim now, cTrader at connect in T4).
   - Storage stays NautilusTrader's (`ParquetDataCatalog`); recording is not in this slice.
-  - AC: Gateway tests for search ranking and filters, `limit` and `truncated`, the percent-encoded symbol, search
-    omitting another user's source, `403` alike for an unknown and a foreign source, a grantee reading quotes, the
-    alias, and existing `/market` tests unchanged; the engine `hello` and configuration carry sources.
-- **S9 — Client.** The web client gets a symbol search box backed by `read /instruments?q=...` and charts the chosen
-  instrument from `/instruments/<source>/<symbol>/quotes` (the hard-coded `market/SYN/quotes` goes away); the
-  account selector includes the cTrader account. No new chart gestures, no theming.
+  - AC: Gateway tests through HTTP/WebSocket for every operation above: listing levels showing only readable
+    children, percent-encoded segments (`Fusion%20Markets`, `BTC%2FUSD`), search ranking, filters, `limit` and
+    `truncated`, search and listings omitting another user's account, `403` alike for an unknown and a foreign
+    account, a grantee reading quotes, v1 paths gone (`404`), the v1 order, cancel, modify and position behaviors
+    unchanged under the new names; CLI accepts both forms; the existing workspace suites pass after migration.
+- **S9 — Client.** The web client moves to namespace v2 (S8): a symbol search box backed by
+  `search:?kind=instrument`, the chart fed from the chosen instrument's `quotes`, accounts listed from
+  `search:?kind=account` (the hard-coded `market/SYN/quotes` and `/accounts/...` paths go away), and the cTrader
+  account selectable. No new chart gestures, no theming.
   - AC: Playwright tests against the mock for searching, choosing an instrument and seeing its quotes; the existing
     client tests stay green.
 
@@ -123,19 +133,19 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials, live-account guard) → verifier | open | |
+| T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done, in review | `a04d5ea` |
 | T2 | S4 | writer (agy, then tickbrew-writer) | open | |
 | T3 | S2, S5 | writer (agy, then tickbrew-writer); Risk: item 2 (no trading request on the wire) → verifier | open | |
 | T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
-| T0 | S8 | orchestrator (contract `docs/instruments-v1.md`) | done | |
-| T5 | S8 | writer (agy, then tickbrew-writer); Risk: item 2 (source authorization, no enumeration) → verifier | open | |
+| T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
+| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | open (first agy attempt stashed, superseded) | |
 | T6 | S9 | writer (agy, then tickbrew-writer) | open | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
-crate, so they run one after the other, not in parallel. T5 (Gateway and engine identity) has a surface disjoint
+crate, so they run one after the other, not in parallel. T5 (namespace v2 in Gateway, engine and CLI) has a surface disjoint
 from T1-T3 (cTrader crates) and runs in parallel with them; T4 waits for T2, T3 and T5; T6 waits for T5. Forecast:
-about 2,600 authored changed lines, so the
+about 3,500 authored changed lines (T1 alone landed about 1,400 net, mostly tests), so the
 delivery strategy applies when the maintainer asks to publish.
 
 ## Log
@@ -175,3 +185,36 @@ esto, continúa." Changes: S2 forward constraint; S8 and S9 added; S4, S6, S7 up
 (`nautilus-persistence` 0.69.0) keyed by data type and instrument id, without text search and with a heavy
 `datafusion` dependency; decision: NautilusTrader stores, TickBrew names, catalogs, searches and displays.
 The browser-test step is now a CLAUDE.md workflow rule.
+
+**L4 (2026-12-11):** Contract fix: `sim` keeps one NautilusTrader venue per account (`SYN.SIM1`, ...), so the
+`<symbol>.<SOURCE>` mapping applies to broker sources only (`205738b`). T1 and T5 launched in parallel on the agy
+writer (Writer trigger (a): independent units, disjoint surfaces — T1 the two cTrader crates and `Cargo.lock`, T5
+proto/engine/gateway/CLI). The orchestrator writes the S8 sections of `docs/gateway-api-v1.md` and
+`docs/protocol-v1.md` after T5 returns.
+
+**L5 (2026-12-11):** Maintainer, verbatim: "Lo ideal sería podernos catalogar con tipo schema como en Redox:
+'provider:/ctrader/data/FusionMarkets/ticker/extras:cfd' No tengo conocimiento a la fecha, si es que ya lo hiciste,
+como diseñaste esta arquitectura para alcanzar "objetos" dentro de TickBrew y todos puedan ser facilmente buscables,
+alcanzables, rastreables, accesibles, etc... pero esta es una idea que ahorita me surgió y se me olvidó mencionarte en
+mi pasado prompt." Then, on the naming options: "Tu primera opción, la que recomendaste se ve adecuada, pero recuerda
+que este contrato debe aplicar a TODO en TickBrew, no solo a los instrumentos, por eso mi ejemplo apuntaba al scheme
+'adapter' como el módulo "root" de quien entrega que al sistema. Tamibén nombraste 'fusion-demo', me supongo es un
+nombre genérico que escogiste, debemos usar estrictamente el nombre que el adapter entregue y en otro nivel catalogar
+si es live o demo (adapter:/cTrader/Fusion_Markets/demo/10161651/cfd/EURUSD/dataStream) Esto es un ejemplo, pero la
+jerarquia entre dataStream, execution, etc puede estar logicamente administrada por el kernel de trickbrew. Bueno, al
+menos esto entiendo, pero al estar nosotros sujetos a NautilusTrader, este es la autoridad del internal engine,
+nosotros solo debemos ser un wrapper que traduzca lo que pasa bajo el capote y lo haga de una maneja lo
+suficientemetne lógica, racional y facil de seguir, incluso si el día de mañana decidimos diseñar nuestro propio fork
+del nucleo nautilusTrader aplicando este tipo de metodologías internas." Choices: "Tipo de NautilusTrader
+(Recomendado)", "Grupos del kernel (Recomendado)", "traderLogin (Recomendado)", "Namespace v2 dentro de esta feature
+(Recomendado)". cTrader fields checked in the vendored proto: `brokerTitleShort`, `traderLogin` (shown in the UI,
+unique per broker server), `isLive`, asset class and symbol category names. `docs/instruments-v1.md` became
+`docs/namespace-v2.md`; S4, S6, S7, S8, S9 updated; T5 rewritten.
+
+**L6 (2026-12-11):** Both agy writer runs stopped on the agy Claude quota (429, resets in about 161 h); `write.sh`
+exited 0 without a `## Report`. T5's partial edits (engine and proto, instruments v1 shape) were stashed
+(`stash@{0}`) and are superseded by namespace v2. T1 was finished by tickbrew-writer: 15 session tests plus the
+moved probe suites; the orchestrator re-ran `cargo test -p tickbrew-ctrader -p tickbrew-ctrader-probe` (all green)
+and committed `a04d5ea`. `cargo clippy` is not installed on this machine (Fedora `rust` without the `clippy`
+package) and CI does not run it, so clippy is not part of the checks. Neon review and the independent verifier of
+T1 are running.
