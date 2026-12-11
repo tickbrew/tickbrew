@@ -90,7 +90,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T1 | S2, S3 | tickbrew-writer (agy Claude quota 0%) | done | `bef95e5`, `84d1320`; docs `4834ed5`, `2b65036` (L5, L6) |
 | T2 | S4, S5 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L9) | done (leftovers in T3 step 0; L15) | `0eba79f`, `eeae6eb` (L11, L15) |
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
-| T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | in review | `7061228` (L19) |
+| T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer | todo | |
 | T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
 
@@ -297,3 +297,13 @@ a fixed 1500 ms; (3) `watch --help` marks only the order path read-only. Pre-exi
 socket write error `link.rs` marks orders and positions lost while the reader can still apply buffered events (same
 as orders). One fix batch launched on tickbrew-writer (`t4-fix-prompt.md`): the three findings plus the per-cycle
 records of L19. T5 note: the client must key positions by `position_id` and `ts_opened`.
+
+**L21 (2026-12-11):** T4 fix batch committed as `fe2bda3` (6 files, +308/-103 with the docs): `PositionBook` keyed by
+(account, `position_id`, `ts_opened`); one `average` helper for order and position averages; position protocol tests
+wait for the expected events plus a later quote (a latent T4 race in `cancel_of_a_filled_order_is_invalid_state...`
+fixed the same way); help marks `accounts` and `accounts/<id>` read only. RED observed for A (key without `ts_opened`:
+netting and flip unit tests fail) and B (`"100.29"`); D had no RED. Trailing-zero removal turns exact averages such as
+`"100.00"` into `"100"`, per the contract. `cargo test --workspace`: 0 failures (engine protocol 56, ~117 s). Neon
+pass 2 (`/var/tmp/tickbrew-gateway-v1/neon-t4-r2.md`): all three FIXED, per-cycle book checked, no new defects, NO
+BLOCKERS. T4 done. Next: T5 (S10, client to `/v1`, `fills[]`, positions keyed by `position_id` and `ts_opened` if the
+client shows them).
