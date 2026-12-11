@@ -189,7 +189,7 @@ data about the other command, and is not forwarded.
 - Nothing is resent. A later authoritative event for the command sets its state and `late: true`.
 
 ### `/accounts/<id>/positions`
-- read → `{"positions":[<position>...]}` in opening order, open and closed.
+- read → `{"positions":[<position>...]}`, one record per position cycle, open and closed, in opening order.
 - watch → first `{"type":"snapshot","positions":[...]}`, then `{"type":"position_update","position":<position>}` on
   every change.
 - Right: `read` on the account, like orders.
@@ -203,6 +203,14 @@ data about the other command, and is not forwarded.
 ```
 
 - Values come only from the engine's `position_event`; the Gateway computes none.
+- A record is one cycle of a position, identified by (`position_id`, `ts_opened`). On a `netting` account
+  NautilusTrader reuses one `position_id` for every cycle of an instrument (a close then a reopen, or a flip, which
+  arrives as `closed` then `opened`), and each cycle's `realized_pnl` starts from zero. An `opened` event starts a
+  new record; `changed` and `closed` update the record of the same `position_id` and `ts_opened`. Closed cycles stay
+  listed with their own realized PnL. Clients key records by `position_id` and `ts_opened`, never by `position_id`
+  alone.
+- `position_id` format is NautilusTrader's: `<symbol>.<venue>-<strategy>` on `netting` accounts (as above), a
+  per-opening-fill id such as `SIM1-0-1` on `hedging` accounts. Treat it as opaque.
 - `state` is `open` or `closed` from the engine, or `unknown` (Gateway) when the engine link was lost while the
   position was open. A later engine event restores the engine's state.
 

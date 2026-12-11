@@ -50,6 +50,24 @@ pub enum OrderEventKind {
     Expired,
 }
 
+/// The NautilusTrader position events the engine translates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionEventKind {
+    Opened,
+    Changed,
+    Closed,
+}
+
+/// A position's side as of an event; `flat` once it is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionSide {
+    Long,
+    Short,
+    Flat,
+}
+
 /// NautilusTrader's order status after an event (`order_event.status`): the authoritative order state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -210,6 +228,26 @@ pub enum EngineMessage {
         trigger_price: Option<String>,
         #[serde(default)]
         reason: Option<String>,
+        ts_event: u64,
+        ts_init: u64,
+    },
+    /// One NautilusTrader position event, with the position's values as of that event.
+    PositionEvent {
+        event: PositionEventKind,
+        /// The configured TickBrew account id.
+        account: String,
+        symbol: String,
+        position_id: String,
+        side: PositionSide,
+        quantity: String,
+        avg_px_open: String,
+        /// `null` until NautilusTrader has one.
+        avg_px_close: Option<String>,
+        realized_pnl: String,
+        currency: String,
+        ts_opened: u64,
+        /// `null` until the position is closed.
+        ts_closed: Option<u64>,
         ts_event: u64,
         ts_init: u64,
     },
@@ -730,6 +768,22 @@ mod tests {
                 code: ErrorCode::Busy,
                 message: "m".into(),
             },
+            EngineMessage::PositionEvent {
+                event: PositionEventKind::Closed,
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                position_id: "SYN.SIM1-TICKBREW-001".into(),
+                side: PositionSide::Flat,
+                quantity: "0".into(),
+                avg_px_open: "99.75".into(),
+                avg_px_close: Some("100.25".into()),
+                realized_pnl: "2.00".into(),
+                currency: "USD".into(),
+                ts_opened: 1_765_000_000_250_000_000,
+                ts_closed: Some(1_765_000_001_250_000_000),
+                ts_event: 1_765_000_001_250_000_000,
+                ts_init: 1_765_000_001_250_000_000,
+            },
             EngineMessage::Pong { nonce: 7 },
         ];
         for msg in msgs {
@@ -1110,6 +1164,51 @@ mod tests {
             (ErrorCode::InvalidState, "invalid_state"),
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn position_event_wire_shape_matches_the_contract() {
+        let line = r#"{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN","position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}"#;
+        let msg = decode_engine(line).unwrap();
+        assert_eq!(
+            msg,
+            EngineMessage::PositionEvent {
+                event: PositionEventKind::Changed,
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                position_id: "SYN.SIM1-TICKBREW-001".into(),
+                side: PositionSide::Long,
+                quantity: "4".into(),
+                avg_px_open: "99.75".into(),
+                avg_px_close: None,
+                realized_pnl: "0.00".into(),
+                currency: "USD".into(),
+                ts_opened: 1_765_000_000_250_000_000,
+                ts_closed: None,
+                ts_event: 1_765_000_000_250_000_000,
+                ts_init: 1_765_000_000_250_000_000,
+            }
+        );
+        // The nulls are part of the shape: they are sent, not omitted, and the key order is the contract's.
+        assert_eq!(encode_engine(&msg).unwrap(), line);
+    }
+
+    #[test]
+    fn position_event_names_are_wire_names() {
+        for (kind, name) in [
+            (PositionEventKind::Opened, "opened"),
+            (PositionEventKind::Changed, "changed"),
+            (PositionEventKind::Closed, "closed"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        }
+        for (side, name) in [
+            (PositionSide::Long, "long"),
+            (PositionSide::Short, "short"),
+            (PositionSide::Flat, "flat"),
+        ] {
+            assert_eq!(serde_json::to_value(side).unwrap(), name);
         }
     }
 }

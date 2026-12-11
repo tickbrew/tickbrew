@@ -17,6 +17,7 @@ use crate::{
     link::EngineLink,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted},
+    positions::PositionBook,
 };
 
 /// A configured account, its owner and how it handles positions.
@@ -44,6 +45,7 @@ pub struct Accounts {
     users: Vec<String>,
     access: Arc<AccessControl>,
     orders: Arc<OrderBook>,
+    positions: Arc<PositionBook>,
     engine: EngineLink,
     instruments: Vec<InstrumentConfig>,
     deadline: Duration,
@@ -55,6 +57,7 @@ impl Accounts {
         users: Vec<String>,
         access: Arc<AccessControl>,
         orders: Arc<OrderBook>,
+        positions: Arc<PositionBook>,
         engine: EngineLink,
         instruments: Vec<InstrumentConfig>,
         deadline: Duration,
@@ -64,6 +67,7 @@ impl Accounts {
             users,
             access,
             orders,
+            positions,
             engine,
             instruments,
             deadline,
@@ -77,7 +81,8 @@ impl Accounts {
             .ok_or_else(|| ApiError::not_found(format!("unknown account {id}")))
     }
 
-    /// Splits `sub` into the account id and the remainder (`""`, `"orders"` or `"orders/<order command_id>"`) without looking the account up,
+    /// Splits `sub` into the account id and the remainder (`""`, `"orders"`, `"orders/<order command_id>"` or
+    /// `"positions"`) without looking the account up,
     /// so authorization never depends on whether the id exists.
     fn split(sub: &str) -> Result<(Option<&str>, &str), ApiError> {
         if sub.is_empty() {
@@ -86,7 +91,7 @@ impl Accounts {
         let rest = sub.strip_prefix('/').unwrap_or("");
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         match tail {
-            "" | "orders" => Ok((Some(id), tail)),
+            "" | "orders" | "positions" => Ok((Some(id), tail)),
             t if t
                 .strip_prefix("orders/")
                 .is_some_and(|o| !o.is_empty() && !o.contains('/')) =>
@@ -368,8 +373,10 @@ impl Module for Accounts {
         };
         match (op, tail) {
             (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
-            (Op::Watch, "orders") => Ok(Requirement::Right(Right::Read)),
-            (Op::Watch, _) => Err(ApiError::not_found("only /orders can be watched")),
+            (Op::Watch, "orders" | "positions") => Ok(Requirement::Right(Right::Read)),
+            (Op::Watch, _) => Err(ApiError::not_found(
+                "only /orders and /positions can be watched",
+            )),
             // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
             // the path is rejected by `exec`, after authorization.
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
@@ -408,6 +415,9 @@ impl Module for Accounts {
         if tail == "orders" {
             return Ok(json!({"orders": self.orders.orders_of(&account.id)}));
         }
+        if tail == "positions" {
+            return Ok(json!({"positions": self.positions.positions_of(&account.id)}));
+        }
         if let Some(order_id) = tail.strip_prefix("orders/") {
             return match self.orders.order_of_account(&account.id, order_id) {
                 Some(order) => Ok(json!({"order": order})),
@@ -425,8 +435,15 @@ impl Module for Accounts {
     }
 
     async fn watch(&self, _: &Caller, sub: &str) -> Result<WatchSource, ApiError> {
-        let (account, _) = self.parse(sub)?;
+        let (account, tail) = self.parse(sub)?;
         let account = account.ok_or_else(|| ApiError::not_found("not watchable"))?;
+        if tail == "positions" {
+            let (positions, rx) = self.positions.snapshot_and_subscribe(&account.id);
+            return Ok(WatchSource {
+                initial: vec![json!({"type": "snapshot", "positions": positions})],
+                rx,
+            });
+        }
         let (orders, rx) = self.orders.snapshot_and_subscribe(&account.id);
         Ok(WatchSource {
             initial: vec![json!({"type": "snapshot", "orders": orders})],

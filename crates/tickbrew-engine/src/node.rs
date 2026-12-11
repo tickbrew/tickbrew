@@ -29,10 +29,10 @@ use nautilus_live::node::{LiveNode, NodeRunMode, NodeState};
 use nautilus_model::{
     data::{Data, QuoteTick},
     enums::{
-        AccountType, AssetClass, BookType, OmsType, OrderSide, OrderStatus, TimeInForce,
-        TriggerType,
+        AccountType, AssetClass, BookType, OmsType, OrderSide, OrderStatus, PositionSide,
+        TimeInForce, TriggerType,
     },
-    events::OrderEventAny,
+    events::{OrderEventAny, PositionEvent},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
     },
@@ -43,7 +43,8 @@ use nautilus_model::{
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 use rust_decimal::Decimal;
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, OrderEventKind, OrderStatus as WireStatus, OrderType, Side,
+    EngineMessage, ErrorCode, OrderEventKind, OrderStatus as WireStatus, OrderType,
+    PositionEventKind, PositionSide as WireSide, Side,
     config::{AccountConfig, EngineConfig, InstrumentConfig, Oms},
 };
 use tokio::{
@@ -66,6 +67,13 @@ pub struct AccountDef {
     pub name: String,
     pub venue: String,
     pub oms: Oms,
+}
+
+impl AccountDef {
+    /// The NautilusTrader account id of this account (`SIM<n>-001`); never on the wire.
+    pub fn nautilus_account(&self) -> String {
+        format!("{}-001", self.venue)
+    }
 }
 
 /// The accounts of `config` with their venues.
@@ -312,7 +320,7 @@ fn sandbox_config(
         .map_err(|e| anyhow::anyhow!("starting_balance {:?}: {e}", def.starting_balance))?;
     Ok(SandboxExecutionClientConfig {
         // NautilusTrader account ids need an `ISSUER-NUMBER` shape; a TickBrew account id is any non-empty text.
-        account_id: AccountId::from(format!("{}-001", account.venue).as_str()),
+        account_id: AccountId::from(account.nautilus_account().as_str()),
         venue: Venue::new(&account.venue),
         starting_balances: vec![
             Money::new_checked(balance, cur)
@@ -603,9 +611,7 @@ fn translate(
     let (filled_qty, leaves_qty, avg_px) = (
         Some(order.filled_qty().to_string()),
         Some(order.leaves_qty().to_string()),
-        order
-            .avg_px()
-            .map(|d| d.round_dp(9).normalize().to_string()),
+        order.avg_px().map(average),
     );
     let (quantity, price, trigger_price) = match event {
         OrderEventAny::Updated(e) => (
@@ -636,6 +642,118 @@ fn translate(
         leaves_qty,
         avg_px,
         reason,
+        ts_event: ts_event.as_u64(),
+        ts_init: ts_init.as_u64(),
+    }))
+}
+
+/// An average price as the wire carries it: not a price on the tick grid, so rounded to at most 9 decimal
+/// places with trailing zeros removed. Used by `order_event.avg_px` and `position_event.avg_px_open/close`.
+fn average(value: Decimal) -> String {
+    value.round_dp(9).normalize().to_string()
+}
+
+/// A decimal with `precision` places, as the wire carries prices and money.
+fn fixed(value: Decimal, precision: u8) -> String {
+    format!("{value:.*}", usize::from(precision))
+}
+
+/// The wire message of a NautilusTrader position event, with the values the event itself carries (the cached
+/// position may have moved on since); `None` for events the protocol does not carry. The account and the symbol
+/// are the TickBrew ones, found through the same account table the order events use.
+fn position_message(
+    event: &PositionEvent,
+    accounts: &[AccountDef],
+) -> Result<Option<EngineMessage>, String> {
+    let (kind, e_account, instrument, position_id, side, quantity, avg_px_open, avg_px_close) =
+        match event {
+            PositionEvent::PositionOpened(e) => (
+                PositionEventKind::Opened,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                None,
+            ),
+            PositionEvent::PositionChanged(e) => (
+                PositionEventKind::Changed,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                e.avg_px_close,
+            ),
+            PositionEvent::PositionClosed(e) => (
+                PositionEventKind::Closed,
+                e.account_id,
+                e.instrument_id,
+                e.position_id,
+                e.side,
+                e.quantity,
+                e.avg_px_open,
+                e.avg_px_close,
+            ),
+            // A commission adjustment is not a position event of the protocol.
+            PositionEvent::PositionAdjusted(_) => return Ok(None),
+        };
+    let account = accounts
+        .iter()
+        .find(|a| a.nautilus_account() == e_account.to_string())
+        .ok_or_else(|| format!("a position event of unknown account {e_account}"))?;
+    let (currency, realized, ts_opened, ts_closed, ts_event, ts_init) = match event {
+        PositionEvent::PositionOpened(e) => (
+            e.currency,
+            e.realized_pnl,
+            e.ts_event,
+            None,
+            e.ts_event,
+            e.ts_init,
+        ),
+        PositionEvent::PositionChanged(e) => (
+            e.currency,
+            e.realized_pnl,
+            e.ts_opened,
+            None,
+            e.ts_event,
+            e.ts_init,
+        ),
+        PositionEvent::PositionClosed(e) => (
+            e.currency,
+            e.realized_pnl,
+            e.ts_opened,
+            e.ts_closed,
+            e.ts_event,
+            e.ts_init,
+        ),
+        PositionEvent::PositionAdjusted(_) => unreachable!("returned above"),
+    };
+    let side = match side {
+        PositionSide::Long => WireSide::Long,
+        PositionSide::Short => WireSide::Short,
+        PositionSide::Flat => WireSide::Flat,
+    };
+    // The PnL is in the position's cost currency; a missing one is zero in it.
+    let (realized_pnl, pnl_currency) = match realized {
+        Some(m) => (fixed(m.as_decimal(), m.currency.precision), m.currency),
+        None => (fixed(Decimal::ZERO, currency.precision), currency),
+    };
+    Ok(Some(EngineMessage::PositionEvent {
+        event: kind,
+        account: account.name.clone(),
+        symbol: instrument.symbol.to_string(),
+        position_id: position_id.to_string(),
+        side,
+        quantity: quantity.to_string(),
+        avg_px_open: average(avg_px_open),
+        avg_px_close: avg_px_close.map(average),
+        realized_pnl,
+        currency: pnl_currency.code.to_string(),
+        ts_opened: ts_opened.as_u64(),
+        ts_closed: ts_closed.map(|t| t.as_u64()),
         ts_event: ts_event.as_u64(),
         ts_init: ts_init.as_u64(),
     }))
@@ -851,6 +969,28 @@ async fn run_node(
                     return;
                 }
                 match report(&history, position, m) {
+                    Ok(Some(msg)) => {
+                        let _ = out.send(msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => fatal.raise(e),
+                }
+            }),
+            None,
+        );
+    }
+
+    {
+        let out = out.clone();
+        let fatal = fatal.clone();
+        let accounts = accounts.clone();
+        msgbus::subscribe_position_events(
+            "events.position.*".into(),
+            TypedHandler::from_with_id("tickbrew-position-events", move |event: &PositionEvent| {
+                if fatal.raised() {
+                    return;
+                }
+                match position_message(event, &accounts) {
                     Ok(Some(msg)) => {
                         let _ = out.send(msg);
                     }

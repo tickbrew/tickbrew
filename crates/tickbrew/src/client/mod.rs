@@ -40,6 +40,15 @@ exit codes:
   3 refused by the Gateway (401, 403, 404, 400, 409; error JSON on stderr)
   4 engine_unavailable, or the Gateway could not be reached (nothing was forwarded)";
 
+/// The namespace paths `read` and `watch` take (`docs/gateway-api-v1.md` § Namespace).
+const RESOURCES: &str = "paths:
+  accounts                         the accounts you can read (read only)
+  accounts/<id>                    one account (read only)
+  accounts/<id>/orders             orders (watch: snapshot, then order_update)
+  accounts/<id>/orders/<order command_id>   one order (read only)
+  accounts/<id>/positions          positions, open and closed (watch: snapshot, then position_update)
+  market/<symbol>/quotes           the last quote (watch: every quote)";
+
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order or command is unknown)
   6 the order was denied (engine risk) or rejected (venue), or a cancel or modify was rejected, superseded or\n    refused by the engine; the outcome is still printed, with its reason";
@@ -48,12 +57,12 @@ pub fn help(command: &str) -> String {
     match command {
         "read" => format!(
             "usage: tickbrew read [options] <path>\n\nPrint the JSON snapshot of a namespace path as one line.\n\
-             <path> may start with or without a leading /.\n\n{COMMON_OPTIONS}"
+             <path> may start with or without a leading /.\n\n{RESOURCES}\n\n{COMMON_OPTIONS}"
         ),
         "watch" => format!(
             "usage: tickbrew watch [options] <path>\n\nStream a namespace path: one JSON line per message, flushed per line.\n\
              The final {{\"type\":\"closed\",...}} message is printed and the command exits (3 for grant_revoked,\n\
-             otherwise 0). A stream that ends without it exits 1.\n\n{COMMON_OPTIONS}"
+             otherwise 0). A stream that ends without it exits 1.\n\n{RESOURCES}\n\n{COMMON_OPTIONS}"
         ),
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\

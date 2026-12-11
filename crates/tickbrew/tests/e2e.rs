@@ -15,7 +15,8 @@ use std::{
 use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    EngineMessage, OrderEventKind, OrderStatus, config::EngineConfig, encode_engine,
+    EngineMessage, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
+    config::EngineConfig, encode_engine,
 };
 
 #[test]
@@ -2364,4 +2365,361 @@ fn losing_the_engine_makes_an_open_command_unknown_and_the_order_unknown() {
     let command = &order["commands"][0];
     assert_eq!(command["state"], "unknown");
     assert_eq!(command["unknown_reason"], "engine_link_lost");
+}
+
+// ---- positions (gateway-v1 T4: S8) ----
+
+const POSITIONS: &str = "/v1/ns/accounts/SIM-001/positions";
+
+/// A market order on `account` for `symbol`; `side` is `buy` or `sell`.
+fn market(
+    server: &Server,
+    token: &str,
+    account: &str,
+    symbol: &str,
+    side: &str,
+    quantity: &str,
+    id: &str,
+) {
+    let path = format!("/v1/ns/accounts/{account}/orders");
+    let (status, body) = server.post(
+        &path,
+        token,
+        &json!({"op":"submit","command_id":id,"symbol":symbol,"side":side,
+                "order_type":"market","quantity":quantity}),
+    );
+    assert_eq!(status, 202, "{body}");
+}
+
+/// Polls `path` until `pred` holds for its `positions`.
+fn wait_positions(
+    server: &Server,
+    path: &str,
+    token: &str,
+    pred: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, body) = server.get(path, Some(token));
+        if let Some(list) = body["positions"].as_array()
+            && pred(list)
+        {
+            return list.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for positions: {body}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Next `position_update` whose position satisfies `pred`.
+fn next_position_update(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let v = ws.next_of_type("position_update", left.max(Duration::from_millis(1)));
+        if pred(&v["position"]) {
+            return v["position"].clone();
+        }
+    }
+}
+
+#[test]
+fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let (alice, bob) = ("dev-alice", "dev-bob");
+
+    assert_eq!(
+        server.get(POSITIONS, Some(alice)),
+        (200, json!({"positions": []}))
+    );
+    // Rights as for orders: bob has none on SIM-001, an unknown account is the same 403, no token is 401.
+    for path in [POSITIONS, "/v1/ns/accounts/SIM-009/positions"] {
+        let (status, body) = server.get(path, Some(bob));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (403, Some("forbidden")),
+            "{path}"
+        );
+        assert_eq!(http_status(&Ws::open(server.addr, path, bob)), Some(403));
+    }
+    assert_eq!(
+        server
+            .get("/v1/ns/accounts/SIM-009/positions", Some(alice))
+            .0,
+        403
+    );
+    assert_eq!(server.get(POSITIONS, None).0, 401);
+    assert_eq!(
+        http(
+            server.addr,
+            "POST",
+            POSITIONS,
+            Some(alice),
+            Some("{\"op\":\"submit\"}")
+        )
+        .0,
+        400,
+        "positions are not executable"
+    );
+
+    let mut watch = server.ws(POSITIONS, alice);
+    let snapshot = watch.next_of_type("snapshot", Duration::from_secs(10));
+    assert_eq!(snapshot, json!({"type": "snapshot", "positions": []}));
+
+    market(&server, alice, "SIM-001", "SYN", "buy", "4", ID_A);
+    let opened = next_position_update(&mut watch, |p| p["quantity"] == "4");
+    assert_eq!(opened["state"], "open");
+    assert_eq!(opened["side"], "long");
+    market(&server, alice, "SIM-001", "SYN", "buy", "2", ID_B);
+    let changed = next_position_update(&mut watch, |p| p["quantity"] == "6");
+    assert_eq!(changed["position_id"], opened["position_id"]);
+    assert_eq!(changed["ts_opened"], opened["ts_opened"]);
+    assert_eq!(changed["state"], "open");
+
+    // The fills carry the position's id.
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "filled");
+    assert_eq!(order["fills"][0]["position_id"], opened["position_id"]);
+
+    market(&server, alice, "SIM-001", "SYN", "sell", "6", ID_C);
+    let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
+    let list = wait_positions(&server, POSITIONS, alice, |l| {
+        l.len() == 1 && l[0]["state"] == "closed"
+    });
+    assert_eq!(list[0], closed, "read and watch show the same position");
+    let position = &list[0];
+    assert_eq!(
+        (
+            position["position_id"].clone(),
+            position["account"].clone(),
+            position["symbol"].clone(),
+            position["side"].clone(),
+            position["quantity"].clone(),
+            position["avg_px_open"].clone(),
+            position["avg_px_close"].clone(),
+            position["realized_pnl"].clone(),
+            position["currency"].clone(),
+        ),
+        (
+            opened["position_id"].clone(),
+            json!("SIM-001"),
+            json!("SYN"),
+            json!("flat"),
+            json!("0"),
+            json!("100.25"),
+            json!("100"),
+            json!("-1.50"),
+            json!("USD"),
+        )
+    );
+    assert!(position["ts_opened"].is_u64() && position["ts_closed"].is_u64());
+    assert!(position["ts_event"].as_u64() >= position["ts_opened"].as_u64());
+    let mut keys: Vec<_> = position.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "account",
+            "avg_px_close",
+            "avg_px_open",
+            "currency",
+            "position_id",
+            "quantity",
+            "realized_pnl",
+            "side",
+            "state",
+            "symbol",
+            "ts_closed",
+            "ts_event",
+            "ts_opened"
+        ]
+    );
+
+    // A grantee with `read` sees the same list.
+    let (status, _) = server.post(
+        "/v1/ns/accounts/SIM-001",
+        alice,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        server.get(POSITIONS, Some(bob)),
+        (200, json!({"positions": list}))
+    );
+}
+
+#[test]
+fn a_netting_position_that_closes_and_opens_again_is_two_records_of_the_same_id() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    let mut watch = server.ws(POSITIONS, alice);
+    watch.next_of_type("snapshot", Duration::from_secs(10));
+
+    market(&server, alice, "SIM-001", "SYN", "buy", "4", ID_A);
+    let first = next_position_update(&mut watch, |p| p["quantity"] == "4");
+    market(&server, alice, "SIM-001", "SYN", "sell", "4", ID_B);
+    let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
+    assert_eq!(closed["position_id"], first["position_id"]);
+    assert_eq!(closed["ts_opened"], first["ts_opened"]);
+    market(&server, alice, "SIM-001", "SYN", "buy", "3", ID_C);
+    let second = next_position_update(&mut watch, |p| p["quantity"] == "3");
+    // Netting keeps one position_id for the instrument; the new cycle is a new record.
+    assert_eq!(second["position_id"], first["position_id"]);
+    assert_ne!(second["ts_opened"], first["ts_opened"]);
+    assert_eq!(second["state"], "open");
+
+    let list = wait_positions(&server, POSITIONS, alice, |l| l.len() == 2);
+    assert_eq!(list, [closed.clone(), second.clone()], "opening order");
+    assert_eq!(
+        (
+            &list[0]["state"],
+            &list[0]["realized_pnl"],
+            &list[0]["quantity"]
+        ),
+        (&json!("closed"), &json!("-1.00"), &json!("0"))
+    );
+    assert_eq!(list[1]["ts_closed"], Value::Null);
+}
+
+#[test]
+fn a_hedging_account_from_the_config_shows_a_position_per_opening_fill() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.json");
+    std::fs::write(&config, CONFIG_FILE).unwrap();
+    let server = Server::start_in(dir, &["--config".into(), config.to_str().unwrap().into()]);
+    let (carol, dan) = ("tok-carol", "tok-dan");
+    // ACC-1 is hedging: two buys, two positions. ACC-2 is netting: two buys, one position.
+    market(&server, carol, "ACC-1", "AAA", "buy", "5", ID_A);
+    market(&server, carol, "ACC-1", "AAA", "buy", "5", ID_B);
+    market(&server, dan, "ACC-2", "AAA", "buy", "5", ID_C);
+    market(&server, dan, "ACC-2", "AAA", "buy", "5", ID_D);
+    let hedged = wait_positions(&server, "/v1/ns/accounts/ACC-1/positions", carol, |l| {
+        l.len() == 2
+    });
+    assert_ne!(
+        hedged[0]["position_id"], hedged[1]["position_id"],
+        "{hedged:?}"
+    );
+    for p in &hedged {
+        assert_eq!(
+            (
+                p["account"].clone(),
+                p["symbol"].clone(),
+                p["state"].clone(),
+                p["quantity"].clone()
+            ),
+            (json!("ACC-1"), json!("AAA"), json!("open"), json!("5"))
+        );
+    }
+    let netted = wait_positions(&server, "/v1/ns/accounts/ACC-2/positions", dan, |l| {
+        l.len() == 1 && l[0]["quantity"] == "10"
+    });
+    assert_eq!(netted[0]["account"], "ACC-2");
+    // Each account's positions are its own.
+    assert_eq!(
+        server.get("/v1/ns/accounts/ACC-1/positions", Some(dan)).0,
+        403
+    );
+}
+
+/// A `position_event` from the stub engine for `SIM-001` / `SYN`.
+fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) -> EngineMessage {
+    let closed = event == PositionEventKind::Closed;
+    EngineMessage::PositionEvent {
+        event,
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        position_id: position_id.into(),
+        side: if closed {
+            PositionSide::Flat
+        } else {
+            PositionSide::Long
+        },
+        quantity: quantity.into(),
+        avg_px_open: "99.75".into(),
+        avg_px_close: closed.then(|| "100.00".to_owned()),
+        realized_pnl: "1.00".into(),
+        currency: "USD".into(),
+        ts_opened: 1_765_000_000_250_000_000,
+        ts_closed: closed.then_some(1_765_000_001_000_000_000),
+        ts_event: 1_765_000_001_000_000_000,
+        ts_init: 1_765_000_001_000_000_000,
+    }
+}
+
+#[test]
+fn the_latest_event_of_a_cycle_wins_in_opening_order_and_link_loss_makes_open_positions_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    for (event, id, qty) in [
+        (PositionEventKind::Opened, "P-1", "4"),
+        (PositionEventKind::Opened, "P-2", "1"),
+        (PositionEventKind::Changed, "P-1", "6"),
+        (PositionEventKind::Closed, "P-2", "0"),
+        (PositionEventKind::Opened, "P-3", "2"),
+    ] {
+        stub.send(&stub_position(event, id, qty));
+    }
+    let list = wait_positions(&server, POSITIONS, alice, |l| {
+        l.len() == 3 && l[0]["quantity"] == "6" && l[1]["state"] == "closed"
+    });
+    assert_eq!(
+        list.iter()
+            .map(|p| (
+                p["position_id"].as_str().unwrap(),
+                p["state"].as_str().unwrap(),
+                p["quantity"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("P-1", "open", "6"),
+            ("P-2", "closed", "0"),
+            ("P-3", "open", "2")
+        ],
+        "opening order, latest event per cycle"
+    );
+    assert_eq!(list[1]["avg_px_close"], "100.00");
+
+    let mut watch = server.ws(POSITIONS, alice);
+    let snapshot = watch.next_of_type("snapshot", Duration::from_secs(10));
+    assert_eq!(snapshot["positions"], json!(list));
+
+    // The engine goes away: open positions are unknown with the values the engine last reported; the closed
+    // one is unchanged. Watchers hear about every change.
+    stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    let mut unknown = Vec::new();
+    while unknown.len() < 2 {
+        let p = next_position_update(&mut watch, |_| true);
+        unknown.push(p);
+    }
+    unknown.sort_by_key(|p| p["position_id"].as_str().unwrap().to_owned());
+    assert_eq!(
+        unknown
+            .iter()
+            .map(|p| (
+                p["position_id"].clone(),
+                p["state"].clone(),
+                p["quantity"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (json!("P-1"), json!("unknown"), json!("6")),
+            (json!("P-3"), json!("unknown"), json!("2"))
+        ]
+    );
+    let after = wait_positions(&server, POSITIONS, alice, |l| l[0]["state"] == "unknown");
+    assert_eq!(
+        after
+            .iter()
+            .map(|p| p["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["unknown", "closed", "unknown"]
+    );
+    assert_eq!(after[1], list[1], "a closed position is unchanged");
 }

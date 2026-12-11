@@ -14,6 +14,7 @@ pub mod link;
 pub mod market;
 pub mod module;
 pub mod orders;
+pub mod positions;
 
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use anyhow::Context;
 use config::Config;
 use module::{Hub, Module};
 use orders::OrderBook;
+use positions::PositionBook;
 
 /// Shared state of the running Gateway.
 pub struct Gateway {
@@ -64,6 +66,7 @@ fn log_mismatch(config: &Config, info: &link::EngineInfo, diff: &str, last: &mut
 pub async fn build(config: Config) -> anyhow::Result<Router> {
     let hub = Hub::default();
     let orders = Arc::new(OrderBook::new(hub.clone()));
+    let positions = Arc::new(PositionBook::new(hub.clone()));
     let handshake = link::handshake(&config.engine_socket, config.timing)
         .await
         .context("connecting to the engine")?;
@@ -85,6 +88,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         Ok(()) => handshake.run(
             config.timing,
             Arc::clone(&orders),
+            Arc::clone(&positions),
             Arc::clone(&market),
             &link,
         ),
@@ -96,7 +100,12 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                 config.timing,
                 config.engine.clone(),
             );
-            let (orders, market, link) = (Arc::clone(&orders), Arc::clone(&market), link.clone());
+            let (orders, positions, market, link) = (
+                Arc::clone(&orders),
+                Arc::clone(&positions),
+                Arc::clone(&market),
+                link.clone(),
+            );
             let config = config.clone();
             tokio::spawn(async move {
                 loop {
@@ -107,7 +116,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                     match engine.check_hello(&handshake.info.accounts, &handshake.info.instruments)
                     {
                         Ok(()) => {
-                            handshake.run(timing, orders, market, &link);
+                            handshake.run(timing, orders, positions, market, &link);
                             return;
                         }
                         Err(diff) => log_mismatch(&config, &handshake.info, &diff, &mut last_diff),
@@ -140,6 +149,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         users,
         access,
         orders,
+        positions,
         link,
         config.engine.instruments.clone(),
         config.order_deadline,
