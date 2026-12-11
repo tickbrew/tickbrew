@@ -1836,11 +1836,26 @@ fn every_order_type_is_accepted_and_invalid_combinations_are_400_and_never_forwa
     assert_eq!(lines_in(&log), 4);
 }
 
+/// Waits until the order is past `submitted` and fails fast, with a clear message, if it is already beyond
+/// `accepted`: the scripted price event came before the order rested, which is a slow start, not a defect.
+fn assert_rested_before_the_price_event(server: &Server, token: &str, command_id: &str) {
+    let order = server.wait_order(token, "SIM-001", command_id, |o| {
+        !matches!(
+            o["state"].as_str(),
+            Some("forwarded" | "received" | "submitted")
+        )
+    });
+    assert_eq!(
+        order["state"], "accepted",
+        "startup was too slow: the scripted price event passed before the order rested: {order}"
+    );
+}
+
 #[test]
 fn a_fill_larger_than_the_top_of_book_shows_partially_filled_with_every_fill() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // Ask 99.75 offers 4 once, then the book moves away: the rest of the order keeps working.
-    let script = "100.00\n".repeat(25) + "99.50 4\n" + &"100.00\n".repeat(2000);
+    let script = "100.00\n".repeat(60) + "99.50 4\n" + &"100.00\n".repeat(2000);
     let server = Server::scripted(&script, None);
     let alice = "dev-alice";
     let (status, body) = server.submit_with(
@@ -1850,6 +1865,7 @@ fn a_fill_larger_than_the_top_of_book_shows_partially_filled_with_every_fill() {
         json!({"order_type":"limit","quantity":"10","price":"99.75"}),
     );
     assert_eq!(status, 202, "{body}");
+    assert_rested_before_the_price_event(&server, alice, ID_A);
     let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "partially_filled");
     assert_eq!(order["filled_quantity"], "4");
     assert_eq!(order["avg_px"], "99.75");
@@ -1880,8 +1896,8 @@ fn a_fill_larger_than_the_top_of_book_shows_partially_filled_with_every_fill() {
 #[test]
 fn a_stop_limit_order_shows_triggered_and_a_stop_order_does_not() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // The ask rises from 100.25 to 100.75 after 30 steps and stays there.
-    let script = "100.00\n".repeat(30) + &"100.50\n".repeat(2000);
+    // The ask rises from 100.25 to 100.75 after 60 steps and stays there.
+    let script = "100.00\n".repeat(60) + &"100.50\n".repeat(2000);
     let server = Server::scripted(&script, None);
     let alice = "dev-alice";
     let mut watch = server.ws(ORDERS, alice);
@@ -1902,6 +1918,8 @@ fn a_stop_limit_order_shows_triggered_and_a_stop_order_does_not() {
         json!({"order_type":"stop","quantity":"2","trigger_price":"100.75"}),
     );
     assert_eq!(status, 202, "{body}");
+    assert_rested_before_the_price_event(&server, alice, ID_A);
+    assert_rested_before_the_price_event(&server, alice, ID_B);
     let states = watch.order_states(ID_A, "triggered", Duration::from_secs(30));
     assert_eq!(
         states,

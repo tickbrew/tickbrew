@@ -178,8 +178,14 @@ struct OrderMeta {
     command_id: String,
     account: String,
     symbol: String,
-    /// `triggered` was already sent for this order (see [`triggered_from_history`]).
+    /// Only a `stop_limit` order has a `triggered` event of its own (see [`triggered_from_history`]).
+    stop_limit: bool,
+    /// `triggered` was already sent for this order.
     triggered_sent: Cell<bool>,
+    /// The order reached a terminal event: nothing more will be sent for it.
+    closed: Cell<bool>,
+    /// How many events of the order's history were already handled (the highest handled position plus one).
+    handled: Cell<usize>,
 }
 
 fn instrument_id(symbol: &str, venue: &str) -> InstrumentId {
@@ -270,32 +276,45 @@ fn now_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// NautilusTrader's order status as a wire status; `None` for states the protocol does not carry.
-fn wire_status(status: OrderStatus) -> Option<WireStatus> {
-    Some(match status {
-        OrderStatus::Denied => WireStatus::Denied,
-        OrderStatus::Submitted => WireStatus::Submitted,
-        OrderStatus::Accepted => WireStatus::Accepted,
-        OrderStatus::Rejected => WireStatus::Rejected,
-        OrderStatus::Canceled => WireStatus::Canceled,
-        OrderStatus::Expired => WireStatus::Expired,
-        OrderStatus::Triggered => WireStatus::Triggered,
-        OrderStatus::PendingUpdate => WireStatus::PendingUpdate,
-        OrderStatus::PendingCancel => WireStatus::PendingCancel,
-        OrderStatus::PartiallyFilled => WireStatus::PartiallyFilled,
-        OrderStatus::Filled => WireStatus::Filled,
-        _ => return None,
-    })
+/// The order as it was right after `history[position]`, rebuilt by NautilusTrader from the order's own events.
+/// The cached order may have moved on since (NautilusTrader applies `OrderTriggered` to it ahead of the events
+/// still on their way), so what an event reports must never be read from the cached order's current state.
+fn order_as_of(history: &[&OrderEventAny], position: usize) -> OrderAny {
+    OrderAny::from_events(history[..=position].iter().map(|e| (*e).clone()).collect())
+        .unwrap_or_else(|e| {
+            // These events were all applied to the cached order by NautilusTrader, in this order.
+            panic!("an order's own applied events do not replay: {e}")
+        })
+}
+
+/// The wire message of the order event at `history[position]`, with the order's values as of that event, and
+/// the bookkeeping that follows from sending it.
+fn report(history: &[&OrderEventAny], position: usize, meta: &OrderMeta) -> Option<EngineMessage> {
+    let event = history[position];
+    let msg = translate(event, &order_as_of(history, position), meta)?;
+    match &msg {
+        EngineMessage::OrderEvent {
+            event: OrderEventKind::Triggered,
+            ..
+        } => meta.triggered_sent.set(true),
+        EngineMessage::OrderEvent {
+            status:
+                WireStatus::Filled
+                | WireStatus::Denied
+                | WireStatus::Rejected
+                | WireStatus::Canceled
+                | WireStatus::Expired,
+            ..
+        } => meta.closed.set(true),
+        _ => {}
+    }
+    Some(msg)
 }
 
 /// Translates a NautilusTrader order event; `None` for events the protocol does not carry. `order` is the
-/// order as NautilusTrader's cache holds it after applying the event: its status, cumulative quantity and
-/// average price are what the wire carries.
-fn translate(
-    event: &OrderEventAny,
-    order: Option<&OrderAny>,
-    meta: &OrderMeta,
-) -> Option<EngineMessage> {
+/// order as of that event (see [`order_as_of`]): its cumulative quantity and average price are what the wire
+/// carries, and it decides whether a fill leaves the order partially filled.
+fn translate(event: &OrderEventAny, order: &OrderAny, meta: &OrderMeta) -> Option<EngineMessage> {
     let (mut kind, venue_order_id, reason, ts_event, ts_init) = match event {
         OrderEventAny::Submitted(e) => {
             (OrderEventKind::Submitted, None, None, e.ts_event, e.ts_init)
@@ -351,30 +370,26 @@ fn translate(
         ),
         _ => return None,
     };
-    // NautilusTrader decides what the order is after the event; a fill that leaves quantity open is partial.
-    // `triggered` is reported from the order's history, so the order may have moved on since: a stop order
-    // has no fills before it triggers, and the status is the one the event produced.
-    let triggered = kind == OrderEventKind::Triggered;
-    let status = match order
-        .filter(|_| !triggered)
-        .and_then(|o| wire_status(o.status()))
-    {
-        Some(status) => status,
-        None => match kind {
-            OrderEventKind::Submitted => WireStatus::Submitted,
-            OrderEventKind::Accepted => WireStatus::Accepted,
-            OrderEventKind::Triggered => WireStatus::Triggered,
-            OrderEventKind::PartiallyFilled => WireStatus::PartiallyFilled,
-            OrderEventKind::Filled => WireStatus::Filled,
-            OrderEventKind::Denied => WireStatus::Denied,
-            OrderEventKind::Rejected => WireStatus::Rejected,
-            OrderEventKind::Canceled => WireStatus::Canceled,
-            OrderEventKind::Expired => WireStatus::Expired,
-        },
+    // Every status but a fill's follows from the event; NautilusTrader decides, from the order as of the event,
+    // whether a fill leaves quantity open (partial, not terminal) or completes the order.
+    let status = match kind {
+        OrderEventKind::Submitted => WireStatus::Submitted,
+        OrderEventKind::Accepted => WireStatus::Accepted,
+        OrderEventKind::Triggered => WireStatus::Triggered,
+        OrderEventKind::PartiallyFilled | OrderEventKind::Filled => {
+            if order.status() == OrderStatus::Filled {
+                kind = OrderEventKind::Filled;
+                WireStatus::Filled
+            } else {
+                kind = OrderEventKind::PartiallyFilled;
+                WireStatus::PartiallyFilled
+            }
+        }
+        OrderEventKind::Denied => WireStatus::Denied,
+        OrderEventKind::Rejected => WireStatus::Rejected,
+        OrderEventKind::Canceled => WireStatus::Canceled,
+        OrderEventKind::Expired => WireStatus::Expired,
     };
-    if kind == OrderEventKind::Filled && status == WireStatus::PartiallyFilled {
-        kind = OrderEventKind::PartiallyFilled;
-    }
     let (last_px, last_qty, trade_id, position_id) = match event {
         OrderEventAny::Filled(e) => (
             Some(e.last_px.to_string()),
@@ -384,15 +399,13 @@ fn translate(
         ),
         _ => (None, None, None, None),
     };
-    let (filled_qty, leaves_qty, avg_px) = match order {
-        Some(o) if triggered => (Some("0".to_owned()), Some(o.quantity().to_string()), None),
-        Some(o) => (
-            Some(o.filled_qty().to_string()),
-            Some(o.leaves_qty().to_string()),
-            o.avg_px().map(|d| d.round_dp(9).normalize().to_string()),
-        ),
-        None => (None, None, None),
-    };
+    let (filled_qty, leaves_qty, avg_px) = (
+        Some(order.filled_qty().to_string()),
+        Some(order.leaves_qty().to_string()),
+        order
+            .avg_px()
+            .map(|d| d.round_dp(9).normalize().to_string()),
+    );
     Some(EngineMessage::OrderEvent {
         event: kind,
         status,
@@ -508,24 +521,34 @@ async fn run_node(
             "events.order.*".into(),
             TypedHandler::from_with_id("tickbrew-order-events", move |event: &OrderEventAny| {
                 let meta = meta.borrow();
-                // NautilusTrader applies an event to the cached order before it publishes it.
-                let cache = cache.try_borrow().ok();
+                let Some(m) = meta.get(&event.client_order_id()) else {
+                    return;
+                };
+                // NautilusTrader applies an event to the cached order before it publishes it, and the cache
+                // is never borrowed while it publishes: neither can fail, so a failure stops the node loudly
+                // instead of a status being guessed.
+                let cache = cache
+                    .try_borrow()
+                    .expect("the order cache is never borrowed while an order event is published");
                 let order = cache
-                    .as_ref()
-                    .and_then(|c| c.order(&event.client_order_id()));
-                if let Some(m) = meta.get(&event.client_order_id()) {
-                    // A `triggered` NautilusTrader applied but never published goes out before this event.
-                    if let Some(msg) = order.as_deref().and_then(|o| triggered_from_history(o, m)) {
-                        let _ = out.send(msg);
-                    }
-                    if matches!(event, OrderEventAny::Triggered(_))
-                        && m.triggered_sent.replace(true)
-                    {
-                        return;
-                    }
-                    if let Some(msg) = translate(event, order.as_deref(), m) {
-                        let _ = out.send(msg);
-                    }
+                    .order(&event.client_order_id())
+                    .expect("an order with an event is in the cache");
+                let history = order.events();
+                // An event NautilusTrader did not apply to the order (a declined fill) is not the order's.
+                let Some(position) = history.iter().position(|e| *e == event) else {
+                    return;
+                };
+                m.handled.set(m.handled.get().max(position + 1));
+                // A `triggered` NautilusTrader applied but never published goes out before the event that
+                // follows it in the order's history.
+                if let Some(msg) = triggered_before(&history, position, m) {
+                    let _ = out.send(msg);
+                }
+                if matches!(event, OrderEventAny::Triggered(_)) && m.triggered_sent.get() {
+                    return;
+                }
+                if let Some(msg) = report(&history, position, m) {
+                    let _ = out.send(msg);
                 }
             }),
             None,
@@ -573,7 +596,9 @@ async fn driver(
     }
 
     let mut last_ts = 0u64;
+    // Sends one quote step; returns the quotes NautilusTrader is to process, as (instrument, `ts_event`).
     let mut emit_quotes = |config: &mut NodeConfig| {
+        let mut sent = Vec::new();
         for (source, instrument) in config.sources.iter_mut().zip(&config.config.instruments) {
             let top = source.next_top();
             last_ts = now_ns().max(last_ts + 1);
@@ -597,6 +622,7 @@ async fn driver(
                     ts,
                 );
                 let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
+                sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
             let _ = out.send(EngineMessage::Quote {
                 symbol: symbol.clone(),
@@ -607,6 +633,7 @@ async fn driver(
                 ts_event: last_ts,
             });
         }
+        sent
     };
 
     // First quotes before any command so the sandbox matching engines exist before orders arrive.
@@ -638,7 +665,9 @@ async fn driver(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                emit_quotes(&mut config);
+                let sent = emit_quotes(&mut config);
+                // NautilusTrader decides what the step's quote triggers; look only after it processed it.
+                quotes_processed(&cache, &sent, config.interval).await;
                 flush_triggered(&cache, &meta, &out);
             }
             cmd = cmd_rx.recv() => match cmd {
@@ -655,24 +684,49 @@ async fn driver(
     }
 }
 
-/// NautilusTrader's sandbox applies `OrderTriggered` to the cached order itself and then hands the same event
-/// to the execution engine, which refuses it as a repeated transition and never publishes it. The event is
-/// still in the order's history: this reports it from there, once, so a `stop_limit` order's `triggered` is
-/// not lost. Callers send it ahead of every later event of the order, which keeps NautilusTrader's order.
-fn triggered_from_history(order: &OrderAny, meta: &OrderMeta) -> Option<EngineMessage> {
-    if meta.triggered_sent.get() {
-        return None;
+/// Waits, up to `limit`, until NautilusTrader's cache holds every quote of `sent`: the data engine has handed
+/// them to the matching engines by then. A step that is not seen in time is simply looked at on the next one.
+async fn quotes_processed(
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    sent: &[(InstrumentId, u64)],
+    limit: Duration,
+) {
+    let started = tokio::time::Instant::now();
+    while started.elapsed() < limit {
+        let done = cache.try_borrow().is_ok_and(|c| {
+            sent.iter()
+                .all(|(id, ts)| c.quote(id).is_some_and(|q| q.ts_event.as_u64() >= *ts))
+        });
+        if done {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    let event = order
-        .events()
-        .into_iter()
-        .find(|e| matches!(e, OrderEventAny::Triggered(_)))?;
-    meta.triggered_sent.set(true);
-    translate(event, Some(order), meta)
 }
 
-/// Reports every `triggered` found in the history of a working order (see [`triggered_from_history`]); run
-/// once per quote step so an order that triggers and rests is reported without waiting for another event.
+/// NautilusTrader's sandbox applies `OrderTriggered` to the cached order itself and then hands the same event
+/// to the execution engine, which refuses it as a repeated transition and never publishes it. The event is
+/// still in the order's history: it is reported from there, once, so a `stop_limit` order's `triggered` is not
+/// lost. It goes out ahead of the next event of the order (this function, for events before `position`) or,
+/// when the order rests, at the next quote step ([`flush_triggered`]); either way after every earlier event of
+/// the order and before every later one, which is NautilusTrader's order.
+fn triggered_before(
+    history: &[&OrderEventAny],
+    position: usize,
+    meta: &OrderMeta,
+) -> Option<EngineMessage> {
+    if !meta.stop_limit || meta.triggered_sent.get() {
+        return None;
+    }
+    let at = history[..position]
+        .iter()
+        .position(|e| matches!(e, OrderEventAny::Triggered(_)))?;
+    report(history, at, meta)
+}
+
+/// Reports every `triggered` found in the history of an open `stop_limit` order (see [`triggered_before`]); run
+/// once per quote step, after NautilusTrader processed the step's quote, so an order that triggers and rests is
+/// reported without waiting for another event. Orders that triggered or closed are not looked at.
 fn flush_triggered(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     meta: &Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>,
@@ -681,9 +735,23 @@ fn flush_triggered(
     let (Ok(cache), Ok(meta)) = (cache.try_borrow(), meta.try_borrow()) else {
         return;
     };
-    for (id, m) in meta.iter().filter(|(_, m)| !m.triggered_sent.get()) {
-        if let Some(order) = cache.order(id)
-            && let Some(msg) = triggered_from_history(&order, m)
+    let open = meta
+        .iter()
+        .filter(|(_, m)| m.stop_limit && !m.triggered_sent.get() && !m.closed.get());
+    for (id, m) in open {
+        let Some(order) = cache.order(id) else {
+            continue;
+        };
+        let history = order.events();
+        // Only once every event before the trigger went out: the trigger never overtakes one.
+        let Some(at) = history
+            .iter()
+            .position(|e| matches!(e, OrderEventAny::Triggered(_)))
+        else {
+            continue;
+        };
+        if m.handled.get() >= at
+            && let Some(msg) = report(&history, at, m)
         {
             let _ = out.send(msg);
         }
@@ -852,7 +920,10 @@ fn submit(
             command_id: spec.command_id.clone(),
             account: spec.account.name.clone(),
             symbol: spec.symbol.clone(),
+            stop_limit: spec.order_type == OrderType::StopLimit,
             triggered_sent: Cell::new(false),
+            closed: Cell::new(false),
+            handled: Cell::new(0),
         },
     );
     if let Err(e) = cache

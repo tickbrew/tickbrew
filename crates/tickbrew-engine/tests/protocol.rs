@@ -1638,7 +1638,7 @@ fn a_market_order_fills_at_the_top_of_book_without_resting() {
 
 /// Quotes sit at ask 100.25 for 30 steps, then the ask rises to 100.75 and stays there.
 fn rising_script() -> String {
-    script_text(&[("100.00", 30), ("100.50", 2000)])
+    script_text(&[("100.00", 60), ("100.50", 2000)])
 }
 
 #[test]
@@ -1651,6 +1651,7 @@ fn a_stop_market_order_rests_until_triggered_then_fills_as_a_market_order() {
     let msgs = c.read_until(Duration::from_secs(30), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
+    assert_rested_before_the_price_event(&msgs, "100.00");
     // NautilusTrader emits no `triggered` for a stop-market order: accepted goes straight to the fill.
     assert_eq!(
         statuses(&msgs),
@@ -1712,6 +1713,7 @@ fn a_stop_limit_order_triggers_then_fills_when_its_limit_allows() {
     let msgs = c.read_until(Duration::from_secs(30), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
+    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1746,6 +1748,7 @@ fn a_triggered_stop_limit_order_keeps_working_when_its_limit_does_not_cross() {
         |m| kinds(m).contains(&OrderEventKind::Triggered),
         Duration::from_secs(2),
     );
+    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1824,7 +1827,7 @@ fn invalid_field_combinations_and_off_tick_prices_never_reach_nautilus_trader() 
 /// Top of book is 10 until two dips: first the ask is 99.75 with only 4 offered, later with 6.
 fn dip_script() -> String {
     script_text(&[
-        ("100.00", 25),
+        ("100.00", 60),
         ("99.50 4", 1),
         ("100.00", 25),
         ("99.50 6", 1),
@@ -1842,6 +1845,7 @@ fn a_fill_larger_than_the_top_of_book_is_partial_and_the_order_keeps_working() {
     let msgs = c.read_until(Duration::from_secs(60), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
     });
+    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs),
         vec![
@@ -1959,7 +1963,7 @@ fn a_partial_fill_alone_is_not_terminal_and_nothing_else_follows() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     // One dip only: the order stays partially filled.
     let engine = engine_with_script(&script_text(&[
-        ("100.00", 25),
+        ("100.00", 60),
         ("99.50 4", 1),
         ("100.00", 2000),
     ]));
@@ -1972,6 +1976,7 @@ fn a_partial_fill_alone_is_not_terminal_and_nothing_else_follows() {
         |m| kinds(m).contains(&OrderEventKind::PartiallyFilled),
         Duration::from_secs(2),
     );
+    assert_rested_before_the_price_event(&msgs, "100.00");
     assert_eq!(
         statuses(&msgs).last(),
         Some(&(
@@ -2108,5 +2113,140 @@ fn an_off_grid_quantity_is_invalid_value_for_every_order_type() {
             vec![(Some(ID1.to_owned()), ErrorCode::InvalidValue)],
             "{msg:?}: {msgs:?}"
         );
+    }
+}
+
+// ---- per-event values (gateway-v1 T2 fix batch) ------------------------------------------------
+
+const FRACTIONAL_SYN: &str = r#"{
+  "accounts":[{"id":"NET-1","oms":"netting","currency":"USD","starting_balance":"500000"}],
+  "instruments":[
+    {"symbol":"SYN","tick_size":"0.25","size_increment":"0.01","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
+
+/// Fails fast, with a clear message, when the scripted price event already happened by the time the order
+/// rested: a slow start, not a defect of the engine. `bid` is the price the script holds before the event.
+fn assert_rested_before_the_price_event(msgs: &[EngineMessage], bid: &str) {
+    let accepted_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Accepted,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("the order was never accepted: {msgs:?}"));
+    assert!(
+        bids_of(&msgs[..accepted_at], "SYN")
+            .iter()
+            .all(|b| b == bid),
+        "startup was too slow: the scripted price event passed before the order rested: {msgs:?}"
+    );
+}
+
+#[test]
+fn every_event_carries_the_orders_values_as_of_that_event() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The limit does not cross after the trigger, so the order triggers and rests with nothing filled.
+    let engine = config_engine(
+        FRACTIONAL_SYN,
+        &[("SYN", &script_text(&[("100.00", 120), ("100.50", 2000)]))],
+        &[],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed_for_fractional());
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Triggered),
+        Duration::from_secs(1),
+    );
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (OrderEventKind::Triggered, OrderStatus::Triggered),
+        ],
+        "each event has its own status, in order: {msgs:?}"
+    );
+    // `triggered` is sent in the quote step that triggered the order, not one interval later.
+    let triggered_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Triggered,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        bids_of(&msgs[..triggered_at], "SYN")
+            .iter()
+            .filter(|b| *b == "100.50")
+            .count()
+            <= 1,
+        "triggered came a quote step late: {msgs:?}"
+    );
+    for m in order_events(&msgs) {
+        let EngineMessage::OrderEvent {
+            event,
+            filled_qty,
+            leaves_qty,
+            avg_px,
+            ..
+        } = m
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                filled_qty.as_deref(),
+                leaves_qty.as_deref(),
+                avg_px.as_deref()
+            ),
+            (Some("0.00"), Some("1.50"), None),
+            "{event:?} quantities, in the instrument's precision"
+        );
+    }
+}
+
+fn typed_for_fractional() -> GatewayMessage {
+    let GatewayMessage::SubmitOrder {
+        command_id,
+        symbol,
+        side,
+        order_type,
+        quantity,
+        price,
+        trigger_price,
+        ..
+    } = typed(
+        ID1,
+        "buy",
+        "1.50",
+        "stop_limit",
+        Some("100.25"),
+        Some("100.75"),
+    )
+    else {
+        unreachable!()
+    };
+    GatewayMessage::SubmitOrder {
+        command_id,
+        account: "NET-1".into(),
+        symbol,
+        side,
+        order_type,
+        quantity,
+        price,
+        trigger_price,
     }
 }
