@@ -148,8 +148,8 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done, in review | `a04d5ea` |
-| T2 | S4 | writer (agy, then tickbrew-writer) | open | |
+| T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `87ec02d` |
+| T2 | S4, S10 | tickbrew-writer (agy quota spent) | in progress | |
 | T3 | S2, S5 | writer (agy, then tickbrew-writer); Risk: item 2 (no trading request on the wire) → verifier | open | |
 | T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
@@ -245,3 +245,13 @@ Neon (blocker: same unknown-request race; majors: missing `subscribeToSpotTimest
 events, historical limit blocking other requests, environment check; minors) — the orchestrator confirmed the spot
 timestamp, the inverted rate test and the probe treating an absent `isLive` as demo (pre-existing). One correction
 batch sent to the T1 writer with all items and the verifier's probes as regression tests.
+
+**L8 (2026-12-11):** T1 correction batch `87ec02d` (13 items plus the probe's absent-`isLive` guard; RED observed
+for 2 items, the rest written with their tests in one pass). Orchestrator re-ran `cargo test -p tickbrew-ctrader -p
+tickbrew-ctrader-probe`: all suites green (session 27). Neon recheck limited to the blockers
+(`neon-t1-r2.md`): unknown request never written, read-only allow-list, demo check in `connect`, spot timestamp —
+all FIXED. T1 closed. Open, non-blocking: unused dependencies in the probe's `Cargo.toml`. Maintainer asked how data
+and history are handled: answered that no history is stored today (Gateway keeps the last quote, the client builds
+candles from live ticks), NautilusTrader's `ParquetDataCatalog` is not wired yet, and tick recording and history
+are proposed as the next feature (whether the 0.69 Rust `LiveNode` records to the catalog natively is unverified).
+T2 launched on tickbrew-writer in parallel with T5 (disjoint surfaces).
