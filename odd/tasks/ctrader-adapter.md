@@ -149,11 +149,11 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `87ec02d` |
-| T2 | S4, S10 | tickbrew-writer (agy quota spent) | in progress | |
+| T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon review pending) | `bc20ccd` |
 | T3 | S2, S5 | writer (agy, then tickbrew-writer); Risk: item 2 (no trading request on the wire) → verifier | open | |
 | T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
-| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | open (first agy attempt stashed, superseded) | |
+| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done in code; Neon review + verifier pending; docs pending | `fe3f2f3` |
 | T6 | S9 | writer (agy, then tickbrew-writer) | open | |
 | T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
@@ -255,3 +255,19 @@ and history are handled: answered that no history is stored today (Gateway keeps
 candles from live ticks), NautilusTrader's `ParquetDataCatalog` is not wired yet, and tick recording and history
 are proposed as the next feature (whether the 0.69 Rust `LiveNode` records to the catalog natively is unverified).
 T2 launched on tickbrew-writer in parallel with T5 (disjoint surfaces).
+
+**L9 (2026-12-11):** T2 committed `bc20ccd`: new crate `tickbrew-ctrader-adapter` (`CtraderDataClient`,
+factory, config with a shared `CatalogHandle`), 13 tests (RED 13/13 against a `todo!()` stub, then GREEN; mutation
+check on the clear-on-disconnect line). Orchestrator re-ran `cargo test -p tickbrew-ctrader -p
+tickbrew-ctrader-adapter -p tickbrew-ctrader-probe`: green. Decisions to review: quote sizes are zero (cTrader
+spots carry none; T8 decides display); `AssetClass` mapped from the venue name by substring (venue text kept as
+attribute); `ts_init` from NautilusTrader's atomic real-time clock; config carries `ctid_trader_account_id`
+(a `Session::account()` getter would remove it); `log` crate added. T5 committed `fe3f2f3` (about 3k lines, mostly
+test migration): full runner green (cli 41, e2e 43, namespace 10, engine 28 + protocol 66, gateway lib 48,
+hello_mismatch 2, proto 31) after one correction: configured sim owners are registered at Gateway startup, so a
+mismatched engine still answers `503 engine_unavailable` to the owner (v1 behavior); names known only at connect
+stay `403` until announced. RED for T5 was compile-level only; the CLI `normalize_path` differential against the
+base was not run. T5 open items for T4: relax `check_hello` for an account not in the Gateway configuration;
+records under an old name become unreachable after a rename; account search title is only the number. Wire
+report for the docs: `/home/xel/Dev/TickBrew/.handoff/ctrader-adapter/t5-report.md`. Next: Neon on T2 and T5,
+verifier on T5, docs rewrite from the wire report, then T3.
