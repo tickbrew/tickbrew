@@ -296,8 +296,8 @@ impl Inner {
     /// Moves a command to a state the engine or the Gateway decided. A command settled by an authoritative
     /// answer (`applied`, `rejected`, `refused`) or by supersession never moves again; `received` only follows
     /// `forwarded` (it is not an answer: it never resolves `unknown` and never moves `pending` back); `unknown`
-    /// only follows `forwarded` or `received` (a command that is `pending` was sent to the venue, so the Gateway
-    /// has no reason to doubt it). An authoritative answer after `unknown` marks the command `late`. Returns
+    /// follows `forwarded` or `received` (a command that is `pending` was sent to the venue, so the deadline
+    /// never doubts it) and, only when the engine link is lost, `pending` too. An authoritative answer after `unknown` marks the command `late`. Returns
     /// whether the command changed.
     fn move_command(
         &mut self,
@@ -310,10 +310,13 @@ impl Inner {
         let command = &mut self.orders[at.0].commands[at.1];
         let allowed = match state {
             CommandState::Received => command.state == CommandState::Forwarded,
-            CommandState::Unknown => matches!(
-                command.state,
-                CommandState::Forwarded | CommandState::Received
-            ),
+            CommandState::Unknown => {
+                matches!(
+                    command.state,
+                    CommandState::Forwarded | CommandState::Received
+                ) || (command.state == CommandState::Pending
+                    && matches!(unknown_reason, Some(UnknownReason::EngineLinkLost)))
+            }
             CommandState::Pending => {
                 command.state.is_open() && command.state != CommandState::Pending
                     || command.state == CommandState::Unknown
@@ -646,8 +649,9 @@ impl OrderBook {
                         Some(inner.orders[idx].clone())
                     }
                 } else if let Some(at) = inner.command_at(command_id) {
-                    inner.move_command(at, CommandState::Received, None, None, None);
-                    Some(inner.orders[at.0].clone())
+                    inner
+                        .move_command(at, CommandState::Received, None, None, None)
+                        .then(|| inner.orders[at.0].clone())
                 } else {
                     return;
                 }
@@ -770,14 +774,15 @@ impl OrderBook {
                     Some(order.clone())
                 } else if let Some(at) = inner.command_at(command_id) {
                     // The command never reached NautilusTrader; the order is exactly as it was.
-                    inner.move_command(
-                        at,
-                        CommandState::Refused,
-                        Some(format!("{code}: {message}")),
-                        None,
-                        None,
-                    );
-                    Some(inner.orders[at.0].clone())
+                    inner
+                        .move_command(
+                            at,
+                            CommandState::Refused,
+                            Some(format!("{code}: {message}")),
+                            None,
+                            None,
+                        )
+                        .then(|| inner.orders[at.0].clone())
                 } else {
                     return;
                 }
@@ -1044,6 +1049,48 @@ mod tests {
         assert_eq!(o.commands[0].state, CommandState::Applied);
         assert!(o.commands[0].late);
         assert_eq!(o.state, State::Canceled);
+    }
+
+    #[test]
+    fn a_pending_command_becomes_unknown_on_link_loss_but_never_on_the_deadline() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.apply_engine(&cause(
+            OrderEventKind::PendingCancel,
+            OrderStatus::PendingCancel,
+            "c1",
+            None,
+        ));
+        assert_eq!(the_command(&book, 0).state, CommandState::Pending);
+        book.command_deadline_expired("c1");
+        assert_eq!(the_command(&book, 0).state, CommandState::Pending);
+        book.link_lost();
+        let c = the_command(&book, 0);
+        assert_eq!(c.state, CommandState::Unknown);
+        assert_eq!(c.unknown_reason, Some(UnknownReason::EngineLinkLost));
+    }
+
+    #[test]
+    fn a_late_command_received_that_changes_nothing_publishes_nothing() {
+        let hub = Hub::default();
+        let book = OrderBook::new(hub.clone());
+        working(&book);
+        assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+        book.apply_engine(&cause(
+            OrderEventKind::PendingCancel,
+            OrderStatus::PendingCancel,
+            "c1",
+            None,
+        ));
+        let mut watcher = hub.subscribe(&topic("SIM-001"));
+        book.apply_engine(&EngineMessage::CommandReceived {
+            command_id: "c1".into(),
+            client_order_id: "O-1".into(),
+            duplicate: false,
+        });
+        assert_eq!(the_command(&book, 0).state, CommandState::Pending);
+        assert!(watcher.try_recv().is_err());
     }
 
     #[test]

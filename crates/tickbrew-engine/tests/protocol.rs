@@ -2306,6 +2306,7 @@ fn faulty_engine_after_one_order(fault: &str) -> (Engine, Client) {
     (engine, c)
 }
 
+#[cfg(debug_assertions)]
 fn assert_engine_ended_with_failure(mut engine: Engine, mut c: Client) {
     let code = engine.wait_exit(Duration::from_secs(20));
     assert!(
@@ -2320,6 +2321,7 @@ fn assert_engine_ended_with_failure(mut engine: Engine, mut c: Client) {
     );
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_driver_panic_ends_the_engine_with_a_nonzero_status() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2327,11 +2329,25 @@ fn a_driver_panic_ends_the_engine_with_a_nonzero_status() {
     assert_engine_ended_with_failure(engine, c);
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn an_order_event_invariant_failure_ends_the_engine_with_a_nonzero_status() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (engine, c) = faulty_engine_after_one_order("order-invariant");
     assert_engine_ended_with_failure(engine, c);
+}
+
+/// Release builds compile the fault hook out: the variable is ignored and the engine keeps running.
+#[cfg(not(debug_assertions))]
+#[test]
+fn the_fault_variable_is_ignored_in_release_builds() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut engine, mut c) = faulty_engine_after_one_order("driver-panic");
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(kinds(&msgs).contains(&OrderEventKind::Accepted), "{msgs:?}");
+    assert_eq!(engine.wait_exit(Duration::from_secs(2)), None);
 }
 
 #[test]
@@ -2892,6 +2908,74 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
         cause_status_reason(first_event(&msgs, OrderEventKind::Canceled)).0,
         Some(ID3)
     );
+}
+
+#[test]
+fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    // A market order: it cannot be modified.
+    c.send(&typed(ID4, "buy", "1", "market", None, None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    c.send(&modify_msg(ID2, ID1, None, Some("99.50"), None));
+    c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let unknown_order = fresh(0x7e);
+    let other_account = |msg: GatewayMessage| match msg {
+        GatewayMessage::SubmitOrder {
+            command_id,
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+            ..
+        } => GatewayMessage::SubmitOrder {
+            command_id,
+            account: "SIM-002".into(),
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+        },
+        other => other,
+    };
+    for msg in [
+        // The modify's id as a cancel of an order that does not exist (was `unknown_order`).
+        cancel_msg(ID2, &unknown_order),
+        // ... and as a modify of the market order (was `invalid_state`).
+        modify_msg(ID2, ID4, None, Some("99.50"), None),
+        // The first submit's id again, for another account.
+        other_account(submit(ID1, "SIM-001", "buy", "10", "99.75")),
+    ] {
+        let id = match &msg {
+            GatewayMessage::CancelOrder { command_id, .. }
+            | GatewayMessage::ModifyOrder { command_id, .. }
+            | GatewayMessage::SubmitOrder { command_id, .. } => command_id.clone(),
+            GatewayMessage::Ping { .. } => unreachable!(),
+        };
+        c.send(&msg);
+        let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
+        assert_eq!(
+            errors_for(&msgs, &id)
+                .iter()
+                .map(|(c, _)| *c)
+                .collect::<Vec<_>>(),
+            [ErrorCode::InvalidValue],
+            "{id}: {msgs:?}"
+        );
+        assert!(received_for(&msgs, &id).is_none(), "{id}: {msgs:?}");
+    }
+    // The same kind on the same target is still a duplicate, whatever else is true now.
+    c.send(&modify_msg(ID2, ID1, None, Some("99.25"), None));
+    let msgs = c.read_until(Duration::from_secs(5), |m| received_for(m, ID2).is_some());
+    assert_eq!(received_for(&msgs, ID2).map(|r| r.1), Some(true));
 }
 
 /// A fresh UUID per `n`.

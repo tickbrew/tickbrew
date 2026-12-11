@@ -1364,6 +1364,40 @@ fn a_modify_rejected_by_nautilustrader_exits_6_with_its_reason() {
     assert!(out.stderr.is_empty(), "{out:?}");
 }
 
+/// A cancel or modify reply carries both `order` and `command`; it is followed as a command whatever the
+/// order state is (`unknown`, `forwarded`, `received`), never as a submit.
+#[test]
+fn a_command_reply_is_followed_as_a_command_even_when_the_order_is_unknown_or_not_yet_received() {
+    for (order_state, op) in [
+        ("unknown", "cancel"),
+        ("received", "cancel"),
+        ("forwarded", "modify"),
+    ] {
+        let command = |state: &str| json!({"command_id": ID_B, "op": op, "state": state});
+        let order = |state: &str, command_state: &str| json!({"command_id": ORDER_PATH_ID, "state": state, "commands": [command(command_state)]});
+        let first =
+            json!({"order": order(order_state, "forwarded"), "command": command("forwarded")})
+                .to_string();
+        let followed = json!({"order": order(order_state, "applied")}).to_string();
+        let (addr, requests) = sequence_server(vec![("202 Accepted", first), ("200 OK", followed)]);
+        let body = json!({"op": op, "command_id": ID_B, "quantity": "2"}).to_string();
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", &order_path(), &body],
+        ));
+        assert_eq!(code(&out), 0, "{order_state} {op}: {out:?}");
+        let line = stdout_json(&out);
+        assert_eq!(line["command"]["state"], "applied", "{line}");
+        assert_eq!(line["order"]["state"], order_state, "{line}");
+        let (post, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(post.starts_with("POST "), "{post}");
+        let (get, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(get.starts_with("GET "), "{get}");
+        assert!(requests.try_recv().is_err(), "nothing was resent");
+    }
+}
+
 #[test]
 fn a_command_that_never_resolves_is_unknown_exit_5_and_is_never_resent() {
     let order = |command: Value| json!({"order": {"command_id": ORDER_PATH_ID, "state": "accepted", "commands": [command]}});

@@ -487,7 +487,11 @@ fn handle_submit(
         let mut registry = shared.registry();
         if let Some(existing) = registry.commands.get(&key) {
             // The same `command_id` for the same submit is a duplicate; for anything else it is a mistake.
-            if existing.kind == CommandKind::Submit {
+            let same_account = registry
+                .orders
+                .get(&existing.client_order_id)
+                .is_some_and(|o| o.account == account_def.name);
+            if existing.kind == CommandKind::Submit && same_account {
                 send(&EngineMessage::CommandReceived {
                     command_id: command_id.clone(),
                     client_order_id: existing.client_order_id.clone(),
@@ -591,6 +595,25 @@ fn modify_price(
                 .and_then(|p| node::parse_price(&p).map_err(|_| ()))
         })
         .transpose()
+}
+
+/// A reused `command_id` is settled before any target or order-type refusal: the same kind on the same order
+/// is a duplicate; any other kind or target is `invalid_value`. Returns `true` when `key` was already used.
+fn repeat_before_target(
+    shared: &Arc<Shared>,
+    key: &str,
+    kind: CommandKind,
+    order_command_id: &str,
+    account: &str,
+    command_id: &str,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let registry = shared.registry();
+    // An order that is not this account's (or not known) never matches the recorded target.
+    let target = registry
+        .locate(order_command_id, account)
+        .unwrap_or_default();
+    answer_repeat(&registry, key, kind, &target, command_id, send)
 }
 
 /// Answers an idempotent repeat of a cancel or modify, or refuses a `command_id` used for something else.
@@ -725,6 +748,17 @@ fn handle_cancel(
         return true;
     };
     let key = node::command_key(&command_id);
+    if repeat_before_target(
+        shared,
+        &key,
+        CommandKind::Cancel,
+        &order_command_id,
+        &account,
+        &command_id,
+        send,
+    ) {
+        return true;
+    }
     let client_order_id = {
         let mut registry = shared.registry();
         let Some(client_order_id) = registry.locate(&order_command_id, &account) else {
@@ -812,6 +846,17 @@ fn handle_modify(
         return true;
     };
     let key = node::command_key(&command_id);
+    if repeat_before_target(
+        shared,
+        &key,
+        CommandKind::Modify,
+        &order_command_id,
+        &account,
+        &command_id,
+        send,
+    ) {
+        return true;
+    }
     let (client_order_id, order_type, symbol) = {
         let registry = shared.registry();
         let Some(client_order_id) = registry.locate(&order_command_id, &account) else {

@@ -241,7 +241,11 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
             );
             return unknown_line(path, command_id.as_deref());
         };
-        if let (Some(id), true) = (&command_id, reply_json["order"].is_object()) {
+        if let (Some(id), true, false) = (
+            &command_id,
+            reply_json["order"].is_object(),
+            reply_json["command"].is_object(),
+        ) {
             while in_flight(&reply_json["order"]) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 let poll =
