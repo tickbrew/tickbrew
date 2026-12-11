@@ -14,7 +14,7 @@ use std::{
 
 use tickbrew_proto::{
     AccountInfo, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind,
-    OrderStatus, decode_engine, encode_gateway,
+    OrderStatus, PositionEventKind, PositionSide, decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -3124,4 +3124,391 @@ fn every_cancel_and_modify_is_logged_before_dispatch_even_when_refused() {
             "cancel_order"
         ]
     );
+}
+
+// ---- positions (gateway-v1 T4: S8) ----
+
+/// One `position_event`, flattened for assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pos {
+    event: PositionEventKind,
+    account: String,
+    symbol: String,
+    position_id: String,
+    side: PositionSide,
+    quantity: String,
+    avg_px_open: String,
+    avg_px_close: Option<String>,
+    realized_pnl: String,
+    currency: String,
+    closed: bool,
+    ts_opened: u64,
+    ts_event: u64,
+}
+
+fn positions(msgs: &[EngineMessage]) -> Vec<Pos> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::PositionEvent {
+                event,
+                account,
+                symbol,
+                position_id,
+                side,
+                quantity,
+                avg_px_open,
+                avg_px_close,
+                realized_pnl,
+                currency,
+                ts_opened,
+                ts_closed,
+                ts_event,
+                ..
+            } => Some(Pos {
+                event: *event,
+                account: account.clone(),
+                symbol: symbol.clone(),
+                position_id: position_id.clone(),
+                side: *side,
+                quantity: quantity.clone(),
+                avg_px_open: avg_px_open.clone(),
+                avg_px_close: avg_px_close.clone(),
+                realized_pnl: realized_pnl.clone(),
+                currency: currency.clone(),
+                closed: ts_closed.is_some(),
+                ts_opened: *ts_opened,
+                ts_event: *ts_event,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `position_id` of every fill, in order.
+fn fill_position_ids(msgs: &[EngineMessage]) -> Vec<String> {
+    order_events(msgs)
+        .into_iter()
+        .filter_map(|m| match m {
+            EngineMessage::OrderEvent {
+                last_px: Some(_),
+                position_id,
+                ..
+            } => Some(position_id.clone().expect("a fill carries its position_id")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sends each market order in turn, waiting until its fill and every position event it brings have arrived,
+/// and returns everything read. `(side, quantity)` per order, all on `SIM-001` / `SYN`.
+fn market_orders(c: &mut Client, orders: &[(&str, &str)]) -> Vec<EngineMessage> {
+    let ids = [ID1, ID2, ID3, ID4, ID5];
+    let mut all = Vec::new();
+    for (i, (side, qty)) in orders.iter().enumerate() {
+        c.send(&typed(ids[i], side, qty, "market", None, None));
+        let fills_wanted = i + 1;
+        let mut got = c.read_until(Duration::from_secs(30), |m| {
+            let mut seen = all.clone();
+            seen.extend_from_slice(m);
+            fill_position_ids(&seen).len() >= fills_wanted
+        });
+        all.append(&mut got);
+        // The position event of a fill may follow its order event.
+        let mut tail = c.read_until(Duration::from_millis(1500), |_| false);
+        all.append(&mut tail);
+    }
+    all
+}
+
+#[test]
+fn a_netting_position_opens_changes_and_closes_with_the_fills_position_id() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let msgs = market_orders(&mut c, &[("buy", "4"), ("buy", "2"), ("sell", "6")]);
+    let ps = positions(&msgs);
+    let ids = fill_position_ids(&msgs);
+    assert_eq!(ids.len(), 3, "{msgs:?}");
+    assert!(
+        ids.iter().all(|i| *i == ids[0]),
+        "netting keeps one id: {ids:?}"
+    );
+    let pos = |event, side, qty: &str, close: Option<&str>, pnl: &str, closed| Pos {
+        event,
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        position_id: ids[0].clone(),
+        side,
+        quantity: qty.into(),
+        avg_px_open: "100.25".into(),
+        avg_px_close: close.map(Into::into),
+        realized_pnl: pnl.into(),
+        currency: "USD".into(),
+        closed,
+        ts_opened: ps[0].ts_opened,
+        ts_event: 0,
+    };
+    let strip = |p: &Pos| Pos {
+        ts_event: 0,
+        ..p.clone()
+    };
+    assert_eq!(
+        ps.iter().map(strip).collect::<Vec<_>>(),
+        vec![
+            pos(
+                PositionEventKind::Opened,
+                PositionSide::Long,
+                "4",
+                None,
+                "0.00",
+                false
+            ),
+            pos(
+                PositionEventKind::Changed,
+                PositionSide::Long,
+                "6",
+                None,
+                "0.00",
+                false
+            ),
+            pos(
+                PositionEventKind::Closed,
+                PositionSide::Flat,
+                "0",
+                Some("100.00"),
+                "-1.50",
+                true
+            ),
+        ],
+        "{msgs:?}"
+    );
+    assert!(ps[0].ts_opened > 0 && ps[0].ts_event >= ps[0].ts_opened);
+    assert!(ps.windows(2).all(|w| w[0].ts_event <= w[1].ts_event));
+}
+
+#[test]
+fn a_netting_flip_and_a_reopen_are_pinned_to_what_nautilus_trader_emits() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // Long 4, then sell 6 (a flip), then buy 2 (closes the short 2), then buy 3 (opens again).
+    let msgs = market_orders(
+        &mut c,
+        &[("buy", "4"), ("sell", "6"), ("buy", "2"), ("buy", "3")],
+    );
+    let summary: Vec<_> = positions(&msgs)
+        .into_iter()
+        .map(|p| {
+            (
+                p.event,
+                p.side,
+                p.quantity,
+                p.avg_px_open,
+                p.avg_px_close,
+                p.realized_pnl,
+                p.closed,
+            )
+        })
+        .collect();
+    let row = |event, side, qty: &str, open: &str, close: Option<&str>, pnl: &str, closed| {
+        (
+            event,
+            side,
+            qty.to_owned(),
+            open.to_owned(),
+            close.map(str::to_owned),
+            pnl.to_owned(),
+            closed,
+        )
+    };
+    // NautilusTrader 0.69, netting: a flip is the old position closed at its full size, then a new one
+    // opened with the remainder; a closed position that trades again opens afresh. All of them keep the
+    // one position_id of the instrument, which every fill also carries.
+    assert_eq!(
+        summary,
+        vec![
+            row(
+                PositionEventKind::Opened,
+                PositionSide::Long,
+                "4",
+                "100.25",
+                None,
+                "0.00",
+                false
+            ),
+            row(
+                PositionEventKind::Closed,
+                PositionSide::Flat,
+                "0",
+                "100.25",
+                Some("100.00"),
+                "-1.00",
+                true
+            ),
+            row(
+                PositionEventKind::Opened,
+                PositionSide::Short,
+                "2",
+                "100.00",
+                None,
+                "0.00",
+                false
+            ),
+            row(
+                PositionEventKind::Closed,
+                PositionSide::Flat,
+                "0",
+                "100.00",
+                Some("100.25"),
+                "-0.50",
+                true
+            ),
+            row(
+                PositionEventKind::Opened,
+                PositionSide::Long,
+                "3",
+                "100.25",
+                None,
+                "0.00",
+                false
+            ),
+        ],
+        "{msgs:?}"
+    );
+    let ids = fill_position_ids(&msgs);
+    assert_eq!(ids.len(), 4);
+    assert!(
+        positions(&msgs).iter().all(|p| p.position_id == ids[0])
+            && ids.iter().all(|i| *i == ids[0]),
+        "one position_id for the whole netting history: {ids:?}"
+    );
+}
+
+const HEDGING_ACCOUNT: &str = r#"{
+  "accounts":[{"id":"HEDGE-1","oms":"hedging","currency":"USD","starting_balance":"500000"}],
+  "instruments":[{"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD","start_price":"50.00","top_size":"20"}]}"#;
+
+#[test]
+fn a_hedging_account_opens_a_new_position_per_opening_fill() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(HEDGING_ACCOUNT, &[("AAA", "50.00\n")], &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = Vec::new();
+    for (i, id) in [ID1, ID2].into_iter().enumerate() {
+        c.send(&submit_for(id, "HEDGE-1", "AAA", "buy", "5", "50.50"));
+        all.extend(c.read_until(Duration::from_secs(30), |m| {
+            let mut seen = all.clone();
+            seen.extend_from_slice(m);
+            fill_position_ids(&seen).len() > i
+        }));
+    }
+    all.extend(c.read_until(Duration::from_millis(1500), |_| false));
+    let ids = fill_position_ids(&all);
+    assert_eq!(ids.len(), 2, "{all:?}");
+    assert_ne!(ids[0], ids[1], "hedging: one position per opening fill");
+    let ps = positions(&all);
+    assert_eq!(
+        ps.iter()
+            .map(|p| (
+                p.event,
+                p.position_id.clone(),
+                p.account.clone(),
+                p.quantity.clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                PositionEventKind::Opened,
+                ids[0].clone(),
+                "HEDGE-1".into(),
+                "5".into()
+            ),
+            (
+                PositionEventKind::Opened,
+                ids[1].clone(),
+                "HEDGE-1".into(),
+                "5".into()
+            ),
+        ],
+        "{all:?}"
+    );
+}
+
+#[test]
+fn a_hedging_sell_without_a_position_id_is_pinned_to_what_nautilus_trader_does() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(HEDGING_ACCOUNT, &[("AAA", "50.00\n")], &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = Vec::new();
+    c.send(&submit_for(ID1, "HEDGE-1", "AAA", "buy", "5", "50.50"));
+    all.extend(c.read_until(Duration::from_secs(30), |m| fill_position_ids(m).len() >= 1));
+    c.send(&submit_for(ID2, "HEDGE-1", "AAA", "sell", "5", "49.50"));
+    all.extend(c.read_until(Duration::from_secs(30), |m| {
+        let mut seen = all.clone();
+        seen.extend_from_slice(m);
+        fill_position_ids(&seen).len() >= 2
+    }));
+    all.extend(c.read_until(Duration::from_millis(1500), |_| false));
+    // NautilusTrader 0.69, hedging: a sell with no position_id does not reduce the open long; it opens a
+    // second position, a short, with its own id. Closing a hedged position needs its position_id.
+    let ids = fill_position_ids(&all);
+    assert_eq!(ids.len(), 2, "{all:?}");
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(
+        positions(&all)
+            .into_iter()
+            .map(|p| (p.event, p.side, p.quantity, p.position_id))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                PositionEventKind::Opened,
+                PositionSide::Long,
+                "5".to_owned(),
+                ids[0].clone()
+            ),
+            (
+                PositionEventKind::Opened,
+                PositionSide::Short,
+                "5".to_owned(),
+                ids[1].clone()
+            ),
+        ],
+        "{all:?}"
+    );
+}
+
+#[test]
+fn each_position_event_carries_the_values_as_of_that_event() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&dip_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // A buy limit of 10 fills 4 at 99.75 on the first dip and 6 more at the second.
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    let mut msgs = c.read_resting_then("100.00", Duration::from_secs(60), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    msgs.extend(c.read_until(Duration::from_millis(1500), |_| false));
+    let ps = positions(&msgs);
+    assert_eq!(
+        ps.iter()
+            .map(|p| (p.event, p.quantity.as_str(), p.avg_px_open.as_str(), p.side))
+            .collect::<Vec<_>>(),
+        vec![
+            (PositionEventKind::Opened, "4", "99.75", PositionSide::Long),
+            (
+                PositionEventKind::Changed,
+                "10",
+                "99.75",
+                PositionSide::Long
+            ),
+        ],
+        "{msgs:?}"
+    );
+    assert!(ps[0].ts_event < ps[1].ts_event);
+    assert!(ps.iter().all(|p| p.position_id == ps[0].position_id));
 }

@@ -1467,3 +1467,94 @@ fn exec_help_documents_cancel_and_modify() {
         "{text}"
     );
 }
+
+// ---- positions (gateway-v1 T4: S8, S9) ----
+
+const POSITIONS: &str = "accounts/SIM-001/positions";
+
+fn market_json(side: &str, quantity: &str) -> String {
+    json!({"op":"submit","symbol":"SYN","side":side,"order_type":"market","quantity":quantity})
+        .to_string()
+}
+
+#[test]
+fn read_and_watch_work_on_the_positions_path() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+
+    let empty = run(&mut tickbrew(addr, Some(ALICE), &["read", POSITIONS]));
+    assert_eq!(code(&empty), 0, "{empty:?}");
+    assert_eq!(stdout_json(&empty), json!({"positions": []}));
+
+    let watch = Stream::start(tickbrew(addr, Some(ALICE), &["watch", POSITIONS]));
+    assert_eq!(watch.next(), json!({"type": "snapshot", "positions": []}));
+
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &market_json("buy", "3")],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let update = loop {
+        let v = watch.next();
+        if v["type"] == "position_update" {
+            break v;
+        }
+    };
+    let position = &update["position"];
+    assert_eq!(
+        (
+            position["account"].clone(),
+            position["symbol"].clone(),
+            position["state"].clone(),
+            position["side"].clone(),
+            position["quantity"].clone(),
+            position["avg_px_open"].clone(),
+        ),
+        (
+            json!("SIM-001"),
+            json!("SYN"),
+            json!("open"),
+            json!("long"),
+            json!("3"),
+            json!("100.25")
+        )
+    );
+
+    // read with and without the leading slash prints the same one line, and it is the position the watch showed.
+    let plain = run(&mut tickbrew(addr, Some(ALICE), &["read", POSITIONS]));
+    let slash = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["read", "/accounts/SIM-001/positions"],
+    ));
+    assert_eq!((code(&plain), code(&slash)), (0, 0));
+    assert_eq!(plain.stdout, slash.stdout);
+    assert_eq!(stdout_json(&plain), json!({"positions": [position]}));
+
+    // Without the read right: exit 3 with the contract error, for read and for watch, as for orders.
+    let out = run(&mut tickbrew(addr, Some(BOB), &["read", POSITIONS]));
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_json(&out)["error"]["code"], "forbidden");
+    let mut denied = Stream::start(tickbrew(addr, Some(BOB), &["watch", POSITIONS]));
+    assert_eq!(denied.wait().0, 3);
+}
+
+#[test]
+fn read_and_watch_help_list_the_resources_including_positions() {
+    for command in ["read", "watch"] {
+        let out = run(&mut tickbrew(None, None, &[command, "--help"]));
+        assert_eq!(code(&out), 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        for path in [
+            "accounts",
+            "accounts/<id>/orders",
+            "accounts/<id>/positions",
+            "market/<symbol>/quotes",
+        ] {
+            assert!(text.contains(path), "{command} help lacks {path}: {text}");
+        }
+    }
+}

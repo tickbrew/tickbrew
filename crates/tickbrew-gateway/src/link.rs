@@ -21,7 +21,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{market::Market, orders::OrderBook};
+use crate::{market::Market, orders::OrderBook, positions::PositionBook};
 
 /// Timing of the link; the defaults match `docs/gateway-api-v1.md`.
 #[derive(Debug, Clone, Copy)]
@@ -159,12 +159,14 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
 }
 
 impl Handshake {
-    /// Starts the link tasks and attaches them to `link`. Engine `quote`, `command_received`, `order_event` and `error` messages are
-    /// applied to `market` and `orders`; when the connection ends every non-terminal order becomes `unknown`.
+    /// Starts the link tasks and attaches them to `link`. Engine `quote`, `command_received`, `order_event`,
+    /// `position_event` and `error` messages are applied to `market`, `orders` and `positions`; when the
+    /// connection ends every non-terminal order and every open position becomes `unknown`.
     pub fn run(
         self,
         timing: LinkTiming,
         orders: Arc<OrderBook>,
+        positions: Arc<PositionBook>,
         market: Arc<Market>,
         link: &EngineLink,
     ) {
@@ -178,6 +180,7 @@ impl Handshake {
         orders.set_link_up();
 
         let writer_orders = Arc::clone(&orders);
+        let writer_positions = Arc::clone(&positions);
         let writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if write_half
@@ -186,6 +189,7 @@ impl Handshake {
                     .is_err()
                 {
                     writer_orders.link_lost();
+                    writer_positions.link_lost();
                     return;
                 }
             }
@@ -221,6 +225,7 @@ impl Handshake {
                 }
                 match decode_engine(&line) {
                     Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg),
+                    Ok(msg @ EngineMessage::PositionEvent { .. }) => positions.apply_engine(&msg),
                     Ok(
                         msg @ (EngineMessage::CommandReceived { .. }
                         | EngineMessage::OrderEvent { .. }
@@ -230,6 +235,7 @@ impl Handshake {
                 }
             }
             orders.link_lost();
+            positions.link_lost();
             pinger.abort();
             writer.abort();
         });
