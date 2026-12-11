@@ -367,3 +367,25 @@ orchestrator: `stop_in_market` per user, per account and per command; engine `co
 `direct`, `together`, `cancel_first`; market order at `<order command_id>.m` with `converted_from`/`converted_to`;
 modify command state `converted`; CLI follows the market order. `agy usage`: Claude 100%, so T6 goes to
 `tools/agy/write.sh`.
+
+**L26 (2026-12-11):** The agy writer stopped after reading (exit 4, no edits, 34% of its 5-hour Claude quota spent);
+T6 relaunched on tickbrew-writer. T6 committed as `f65be41` (15 files, +3385/-104, all inside the declared
+surfaces). Writer report: classifiers on NautilusTrader 0.69's texts (submit `"... order stop px of {px} was in the
+market: bid=.., ask=.., but rejected because of configuration"`, modify `"... order new stop px of {px} was in the
+market: bid=.., ask=.."`); RED observed for 6 engine conversion tests and the Gateway/CLI conversion tests;
+`cargo test --workspace` 0 failures, `npm test` 98 passed; parent spot check: engine protocol tests ok. Declared
+deviations: converted command `reason` cleared on `started` (set only on `aborted`); no deadline for the converted
+market order; CLI waits up to 1 s for `converted_to`; on `together` the stop's `canceled` can precede the market
+order's events; invalid `stop_in_market` on the engine wire is `malformed`; no engine-level `aborted` test; the
+`Registry` now owns client order id allocation. Neon pass 1 launched (base `72aff17`).
+
+**L27 (2026-12-11):** Neon T6 pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t6-r1.md`): NO BLOCKERS; 3 major, 3 minor.
+(1) a client cancel in flight with a conversion: `settle()` hands the engine's own `canceled` the client's
+`cause_command_id`, and a cancel or modify arriving during the conversion is accepted (confirmed at
+`crates/tickbrew-engine/src/node.rs:664-680`, `server.rs:697`); (2) the converted market order has no 3 s deadline;
+(3) the CLI submit grace loop swallows read failures and exits `6` instead of `5`; (4) duplicate and half-updated
+`order_update` for the stop on `together`; (5) the CLI waits for a conversion after a rejected modify of a non-stop
+order, and does not end the wait when the stop becomes `unknown`; (6) invalid `stop_in_market` on the engine wire is
+`malformed`, unlike `side` and `order_type`. Accepted deviations: `reason` cleared on `converted`, `canceled` may
+precede the market order's events on `together`, `Registry` owns client order ids. Contract updated for (1), (2),
+(5), (6) and the CLI 1 s wait. One fix batch launched.

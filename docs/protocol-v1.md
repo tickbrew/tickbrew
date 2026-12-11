@@ -183,6 +183,9 @@ becomes a market order:
     example the stop filled), or on `cancel_rejected`, it submits nothing and reports `aborted`.
 - The engine's own cancel produces the stop's `pending_cancel`/`canceled`/`cancel_rejected` events with
   `cause_command_id` `null`. Nothing is resent; a market order that is denied or rejected stays so.
+- No conversion starts while a client `cancel_order` of the stop is in flight: the modify stays `modify_rejected`
+  and no `conversion` line is sent. From `started` until the stop is terminal, a `cancel_order` or `modify_order` of
+  the stop is answered `error` `invalid_state`.
 
 ### `conversion`
 
@@ -251,7 +254,8 @@ cancel or modify while one of the same kind is in flight), `busy` (second connec
  "stop_in_market":"reject"}
 ```
 
-`stop_in_market` is required (`"reject"` or `"market"`) and only acts on `stop` and `stop_limit` orders.
+`stop_in_market` is required and only acts on `stop` and `stop_limit` orders. A missing or non-string value is
+`error` `malformed`; another string is `error` `invalid_value`, as for `side` and `order_type`.
 
 ### `cancel_order`
 

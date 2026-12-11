@@ -134,11 +134,12 @@ into the market describes. The Gateway never checks a trigger against quotes.
 
 - On `conversion` `started` (`direct`, `together`) or `market_submitted` (`cancel_first`) the Gateway creates the
   market order at `/accounts/<id>/orders/<market_command_id>` in state `received`, with `converted_from` set to the
-  stopped order's `command_id`, and sets that order's `converted_to`. From then on the market order follows its own
+  stopped order's `command_id`, and sets that order's `converted_to`. The market order gets the same 3 s
+  `deadline_expired` rule as a submit, counted from its creation. From then on the market order follows its own
   engine events like any order, and it can be read, watched and cancelled at its path.
 - A converted submit leaves the stop order `rejected` (NautilusTrader's answer) with `converted_to` set.
 - A converted modify sets the modify command to `converted` (it may follow `rejected`, which NautilusTrader's
-  `modify_rejected` set first). The stop order then follows the engine's cancel: `canceled` for `together` and
+  `modify_rejected` set first); its `reason` becomes `null`, and the refusal text stays in the command's history. The stop order then follows the engine's cancel: `canceled` for `together` and
   `cancel_first`, or its fill if it filled first.
 - `aborted` leaves the modify command `converted` with `reason` from the engine and no `converted_to` on the order.
 
@@ -265,7 +266,10 @@ data about the other command, and is not forwarded.
   `{"order":...,"command":...}` is printed. When the submit's order or the modify's command ends converted (the order
   has `converted_to`), the CLI follows the market order instead until it leaves `forwarded`/`received` and prints
   `{"order":<stop order>,"market_order":<market order>}` (plus `"command"` for a modify); the exit code is that of
-  the market order. A modify whose conversion was `aborted` exits `6`.
+  the market order. A modify whose conversion was `aborted` exits `6`. Because NautilusTrader's refusal and the
+  engine's `conversion` arrive as separate updates, after a `rejected` stop submit, or a `rejected` modify of a
+  `stop`/`stop_limit`, resolved `"market"`, the CLI waits up to 1 s for the conversion before printing the refusal
+  (exit `6`). A read failure during that wait is exit `5`; a stop that becomes `unknown` ends the wait with exit `5`.
 - `<path>` may start with or without `/`.
 - Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
 - Token: `TICKBREW_TOKEN` or `--token-file <path>` (one trailing newline trimmed). A token is never accepted as an
