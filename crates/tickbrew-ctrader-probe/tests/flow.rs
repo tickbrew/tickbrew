@@ -58,6 +58,18 @@ async fn live_account_is_refused_and_never_authenticated() {
 }
 
 #[tokio::test]
+async fn an_account_without_is_live_counts_as_live_and_is_never_authenticated() {
+    let mock = Mock { accounts: vec![(1, None)], ..Mock::default() };
+    let (s, r, l) = go(mock.clone(), |_| {}).await;
+    r.unwrap();
+    assert_eq!(events(&l, "account_refused").len(), 1);
+    assert_eq!(events(&l, "account").len(), 0);
+    let (s2, r2, _) = go(mock, |o| o.account = Some(1)).await;
+    assert!(matches!(r2, Err(ProbeError::Refused(_))));
+    assert_eq!(s.count(P::ProtoOaAccountAuthReq) + s2.count(P::ProtoOaAccountAuthReq), 0);
+}
+
+#[tokio::test]
 async fn account_flow_converts_spots_symbol_trader_and_deals() {
     let (s, r, l) = go(Mock::default(), |o| o.account = Some(1)).await;
     r.unwrap();

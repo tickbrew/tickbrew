@@ -23,7 +23,7 @@ fn five_historical_requests_per_second_and_others_are_unaffected() {
     }
     assert_eq!(l.schedule(t0, true), t0 + WINDOW);
     // A non-historical request is not held back by the historical limit.
-    assert_eq!(l.schedule(t0, false), t0 + WINDOW);
+    assert_eq!(l.schedule(t0, false), t0);
     // Time passing frees the window.
     let mut l = RateLimiter::default();
     for _ in 0..MAX_HISTORICAL_PER_SECOND {
@@ -51,7 +51,6 @@ fn no_window_holds_more_than_the_limit() {
     let mut l = RateLimiter::new(5, 2);
     let t0 = Instant::now();
     let times: Vec<Instant> = (0..40).map(|i| l.schedule(t0, i % 3 == 0)).collect();
-    assert!(times.windows(2).all(|w| w[0] <= w[1]), "sends stay in order");
     for (i, &t) in times.iter().enumerate() {
         let in_window = times.iter().filter(|&&x| x >= t && x < t + Duration::from_secs(1)).count();
         assert!(in_window <= 5, "{in_window} sends in the second starting at send {i}");

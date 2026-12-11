@@ -91,7 +91,8 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     };
     let mut demo = Vec::new();
     for a in &list.ctid_trader_account {
-        let live = a.is_live == Some(true);
+        // An absent isLive counts as live (S2).
+        let live = a.is_live != Some(false);
         let ev = if live { "account_refused" } else { "account" };
         c.emit(json!({"event":ev,"ctidTraderAccountId":a.ctid_trader_account_id,"isLive":a.is_live,
             "broker":a.broker_title_short,"traderLogin":a.trader_login,

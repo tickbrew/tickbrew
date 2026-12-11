@@ -107,7 +107,18 @@ pub enum SessionEvent {
     /// An error message that answers no pending request.
     Remote { code: String, description: String },
     /// Any other message (account disconnects, margin calls, ...).
-    Other(ProtoMessage),
+    Other(Unclassified),
+}
+
+/// A message the session does not classify. Its `Debug` output shows only the type, never the
+/// payload, so an unexpected message cannot leak a token into logs.
+#[derive(Clone)]
+pub struct Unclassified(pub ProtoMessage);
+
+impl std::fmt::Debug for Unclassified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unclassified(payloadType {})", self.0.payload_type)
+    }
 }
 
 /// Session settings; plain data so a UI can edit them later.
@@ -138,30 +149,43 @@ impl SessionConfig {
 
 /// Next reconnect delay: doubled, bounded by `max`.
 pub fn next_backoff(current: Duration, max: Duration) -> Duration {
-    current.saturating_mul(2).min(max)
+    current.saturating_mul(2).max(MIN_BACKOFF).min(max.max(MIN_BACKOFF))
+}
+
+const MIN_BACKOFF: Duration = Duration::from_millis(1);
+
+/// What a confirmed answer changes in the session's own state.
+enum Effect {
+    None,
+    Subscribe(Vec<i64>),
+    Unsubscribe(Vec<i64>),
 }
 
 struct Cmd {
     id: String,
     msg: ProtoMessage,
     reply: Reply,
+    effect: Effect,
 }
+
+struct Pending {
+    reply: Reply,
+    effect: Effect,
+}
+
+/// Symbols subscribed through the session. Owned by the background task and changed only when a
+/// subscribe or unsubscribe answer arrives, so a reconnect never races a caller.
+type Spots = BTreeSet<i64>;
 
 struct Shared {
     state: watch::Sender<ConnState>,
     events: broadcast::Sender<SessionEvent>,
-    /// Symbols currently subscribed through the session; re-subscribed after a reconnect.
-    spots: Mutex<BTreeSet<i64>>,
 }
 
 impl Shared {
     fn emit(&self, e: SessionEvent) {
         // No subscriber is not an error.
         let _ = self.events.send(e);
-    }
-
-    fn spots(&self) -> Vec<i64> {
-        self.spots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied().collect()
     }
 }
 
@@ -176,24 +200,42 @@ pub struct Session {
     request_timeout: Duration,
 }
 
-/// Payload types the session never writes on behalf of a caller: trading state changes
-/// (S2) and the authentication requests the session itself owns.
-const REFUSED: [P; 7] = [
-    P::ProtoOaNewOrderReq,
-    P::ProtoOaAmendOrderReq,
-    P::ProtoOaAmendPositionSltpReq,
-    P::ProtoOaCancelOrderReq,
-    P::ProtoOaClosePositionReq,
-    P::ProtoOaAccountAuthReq,
-    P::ProtoOaApplicationAuthReq,
+/// The only payload types the generic request API accepts: read-only requests the data and
+/// reconciliation clients need. Everything else (trading state, token, logout, margin call
+/// updates, the authentication requests the session owns) is refused before anything is written.
+const ALLOWED: [P; 20] = [
+    P::ProtoOaVersionReq,
+    P::ProtoOaSymbolsListReq,
+    P::ProtoOaSymbolByIdReq,
+    P::ProtoOaAssetListReq,
+    P::ProtoOaAssetClassListReq,
+    P::ProtoOaSymbolCategoryReq,
+    P::ProtoOaSubscribeSpotsReq,
+    P::ProtoOaUnsubscribeSpotsReq,
+    P::ProtoOaTraderReq,
+    P::ProtoOaReconcileReq,
+    P::ProtoOaOrderListReq,
+    P::ProtoOaOrderDetailsReq,
+    P::ProtoOaOrderListByPositionIdReq,
+    P::ProtoOaDealListReq,
+    P::ProtoOaDealListByPositionIdReq,
+    P::ProtoOaDealOffsetListReq,
+    P::ProtoOaCashFlowHistoryListReq,
+    P::ProtoOaGetTrendbarsReq,
+    P::ProtoOaGetTickdataReq,
+    P::ProtoOaGetPositionUnrealizedPnlReq,
 ];
 
-const HISTORICAL: [P; 5] = [
+const HISTORICAL: [P; 9] = [
     P::ProtoOaDealListReq,
     P::ProtoOaGetTickdataReq,
     P::ProtoOaGetTrendbarsReq,
     P::ProtoOaOrderListByPositionIdReq,
     P::ProtoOaDealOffsetListReq,
+    P::ProtoOaOrderListReq,
+    P::ProtoOaDealListByPositionIdReq,
+    P::ProtoOaCashFlowHistoryListReq,
+    P::ProtoOaOrderDetailsReq,
 ];
 
 fn is_token_error(code: &str) -> bool {
@@ -237,14 +279,19 @@ fn decode<M: Message + Default>(m: &ProtoMessage, expect: P) -> Result<M, Sessio
 fn dispatch(shared: &Shared, m: ProtoMessage) {
     let body = m.payload.as_deref().unwrap_or_default();
     let t = m.payload_type;
-    if t == ProtoPayloadType::HeartbeatEvent as u32 {
+    // Token-bearing responses are never published.
+    if t == ProtoPayloadType::HeartbeatEvent as u32
+        || t == P::ProtoOaGetAccountsByAccessTokenRes as u32
+        || t == P::ProtoOaRefreshTokenRes as u32
+    {
         return;
     }
     if let Some(e) = as_error(&m) {
         match e {
             SessionError::Remote { code, description } => shared.emit(SessionEvent::Remote { code, description }),
             SessionError::TokenInvalidated(r) => shared.emit(SessionEvent::TokenInvalidated(r)),
-            other => shared.emit(SessionEvent::Fatal(other)),
+            // A malformed error frame ends nothing: report it as a non-fatal event.
+            other => shared.emit(SessionEvent::Remote { code: "UNDECODABLE_ERROR".into(), description: other.to_string() }),
         }
         return;
     }
@@ -258,7 +305,7 @@ fn dispatch(shared: &Shared, m: ProtoMessage) {
         let reason = ProtoOaAccountsTokenInvalidatedEvent::decode(body).ok().and_then(|e| e.reason);
         Some(SessionEvent::TokenInvalidated(reason.unwrap_or_else(|| "token invalidated".into())))
     } else {
-        Some(SessionEvent::Other(m.clone()))
+        Some(SessionEvent::Other(Unclassified(m)))
     };
     if let Some(e) = event {
         shared.emit(e);
@@ -293,12 +340,20 @@ async fn exchange<M: Message>(ws: &mut Socket, shared: &Shared, cfg: &SessionCon
             }
             return Ok(m);
         }
+        // An uncorrelated error or a token invalidation will not be followed by the answer.
+        if let Some(e) = as_error(&m) {
+            return Err(e);
+        }
+        if m.payload_type == P::ProtoOaAccountsTokenInvalidatedEvent as u32 {
+            let reason = ProtoOaAccountsTokenInvalidatedEvent::decode(m.payload.as_deref().unwrap_or_default()).ok().and_then(|e| e.reason);
+            return Err(SessionError::TokenInvalidated(reason.unwrap_or_else(|| "token invalidated".into())));
+        }
         dispatch(shared, m);
     }
 }
 
 /// Connects and runs the startup sequence, then re-subscribes the active spots.
-async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared) -> Result<Socket, SessionError> {
+async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, spots: &Spots) -> Result<Socket, SessionError> {
     // A second install fails harmlessly: some provider is already in place.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -336,10 +391,19 @@ async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared) ->
     };
     exchange(&mut ws, shared, cfg, P::ProtoOaAccountAuthReq, &auth, P::ProtoOaAccountAuthRes).await?;
 
-    let spots = shared.spots();
     if !spots.is_empty() {
-        let sub = ProtoOaSubscribeSpotsReq { ctid_trader_account_id: cfg.ctid_trader_account_id, symbol_id: spots, ..Default::default() };
-        exchange(&mut ws, shared, cfg, P::ProtoOaSubscribeSpotsReq, &sub, P::ProtoOaSubscribeSpotsRes).await?;
+        let sub = ProtoOaSubscribeSpotsReq {
+            ctid_trader_account_id: cfg.ctid_trader_account_id,
+            symbol_id: spots.iter().copied().collect(),
+            subscribe_to_spot_timestamp: Some(true),
+            ..Default::default()
+        };
+        match exchange(&mut ws, shared, cfg, P::ProtoOaSubscribeSpotsReq, &sub, P::ProtoOaSubscribeSpotsRes).await {
+            Ok(_) => {}
+            // Already subscribed on the server side is the state we want.
+            Err(SessionError::Remote { code, .. }) if code.eq_ignore_ascii_case("ALREADY_SUBSCRIBED") => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(ws)
 }
@@ -349,27 +413,44 @@ enum End {
     Dropped,
 }
 
-fn fail_pending(pending: &mut HashMap<String, Reply>) {
-    for (id, reply) in pending.drain() {
-        let _ = reply.send(Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::ConnectionLost }));
+fn fail_pending(pending: &mut HashMap<String, Pending>) {
+    for (id, p) in pending.drain() {
+        let _ = p.reply.send(Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::ConnectionLost }));
+    }
+}
+
+fn apply(spots: &mut Spots, effect: Effect) {
+    match effect {
+        Effect::None => {}
+        Effect::Subscribe(ids) => spots.extend(ids),
+        Effect::Unsubscribe(ids) => {
+            for id in ids {
+                spots.remove(&id);
+            }
+        }
     }
 }
 
 /// Serves one connection until it is lost or every handle is dropped.
-async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<String, Reply>, shared: &Shared, heartbeat: Duration) -> End {
+async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<String, Pending>, spots: &mut Spots, shared: &Shared, heartbeat: Duration) -> End {
     let mut tick = interval_at(Instant::now() + heartbeat, heartbeat);
     loop {
         tokio::select! {
             cmd = rx.recv() => {
-                let Some(Cmd { id, msg, reply }) = cmd else { return End::Dropped };
-                pending.insert(id, reply);
+                let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
+                // The caller already gave up (timeout): the request must not reach the wire.
+                if reply.is_closed() {
+                    continue;
+                }
+                pending.insert(id, Pending { reply, effect });
                 if send(ws, &msg).await.is_err() {
                     return End::Lost;
                 }
             }
             _ = tick.tick() => {
-                // Callers that timed out dropped their receiver; forget their entries.
-                pending.retain(|_, r| !r.is_closed());
+                // Callers that timed out dropped their receiver; forget their entries, except
+                // subscription changes, whose late answer still decides the subscription set.
+                pending.retain(|_, p| !p.reply.is_closed() || !matches!(p.effect, Effect::None));
                 let hb = wrap(ProtoPayloadType::HeartbeatEvent as u32, &ProtoHeartbeatEvent::default(), None);
                 if send(ws, &hb).await.is_err() {
                     return End::Lost;
@@ -380,8 +461,12 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
                     let Ok(m) = decode_ws(&b) else { return End::Lost };
                     let waiting = m.client_msg_id.as_ref().and_then(|id| pending.remove(id));
                     match waiting {
-                        Some(reply) => {
-                            let _ = reply.send(as_error(&m).map_or(Ok(m), Err));
+                        Some(p) => {
+                            let result = as_error(&m).map_or(Ok(m), Err);
+                            if result.is_ok() {
+                                apply(spots, p.effect);
+                            }
+                            let _ = p.reply.send(result);
                         }
                         None => dispatch(shared, m),
                     }
@@ -398,7 +483,7 @@ fn is_transient(e: &SessionError) -> bool {
 }
 
 /// Ends the session: no further connection attempts, queued requests answer `Closed`.
-fn close(shared: &Shared, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<String, Reply>, fatal: Option<SessionError>) {
+fn close(shared: &Shared, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<String, Pending>, fatal: Option<SessionError>) {
     shared.state.send_replace(ConnState::Closed);
     fail_pending(pending);
     rx.close();
@@ -410,10 +495,34 @@ fn close(shared: &Shared, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<St
     }
 }
 
+/// Runs `establish` while answering every request that arrives meanwhile with `Disconnected`:
+/// nothing is queued behind a connection that is not ready.
+async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, spots: &Spots, rx: &mut mpsc::Receiver<Cmd>) -> Result<Socket, SessionError> {
+    let fut = establish(cfg, creds, shared, spots);
+    tokio::pin!(fut);
+    let result = loop {
+        tokio::select! {
+            r = &mut fut => break r,
+            cmd = rx.recv() => match cmd {
+                Some(c) => {
+                    let _ = c.reply.send(Err(SessionError::Disconnected));
+                }
+                None => break fut.await,
+            },
+        }
+    };
+    // Whatever queued up before the state flips to connected was never written.
+    while let Ok(c) = rx.try_recv() {
+        let _ = c.reply.send(Err(SessionError::Disconnected));
+    }
+    result
+}
+
 async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc<Shared>, mut rx: mpsc::Receiver<Cmd>) {
-    let mut pending: HashMap<String, Reply> = HashMap::new();
+    let mut pending: HashMap<String, Pending> = HashMap::new();
+    let mut spots = Spots::new();
     loop {
-        if matches!(serve(&mut ws, &mut rx, &mut pending, &shared, cfg.heartbeat_interval).await, End::Dropped) {
+        if matches!(serve(&mut ws, &mut rx, &mut pending, &mut spots, &shared, cfg.heartbeat_interval).await, End::Dropped) {
             close(&shared, &mut rx, &mut pending, None);
             return;
         }
@@ -439,7 +548,7 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
                     },
                 }
             }
-            match establish(&cfg, &creds, &shared).await {
+            match establish_draining(&cfg, &creds, &shared, &spots, &mut rx).await {
                 Ok(s) => break s,
                 Err(e) if is_transient(&e) => backoff = next_backoff(backoff, cfg.backoff_max),
                 Err(e) => {
@@ -454,14 +563,24 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
 }
 
 impl Session {
-    /// Validates the URL, connects and runs the startup sequence once; a failure is returned to
-    /// the caller. After that the background task owns reconnection.
-    pub async fn connect(cfg: SessionConfig, creds: Credentials) -> Result<Session, SessionError> {
+    /// Validates the configuration and credentials, connects and runs the startup sequence
+    /// once; a failure is returned to the caller. After that the background task owns
+    /// reconnection.
+    pub async fn connect(mut cfg: SessionConfig, creds: Credentials) -> Result<Session, SessionError> {
         validate_url(&cfg.url).map_err(SessionError::BadUrl)?;
+        if creds.environment != "demo" {
+            return Err(SessionError::Refused("credentials must declare environment = \"demo\"".into()));
+        }
+        if cfg.heartbeat_interval.is_zero() {
+            return Err(SessionError::Refused("the heartbeat interval must not be zero".into()));
+        }
+        // A zero backoff would spin; the initial delay never exceeds the maximum.
+        cfg.backoff_max = cfg.backoff_max.max(MIN_BACKOFF);
+        cfg.backoff_initial = cfg.backoff_initial.clamp(MIN_BACKOFF, cfg.backoff_max);
         let (state, _) = watch::channel(ConnState::Disconnected);
         let (events, _) = broadcast::channel(1024);
-        let shared = Arc::new(Shared { state, events, spots: Mutex::new(BTreeSet::new()) });
-        let ws = establish(&cfg, &creds, &shared).await?;
+        let shared = Arc::new(Shared { state, events });
+        let ws = establish(&cfg, &creds, &shared, &Spots::new()).await?;
         shared.state.send_replace(ConnState::Connected);
         shared.emit(SessionEvent::Connected);
         let (cmd, rx) = mpsc::channel(256);
@@ -490,21 +609,31 @@ impl Session {
     /// authentication requests are refused before anything is written. A request that gets no
     /// answer resolves as [`SessionError::UnknownOutcome`] and is never resent.
     pub async fn request<M: Message>(&self, payload_type: u32, msg: &M) -> Result<ProtoMessage, SessionError> {
-        if REFUSED.iter().any(|&t| t as u32 == payload_type) {
+        self.send_request(payload_type, msg, Effect::None).await
+    }
+
+    fn require_connected(&self) -> Result<(), SessionError> {
+        match self.state() {
+            ConnState::Closed => Err(SessionError::Closed),
+            ConnState::Disconnected => Err(SessionError::Disconnected),
+            ConnState::Connected => Ok(()),
+        }
+    }
+
+    async fn send_request<M: Message>(&self, payload_type: u32, msg: &M, effect: Effect) -> Result<ProtoMessage, SessionError> {
+        if !ALLOWED.iter().any(|&t| t as u32 == payload_type) {
             return Err(SessionError::Refused(format!("payload type {payload_type} is not available through this session")));
         }
-        match self.state() {
-            ConnState::Closed => return Err(SessionError::Closed),
-            ConnState::Disconnected => return Err(SessionError::Disconnected),
-            ConnState::Connected => {}
-        }
+        self.require_connected()?;
         let historical = HISTORICAL.iter().any(|&t| t as u32 == payload_type);
         let at = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).schedule(Instant::now(), historical);
         sleep_until(at).await;
+        // The connection may have dropped while the limiter held the request back.
+        self.require_connected()?;
 
         let id = format!("tb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let (reply, answer) = oneshot::channel();
-        let cmd = Cmd { id: id.clone(), msg: wrap(payload_type, msg, Some(id.clone())), reply };
+        let cmd = Cmd { id: id.clone(), msg: wrap(payload_type, msg, Some(id.clone())), reply, effect };
         self.cmd.send(cmd).await.map_err(|_| SessionError::Closed)?;
         let unknown = |reason| SessionError::UnknownOutcome { client_msg_id: id.clone(), reason };
         match timeout(self.request_timeout, answer).await {
@@ -528,22 +657,23 @@ impl Session {
         self.call(P::ProtoOaSymbolByIdReq, &req, P::ProtoOaSymbolByIdRes).await
     }
 
-    /// Subscribes to spots; the symbols are re-subscribed after every reconnect.
+    /// Subscribes to spots with the server timestamp; the background task records the symbols
+    /// when the answer arrives (even a late one) and re-subscribes them after every reconnect.
     pub async fn subscribe_spots(&self, ids: Vec<i64>) -> Result<ProtoOaSubscribeSpotsRes, SessionError> {
-        let req = ProtoOaSubscribeSpotsReq { ctid_trader_account_id: self.account, symbol_id: ids.clone(), ..Default::default() };
-        let res = self.call(P::ProtoOaSubscribeSpotsReq, &req, P::ProtoOaSubscribeSpotsRes).await?;
-        self.shared.spots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(ids);
-        Ok(res)
+        let req = ProtoOaSubscribeSpotsReq {
+            ctid_trader_account_id: self.account,
+            symbol_id: ids.clone(),
+            subscribe_to_spot_timestamp: Some(true),
+            ..Default::default()
+        };
+        let res = self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe(ids)).await?;
+        decode(&res, P::ProtoOaSubscribeSpotsRes)
     }
 
     pub async fn unsubscribe_spots(&self, ids: Vec<i64>) -> Result<ProtoOaUnsubscribeSpotsRes, SessionError> {
         let req = ProtoOaUnsubscribeSpotsReq { ctid_trader_account_id: self.account, symbol_id: ids.clone(), ..Default::default() };
-        let res = self.call(P::ProtoOaUnsubscribeSpotsReq, &req, P::ProtoOaUnsubscribeSpotsRes).await?;
-        let mut spots = self.shared.spots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for id in ids {
-            spots.remove(&id);
-        }
-        Ok(res)
+        let res = self.send_request(P::ProtoOaUnsubscribeSpotsReq as u32, &req, Effect::Unsubscribe(ids)).await?;
+        decode(&res, P::ProtoOaUnsubscribeSpotsRes)
     }
 
     pub async fn trader(&self) -> Result<ProtoOaTraderRes, SessionError> {

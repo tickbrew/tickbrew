@@ -12,7 +12,7 @@ use tickbrew_ctrader::credentials::{self, Credentials};
 use tickbrew_ctrader::framing::{decode_ws, encode_ws, wrap};
 use tickbrew_ctrader::pb::*;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::{accept_async, tungstenite::Message as Ws};
 
 pub type P = ProtoOaPayloadType;
@@ -26,11 +26,14 @@ pub struct Script {
     pub silent: Vec<u32>,
     /// Answers to these payload types are delayed.
     pub delay: Vec<(u32, Duration)>,
+    /// Replaces the scripted answer to a payload type with this message verbatim. An empty
+    /// `client_msg_id` (`Some("")`) is filled in with the request's id.
+    pub replace: Vec<(u32, ProtoMessage)>,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![] }
+        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![] }
     }
 }
 
@@ -40,12 +43,22 @@ pub struct Server {
     pub log: Arc<Mutex<Vec<(usize, ProtoMessage)>>>,
     pub script: Arc<Mutex<Script>>,
     kick: watch::Sender<u64>,
+    push: broadcast::Sender<ProtoMessage>,
 }
 
 impl Server {
     /// Drops the current connection without a close handshake.
     pub fn kick(&self) {
         self.kick.send_modify(|n| *n += 1);
+    }
+
+    /// Sends a message to the client on the current connection(s), uncorrelated.
+    pub fn push(&self, m: ProtoMessage) {
+        let _ = self.push.send(m);
+    }
+
+    pub fn set_replace(&self, replace: Vec<(u32, ProtoMessage)>) {
+        self.script.lock().unwrap().replace = replace;
     }
 
     pub fn set_accounts(&self, accounts: Vec<(u64, Option<bool>)>) {
@@ -120,7 +133,7 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
         let req = ProtoOaSubscribeSpotsReq::decode(body()).unwrap();
         let mut out = vec![msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id)];
         for &s in &req.symbol_id {
-            let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: s, bid: Some(110_000), ask: Some(110_020), timestamp: Some(1_700_000_000_000), ..Default::default() };
+            let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: s, bid: Some(110_000), ask: Some(110_020), timestamp: req.subscribe_to_spot_timestamp.filter(|&b| b).map(|_| 1_700_000_000_000), ..Default::default() };
             out.push(msg(P::ProtoOaSpotEvent, &e, &None));
         }
         out
@@ -135,7 +148,7 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
     }
 }
 
-async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, log: Arc<Mutex<Vec<(usize, ProtoMessage)>>>, cfg: Arc<Mutex<Script>>, mut kick: watch::Receiver<u64>) {
+async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, log: Arc<Mutex<Vec<(usize, ProtoMessage)>>>, cfg: Arc<Mutex<Script>>, mut kick: watch::Receiver<u64>, mut push: broadcast::Receiver<ProtoMessage>) {
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ProtoMessage>();
     loop {
@@ -149,7 +162,17 @@ async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::T
                     continue;
                 }
                 let delay = cfg.delay.iter().find(|(t, _)| *t == m.payload_type).map(|(_, d)| *d);
-                for r in script(&m, &cfg) {
+                let answers = match cfg.replace.iter().find(|(t, _)| *t == m.payload_type) {
+                    Some((_, r)) => {
+                        let mut r = r.clone();
+                        if r.client_msg_id.as_deref() == Some("") {
+                            r.client_msg_id = m.client_msg_id.clone();
+                        }
+                        vec![r]
+                    }
+                    None => script(&m, &cfg),
+                };
+                for r in answers {
                     match delay {
                         Some(d) => {
                             let tx = out_tx.clone();
@@ -169,6 +192,11 @@ async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::T
                     break;
                 }
             }
+            Ok(r) = push.recv() => {
+                if sink.send(Ws::Binary(encode_ws(&r).into())).await.is_err() {
+                    break;
+                }
+            }
             _ = kick.changed() => break,
         }
     }
@@ -180,6 +208,8 @@ pub async fn spawn(cfg: Script) -> Server {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script = Arc::new(Mutex::new(cfg));
     let (kick, kick_rx) = watch::channel(0u64);
+    let (push, _) = broadcast::channel(16);
+    let push_tx = push.clone();
     let (l, s) = (log.clone(), script.clone());
     tokio::spawn(async move {
         let mut idx = 0;
@@ -188,11 +218,11 @@ pub async fn spawn(cfg: Script) -> Server {
             // A fresh receiver marks the current value as seen: only later kicks end this connection.
             let mut rx = kick_rx.clone();
             rx.borrow_and_update();
-            tokio::spawn(handle(idx, ws, l.clone(), s.clone(), rx));
+            tokio::spawn(handle(idx, ws, l.clone(), s.clone(), rx, push_tx.subscribe()));
             idx += 1;
         }
     });
-    Server { url, log, script, kick }
+    Server { url, log, script, kick, push }
 }
 
 pub fn scratch() -> tempfile::TempDir {

@@ -5,7 +5,6 @@
 //! than the (n-limit)-th send plus the window, so no window of that length holds more than
 //! `limit` sends. The limiter only schedules; the caller sleeps until the returned instant.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -21,31 +20,33 @@ pub const WINDOW: Duration = Duration::from_millis(1_050);
 struct SlidingWindow {
     limit: usize,
     window: Duration,
-    sent: VecDeque<Instant>,
+    /// Scheduled send times, sorted.
+    sent: Vec<Instant>,
 }
 
 impl SlidingWindow {
     fn new(limit: usize, window: Duration) -> Self {
-        Self { limit: limit.max(1), window, sent: VecDeque::new() }
+        Self { limit: limit.max(1), window, sent: Vec::new() }
     }
 
-    /// Earliest instant at or after `now` that keeps the limit; sends stay in order.
-    fn earliest(&self, now: Instant) -> Instant {
-        let mut at = now;
-        if let Some(&last) = self.sent.back() {
-            at = at.max(last);
-        }
-        if self.sent.len() >= self.limit {
-            at = at.max(self.sent[self.sent.len() - self.limit] + self.window);
-        }
-        at
+    /// Whether a send at `t` keeps every run of `limit + 1` sends at least a window wide.
+    fn fits(&self, t: Instant) -> bool {
+        let mut all = self.sent.clone();
+        let at = all.partition_point(|&x| x <= t);
+        all.insert(at, t);
+        all.windows(self.limit + 1).all(|w| w[self.limit] - w[0] >= self.window)
     }
 
-    fn commit(&mut self, at: Instant) {
-        self.sent.push_back(at);
-        while self.sent.len() > self.limit {
-            self.sent.pop_front();
-        }
+    /// Instants worth trying at or after `now`: `now` itself and the moments a window frees up.
+    fn candidates(&self, now: Instant) -> impl Iterator<Item = Instant> + '_ {
+        self.sent.iter().map(|&s| s + self.window).filter(move |&t| t > now)
+    }
+
+    fn commit(&mut self, at: Instant, now: Instant) {
+        let i = self.sent.partition_point(|&x| x <= at);
+        self.sent.insert(i, at);
+        // Sends older than a window can no longer constrain anything at or after `now`.
+        self.sent.retain(|&s| s + self.window > now);
     }
 }
 
@@ -70,15 +71,19 @@ impl RateLimiter {
         }
     }
 
-    /// Reserves the next send slot and returns the instant at which the request may be written.
+    /// Reserves the earliest send slot at or after `now` and returns the instant at which the
+    /// request may be written. A non-historical request is never held back by the historical limit.
     pub fn schedule(&mut self, now: Instant, historical: bool) -> Instant {
-        let mut at = self.all.earliest(now);
+        let mut tries: Vec<Instant> = self.all.candidates(now).collect();
         if historical {
-            at = at.max(self.historical.earliest(now));
+            tries.extend(self.historical.candidates(now));
         }
-        self.all.commit(at);
+        tries.sort();
+        let fits = |l: &Self, t: Instant| l.all.fits(t) && (!historical || l.historical.fits(t));
+        let at = std::iter::once(now).chain(tries).find(|&t| fits(self, t)).unwrap_or(now);
+        self.all.commit(at, now);
         if historical {
-            self.historical.commit(at);
+            self.historical.commit(at, now);
         }
         at
     }

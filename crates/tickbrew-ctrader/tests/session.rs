@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use tickbrew_ctrader::pb::*;
+use tickbrew_ctrader::credentials::Credentials;
+use tickbrew_ctrader::framing::wrap;
 use tickbrew_ctrader::session::{ConnState, Session, SessionConfig, SessionError, SessionEvent, UnknownReason, next_backoff};
 use tokio::sync::broadcast;
 
@@ -320,4 +322,246 @@ fn backoff_doubles_up_to_the_bound() {
     }
     let secs: Vec<u64> = seen.iter().map(Duration::as_secs).collect();
     assert_eq!(secs, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+}
+
+fn trader_req() -> ProtoOaTraderReq {
+    ProtoOaTraderReq { ctid_trader_account_id: 1, ..Default::default() }
+}
+
+// Item 1: the generic request API is an allow-list of read-only payload types.
+#[tokio::test]
+async fn only_read_only_payload_types_are_accepted_by_the_generic_request() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    for t in [
+        P::ProtoOaRefreshTokenReq,
+        P::ProtoOaAccountLogoutReq,
+        P::ProtoOaMarginCallUpdateReq,
+        P::ProtoOaGetAccountsByAccessTokenReq,
+        P::ProtoOaNewOrderReq,
+        P::ProtoOaAmendOrderReq,
+        P::ProtoOaAmendPositionSltpReq,
+        P::ProtoOaCancelOrderReq,
+        P::ProtoOaClosePositionReq,
+        P::ProtoOaAccountAuthReq,
+        P::ProtoOaApplicationAuthReq,
+    ] {
+        let r = session.request(t as u32, &trader_req()).await;
+        assert!(matches!(r, Err(SessionError::Refused(_))), "{t:?} was not refused: {r:?}");
+    }
+    assert!(session.request(ProtoPayloadType::HeartbeatEvent as u32, &trader_req()).await.is_err());
+    assert!(session.request(99_999, &trader_req()).await.is_err());
+    session.trader().await.unwrap();
+    let seen = s.all_types();
+    assert_eq!(seen.iter().filter(|&&t| t == P::ProtoOaRefreshTokenReq as u32 || t == P::ProtoOaAccountLogoutReq as u32).count(), 0);
+    // Read-only types are accepted (the scripted server just does not answer some of them).
+    for t in [P::ProtoOaOrderListReq, P::ProtoOaVersionReq, P::ProtoOaAssetClassListReq, P::ProtoOaSymbolCategoryReq] {
+        let r = session.request(t as u32, &trader_req()).await;
+        assert!(!matches!(r, Err(SessionError::Refused(_))), "{t:?} refused");
+    }
+}
+
+// Item 2: a request already reported unknown is never written later.
+#[tokio::test]
+async fn request_reported_unknown_is_never_written_after_reconnect() {
+    let s = spawn(Script::default()).await;
+    let dir = scratch();
+    let session = Session::connect(SessionConfig { request_timeout: Duration::from_millis(700), ..cfg(&s) }, creds(&dir)).await.unwrap();
+    s.script.lock().unwrap().delay = vec![
+        (P::ProtoOaApplicationAuthReq as u32, Duration::from_millis(600)),
+        (P::ProtoOaGetAccountsByAccessTokenReq as u32, Duration::from_millis(600)),
+        (P::ProtoOaAccountAuthReq as u32, Duration::from_millis(600)),
+    ];
+    let mut calls = vec![];
+    for _ in 0..30 {
+        let se = session.clone();
+        calls.push(tokio::spawn(async move { se.trader().await }));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    s.kick();
+    let mut told_unknown = 0;
+    for c in calls {
+        if matches!(c.await.unwrap(), Err(SessionError::UnknownOutcome { reason: UnknownReason::Timeout, .. })) {
+            told_unknown += 1;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let written = s.types_on(1).iter().filter(|&&t| t == P::ProtoOaTraderReq as u32).count();
+    assert_eq!(written, 0, "{told_unknown} callers were told unknown but {written} requests were written after the reconnect");
+}
+
+// Item 2: a request issued during a slow establish is answered Disconnected, not queued.
+#[tokio::test]
+async fn requests_during_establish_are_answered_disconnected_and_not_written() {
+    let s = spawn(Script::default()).await;
+    let dir = scratch();
+    let session = Session::connect(SessionConfig { request_timeout: Duration::from_secs(3), ..cfg(&s) }, creds(&dir)).await.unwrap();
+    s.script.lock().unwrap().delay = vec![(P::ProtoOaApplicationAuthReq as u32, Duration::from_millis(500))];
+    let mut events = session.subscribe_events();
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(session.trader().await.unwrap_err(), SessionError::Disconnected);
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(s.types_on(1).iter().filter(|&&t| t == P::ProtoOaTraderReq as u32).count(), 0);
+}
+
+// Item 3: credentials that do not declare the demo environment never connect.
+#[tokio::test]
+async fn session_rejects_non_demo_credentials_object() {
+    let s = spawn(Script::default()).await;
+    let creds: Credentials = toml::from_str(
+        "environment = \"live\"\nclient_id = \"CID-SECRET\"\nclient_secret = \"b\"\naccess_token = \"c\"\nrefresh_token = \"d\"\n",
+    )
+    .unwrap();
+    let e = Session::connect(cfg(&s), creds).await.err().expect("connected");
+    assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
+    assert!(!format!("{e} {e:?}").contains("SECRET"));
+    assert_eq!(s.connections(), 0, "a connection was opened");
+}
+
+// Item 4: every spot subscription asks for the server timestamp, also after a reconnect.
+#[tokio::test]
+async fn spot_subscriptions_request_the_server_timestamp() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1]).await.unwrap();
+    let spot = wait_for(&mut events, |e| if let SessionEvent::Spot(x) = e { Some(x.clone()) } else { None }).await;
+    assert_eq!(spot.timestamp, Some(1_700_000_000_000));
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    let sub: Vec<ProtoOaSubscribeSpotsReq> = s.requests(P::ProtoOaSubscribeSpotsReq);
+    assert_eq!(sub.len(), 2);
+    assert!(sub.iter().all(|r| r.subscribe_to_spot_timestamp == Some(true)), "{sub:?}");
+}
+
+// Item 5: a subscribe whose answer arrives after the caller gave up still counts; the choice is documented here.
+#[tokio::test]
+async fn a_late_subscribe_answer_still_registers_the_subscription() {
+    let s = spawn(Script { delay: vec![(P::ProtoOaSubscribeSpotsReq as u32, Duration::from_millis(600))], ..Script::default() }).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    let e = session.subscribe_spots(vec![7]).await.unwrap_err();
+    assert!(matches!(e, SessionError::UnknownOutcome { reason: UnknownReason::Timeout, .. }), "{e:?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.script.lock().unwrap().delay.clear();
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    let sub: Vec<ProtoOaSubscribeSpotsReq> = s.requests_on(1, P::ProtoOaSubscribeSpotsReq);
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].symbol_id, vec![7]);
+    assert_eq!(s.count(P::ProtoOaSubscribeSpotsReq as u32), 2, "the original request was never resent");
+}
+
+// Item 5: a subscribe lost with the connection is unknown and is not assumed active.
+#[tokio::test]
+async fn a_subscribe_lost_with_the_connection_is_not_resubscribed() {
+    let s = spawn(Script { silent: vec![P::ProtoOaSubscribeSpotsReq as u32], ..Script::default() }).await;
+    let dir = scratch();
+    let session = Session::connect(SessionConfig { request_timeout: Duration::from_secs(5), ..cfg(&s) }, creds(&dir)).await.unwrap();
+    let mut events = session.subscribe_events();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        async move { session.subscribe_spots(vec![7]).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    s.kick();
+    assert!(matches!(pending.await.unwrap(), Err(SessionError::UnknownOutcome { reason: UnknownReason::ConnectionLost, .. })));
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(s.types_on(1), vec![P::ProtoOaApplicationAuthReq as u32, P::ProtoOaGetAccountsByAccessTokenReq as u32, P::ProtoOaAccountAuthReq as u32]);
+}
+
+fn msg_of<M: prost::Message>(t: P, m: &M, id: Option<&str>) -> ProtoMessage {
+    wrap(t as u32, m, id.map(str::to_string))
+}
+
+// Item 6: token-bearing responses never become events, and unclassified events do not print payloads.
+#[tokio::test]
+async fn token_bearing_messages_are_never_published_as_events() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    let list = ProtoOaGetAccountListByAccessTokenRes { access_token: "LEAKED-TOKEN".into(), ..Default::default() };
+    s.push(msg_of(P::ProtoOaGetAccountsByAccessTokenRes, &list, None));
+    let refresh = ProtoOaRefreshTokenRes { access_token: "LEAKED-TOKEN".into(), token_type: "bearer".into(), expires_in: 1, refresh_token: "LEAKED-REFRESH".into(), ..Default::default() };
+    s.push(msg_of(P::ProtoOaRefreshTokenRes, &refresh, None));
+    let other = ProtoOaAccountDisconnectEvent { ctid_trader_account_id: 1, ..Default::default() };
+    s.push(msg_of(P::ProtoOaAccountDisconnectEvent, &other, None));
+    let seen = wait_for(&mut events, |e| Some(e.clone())).await;
+    // The first event is the unrelated one: the token-bearing ones were dropped.
+    assert!(matches!(seen, SessionEvent::Other(_)), "{seen:?}");
+    let shown = format!("{seen:?}");
+    assert!(!shown.contains("LEAKED"), "{shown}");
+}
+
+// Item 9: a malformed uncorrelated error is a non-fatal event.
+#[tokio::test]
+async fn a_malformed_uncorrelated_error_is_not_fatal() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    let mut bad = msg_of(P::ProtoOaErrorRes, &ProtoOaErrorRes::default(), None);
+    bad.payload = Some(vec![0xff]);
+    s.push(bad);
+    let seen = wait_for(&mut events, |e| Some(e.clone())).await;
+    assert!(matches!(seen, SessionEvent::Remote { .. }), "{seen:?}");
+    assert_eq!(session.state(), ConnState::Connected);
+    assert_eq!(session.trader().await.unwrap().trader.balance, 12_345);
+}
+
+// Item 10: an uncorrelated error or token invalidation during the handshake ends it at once.
+#[tokio::test]
+async fn an_uncorrelated_error_during_the_handshake_fails_fast() {
+    let err = ProtoOaErrorRes { error_code: "CH_CLIENT_AUTH_FAILURE".into(), ..Default::default() };
+    let invalidated = ProtoOaAccountsTokenInvalidatedEvent { ctid_trader_account_ids: vec![1], reason: Some("expired".into()), ..Default::default() };
+    for m in [msg_of(P::ProtoOaErrorRes, &err, None), msg_of(P::ProtoOaAccountsTokenInvalidatedEvent, &invalidated, None)] {
+        let s = spawn(Script { replace: vec![(P::ProtoOaApplicationAuthReq as u32, m)], ..Script::default() }).await;
+        let dir = scratch();
+        let t0 = Instant::now();
+        let c = SessionConfig { request_timeout: Duration::from_secs(5), ..cfg(&s) };
+        let e = Session::connect(c, creds(&dir)).await.err().expect("connected");
+        assert!(matches!(e, SessionError::Remote { .. } | SessionError::TokenInvalidated(_)), "{e:?}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
+    }
+}
+
+// Item 11: configuration is validated.
+#[tokio::test]
+async fn invalid_configuration_is_refused_or_clamped() {
+    let s = spawn(Script::default()).await;
+    let dir = scratch();
+    let e = Session::connect(SessionConfig { heartbeat_interval: Duration::ZERO, ..cfg(&s) }, creds(&dir)).await.err().expect("connected");
+    assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
+    // initial above max is clamped; zero never stays zero
+    let c = SessionConfig { backoff_initial: Duration::from_secs(30), backoff_max: Duration::from_millis(100), ..cfg(&s) };
+    let session = Session::connect(c, creds(&dir)).await.unwrap();
+    let mut events = session.subscribe_events();
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    let c = SessionConfig { backoff_initial: Duration::ZERO, backoff_max: Duration::ZERO, ..cfg(&s) };
+    let session = Session::connect(c, creds(&dir)).await.unwrap();
+    assert_eq!(session.state(), ConnState::Connected);
+    assert!(next_backoff(Duration::ZERO, Duration::from_secs(1)) > Duration::ZERO);
+}
+
+// Item 12: ALREADY_SUBSCRIBED on a re-subscribe is success; other errors end the session.
+#[tokio::test]
+async fn already_subscribed_on_resubscribe_is_success_and_other_errors_are_fatal() {
+    for (code, survives) in [("ALREADY_SUBSCRIBED", true), ("SOMETHING_ELSE", false)] {
+        let s = spawn(Script::default()).await;
+        let session = connect(&s).await;
+        let mut events = session.subscribe_events();
+        session.subscribe_spots(vec![1]).await.unwrap();
+        let err = ProtoOaErrorRes { error_code: code.into(), ..Default::default() };
+        s.set_replace(vec![(P::ProtoOaSubscribeSpotsReq as u32, msg_of(P::ProtoOaErrorRes, &err, Some("")))]);
+        s.kick();
+        if survives {
+            wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+            assert_eq!(session.state(), ConnState::Connected);
+        } else {
+            wait_for(&mut events, |e| matches!(e, SessionEvent::Fatal(_)).then_some(())).await;
+            assert_eq!(session.state(), ConnState::Closed);
+        }
+    }
 }
