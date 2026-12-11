@@ -51,7 +51,7 @@ const RESOURCES: &str = "paths:
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order or command is unknown)
-  6 the order was denied (engine risk) or rejected (venue), or a cancel or modify was rejected, superseded or\n    refused by the engine; the outcome is still printed, with its reason";
+  6 the order was denied (engine risk) or rejected (venue), or a cancel or modify was rejected, superseded or\n    refused by the engine, or a conversion to a market order was aborted; the outcome is still printed, with its reason";
 
 pub fn help(command: &str) -> String {
     match command {
@@ -69,7 +69,12 @@ pub fn help(command: &str) -> String {
              when the argument is - or absent. A submit, cancel or modify without command_id gets a fresh UUID v4.\n\
              A submit is followed until the order leaves forwarded/received; a cancel or modify, until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
-             accounts/<id>/orders/<order command_id>).\n\n{}\n{EXEC_EXIT_CODES}\n\n\
+             accounts/<id>/orders/<order command_id>).\n\n\
+             A stop or stop_limit submit or modify takes an optional \"stop_in_market\": \"reject\" or \"market\", for\n\
+             a trigger that is already in the market (default: your settings, then reject). With \"market\" the\n\
+             order becomes a market order at <order command_id>.m: the command follows it and prints\n\
+             {{\"order\":...,\"market_order\":...}} (plus \"command\" for a modify) with the exit code of the market order.\n\
+             A conversion that was aborted exits 6.\n\n{}\n{EXEC_EXIT_CODES}\n\n\
              On exit 5 the line {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} is printed on stdout.\n\
              Nothing is ever resent automatically; query the order or retry by hand.",
             exec_common_options()

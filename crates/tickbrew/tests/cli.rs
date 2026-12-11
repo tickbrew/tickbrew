@@ -1565,3 +1565,373 @@ fn read_and_watch_help_list_the_resources_including_positions() {
         }
     }
 }
+
+// ---- stop moved or placed into the market (gateway-v1 T6: S12, S9) ----
+
+/// A stop whose trigger (100.25) is in the market at the script's constant 100.00 bid / 100.25 ask.
+fn in_market_stop_json(id: &str, choice: Option<&str>) -> String {
+    let mut body = json!({"op":"submit","command_id":id,"symbol":"SYN","side":"buy","order_type":"stop",
+                          "quantity":"2","trigger_price":"100.25"});
+    if let Some(choice) = choice {
+        body["stop_in_market"] = choice.into();
+    }
+    body.to_string()
+}
+
+#[test]
+fn a_converted_submit_follows_the_market_order_prints_both_and_exits_with_the_market_orders_code() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &in_market_stop_json(ID_A, Some("market"))],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let line = stdout_json(&out);
+    let market_id = format!("{ID_A}.m");
+    assert_eq!(line["order"]["command_id"], ID_A, "{line}");
+    assert_eq!(line["order"]["state"], "rejected", "{line}");
+    assert_eq!(line["order"]["converted_to"], market_id);
+    assert_eq!(line["market_order"]["command_id"], market_id);
+    assert_eq!(line["market_order"]["state"], "filled", "{line}");
+    assert_eq!(line["market_order"]["converted_from"], ID_A);
+    assert!(
+        line.get("command").is_none(),
+        "a submit has no command: {line}"
+    );
+    assert!(out.stderr.is_empty(), "{out:?}");
+    // Without the field and without settings the choice is `reject`: exit 6, the order alone, as today.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &in_market_stop_json(ID_B, None)],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["order"]["state"], "rejected", "{line}");
+    assert!(line.get("market_order").is_none(), "{line}");
+    // An explicit `reject` too.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &in_market_stop_json(ID_C, Some("reject"))],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    // An invalid choice is refused by the Gateway: exit 3, nothing on stdout.
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &in_market_stop_json(ID_D, Some("convert"))],
+    ));
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_json(&out)["error"]["code"], "invalid");
+}
+
+#[test]
+fn a_converted_modify_prints_the_command_and_the_market_order_for_both_routes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    let exec = |path: &str, body: String| {
+        let out = run(&mut tickbrew(addr, Some(ALICE), &["exec", path, &body]));
+        assert_eq!(code(&out), 0, "{out:?}");
+        stdout_json(&out)
+    };
+    // Cancel first: an entry stop (flat) moved into the market.
+    exec(
+        ORDERS,
+        json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy","order_type":"stop",
+               "quantity":"2","trigger_price":"101.00"})
+        .to_string(),
+    );
+    server.wait_order(ALICE, "SIM-001", ID_A, |o| o["state"] == "accepted");
+    let line = exec(
+        &format!("{ORDERS}/{ID_A}"),
+        json!({"op":"modify","command_id":ID_B,"trigger_price":"100.25","stop_in_market":"market"})
+            .to_string(),
+    );
+    assert_eq!(line["command"]["command_id"], ID_B, "{line}");
+    assert_eq!(line["command"]["state"], "converted", "{line}");
+    assert_eq!(line["market_order"]["command_id"], format!("{ID_A}.m"));
+    assert_eq!(
+        (
+            line["market_order"]["state"].clone(),
+            line["market_order"]["quantity"].clone(),
+            line["market_order"]["reduce_only"].clone()
+        ),
+        (json!("filled"), json!("2"), json!(false)),
+        "{line}"
+    );
+    assert_eq!(line["order"]["converted_to"], format!("{ID_A}.m"));
+    // Together: the position is long 2 now (the buy above filled); a sell stop of 2 moved into the market.
+    exec(
+        ORDERS,
+        json!({"op":"submit","command_id":ID_C,"symbol":"SYN","side":"sell","order_type":"stop",
+               "quantity":"2","trigger_price":"99.00"})
+        .to_string(),
+    );
+    server.wait_order(ALICE, "SIM-001", ID_C, |o| o["state"] == "accepted");
+    let line = exec(
+        &format!("{ORDERS}/{ID_C}"),
+        json!({"op":"modify","command_id":ID_D,"trigger_price":"100.00","stop_in_market":"market"})
+            .to_string(),
+    );
+    assert_eq!(line["command"]["state"], "converted", "{line}");
+    assert_eq!(line["market_order"]["command_id"], format!("{ID_C}.m"));
+    assert_eq!(
+        (
+            line["market_order"]["state"].clone(),
+            line["market_order"]["reduce_only"].clone()
+        ),
+        (json!("filled"), json!(true)),
+        "{line}"
+    );
+    // With `reject` the same modify exits 6 as today, with the command rejected and no market order.
+    exec(
+        ORDERS,
+        json!({"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e","symbol":"SYN","side":"buy",
+               "order_type":"stop","quantity":"1","trigger_price":"102.00"})
+        .to_string(),
+    );
+    server.wait_order(
+        ALICE,
+        "SIM-001",
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e",
+        |o| o["state"] == "accepted",
+    );
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &[
+            "exec",
+            &format!("{ORDERS}/0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e"),
+            r#"{"op":"modify","trigger_price":"100.25","stop_in_market":"reject"}"#,
+        ],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["command"]["state"], "rejected", "{line}");
+    assert!(line.get("market_order").is_none(), "{line}");
+}
+
+#[test]
+fn an_aborted_conversion_prints_the_command_with_its_reason_and_exits_6() {
+    let command = |state: &str, reason: Value| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": reason,
+               "requested": {"quantity": null, "price": null, "trigger_price": "100.00", "stop_in_market": "market"}})
+    };
+    let order = |command: Value, converted_to: Value| {
+        json!({"command_id": ORDER_PATH_ID, "state": "filled", "order_type": "stop",
+               "converted_to": converted_to, "commands": [command]})
+    };
+    let reply =
+        |order: Value, command: Value| json!({"order": order, "command": command}).to_string();
+    let (addr, requests) = sequence_server(vec![
+        (
+            "202 Accepted",
+            reply(
+                order(command("forwarded", Value::Null), Value::Null),
+                command("forwarded", Value::Null),
+            ),
+        ),
+        (
+            "200 OK",
+            json!({"order": order(command("rejected", json!("in the market")), Value::Null)})
+                .to_string(),
+        ),
+        (
+            "200 OK",
+            json!({"order": order(command("converted", Value::Null), Value::Null)}).to_string(),
+        ),
+        (
+            "200 OK",
+            json!({"order": order(command("converted", json!("stop_filled")), Value::Null)})
+                .to_string(),
+        ),
+    ]);
+    let body = json!({"op": "modify", "command_id": ID_B, "trigger_price": "100.00", "stop_in_market": "market"}).to_string();
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", &order_path(), &body],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["command"]["state"], "converted", "{line}");
+    assert_eq!(line["command"]["reason"], "stop_filled");
+    assert!(line.get("market_order").is_none(), "{line}");
+    assert!(line["order"]["converted_to"].is_null());
+    let methods: Vec<_> =
+        std::iter::from_fn(|| requests.recv_timeout(Duration::from_millis(300)).ok())
+            .map(|(head, _)| head.split_whitespace().next().unwrap().to_owned())
+            .collect();
+    assert_eq!(methods, ["POST", "GET", "GET", "GET"], "nothing was resent");
+}
+
+#[test]
+fn a_rejected_modify_that_is_never_converted_exits_6_after_a_short_wait() {
+    // The request's choice is `market` but NautilusTrader refused for another reason: no `conversion` follows.
+    let command = |state: &str| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": "some other refusal",
+               "requested": {"quantity": "9", "price": null, "trigger_price": null, "stop_in_market": "market"}})
+    };
+    let order = |state: &str| {
+        json!({"command_id": ORDER_PATH_ID, "state": "accepted", "order_type": "stop",
+               "converted_to": null, "commands": [command(state)]})
+    };
+    let mut replies = vec![(
+        "202 Accepted",
+        json!({"order": order("forwarded"), "command": command("forwarded")}).to_string(),
+    )];
+    replies.extend((0..30).map(|_| ("200 OK", json!({"order": order("rejected")}).to_string())));
+    let (addr, _requests) = sequence_server(replies);
+    let body =
+        json!({"op": "modify", "command_id": ID_B, "quantity": "9", "stop_in_market": "market"})
+            .to_string();
+    let started = Instant::now();
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", &order_path(), &body],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    assert_eq!(stdout_json(&out)["command"]["state"], "rejected");
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the wait is short"
+    );
+}
+
+/// The requests a sequence server received, as HTTP methods, after the CLI exited.
+fn methods_of(requests: &mpsc::Receiver<(String, String)>) -> Vec<String> {
+    std::iter::from_fn(|| requests.recv_timeout(Duration::from_millis(300)).ok())
+        .map(|(head, _)| head.split_whitespace().next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_read_failure_while_waiting_for_a_conversion_after_a_submit_is_unknown_exit_5() {
+    // The stop was refused with the choice `market`, so the CLI waits for the conversion; the Gateway then stops
+    // answering. The outcome of the order is unknown, not a plain rejection.
+    let stop = json!({"command_id": ORDER_PATH_ID, "state": "rejected", "order_type": "stop",
+                      "stop_in_market": "market", "converted_to": null, "commands": []});
+    let (addr, requests) =
+        sequence_server(vec![("202 Accepted", json!({"order": stop}).to_string())]);
+    let body = in_market_stop_json(ORDER_PATH_ID, Some("market"));
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, &body],
+    ));
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(
+        stdout_json(&out),
+        json!({"state": "unknown", "command_id": ORDER_PATH_ID, "path": ORDERS})
+    );
+    assert!(!out.stderr.is_empty(), "a note on stderr: {out:?}");
+    assert_eq!(methods_of(&requests), ["POST"], "nothing was resent");
+}
+
+#[test]
+fn a_rejected_modify_waits_for_a_conversion_only_for_stop_orders() {
+    let command = |state: &str| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": "refused",
+               "requested": {"quantity": "9", "price": null, "trigger_price": null, "stop_in_market": "market"}})
+    };
+    let order = |order_type: &str, state: &str| {
+        json!({"command_id": ORDER_PATH_ID, "state": "accepted", "order_type": order_type,
+               "converted_to": null, "commands": [command(state)]})
+    };
+    for order_type in ["limit", "market"] {
+        let mut replies = vec![(
+            "202 Accepted",
+            json!({"order": order(order_type, "forwarded"), "command": command("forwarded")})
+                .to_string(),
+        )];
+        replies.extend((0..30).map(|_| {
+            (
+                "200 OK",
+                json!({"order": order(order_type, "rejected")}).to_string(),
+            )
+        }));
+        let (addr, requests) = sequence_server(replies);
+        let body =
+            json!({"op": "modify", "command_id": ID_B, "quantity": "9", "stop_in_market": "market"})
+                .to_string();
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", &order_path(), &body],
+        ));
+        assert_eq!(code(&out), 6, "{order_type}: {out:?}");
+        assert_eq!(stdout_json(&out)["command"]["state"], "rejected");
+        assert_eq!(
+            methods_of(&requests),
+            ["POST", "GET"],
+            "{order_type}: no wait for a conversion that cannot come"
+        );
+    }
+}
+
+#[test]
+fn a_stop_that_becomes_unknown_ends_the_conversion_wait_with_exit_5() {
+    let command = |state: &str, reason: Value| {
+        json!({"command_id": ID_B, "op": "modify", "state": state, "reason": reason,
+               "requested": {"quantity": null, "price": null, "trigger_price": "100.00", "stop_in_market": "market"}})
+    };
+    let order = |order_state: &str, command: Value| {
+        json!({"command_id": ORDER_PATH_ID, "state": order_state, "order_type": "stop",
+               "unknown_reason": "engine_link_lost", "converted_to": null, "commands": [command]})
+    };
+    for waiting in [
+        command("rejected", json!("in the market")),
+        command("converted", Value::Null),
+    ] {
+        let mut replies = vec![(
+            "202 Accepted",
+            json!({"order": order("accepted", command("forwarded", Value::Null)),
+                       "command": command("forwarded", Value::Null)})
+            .to_string(),
+        )];
+        // The Gateway keeps answering: only the CLI's own decision can end the wait.
+        replies.extend((0..30).map(|_| {
+            (
+                "200 OK",
+                json!({"order": order("unknown", waiting.clone())}).to_string(),
+            )
+        }));
+        let (addr, requests) = sequence_server(replies);
+        let body = json!({"op": "modify", "command_id": ID_B, "trigger_price": "100.00", "stop_in_market": "market"})
+            .to_string();
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", &order_path(), &body],
+        ));
+        assert_eq!(code(&out), 5, "{waiting}: {out:?}");
+        assert_eq!(
+            stdout_json(&out),
+            json!({"state": "unknown", "command_id": ID_B, "path": order_path()})
+        );
+        assert!(!out.stderr.is_empty(), "a note on stderr: {out:?}");
+        assert_eq!(methods_of(&requests), ["POST", "GET"], "nothing was resent");
+    }
+}
+
+#[test]
+fn exec_help_documents_the_stop_in_market_field_and_the_aborted_conversion() {
+    let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
+    assert_eq!(code(&out), 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "stop_in_market",
+        "market_order",
+        "<order command_id>.m",
+        "aborted",
+    ] {
+        assert!(text.contains(needle), "help lacks {needle}: {text}");
+    }
+}

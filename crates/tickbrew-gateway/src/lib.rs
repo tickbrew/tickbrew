@@ -87,6 +87,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     {
         Ok(()) => handshake.run(
             config.timing,
+            config.order_deadline,
             Arc::clone(&orders),
             Arc::clone(&positions),
             Arc::clone(&market),
@@ -95,9 +96,10 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         Err(diff) => {
             log_mismatch(&config, &handshake.info, &diff, &mut last_diff);
             drop(handshake);
-            let (socket, timing, engine) = (
+            let (socket, timing, order_deadline, engine) = (
                 config.engine_socket.clone(),
                 config.timing,
+                config.order_deadline,
                 config.engine.clone(),
             );
             let (orders, positions, market, link) = (
@@ -116,7 +118,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                     match engine.check_hello(&handshake.info.accounts, &handshake.info.instruments)
                     {
                         Ok(()) => {
-                            handshake.run(timing, orders, positions, market, &link);
+                            handshake.run(timing, order_deadline, orders, positions, market, &link);
                             return;
                         }
                         Err(diff) => log_mismatch(&config, &handshake.info, &diff, &mut last_diff),
@@ -147,6 +149,11 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     gateway.register(Arc::new(accounts::Accounts::new(
         config.accounts,
         users,
+        config
+            .users
+            .iter()
+            .map(|u| (u.name.clone(), u.settings.clone()))
+            .collect(),
         access,
         orders,
         positions,

@@ -37,7 +37,6 @@ pub struct Shared {
     node: mpsc::UnboundedSender<NodeCommand>,
     /// Idempotency table and order records (for the process lifetime).
     commands: Commands,
-    sequence: AtomicU64,
     command_log: Option<Mutex<std::fs::File>>,
     fault: Option<Fault>,
     fault_fired: AtomicBool,
@@ -68,7 +67,6 @@ impl Shared {
             config,
             node,
             commands: Commands::default(),
-            sequence: AtomicU64::new(0),
             command_log,
             fault,
             fault_fired: AtomicBool::new(false),
@@ -98,28 +96,6 @@ impl Shared {
     fn registry(&self) -> std::sync::MutexGuard<'_, node::Registry> {
         self.commands.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    fn next_client_order_id(&self) -> String {
-        let seq = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        format!("O-{}-{seq:06}", utc_date())
-    }
-}
-
-/// `YYYYMMDD` of the current UTC day.
-fn utc_date() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let z = i64::try_from(secs / 86_400).unwrap_or(0) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}{month:02}{day:02}")
 }
 
 /// Refuses to start over anything but a stale socket: a regular file or symlink is an error, a socket that
@@ -410,6 +386,7 @@ fn handle_submit(
         quantity,
         price,
         trigger_price,
+        stop_in_market,
     } = msg
     else {
         return true;
@@ -505,7 +482,7 @@ fn handle_submit(
             }
             return true;
         }
-        let client_order_id = shared.next_client_order_id();
+        let client_order_id = registry.next_client_order_id();
         registry.commands.insert(
             key.clone(),
             CommandEntry {
@@ -522,6 +499,7 @@ fn handle_submit(
                 closed: false,
                 cancel: None,
                 modify: None,
+                converting: false,
             },
         );
         client_order_id
@@ -536,6 +514,7 @@ fn handle_submit(
         quantity,
         price,
         trigger_price,
+        stop_in_market,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Submit(spec)).is_err() {
@@ -673,6 +652,10 @@ fn reserve(
     };
     if record.closed {
         state_error(format!("order {client_order_id} is closed"));
+        return false;
+    }
+    if record.converting {
+        state_error(node::converting_message(client_order_id));
         return false;
     }
     let (slot, name) = match kind {
@@ -824,6 +807,7 @@ fn handle_modify(
         quantity,
         price,
         trigger_price,
+        stop_in_market,
     } = msg
     else {
         return true;
@@ -938,6 +922,7 @@ fn handle_modify(
         quantity,
         price,
         trigger_price,
+        stop_in_market,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Modify(spec)).is_err() {
@@ -965,7 +950,7 @@ mod tests {
 
     fn line(id: &str) -> String {
         format!(
-            r#"{{"v":1,"type":"submit_order","command_id":"{id}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}}"#
+            r#"{{"v":1,"type":"submit_order","command_id":"{id}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75","stop_in_market":"reject"}}"#
         )
     }
 
@@ -1022,6 +1007,7 @@ mod tests {
                     closed: false,
                     cancel: None,
                     modify: None,
+                    converting: false,
                 },
             );
         }
@@ -1058,6 +1044,7 @@ mod tests {
             quantity: None,
             price: Some("99.50".into()),
             trigger_price: None,
+            stop_in_market: tickbrew_proto::StopInMarket::Reject,
         }
     }
 
@@ -1113,6 +1100,40 @@ mod tests {
             );
             assert!(node_rx.try_recv().is_ok());
         }
+    }
+
+    #[test]
+    fn a_stop_being_converted_refuses_cancel_and_modify_with_invalid_state() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        const B: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+        let (shared, mut node_rx) = shared_with_open_order();
+        shared
+            .registry()
+            .orders
+            .get_mut(CLIENT_ORDER)
+            .unwrap()
+            .converting = true;
+        for (id, command) in [(A, cancel(A)), (B, modify(B))] {
+            let replies = answers(&shared, &command);
+            assert_eq!(code_of(&replies), [ErrorCode::InvalidState], "{replies:?}");
+            assert!(node_rx.try_recv().is_err(), "{id}: never reached the node");
+            assert!(
+                !shared
+                    .registry()
+                    .commands
+                    .contains_key(&node::command_key(id)),
+                "{id}: nothing was reserved"
+            );
+        }
+        // Once the stop is terminal the refusal is the closed one, and the conversion flag is gone.
+        shared
+            .registry()
+            .orders
+            .get_mut(CLIENT_ORDER)
+            .unwrap()
+            .converting = false;
+        assert!(answers(&shared, &cancel(A)).is_empty());
+        assert!(node_rx.try_recv().is_ok());
     }
 
     #[test]

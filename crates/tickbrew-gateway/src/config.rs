@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Context;
 use serde::Deserialize;
 
-use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms};
+use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms, UserSettings};
 
 use crate::{accounts::Account, link::LinkTiming};
 
@@ -14,6 +14,9 @@ use crate::{accounts::Account, link::LinkTiming};
 pub struct User {
     pub name: String,
     pub token: String,
+    /// Optional per-user settings (`docs/gateway-api-v1.md` § Configuration).
+    #[serde(default)]
+    pub settings: UserSettings,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -59,6 +62,7 @@ impl Config {
         let user = |name: &str| User {
             name: name.into(),
             token: format!("dev-{name}"),
+            settings: UserSettings::default(),
         };
         let engine = EngineConfig::dev();
         let owners = ["alice", "bob"];
@@ -134,6 +138,11 @@ impl Config {
             instruments: file.instruments,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
+        for user in &file.users {
+            user.settings
+                .validate(&user.name, &engine.accounts)
+                .map_err(anyhow::Error::msg)?;
+        }
         self.users = file.users;
         self.accounts = file
             .accounts
@@ -279,5 +288,46 @@ mod tests {
         ] {
             assert!(load(&text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn user_settings_are_optional_and_loaded_with_the_user() {
+        let users = r#"{"name":"a","token":"t","settings":{"stop_in_market":"market","accounts":{"X":{"stop_in_market":"reject"}}}},{"name":"b","token":"u"}"#;
+        let config = load(&file(users, &acc("X", "a"))).unwrap();
+        let a = &config.users[0].settings;
+        assert_eq!(
+            a.resolve_stop_in_market("Y", None),
+            tickbrew_proto::StopInMarket::Market
+        );
+        assert_eq!(
+            a.resolve_stop_in_market("X", None),
+            tickbrew_proto::StopInMarket::Reject
+        );
+        assert_eq!(config.users[1].settings, UserSettings::default());
+        // Settings never reach the engine's part of the configuration.
+        assert!(!config.engine_config_json().contains("stop_in_market"));
+    }
+
+    #[test]
+    fn unknown_settings_keys_values_and_accounts_are_configuration_errors() {
+        let one = acc("X", "a");
+        for settings in [
+            r#"{"stop_in_market":"convert"}"#,
+            r#"{"stop_in_market":"Market"}"#,
+            r#"{"stop_in_market":1}"#,
+            r#"{"stop_in_markets":"market"}"#,
+            r#"{"accounts":{"X":{"stop_in_market":"nope"}}}"#,
+            r#"{"accounts":{"X":{"other":"market"}}}"#,
+            r#"{"accounts":{"NOPE":{"stop_in_market":"market"}}}"#,
+            r#"{"accounts":{"":{}}}"#,
+        ] {
+            let users = format!(r#"{{"name":"a","token":"t","settings":{settings}}}"#);
+            let err = load(&file(&users, &one)).unwrap_err();
+            assert!(!err.to_string().is_empty(), "{settings}");
+        }
+        // An override for an account that exists but belongs to another user is allowed: it applies to that
+        // user's own commands on it.
+        let users = r#"{"name":"a","token":"t"},{"name":"b","token":"u","settings":{"accounts":{"X":{"stop_in_market":"market"}}}}"#;
+        assert!(load(&file(users, &one)).is_ok());
     }
 }

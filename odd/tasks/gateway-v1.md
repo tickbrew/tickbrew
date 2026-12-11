@@ -71,13 +71,16 @@ words: "este comportamiento debe poder ser siempre seleccionado por el usuario e
 lado lo prohibe, tickbrew debe poder transformarlo internamente en market order si así está seleccionado en estos
 settings." Scope of the setting: "El setting debe poder quedar fijo globalmente por el usuario, o que el usuario lo
 pueda fijar por cuenta." Target user: "Nuestra terminal debe ser muy amigable al scalper discresional ... Estos
-settings deben poder ser ampliamente configurables por cada usuario." Mechanism (L12), a ladder per connector capability:
-(1) the broker triggers a stop through the market itself: send the modify or submit unchanged; (2) the broker can
-replace the order type to market in one request: one replace; (3) otherwise, for a stop that reduces a position:
-a reduce-only market (or close by `position_id` on hedging accounts) for the open quantity and the cancel of the stop,
-sent together, so the position can never flip; for an entry stop: cancel, wait for the authoritative `canceled`,
-then market. Detection: TickBrew's last quote shows the trigger through the market, or the broker answers with a
-rejection the connector classifies as stop-in-market. The user's words: "si el trader es un scalper y lo que busca es
+settings deben poder ser ampliamente configurables por cada usuario." Mechanism (L12, revised L25 by venue capability): (1) the broker triggers a stop through the market itself: send the
+modify or submit unchanged; (2) the broker can replace the order type to market in one request: one replace; (3)
+otherwise, for a converted modify: "Según capacidad del venue": a reduce-only market for the stop's open quantity
+and the cancel of the stop sent together only for a pure exit (netting, stop opposite to the position, no larger
+than it) on a venue that enforces reduce-only (the NautilusTrader sandbox does; CME routes do not); in any other
+case cancel, wait for the authoritative `canceled`, then market for what was left; if the cancel is rejected because
+the stop already filled, no market order. A converted submit is a market order for its quantity. In v1 (simulation)
+detection is NautilusTrader's classified rejection; rungs 1-2, close by `position_id`, and a last-quote pre-check
+with a tick margin come with each real connector. Contract: `docs/protocol-v1.md` § Stop moved or placed into the
+market, § `conversion`; `docs/gateway-api-v1.md` § Configuration, § Stop moved or placed into the market. The user's words: "si el trader es un scalper y lo que busca es
 rapidéz en el gráfico moviendo los stops como si fueran market orders, entonces debemos ser rapidos en este tipo de
 ejecuciones." Acceptance: "en pruebas con los builds útiles para las cuentas demo pueda demostrar la eficacia de estos
 mismos y si en algo no me siento agusto, poder modificar el behaviour."
@@ -92,7 +95,8 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T3 | S6, S7, S9 (+ T2 leftovers) | tickbrew-writer (agy Claude quota 0%) | done | `b802823`, `4b87470`; docs `b0719bc` (L16, L17) |
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
-| T6 | S12 | tickbrew-writer (after T3; L12) | todo | |
+| T6 | S12 | tickbrew-writer (agy exit 4, then agy 5-hour limit mid-fix; L26-L28) | done (2 minor follow-ups, L28) | `f65be41`, `e408a4d`; docs `603facd`, `f64c291` |
+| T7 | S12 (L28 F1, F2) | tickbrew-writer (agy Claude 5-hour 0% until 20:44Z; L29) | done | `f5ff998`; docs `0ff8e39` (L30) |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -341,3 +345,105 @@ is vacuous. Follow-ups so far: the `link.rs` write-error race (L20), the `(late)
 these two mock items, the unused `mut` in `crates/tickbrew/tests/e2e.rs`. T5 done. Session cut here (L22); next: T6
 (S12) in a new chat, on agy `write.sh` if its Claude quota is back after 2026-12-11 15:27Z. Branch: 27 commits over
 `origin/main` (+11410/-1077), not pushed, no PR; publishing needs the `ask-on-risk` chain decision.
+
+**L25 (2026-12-11, user):** New session. The maintainer's Google AI browser findings
+(`/var/tmp/tickbrew-gateway-v1/scout-findings-verify.md` holds the Gemini scout check, sources unverified) were
+checked against S12 and NautilusTrader 0.69 source. Valid: the "together" rung can flip a position where the venue
+does not enforce reduce-only (CME via IBKR, CQG, Rithmic, Tradovate; IBKR's TWS order has no reduce-only); the
+0.69 sandbox does enforce it (`matching_engine/mod.rs:3846-3870`, `use_reduce_only`). CME rejects stops through the
+last trade (iLink 2060/2061). cTrader stop losses are position attributes (`ProtoOAAmendPositionSLTPReq`,
+`TRADING_BAD_STOPS` 126), so its conversion is `ProtoOAClosePositionReq`. Contradicted: "no API replaces Stop to
+Market in one request" (TradeStation v3 replace can). Errors in the browser document: its campaign breakeven formula
+has the wrong sign (P_BE = avg_px_open − (realized_pnl − estimated closing commission)/(signed_qty × point_value);
+NautilusTrader's `realized_pnl` already subtracts paid commissions); its campaign rule "net 0 to non-zero" is
+netting-only. OCO/brackets do not exist in v1; the bracket feature must define conversion against siblings. User
+answer on S12 step 3: "Según capacidad del venue (Recomendado)". On the vision changes (branch
+`docs/vision-ai-native`, separate PR): "Tu recomendación de Dejarla para un PR aparte está bien, tengo solo estas
+observaciones: La terminal no es exclusiva para scalpers, pero debe ser amigable para ellos, al estilo de plataformas
+como Atas o Quantower. Todo lo que el usuario agregue, quite, y/o opere en los charts debe poder tener un registro
+claro para que un agente IA lo entienda con fluidez, igualmetne si es un agente quien los crea, modifica, y/o opere a
+petición explicita del usuario. Me parece la terminal comercial SaaS de LuxAlgo "Vela" ya opera en esta dirección
+para usarlos como modelo." Applied as `e7b0366` on that branch. S12 rewritten; T6 contract written by the
+orchestrator: `stop_in_market` per user, per account and per command; engine `conversion` line with routes
+`direct`, `together`, `cancel_first`; market order at `<order command_id>.m` with `converted_from`/`converted_to`;
+modify command state `converted`; CLI follows the market order. `agy usage`: Claude 100%, so T6 goes to
+`tools/agy/write.sh`.
+
+**L26 (2026-12-11):** The agy writer stopped after reading (exit 4, no edits, 34% of its 5-hour Claude quota spent);
+T6 relaunched on tickbrew-writer. T6 committed as `f65be41` (15 files, +3385/-104, all inside the declared
+surfaces). Writer report: classifiers on NautilusTrader 0.69's texts (submit `"... order stop px of {px} was in the
+market: bid=.., ask=.., but rejected because of configuration"`, modify `"... order new stop px of {px} was in the
+market: bid=.., ask=.."`); RED observed for 6 engine conversion tests and the Gateway/CLI conversion tests;
+`cargo test --workspace` 0 failures, `npm test` 98 passed; parent spot check: engine protocol tests ok. Declared
+deviations: converted command `reason` cleared on `started` (set only on `aborted`); no deadline for the converted
+market order; CLI waits up to 1 s for `converted_to`; on `together` the stop's `canceled` can precede the market
+order's events; invalid `stop_in_market` on the engine wire is `malformed`; no engine-level `aborted` test; the
+`Registry` now owns client order id allocation. Neon pass 1 launched (base `72aff17`).
+
+**L27 (2026-12-11):** Neon T6 pass 1 (`/var/tmp/tickbrew-gateway-v1/neon-t6-r1.md`): NO BLOCKERS; 3 major, 3 minor.
+(1) a client cancel in flight with a conversion: `settle()` hands the engine's own `canceled` the client's
+`cause_command_id`, and a cancel or modify arriving during the conversion is accepted (confirmed at
+`crates/tickbrew-engine/src/node.rs:664-680`, `server.rs:697`); (2) the converted market order has no 3 s deadline;
+(3) the CLI submit grace loop swallows read failures and exits `6` instead of `5`; (4) duplicate and half-updated
+`order_update` for the stop on `together`; (5) the CLI waits for a conversion after a rejected modify of a non-stop
+order, and does not end the wait when the stop becomes `unknown`; (6) invalid `stop_in_market` on the engine wire is
+`malformed`, unlike `side` and `order_type`. Accepted deviations: `reason` cleared on `converted`, `canceled` may
+precede the market order's events on `together`, `Registry` owns client order ids. Contract updated for (1), (2),
+(5), (6) and the CLI 1 s wait. One fix batch launched.
+
+**L28 (2026-12-11):** T6 fix batch: agy started it and hit its 5-hour Claude limit mid-run (0% until 20:44Z) with a
+partial diff (Gateway, CLI, proto); tickbrew-writer reviewed it (fixed a `take(0)` that disabled the market order
+deadline) and implemented item 1 in the engine (`OrderRecord.converting`; no conversion with a client cancel in
+flight; `invalid_state` while converting; the engine's own cancel events never consume the client's cancel).
+Committed as `e408a4d` (9 files, +578/-34, inside the surfaces). `cargo test --workspace` 0 failures; RED observed
+by mutation for the 4 engine unit tests only (the other tests were written by agy). Neon pass 2
+(`/var/tmp/tickbrew-gateway-v1/neon-t6-r2.md`): all six findings FIXED, NO BLOCKERS; two minor defects introduced
+by the fix, left as follow-ups (correction bound reached): (F1) `settle` and the `converting` transition take the
+registry lock separately, so a pipelined second `modify_order` can slip in between and reach NautilusTrader during
+the conversion (`node.rs:466-474`; fix: check `converting` in `node::modify`/`node::cancel` or do both under one
+lock); (F2) a non-terminal `cancel_rejected` of the engine's own cancel leaves `converting` set, so the live stop
+refuses every client cancel and modify until it closes (latent: the 0.69 sandbox only rejects cancels of closed
+orders); fix together with the contract text "until the stop is terminal or the conversion is `aborted`". T6 done.
+Next: feature-wide independent verifier, then the PR chain decision (branch well over 400 lines).
+
+**L29 (2026-12-11, user):** New session. "Sí, F1 y F2 antes del verificador (Recomendado)"; PR chain strategy:
+"stacked-to-main (Recomendado)". Two background waits left by the previous session (`pgrep -f 'cargo test
+--workspace'` matching its own command line, as in L23) were stopped; no cargo process was running. Contract for F2
+(`docs/protocol-v1.md` § Stop moved or placed into the market, error codes): the `converting` refusal also ends when
+the engine's own cancel is `cancel_rejected` with the stop still open, and is checked when the command is handled, so
+a queued `modify_order` never reaches NautilusTrader (F1). `agy usage`: Claude 5-hour 0% until 20:44Z, so T7 goes to
+tickbrew-writer. After T7: one independent verifier over the whole feature (base `3611030`), then the chain.
+
+**L30 (2026-12-11):** T7 committed as `f5ff998` (engine `node.rs`, `server.rs`, inside the surfaces): `node::cancel` and
+`node::modify` call `refuse_if_converting` under the registry lock (same `converting_message` as `server::reserve`);
+`settle` clears `converting` on a non-terminal `cancel_rejected` of the engine's own cancel. RED observed for the F2
+unit test; the F1 unit test was compile-level RED (its two call sites need a live NautilusTrader cache). Writer:
+`cargo test --workspace` 0 failures; parent spot check: engine `--lib` 28 passed. Neon recheck
+(`/var/tmp/tickbrew-gateway-v1/neon-t7-r1.md`): F1 and F2 FIXED, NO BLOCKERS; one minor defect introduced: the test
+`a_conversion_marks_the_stop_converting_until_it_is_terminal` settles `CancelRejected` before the terminal
+`Canceled`, so it no longer proves that the terminal event clears `converting` (confirmed at `node.rs:2632-2650`).
+Independent verifier (Sonnet, base `3611030`, candidate `f5ff998`, real `serve` and CLI in a scratch copy): S1-S12
+met (S12 for the v1 simulation scope; `cancel_first` and the L29 refusal through the suite and code reading), NO
+BLOCKERS, no new durable probes (its probes are already covered by `cli.rs`, `e2e.rs`, `protocol.rs`). Advisories:
+A1 the Gateway echoes `"99.750"` unnormalized (the engine normalizes); A2 the `op` error text on a positions path
+lists order ops; A3 the hedging `position_id` example was stale (`P-20261211-171346-001-001-1` observed), fixed in
+`docs/gateway-api-v1.md`; A4 the recorded follow-ups were not reproduced, the unused `mut` was confirmed. A
+test-only writer fixes the Neon minor and the unused `mut`. Verifier scratch removed.
+
+**L31 (2026-12-11):** Test-only follow-up (tickbrew-writer): the converting test settles only `PendingCancel` before
+the terminal `Canceled` and asserts `converting` stays set, then cleared; RED observed by mutation (removing
+`record.converting = false` on terminal fails it at `node.rs:2645`); unused `mut` removed in `e2e.rs`. Parent check:
+engine `--lib` 28 passed. Feature closed. Chain (`stacked-to-main`, L29), one PR per task at its closing commit,
+without lockfiles: (1) T0+T1 to `79a10b5` +3478/-817; (2) T2 to `c24b440` +2026/-145; (3) T3 to `da40c31`
++4041/-194; (4) T4 to `5a3613a` +1658/-27; (5) T5 to `72aff17` +408/-61; (6) T6+T7 to the branch head, about
++4290/-150. Every slice but (5) is over 400 lines; splitting further would separate tests from their code, so each
+carries a `size:exception` recommendation. Between merges of (2) and (5) the web client on `main` still reads
+`order.fill`; merge the chain without a pause. Push and PR creation wait for the maintainer's authorization.
+
+**L32 (2026-12-11, user):** "Sí, push y los 7 PRs (Recomendado)". Pushed and opened (no labels; the repository has no
+`size:exception` label, so the recommendation is in each body): #17 `feat/gateway-v1-1-protocol` → `main`
+(+3478/-817), #18 `-2-orders` (+2026/-145), #19 `-3-cancel-modify` (+4041/-194), #20 `-4-positions` (+1658/-27),
+#21 `-5-client` (+408/-61), #22 `feat/gateway-v1` at `a674aec` (+4285/-137), each based on the previous branch;
+#23 `docs/vision-ai-native` → `main`. Merges are the maintainer's, in order, with merge commits; after each merge
+the next PR is retargeted to `main`. This entry is a local commit on `feat/gateway-v1`, pushed with the next change
+to #22.

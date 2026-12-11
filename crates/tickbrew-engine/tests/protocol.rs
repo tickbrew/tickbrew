@@ -13,8 +13,9 @@ use std::{
 };
 
 use tickbrew_proto::{
-    AccountInfo, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind,
-    OrderStatus, PositionEventKind, PositionSide, decode_engine, encode_gateway,
+    AccountInfo, ConversionRoute, ConversionStage, EngineMessage, ErrorCode, GatewayMessage,
+    InstrumentInfo, OrderEventKind, OrderStatus, PositionEventKind, PositionSide, StopInMarket,
+    decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -205,6 +206,7 @@ fn submit(command_id: &str, account: &str, side: &str, qty: &str, price: &str) -
         quantity: qty.into(),
         price: Some(price.into()),
         trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
     }
 }
 
@@ -535,7 +537,7 @@ fn protocol_errors_never_reach_nautilus_trader() {
         *symbol = "NOPE".into();
     }
     c.send(&bad_symbol);
-    c.send_raw(r#"{"v":1,"type":"submit_order","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03","account":"SIM-001","symbol":"SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75"}"#);
+    c.send_raw(r#"{"v":1,"type":"submit_order","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03","account":"SIM-001","symbol":"SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75","stop_in_market":"reject"}"#);
     c.send_raw("not json");
     c.send_raw(r#"{"v":1,"type":"frobnicate"}"#);
 
@@ -1046,6 +1048,7 @@ fn submit_for(
         quantity: qty.into(),
         price: Some(price.into()),
         trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
     }
 }
 
@@ -1599,6 +1602,7 @@ fn typed(
         quantity: qty.into(),
         price: price.map(Into::into),
         trigger_price: trigger_price.map(Into::into),
+        stop_in_market: StopInMarket::Reject,
     }
 }
 
@@ -2322,6 +2326,7 @@ fn typed_for_fractional() -> GatewayMessage {
         quantity,
         price,
         trigger_price,
+        stop_in_market: StopInMarket::Reject,
     }
 }
 
@@ -2437,6 +2442,7 @@ fn modify_msg(
         quantity: quantity.map(Into::into),
         price: price.map(Into::into),
         trigger_price: trigger_price.map(Into::into),
+        stop_in_market: StopInMarket::Reject,
     }
 }
 
@@ -2976,6 +2982,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             quantity,
             price,
             trigger_price,
+            stop_in_market,
             ..
         } => GatewayMessage::SubmitOrder {
             command_id,
@@ -2986,6 +2993,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             quantity,
             price,
             trigger_price,
+            stop_in_market,
         },
         other => other,
     };
@@ -3046,6 +3054,7 @@ fn cancel_and_modify_of_an_unknown_order_or_account_are_errors() {
             quantity,
             price,
             trigger_price,
+            stop_in_market,
             ..
         } => GatewayMessage::ModifyOrder {
             command_id,
@@ -3054,6 +3063,7 @@ fn cancel_and_modify_of_an_unknown_order_or_account_are_errors() {
             quantity,
             price,
             trigger_price,
+            stop_in_market,
         },
         other => other,
     };
@@ -3602,4 +3612,597 @@ fn each_position_event_carries_the_values_as_of_that_event() {
     );
     assert!(ps[0].ts_event < ps[1].ts_event);
     assert!(ps.iter().all(|p| p.position_id == ps[0].position_id));
+}
+
+// ---- stop moved or placed into the market (gateway-v1 T6: S12) ----
+
+fn with_choice(mut msg: GatewayMessage, choice: StopInMarket) -> GatewayMessage {
+    if let GatewayMessage::SubmitOrder { stop_in_market, .. }
+    | GatewayMessage::ModifyOrder { stop_in_market, .. } = &mut msg
+    {
+        *stop_in_market = choice;
+    }
+    msg
+}
+
+/// The wire name of a serializable enum value.
+fn wire<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// What happened to the orders, in order, as `<order label>:<event>` for an order event (with `<-<cause label>`
+/// when the event carries a cause), `conv:<stage>:<route>` for a conversion and `pos:<event>:<side>` for a
+/// position event. `labels` maps a `command_id` to its short label.
+fn timeline(msgs: &[EngineMessage], labels: &[(&str, &str)]) -> Vec<String> {
+    let label = |id: &str| {
+        labels
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map_or_else(|| format!("?{id}"), |(_, v)| (*v).to_owned())
+    };
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::OrderEvent {
+                command_id,
+                event,
+                cause_command_id,
+                ..
+            } => Some(match cause_command_id {
+                Some(cause) => format!("{}:{}<-{}", label(command_id), wire(event), label(cause)),
+                None => format!("{}:{}", label(command_id), wire(event)),
+            }),
+            EngineMessage::Conversion { stage, route, .. } => {
+                Some(format!("conv:{}:{}", wire(stage), wire(route)))
+            }
+            EngineMessage::PositionEvent { event, side, .. } => {
+                Some(format!("pos:{}:{}", wire(event), wire(side)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The conversion lines, in order.
+fn conversions(msgs: &[EngineMessage]) -> Vec<&EngineMessage> {
+    msgs.iter()
+        .filter(|m| matches!(m, EngineMessage::Conversion { .. }))
+        .collect()
+}
+
+/// `(stage, route, quantity, reduce_only, reason)` of a conversion line, plus the ids it names checked against
+/// the expected order, cause and `<order>.m`.
+fn conversion_fields<'a>(
+    m: &'a EngineMessage,
+    order: &str,
+    cause: &str,
+) -> (
+    ConversionStage,
+    ConversionRoute,
+    Option<&'a str>,
+    Option<bool>,
+    Option<&'a str>,
+) {
+    let EngineMessage::Conversion {
+        stage,
+        account,
+        order_command_id,
+        cause_command_id,
+        market_command_id,
+        route,
+        quantity,
+        reduce_only,
+        reason,
+    } = m
+    else {
+        panic!("not a conversion: {m:?}");
+    };
+    assert_eq!(account, "SIM-001");
+    assert_eq!(order_command_id, order);
+    assert_eq!(cause_command_id, cause);
+    assert_eq!(market_command_id, &format!("{order}.m"));
+    (
+        *stage,
+        *route,
+        quantity.as_deref(),
+        *reduce_only,
+        reason.as_deref(),
+    )
+}
+
+/// `true` once the market order `<order>.m` has a `filled` event.
+fn market_filled(msgs: &[EngineMessage], order: &str) -> bool {
+    let id = format!("{order}.m");
+    order_events(msgs).iter().any(|m| {
+        matches!(m, EngineMessage::OrderEvent { command_id, event: OrderEventKind::Filled, .. } if *command_id == id)
+    })
+}
+
+/// Events of one order (by `command_id`), in order.
+fn events_of<'a>(msgs: &'a [EngineMessage], command_id: &str) -> Vec<&'a EngineMessage> {
+    order_events(msgs)
+        .into_iter()
+        .filter(
+            |m| matches!(m, EngineMessage::OrderEvent { command_id: id, .. } if id == command_id),
+        )
+        .collect()
+}
+
+fn fill_qty_of(m: &EngineMessage) -> Option<&str> {
+    let EngineMessage::OrderEvent { last_qty, .. } = m else {
+        panic!("not an order event: {m:?}");
+    };
+    last_qty.as_deref()
+}
+
+#[test]
+fn a_stop_and_a_stop_limit_in_the_market_at_submit_become_market_orders_when_the_choice_is_market()
+{
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // The ask is 100.25: a buy trigger at or below it is already in the market.
+    for (id, ty, price) in [(ID1, "stop", None), (ID2, "stop_limit", Some("101.00"))] {
+        c.send(&with_choice(
+            typed(id, "buy", "3", ty, price, Some("100.25")),
+            StopInMarket::Market,
+        ));
+        let msgs = c.read_until(Duration::from_secs(30), |m| market_filled(m, id));
+        assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+        let m_id = format!("{id}.m");
+        let events: Vec<_> = timeline(&msgs, &[(id, "stop"), (&m_id, "mkt")])
+            .into_iter()
+            .filter(|e| !e.starts_with("pos:"))
+            .collect();
+        // NautilusTrader's own answer first, unchanged; then the conversion; then the market order.
+        assert_eq!(
+            &events[..3],
+            ["stop:submitted", "stop:rejected", "conv:started:direct"],
+            "{events:?}"
+        );
+        assert!(
+            events[3..].iter().all(|e| e.starts_with("mkt:")),
+            "{events:?}"
+        );
+        assert_eq!(events[3], "mkt:submitted");
+        assert_eq!(events.last().map(String::as_str), Some("mkt:filled"));
+        let (stage, route, quantity, reduce_only, reason) =
+            conversion_fields(conversions(&msgs)[0], id, id);
+        assert_eq!(
+            (stage, route, quantity, reduce_only, reason),
+            (
+                ConversionStage::Started,
+                ConversionRoute::Direct,
+                Some("3"),
+                Some(false),
+                None
+            )
+        );
+        let rejected = first_event(&msgs, OrderEventKind::Rejected);
+        let (cause, status, reason) = cause_status_reason(rejected);
+        assert_eq!((cause, status), (None, OrderStatus::Rejected));
+        assert!(
+            reason.unwrap().contains("was in the market"),
+            "NautilusTrader's reason is forwarded unchanged"
+        );
+        // The market order is a market order of the same account, symbol and side for the submit's quantity.
+        let fills: Vec<_> = events_of(&msgs, &m_id)
+            .into_iter()
+            .filter(|m| fill_of(m).0.is_some())
+            .collect();
+        assert_eq!(fill_of(fills[0]), (Some("100.25"), Some("3")), "{msgs:?}");
+        let EngineMessage::OrderEvent {
+            account,
+            symbol,
+            client_order_id,
+            cause_command_id,
+            ..
+        } = fills[0]
+        else {
+            unreachable!()
+        };
+        assert_eq!((account.as_str(), symbol.as_str()), ("SIM-001", "SYN"));
+        assert!(cause_command_id.is_none());
+        let stop_coid = received_for(&msgs, id).unwrap().0;
+        assert_ne!(*client_order_id, stop_coid, "a different order");
+    }
+}
+
+#[test]
+fn a_stop_in_the_market_at_submit_with_the_choice_reject_is_only_rejected() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    for (id, ty, price) in [(ID1, "stop", None), (ID2, "stop_limit", Some("101.00"))] {
+        c.send(&typed(id, "buy", "3", ty, price, Some("100.25")));
+        let msgs = c.read_until(Duration::from_secs(30), |m| {
+            kinds(m).contains(&OrderEventKind::Rejected)
+        });
+        assert_eq!(
+            timeline(&msgs, &[(id, "stop")]),
+            ["stop:submitted", "stop:rejected"]
+        );
+        assert_quiet(&mut c, Duration::from_secs(1));
+    }
+}
+
+#[test]
+fn a_non_in_market_refusal_is_not_converted_even_when_the_choice_is_market() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // The risk engine denies a stop it cannot afford; the stop's trigger is in the market all the same.
+    c.send(&with_choice(
+        typed(ID1, "buy", "20000", "stop", None, Some("100.25")),
+        StopInMarket::Market,
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Denied)
+    });
+    assert_eq!(timeline(&msgs, &[(ID1, "stop")]), ["stop:denied"]);
+    assert_quiet(&mut c, Duration::from_secs(1));
+    // A stop that is not in the market is just accepted.
+    c.send(&with_choice(
+        typed(ID2, "buy", "1", "stop", None, Some("101.00")),
+        StopInMarket::Market,
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert_eq!(
+        timeline(&msgs, &[(ID2, "stop")]),
+        ["stop:submitted", "stop:accepted"]
+    );
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+/// Long 4 on `SIM-001` (market buy `ID1` filled at 100.25, position opened), then a resting sell stop `ID2` of
+/// `stop_qty` at 99.00 (the bid is 100.00, so it rests). Returns everything read so far.
+fn long_four_with_a_resting_sell_stop(c: &mut Client, stop_qty: &str) -> Vec<EngineMessage> {
+    c.send(&typed(ID1, "buy", "4", "market", None, None));
+    let mut all = Vec::new();
+    read_into(c, &mut all, |m| {
+        fill_position_ids(m).len() == 1 && quote_after_last_fill(m)
+    });
+    c.send(&typed(ID2, "sell", stop_qty, "stop", None, Some("99.00")));
+    read_into(c, &mut all, |m| {
+        kinds(m)
+            .iter()
+            .filter(|k| **k == OrderEventKind::Accepted)
+            .count()
+            >= 2
+    });
+    all
+}
+
+#[test]
+fn a_pure_exit_modified_into_the_market_is_a_reduce_only_market_and_the_cancel_together() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = long_four_with_a_resting_sell_stop(&mut c, "4");
+    // The bid is 100.00: a sell stop at 100.00 is already in the market.
+    c.send(&with_choice(
+        modify_msg(ID3, ID2, None, None, Some("100.00")),
+        StopInMarket::Market,
+    ));
+    read_into(&mut c, &mut all, |m| {
+        market_filled(m, ID2)
+            && kinds(m).contains(&OrderEventKind::Canceled)
+            && quote_after_last_fill(m)
+    });
+    assert!(error_codes(&all).is_empty(), "{all:?}");
+    assert!(received_for(&all, ID3).is_some());
+    let labels = [
+        (ID1, "buy"),
+        (ID2, "stop"),
+        (ID3, "mod"),
+        ("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02.m", "mkt"),
+    ];
+    let events = timeline(&all, &labels);
+    // The first buy and its position, the stop, then the refusal forwarded unchanged and the conversion.
+    let at = events
+        .iter()
+        .position(|e| e == "stop:modify_rejected<-mod")
+        .unwrap();
+    assert_eq!(events[at + 1], "conv:started:together", "{events:?}");
+    let after: Vec<_> = events[at + 2..].to_vec();
+    // Both go out together: the reduce-only market order fills and the stop is canceled, in whichever order
+    // NautilusTrader's queues answer them.
+    assert!(after.contains(&"mkt:filled".to_owned()), "{after:?}");
+    assert!(after.contains(&"stop:canceled".to_owned()), "{after:?}");
+    assert!(
+        !after.iter().any(|e| e.starts_with("stop:canceled<-")),
+        "the engine's own cancel has no cause: {after:?}"
+    );
+    let (stage, route, quantity, reduce_only, reason) =
+        conversion_fields(conversions(&all)[0], ID2, ID3);
+    assert_eq!(
+        (stage, route, quantity, reduce_only, reason),
+        (
+            ConversionStage::Started,
+            ConversionRoute::Together,
+            Some("4"),
+            Some(true),
+            None
+        )
+    );
+    // The market order sold 4 at the bid; the stop ended canceled with no cause; the position closed flat.
+    let m_id = format!("{ID2}.m");
+    let fills: Vec<_> = events_of(&all, &m_id)
+        .into_iter()
+        .filter(|m| fill_of(m).0.is_some())
+        .collect();
+    assert_eq!(fill_of(fills[0]), (Some("100.00"), Some("4")), "{all:?}");
+    let canceled = first_event(&all, OrderEventKind::Canceled);
+    let (cause, status, _) = cause_status_reason(canceled);
+    assert_eq!((cause, status), (None, OrderStatus::Canceled));
+    let ps = positions(&all);
+    assert_eq!(
+        ps.iter().map(|p| (p.event, p.side)).collect::<Vec<_>>(),
+        [
+            (PositionEventKind::Opened, PositionSide::Long),
+            (PositionEventKind::Closed, PositionSide::Flat)
+        ],
+        "never short: {ps:?}"
+    );
+    assert_eq!(ps[1].quantity, "0");
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn a_stop_larger_than_the_position_is_canceled_first_and_then_a_market_order_for_what_was_left() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = long_four_with_a_resting_sell_stop(&mut c, "6");
+    c.send(&with_choice(
+        modify_msg(ID3, ID2, None, None, Some("100.00")),
+        StopInMarket::Market,
+    ));
+    read_into(&mut c, &mut all, |m| {
+        market_filled(m, ID2) && quote_after_last_fill(m)
+    });
+    assert!(error_codes(&all).is_empty(), "{all:?}");
+    let m_label = format!("{ID2}.m");
+    let events = timeline(
+        &all,
+        &[(ID1, "buy"), (ID2, "stop"), (ID3, "mod"), (&m_label, "mkt")],
+    );
+    let at = events
+        .iter()
+        .position(|e| e == "stop:modify_rejected<-mod")
+        .unwrap();
+    let flow: Vec<_> = events[at + 1..]
+        .iter()
+        .filter(|e| !e.starts_with("pos:"))
+        .cloned()
+        .collect();
+    // The stop is canceled (no cause) before the market order is announced or submitted.
+    assert_eq!(flow[0], "conv:started:cancel_first", "{flow:?}");
+    let canceled = flow.iter().position(|e| e == "stop:canceled").unwrap();
+    let submitted = flow
+        .iter()
+        .position(|e| e == "conv:market_submitted:cancel_first")
+        .unwrap();
+    let first_mkt = flow.iter().position(|e| e.starts_with("mkt:")).unwrap();
+    assert!(canceled < submitted && submitted < first_mkt, "{flow:?}");
+    assert_eq!(flow.last().map(String::as_str), Some("mkt:filled"));
+    let lines = conversions(&all);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        conversion_fields(lines[0], ID2, ID3),
+        (
+            ConversionStage::Started,
+            ConversionRoute::CancelFirst,
+            None,
+            None,
+            None
+        )
+    );
+    assert_eq!(
+        conversion_fields(lines[1], ID2, ID3),
+        (
+            ConversionStage::MarketSubmitted,
+            ConversionRoute::CancelFirst,
+            Some("6"),
+            Some(false),
+            None
+        )
+    );
+    // The market order is not reduce-only: it sold 6 and the position flipped, as the stop itself would have.
+    let m_id = format!("{ID2}.m");
+    let fills: Vec<_> = events_of(&all, &m_id)
+        .into_iter()
+        .filter(|m| fill_of(m).0.is_some())
+        .collect();
+    assert_eq!(fill_qty_of(fills[0]), Some("6"), "{all:?}");
+    let ps: Vec<_> = positions(&all)
+        .iter()
+        .map(|p| (p.event, p.side, p.quantity.clone()))
+        .collect();
+    assert_eq!(
+        ps,
+        [
+            (
+                PositionEventKind::Opened,
+                PositionSide::Long,
+                "4".to_owned()
+            ),
+            (
+                PositionEventKind::Closed,
+                PositionSide::Flat,
+                "0".to_owned()
+            ),
+            (
+                PositionEventKind::Opened,
+                PositionSide::Short,
+                "2".to_owned()
+            ),
+        ],
+        "{all:?}"
+    );
+    assert_quiet(&mut c, Duration::from_secs(1));
+}
+
+#[test]
+fn an_entry_stop_modified_into_the_market_is_canceled_first() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // Flat: a buy stop above the market is an entry, not an exit.
+    c.send(&typed(ID1, "buy", "2", "stop", None, Some("101.00")));
+    c.read_resting_then("100.00", Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    c.send(&with_choice(
+        modify_msg(ID2, ID1, None, None, Some("100.25")),
+        StopInMarket::Market,
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| market_filled(m, ID1));
+    let lines = conversions(&msgs);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|m| conversion_fields(m, ID1, ID2))
+            .collect::<Vec<_>>(),
+        [
+            (
+                ConversionStage::Started,
+                ConversionRoute::CancelFirst,
+                None,
+                None,
+                None
+            ),
+            (
+                ConversionStage::MarketSubmitted,
+                ConversionRoute::CancelFirst,
+                Some("2"),
+                Some(false),
+                None
+            ),
+        ]
+    );
+    let m_id = format!("{ID1}.m");
+    let fills: Vec<_> = events_of(&msgs, &m_id)
+        .into_iter()
+        .filter(|m| fill_of(m).0.is_some())
+        .collect();
+    assert_eq!(fill_of(fills[0]), (Some("100.25"), Some("2")));
+}
+
+#[test]
+fn a_hedging_account_never_converts_together() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let config = r#"{"accounts":[{"id":"SIM-001","oms":"hedging","currency":"USD","starting_balance":"1000000"}],
+        "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
+    let engine = config_engine(config, &[("SYN", &script_text(&[("100.00", 4000)]))], &[]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = long_four_with_a_resting_sell_stop(&mut c, "4");
+    c.send(&with_choice(
+        modify_msg(ID3, ID2, None, None, Some("100.00")),
+        StopInMarket::Market,
+    ));
+    read_into(&mut c, &mut all, |m| {
+        market_filled(m, ID2) && quote_after_last_fill(m)
+    });
+    let lines = conversions(&all);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|m| conversion_fields(m, ID2, ID3))
+            .collect::<Vec<_>>(),
+        [
+            (
+                ConversionStage::Started,
+                ConversionRoute::CancelFirst,
+                None,
+                None,
+                None
+            ),
+            (
+                ConversionStage::MarketSubmitted,
+                ConversionRoute::CancelFirst,
+                Some("4"),
+                Some(false),
+                None
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_modify_into_the_market_with_the_choice_reject_is_only_modify_rejected() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut all = long_four_with_a_resting_sell_stop(&mut c, "4");
+    c.send(&modify_msg(ID3, ID2, None, None, Some("100.00")));
+    read_into(&mut c, &mut all, |m| {
+        kinds(m).contains(&OrderEventKind::ModifyRejected)
+    });
+    assert_quiet(&mut c, Duration::from_secs(1));
+    assert!(conversions(&all).is_empty(), "{all:?}");
+}
+
+#[test]
+fn a_converted_market_order_can_be_canceled_by_its_dot_m_id_and_a_stop_converts_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&with_choice(
+        typed(ID1, "buy", "1", "stop", None, Some("100.25")),
+        StopInMarket::Market,
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| market_filled(m, ID1));
+    assert!(market_filled(&msgs, ID1));
+    // The market order is a known, closed order: a cancel of it is `invalid_state`, an unknown `.m` is not found.
+    let m_id = format!("{ID1}.m");
+    c.send(&cancel_msg(ID2, &m_id));
+    let msgs = c.read_until(Duration::from_secs(10), |m| !errors_for(m, ID2).is_empty());
+    assert_eq!(
+        errors_for(&msgs, ID2)
+            .iter()
+            .map(|e| e.0)
+            .collect::<Vec<_>>(),
+        [ErrorCode::InvalidState],
+        "{msgs:?}"
+    );
+    let unknown = format!("{ID3}.m");
+    c.send(&cancel_msg(ID3, &unknown));
+    let msgs = c.read_until(Duration::from_secs(10), |m| !errors_for(m, ID3).is_empty());
+    assert_eq!(
+        errors_for(&msgs, ID3)
+            .iter()
+            .map(|e| e.0)
+            .collect::<Vec<_>>(),
+        [ErrorCode::UnknownOrder]
+    );
+    // A modify of the market order is refused as for any market order.
+    c.send(&modify_msg(
+        "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b06",
+        &m_id,
+        Some("2"),
+        None,
+        None,
+    ));
+    let msgs = c.read_until(Duration::from_secs(10), |m| {
+        !errors_for(m, "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b06").is_empty()
+    });
+    assert_eq!(
+        errors_for(&msgs, "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b06")[0].0,
+        ErrorCode::InvalidState
+    );
 }

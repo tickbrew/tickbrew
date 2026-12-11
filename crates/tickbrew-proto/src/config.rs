@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AccountInfo, InstrumentInfo};
+use crate::{AccountInfo, InstrumentInfo, StopInMarket};
 
 /// Largest number of decimals accepted in a configured or submitted decimal.
 pub const MAX_SCALE: u8 = 9;
@@ -292,6 +292,53 @@ impl InstrumentConfig {
     }
 }
 
+/// A user's override for one account (`settings.accounts.<id>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSettings {
+    #[serde(default)]
+    pub stop_in_market: Option<StopInMarket>,
+}
+
+/// A user's settings (`docs/gateway-api-v1.md` § Configuration). Unknown keys and values do not parse.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserSettings {
+    /// The user's global choice for a stop moved or placed into the market.
+    #[serde(default)]
+    pub stop_in_market: Option<StopInMarket>,
+    /// Per-account overrides, keyed by a configured account id.
+    #[serde(default)]
+    pub accounts: std::collections::BTreeMap<String, AccountSettings>,
+}
+
+impl UserSettings {
+    /// The `stop_in_market` that applies to a command on `account`: the command's own value, the user's
+    /// override for the account, the user's global value, then `reject`.
+    pub fn resolve_stop_in_market(
+        &self,
+        account: &str,
+        requested: Option<StopInMarket>,
+    ) -> StopInMarket {
+        requested
+            .or_else(|| self.accounts.get(account).and_then(|a| a.stop_in_market))
+            .or(self.stop_in_market)
+            .unwrap_or_default()
+    }
+
+    /// Every override must name a configured account.
+    pub fn validate(&self, user: &str, accounts: &[AccountConfig]) -> Result<(), String> {
+        for id in self.accounts.keys() {
+            if !accounts.iter().any(|a| a.id == *id) {
+                return Err(format!(
+                    "user {user}: settings.accounts names {id}, which is not a configured account"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Accounts and instruments; never users or tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -550,5 +597,52 @@ mod tests {
         assert!(mutate(&|c| c.instruments[0].start_price = "100.10".into()).is_err());
         assert!(mutate(&|c| c.instruments[0].top_size = "0".into()).is_err());
         assert!(mutate(&|c| c.instruments[0].top_size = "0.5".into()).is_err());
+    }
+
+    #[test]
+    fn settings_resolve_request_then_account_then_global_then_reject() {
+        let settings: UserSettings = serde_json::from_str(
+            r#"{"stop_in_market":"market","accounts":{"SIM-002":{"stop_in_market":"reject"},"SIM-003":{}}}"#,
+        )
+        .unwrap();
+        let r = |account, req| settings.resolve_stop_in_market(account, req);
+        assert_eq!(r("SIM-001", None), StopInMarket::Market, "global");
+        assert_eq!(r("SIM-002", None), StopInMarket::Reject, "account override");
+        assert_eq!(r("SIM-003", None), StopInMarket::Market, "empty override");
+        assert_eq!(
+            r("SIM-002", Some(StopInMarket::Market)),
+            StopInMarket::Market
+        );
+        assert_eq!(
+            r("SIM-001", Some(StopInMarket::Reject)),
+            StopInMarket::Reject
+        );
+        assert_eq!(
+            UserSettings::default().resolve_stop_in_market("SIM-001", None),
+            StopInMarket::Reject
+        );
+    }
+
+    #[test]
+    fn unknown_settings_keys_values_and_accounts_are_errors() {
+        for bad in [
+            r#"{"stop_in_market":"convert"}"#,
+            r#"{"stop_in_market":"Market"}"#,
+            r#"{"stop_in_market":true}"#,
+            r#"{"stop_in_markets":"market"}"#,
+            r#"{"accounts":{"SIM-001":{"stop_in_market":"x"}}}"#,
+            r#"{"accounts":{"SIM-001":{"other":"market"}}}"#,
+            r#"{"accounts":[]}"#,
+        ] {
+            assert!(serde_json::from_str::<UserSettings>(bad).is_err(), "{bad}");
+        }
+        let ok: UserSettings = serde_json::from_str(r#"{"accounts":{"SIM-009":{}}}"#).unwrap();
+        let dev = EngineConfig::dev();
+        let err = ok.validate("alice", &dev.accounts).unwrap_err();
+        assert!(err.contains("SIM-009") && err.contains("alice"), "{err}");
+        let ok: UserSettings =
+            serde_json::from_str(r#"{"accounts":{"SIM-002":{"stop_in_market":"market"}}}"#)
+                .unwrap();
+        ok.validate("alice", &dev.accounts).unwrap();
     }
 }
