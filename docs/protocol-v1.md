@@ -120,6 +120,11 @@ One per NautilusTrader order event, in emission order for that order.
   `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`). It is the
   authoritative order state; the Gateway copies it and computes no transitions.
 - `command_id` is always the order's `submit_order` command.
+- NautilusTrader's risk-engine denials of a cancel or modify (`CancelDenied`, `ModifyDenied`) are sent as
+  `cancel_rejected` and `modify_rejected` with NautilusTrader's reason; the wire has no separate `*_denied` events.
+- The NautilusTrader 0.69 sandbox answers a cancel with `canceled` and a modify with `updated` directly, without
+  `pending_cancel` or `pending_update`; an `updated` order keeps its working status (for example `accepted`). Live
+  venues may send the pending events, and the Gateway handles both.
 - `cause_command_id` is the cancel or modify command an event answers: `pending_cancel`, `cancel_rejected` and a
   `canceled` that follows a cancel carry the order's in-flight cancel; `pending_update`, `updated` and
   `modify_rejected` carry the in-flight modify. Otherwise `null`.

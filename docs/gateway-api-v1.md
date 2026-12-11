@@ -239,7 +239,8 @@ nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
 failure before the request was written); `5` unknown outcome of `exec` (the request was sent and the reply was
 lost, the client deadline expired, or the order or command is `unknown`); `6` the order was denied (engine risk) or
-rejected (venue), or a cancel or modify was `rejected` or `superseded`: an outcome printed with its reason.
+rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
+an outcome printed with its reason.
 
 `2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid
 token, all detected before any connection is opened. A `watch` handshake failure after the TCP connection exists,
