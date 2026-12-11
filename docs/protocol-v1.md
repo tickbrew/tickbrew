@@ -127,6 +127,25 @@ One per NautilusTrader order event, in emission order for that order.
   event once known. `quantity`, `price` and `trigger_price` only on `updated` (the new values). `reason` on `denied`,
   `rejected`, `modify_rejected` and `cancel_rejected`, with NautilusTrader's text unchanged.
 
+#### Stop orders
+
+The engine keeps NautilusTrader 0.69's sandbox defaults (`L1_MBP` book, no fill model, `reject_stop_orders: true`,
+`liquidity_consumption: false`). What follows is NautilusTrader's behavior, which the engine translates unchanged:
+
+- A stop triggers on the top of book, inclusively: a buy when `ask >= trigger_price`, a sell when
+  `bid <= trigger_price`.
+- `triggered` appears **only for `stop_limit`**: on trigger NautilusTrader emits `triggered`, then fills or rests as a
+  limit at `price`. A `stop` (stop-market) never emits `triggered`: it goes from `accepted` straight to its fills.
+- A `stop` or `stop_limit` whose trigger is already in the market at submission is answered with `command_received`
+  and then an `order_event` `rejected` with NautilusTrader's `reason`, for example
+  `"STOP_MARKET BUY order stop px of 100.25 was in the market: bid=100.00, ask=100.25, but rejected because of
+  configuration"`. It is not an `error`: neither the Gateway nor the engine checks a trigger against the market,
+  because only NautilusTrader knows the book at that instant.
+- A modify that moves a trigger into the market is answered `modify_rejected`; the order keeps working unchanged.
+- On the L1 book a market or stop-market quantity larger than the top size fills the top size, then the remainder at
+  one tick of slippage (two fills, ending `filled`). A marketable limit larger than the top size fills the top size
+  and stays `partially_filled`; the next quote offers its full size again.
+
 ### `position_event`
 
 One per NautilusTrader position event (opened, changed, closed), in emission order for that position.

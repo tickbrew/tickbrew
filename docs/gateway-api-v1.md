@@ -155,6 +155,9 @@ data about the other command, and is not forwarded.
 | `unknown` | Gateway | Outcome cannot be established; `unknown_reason` is `engine_link_lost` or `deadline_expired`. |
 
 - The Gateway copies the engine's `status`; it computes no order transitions of its own.
+- `triggered` occurs only for `stop_limit` orders; a `stop` order goes from `accepted` to its fills. A stop order
+  whose trigger is already in the market when it reaches NautilusTrader ends `rejected` with NautilusTrader's
+  `reason`; the Gateway does not check triggers against quotes (`docs/protocol-v1.md` § Stop orders).
 - `deadline_expired`: no `submitted`, `denied`, `rejected` or `refused` within 3 s of `forwarded`.
 - `engine_link_lost`: the engine connection closed while the order was not terminal. Working orders become
   `unknown` too.

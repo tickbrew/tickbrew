@@ -12,8 +12,8 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, Side, config::EngineConfig,
-    decode_gateway, encode_engine,
+    EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, OrderType, Side,
+    config::EngineConfig, decode_gateway, encode_engine,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -395,9 +395,10 @@ fn handle_submit(
         account,
         symbol,
         side,
+        order_type,
         quantity,
         price,
-        ..
+        trigger_price,
     } = msg
     else {
         return true;
@@ -433,32 +434,38 @@ fn handle_submit(
         );
         return true;
     };
-    if !instrument.price_ok(&price) {
+    let Some(order_type) = OrderType::parse(&order_type) else {
         error(
             ErrorCode::InvalidValue,
-            format!(
-                "price {price} is not a positive multiple of tick_size {}",
-                instrument.tick_size
-            ),
+            format!("order_type {order_type:?} is not supported"),
         );
         return true;
-    }
-    if !instrument.quantity_ok(&quantity) {
-        error(
-            ErrorCode::InvalidValue,
-            format!(
-                "quantity {quantity} is not a positive multiple of size_increment {}",
-                instrument.size_increment
-            ),
-        );
+    };
+    if let Err(message) = instrument.check_order(
+        order_type,
+        &quantity,
+        price.as_deref(),
+        trigger_price.as_deref(),
+    ) {
+        error(ErrorCode::InvalidValue, message);
         return true;
     }
-    let (Some(side), Ok(price), Ok(quantity)) = (
+    // Normalized to the instrument's precision, so NautilusTrader sees values it can represent.
+    let parse_price = |value: &Option<String>| -> Result<Option<_>, ()> {
+        value
+            .as_deref()
+            .map(|p| {
+                instrument
+                    .normalize_price(p)
+                    .ok_or(())
+                    .and_then(|p| node::parse_price(&p).map_err(|_| ()))
+            })
+            .transpose()
+    };
+    let (Some(side), Ok(price), Ok(trigger_price), Ok(quantity)) = (
         Side::parse(&side),
-        instrument
-            .normalize_price(&price)
-            .ok_or(())
-            .and_then(|p| node::parse_price(&p).map_err(|_| ())),
+        parse_price(&price),
+        parse_price(&trigger_price),
         instrument
             .normalize_quantity(&quantity)
             .ok_or(())
@@ -466,7 +473,7 @@ fn handle_submit(
     ) else {
         error(
             ErrorCode::InvalidValue,
-            "side, price or quantity cannot be represented".into(),
+            "side, price, trigger_price or quantity cannot be represented".into(),
         );
         return true;
     };
@@ -492,8 +499,10 @@ fn handle_submit(
         account: account_def,
         symbol,
         side,
+        order_type,
         quantity,
         price,
+        trigger_price,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Submit(spec)).is_err() {

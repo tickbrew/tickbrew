@@ -14,7 +14,7 @@ use std::{
 
 use tickbrew_proto::{
     AccountInfo, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind,
-    decode_engine, encode_gateway,
+    OrderStatus, decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -167,7 +167,8 @@ fn submit(command_id: &str, account: &str, side: &str, qty: &str, price: &str) -
         side: side.into(),
         order_type: "limit".into(),
         quantity: qty.into(),
-        price: price.into(),
+        price: Some(price.into()),
+        trigger_price: None,
     }
 }
 
@@ -250,6 +251,7 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
     for m in order_events(&msgs) {
         let EngineMessage::OrderEvent {
             event,
+            status,
             command_id,
             account,
             symbol,
@@ -257,6 +259,11 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             venue_order_id,
             last_px,
             last_qty,
+            trade_id,
+            position_id,
+            filled_qty,
+            leaves_qty,
+            avg_px,
             reason,
             ts_event,
             ts_init,
@@ -275,15 +282,35 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
         last_ts = *ts_event;
         match event {
             OrderEventKind::Submitted => {
-                assert!(venue_order_id.is_none() && last_px.is_none() && last_qty.is_none())
+                assert_eq!(*status, OrderStatus::Submitted);
+                assert!(venue_order_id.is_none() && last_px.is_none() && last_qty.is_none());
+                assert!(trade_id.is_none() && position_id.is_none());
             }
             OrderEventKind::Accepted => {
-                assert!(venue_order_id.is_some() && last_px.is_none() && last_qty.is_none())
+                assert_eq!(*status, OrderStatus::Accepted);
+                assert!(venue_order_id.is_some() && last_px.is_none() && last_qty.is_none());
+                assert!(trade_id.is_none() && position_id.is_none());
             }
             OrderEventKind::Filled => {
+                // A fill that leaves nothing open is `filled`, the terminal status.
+                assert_eq!(*status, OrderStatus::Filled);
                 assert!(venue_order_id.is_some());
                 assert_eq!(last_px.as_deref(), Some("99.75"));
                 assert_eq!(last_qty.as_deref(), Some("1"));
+                assert!(trade_id.as_deref().is_some_and(|t| !t.is_empty()));
+                assert!(
+                    position_id
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("SYN."))
+                );
+                assert_eq!(
+                    (
+                        filled_qty.as_deref(),
+                        leaves_qty.as_deref(),
+                        avg_px.as_deref()
+                    ),
+                    (Some("1"), Some("0"), Some("99.75"))
+                );
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -970,7 +997,8 @@ fn submit_for(
         side: side.into(),
         order_type: "limit".into(),
         quantity: qty.into(),
-        price: price.into(),
+        price: Some(price.into()),
+        trigger_price: None,
     }
 }
 
@@ -1484,4 +1512,741 @@ fn a_script_path_need_not_be_utf8() {
     let engine = Engine { child, dir, socket };
     let mut c = engine.client();
     c.expect_hello_and_first_quote();
+}
+
+// ---- order types and partial fills (gateway-v1 T2: S4, S5) ----
+
+/// A script made of `(line, repeat)` pairs; the engine holds the last line forever.
+fn script_text(parts: &[(&str, usize)]) -> String {
+    parts
+        .iter()
+        .map(|(line, n)| format!("{line}\n").repeat(*n))
+        .collect()
+}
+
+fn engine_with_script(text: &str) -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.txt");
+    std::fs::write(&script, text).unwrap();
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+    Engine::spawn_in(
+        dir,
+        &["--script", script_arg.as_str(), "--interval-ms", "100"],
+    )
+}
+
+fn typed(
+    command_id: &str,
+    side: &str,
+    qty: &str,
+    order_type: &str,
+    price: Option<&str>,
+    trigger_price: Option<&str>,
+) -> GatewayMessage {
+    GatewayMessage::SubmitOrder {
+        command_id: command_id.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: side.into(),
+        order_type: order_type.into(),
+        quantity: qty.into(),
+        price: price.map(Into::into),
+        trigger_price: trigger_price.map(Into::into),
+    }
+}
+
+/// `(event, status)` of every order event, in order.
+fn statuses(msgs: &[EngineMessage]) -> Vec<(OrderEventKind, OrderStatus)> {
+    order_events(msgs)
+        .into_iter()
+        .map(|m| match m {
+            EngineMessage::OrderEvent { event, status, .. } => (*event, *status),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn fill_of(m: &EngineMessage) -> (Option<&str>, Option<&str>) {
+    let EngineMessage::OrderEvent {
+        last_px, last_qty, ..
+    } = m
+    else {
+        panic!("not an order event: {m:?}");
+    };
+    (last_px.as_deref(), last_qty.as_deref())
+}
+
+#[test]
+fn a_market_order_fills_at_the_top_of_book_without_resting() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "3", "market", None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: false, .. } if command_id == ID1
+        )),
+        "{msgs:?}"
+    );
+    let evs = statuses(&msgs);
+    assert_eq!(
+        evs.first(),
+        Some(&(OrderEventKind::Submitted, OrderStatus::Submitted))
+    );
+    assert_eq!(
+        evs.last(),
+        Some(&(OrderEventKind::Filled, OrderStatus::Filled))
+    );
+    assert!(
+        !evs.iter().any(|(e, _)| matches!(
+            e,
+            OrderEventKind::Triggered | OrderEventKind::PartiallyFilled
+        )),
+        "{evs:?}"
+    );
+    let filled = order_events(&msgs).into_iter().last().unwrap();
+    assert_eq!(
+        fill_of(filled),
+        (Some("100.25"), Some("3")),
+        "bought at the ask"
+    );
+    let EngineMessage::OrderEvent {
+        filled_qty,
+        leaves_qty,
+        avg_px,
+        position_id,
+        ..
+    } = filled
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (
+            filled_qty.as_deref(),
+            leaves_qty.as_deref(),
+            avg_px.as_deref()
+        ),
+        (Some("3"), Some("0"), Some("100.25"))
+    );
+    assert!(position_id.is_some());
+}
+
+/// Quotes sit at ask 100.25 for 30 steps, then the ask rises to 100.75 and stays there.
+fn rising_script() -> String {
+    script_text(&[("100.00", 60), ("100.50", 2000)])
+}
+
+#[test]
+fn a_stop_market_order_rests_until_triggered_then_fills_as_a_market_order() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "2", "stop", None, Some("100.75")));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    // NautilusTrader emits no `triggered` for a stop-market order: accepted goes straight to the fill.
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (OrderEventKind::Filled, OrderStatus::Filled),
+        ],
+        "{msgs:?}"
+    );
+    let evs = order_events(&msgs);
+    assert_eq!(fill_of(evs[2]), (Some("100.75"), Some("2")));
+    // It rested while the ask was below the trigger.
+    let accepted_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Accepted,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let filled_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Filled,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        msgs[accepted_at..filled_at]
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Quote { .. }))
+    );
+}
+
+#[test]
+fn a_stop_limit_order_triggers_then_fills_when_its_limit_allows() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(
+        ID1,
+        "buy",
+        "2",
+        "stop_limit",
+        Some("101.00"),
+        Some("100.75"),
+    ));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (OrderEventKind::Triggered, OrderStatus::Triggered),
+            (OrderEventKind::Filled, OrderStatus::Filled),
+        ],
+        "{msgs:?}"
+    );
+    assert_eq!(fill_of(order_events(&msgs)[3]), (Some("100.75"), Some("2")));
+}
+
+#[test]
+fn a_triggered_stop_limit_order_keeps_working_when_its_limit_does_not_cross() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // Limit 100.25 is below the 100.75 ask the trigger needs: it triggers and rests.
+    c.send(&typed(
+        ID1,
+        "buy",
+        "2",
+        "stop_limit",
+        Some("100.25"),
+        Some("100.75"),
+    ));
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Triggered),
+        Duration::from_secs(2),
+    );
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (OrderEventKind::Triggered, OrderStatus::Triggered),
+        ],
+        "triggered is not terminal and nothing fills: {msgs:?}"
+    );
+}
+
+#[test]
+fn invalid_field_combinations_and_off_tick_prices_never_reach_nautilus_trader() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let cases = [
+        typed(ID1, "buy", "1", "market", Some("100.25"), None),
+        typed(ID1, "buy", "1", "market", None, Some("100.75")),
+        typed(ID1, "buy", "1", "limit", None, None),
+        typed(ID1, "buy", "1", "limit", Some("99.75"), Some("100.75")),
+        typed(ID1, "buy", "1", "stop", None, None),
+        typed(ID1, "buy", "1", "stop", Some("99.75"), Some("100.75")),
+        typed(ID1, "buy", "1", "stop_limit", Some("101.00"), None),
+        typed(ID1, "buy", "1", "stop_limit", None, Some("100.75")),
+        typed(ID1, "buy", "1", "stop", None, Some("100.80")),
+        typed(
+            ID1,
+            "buy",
+            "1",
+            "stop_limit",
+            Some("101.10"),
+            Some("100.75"),
+        ),
+        typed(
+            ID1,
+            "buy",
+            "1",
+            "stop_limit",
+            Some("101.00"),
+            Some("100.80"),
+        ),
+        typed(ID1, "buy", "1", "stop", None, Some("0")),
+        typed(ID1, "buy", "1", "iceberg", Some("99.75"), None),
+    ];
+    for msg in &cases {
+        c.send(msg);
+        let msgs = read_settled(
+            &mut c,
+            Duration::from_secs(10),
+            |m| !error_codes(m).is_empty(),
+            Duration::from_millis(300),
+        );
+        assert_eq!(
+            error_codes(&msgs),
+            vec![(Some(ID1.to_owned()), ErrorCode::InvalidValue)],
+            "{msg:?}: {msgs:?}"
+        );
+        assert!(
+            order_events(&msgs).is_empty()
+                && !msgs
+                    .iter()
+                    .any(|m| matches!(m, EngineMessage::CommandReceived { .. })),
+            "{msg:?} must not reach NautilusTrader: {msgs:?}"
+        );
+    }
+    // The command id was never reserved: a valid order with it goes through.
+    c.send(&typed(ID1, "buy", "1", "market", None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+}
+
+/// Top of book is 10 until two dips: first the ask is 99.75 with only 4 offered, later with 6.
+fn dip_script() -> String {
+    script_text(&[
+        ("100.00", 60),
+        ("99.50 4", 1),
+        ("100.00", 25),
+        ("99.50 6", 1),
+        ("100.00", 2000),
+    ])
+}
+
+#[test]
+fn a_fill_larger_than_the_top_of_book_is_partial_and_the_order_keeps_working() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&dip_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    let msgs = c.read_until(Duration::from_secs(60), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (
+                OrderEventKind::PartiallyFilled,
+                OrderStatus::PartiallyFilled
+            ),
+            (OrderEventKind::Filled, OrderStatus::Filled),
+        ],
+        "{msgs:?}"
+    );
+    let evs = order_events(&msgs);
+    let detail = |m: &EngineMessage| {
+        let EngineMessage::OrderEvent {
+            last_px,
+            last_qty,
+            trade_id,
+            position_id,
+            filled_qty,
+            leaves_qty,
+            avg_px,
+            ..
+        } = m
+        else {
+            unreachable!()
+        };
+        (
+            last_px.clone(),
+            last_qty.clone(),
+            trade_id.clone(),
+            position_id.clone(),
+            filled_qty.clone(),
+            leaves_qty.clone(),
+            avg_px.clone(),
+        )
+    };
+    let (p_px, p_qty, p_trade, p_pos, p_filled, p_leaves, p_avg) = detail(evs[2]);
+    assert_eq!(
+        (
+            p_px.as_deref(),
+            p_qty.as_deref(),
+            p_filled.as_deref(),
+            p_leaves.as_deref(),
+            p_avg.as_deref()
+        ),
+        (
+            Some("99.75"),
+            Some("4"),
+            Some("4"),
+            Some("6"),
+            Some("99.75")
+        )
+    );
+    let (f_px, f_qty, f_trade, f_pos, f_filled, f_leaves, f_avg) = detail(evs[3]);
+    assert_eq!(
+        (
+            f_px.as_deref(),
+            f_qty.as_deref(),
+            f_filled.as_deref(),
+            f_leaves.as_deref(),
+            f_avg.as_deref()
+        ),
+        (
+            Some("99.75"),
+            Some("6"),
+            Some("10"),
+            Some("0"),
+            Some("99.75")
+        )
+    );
+    assert!(
+        p_trade.is_some() && f_trade.is_some() && p_trade != f_trade,
+        "one trade id per fill"
+    );
+    assert!(
+        p_pos.is_some() && p_pos == f_pos,
+        "both fills belong to one position"
+    );
+    // The dip between the two fills left the order resting: quotes arrived between them.
+    let first = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::PartiallyFilled,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let second = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Filled,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        msgs[first..second]
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Quote { .. }))
+    );
+}
+
+#[test]
+fn a_partial_fill_alone_is_not_terminal_and_nothing_else_follows() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // One dip only: the order stays partially filled.
+    let engine = engine_with_script(&script_text(&[
+        ("100.00", 60),
+        ("99.50 4", 1),
+        ("100.00", 2000),
+    ]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "limit", Some("99.75"), None));
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(60),
+        |m| kinds(m).contains(&OrderEventKind::PartiallyFilled),
+        Duration::from_secs(2),
+    );
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs).last(),
+        Some(&(
+            OrderEventKind::PartiallyFilled,
+            OrderStatus::PartiallyFilled
+        )),
+        "{msgs:?}"
+    );
+    assert!(!kinds(&msgs).contains(&OrderEventKind::Filled));
+}
+
+#[test]
+fn a_stop_already_in_the_market_is_rejected_with_nautilus_traders_reason() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // The ask is 100.25: a buy trigger at or below it is already in the market.
+    for (id, ty, price) in [(ID1, "stop", None), (ID2, "stop_limit", Some("101.00"))] {
+        c.send(&typed(id, "buy", "1", ty, price, Some("100.25")));
+        let msgs = c.read_until(Duration::from_secs(30), |m| {
+            kinds(m).contains(&OrderEventKind::Rejected)
+        });
+        assert!(error_codes(&msgs).is_empty(), "not an error: {msgs:?}");
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                EngineMessage::CommandReceived { command_id, duplicate: false, .. } if command_id == id
+            )),
+            "{msgs:?}"
+        );
+        let last = *order_events(&msgs).last().unwrap();
+        let EngineMessage::OrderEvent {
+            event,
+            status,
+            reason,
+            ..
+        } = last
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (*event, *status),
+            (OrderEventKind::Rejected, OrderStatus::Rejected)
+        );
+        let reason = reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("was in the market")
+                && reason.contains("rejected because of configuration"),
+            "{reason}"
+        );
+    }
+}
+
+#[test]
+fn a_market_order_larger_than_the_top_of_book_fills_in_two_steps() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Ask 100.25 offers 4 only; the remainder fills at one tick of slippage.
+    let engine = engine_with_script(&script_text(&[("100.00 4", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID1, "buy", "10", "market", None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    let evs = order_events(&msgs);
+    let fills: Vec<_> = evs
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::PartiallyFilled | OrderEventKind::Filled,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "{msgs:?}");
+    assert_eq!(fill_of(fills[0]), (Some("100.25"), Some("4")));
+    assert_eq!(fill_of(fills[1]), (Some("100.50"), Some("6")));
+    let EngineMessage::OrderEvent {
+        event,
+        status,
+        filled_qty,
+        leaves_qty,
+        avg_px,
+        ..
+    } = fills[1]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (*event, *status),
+        (OrderEventKind::Filled, OrderStatus::Filled)
+    );
+    assert_eq!(
+        (
+            filled_qty.as_deref(),
+            leaves_qty.as_deref(),
+            avg_px.as_deref()
+        ),
+        (Some("10"), Some("0"), Some("100.4"))
+    );
+}
+
+#[test]
+fn an_off_grid_quantity_is_invalid_value_for_every_order_type() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    for msg in [
+        typed(ID1, "buy", "1.5", "market", None, None),
+        typed(ID1, "buy", "0", "stop", None, Some("100.75")),
+        typed(
+            ID1,
+            "buy",
+            "2.5",
+            "stop_limit",
+            Some("101.00"),
+            Some("100.75"),
+        ),
+    ] {
+        c.send(&msg);
+        let msgs = read_settled(
+            &mut c,
+            Duration::from_secs(10),
+            |m| !error_codes(m).is_empty(),
+            Duration::from_millis(300),
+        );
+        assert_eq!(
+            error_codes(&msgs),
+            vec![(Some(ID1.to_owned()), ErrorCode::InvalidValue)],
+            "{msg:?}: {msgs:?}"
+        );
+    }
+}
+
+// ---- per-event values (gateway-v1 T2 fix batch) ------------------------------------------------
+
+const FRACTIONAL_SYN: &str = r#"{
+  "accounts":[{"id":"NET-1","oms":"netting","currency":"USD","starting_balance":"500000"}],
+  "instruments":[
+    {"symbol":"SYN","tick_size":"0.25","size_increment":"0.01","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
+
+/// Fails fast, with a clear message, when the scripted price event already happened by the time the order
+/// rested: a slow start, not a defect of the engine. `bid` is the price the script holds before the event.
+fn assert_rested_before_the_price_event(msgs: &[EngineMessage], bid: &str) {
+    let accepted_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Accepted,
+                    ..
+                }
+            )
+        })
+        .unwrap_or_else(|| panic!("the order was never accepted: {msgs:?}"));
+    assert!(
+        bids_of(&msgs[..accepted_at], "SYN")
+            .iter()
+            .all(|b| b == bid),
+        "startup was too slow: the scripted price event passed before the order rested: {msgs:?}"
+    );
+}
+
+#[test]
+fn every_event_carries_the_orders_values_as_of_that_event() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The limit does not cross after the trigger, so the order triggers and rests with nothing filled.
+    let engine = config_engine(
+        FRACTIONAL_SYN,
+        &[("SYN", &script_text(&[("100.00", 120), ("100.50", 2000)]))],
+        &[],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed_for_fractional());
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Triggered),
+        Duration::from_secs(1),
+    );
+    assert_rested_before_the_price_event(&msgs, "100.00");
+    assert_eq!(
+        statuses(&msgs),
+        vec![
+            (OrderEventKind::Submitted, OrderStatus::Submitted),
+            (OrderEventKind::Accepted, OrderStatus::Accepted),
+            (OrderEventKind::Triggered, OrderStatus::Triggered),
+        ],
+        "each event has its own status, in order: {msgs:?}"
+    );
+    // `triggered` is sent in the quote step that triggered the order, not one interval later.
+    let triggered_at = msgs
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Triggered,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        bids_of(&msgs[..triggered_at], "SYN")
+            .iter()
+            .filter(|b| *b == "100.50")
+            .count()
+            <= 1,
+        "triggered came a quote step late: {msgs:?}"
+    );
+    for m in order_events(&msgs) {
+        let EngineMessage::OrderEvent {
+            event,
+            filled_qty,
+            leaves_qty,
+            avg_px,
+            ..
+        } = m
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                filled_qty.as_deref(),
+                leaves_qty.as_deref(),
+                avg_px.as_deref()
+            ),
+            (Some("0.00"), Some("1.50"), None),
+            "{event:?} quantities, in the instrument's precision"
+        );
+    }
+}
+
+fn typed_for_fractional() -> GatewayMessage {
+    let GatewayMessage::SubmitOrder {
+        command_id,
+        symbol,
+        side,
+        order_type,
+        quantity,
+        price,
+        trigger_price,
+        ..
+    } = typed(
+        ID1,
+        "buy",
+        "1.50",
+        "stop_limit",
+        Some("100.25"),
+        Some("100.75"),
+    )
+    else {
+        unreachable!()
+    };
+    GatewayMessage::SubmitOrder {
+        command_id,
+        account: "NET-1".into(),
+        symbol,
+        side,
+        order_type,
+        quantity,
+        price,
+        trigger_price,
+    }
 }
