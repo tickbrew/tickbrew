@@ -184,8 +184,11 @@ becomes a market order:
 - The engine's own cancel produces the stop's `pending_cancel`/`canceled`/`cancel_rejected` events with
   `cause_command_id` `null`. Nothing is resent; a market order that is denied or rejected stays so.
 - No conversion starts while a client `cancel_order` of the stop is in flight: the modify stays `modify_rejected`
-  and no `conversion` line is sent. From `started` until the stop is terminal, a `cancel_order` or `modify_order` of
-  the stop is answered `error` `invalid_state`.
+  and no `conversion` line is sent. From `started` until the stop is terminal, or until the engine's own cancel of it
+  is answered `cancel_rejected` while the stop stays open (then the stop is working again and a `cancel_first`
+  conversion is `aborted`), a `cancel_order` or `modify_order` of the stop is answered `error` `invalid_state`. This
+  check is made when the command is handled, not only when it is received, so a `modify_order` already queued when
+  the conversion starts is also refused and never reaches NautilusTrader.
 
 ### `conversion`
 
@@ -238,7 +241,8 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 
 Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
 `invalid_value`, `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
-cancel or modify while one of the same kind is in flight), `busy` (second connection).
+cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
+market order), `busy` (second connection).
 
 ### `pong`
 

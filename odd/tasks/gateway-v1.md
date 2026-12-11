@@ -96,6 +96,7 @@ mismos y si en algo no me siento agusto, poder modificar el behaviour."
 | T4 | S8 | tickbrew-writer (agy Claude quota 0% until 2026-12-11 15:27Z; L18) | done | `7061228`, `fe2bda3`; docs `b98b5b0`, `e4c4429` (L19-L21) |
 | T5 | S10 | tickbrew-writer (agy Claude quota 0%; L22) | done | `f1093d1`, `920b485` (L23-L24) |
 | T6 | S12 | tickbrew-writer (agy exit 4, then agy 5-hour limit mid-fix; L26-L28) | done (2 minor follow-ups, L28) | `f65be41`, `e408a4d`; docs `603facd`, `f64c291` |
+| T7 | S12 (L28 F1, F2) | tickbrew-writer (agy Claude 5-hour 0% until 20:44Z; L29) | in progress | |
 
 Writers run one at a time: each task changes `tickbrew-proto`, the engine and the Gateway, so the units are not
 independent. Each Rust task is a high-risk item 3 (public API and CLI contract) and gets Neon review plus the
@@ -404,3 +405,11 @@ lock); (F2) a non-terminal `cancel_rejected` of the engine's own cancel leaves `
 refuses every client cancel and modify until it closes (latent: the 0.69 sandbox only rejects cancels of closed
 orders); fix together with the contract text "until the stop is terminal or the conversion is `aborted`". T6 done.
 Next: feature-wide independent verifier, then the PR chain decision (branch well over 400 lines).
+
+**L29 (2026-12-11, user):** New session. "Sí, F1 y F2 antes del verificador (Recomendado)"; PR chain strategy:
+"stacked-to-main (Recomendado)". Two background waits left by the previous session (`pgrep -f 'cargo test
+--workspace'` matching its own command line, as in L23) were stopped; no cargo process was running. Contract for F2
+(`docs/protocol-v1.md` § Stop moved or placed into the market, error codes): the `converting` refusal also ends when
+the engine's own cancel is `cancel_rejected` with the stop still open, and is checked when the command is handled, so
+a queued `modify_order` never reaches NautilusTrader (F1). `agy usage`: Claude 5-hour 0% until 20:44Z, so T7 goes to
+tickbrew-writer. After T7: one independent verifier over the whole feature (base `3611030`), then the chain.
