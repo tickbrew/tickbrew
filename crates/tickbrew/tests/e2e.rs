@@ -2319,7 +2319,7 @@ fn commands_in_flight_refuse_a_second_one_of_the_same_kind_and_an_unanswered_one
 #[test]
 fn a_cancel_of_an_unknown_order_is_forwarded_and_a_modify_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut stub, _listener) = stub_server(dir.path());
+    let (server, stub, _listener) = stub_server(dir.path());
     let alice = "dev-alice";
     let (status, _) = server.submit(alice, "SIM-001", ID_A, "99.75");
     assert_eq!(status, 202);

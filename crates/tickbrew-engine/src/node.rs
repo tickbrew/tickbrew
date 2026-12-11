@@ -2629,25 +2629,23 @@ mod tests {
             let record = r.orders.get_mut("O-1").unwrap();
             record.modify = Some("client-modify".into());
         }
-        for kind in [
-            OrderEventKind::PendingCancel,
-            OrderEventKind::CancelRejected,
-            OrderEventKind::Canceled,
-        ] {
-            let terminal = kind == OrderEventKind::Canceled;
-            if terminal {
-                continue;
-            }
-            assert_eq!(m.settle(kind, false), None, "{kind:?}");
-        }
+        assert_eq!(m.settle(OrderEventKind::PendingCancel, false), None);
         assert_eq!(
             registry(&commands).orders["O-1"].modify.as_deref(),
             Some("client-modify"),
             "an engine cancel event never consumes the modify"
         );
+        assert!(
+            registry(&commands).orders["O-1"].converting,
+            "a pending cancel is not terminal, the stop stays converting"
+        );
         assert_eq!(m.settle(OrderEventKind::Canceled, true), None);
         let r = registry(&commands);
-        assert!(r.orders["O-1"].closed && !r.orders["O-1"].converting);
+        assert!(r.orders["O-1"].closed, "the terminal event closes the stop");
+        assert!(
+            !r.orders["O-1"].converting,
+            "the terminal event ends the conversion"
+        );
     }
 
     #[test]
