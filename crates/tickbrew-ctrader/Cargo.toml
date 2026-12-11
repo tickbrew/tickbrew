@@ -14,10 +14,16 @@ serde = { workspace = true }
 toml = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tempfile = { version = "3", optional = true }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[features]
+# Scripted local server used by this crate's and the adapter's tests.
+test-util = ["dep:tempfile"]
 
 [dev-dependencies]
 tempfile = "3"
+tickbrew-ctrader = { path = ".", features = ["test-util"] }
 
 [build-dependencies]
 prost-build = "0.14"

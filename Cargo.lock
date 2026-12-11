@@ -2753,9 +2753,27 @@ dependencies = [
  "rustls",
  "serde",
  "tempfile",
+ "tickbrew-ctrader",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "toml",
+]
+
+[[package]]
+name = "tickbrew-ctrader-adapter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "log",
+ "nautilus-common",
+ "nautilus-core",
+ "nautilus-model",
+ "prost",
+ "rust_decimal",
+ "tempfile",
+ "tickbrew-ctrader",
+ "tokio",
 ]
 
 [[package]]

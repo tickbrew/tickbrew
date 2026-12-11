@@ -9,6 +9,8 @@ pub mod credentials;
 pub mod framing;
 pub mod rate;
 pub mod session;
+#[cfg(feature = "test-util")]
+pub mod testing;
 pub mod url;
 
 /// Messages generated from the vendored `.proto` files (they declare no package).
