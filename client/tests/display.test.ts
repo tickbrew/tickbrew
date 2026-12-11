@@ -121,6 +121,16 @@ describe('line labels and summary by order type', () => {
   it('market shows no price', () => {
     expect(orderLineLabel(order('accepted', { order_type: 'market', price: null }), 'Accepted', false)).toBe('Buy 1 market · Accepted');
   });
+  it.each(['forwarded', 'accepted', 'partially_filled', 'denied', 'rejected', 'unknown', 'triggered', 'pending_update', 'halted_by_venue'] as const)(
+    'a market order has no line price, so it never shows a line in state %s', (s) => {
+      const d = displayFor(order(s as Order['state'], { order_type: 'market', price: null, trigger_price: null }));
+      expect(d.showLine).toBe(false);
+      expect(d.line).toBe('none');
+    });
+  it('a limit order in the same states still shows its line', () => {
+    expect(displayFor(order('accepted'))).toMatchObject({ showLine: true, line: 'solid' });
+    expect(displayFor(order('denied'))).toMatchObject({ showLine: true, line: 'red' });
+  });
   it('a local placeholder keeps the v0 text', () => {
     expect(orderLineLabel(local('sending'), 'Sending', false)).toBe('Buy 1 @ 99.75 · Sending');
     expect(orderSummary(local('sending'))).toBe('Buy limit 1 @ 99.75');

@@ -81,4 +81,33 @@ describe('mock Gateway follows the contract', () => {
     expect(rec?.order?.client_order_id).toMatch(/^O-/);
     ws.close();
   });
+
+  describe('control endpoints', () => {
+    const adv = (b: object) => fetch(`${base}/__mock/advance`, { method: 'POST', body: JSON.stringify(b) }).then((r) => r.json());
+    it('reset restores stepDelayMs to its constructor value', async () => {
+      await fetch(`${base}/__mock/scenario`, { method: 'POST', body: JSON.stringify({ name: 'manual', stepDelayMs: 999 }) });
+      expect(g.stepDelayMs).toBe(999);
+      await fetch(`${base}/__mock/reset`, { method: 'POST' });
+      expect(g.stepDelayMs).toBe(20);
+    });
+    it('sums fractional fill quantities exactly', async () => {
+      await reset();
+      await post('SIM-001', 'dev-alice', body({ quantity: '1' }));
+      const r = await adv({ state: 'partially_filled', fills: [{ price: '99.75', quantity: '0.1', ts_event: 1 }, { price: '99.75', quantity: '0.2', ts_event: 2 }] });
+      expect(r.order.filled_quantity).toBe('0.3');
+    });
+    it('accepts null price and trigger_price on advance', async () => {
+      await reset();
+      await post('SIM-001', 'dev-alice', body());
+      const r = await adv({ state: 'accepted', order_type: 'market', price: null, trigger_price: null });
+      expect(r.order).toMatchObject({ order_type: 'market', price: null, trigger_price: null });
+    });
+    it('applies the advanced price before building the default fill', async () => {
+      await reset();
+      await post('SIM-001', 'dev-alice', body());
+      const r = await adv({ state: 'filled', price: '101.00' });
+      expect(r.order.fills[0].price).toBe('101.00');
+      expect(r.order.avg_px ?? '101.00').toBe('101.00');
+    });
+  });
 });

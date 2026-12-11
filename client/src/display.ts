@@ -46,7 +46,14 @@ function humanize(state: string): string {
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : 'Unknown state';
 }
 
+/** What the chart and the panel show. An authoritative order without a line price (a market order) never gets a chart line. */
 export function displayFor(view: OrderView): Display {
+  const d = stateDisplay(view);
+  if (view.order && linePrice(view.order) === '') return { ...d, showLine: false, line: 'none' };
+  return d;
+}
+
+function stateDisplay(view: OrderView): Display {
   const o = view.order;
   if (!o) {
     const base = { fills: [], showMarker: false, late: false, tsNs: view.localTs * 1e6 };

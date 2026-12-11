@@ -158,11 +158,15 @@ test('a slow connect for the previous user cannot overwrite the newly selected u
   await expect(page.locator('#banner')).toBeHidden();
 });
 
-test('partial fill: partial label and one marker per fill, then filled; stop-limit shows trigger and limit', async ({ page, request }) => {
-  await reset(request, 'partial', { stepDelayMs: 300 });
+test('partial fill: partial label and one marker per fill, then filled', async ({ page, request }) => {
+  await reset(request, 'manual');
   await open(page);
   await placeBuy(page);
   const row = rows(page).first();
+  await expect(row).toHaveAttribute('data-state', 'forwarded');
+  await mock(request, 'advance', { state: 'accepted', quantity: '10' });
+  await expect(row).toHaveAttribute('data-state', 'accepted');
+  await mock(request, 'advance', { state: 'partially_filled', fills: [{ price: '99.75', quantity: '5', ts_event: Date.now() * 1e6 }], filled_quantity: '5' });
   await expect(row).toHaveAttribute('data-state', 'partially_filled');
   await expect(row.getByTestId('order-state')).toHaveText('Partially filled 5/10');
   let t = await tb(page);
@@ -172,12 +176,34 @@ test('partial fill: partial label and one marker per fill, then filled; stop-lim
   await expect(row.getByTestId('fill-entry')).toHaveCount(1);
   await shot(page, '6-partially-filled');
 
+  await mock(request, 'advance', {
+    state: 'filled', filled_quantity: '10',
+    fills: [{ price: '99.75', quantity: '5', ts_event: Date.now() * 1e6 }, { price: '99.75', quantity: '5', ts_event: Date.now() * 1e6 + 1 }],
+  });
   await expect(row).toHaveAttribute('data-state', 'filled');
   t = await tb(page);
   expect(t.lines).toHaveLength(0);
   expect(t.markers).toHaveLength(2);
   expect(new Set(t.markers.map((m) => m.id)).size).toBe(2);
   await expect(row.getByTestId('fill-entry')).toHaveCount(2);
+});
+
+test('a market order adds no chart line in any state', async ({ page, request }) => {
+  await reset(request, 'manual');
+  await open(page);
+  await placeBuy(page);
+  const row = rows(page).first();
+  await expect(row).toHaveAttribute('data-state', 'forwarded');
+  expect((await tb(page)).lines).toHaveLength(1);
+  await mock(request, 'advance', { state: 'accepted', order_type: 'market', price: null, trigger_price: null });
+  await expect(row).toHaveAttribute('data-state', 'accepted');
+  expect((await tb(page)).lines).toHaveLength(0);
+  await mock(request, 'advance', { state: 'denied', reason: 'mock risk limit' });
+  await expect(row).toHaveAttribute('data-state', 'denied');
+  expect((await tb(page)).lines).toHaveLength(0);
+  await mock(request, 'advance', { state: 'unknown', unknown_reason: 'engine_link_lost' });
+  await expect(row).toHaveAttribute('data-state', 'unknown');
+  expect((await tb(page)).lines).toHaveLength(0);
 });
 
 test('v1 states and order types render without breaking', async ({ page, request }) => {

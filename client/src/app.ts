@@ -170,7 +170,7 @@ export class App {
     tbody.innerHTML = '';
     for (const v of views) {
       const d = displayFor(v);
-      if (d.showLine) lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: orderLineLabel(v, d.label, d.late) });
+      if (d.showLine && v.price !== '') lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: orderLineLabel(v, d.label, d.late) });
       for (const [i, f] of d.fills.entries()) {
         markers.push({ id: `${v.command_id}#${i}`, orderId: v.command_id, price: f.price, timeMs: Math.round(f.ts_event / 1e6), side: v.side,
           label: `Fill ${f.quantity} @ ${f.price} ${formatTs(f.ts_event)}${d.late ? ' (late)' : ''}` });
