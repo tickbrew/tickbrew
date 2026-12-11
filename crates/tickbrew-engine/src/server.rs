@@ -655,9 +655,7 @@ fn reserve(
         return false;
     }
     if record.converting {
-        state_error(format!(
-            "order {client_order_id} is being converted to a market order"
-        ));
+        state_error(node::converting_message(client_order_id));
         return false;
     }
     let (slot, name) = match kind {

@@ -681,13 +681,15 @@ impl OrderMeta {
         let record = registry.orders.get_mut(&self.client_order_id)?;
         let cause = match kind {
             // The cancel of a conversion is the engine's own: it answers no client command.
-            OrderEventKind::PendingCancel
-            | OrderEventKind::CancelRejected
-            | OrderEventKind::Canceled
-                if record.converting =>
-            {
+            OrderEventKind::CancelRejected if record.converting => {
+                // The stop stays open: a rejected engine cancel (non-terminal) ends the conversion
+                // attempt, so clients may cancel or modify the live stop again.
+                if !terminal {
+                    record.converting = false;
+                }
                 None
             }
+            OrderEventKind::PendingCancel | OrderEventKind::Canceled if record.converting => None,
             OrderEventKind::PendingCancel => record.cancel.clone(),
             OrderEventKind::CancelRejected | OrderEventKind::Canceled => record.cancel.take(),
             OrderEventKind::PendingUpdate => record.modify.clone(),
@@ -1904,6 +1906,39 @@ fn refuse(
     });
 }
 
+/// The reason a cancel or modify of a stop that is being converted to a market order is refused. Shared with
+/// the server's reservation so both answer alike.
+pub fn converting_message(client_order_id: &str) -> String {
+    format!("order {client_order_id} is being converted to a market order")
+}
+
+/// Refuses a cancel or modify that was reserved before a conversion began and reaches the node thread while
+/// the order is `converting`; releases its reservation. `true` when it was refused.
+fn refuse_if_converting(
+    commands: &Commands,
+    command_id: &str,
+    client_order_id: &str,
+    kind: CommandKind,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+) -> bool {
+    let converting = registry(commands)
+        .orders
+        .get(client_order_id)
+        .is_some_and(|record| record.converting);
+    if converting {
+        refuse(
+            commands,
+            command_id,
+            client_order_id,
+            kind,
+            out,
+            ErrorCode::InvalidState,
+            converting_message(client_order_id),
+        );
+    }
+    converting
+}
+
 /// The cached order a cancel or modify applies to, or the refusal that answers it.
 fn open_order(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
@@ -1929,6 +1964,15 @@ fn cancel(
     trader_id: TraderId,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
+    if refuse_if_converting(
+        &spec.commands,
+        &spec.command_id,
+        &spec.client_order_id,
+        CommandKind::Cancel,
+        out,
+    ) {
+        return;
+    }
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let order = match open_order(cache, &client_order_id) {
         Ok(order) => order,
@@ -1983,6 +2027,15 @@ fn modify(
     meta: &Meta,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
+    if refuse_if_converting(
+        &spec.commands,
+        &spec.command_id,
+        &spec.client_order_id,
+        CommandKind::Modify,
+        out,
+    ) {
+        return;
+    }
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let order = match open_order(cache, &client_order_id) {
         Ok(order) => order,
@@ -2595,6 +2648,81 @@ mod tests {
         assert_eq!(m.settle(OrderEventKind::Canceled, true), None);
         let r = registry(&commands);
         assert!(r.orders["O-1"].closed && !r.orders["O-1"].converting);
+    }
+
+    #[test]
+    fn a_rejected_engine_cancel_leaves_the_stop_open_to_clients_again() {
+        for kind in [OrderEventKind::CancelRejected] {
+            let commands = Commands::default();
+            let m = registered_stop(&commands);
+            registry(&commands)
+                .orders
+                .get_mut("O-1")
+                .unwrap()
+                .converting = true;
+            assert_eq!(
+                m.settle(kind, false),
+                None,
+                "the engine's cancel has no cause"
+            );
+            let r = registry(&commands);
+            assert!(!r.orders["O-1"].closed);
+            assert!(
+                !r.orders["O-1"].converting,
+                "the stop is live and open again"
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_cancel_or_modify_of_a_converting_stop_is_refused_when_handled() {
+        for kind in [CommandKind::Cancel, CommandKind::Modify] {
+            let commands = Commands::default();
+            let _m = registered_stop(&commands);
+            {
+                let mut r = registry(&commands);
+                let record = r.orders.get_mut("O-1").unwrap();
+                record.converting = true;
+                match kind {
+                    CommandKind::Cancel => record.cancel = Some("q".into()),
+                    _ => record.modify = Some("q".into()),
+                }
+                r.commands.insert(
+                    command_key("q"),
+                    CommandEntry {
+                        kind,
+                        client_order_id: "O-1".into(),
+                    },
+                );
+            }
+            let (out, mut rx) = mpsc::unbounded_channel();
+            assert!(refuse_if_converting(&commands, "q", "O-1", kind, &out));
+            match rx.try_recv().unwrap() {
+                EngineMessage::Error {
+                    command_id,
+                    code,
+                    message,
+                } => {
+                    assert_eq!(command_id.as_deref(), Some("q"));
+                    assert_eq!(code, ErrorCode::InvalidState);
+                    assert_eq!(message, converting_message("O-1"));
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(rx.try_recv().is_err(), "exactly one answer");
+            let r = registry(&commands);
+            assert!(r.orders["O-1"].cancel.is_none() && r.orders["O-1"].modify.is_none());
+            assert!(!r.commands.contains_key(&command_key("q")));
+            drop(r);
+            // A stop that is not converting is not refused here.
+            registry(&commands)
+                .orders
+                .get_mut("O-1")
+                .unwrap()
+                .converting = false;
+            assert!(!refuse_if_converting(&commands, "q", "O-1", kind, &out));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
