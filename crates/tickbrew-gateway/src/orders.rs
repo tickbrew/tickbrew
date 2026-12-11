@@ -166,6 +166,8 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct Order {
     pub command_id: String,
+    /// The canonical name of the order's account (`adapter:/...`); the key the book files orders under.
+    #[serde(rename = "path")]
     pub account: String,
     pub symbol: String,
     pub side: String,

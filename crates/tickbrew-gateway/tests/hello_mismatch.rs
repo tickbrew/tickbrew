@@ -109,12 +109,12 @@ fn http(
 }
 
 fn submit(addr: SocketAddr) -> (u16, Value) {
-    let body = json!({"op":"submit","command_id":ID,"symbol":"SYN","side":"buy","order_type":"limit",
+    let body = json!({"op":"submit","command_id":ID,"instrument":"cfd/SYN","side":"buy","order_type":"limit",
                       "quantity":"1","price":"99.75"});
     http(
         addr,
         "POST",
-        "/v1/ns/accounts/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders",
         "dev-alice",
         Some(&body.to_string()),
     )
@@ -211,7 +211,7 @@ fn a_mismatching_hello_closes_the_link_and_keeps_exec_unavailable_until_a_matchi
         let (status, orders) = http(
             addr,
             "GET",
-            "/v1/ns/accounts/SIM-001/orders",
+            "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders",
             "dev-alice",
             None,
         );

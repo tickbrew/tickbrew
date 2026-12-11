@@ -21,7 +21,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{market::Market, orders::OrderBook, positions::PositionBook};
+use crate::{directory::Directory, market::Market, orders::OrderBook, positions::PositionBook};
 
 /// Timing of the link; the defaults match `docs/gateway-api-v1.md`.
 #[derive(Debug, Clone, Copy)]
@@ -159,10 +159,13 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
 }
 
 impl Handshake {
-    /// Starts the link tasks and attaches them to `link`. Engine `quote`, `command_received`, `order_event`,
-    /// `position_event` and `error` messages are applied to `market`, `orders` and `positions`; when the
-    /// connection ends every non-terminal order and every open position becomes `unknown`. A market order a
-    /// conversion creates gets the same `order_deadline` as a submit, counted from its creation.
+    /// Announces the accounts of `hello` in `directory`, starts the link tasks and attaches them to `link`.
+    /// Engine `account_update` and `account_balance` messages feed `directory`; `quote`, `command_received`,
+    /// `order_event`, `position_event` and `error` messages are applied to `market`, `orders` and `positions`
+    /// (the books file by the account's canonical name); when the connection ends every non-terminal order and
+    /// every open position becomes `unknown`. A market order a conversion creates gets the same `order_deadline`
+    /// as a submit, counted from its creation.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         self,
         timing: LinkTiming,
@@ -170,13 +173,15 @@ impl Handshake {
         orders: Arc<OrderBook>,
         positions: Arc<PositionBook>,
         market: Arc<Market>,
+        directory: Arc<Directory>,
         link: &EngineLink,
     ) {
         let Self {
             mut reader,
             mut write_half,
-            ..
+            info,
         } = self;
+        directory.announce_hello(&info.accounts, &info.instruments);
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         link.attach(tx.clone());
         orders.set_link_up();
@@ -226,8 +231,53 @@ impl Handshake {
                     continue;
                 }
                 match decode_engine(&line) {
-                    Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg),
-                    Ok(msg @ EngineMessage::PositionEvent { .. }) => positions.apply_engine(&msg),
+                    Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg, &directory),
+                    Ok(EngineMessage::AccountUpdate {
+                        account,
+                        instruments,
+                    }) => directory.announce(&account, &instruments),
+                    Ok(EngineMessage::AccountBalance {
+                        account,
+                        currency,
+                        balance,
+                        ts_event,
+                    }) => directory.set_balance(&account, &currency, &balance, ts_event),
+                    Ok(EngineMessage::PositionEvent {
+                        account: wire_id,
+                        event,
+                        symbol,
+                        position_id,
+                        side,
+                        quantity,
+                        avg_px_open,
+                        avg_px_close,
+                        realized_pnl,
+                        currency,
+                        ts_opened,
+                        ts_closed,
+                        ts_event,
+                        ts_init,
+                    }) => {
+                        // The book files positions by the account's canonical name.
+                        if let Some(account) = directory.by_wire(&wire_id) {
+                            positions.apply_engine(&EngineMessage::PositionEvent {
+                                account: account.key,
+                                event,
+                                symbol,
+                                position_id,
+                                side,
+                                quantity,
+                                avg_px_open,
+                                avg_px_close,
+                                realized_pnl,
+                                currency,
+                                ts_opened,
+                                ts_closed,
+                                ts_event,
+                                ts_init,
+                            });
+                        }
+                    }
                     Ok(
                         msg @ (EngineMessage::CommandReceived { .. }
                         | EngineMessage::OrderEvent { .. }

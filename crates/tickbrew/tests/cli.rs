@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStringExt;
 
 const ALICE: &str = "dev-alice";
 const BOB: &str = "dev-bob";
-const ORDERS: &str = "accounts/SIM-001/orders";
+const ORDERS: &str = "adapter/sim/TickBrew/sim/SIM-001/orders";
 
 fn tickbrew(server: Option<SocketAddr>, token: Option<&str>, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tickbrew"));
@@ -139,7 +139,7 @@ impl Drop for Stream {
 }
 
 fn submit_json(price: &str) -> String {
-    json!({"op":"submit","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":price})
+    json!({"op":"submit","instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":price})
         .to_string()
 }
 
@@ -192,10 +192,16 @@ fn ac7_a_watch_through_a_pipe_sees_the_order_submitted_by_exec_and_read_reports_
     let slash = run(&mut tickbrew(
         addr,
         Some(ALICE),
-        &["read", "/accounts/SIM-001/orders"],
+        &["read", "/adapter/sim/TickBrew/sim/SIM-001/orders"],
     ));
-    assert_eq!((code(&plain), code(&slash)), (0, 0));
+    let canonical = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["read", "adapter:/sim/TickBrew/sim/SIM-001/orders"],
+    ));
+    assert_eq!((code(&plain), code(&slash), code(&canonical)), (0, 0, 0));
     assert_eq!(plain.stdout, slash.stdout);
+    assert_eq!(plain.stdout, canonical.stdout, "the canonical form reads the same object");
     let snapshot = stdout_json(&plain);
     assert_eq!(snapshot["orders"][0]["command_id"], command_id);
     assert_eq!(snapshot["orders"][0]["state"], "filled");
@@ -214,11 +220,14 @@ fn ac7_a_watch_through_a_pipe_sees_the_order_submitted_by_exec_and_read_reports_
             &url,
             "--token-file",
             token_file.to_str().unwrap(),
-            "accounts",
+            "search:?kind=account",
         ],
     ));
     assert_eq!(code(&out), 0, "{out:?}");
-    assert_eq!(stdout_json(&out)["accounts"][0]["account"], "SIM-001");
+    assert_eq!(
+        stdout_json(&out)["results"][0]["path"],
+        "adapter:/sim/TickBrew/sim/SIM-001"
+    );
 
     // exec reads the body from stdin, both with `-` and with no argument; an explicit command_id is kept.
     for (args, id, price) in [
@@ -254,11 +263,11 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
 
     // 401: no token (and an unknown token), for read, watch and exec.
     for args in [
-        vec!["read", "accounts"],
-        vec!["watch", "accounts/SIM-001/orders"],
+        vec!["read", "users:/me"],
+        vec!["watch", "adapter/sim/TickBrew/sim/SIM-001/orders"],
         vec![
             "exec",
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
             r#"{"op":"revoke","user":"bob"}"#,
         ],
     ] {
@@ -271,7 +280,7 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
             "{args:?}"
         );
     }
-    let out = run(&mut tickbrew(addr, Some("nope"), &["read", "accounts"]));
+    let out = run(&mut tickbrew(addr, Some("nope"), &["read", "users:/me"]));
     assert_eq!(
         (code(&out), stderr_json(&out)["error"]["code"].clone()),
         (3, json!("unauthenticated"))
@@ -298,7 +307,7 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
     let out = run(&mut tickbrew(
         addr,
         Some(ALICE),
-        &["read", "market/XYZ/quotes"],
+        &["read", "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/XYZ/quotes"],
     ));
     assert_eq!(
         (code(&out), stderr_json(&out)["error"]["code"].clone()),
@@ -321,7 +330,7 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
         Some(ALICE),
         &[
             "exec",
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
             r#"{"op":"grant","user":"bob","rights":["read"]}"#,
         ],
     ));
@@ -329,7 +338,7 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
     let mut bob = Stream::start(tickbrew(
         addr,
         Some(BOB),
-        &["watch", "/accounts/SIM-001/orders"],
+        &["watch", "/adapter/sim/TickBrew/sim/SIM-001/orders"],
     ));
     assert_eq!(bob.next()["type"], "snapshot");
     let out = run(&mut tickbrew(
@@ -337,7 +346,7 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
         Some(ALICE),
         &[
             "exec",
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
             r#"{"op":"revoke","user":"bob"}"#,
         ],
     ));
@@ -360,13 +369,13 @@ fn an_unreachable_server_is_exit_4_for_every_command() {
     let addr = closed_port();
     let url = format!("http://{addr}");
     for args in [
-        vec!["read", "--server", &url, "accounts"],
-        vec!["watch", "--server", &url, "accounts"],
+        vec!["read", "--server", &url, "users:/me"],
+        vec!["watch", "--server", &url, "users:/me"],
         vec![
             "exec",
             "--server",
             &url,
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
             r#"{"op":"revoke","user":"bob"}"#,
         ],
     ] {
@@ -443,7 +452,7 @@ fn fake_server(
 
 #[test]
 fn a_lost_reply_or_an_expired_client_deadline_is_unknown_and_never_resent() {
-    let body = r#"{"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"1"}"#;
+    let body = r#"{"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a","instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"1"}"#;
     let expected = json!({"state":"unknown","command_id":ID_A,"path":ORDERS});
 
     // The connection closes after the request head, without a reply.
@@ -457,7 +466,7 @@ fn a_lost_reply_or_an_expired_client_deadline_is_unknown_and_never_resent() {
     assert_eq!(stdout_json(&out), expected);
     let head = head.recv().unwrap();
     assert!(
-        head.starts_with("POST /v1/ns/accounts/SIM-001/orders HTTP/1.1"),
+        head.starts_with("POST /v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders HTTP/1.1"),
         "{head}"
     );
     assert!(
@@ -486,7 +495,7 @@ fn a_lost_reply_or_an_expired_client_deadline_is_unknown_and_never_resent() {
     let out = run(&mut tickbrew(
         Some(addr),
         Some(ALICE),
-        &["read", "accounts"],
+        &["read", "users:/me"],
     ));
     assert_eq!(code(&out), 1, "{out:?}");
     assert!(out.stdout.is_empty());
@@ -499,7 +508,7 @@ fn watch_ends_quietly_with_exit_0_when_stdout_is_closed() {
     let mut child = tickbrew(
         Some(server.addr),
         Some(ALICE),
-        &["watch", "market/SYN/quotes"],
+        &["watch", "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes"],
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -524,41 +533,41 @@ fn watch_ends_quietly_with_exit_0_when_stdout_is_closed() {
 fn usage_errors_exit_2_with_a_message_and_usage_on_stderr() {
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
-            vec!["read", "--token", "dev-alice", "accounts"],
+            vec!["read", "--token", "dev-alice", "users:/me"],
             "TICKBREW_TOKEN",
         ),
         (
-            vec!["watch", "--token=dev-alice", "accounts"],
+            vec!["watch", "--token=dev-alice", "users:/me"],
             "--token-file",
         ),
         (
-            vec!["exec", "--token", "x", "accounts/SIM-001", "{}"],
+            vec!["exec", "--token", "x", "adapter/sim/TickBrew/sim/SIM-001", "{}"],
             "never accepted",
         ),
         (
-            vec!["read", "--server", "https://127.0.0.1:7600", "accounts"],
+            vec!["read", "--server", "https://127.0.0.1:7600", "users:/me"],
             "TLS is not supported",
         ),
         (
-            vec!["read", "--server", "ftp://x", "accounts"],
+            vec!["read", "--server", "ftp://x", "users:/me"],
             "invalid server URL",
         ),
         (vec!["read"], "missing <path>"),
         (vec!["watch"], "usage: tickbrew watch"),
         (vec!["exec"], "usage: tickbrew exec"),
-        (vec!["read", "--bogus", "accounts"], "unknown option"),
-        (vec!["read", "accounts", "extra"], "unexpected argument"),
+        (vec!["read", "--bogus", "users:/me"], "unknown option"),
+        (vec!["read", "users:/me", "extra"], "unexpected argument"),
         (
-            vec!["exec", "accounts/SIM-001", "not json"],
+            vec!["exec", "adapter/sim/TickBrew/sim/SIM-001", "not json"],
             "not valid JSON",
         ),
-        (vec!["exec", "accounts/SIM-001", "[1]"], "JSON object"),
+        (vec!["exec", "adapter/sim/TickBrew/sim/SIM-001", "[1]"], "JSON object"),
         (
-            vec!["exec", "--timeout", "0", "accounts/SIM-001", "{}"],
+            vec!["exec", "--timeout", "0", "adapter/sim/TickBrew/sim/SIM-001", "{}"],
             "--timeout",
         ),
         (
-            vec!["read", "--token-file", "/nonexistent/token", "accounts"],
+            vec!["read", "--token-file", "/nonexistent/token", "users:/me"],
             "token file",
         ),
     ];
@@ -608,7 +617,7 @@ fn respond(status_line: &str, body: &str) -> impl FnOnce(std::net::TcpStream) + 
     }
 }
 
-const SUBMIT_ID: &str = r#"{"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"1"}"#;
+const SUBMIT_ID: &str = r#"{"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a","instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"1"}"#;
 
 #[test]
 fn unknown_outcome_is_exit_5_even_when_stdout_is_a_closed_pipe() {
@@ -646,7 +655,7 @@ fn invalid_servers_and_tokens_are_usage_errors_before_any_connection() {
     ];
     for command in ["read", "watch", "exec"] {
         for (server, expect) in servers {
-            let mut args = vec![command, "--server", server, "accounts/SIM-001"];
+            let mut args = vec![command, "--server", server, "adapter/sim/TickBrew/sim/SIM-001"];
             if command == "exec" {
                 args.push("{}");
             }
@@ -658,7 +667,7 @@ fn invalid_servers_and_tokens_are_usage_errors_before_any_connection() {
             assert!(out.stdout.is_empty());
         }
         // A token outside RFC 7230 tchar, from the environment and from a file.
-        let mut args = vec![command, "accounts/SIM-001"];
+        let mut args = vec![command, "adapter/sim/TickBrew/sim/SIM-001"];
         if command == "exec" {
             args.push("{}");
         }
@@ -676,7 +685,7 @@ fn invalid_servers_and_tokens_are_usage_errors_before_any_connection() {
             command,
             "--token-file",
             file.to_str().unwrap(),
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
         ];
         if command == "exec" {
             args.push("{}");
@@ -715,7 +724,7 @@ fn malformed_servers_are_usage_errors_with_the_same_message_for_every_command() 
         let mut messages = Vec::new();
         for command in ["read", "watch", "exec"] {
             for via_env in [false, true] {
-                let mut args = vec![command, "accounts/SIM-001"];
+                let mut args = vec![command, "adapter/sim/TickBrew/sim/SIM-001"];
                 if command == "exec" {
                     args.push("{}");
                 }
@@ -751,7 +760,7 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
         for command in ["read", "watch", "exec"] {
             let port = closed_port().port();
             let server = server.replace("{port}", &port.to_string());
-            let mut args = vec![command, "--server", &server, "accounts/SIM-001"];
+            let mut args = vec![command, "--server", &server, "adapter/sim/TickBrew/sim/SIM-001"];
             if command == "exec" {
                 args.push("{}");
             }
@@ -766,7 +775,7 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
         "http://127.0.0.1:65535",
     ] {
         for command in ["read", "watch", "exec"] {
-            let mut args = vec![command, "--server", server, "accounts/SIM-001"];
+            let mut args = vec![command, "--server", server, "adapter/sim/TickBrew/sim/SIM-001"];
             if command == "exec" {
                 args.push("{}");
             }
@@ -778,7 +787,7 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
     let out = run(&mut tickbrew(
         None,
         None,
-        &["read", "--server", "http://localhost/", "accounts"],
+        &["read", "--server", "http://localhost/", "users:/me"],
     ));
     assert_ne!(code(&out), 2, "{out:?}");
 }
@@ -787,7 +796,7 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
 fn a_non_utf8_token_in_the_environment_is_a_usage_error_and_never_printed() {
     use std::os::unix::ffi::OsStrExt;
     for command in ["read", "watch", "exec"] {
-        let mut args = vec![command, "accounts/SIM-001"];
+        let mut args = vec![command, "adapter/sim/TickBrew/sim/SIM-001"];
         if command == "exec" {
             args.push("{}");
         }
@@ -804,7 +813,7 @@ fn a_non_utf8_token_in_the_environment_is_a_usage_error_and_never_printed() {
         assert!(out.stdout.is_empty());
     }
     // Unset and empty still mean no token.
-    let mut cmd = tickbrew(Some(closed_port()), None, &["read", "accounts"]);
+    let mut cmd = tickbrew(Some(closed_port()), None, &["read", "users:/me"]);
     cmd.env("TICKBREW_TOKEN", "");
     assert_eq!(code(&run(&mut cmd)), 4);
 }
@@ -813,7 +822,7 @@ fn a_non_utf8_token_in_the_environment_is_a_usage_error_and_never_printed() {
 fn a_non_utf8_server_in_the_environment_is_a_usage_error() {
     use std::os::unix::ffi::OsStrExt;
     for command in ["read", "watch", "exec"] {
-        let mut args = vec![command, "accounts/SIM-001"];
+        let mut args = vec![command, "adapter/sim/TickBrew/sim/SIM-001"];
         if command == "exec" {
             args.push("{}");
         }
@@ -832,7 +841,7 @@ fn a_non_utf8_server_in_the_environment_is_a_usage_error() {
         assert!(out.stdout.is_empty());
     }
     // Empty still means the default (127.0.0.1:7600 is not served here, so never exit 2).
-    let mut cmd = tickbrew(None, None, &["read", "accounts"]);
+    let mut cmd = tickbrew(None, None, &["read", "users:/me"]);
     cmd.env("TICKBREW_SERVER", "");
     assert_ne!(code(&run(&mut cmd)), 2);
 }
@@ -847,7 +856,7 @@ fn an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable() 
     for command in ["read", "watch", "exec"] {
         let addr = closed_port();
         let server = format!("http://{addr}");
-        let mut args = vec![command, "--server", &server, "accounts/SIM-001"];
+        let mut args = vec![command, "--server", &server, "adapter/sim/TickBrew/sim/SIM-001"];
         if command == "exec" {
             args.push("{}");
         }
@@ -861,7 +870,7 @@ fn an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable() 
             command,
             "--token-file",
             file.to_str().unwrap(),
-            "accounts/SIM-001",
+            "adapter/sim/TickBrew/sim/SIM-001",
         ];
         if command == "exec" {
             args.push("{}");
@@ -943,7 +952,7 @@ fn an_empty_token_file_means_no_token() {
     let out = run(&mut tickbrew(
         Some(addr),
         Some("env-token"),
-        &["read", "--token-file", empty.to_str().unwrap(), "accounts"],
+        &["read", "--token-file", empty.to_str().unwrap(), "users:/me"],
     ));
     assert_eq!(code(&out), 3, "{out:?}");
     let head = head.recv().unwrap().to_lowercase();
@@ -961,7 +970,7 @@ fn a_non_utf8_token_file_path_is_accepted() {
         "401 Unauthorized",
         r#"{"error":{"code":"unauthorized","message":"x"}}"#,
     ));
-    let mut cmd = tickbrew(Some(addr), None, &["read", "accounts"]);
+    let mut cmd = tickbrew(Some(addr), None, &["read", "users:/me"]);
     cmd.arg("--token-file").arg(&odd);
     let out = run(&mut cmd);
     assert_eq!(code(&out), 3, "{out:?}");
@@ -977,7 +986,7 @@ fn a_non_utf8_token_file_path_is_accepted() {
 fn a_missing_option_value_and_an_invalid_one_have_distinct_messages() {
     let cases: Vec<(Vec<&str>, &str)> = vec![
         (
-            vec!["read", "accounts", "--server"],
+            vec!["read", "users:/me", "--server"],
             "--server needs a value",
         ),
         (
@@ -989,7 +998,7 @@ fn a_missing_option_value_and_an_invalid_one_have_distinct_messages() {
             "invalid --timeout",
         ),
         (
-            vec!["read", "--server", "nonsense", "accounts"],
+            vec!["read", "--server", "nonsense", "users:/me"],
             "invalid server URL",
         ),
     ];
@@ -999,7 +1008,7 @@ fn a_missing_option_value_and_an_invalid_one_have_distinct_messages() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(expect), "{args:?}: {err}");
     }
-    let mut cmd = tickbrew(None, None, &["read", "accounts", "--server"]);
+    let mut cmd = tickbrew(None, None, &["read", "users:/me", "--server"]);
     cmd.arg(OsString::from_vec(b"http://\xff".to_vec()));
     let out = run(&mut cmd);
     assert_eq!(code(&out), 2);
@@ -1040,7 +1049,7 @@ fn only_a_contract_engine_unavailable_503_is_exit_4() {
     let out = run(&mut tickbrew(
         Some(addr),
         Some(ALICE),
-        &["read", "accounts"],
+        &["read", "users:/me"],
     ));
     assert_eq!(code(&out), 1, "{out:?}");
     assert!(out.stdout.is_empty());
@@ -1053,7 +1062,7 @@ fn a_watch_handshake_failure_after_connecting_is_exit_1_and_the_subprotocol_is_c
     let out = run(&mut tickbrew(
         Some(addr),
         Some(ALICE),
-        &["watch", "accounts"],
+        &["watch", "users:/me"],
     ));
     assert_eq!(code(&out), 1, "{out:?}");
     assert!(out.stdout.is_empty());
@@ -1065,7 +1074,7 @@ fn a_watch_handshake_failure_after_connecting_is_exit_1_and_the_subprotocol_is_c
     let out = run(&mut tickbrew(
         Some(addr),
         Some(ALICE),
-        &["watch", "accounts"],
+        &["watch", "users:/me"],
     ));
     assert_eq!(code(&out), 1, "{out:?}");
 
@@ -1094,7 +1103,7 @@ fn a_watch_handshake_failure_after_connecting_is_exit_1_and_the_subprotocol_is_c
     let out = run(&mut tickbrew(
         Some(addr),
         Some(ALICE),
-        &["watch", "accounts"],
+        &["watch", "users:/me"],
     ));
     assert_eq!(code(&out), 1, "{out:?}");
     assert!(out.stdout.is_empty(), "{out:?}");
@@ -1103,7 +1112,7 @@ fn a_watch_handshake_failure_after_connecting_is_exit_1_and_the_subprotocol_is_c
     let out = run(&mut tickbrew(
         Some(closed_port()),
         Some(ALICE),
-        &["watch", "accounts"],
+        &["watch", "users:/me"],
     ));
     assert_eq!(code(&out), 4, "{out:?}");
 }
@@ -1137,7 +1146,7 @@ fn a_denied_order_is_printed_with_its_reason_and_exits_6() {
         &[
             "exec",
             ORDERS,
-            &json!({"op":"submit","symbol":"SYN","side":"buy","order_type":"limit",
+            &json!({"op":"submit","instrument":"cfd/SYN","side":"buy","order_type":"limit",
                     "quantity":"100000000","price":"99.75"})
             .to_string(),
         ],
@@ -1182,8 +1191,8 @@ fn cli_read_exec_watch_same_exit_for_unknown_and_foreign_account() {
     let addr = Some(server.addr);
     let submit = submit_json("100.25");
     let outcome = |id: &str, kind: usize| {
-        let target = format!("accounts/{id}");
-        let orders = format!("accounts/{id}/orders");
+        let target = format!("adapter/sim/TickBrew/sim/{id}");
+        let orders = format!("adapter/sim/TickBrew/sim/{id}/orders");
         let args: Vec<&str> = match kind {
             0 => vec!["read", &target],
             1 => vec!["exec", &orders, &submit],
@@ -1338,7 +1347,7 @@ fn a_modify_rejected_by_nautilustrader_exits_6_with_its_reason() {
     let server = Server::real(None);
     let addr = Some(server.addr);
     let stop =
-        json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy","order_type":"stop",
+        json!({"op":"submit","command_id":ID_A,"instrument":"cfd/SYN","side":"buy","order_type":"stop",
                       "quantity":"1","trigger_price":"101.00"})
         .to_string();
     let out = run(&mut tickbrew(addr, Some(ALICE), &["exec", ORDERS, &stop]));
@@ -1470,10 +1479,10 @@ fn exec_help_documents_cancel_and_modify() {
 
 // ---- positions (gateway-v1 T4: S8, S9) ----
 
-const POSITIONS: &str = "accounts/SIM-001/positions";
+const POSITIONS: &str = "adapter/sim/TickBrew/sim/SIM-001/positions";
 
 fn market_json(side: &str, quantity: &str) -> String {
-    json!({"op":"submit","symbol":"SYN","side":side,"order_type":"market","quantity":quantity})
+    json!({"op":"submit","instrument":"cfd/SYN","side":side,"order_type":"market","quantity":quantity})
         .to_string()
 }
 
@@ -1505,7 +1514,7 @@ fn read_and_watch_work_on_the_positions_path() {
     let position = &update["position"];
     assert_eq!(
         (
-            position["account"].clone(),
+            position["path"].clone(),
             position["symbol"].clone(),
             position["state"].clone(),
             position["side"].clone(),
@@ -1513,7 +1522,7 @@ fn read_and_watch_work_on_the_positions_path() {
             position["avg_px_open"].clone(),
         ),
         (
-            json!("SIM-001"),
+            json!("adapter:/sim/TickBrew/sim/SIM-001"),
             json!("SYN"),
             json!("open"),
             json!("long"),
@@ -1527,7 +1536,7 @@ fn read_and_watch_work_on_the_positions_path() {
     let slash = run(&mut tickbrew(
         addr,
         Some(ALICE),
-        &["read", "/accounts/SIM-001/positions"],
+        &["read", "/adapter/sim/TickBrew/sim/SIM-001/positions"],
     ));
     assert_eq!((code(&plain), code(&slash)), (0, 0));
     assert_eq!(plain.stdout, slash.stdout);
@@ -1549,17 +1558,20 @@ fn read_and_watch_help_list_the_resources_including_positions() {
         assert_eq!(code(&out), 0);
         let text = String::from_utf8_lossy(&out.stdout);
         for path in [
-            "accounts",
-            "accounts/<id>/orders",
-            "accounts/<id>/positions",
-            "market/<symbol>/quotes",
+            "adapter:/",
+            "adapter:/<account>/orders",
+            "adapter:/<account>/positions",
+            "adapter:/<account>/balance",
+            "adapter:/<account>/instruments/<kind>/<symbol>/quotes",
+            "search:?q=",
+            "users:/me",
         ] {
             assert!(text.contains(path), "{command} help lacks {path}: {text}");
         }
         // Accounts answer 404 on watch: the help says they are read only.
         for line in text.lines().filter(|l| {
             let t = l.trim_start();
-            t.starts_with("accounts ") || t.starts_with("accounts/<id> ")
+            t.starts_with("adapter:/ ") || t.starts_with("adapter:/<account> ")
         }) {
             assert!(line.contains("(read only)"), "{command} help: {line}");
         }
@@ -1570,7 +1582,7 @@ fn read_and_watch_help_list_the_resources_including_positions() {
 
 /// A stop whose trigger (100.25) is in the market at the script's constant 100.00 bid / 100.25 ask.
 fn in_market_stop_json(id: &str, choice: Option<&str>) -> String {
-    let mut body = json!({"op":"submit","command_id":id,"symbol":"SYN","side":"buy","order_type":"stop",
+    let mut body = json!({"op":"submit","command_id":id,"instrument":"cfd/SYN","side":"buy","order_type":"stop",
                           "quantity":"2","trigger_price":"100.25"});
     if let Some(choice) = choice {
         body["stop_in_market"] = choice.into();
@@ -1643,7 +1655,7 @@ fn a_converted_modify_prints_the_command_and_the_market_order_for_both_routes() 
     // Cancel first: an entry stop (flat) moved into the market.
     exec(
         ORDERS,
-        json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy","order_type":"stop",
+        json!({"op":"submit","command_id":ID_A,"instrument":"cfd/SYN","side":"buy","order_type":"stop",
                "quantity":"2","trigger_price":"101.00"})
         .to_string(),
     );
@@ -1669,7 +1681,7 @@ fn a_converted_modify_prints_the_command_and_the_market_order_for_both_routes() 
     // Together: the position is long 2 now (the buy above filled); a sell stop of 2 moved into the market.
     exec(
         ORDERS,
-        json!({"op":"submit","command_id":ID_C,"symbol":"SYN","side":"sell","order_type":"stop",
+        json!({"op":"submit","command_id":ID_C,"instrument":"cfd/SYN","side":"sell","order_type":"stop",
                "quantity":"2","trigger_price":"99.00"})
         .to_string(),
     );
@@ -1692,7 +1704,7 @@ fn a_converted_modify_prints_the_command_and_the_market_order_for_both_routes() 
     // With `reject` the same modify exits 6 as today, with the command rejected and no market order.
     exec(
         ORDERS,
-        json!({"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e","symbol":"SYN","side":"buy",
+        json!({"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e","instrument":"cfd/SYN","side":"buy",
                "order_type":"stop","quantity":"1","trigger_price":"102.00"})
         .to_string(),
     );

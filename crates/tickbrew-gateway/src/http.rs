@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, State,
+        DefaultBodyLimit, State,
         ws::rejection::WebSocketUpgradeRejection,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
@@ -92,15 +92,15 @@ impl Gateway {
         Ok(Caller { user: user.clone() })
     }
 
-    /// The module behind `path` (without leading slash) and the remainder after its prefix.
-    fn route(&self, path: &str) -> Result<(Arc<dyn Module>, String, String), ApiError> {
-        if path
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-        {
-            return Err(ApiError::not_found("no such path"));
-        }
-        let full = format!("/{path}");
+    /// The module behind the request path and the remainder after its prefix, with the canonical name of the
+    /// object (`/<scheme>/<segment>/...`, every segment percent-encoded canonically). The path is read as it
+    /// was sent, so an encoded `/` (`%2F`) stays inside its segment (`docs/namespace-v2.md` § Syntax).
+    fn route(&self, uri: &Uri) -> Result<(Arc<dyn Module>, String, String), ApiError> {
+        let raw = uri
+            .path()
+            .strip_prefix("/v1/ns/")
+            .ok_or_else(|| ApiError::not_found("no such path"))?;
+        let full = format!("/{}", crate::names::canonical_segments(raw)?.join("/"));
         let module = self
             .modules
             .iter()
@@ -122,7 +122,6 @@ async fn whoami(
 
 async fn ns_get(
     State(gw): State<Arc<Gateway>>,
-    Path(path): Path<String>,
     headers: HeaderMap,
     uri: Uri,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -130,14 +129,19 @@ async fn ns_get(
     // A plain GET is a `read`; only a well-formed upgrade request is a `watch`.
     let ws = ws.ok();
     let caller = gw.authenticate(&headers, &uri, ws.is_some())?;
-    let (module, sub, full) = gw.route(&path)?;
+    let (module, sub, full) = gw.route(&uri)?;
     let op = if ws.is_some() { Op::Watch } else { Op::Read };
     let need = module.requirement(&sub, op, None)?;
     // Subscribe before deciding, so a revocation between the decision and the watch cannot be missed.
     let revocations = gw.access.subscribe_revocations();
     gw.access.authorize(&caller.user, &full, need)?;
     match ws {
-        None => Ok(Json(module.read(&caller, &sub).await?).into_response()),
+        None => Ok(Json(
+            module
+                .read(&caller, &sub, uri.query().unwrap_or_default())
+                .await?,
+        )
+        .into_response()),
         Some(ws) => {
             let source = module.watch(&caller, &sub).await?;
             // Decide again after the snapshot was taken: a grant revoked meanwhile must not get it.
@@ -160,13 +164,12 @@ async fn ns_get(
 
 async fn ns_post(
     State(gw): State<Arc<Gateway>>,
-    Path(path): Path<String>,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let caller = gw.authenticate(&headers, &uri, false)?;
-    let (module, sub, full) = gw.route(&path)?;
+    let (module, sub, full) = gw.route(&uri)?;
     // A module may demand a right before the body is looked at, so a malformed body cannot tell an unknown id
     // from another user's resource.
     if let Some(pre) = module.exec_precheck(&sub) {

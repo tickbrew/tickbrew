@@ -194,9 +194,10 @@ fn unknown_line(path: &str, command_id: Option<&str>) -> i32 {
 /// `conversion` follows the refusal within a few milliseconds, but the Gateway publishes the two separately.
 const CONVERSION_GRACE: Duration = Duration::from_secs(1);
 
-/// The path of the order `command_id` of the same account as `path` (`accounts/<id>/orders[/<order>]`).
+/// The path of the order `command_id` of the same account as `path`
+/// (`adapter/<adapter>/<broker>/<environment>/<number>/orders[/<order>]`: six segments).
 fn order_path(path: &str, command_id: &str) -> String {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').take(3).collect();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').take(6).collect();
     format!("{}/{command_id}", segments.join("/"))
 }
 

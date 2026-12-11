@@ -64,8 +64,8 @@ pub fn covers(prefix: &str, path: &str) -> bool {
 }
 
 pub struct AccessControl {
-    /// Resource path -> owner.
-    owners: HashMap<String, String>,
+    /// Resource path -> owner. Accounts are announced by the engine, so owners are registered while running.
+    owners: RwLock<HashMap<String, String>>,
     /// (path, grantee) -> rights.
     grants: RwLock<BTreeMap<(String, String), BTreeSet<Right>>>,
     revocations: broadcast::Sender<Revocation>,
@@ -74,7 +74,7 @@ pub struct AccessControl {
 impl AccessControl {
     pub fn new(owners: HashMap<String, String>) -> Self {
         Self {
-            owners,
+            owners: RwLock::new(owners),
             grants: RwLock::new(BTreeMap::new()),
             revocations: broadcast::channel(64).0,
         }
@@ -84,19 +84,37 @@ impl AccessControl {
         self.revocations.subscribe()
     }
 
-    /// The owner of the longest owned prefix of `path`.
-    pub fn owner_of(&self, path: &str) -> Option<&str> {
+    /// Registers `owner` as the owner of `path` (an account announced by the engine).
+    pub fn set_owner(&self, path: &str, owner: &str) {
         self.owners
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_owned(), owner.to_owned());
+    }
+
+    /// Forgets the owner of `path` (an account whose name changed). Grants on the path stay where they are.
+    pub fn clear_owner(&self, path: &str) {
+        self.owners
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+    }
+
+    /// The owner of the longest owned prefix of `path`.
+    pub fn owner_of(&self, path: &str) -> Option<String> {
+        self.owners
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(p, _)| covers(p, path))
             .max_by_key(|(p, _)| p.len())
-            .map(|(_, o)| o.as_str())
+            .map(|(_, o)| o.clone())
     }
 
     /// Rights `user` holds on `path`: everything for the owner, otherwise the union of grants on the path and
     /// its ancestors.
     pub fn rights_of(&self, user: &str, path: &str) -> BTreeSet<Right> {
-        if self.owner_of(path) == Some(user) {
+        if self.owner_of(path).as_deref() == Some(user) {
             return [Right::Read, Right::Execute].into();
         }
         let grants = self.grants.read().unwrap_or_else(|e| e.into_inner());
@@ -111,7 +129,7 @@ impl AccessControl {
     pub fn authorize(&self, user: &str, path: &str, need: Requirement) -> Result<(), ApiError> {
         let allowed = match need {
             Requirement::Public => true,
-            Requirement::Owner => self.owner_of(path) == Some(user),
+            Requirement::Owner => self.owner_of(path).as_deref() == Some(user),
             Requirement::Right(right) => self.rights_of(user, path).contains(&right),
         };
         if allowed {
@@ -164,7 +182,7 @@ mod tests {
     use super::*;
 
     fn acl() -> AccessControl {
-        AccessControl::new([("/accounts/SIM-001".to_owned(), "alice".to_owned())].into())
+        AccessControl::new([("/adapter/sim/TickBrew/sim/SIM-001".to_owned(), "alice".to_owned())].into())
     }
 
     #[test]
@@ -174,14 +192,14 @@ mod tests {
             assert!(
                 a.authorize(
                     "alice",
-                    "/accounts/SIM-001/orders",
+                    "/adapter/sim/TickBrew/sim/SIM-001/orders",
                     Requirement::Right(need)
                 )
                 .is_ok()
             );
         }
         assert!(
-            a.authorize("alice", "/accounts/SIM-001", Requirement::Owner)
+            a.authorize("alice", "/adapter/sim/TickBrew/sim/SIM-001", Requirement::Owner)
                 .is_ok()
         );
     }
@@ -189,12 +207,12 @@ mod tests {
     #[test]
     fn grantee_reads_but_cannot_execute_or_regrant() {
         let a = acl();
-        let p = "/accounts/SIM-001/orders";
+        let p = "/adapter/sim/TickBrew/sim/SIM-001/orders";
         assert!(
             a.authorize("bob", p, Requirement::Right(Right::Read))
                 .is_err()
         );
-        a.grant("/accounts/SIM-001", "bob", &[Right::Read]);
+        a.grant("/adapter/sim/TickBrew/sim/SIM-001", "bob", &[Right::Read]);
         assert!(
             a.authorize("bob", p, Requirement::Right(Right::Read))
                 .is_ok()
@@ -204,11 +222,11 @@ mod tests {
                 .is_err()
         );
         assert!(
-            a.authorize("bob", "/accounts/SIM-001", Requirement::Owner)
+            a.authorize("bob", "/adapter/sim/TickBrew/sim/SIM-001", Requirement::Owner)
                 .is_err()
         );
         assert!(
-            a.authorize("bob", "/accounts/SIM-0010", Requirement::Right(Right::Read))
+            a.authorize("bob", "/adapter/sim/TickBrew/sim/SIM-0010", Requirement::Right(Right::Read))
                 .is_err()
         );
     }
@@ -217,17 +235,30 @@ mod tests {
     fn revoke_removes_the_grant_and_announces_it() {
         let a = acl();
         let mut rx = a.subscribe_revocations();
-        a.grant("/accounts/SIM-001", "bob", &[Right::Read]);
-        assert!(a.revoke("/accounts/SIM-001", "bob"));
+        a.grant("/adapter/sim/TickBrew/sim/SIM-001", "bob", &[Right::Read]);
+        assert!(a.revoke("/adapter/sim/TickBrew/sim/SIM-001", "bob"));
         assert_eq!(rx.try_recv().unwrap().user, "bob");
-        assert!(!a.revoke("/accounts/SIM-001", "bob"));
+        assert!(!a.revoke("/adapter/sim/TickBrew/sim/SIM-001", "bob"));
         assert!(
             a.authorize(
                 "bob",
-                "/accounts/SIM-001/orders",
+                "/adapter/sim/TickBrew/sim/SIM-001/orders",
                 Requirement::Right(Right::Read)
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn owners_can_be_registered_and_moved_while_running() {
+        let a = AccessControl::new(HashMap::new());
+        let (old, new) = ("/adapter/x/Old/demo/1", "/adapter/x/New/demo/1");
+        assert!(a.authorize("alice", old, Requirement::Owner).is_err(), "unannounced: nobody owns it");
+        a.set_owner(old, "alice");
+        assert!(a.authorize("alice", &format!("{old}/orders"), Requirement::Right(Right::Execute)).is_ok());
+        a.clear_owner(old);
+        a.set_owner(new, "alice");
+        assert!(a.authorize("alice", old, Requirement::Owner).is_err());
+        assert!(a.authorize("alice", new, Requirement::Owner).is_ok());
     }
 }

@@ -42,7 +42,40 @@ pub struct Shared {
     fault_fired: AtomicBool,
     exit: mpsc::UnboundedSender<i32>,
     client: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// The last account announcement and balance of every account, replayed to a connection that comes later.
+    /// Lock order: `client`, then `retained`.
+    retained: Mutex<Retained>,
     busy: AtomicBool,
+}
+
+/// What NautilusTrader and the adapters reported that a later connection must still learn: an account announced
+/// after `hello`, and the last balance of each account. Keyed by account id, in first-seen order.
+#[derive(Default)]
+struct Retained {
+    updates: Vec<(String, EngineMessage)>,
+    balances: Vec<(String, EngineMessage)>,
+}
+
+impl Retained {
+    fn keep(&mut self, msg: &EngineMessage) {
+        let (list, id) = match msg {
+            EngineMessage::AccountUpdate { account, .. } => {
+                (&mut self.updates, account.account.clone())
+            }
+            EngineMessage::AccountBalance { account, .. } => {
+                (&mut self.balances, account.clone())
+            }
+            _ => return,
+        };
+        match list.iter_mut().find(|(k, _)| *k == id) {
+            Some(entry) => entry.1 = msg.clone(),
+            None => list.push((id, msg.clone())),
+        }
+    }
+
+    fn replay(&self) -> impl Iterator<Item = &EngineMessage> {
+        self.updates.iter().chain(&self.balances).map(|(_, m)| m)
+    }
 }
 
 impl Shared {
@@ -72,13 +105,20 @@ impl Shared {
             fault_fired: AtomicBool::new(false),
             exit,
             client: Mutex::new(None),
+            retained: Mutex::default(),
             busy: AtomicBool::new(false),
         }))
     }
 
-    /// Forwards a node message (quote or order event) to the connected client, if any.
+    /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
+    /// balances are also kept for a connection that comes later.
     pub fn forward(&self, msg: &EngineMessage) {
-        if let Some(tx) = self.client.lock().unwrap().as_ref()
+        let client = self.client.lock().unwrap();
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep(msg);
+        if let Some(tx) = client.as_ref()
             && let Ok(line) = encode_engine(msg)
         {
             let _ = tx.send(line);
@@ -308,7 +348,17 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     if let Ok(line) = encode_engine(&hello(&shared.config)) {
         let _ = tx.send(line);
     }
-    *shared.client.lock().unwrap() = Some(tx.clone());
+    {
+        // Replay and registration happen under the lock `forward` takes, so no report is missed or doubled.
+        let mut client = shared.client.lock().unwrap();
+        let retained = shared.retained.lock().unwrap_or_else(|e| e.into_inner());
+        for msg in retained.replay() {
+            if let Ok(line) = encode_engine(msg) {
+                let _ = tx.send(line);
+            }
+        }
+        *client = Some(tx.clone());
+    }
 
     let send = |msg: &EngineMessage| {
         if let Ok(line) = encode_engine(msg) {

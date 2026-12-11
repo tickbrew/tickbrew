@@ -69,11 +69,11 @@ pub struct ExecReply {
 /// then are `read`, `watch` or `exec` called.
 #[async_trait]
 pub trait Module: Send + Sync {
-    /// Path prefix without a trailing slash, for example `/market`.
+    /// Path prefix without a trailing slash, for example `/adapter`.
     fn prefix(&self) -> &'static str;
 
-    /// What the caller must hold for `op` on `sub` (the path after the prefix, empty or starting with `/`).
-    /// `body` is the parsed `exec` body. Unknown paths are `not_found`.
+    /// What the caller must hold for `op` on `sub` (the canonical path after the prefix, empty or starting with
+    /// `/`, every segment percent-encoded). `body` is the parsed `exec` body. Unknown paths are `not_found`.
     fn requirement(&self, sub: &str, op: Op, body: Option<&Value>)
     -> Result<Requirement, ApiError>;
 
@@ -81,7 +81,8 @@ pub trait Module: Send + Sync {
     /// subtrees so a caller without it gets 403 regardless of the body and cannot tell unknown ids apart.
     fn exec_precheck(&self, sub: &str) -> Option<Requirement>;
 
-    async fn read(&self, caller: &Caller, sub: &str) -> Result<Value, ApiError>;
+    /// `query` is the raw query string of the request (without the `?`), empty when there is none.
+    async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError>;
 
     async fn watch(&self, caller: &Caller, sub: &str) -> Result<WatchSource, ApiError>;
 

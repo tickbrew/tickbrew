@@ -205,24 +205,49 @@ impl OrderType {
     }
 }
 
-/// Account description sent in `hello`.
+/// Account description sent in `hello` and in `account_update`.
+///
+/// `account` is the id the commands and events of the wire use. `adapter`, `broker`, `environment` and `number`
+/// are the name parts the account is published under (`docs/namespace-v2.md`): each one is the exact string the
+/// adapter delivers, and the Gateway invents none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
     pub account: String,
+    /// The adapter that serves the account (`sim`, `cTrader`).
+    pub adapter: String,
+    /// The broker as delivered (`TickBrew` for simulated accounts).
+    pub broker: String,
+    /// `demo`, `live` or `sim`.
+    pub environment: String,
+    /// The account number the broker shows (the configured id for simulated accounts).
+    pub number: String,
     /// `netting` or `hedging`.
     pub oms: String,
     pub currency: String,
 }
 
-/// Instrument description sent in `hello`.
+/// Instrument description sent in `hello` and in `account_update`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentInfo {
     pub symbol: String,
+    /// The NautilusTrader instrument kind in snake case (`cfd`, `currency_pair`, ...).
+    pub kind: String,
     pub tick_size: String,
     pub price_precision: u8,
     pub size_increment: String,
     pub size_precision: u8,
     pub quote_currency: String,
+    /// Units in one lot, when the venue reports it; omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_size: Option<String>,
+    /// The venue's description of the instrument; omitted when the adapter reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The broker's own classification (for example `asset_class`, `category`); only what the adapter reports.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, String>,
+    /// The ids (`AccountInfo::account`) of the accounts that trade the instrument.
+    pub accounts: Vec<String>,
 }
 
 /// Messages sent by the engine to the Gateway.
@@ -236,8 +261,26 @@ pub enum EngineMessage {
         accounts: Vec<AccountInfo>,
         instruments: Vec<InstrumentInfo>,
     },
+    /// An account announced after `hello` (or an announced one whose parts changed), with its instruments.
+    AccountUpdate {
+        account: AccountInfo,
+        instruments: Vec<InstrumentInfo>,
+    },
+    /// NautilusTrader's account state, translated: the account's total balance in its base currency. Sent when
+    /// NautilusTrader reports it and again on every change; absent until it does.
+    AccountBalance {
+        /// The account id of the wire.
+        account: String,
+        currency: String,
+        balance: String,
+        ts_event: u64,
+    },
     Quote {
         symbol: String,
+        /// The account whose connection delivered the quote; absent for a source shared by every account that
+        /// trades the symbol (the simulated series).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         bid: String,
         ask: String,
         bid_size: String,
@@ -776,6 +819,112 @@ mod tests {
         }
     }
 
+    fn account_info(id: &str, oms: &str) -> AccountInfo {
+        AccountInfo {
+            account: id.into(),
+            adapter: "sim".into(),
+            broker: "TickBrew".into(),
+            environment: "sim".into(),
+            number: id.into(),
+            oms: oms.into(),
+            currency: "USD".into(),
+        }
+    }
+
+    fn instrument_info(symbol: &str) -> InstrumentInfo {
+        InstrumentInfo {
+            symbol: symbol.into(),
+            kind: "cfd".into(),
+            tick_size: "0.25".into(),
+            price_precision: 2,
+            size_increment: "1".into(),
+            size_precision: 0,
+            quote_currency: "USD".into(),
+            lot_size: None,
+            description: None,
+            attributes: Default::default(),
+            accounts: vec!["SIM-001".into(), "SIM-002".into()],
+        }
+    }
+
+    #[test]
+    fn name_parts_wire_shapes_match_the_contract() {
+        // hello: every account carries its name parts; an instrument carries its kind and the accounts that trade it.
+        let hello = EngineMessage::Hello {
+            engine: "tickbrew-engine".into(),
+            version: "0.2.0".into(),
+            nautilus: "0.69.0".into(),
+            accounts: vec![account_info("SIM-001", "netting")],
+            instruments: vec![instrument_info("SYN")],
+        };
+        let value: Value = serde_json::from_str(&encode_engine(&hello).unwrap()).unwrap();
+        assert_eq!(
+            value["accounts"][0],
+            serde_json::json!({"account":"SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim",
+                "number":"SIM-001","oms":"netting","currency":"USD"})
+        );
+        assert_eq!(
+            value["instruments"][0],
+            serde_json::json!({"symbol":"SYN","kind":"cfd","tick_size":"0.25","price_precision":2,
+                "size_increment":"1","size_precision":0,"quote_currency":"USD","accounts":["SIM-001","SIM-002"]}),
+            "description and attributes are omitted when the adapter reports none"
+        );
+        // account_update: one account and the instruments it trades.
+        let update = EngineMessage::AccountUpdate {
+            account: AccountInfo {
+                adapter: "cTrader".into(),
+                broker: "Fusion Markets".into(),
+                environment: "demo".into(),
+                number: "10161651".into(),
+                ..account_info("CT-1", "hedging")
+            },
+            instruments: vec![InstrumentInfo {
+                symbol: "EURUSD".into(),
+                description: Some("Euro vs US Dollar".into()),
+                attributes: [
+                    ("asset_class".to_owned(), "Forex".to_owned()),
+                    ("category".to_owned(), "Majors".to_owned()),
+                ]
+                .into(),
+                accounts: vec!["CT-1".into()],
+                ..instrument_info("EURUSD")
+            }],
+        };
+        let line = encode_engine(&update).unwrap();
+        assert!(line.starts_with(r#"{"v":1,"type":"account_update","account":{"account":"CT-1""#));
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["account"]["broker"], "Fusion Markets");
+        assert_eq!(value["instruments"][0]["description"], "Euro vs US Dollar");
+        assert_eq!(
+            value["instruments"][0]["attributes"],
+            serde_json::json!({"asset_class":"Forex","category":"Majors"})
+        );
+        assert_eq!(decode_engine(&line).unwrap(), update);
+        // account_balance: NautilusTrader's total in the base currency, a decimal string.
+        let balance = EngineMessage::AccountBalance {
+            account: "SIM-001".into(),
+            currency: "USD".into(),
+            balance: "1000000.00".into(),
+            ts_event: 5,
+        };
+        assert_eq!(
+            encode_engine(&balance).unwrap(),
+            r#"{"v":1,"type":"account_balance","account":"SIM-001","currency":"USD","balance":"1000000.00","ts_event":5}"#
+        );
+        // quote: the account is omitted for the shared simulated series.
+        let quote = |account: Option<&str>| EngineMessage::Quote {
+            account: account.map(str::to_owned),
+            symbol: "SYN".into(),
+            bid: "1".into(),
+            ask: "2".into(),
+            bid_size: "1".into(),
+            ask_size: "1".into(),
+            ts_event: 1,
+        };
+        assert!(!encode_engine(&quote(None)).unwrap().contains("account"));
+        assert!(encode_engine(&quote(Some("CT-1"))).unwrap().contains(r#""account":"CT-1""#));
+    }
+
     #[test]
     fn engine_round_trip_for_every_message() {
         let msgs = vec![
@@ -784,27 +933,36 @@ mod tests {
                 version: "0.1.0".into(),
                 nautilus: "0.69.0".into(),
                 accounts: vec![
-                    AccountInfo {
-                        account: "SIM-001".into(),
-                        oms: "netting".into(),
-                        currency: "USD".into(),
-                    },
-                    AccountInfo {
-                        account: "SIM-002".into(),
-                        oms: "hedging".into(),
-                        currency: "USD".into(),
-                    },
+                    account_info("SIM-001", "netting"),
+                    account_info("SIM-002", "hedging"),
                 ],
+                instruments: vec![instrument_info("SYN")],
+            },
+            EngineMessage::AccountUpdate {
+                account: account_info("CT-1", "hedging"),
                 instruments: vec![InstrumentInfo {
-                    symbol: "SYN".into(),
-                    tick_size: "0.25".into(),
-                    price_precision: 2,
-                    size_increment: "1".into(),
-                    size_precision: 0,
-                    quote_currency: "USD".into(),
+                    description: Some("Euro vs US Dollar".into()),
+                    attributes: [("asset_class".to_owned(), "Forex".to_owned())].into(),
+                    ..instrument_info("EURUSD")
                 }],
             },
+            EngineMessage::AccountBalance {
+                account: "SIM-001".into(),
+                currency: "USD".into(),
+                balance: "1000000.00".into(),
+                ts_event: 1_765_000_000_000_000_000,
+            },
             EngineMessage::Quote {
+                account: Some("CT-1".into()),
+                symbol: "EURUSD".into(),
+                bid: "1.08000".into(),
+                ask: "1.08010".into(),
+                bid_size: "1000000".into(),
+                ask_size: "1000000".into(),
+                ts_event: 1_765_000_000_000_000_000,
+            },
+            EngineMessage::Quote {
+                account: None,
                 symbol: "SYN".into(),
                 bid: "100.00".into(),
                 ask: "100.25".into(),

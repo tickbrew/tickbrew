@@ -244,6 +244,9 @@ mod tests {
             quote_currency: "USD".into(),
             start_price: start.into(),
             top_size: top.into(),
+            description: None,
+            asset_class: None,
+            category: None,
         }
     }
 

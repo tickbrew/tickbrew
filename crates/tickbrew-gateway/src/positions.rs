@@ -22,6 +22,8 @@ pub enum PositionState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Position {
     pub position_id: String,
+    /// The canonical name of the position's account (`adapter:/...`); the key the book files positions under.
+    #[serde(rename = "path")]
     pub account: String,
     pub symbol: String,
     pub state: PositionState,
