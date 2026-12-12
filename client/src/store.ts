@@ -14,9 +14,9 @@ export class OrderStore {
   get(commandId: string): OrderView | undefined { return this.views.get(commandId.toLowerCase()); }
   clear(): void { this.views.clear(); this.emit(); }
 
-  addSending(v: { commandId: string; account: string; side: 'buy' | 'sell'; price: string; nowMs: number }): void {
+  addSending(v: { commandId: string; account: string; symbol?: string; side: 'buy' | 'sell'; price: string; nowMs: number }): void {
     this.views.set(v.commandId.toLowerCase(), {
-      command_id: v.commandId, account: v.account, side: v.side, price: v.price, quantity: '1', local: 'sending', localTs: v.nowMs,
+      command_id: v.commandId, account: v.account, ...(v.symbol !== undefined ? { symbol: v.symbol } : {}), side: v.side, price: v.price, quantity: '1', local: 'sending', localTs: v.nowMs,
     });
     this.emit();
   }

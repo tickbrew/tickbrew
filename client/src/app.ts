@@ -12,6 +12,10 @@ import { OrderStore } from './store.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 
+/** The most results the Gateway returns for one search, and how many of this account's the dropdown lists. */
+const SEARCH_LIMIT = 200;
+const SHOWN_RESULTS = 20;
+
 export class App {
   private store = new OrderStore();
   private agg = new CandleAggregator();
@@ -26,6 +30,8 @@ export class App {
   private instGen = 0;
   private searchSeq = 0;
   private searchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The typed text has not been answered yet: the list shown (if any) is for older text. */
+  private searchPending = false;
   private firstQuote = true;
   private menu: MenuSession | null = null;
 
@@ -50,15 +56,17 @@ export class App {
     $('server-url').addEventListener('change', () => void this.connect());
     $('account').addEventListener('change', () => {
       this.account = ($('account') as HTMLSelectElement).value;
+      this.resetSearch();
       this.watchOrders();
       void this.useDefaultInstrument(this.gen);
     });
     $('symbol').addEventListener('input', () => {
       if (this.searchTimer) clearTimeout(this.searchTimer);
+      this.searchPending = true; // what is listed answers older text
       this.searchTimer = setTimeout(() => void this.runSearch(), 150);
     });
     $('symbol').addEventListener('keydown', (e) => {
-      if ((e as KeyboardEvent).key !== 'Enter') return;
+      if ((e as KeyboardEvent).key !== 'Enter' || this.searchPending) return;
       const first = $('symbol-results').querySelector('li[data-path]') as HTMLElement | null;
       if (first?.dataset['path']) void this.chooseInstrument(first.dataset['path'], this.gen);
     });
@@ -76,7 +84,7 @@ export class App {
     const gen = ++this.gen;
     this.closeMenu();
     this.stopInstrument();
-    this.hideResults();
+    this.resetSearch();
     this.closeOrders?.(); this.closeOrders = null;
     this.banner(null);
     this.store.clear();
@@ -100,6 +108,13 @@ export class App {
       return;
     }
     if (gen !== this.gen) return; // a newer connect() owns the UI
+    this.fillAccounts(accounts);
+    this.account = ($('account') as HTMLSelectElement).value;
+    this.setConn('connected');
+    if (this.account) { this.watchOrders(); void this.useDefaultInstrument(gen); }
+  }
+
+  private fillAccounts(accounts: SearchResult[]): void {
     const sel = $('account') as HTMLSelectElement;
     sel.innerHTML = '';
     for (const a of accounts) {
@@ -108,9 +123,40 @@ export class App {
       o.textContent = accountLabel(a.path);
       sel.appendChild(o);
     }
+  }
+
+  /**
+   * The selected account was renamed (`closed/renamed`, 4410): the old name is gone and its records are not carried over.
+   * Follow it: select the account under its new name and open its watches again. Both watches report the rename; the
+   * first one moves `this.account`, which makes the other one stale.
+   */
+  private async followRename(old: string, newPath: string | undefined): Promise<void> {
+    if (this.account !== old) return;
+    const gen = this.gen;
+    const pending = newPath ?? '';
+    this.account = pending;
+    this.stopInstrument();
+    this.closeOrders?.(); this.closeOrders = null;
+    this.store.clear();
+    this.resetSearch();
+    let accounts: SearchResult[];
+    try {
+      accounts = await api.searchAccounts(this.cfg());
+    } catch (e) {
+      if (gen !== this.gen || this.account !== pending) return;
+      this.setConn('offline');
+      this.banner(`Cannot reach the server: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    if (gen !== this.gen || this.account !== pending) return; // the user moved on meanwhile
+    this.fillAccounts(accounts);
+    const sel = $('account') as HTMLSelectElement;
+    if (newPath !== undefined && accounts.some((a) => a.path === newPath)) sel.value = newPath;
     this.account = sel.value;
-    this.setConn('connected');
-    if (this.account) { this.watchOrders(); void this.useDefaultInstrument(gen); }
+    if (!this.account) { this.banner(`Account ${accountLabel(old)} was renamed; no account is available.`); return; }
+    this.watchOrders();
+    void this.useDefaultInstrument(gen);
+    this.banner(`Account ${accountLabel(old)} was renamed; now showing ${accountLabel(this.account)}.`);
   }
 
   // ---- instruments ----
@@ -124,10 +170,12 @@ export class App {
     this.instGen++;
     this.closeQuotes?.(); this.closeQuotes = null;
     this.instrument = null;
+    if ($('conn').textContent === 'quotes disconnected') this.setConn('connected'); // that was the dropped watch's state
     this.showQuote(null, '');
     if (!this.firstQuote) this.chart.setCandles([]); // the previous instrument's prices mean nothing for the next
     this.agg = new CandleAggregator();
     this.firstQuote = true;
+    this.render(); // no instrument: no order lines or fill markers on the chart
   }
 
   private showQuote(q: Quote | null, symbol: string): void {
@@ -139,21 +187,21 @@ export class App {
     $('quote-ask-size').textContent = r.askSize;
   }
 
-  /** The account's first instrument as the Gateway lists it (no list of our own). */
+  /** The account's first instrument as it announces them (`<account>/instruments`; a search could be filled by other accounts'). */
   private async useDefaultInstrument(gen: number): Promise<void> {
     const account = this.account;
     this.stopInstrument();
     if (!account) return;
     const inst = this.instGen;
-    let results: SearchResult[];
+    let list: api.InstrumentEntry[];
     try {
-      results = await api.searchInstruments(this.cfg(), { q: '', ...this.accountFilter(), limit: 50 });
+      list = await api.listInstruments(this.cfg(), account);
     } catch (e) {
       if (gen === this.gen && account === this.account && inst === this.instGen) this.banner(`Cannot list instruments: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
     if (gen !== this.gen || account !== this.account || inst !== this.instGen) return;
-    const first = results.find((r) => instrumentRef(r.path, account) !== null);
+    const first = list.find((r) => instrumentRef(r.path, account) !== null);
     if (first) await this.chooseInstrument(first.path, gen);
   }
 
@@ -170,6 +218,7 @@ export class App {
     const symbol = decodeSegment(ref.slice(ref.indexOf('/') + 1));
     const live = (): boolean => gen === this.gen && account === this.account && inst === this.instGen;
     this.instrument = { path, ref, symbol, tick: null };
+    this.render(); // the chart now shows this instrument's orders only
     this.showQuote(null, symbol);
     const entry = await api.readInstrument(cfg, path).catch(() => null);
     if (!live()) return;
@@ -181,7 +230,8 @@ export class App {
       onMessage: (m) => { if (live() && m.type === 'quote') this.onQuote(m, symbol); },
       onClosed: (info) => {
         if (!live()) return;
-        if (info.revoked) this.banner(`Access to ${account} was revoked.`);
+        if (info.renamed) void this.followRename(account, info.renamed.path);
+        else if (info.revoked) this.banner(`Access to ${account} was revoked.`);
         else this.setConn('quotes disconnected');
       },
     });
@@ -194,7 +244,14 @@ export class App {
     if (this.firstQuote) { this.firstQuote = false; this.chart.setCandles(this.agg.candles); } else this.chart.updateQuote(c);
   }
 
+  /** Forget the typed text and everything listed for it (another account or connection). */
+  private resetSearch(): void {
+    ($('symbol') as HTMLInputElement).value = '';
+    this.hideResults();
+  }
+
   private hideResults(): void {
+    this.searchPending = false;
     this.searchSeq++; // an answer still in flight is dropped
     if (this.searchTimer) { clearTimeout(this.searchTimer); this.searchTimer = null; }
     const ul = $('symbol-results');
@@ -204,21 +261,25 @@ export class App {
 
   private async runSearch(): Promise<void> {
     const text = ($('symbol') as HTMLInputElement).value.trim();
-    if (text === '') { this.hideResults(); return; }
-    const seq = ++this.searchSeq;
     const account = this.account;
-    let results: SearchResult[];
+    if (text === '' || !account) { this.hideResults(); return; }
+    const seq = ++this.searchSeq;
+    const gen = this.gen;
+    const still = (): boolean => seq === this.searchSeq && account === this.account && gen === this.gen;
+    let page: api.SearchPage;
     try {
-      results = await api.searchInstruments(this.cfg(), { q: text, ...this.accountFilter(), limit: 20 });
+      // The Gateway filters by adapter and environment only, not by account: ask for the most it gives, then keep this account's.
+      page = await api.searchInstruments(this.cfg(), { q: text, ...this.accountFilter(), limit: SEARCH_LIMIT });
     } catch (e) {
-      if (seq === this.searchSeq) this.showResults([], `Search failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (still()) this.showResults([], `Search failed: ${e instanceof Error ? e.message : String(e)}`, false);
       return;
     }
-    if (seq !== this.searchSeq || account !== this.account) return;
-    this.showResults(account ? results.filter((r) => instrumentRef(r.path, account) !== null) : results, null);
+    if (!still()) return;
+    this.searchPending = false;
+    this.showResults(page.results.filter((r) => instrumentRef(r.path, account) !== null).slice(0, SHOWN_RESULTS), null, page.truncated);
   }
 
-  private showResults(results: SearchResult[], error: string | null): void {
+  private showResults(results: SearchResult[], error: string | null, truncated: boolean): void {
     const ul = $('symbol-results');
     ul.innerHTML = '';
     for (const r of results) {
@@ -237,11 +298,13 @@ export class App {
       li.addEventListener('click', () => void this.chooseInstrument(r.path, this.gen));
       ul.appendChild(li);
     }
-    if (results.length === 0) {
+    if (results.length === 0 || truncated) {
       const li = document.createElement('li');
       li.className = 'none';
-      li.setAttribute('data-testid', 'symbol-none');
-      li.textContent = error ?? 'No instruments found';
+      li.setAttribute('data-testid', results.length === 0 ? 'symbol-none' : 'symbol-more');
+      li.textContent = error
+        ?? (results.length === 0 ? (truncated ? `No matches among the first ${SEARCH_LIMIT} results; refine your search` : 'No instruments found')
+          : 'More results exist; refine your search');
       ul.appendChild(li);
     }
     ul.hidden = false;
@@ -266,7 +329,8 @@ export class App {
       },
       onClosed: (info) => {
         if (!live()) return;
-        if (info.revoked) this.banner(`Access to ${account} was revoked.`);
+        if (info.renamed) void this.followRename(account, info.renamed.path);
+        else if (info.revoked) this.banner(`Access to ${account} was revoked.`);
         else this.banner(`Order updates for ${account} disconnected (code ${info.code}). Order states may be stale.`);
       },
     });
@@ -298,7 +362,7 @@ export class App {
   private closeMenu(): void { this.menu = null; const el = $('menu'); el.hidden = true; el.innerHTML = ''; }
 
   private async submit(i: SubmitIntent): Promise<void> {
-    this.store.addSending({ commandId: i.commandId, account: i.account, side: i.side, price: i.price, nowMs: Date.now() });
+    this.store.addSending({ commandId: i.commandId, account: i.account, symbol: decodeSegment(i.instrument.slice(i.instrument.indexOf('/') + 1)), side: i.side, price: i.price, nowMs: Date.now() });
     const gen = this.gen;
     const cfg = this.cfg();
     const r = await api.submitOrder(cfg, i); // exactly one request, never retried
@@ -319,7 +383,7 @@ export class App {
     for (const v of views) {
       const d = displayFor(v);
       // The chart shows the charted instrument's orders only; the panel lists the whole account.
-      const onChart = !symbol || !v.order || v.order.symbol === symbol;
+      const onChart = symbol !== undefined && (v.order ? v.order.symbol : v.symbol) === symbol;
       if (!onChart) { tbody.appendChild(rowFor(v, d)); continue; }
       if (d.showLine && v.price !== '') lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: orderLineLabel(v, d.label, d.late) });
       for (const [i, f] of d.fills.entries()) {

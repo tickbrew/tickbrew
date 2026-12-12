@@ -63,6 +63,8 @@ export interface SearchResult {
 export interface OrderView {
   command_id: string;
   account: string;
+  /** Decoded symbol of a client-local placeholder's instrument; the authoritative order carries its own. */
+  symbol?: string;
   side: 'buy' | 'sell';
   price: string;
   quantity: string;

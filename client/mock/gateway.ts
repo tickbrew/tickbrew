@@ -17,7 +17,7 @@ const TOKENS: Record<string, string> = { 'dev-alice': 'alice', 'dev-bob': 'bob' 
 export const SIM1 = 'adapter:/sim/TickBrew/sim/SIM-001';
 export const SIM2 = 'adapter:/sim/TickBrew/sim/SIM-002';
 export const CTRADER = 'adapter:/cTrader/Fusion%20Markets/demo/10161651';
-const OWNERS: Record<string, string> = { [SIM1]: 'alice', [SIM2]: 'bob', [CTRADER]: 'alice' };
+const INITIAL_OWNERS: Record<string, string> = { [SIM1]: 'alice', [SIM2]: 'bob', [CTRADER]: 'alice' };
 
 interface MockAccount { path: string; adapter: string; broker: string; environment: string; number: string }
 const seg = (s: string): string => decodeURIComponent(s);
@@ -25,14 +25,14 @@ const accountOf = (path: string): MockAccount => {
   const [adapter, broker, environment, number] = path.slice('adapter:/'.length).split('/').map(seg) as [string, string, string, string];
   return { path, adapter, broker, environment, number };
 };
-const ACCOUNTS: MockAccount[] = [SIM1, SIM2, CTRADER].map(accountOf);
+const INITIAL_ACCOUNTS: MockAccount[] = [SIM1, SIM2, CTRADER].map(accountOf);
 
 /** `bid`, `step`, `spread` and `clamp` are integers in units of 10^-digits; `sizes: false` models a source without sizes. */
 interface MockInstrument {
   kind: string; symbol: string; description: string; digits: number; tick: string; base: number; step: number; spread: number; sizes: boolean;
 }
 const SYN: MockInstrument = { kind: 'cfd', symbol: 'SYN', description: 'Synthetic instrument', digits: 2, tick: '0.25', base: 10000, step: 5, spread: 25, sizes: true };
-const INSTRUMENTS: Record<string, MockInstrument[]> = {
+const INITIAL_INSTRUMENTS: Record<string, MockInstrument[]> = {
   [SIM1]: [SYN],
   [SIM2]: [SYN],
   [CTRADER]: [
@@ -78,6 +78,10 @@ export class MockGateway {
   scenario: Scenario = 'fill';
   postDelayMs = 0;
   stepDelayMs: number;
+  // Accounts can be renamed through /__mock/rename, so they are per-instance state restored by reset().
+  private accounts: MockAccount[] = [...INITIAL_ACCOUNTS];
+  private owners: Record<string, string> = { ...INITIAL_OWNERS };
+  private instruments: Record<string, MockInstrument[]> = { ...INITIAL_INSTRUMENTS };
   private orders = new Map<string, MockOrder>();
   private byKey = new Map<string, string>();
   grants = new Map<string, Set<string>>(); // account name -> users with read
@@ -113,6 +117,7 @@ export class MockGateway {
   }
 
   reset(): void {
+    this.accounts = [...INITIAL_ACCOUNTS]; this.owners = { ...INITIAL_OWNERS }; this.instruments = { ...INITIAL_INSTRUMENTS };
     this.bids.clear();
     this.orders.clear(); this.byKey.clear(); this.submitLog = []; this.grants.clear();
     this.scenario = 'fill'; this.postDelayMs = 0; this.seq = 0; this.stepDelayMs = this.opts.stepDelayMs ?? 250;
@@ -126,8 +131,8 @@ export class MockGateway {
     const t = Math.floor(Date.now() / 250);
     const phase = t % 80;
     const sign = phase < 40 ? 1 : -1;
-    for (const a of ACCOUNTS) {
-      for (const i of INSTRUMENTS[a.path]!) {
+    for (const a of this.accounts) {
+      for (const i of this.instruments[a.path]!) {
         const p = instPath(a.path, i);
         this.bids.set(p, Math.max(i.base - CLAMP, Math.min(i.base + CLAMP, (this.bids.get(p) ?? i.base) + sign * i.step)));
       }
@@ -152,9 +157,9 @@ export class MockGateway {
     return token && TOKENS[token] ? TOKENS[token]! : null;
   }
   private canRead(user: string, account: string): boolean {
-    return OWNERS[account] === user || (this.grants.get(account)?.has(user) ?? false);
+    return this.owners[account] === user || (this.grants.get(account)?.has(user) ?? false);
   }
-  private canExec(user: string, account: string): boolean { return OWNERS[account] === user; }
+  private canExec(user: string, account: string): boolean { return this.owners[account] === user; }
 
   // ---- http ----
   private send(res: http.ServerResponse, status: number, body: unknown): void {
@@ -205,7 +210,9 @@ export class MockGateway {
     if (p === '/v1/whoami') return this.send(res, 200, { user });
     const m = /^\/v1\/ns\/(.*)$/.exec(p);
     if (!m) return this.err(res, 404, 'not_found', 'no such path');
-    const ns = '/' + m[1]!.replace(/\/+$/, '');
+    if (m[1]!.endsWith('/')) return this.err(res, 400, 'invalid', 'a trailing slash is not accepted'); // only adapter:/ tolerates one
+    if (new URL(req.url ?? '/', 'http://x').searchParams.has('token')) return this.err(res, 400, 'invalid', 'a ?token= query parameter is not accepted');
+    const ns = '/' + m[1]!;
     const method = req.method ?? 'GET';
 
     if (ns === '/search' && method === 'GET') return this.searchOp(user, new URL(req.url ?? '/', 'http://x').searchParams, res);
@@ -218,15 +225,15 @@ export class MockGateway {
     if (method === 'GET') {
       if (rest === '') {
         const a = accountOf(account);
-        const grants = OWNERS[account] === user
+        const grants = this.owners[account] === user
           ? [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) : undefined;
         return this.send(res, 200, {
-          path: account, adapter: a.adapter, broker: a.broker, environment: a.environment, account: a.number, owner: OWNERS[account],
+          path: account, adapter: a.adapter, broker: a.broker, environment: a.environment, account: a.number, owner: this.owners[account],
           oms: 'netting', currency: 'USD', ...(grants ? { grants } : {}),
         });
       }
       if (rest === '/orders') return this.send(res, 200, { orders: this.ordersOf(account) });
-      if (rest === '/instruments') return this.send(res, 200, { instruments: INSTRUMENTS[account]!.map((i) => this.entry(account, i)) });
+      if (rest === '/instruments') return this.send(res, 200, { instruments: this.instruments[account]!.map((i) => this.entry(account, i)) });
       const im = this.instrumentOf(account, rest);
       if (im) return this.send(res, 200, im.quotes ? this.quote(im.inst, im.path) : this.entry(account, im.inst));
       return this.err(res, 404, 'not_found', 'no such path');
@@ -248,7 +255,7 @@ export class MockGateway {
   private instrumentOf(account: string, rest: string): { inst: MockInstrument; path: string; quotes: boolean } | null {
     const m = /^\/instruments\/([^/]+)\/([^/]+)(\/quotes)?$/.exec(rest);
     if (!m) return null;
-    const inst = INSTRUMENTS[account]?.find((i) => i.kind === m[1] && encodeURIComponent(i.symbol) === m[2]);
+    const inst = this.instruments[account]?.find((i) => i.kind === m[1] && encodeURIComponent(i.symbol) === m[2]);
     return inst ? { inst, path: instPath(account, inst), quotes: m[3] !== undefined } : null;
   }
 
@@ -263,16 +270,16 @@ export class MockGateway {
     const kind = q.get('kind');
     if (kind !== null && kind !== 'account' && kind !== 'instrument') return this.err(res, 400, 'invalid', 'kind must be account or instrument');
     const limitText = q.get('limit');
-    const limit = limitText === null ? 50 : Number(limitText);
+    const limit = limitText === null ? 50 : /^\d+$/.test(limitText) ? Number(limitText) : NaN;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) return this.err(res, 400, 'invalid', 'limit must be 1-200');
     const text = (q.get('q') ?? '').toLowerCase();
     interface Item { path: string; kind: string; title: string; last: string; a: MockAccount; ikind?: string }
     const items: Item[] = [];
-    for (const a of ACCOUNTS) {
+    for (const a of this.accounts) {
       if (!this.canRead(user, a.path)) continue;
       if (kind !== 'instrument') items.push({ path: a.path, kind: 'account', title: a.number, last: a.number, a });
       if (kind !== 'account') {
-        for (const i of INSTRUMENTS[a.path]!) {
+        for (const i of this.instruments[a.path]!) {
           items.push({ path: instPath(a.path, i), kind: 'instrument', title: `${i.symbol} — ${i.description}`, last: i.symbol, a, ikind: i.kind });
         }
       }
@@ -301,10 +308,14 @@ export class MockGateway {
       const rights = body['rights'] as string[];
       if (!Array.isArray(rights) || rights.length === 0 || !rights.every((r) => r === 'read')) return this.err(res, 400, 'grant_not_supported', 'only read can be granted');
       this.revokeOrGrant(account, String(body['user']), true);
-      return this.send(res, 200, {});
+      return this.send(res, 200, this.grantsOf(account));
     }
-    if (body['op'] === 'revoke') { this.revokeOrGrant(account, String(body['user']), false); return this.send(res, 200, {}); }
+    if (body['op'] === 'revoke') { this.revokeOrGrant(account, String(body['user']), false); return this.send(res, 200, this.grantsOf(account)); }
     this.err(res, 400, 'invalid', 'unknown op');
+  }
+
+  private grantsOf(account: string): Json {
+    return { path: account, grants: [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) };
   }
 
   revokeOrGrant(account: string, user: string, grant: boolean): void {
@@ -327,6 +338,21 @@ export class MockGateway {
     }
   }
 
+  /** The account's name changes: its watches close with `closed/renamed` + 4410, its orders are not carried over. */
+  rename(from: string, to: string): void {
+    const acc = this.accounts.find((a) => a.path === from);
+    if (!acc || this.accounts.some((a) => a.path === to)) return;
+    const moved = accountOf(to);
+    this.accounts = this.accounts.map((a) => (a === acc ? moved : a));
+    this.owners[to] = this.owners[from]!; delete this.owners[from];
+    this.instruments[to] = this.instruments[from]!; delete this.instruments[from];
+    const g = this.grants.get(from);
+    if (g) { this.grants.set(to, g); this.grants.delete(from); }
+    const msg = JSON.stringify({ type: 'closed', reason: 'renamed', path: to });
+    for (const w of [...this.orderWatchers]) if (w.account === from) { w.ws.send(msg); w.ws.close(4410, 'renamed'); this.orderWatchers.delete(w); }
+    for (const q of [...this.quoteSockets]) if (q.account === from) { q.ws.send(msg); q.ws.close(4410, 'renamed'); this.quoteSockets.delete(q); }
+  }
+
   private ordersOf(account: string): MockOrder[] {
     return [...this.orders.values()].filter((o) => o.path === account);
   }
@@ -347,7 +373,7 @@ export class MockGateway {
     if (typeof body['quantity'] !== 'string' || !dec.test(body['quantity'])) return this.err(res, 400, 'invalid', 'quantity must be a decimal string');
     if (body['side'] !== 'buy' && body['side'] !== 'sell') return this.err(res, 400, 'invalid', 'side must be buy or sell');
     if ('symbol' in body) return this.err(res, 400, 'invalid', 'a v1 "symbol" is not accepted; name the "instrument" as <kind>/<symbol>');
-    if (!INSTRUMENTS[account]?.some((i) => `${i.kind}/${encodeURIComponent(i.symbol)}` === body['instrument'])) return this.err(res, 400, 'invalid', 'instrument is not traded by this account');
+    if (!this.instruments[account]?.some((i) => `${i.kind}/${encodeURIComponent(i.symbol)}` === body['instrument'])) return this.err(res, 400, 'invalid', 'instrument is not traded by this account');
     if (account === CTRADER) return this.err(res, 400, 'invalid', 'mock: trading is disabled for this account');
     if (body['order_type'] !== 'limit') return this.err(res, 400, 'invalid', 'order_type must be limit');
     // SYN: tick_size 0.25, size_increment 1 (the development configuration of the real Gateway).
@@ -477,6 +503,7 @@ export class MockGateway {
         return this.send(res, 200, { order: o });
       }
       case '/__mock/revoke': this.revokeOrGrant(String(body['account']), String(body['user']), false); return this.send(res, 200, {});
+      case '/__mock/rename': this.rename(String(body['account']), String(body['to'])); return this.send(res, 200, {});
       case '/__mock/requests': return this.send(res, 200, { submits: this.submitLog, upgrade: { protocols: this.lastUpgradeProtocols, url: this.lastUpgradeUrl } });
       case '/__mock/orders': return this.send(res, 200, { orders: [...this.orders.values()] });
     }

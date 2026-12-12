@@ -335,3 +335,19 @@ test('the order gesture is not offered where the instrument tick is not a whole 
   await expect(page.locator('#menu')).toBeHidden();
   expect((await submits(request)).submits).toHaveLength(0);
 });
+
+test('renaming the selected account is followed: new name selected, watches re-opened, never shown as a revocation', async ({ page, request }) => {
+  await reset(request, 'manual');
+  await open(page);
+  const NEW = 'adapter:/sim/TickBrew/sim/SIM-777';
+  await mock(request, 'rename', { account: SIM1, to: NEW });
+  await expect(page.locator('#account')).toHaveValue(NEW);
+  await expect(page.locator('#banner')).toContainText('renamed');
+  await expect(page.locator('#banner')).not.toContainText('revoked');
+  await expect(page.getByTestId('conn')).toHaveText('connected');
+  await expect(page.getByTestId('quote-symbol')).toHaveText('SYN');
+  await expect(page.getByTestId('quote-bid')).toHaveText(/^\d+\.\d{2}$/);
+  await placeBuy(page); // the orders watch and the order gesture work on the new name
+  await expect(rows(page)).toHaveCount(1);
+  expect((await submits(request)).submits[0]).toMatchObject({ account: NEW });
+});

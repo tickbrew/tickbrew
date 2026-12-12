@@ -27,21 +27,24 @@ export function wsProtocols(token: string): string[] {
   return ['tickbrew.v1', `bearer.${token}`];
 }
 
-async function search(cfg: Config, query: string): Promise<SearchResult[]> {
+export interface SearchPage { results: SearchResult[]; /** More results matched than the limit returned. */ truncated: boolean }
+
+async function search(cfg: Config, query: string): Promise<SearchPage> {
   const r = await fetch(nsUrl(cfg, `search:?${query}`), { headers: authHeaders(cfg.token) });
   if (!r.ok) throw new Error(`search: HTTP ${r.status}`);
-  return ((await r.json()) as { results: SearchResult[] }).results;
+  const b = (await r.json()) as { results: SearchResult[]; truncated?: boolean };
+  return { results: b.results, truncated: b.truncated === true };
 }
 
 /** The accounts the caller can read (`search:?kind=account`); each result's `path` is the account's canonical name. */
-export function searchAccounts(cfg: Config): Promise<SearchResult[]> {
-  return search(cfg, 'kind=account');
+export async function searchAccounts(cfg: Config): Promise<SearchResult[]> {
+  return (await search(cfg, 'kind=account')).results;
 }
 
 export interface InstrumentQuery { q: string; adapter?: string; environment?: string; limit?: number }
 
 /** Instruments matching `q` among what the caller can read (`search:?kind=instrument&q=...`). */
-export function searchInstruments(cfg: Config, f: InstrumentQuery): Promise<SearchResult[]> {
+export function searchInstruments(cfg: Config, f: InstrumentQuery): Promise<SearchPage> {
   const parts = ['kind=instrument'];
   if (f.q !== '') parts.push(`q=${encodeURIComponent(f.q)}`);
   if (f.adapter) parts.push(`adapter=${encodeURIComponent(f.adapter)}`);
@@ -51,6 +54,15 @@ export function searchInstruments(cfg: Config, f: InstrumentQuery): Promise<Sear
 }
 
 export interface InstrumentEntry { path: string; symbol: string; kind: string; tick_size?: string; price_precision?: number }
+
+/** The instruments of one account in the order the engine announced them (`<account>/instruments`). */
+export async function listInstruments(cfg: Config, account: string): Promise<InstrumentEntry[]> {
+  const r = await fetch(nsUrl(cfg, `${account}/instruments`), { headers: authHeaders(cfg.token) });
+  if (!r.ok) throw new Error(`instruments: HTTP ${r.status}`);
+  const list = ((await r.json()) as { instruments?: InstrumentEntry[] }).instruments;
+  if (!Array.isArray(list)) throw new Error('instruments: unexpected response');
+  return list;
+}
 
 /** The instrument entry (`<account>/instruments/<kind>/<symbol>`), or null when it cannot be read. */
 export async function readInstrument(cfg: Config, instrumentPath: string): Promise<InstrumentEntry | null> {
@@ -94,24 +106,35 @@ export async function submitOrder(cfg: Config, intent: SubmitIntent): Promise<Su
 
 export interface WatchHandlers<T> {
   onMessage(msg: T): void;
-  onClosed(info: { code: number; reason?: string; revoked: boolean }): void;
+  /** `renamed` is set when the account was renamed (`closed/renamed`, code 4410); `path` is its new name when the message arrived. */
+  onClosed(info: { code: number; reason?: string; revoked: boolean; renamed?: { path?: string } }): void;
 }
 
-/** Open a watch on a canonical name. Returns a close function. A `closed/grant_revoked` message or close code 4403 means revoked. */
-export function watch<T extends { type?: string; reason?: string }>(cfg: Config, path: string, h: WatchHandlers<T>): () => void {
+/**
+ * Open a watch on a canonical name. Returns a close function. A `closed/grant_revoked` message or close code 4403 means
+ * revoked; a `closed/renamed` message or close code 4410 means the account has a new name.
+ */
+export function watch<T extends { type?: string; reason?: string; path?: string }>(cfg: Config, path: string, h: WatchHandlers<T>): () => void {
   const ws = new WebSocket(wsUrl(cfg, path), wsProtocols(cfg.token));
   let revoked = false;
+  let renamedTo: string | undefined;
+  let renamed = false;
   let manual = false;
   ws.onmessage = (ev) => {
     if (manual) return;
     let m: T;
     try { m = JSON.parse(String(ev.data)) as T; } catch { return; }
     if (m.type === 'closed' && m.reason === 'grant_revoked') revoked = true;
+    if (m.type === 'closed' && m.reason === 'renamed') { renamed = true; renamedTo = typeof m.path === 'string' ? m.path : undefined; }
     h.onMessage(m);
   };
   ws.onclose = (ev) => {
     if (manual) return;
-    h.onClosed({ code: ev.code, reason: ev.reason, revoked: revoked || ev.code === 4403 });
+    const isRenamed = renamed || ev.code === 4410;
+    h.onClosed({
+      code: ev.code, reason: ev.reason, revoked: !isRenamed && (revoked || ev.code === 4403),
+      ...(isRenamed ? { renamed: renamedTo === undefined ? {} : { path: renamedTo } } : {}),
+    });
   };
   return () => { manual = true; ws.onmessage = null; ws.onclose = null; ws.close(); };
 }
@@ -119,6 +142,6 @@ export function watch<T extends { type?: string; reason?: string }>(cfg: Config,
 export type OrdersMsg =
   | { type: 'snapshot'; orders: Order[] }
   | { type: 'order_update'; order: Order }
-  | { type: 'closed'; reason: string };
+  | { type: 'closed'; reason: string; path?: string };
 
-export type QuoteMsg = ({ type: 'quote' } & Quote) | { type: 'closed'; reason: string };
+export type QuoteMsg = ({ type: 'quote' } & Quote) | { type: 'closed'; reason: string; path?: string };

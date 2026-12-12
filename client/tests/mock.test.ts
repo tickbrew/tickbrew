@@ -131,6 +131,55 @@ describe('mock Gateway follows the contract', () => {
     });
   });
 
+  describe('strictness like the real Gateway', () => {
+    const h = { headers: { Authorization: 'Bearer dev-alice' } };
+    it('rejects a limit that is not plain digits', async () => {
+      for (const l of ['1e2', '0x10', '1.0', '+5', '%205', '5%20', '-1', '']) {
+        expect((await fetch(`${base}/v1/ns/search?kind=instrument&limit=${l}`, h)).status, `limit=${l}`).toBe(400);
+      }
+      expect((await fetch(`${base}/v1/ns/search?kind=instrument&limit=5`, h)).status).toBe(200);
+    });
+    it('rejects a trailing slash everywhere, 400 invalid', async () => {
+      for (const p of ['search/', `${SIM1}/orders/`, `${SIM1}/`]) {
+        const r = await fetch(`${base}/v1/ns/${p}`, h);
+        expect(r.status, p).toBe(400);
+        expect((await r.json()).error.code).toBe('invalid');
+      }
+    });
+    it('rejects a ?token= query parameter on HTTP', async () => {
+      expect((await fetch(`${base}/v1/ns/search?kind=account&token=dev-alice`, h)).status).toBe(400);
+    });
+    it('answers grant and revoke with the path and the grants', async () => {
+      await reset();
+      const ex = (b: object) => fetch(`${base}/v1/ns/${SIM1}`, { method: 'POST', headers: h.headers, body: JSON.stringify(b) });
+      expect(await (await ex({ op: 'grant', user: 'bob', rights: ['read'] })).json()).toEqual({ path: 'adapter:/sim/TickBrew/sim/SIM-001', grants: [{ user: 'bob', rights: ['read'] }] });
+      expect(await (await ex({ op: 'revoke', user: 'bob' })).json()).toEqual({ path: 'adapter:/sim/TickBrew/sim/SIM-001', grants: [] });
+    });
+  });
+
+  describe('rename control', () => {
+    it('closes the watches of the old name with renamed + 4410 and serves the account under the new name only', async () => {
+      await reset();
+      const NEW = 'adapter:/sim/TickBrew/sim/SIM-777';
+      const ws = new WebSocket(`${base.replace('http', 'ws')}/v1/ns/${SIM1}/orders`, ['tickbrew.v1', 'bearer.dev-alice']);
+      const seen: string[] = [];
+      ws.on('message', (d) => seen.push(String(d)));
+      const closed = new Promise<number>((res) => ws.on('close', (code) => res(code)));
+      await new Promise((r) => ws.on('open', r));
+      await fetch(`${base}/__mock/rename`, { method: 'POST', body: JSON.stringify({ account: 'adapter:/sim/TickBrew/sim/SIM-001', to: NEW }) });
+      expect(await closed).toBe(4410);
+      expect(seen.map((m) => JSON.parse(m))).toContainEqual({ type: 'closed', reason: 'renamed', path: NEW });
+      const h = { headers: { Authorization: 'Bearer dev-alice' } };
+      expect((await fetch(`${base}/v1/ns/${SIM1}`, h)).status).toBe(403);
+      expect((await fetch(`${base}/v1/ns/adapter/sim/TickBrew/sim/SIM-777`, h)).status).toBe(200);
+      const a = await (await fetch(`${base}/v1/ns/search?kind=account`, h)).json();
+      expect(a.results.map((r: { path: string }) => r.path)).toContain(NEW);
+      expect(a.results.map((r: { path: string }) => r.path)).not.toContain('adapter:/sim/TickBrew/sim/SIM-001');
+      await fetch(`${base}/__mock/reset`, { method: 'POST' }); // the original names return
+      expect((await fetch(`${base}/v1/ns/${SIM1}`, h)).status).toBe(200);
+    });
+  });
+
   describe('control endpoints', () => {
     const adv = (b: object) => fetch(`${base}/__mock/advance`, { method: 'POST', body: JSON.stringify(b) }).then((r) => r.json());
     it('reset restores stepDelayMs to its constructor value', async () => {
