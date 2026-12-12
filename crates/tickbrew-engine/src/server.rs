@@ -1259,6 +1259,64 @@ mod tests {
 }
 
 #[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use tickbrew_proto::{AccountInfo, decode_engine};
+
+    fn update(number: &str) -> EngineMessage {
+        EngineMessage::AccountUpdate {
+            account: AccountInfo {
+                account: "CT-1".into(),
+                adapter: "cTrader".into(),
+                broker: "Fusion Markets".into(),
+                environment: "demo".into(),
+                number: number.into(),
+                oms: "hedging".into(),
+                currency: "USD".into(),
+            },
+            instruments: Vec::new(),
+        }
+    }
+
+    /// The messages a new connection receives before it sends anything: `n` lines.
+    async fn first_lines(shared: &Arc<Shared>, n: usize) -> Vec<EngineMessage> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let shared = Arc::clone(shared);
+        let task = tokio::spawn(async move { handle_connection(theirs, &shared).await });
+        let mut reader = BufReader::new(ours);
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("a line within 5 s")
+            .unwrap();
+            out.push(decode_engine(line.trim_end()).unwrap());
+        }
+        task.abort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_retained_account_update_is_sent_again_right_after_hello_on_a_new_connection() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        // Announced while nobody is connected, then updated: only the last announcement of the id is kept.
+        shared.forward(&update("1"));
+        shared.forward(&update("10161651"));
+        for _ in 0..2 {
+            let lines = first_lines(&shared, 2).await;
+            assert!(matches!(lines[0], EngineMessage::Hello { .. }), "hello comes first");
+            assert_eq!(lines[1], update("10161651"), "then the retained account_update");
+        }
+    }
+}
+
+#[cfg(test)]
 mod bind_tests {
     use super::*;
 

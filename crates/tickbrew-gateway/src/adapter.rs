@@ -214,6 +214,11 @@ impl Adapter {
         if !is_uuid(command_id) {
             return Err(ApiError::invalid("command_id must be a UUID"));
         }
+        if body.get("symbol").is_some() {
+            return Err(ApiError::invalid(
+                "\"symbol\" is not a field of a submit; name the instrument as \"instrument\": \"<kind>/<symbol>\"",
+            ));
+        }
         let (kind, symbol) = instrument_ref(body_str(body, "instrument")?)?;
         let Some(instrument) = account.instrument(&kind, &symbol) else {
             return Err(ApiError::invalid(format!(
@@ -242,6 +247,7 @@ impl Adapter {
             command_id: command_id.to_owned(),
             account: account.key.clone(),
             symbol: symbol.clone(),
+            kind: kind.clone(),
             side: side.to_owned(),
             order_type: order_type.to_owned(),
             quantity: quantity.to_owned(),
@@ -319,9 +325,7 @@ impl Adapter {
                 let kind = OrderType::parse(&order.order_type)
                     .ok_or_else(|| ApiError::invalid("the order has an unknown type"))?;
                 let instrument = account
-                    .instruments
-                    .iter()
-                    .find(|i| i.symbol == order.symbol)
+                    .instrument(&order.kind, &order.symbol)
                     .ok_or_else(|| ApiError::invalid("the order's instrument is not announced"))?;
                 instrument
                     .check_modify(kind, quantity, price, trigger_price)

@@ -41,7 +41,11 @@ fn percent_decode(text: &str, plus_is_space: bool) -> Option<String> {
     while i < bytes.len() {
         match bytes[i] {
             b'%' => {
+                // Exactly two ASCII hex digits: `from_str_radix` alone would also take a sign (`%+A`).
                 let hex = bytes.get(i + 1..i + 3)?;
+                if !hex.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
                 let hex = std::str::from_utf8(hex).ok()?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
@@ -113,6 +117,11 @@ mod tests {
         assert_eq!(decode_segment("%zz"), None);
         assert_eq!(decode_segment("%2"), None);
         assert_eq!(decode_segment("%FF"), None, "not UTF-8");
+        for bad in ["%+A", "%A+", "%-A", "%+1", "% A", "%+%"] {
+            assert_eq!(decode_segment(bad), None, "{bad}");
+            assert_eq!(decode_query_component(bad), None, "{bad}");
+        }
+        assert_eq!(decode_segment("%2f%2F").as_deref(), Some("//"));
     }
 
     #[test]

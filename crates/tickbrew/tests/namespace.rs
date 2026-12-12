@@ -377,20 +377,28 @@ fn quotes_belong_to_the_account_that_trades_the_instrument_and_need_its_read_rig
     assert_eq!(last["bid"], "1.08000");
     // A quote that names its account does not reach the others.
     assert_eq!(s.server.get(&ct2_quotes, Some(BOB)).0, 404);
-    // Zero spread is valid; a quote that names no account applies to every account trading the symbol.
+    // Zero spread is valid. A quote that names no account is a simulated one: it applies only to the accounts of
+    // the simulated adapter, never to a broker account that trades the same symbol.
     s.stub.quote(None, "1.08500", "1.08500");
-    let last = loop {
-        let (status, body) = s.server.get(&ct2_quotes, Some(BOB));
-        if status == 200 {
-            break body;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let sim9_quotes = format!("{SIM9}/instruments/cfd/EURUSD/quotes");
+    let last = wait_status(&s.server, &sim9_quotes, ALICE, 200);
     assert_eq!((last["bid"].clone(), last["ask"].clone()), (json!("1.08500"), json!("1.08500")));
+    assert_eq!(last["path"], "adapter:/sim/TickBrew/sim/SIM-9/instruments/cfd/EURUSD");
+    assert_eq!(s.server.get(&ct2_quotes, Some(BOB)).0, 404, "an account-less quote does not reach a broker account");
+    assert_eq!(
+        s.server.get(&ct1_quotes, Some(ALICE)).1["bid"],
+        "1.08000",
+        "the broker account keeps its own last quote"
+    );
+    // A quote that names its account applies to that account only.
+    s.stub.quote(Some("CT-2"), "1.09000", "1.09010");
+    let last = wait_status(&s.server, &ct2_quotes, BOB, 200);
     assert_eq!(
         last["path"],
         "adapter:/cTrader/Fusion%20Markets/demo/20000002/instruments/cfd/EURUSD"
     );
+    assert_eq!(s.server.get(&ct1_quotes, Some(ALICE)).1["bid"], "1.08000");
+    assert_eq!(s.server.get(&sim9_quotes, Some(ALICE)).1["bid"], "1.08500");
     // No public market data: bob cannot read alice's quotes until she grants him her account.
     let (status, err) = s.server.get(&ct1_quotes, Some(BOB));
     assert_eq!((status, code(&err)), (403, Some("forbidden")));
@@ -646,6 +654,7 @@ fn submit_names_the_instrument_relative_to_the_account_and_records_carry_the_acc
     // percent-encoded segment.
     for bad in [
         json!({"symbol":"EURUSD"}),
+        json!({"instrument":"cfd/EURUSD","symbol":"EURUSD"}),
         json!({"instrument":"EURUSD"}),
         json!({"instrument":"currency_pair/EURUSD"}),
         json!({"instrument":"cfd/NOPE"}),
@@ -713,4 +722,187 @@ fn an_account_update_renames_the_account_and_the_old_name_stops_existing() {
     );
     assert_eq!(status, 200);
     assert_eq!(s.server.get(&format!("{renamed}/orders"), Some(BOB)).0, 200);
+}
+
+/// An `account_update` for `id` under the given name parts, trading `instruments`.
+fn announce(stub: &mut Stub, id: &str, parts: [&str; 4], instruments: Vec<InstrumentInfo>) {
+    stub.send(&EngineMessage::AccountUpdate {
+        account: account(id, parts[0], parts[1], parts[2], parts[3]),
+        instruments,
+    });
+}
+
+/// Waits for the close of a watch because its account was renamed: the final message and the close code.
+fn expect_renamed(watch: &mut Ws, new_name: &str, what: &str) {
+    let mut message = None;
+    let mut close = None;
+    for _ in 0..20 {
+        match watch.next(Duration::from_secs(5)) {
+            Frame::Json(v) if v["type"] == "closed" => message = Some(v),
+            Frame::Json(_) => {}
+            Frame::Close(code) => {
+                close = Some(code);
+                break;
+            }
+            other => panic!("{what}: unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        message,
+        Some(json!({"type":"closed","reason":"renamed","path":new_name})),
+        "{what}"
+    );
+    assert_eq!(close, Some(Some(4410)), "{what}");
+}
+
+#[test]
+fn a_rename_moves_the_owner_and_the_grants_and_closes_every_watch_under_the_old_name() {
+    let mut s = setup();
+    let old_quotes = format!("{CT1}/instruments/cfd/EURUSD/quotes");
+    let (status, _) = s.server.post(CT1, ALICE, &json!({"op":"grant","user":"bob","rights":["read"]}));
+    assert_eq!(status, 200);
+    let mut watches = vec![
+        ("bob quotes", s.server.ws(&old_quotes, BOB)),
+        ("bob orders", s.server.ws(&format!("{CT1}/orders"), BOB)),
+        ("alice orders", s.server.ws(&format!("{CT1}/orders"), ALICE)),
+        ("alice positions", s.server.ws(&format!("{CT1}/positions"), ALICE)),
+        ("alice balance", s.server.ws(&format!("{CT1}/balance"), ALICE)),
+    ];
+    let renamed = "/v1/ns/adapter/cTrader/Fusion%20Markets%20Ltd/demo/10161651";
+    let renamed_name = "adapter:/cTrader/Fusion%20Markets%20Ltd/demo/10161651";
+    grow_ct1(&mut s.stub, "Fusion Markets Ltd");
+    wait_status(&s.server, renamed, ALICE, 200);
+    for (what, watch) in &mut watches {
+        expect_renamed(watch, renamed_name, what);
+    }
+    // The grant moved with the account: bob reads it under the new name and not under the old one.
+    let (_, info) = s.server.get(renamed, Some(ALICE));
+    assert_eq!(info["grants"], json!([{"user":"bob","rights":["read"]}]));
+    assert_eq!(s.server.get(&format!("{renamed}/orders"), Some(BOB)).0, 200);
+    assert_eq!(s.server.get(&format!("{renamed}/instruments/cfd/EURUSD"), Some(BOB)).0, 200);
+    // Under the old name the owner, the grantee and a stranger get the same 403.
+    let message = |token: &str| {
+        let (status, err) = s.server.get(&format!("{CT1}/orders"), Some(token));
+        assert_eq!((status, code(&err)), (403, Some("forbidden")), "{token}");
+        err["error"]["message"].as_str().unwrap().replace("alice", "<U>").replace("bob", "<U>")
+    };
+    assert_eq!(message(ALICE), message(BOB));
+    assert_eq!(s.server.get(&format!("{CT2}/orders"), Some(ALICE)).0, 403, "a stranger");
+    // A watch opened on the old name is refused like any other unknown name.
+    assert!(matches!(
+        Ws::open(s.server.addr, &format!("{CT1}/orders"), BOB),
+        Err(tungstenite::Error::Http(r)) if r.status() == 403
+    ));
+    // Another account that is later announced under the old name grants the old grantee nothing.
+    announce(&mut s.stub, "SIM-9", ["cTrader", "Fusion Markets", "demo", "10161651"], vec![]);
+    let info = wait_status(&s.server, CT1, ALICE, 200);
+    assert_eq!(info["grants"], json!([]));
+    assert_eq!(s.server.get(CT1, Some(BOB)).0, 403, "the old grantee has no right on the new holder of the name");
+    assert_eq!(s.server.get(&format!("{CT1}/orders"), Some(BOB)).0, 403);
+    // The renamed account keeps its grant.
+    assert_eq!(s.server.get(&format!("{renamed}/orders"), Some(BOB)).0, 200);
+}
+
+#[test]
+fn an_encoded_plus_is_not_a_hex_digit() {
+    let mut s = setup();
+    grow_ct1(&mut s.stub, "Fusion Markets");
+    wait_status(&s.server, &format!("{CT1}/instruments/currency_pair/BTC%2FUSD"), ALICE, 200);
+    for path in [
+        "/v1/ns/adapter/cTrader/%+A".to_owned(),
+        format!("{CT1}/instruments/cfd/%+A"),
+        "/v1/ns/search?q=%+A".to_owned(),
+        "/v1/ns/search?q=%A+".to_owned(),
+        "/v1/ns/search?adapter=%+A".to_owned(),
+    ] {
+        let (status, err) = s.server.get(&path, Some(ALICE));
+        assert_eq!((status, code(&err)), (400, Some("invalid")), "{path}");
+    }
+    let (status, err) = s.server.post(
+        &format!("{CT1}/orders"),
+        ALICE,
+        &json!({"op":"submit","command_id":ID_A,"instrument":"cfd/%+A","side":"buy","order_type":"limit",
+                "quantity":"1000","price":"1.08000"}),
+    );
+    assert_eq!((status, code(&err)), (400, Some("invalid")));
+    assert!(s.stub.commands.try_recv().is_err());
+    // Real escapes still decode, upper or lower case.
+    assert_eq!(s.server.get("/v1/ns/search?q=%42tc", Some(ALICE)).0, 200);
+    assert_eq!(s.server.get(&format!("{CT1}/instruments/currency_pair/BTC%2fUSD"), Some(ALICE)).0, 200);
+}
+
+#[test]
+fn a_modify_is_checked_against_the_grid_of_the_orders_own_instrument_kind() {
+    let mut s = setup();
+    let ids = ["CT-1"];
+    let mut coarse = instrument("X", "cfd", None, &ids);
+    coarse.tick_size = "0.01".into();
+    coarse.price_precision = 2;
+    let fine = instrument("X", "currency_pair", None, &ids);
+    announce(&mut s.stub, "CT-1", ["cTrader", "Fusion Markets", "demo", "10161651"], vec![coarse, fine]);
+    wait_status(&s.server, &format!("{CT1}/instruments/currency_pair/X"), ALICE, 200);
+    let orders = format!("{CT1}/orders");
+    let submit = |kind: &str, id: &str, price: &str| {
+        s.server.post(
+            &orders,
+            ALICE,
+            &json!({"op":"submit","command_id":id,"instrument":format!("{kind}/X"),"side":"buy",
+                    "order_type":"limit","quantity":"1000","price":price}),
+        )
+    };
+    // On the fine grid 1.08123 is valid; on the coarse one it is not.
+    assert_eq!(submit("cfd", ID_C, "1.08123").0, 400);
+    let (status, body) = submit("currency_pair", ID_A, "1.08123");
+    assert_eq!(status, 202, "{body}");
+    assert!(body["order"].get("kind").is_none(), "the kind stays internal: the order record has no such field");
+    let modify = |id: &str, command: &str, price: &str| {
+        s.server.post(
+            &format!("{orders}/{id}"),
+            ALICE,
+            &json!({"op":"modify","command_id":command,"price":price}),
+        )
+    };
+    let (status, body) = modify(ID_A, ID_B, "1.08124");
+    assert_eq!(status, 202, "valid on the order's own (finer) grid: {body}");
+    // And a price off that grid is still refused.
+    let (status, err) = modify(ID_A, ID_C, "1.081241");
+    assert_eq!((status, code(&err)), (400, Some("invalid")));
+    // The order of the coarse instrument is checked against the coarse grid.
+    let (status, _) = submit("cfd", ID_C, "1.08");
+    assert_eq!(status, 202);
+    let (status, err) = modify(ID_C, ID_D, "1.081");
+    assert_eq!((status, code(&err)), (400, Some("invalid")));
+}
+
+#[test]
+fn an_announcement_with_an_unusable_name_part_or_a_name_another_account_holds_is_ignored() {
+    let mut s = setup();
+    let ct1 = ["cTrader", "Fusion Markets", "demo", "10161651"];
+    let ids = ["CT-1"];
+    for field in 0..4 {
+        for bad in ["", ".", ".."] {
+            let mut parts = ct1;
+            parts[field] = bad;
+            announce(&mut s.stub, "CT-1", parts, vec![instrument("EURUSD", "cfd", None, &ids)]);
+        }
+    }
+    // Another account asks for the name CT-1 holds: the first holder keeps the name and its owner.
+    announce(&mut s.stub, "CT-2", ct1, vec![]);
+    // A sentinel: updates are handled in order, so once it shows the ones above were handled.
+    announce(
+        &mut s.stub,
+        "SIM-9",
+        ["sim", "TickBrew", "sim", "SIM-9"],
+        vec![instrument("SENTINEL", "cfd", None, &["SIM-9"])],
+    );
+    wait_status(&s.server, &format!("{SIM9}/instruments/cfd/SENTINEL"), ALICE, 200);
+    let (status, info) = s.server.get(CT1, Some(ALICE));
+    assert_eq!(status, 200, "CT-1 kept its name: {info}");
+    assert_eq!(info["owner"], "alice");
+    assert_eq!(info["oms"], "hedging");
+    assert_eq!(s.server.get(CT1, Some(BOB)).0, 403, "bob does not own the name CT-2 asked for");
+    // CT-2 keeps the name it was announced with in hello.
+    assert_eq!(s.server.get(CT2, Some(BOB)).1["owner"], "bob");
+    let (_, level) = s.server.get("/v1/ns/adapter/cTrader/Fusion%20Markets/demo", Some(ALICE));
+    assert_eq!(level["children"], json!([{"name":"10161651","path":CT1_NAME}]));
 }

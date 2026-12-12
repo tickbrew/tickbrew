@@ -29,6 +29,7 @@ use crate::{
 const SUBPROTOCOL: &str = "tickbrew.v1";
 /// Close code of a watch whose grant was revoked.
 const CLOSE_GRANT_REVOKED: u16 = 4403;
+const CLOSE_RENAMED: u16 = 4410;
 /// Largest request body.
 const MAX_BODY: usize = 64 * 1024;
 
@@ -215,6 +216,16 @@ impl Session {
         close(socket, CLOSE_GRANT_REVOKED, "grant_revoked").await;
     }
 
+    /// The account this watch is under changed its name: the final message names the new one.
+    async fn renamed(socket: &mut WebSocket, new_name: &str) {
+        let _ = send_json(
+            socket,
+            &json!({"type": "closed", "reason": "renamed", "path": new_name}),
+        )
+        .await;
+        close(socket, CLOSE_RENAMED, "renamed").await;
+    }
+
     async fn run(mut self, mut socket: WebSocket) {
         if !self.allowed() {
             return Self::revoked(&mut socket).await;
@@ -233,7 +244,14 @@ impl Session {
                 biased;
                 revoked = self.revocations.recv() => {
                     let relevant = match revoked {
-                        Ok(r) => r.user == self.caller.user,
+                        Ok(r) => {
+                            if let Some(new_name) = &r.renamed_to
+                                && crate::access::covers(&r.path, &self.path)
+                            {
+                                return Self::renamed(&mut socket, new_name).await;
+                            }
+                            r.user.as_deref() == Some(self.caller.user.as_str())
+                        }
                         Err(RecvError::Lagged(_)) => true,
                         Err(RecvError::Closed) => return,
                     };

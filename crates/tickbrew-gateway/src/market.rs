@@ -1,14 +1,14 @@
 //! Quote state: the last quote of every instrument of every account, and the fan-out to quote watches.
 //!
 //! An instrument belongs to the account that trades it (`docs/namespace-v2.md`), so quotes are keyed by the
-//! instrument's canonical name. A simulated quote names no account: it is shared by every account that trades
-//! the symbol, and each one gets its own record. Read access is decided by the `adapter` module, by account;
+//! instrument's canonical name. A simulated quote names no account: it is shared by every simulated account that
+//! trades the symbol, and each one gets its own record; a quote that names an account applies to it alone. Read access is decided by the `adapter` module, by account;
 //! there is no public market data.
 
 use std::{collections::HashMap, sync::Mutex};
 
 use serde_json::{Value, json};
-use tickbrew_proto::EngineMessage;
+use tickbrew_proto::{EngineMessage, config::SIM_ADAPTER};
 
 use crate::{directory::Directory, module::Hub, module::WatchSource};
 
@@ -31,7 +31,7 @@ impl Market {
     }
 
     /// Stores and publishes an engine `quote` for the accounts it applies to: the one it names, or else every
-    /// account that trades the symbol.
+    /// simulated account that trades the symbol.
     pub fn apply_engine(&self, msg: &EngineMessage, directory: &Directory) {
         let EngineMessage::Quote {
             account,
@@ -47,7 +47,12 @@ impl Market {
         };
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         for target in directory.accounts() {
-            if account.as_ref().is_some_and(|a| *a != target.wire_id) {
+            let applies = match account {
+                Some(wire_id) => *wire_id == target.wire_id,
+                // A quote without an account comes from the simulation; a broker account only takes its own.
+                None => target.adapter == SIM_ADAPTER,
+            };
+            if !applies {
                 continue;
             }
             for instrument in target.instruments.iter().filter(|i| i.symbol == *symbol) {

@@ -271,11 +271,8 @@ fn parse_server(url: &str) -> Result<String, String> {
 /// the HTTP form (`adapter/sim/TickBrew/sim/SIM-001`), with or without a leading `/`. Segments stay
 /// percent-encoded as given; a query (`?...`) follows the path.
 fn normalize_path(path: &str) -> Result<String, String> {
-    let path = match canonical_scheme(path) {
-        Some((scheme, rest)) => match rest.strip_prefix('/') {
-            Some(rest) if !rest.is_empty() => format!("{scheme}/{rest}"),
-            _ => format!("{scheme}{rest}").trim_end_matches('/').to_owned(),
-        },
+    let path = match canonical_form(path) {
+        Some(http) => http,
         None => path.trim_start_matches('/').to_owned(),
     };
     if path.is_empty() {
@@ -295,10 +292,23 @@ fn normalize_path(path: &str) -> Result<String, String> {
     Ok(path)
 }
 
-/// `(scheme, rest)` when `path` starts with a scheme and a colon (`adapter:/x`, `search:?q=1`).
-fn canonical_scheme(path: &str) -> Option<(&str, &str)> {
+/// The HTTP form of a canonical name: `<scheme>:/<rest>` becomes `<scheme>/<rest>`, `<scheme>:?<query>` becomes
+/// `<scheme>?<query>`, and `<scheme>:` or `<scheme>:/` becomes `<scheme>`; `<scheme>` is lower-case letters only.
+/// Nothing else is rewritten and nothing is ever trimmed (a query keeps its trailing `/`): any other text with a
+/// colon (`a:b/c`, `x:y:z`, `http://evil/x`, `adapter:sim/...`) is `None` and goes on as given.
+fn canonical_form(path: &str) -> Option<String> {
     let (scheme, rest) = path.split_once(':')?;
-    (!scheme.is_empty() && scheme.bytes().all(|b| b.is_ascii_lowercase())).then_some((scheme, rest))
+    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    match rest {
+        "" | "/" => Some(scheme.to_owned()),
+        _ if rest.starts_with('?') => Some(format!("{scheme}{rest}")),
+        _ => match rest.strip_prefix('/') {
+            Some(tail) if !tail.starts_with('/') => Some(format!("{scheme}/{tail}")),
+            _ => None,
+        },
+    }
 }
 
 /// RFC 7230 `tchar`: the only characters a token may use, so that it is valid in a header value and a subprotocol.
@@ -366,6 +376,9 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
         None => return Err("missing <path>".into()),
         Some(p) => normalize_path(p)?,
     };
+    if command == "exec" && path.contains('?') {
+        return Err("exec takes no query (?...) in its path; put the parameters in the JSON body".into());
+    }
     if parsed.positional.len() > max {
         return Err(format!("unexpected argument {:?}", parsed.positional[max]));
     }
@@ -459,4 +472,56 @@ pub fn refusal(status: u16, body: &[u8]) -> Option<i32> {
     };
     err_line(body, status);
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_path;
+
+    #[test]
+    fn a_lowercase_scheme_followed_by_slash_query_or_nothing_is_rewritten_to_the_http_form() {
+        for (given, want) in [
+            ("adapter:/sim/TickBrew/sim/SIM-001/orders", "adapter/sim/TickBrew/sim/SIM-001/orders"),
+            ("adapter:/cTrader/Fusion%20Markets/", "adapter/cTrader/Fusion%20Markets/"),
+            ("users:/me", "users/me"),
+            ("search:?q=eur&kind=instrument", "search?q=eur&kind=instrument"),
+            ("adapter:", "adapter"),
+            ("adapter:/", "adapter"),
+            // The HTTP form, with or without a leading slash, is what it was.
+            ("adapter/sim", "adapter/sim"),
+            ("/adapter/sim", "adapter/sim"),
+            ("search?q=eur", "search?q=eur"),
+        ] {
+            assert_eq!(normalize_path(given).as_deref(), Ok(want), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_query_is_never_trimmed() {
+        assert_eq!(normalize_path("search:?q=BTC/").as_deref(), Ok("search?q=BTC/"));
+        assert_eq!(normalize_path("search:?q=a/&kind=instrument/").as_deref(), Ok("search?q=a/&kind=instrument/"));
+        assert_eq!(normalize_path("search?q=BTC/").as_deref(), Ok("search?q=BTC/"));
+    }
+
+    #[test]
+    fn any_other_text_with_a_colon_is_passed_through_as_the_base_commit_did() {
+        for given in [
+            "a:b/c",
+            "x:y:z",
+            "http://evil/x",
+            "adapter:sim/TickBrew/sim/SIM-001",
+            "Adapter:/sim",
+            "adapter://x",
+        ] {
+            assert_eq!(normalize_path(given).as_deref(), Ok(given), "{given}");
+        }
+        assert_eq!(normalize_path("/a:b/c").as_deref(), Ok("a:b/c"), "a leading slash was always trimmed");
+    }
+
+    #[test]
+    fn empty_and_malformed_paths_stay_usage_errors() {
+        for bad in ["", "/", "//", "adapter/a b", "adapter/x#y", "search:?q=a b"] {
+            assert!(normalize_path(bad).is_err(), "{bad:?}");
+        }
+    }
 }

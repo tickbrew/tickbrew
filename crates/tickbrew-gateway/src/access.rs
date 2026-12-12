@@ -48,11 +48,14 @@ pub enum Requirement {
     Owner,
 }
 
-/// A grant was revoked; open watches of `user` under `path` must close.
+/// Open watches must close: a grant was revoked (`user` is the grantee) or an account was renamed (`user` is
+/// `None`, everyone watching under `path` is told the new canonical name).
 #[derive(Debug, Clone)]
 pub struct Revocation {
-    pub user: String,
+    pub user: Option<String>,
     pub path: String,
+    /// The account's new canonical name (`adapter:/...`) when the account was renamed.
+    pub renamed_to: Option<String>,
 }
 
 /// `true` when `prefix` is `path` or one of its ancestors (segment boundaries).
@@ -92,12 +95,37 @@ impl AccessControl {
             .insert(path.to_owned(), owner.to_owned());
     }
 
-    /// Forgets the owner of `path` (an account whose name changed). Grants on the path stay where they are.
-    pub fn clear_owner(&self, path: &str) {
-        self.owners
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
+    /// An account changed its name: the owner and every grant covered by `old` move to the same relative path
+    /// under `new`, and every open watch under `old` is closed, told `new_name`. The watches are told first, while
+    /// the old name still authorizes, and both locks stay held, so no decision sees a half-moved account.
+    pub fn rename(&self, old: &str, new: &str, new_name: &str) {
+        if old == new {
+            return;
+        }
+        let moved = |path: &str| format!("{new}{}", &path[old.len()..]);
+        let mut owners = self.owners.write().unwrap_or_else(|e| e.into_inner());
+        let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
+        let _ = self.revocations.send(Revocation {
+            user: None,
+            path: old.to_owned(),
+            renamed_to: Some(new_name.to_owned()),
+        });
+        let owned: Vec<String> = owners.keys().filter(|p| covers(old, p)).cloned().collect();
+        for path in owned {
+            if let Some(owner) = owners.remove(&path) {
+                owners.insert(moved(&path), owner);
+            }
+        }
+        let granted: Vec<(String, String)> = grants
+            .keys()
+            .filter(|(p, _)| covers(old, p))
+            .cloned()
+            .collect();
+        for (path, user) in granted {
+            if let Some(rights) = grants.remove(&(path.clone(), user.clone())) {
+                grants.entry((moved(&path), user)).or_default().extend(rights);
+            }
+        }
     }
 
     /// The owner of the longest owned prefix of `path`.
@@ -114,8 +142,11 @@ impl AccessControl {
     /// Rights `user` holds on `path`: everything for the owner, otherwise the union of grants on the path and
     /// its ancestors.
     pub fn rights_of(&self, user: &str, path: &str) -> BTreeSet<Right> {
-        if self.owner_of(path).as_deref() == Some(user) {
-            return [Right::Read, Right::Execute].into();
+        // A grant on a name nobody owns is inert.
+        match self.owner_of(path) {
+            None => return BTreeSet::new(),
+            Some(owner) if owner == user => return [Right::Read, Right::Execute].into(),
+            Some(_) => {}
         }
         let grants = self.grants.read().unwrap_or_else(|e| e.into_inner());
         grants
@@ -158,8 +189,9 @@ impl AccessControl {
             .is_some();
         if removed {
             let _ = self.revocations.send(Revocation {
-                user: grantee.to_owned(),
+                user: Some(grantee.to_owned()),
                 path: path.to_owned(),
+                renamed_to: None,
             });
         }
         removed
@@ -237,7 +269,7 @@ mod tests {
         let mut rx = a.subscribe_revocations();
         a.grant("/adapter/sim/TickBrew/sim/SIM-001", "bob", &[Right::Read]);
         assert!(a.revoke("/adapter/sim/TickBrew/sim/SIM-001", "bob"));
-        assert_eq!(rx.try_recv().unwrap().user, "bob");
+        assert_eq!(rx.try_recv().unwrap().user.as_deref(), Some("bob"));
         assert!(!a.revoke("/adapter/sim/TickBrew/sim/SIM-001", "bob"));
         assert!(
             a.authorize(
@@ -256,9 +288,30 @@ mod tests {
         assert!(a.authorize("alice", old, Requirement::Owner).is_err(), "unannounced: nobody owns it");
         a.set_owner(old, "alice");
         assert!(a.authorize("alice", &format!("{old}/orders"), Requirement::Right(Right::Execute)).is_ok());
-        a.clear_owner(old);
-        a.set_owner(new, "alice");
+        a.grant(old, "bob", &[Right::Read]);
+        a.grant(&format!("{old}/orders"), "carol", &[Right::Read]);
+        let mut rx = a.subscribe_revocations();
+        a.rename(old, new, "adapter:/x/New/demo/1");
         assert!(a.authorize("alice", old, Requirement::Owner).is_err());
         assert!(a.authorize("alice", new, Requirement::Owner).is_ok());
+        assert!(a.authorize("bob", &format!("{new}/orders"), Requirement::Right(Right::Read)).is_ok());
+        assert!(a.authorize("bob", old, Requirement::Right(Right::Read)).is_err());
+        assert!(a.authorize("carol", &format!("{new}/orders"), Requirement::Right(Right::Read)).is_ok());
+        assert!(a.authorize("carol", &format!("{new}/positions"), Requirement::Right(Right::Read)).is_err());
+        assert!(a.grants_on(old).is_empty());
+        let told = rx.try_recv().unwrap();
+        assert_eq!(
+            (told.user, told.path, told.renamed_to.as_deref()),
+            (None, old.to_owned(), Some("adapter:/x/New/demo/1"))
+        );
+    }
+
+    #[test]
+    fn a_grant_on_a_name_nobody_owns_is_inert() {
+        let a = AccessControl::new(HashMap::new());
+        a.grant("/adapter/x/B/demo/1", "bob", &[Right::Read]);
+        assert!(a.rights_of("bob", "/adapter/x/B/demo/1/orders").is_empty());
+        a.set_owner("/adapter/x/B/demo/1", "alice");
+        assert!(a.rights_of("bob", "/adapter/x/B/demo/1/orders").contains(&Right::Read));
     }
 }

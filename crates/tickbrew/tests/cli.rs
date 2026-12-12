@@ -582,6 +582,32 @@ fn usage_errors_exit_2_with_a_message_and_usage_on_stderr() {
 }
 
 #[test]
+fn exec_takes_no_query_in_its_path_and_fails_before_any_connection() {
+    for path in [
+        "adapter/sim/TickBrew/sim/SIM-001/orders?x=1",
+        "adapter:/sim/TickBrew/sim/SIM-001/orders?x=1",
+        "search:?q=eur",
+    ] {
+        let out = run(&mut tickbrew(None, None, &["exec", path, "{}"]));
+        assert_eq!(code(&out), 2, "{path}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("exec takes no query"), "{path}: {err}");
+        assert!(err.contains("usage: tickbrew exec"), "{path}: {err}");
+        assert!(out.stdout.is_empty(), "{path}: nothing on stdout");
+    }
+    // `read` and `watch` keep accepting a query: with no server to reach they fail later than a usage error.
+    for command in ["read", "watch"] {
+        let out = run(&mut tickbrew(
+            Some("127.0.0.1:1".parse().unwrap()),
+            Some(ALICE),
+            &[command, "search:?q=eur"],
+        ));
+        assert_eq!(code(&out), 4, "{command}: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("usage: tickbrew"), "{command}");
+    }
+}
+
+#[test]
 fn help_for_each_subcommand_documents_exit_codes_and_the_token_rule() {
     for command in ["read", "watch", "exec"] {
         let out = run(&mut tickbrew(None, None, &[command, "--help"]));

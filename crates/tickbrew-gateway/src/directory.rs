@@ -126,6 +126,13 @@ impl Directory {
             return;
         };
         let parts = [&info.adapter, &info.broker, &info.environment, &info.number];
+        if let Some(part) = parts.iter().find(|p| p.is_empty() || **p == "." || **p == "..") {
+            eprintln!(
+                "tickbrew: WARN: ignoring the announcement of account {:?}: a name part is {part:?}, which can never name an object",
+                info.account
+            );
+            return;
+        }
         let account = DirAccount {
             wire_id: info.account.clone(),
             adapter: info.adapter.clone(),
@@ -151,15 +158,32 @@ impl Directory {
                 .collect(),
         };
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        self.access.set_owner(&account.access_path, owner);
+        // The first holder of a name keeps it: another account asking for it is refused.
+        if let Some(holder) = inner
+            .accounts
+            .iter()
+            .find(|a| a.key == account.key && a.wire_id != info.account)
+        {
+            eprintln!(
+                "tickbrew: WARN: ignoring the announcement of account {:?}: its name {} is held by account {:?}",
+                info.account, account.key, holder.wire_id
+            );
+            return;
+        }
         match inner.accounts.iter_mut().find(|a| a.wire_id == info.account) {
             Some(old) => {
                 if old.access_path != account.access_path {
-                    self.access.clear_owner(&old.access_path);
+                    // The owner and the grants follow the account; the watches under the old name are closed.
+                    self.access
+                        .rename(&old.access_path, &account.access_path, &account.key);
                 }
+                self.access.set_owner(&account.access_path, owner);
                 *old = account;
             }
-            None => inner.accounts.push(account),
+            None => {
+                self.access.set_owner(&account.access_path, owner);
+                inner.accounts.push(account);
+            }
         }
     }
 
