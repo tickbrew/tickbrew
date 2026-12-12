@@ -22,6 +22,15 @@ export function formatHundredths(h: number): string {
   return `${sign}${Math.floor(a / 100)}.${String(a % 100).padStart(2, '0')}`;
 }
 
+/** An instrument's `tick_size` as whole hundredths, or null when the 2-decimal order gesture cannot represent it. */
+export function tickToHundredths(tick: string | null | undefined): number | null {
+  if (tick == null) return null;
+  try {
+    const h = parseHundredths(tick);
+    return h > 0 ? h : null;
+  } catch { return null; }
+}
+
 /** Snap integer hundredths to the nearest tick (ties round up), using integer arithmetic only. */
 export function snapHundredths(h: number, tick: number = TICK_HUNDREDTHS): number {
   const q = Math.floor((h + Math.floor(tick / 2)) / tick);
@@ -41,8 +50,8 @@ export function cursorToDecimal(cursorPrice: number): string {
 }
 
 /** Cursor coordinate -> snapped order price string. */
-export function snapCursorPrice(cursorPrice: number): string {
-  return snapPrice(cursorToDecimal(cursorPrice));
+export function snapCursorPrice(cursorPrice: number, tick: number = TICK_HUNDREDTHS): string {
+  return snapPrice(cursorToDecimal(cursorPrice), tick);
 }
 
 /** Chart-only conversion of a decimal string to a number for drawing. Never used for order prices on the wire. */

@@ -1,6 +1,7 @@
 // Pure mapping from the order state (authoritative or client-local) to what the chart and the panel show.
 
-import type { Fill, Order, OrderView } from './model.ts';
+import type { Fill, Order, OrderView, Quote } from './model.ts';
+import { formatSize } from './names.ts';
 
 export type Tone = 'faint' | 'pending' | 'working' | 'filled' | 'terminal-red' | 'unknown';
 export type LineKind = 'dashed-faint' | 'dashed' | 'solid' | 'none' | 'red' | 'amber';
@@ -145,4 +146,9 @@ export function formatTs(tsNs: number | null): string {
 export function linePrice(o: Order): string {
   if (o.order_type === 'stop') return o.trigger_price ?? o.price ?? '';
   return o.price ?? o.trigger_price ?? '';
+}
+
+/** Texts of the quote readout; a size the source does not give is shown as a dash. */
+export function quoteReadout(q: Quote): { bid: string; ask: string; bidSize: string; askSize: string } {
+  return { bid: q.bid, ask: q.ask, bidSize: formatSize(q.bid_size), askSize: formatSize(q.ask_size) };
 }

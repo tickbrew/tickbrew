@@ -1,6 +1,7 @@
 // HTTP + WebSocket access to the Gateway (docs/gateway-api-v1.md). Bearer header for HTTP, subprotocols for WS.
 
-import type { AccountInfo, Order, Quote } from './model.ts';
+import type { Order, Quote, SearchResult } from './model.ts';
+import { httpPath, quotesPath } from './names.ts';
 import { submitBody, type SubmitIntent } from './gesture.ts';
 
 export interface Config { serverUrl: string; token: string }
@@ -9,8 +10,9 @@ export function baseUrl(serverUrl: string): string {
   return serverUrl === '' ? window.location.origin : serverUrl.replace(/\/+$/, '');
 }
 
-function nsUrl(cfg: Config, path: string): string {
-  return `${baseUrl(cfg.serverUrl)}/v1/ns/${path}`;
+/** URL of a canonical name (`adapter:/...`, `search:?...`): the scheme colon is dropped, segments stay as delivered. */
+function nsUrl(cfg: Config, canonical: string): string {
+  return `${baseUrl(cfg.serverUrl)}/v1/ns/${httpPath(canonical)}`;
 }
 
 function wsUrl(cfg: Config, path: string): string {
@@ -25,10 +27,43 @@ export function wsProtocols(token: string): string[] {
   return ['tickbrew.v1', `bearer.${token}`];
 }
 
-export async function listAccounts(cfg: Config): Promise<AccountInfo[]> {
-  const r = await fetch(nsUrl(cfg, 'accounts'), { headers: authHeaders(cfg.token) });
-  if (!r.ok) throw new Error(`accounts: HTTP ${r.status}`);
-  return ((await r.json()) as { accounts: AccountInfo[] }).accounts;
+async function search(cfg: Config, query: string): Promise<SearchResult[]> {
+  const r = await fetch(nsUrl(cfg, `search:?${query}`), { headers: authHeaders(cfg.token) });
+  if (!r.ok) throw new Error(`search: HTTP ${r.status}`);
+  return ((await r.json()) as { results: SearchResult[] }).results;
+}
+
+/** The accounts the caller can read (`search:?kind=account`); each result's `path` is the account's canonical name. */
+export function searchAccounts(cfg: Config): Promise<SearchResult[]> {
+  return search(cfg, 'kind=account');
+}
+
+export interface InstrumentQuery { q: string; adapter?: string; environment?: string; limit?: number }
+
+/** Instruments matching `q` among what the caller can read (`search:?kind=instrument&q=...`). */
+export function searchInstruments(cfg: Config, f: InstrumentQuery): Promise<SearchResult[]> {
+  const parts = ['kind=instrument'];
+  if (f.q !== '') parts.push(`q=${encodeURIComponent(f.q)}`);
+  if (f.adapter) parts.push(`adapter=${encodeURIComponent(f.adapter)}`);
+  if (f.environment) parts.push(`environment=${encodeURIComponent(f.environment)}`);
+  if (f.limit !== undefined) parts.push(`limit=${f.limit}`);
+  return search(cfg, parts.join('&'));
+}
+
+export interface InstrumentEntry { path: string; symbol: string; kind: string; tick_size?: string; price_precision?: number }
+
+/** The instrument entry (`<account>/instruments/<kind>/<symbol>`), or null when it cannot be read. */
+export async function readInstrument(cfg: Config, instrumentPath: string): Promise<InstrumentEntry | null> {
+  const r = await fetch(nsUrl(cfg, instrumentPath), { headers: authHeaders(cfg.token) });
+  return r.ok ? ((await r.json()) as InstrumentEntry) : null;
+}
+
+/** The last quote of an instrument; null before the first one (`404`). Read first, then watch. */
+export async function readLastQuote(cfg: Config, instrumentPath: string): Promise<Quote | null> {
+  const r = await fetch(nsUrl(cfg, quotesPath(instrumentPath)), { headers: authHeaders(cfg.token) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`quotes: HTTP ${r.status}`);
+  return (await r.json()) as Quote;
 }
 
 export type SubmitResult =
@@ -39,7 +74,7 @@ export type SubmitResult =
 export async function submitOrder(cfg: Config, intent: SubmitIntent): Promise<SubmitResult> {
   let r: Response;
   try {
-    r = await fetch(nsUrl(cfg, `accounts/${intent.account}/orders`), {
+    r = await fetch(nsUrl(cfg, `${intent.account}/orders`), {
       method: 'POST',
       headers: { ...authHeaders(cfg.token), 'Content-Type': 'application/json' },
       body: JSON.stringify(submitBody(intent)),
@@ -62,7 +97,7 @@ export interface WatchHandlers<T> {
   onClosed(info: { code: number; reason?: string; revoked: boolean }): void;
 }
 
-/** Open a watch. Returns a close function. A `closed/grant_revoked` message or close code 4403 means revoked. */
+/** Open a watch on a canonical name. Returns a close function. A `closed/grant_revoked` message or close code 4403 means revoked. */
 export function watch<T extends { type?: string; reason?: string }>(cfg: Config, path: string, h: WatchHandlers<T>): () => void {
   const ws = new WebSocket(wsUrl(cfg, path), wsProtocols(cfg.token));
   let revoked = false;

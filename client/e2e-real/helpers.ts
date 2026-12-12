@@ -6,11 +6,18 @@ import { WebSocket } from 'ws';
 import { SCRIPT_BAND, SHOTS_DIR, TICKBREW_BIN } from './env.ts';
 import { awaitExit, killAndWait, watchChild, type WatchedChild } from './setup-util.ts';
 
+/** Canonical names of the development configuration's simulated accounts (alice owns SIM-001, bob SIM-002). */
+export const SIM1 = 'adapter:/sim/TickBrew/sim/SIM-001';
+export const SIM2 = 'adapter:/sim/TickBrew/sim/SIM-002';
+/** HTTP path (without the `/v1/ns/` prefix) of a canonical name: the scheme colon is dropped, nothing is re-encoded. */
+export const http = (canonical: string): string => canonical.replace(/^([a-z]+):/, '$1');
+export const nsPath = (canonical: string): string => `/v1/ns/${http(canonical)}`;
+
 export type Token = 'dev-alice' | 'dev-bob';
 export const VIEWPORT = { width: 1280, height: 720 };
 
 export interface Order {
-  command_id: string; account: string; symbol: string; side: string; price: string; state: string;
+  command_id: string; path: string; symbol: string; side: string; price: string; state: string;
   reason: string | null; unknown_reason: string | null; late: boolean;
   order_type?: string; quantity?: string; filled_quantity?: string; avg_px?: string | null;
   fills: Array<{ price: string; quantity: string; ts_event: number; trade_id?: string; position_id?: string }>;
@@ -70,19 +77,19 @@ export function api(baseURL: string, token: Token | null): Promise<APIRequestCon
   return request.newContext({ baseURL, extraHTTPHeaders: token ? bearer(token) : {} });
 }
 
-export async function orders(ctx: APIRequestContext, account = 'SIM-001'): Promise<Order[]> {
-  const r = await ctx.get(`/v1/ns/accounts/${account}/orders`);
+export async function orders(ctx: APIRequestContext, account = SIM1): Promise<Order[]> {
+  const r = await ctx.get(`${nsPath(account)}/orders`);
   expect(r.status()).toBe(200);
   return ((await r.json()) as { orders: Order[] }).orders;
 }
 
 export const grant = (ctx: APIRequestContext, user: string) =>
-  ctx.post('/v1/ns/accounts/SIM-001', { data: { op: 'grant', user, rights: ['read'] } });
+  ctx.post(nsPath(SIM1), { data: { op: 'grant', user, rights: ['read'] } });
 export const revoke = (ctx: APIRequestContext, user: string) =>
-  ctx.post('/v1/ns/accounts/SIM-001', { data: { op: 'revoke', user } });
+  ctx.post(nsPath(SIM1), { data: { op: 'revoke', user } });
 
 export function submitBody(price: string, commandId: string): Record<string, string> {
-  return { op: 'submit', command_id: commandId, symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price };
+  return { op: 'submit', command_id: commandId, instrument: 'cfd/SYN', side: 'buy', order_type: 'limit', quantity: '1', price };
 }
 
 /** The engine command log: one NDJSON line per command the engine received. Missing file means no command. */
@@ -108,7 +115,7 @@ function trackOrdersWatches(page: Page): void {
   const list: OrdersSocket[] = [];
   ordersSockets.set(page, list);
   page.on('websocket', (ws) => {
-    const m = /\/accounts\/([^/]+)\/orders$/.exec(new URL(ws.url()).pathname);
+    const m = /^\/v1\/ns\/(adapter\/.+)\/orders$/.exec(new URL(ws.url()).pathname);
     if (!m) return;
     const sock: OrdersSocket = { account: m[1]!, snapshot: false, closed: false };
     list.push(sock);
@@ -123,14 +130,14 @@ function trackOrdersWatches(page: Page): void {
  * Wait until the page's current `orders` watch of `account` has delivered its `snapshot`. Submit only after this, so
  * every state of the order reaches the page as a live `order_update` frame.
  */
-export async function ordersReady(page: Page, account = 'SIM-001'): Promise<void> {
+export async function ordersReady(page: Page, account = SIM1): Promise<void> {
   await expect.poll(() => {
-    const s = [...(ordersSockets.get(page) ?? [])].reverse().find((x) => x.account === account);
+    const s = [...(ordersSockets.get(page) ?? [])].reverse().find((x) => x.account === http(account));
     return s !== undefined && s.snapshot && !s.closed;
   }, { timeout: 15_000, message: `orders watch of ${account} delivered its snapshot` }).toBe(true);
 }
 
-const OWN_ACCOUNT: Record<Token, string> = { 'dev-alice': 'SIM-001', 'dev-bob': 'SIM-002' };
+const OWN_ACCOUNT: Record<Token, string> = { 'dev-alice': SIM1, 'dev-bob': SIM2 };
 
 /** Open the app as `token` and wait until the connection, the user's own account and the chart canvas are up. */
 export async function openApp(page: Page, baseURL: string, token: Token): Promise<void> {

@@ -18,6 +18,15 @@
       </select>
     </label>
     <label>Account <select id="account"></select></label>
+    <div class="symbol-box">
+      <label>Symbol <input id="symbol" data-testid="symbol" placeholder="search instruments" size="18" autocomplete="off" /></label>
+      <ul id="symbol-results" data-testid="symbol-results" hidden></ul>
+    </div>
+    <span id="quote" class="quote" data-testid="quote">
+      <b id="quote-symbol" data-testid="quote-symbol"></b>
+      bid <span id="quote-bid" data-testid="quote-bid"></span> × <span id="quote-bid-size" data-testid="quote-bid-size"></span>
+      ask <span id="quote-ask" data-testid="quote-ask"></span> × <span id="quote-ask-size" data-testid="quote-ask-size"></span>
+    </span>
     <span id="conn" class="conn" data-testid="conn">connecting</span>
   </header>
   <div id="banner" class="banner" role="alert" hidden></div>

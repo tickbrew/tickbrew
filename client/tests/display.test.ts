@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { displayFor, formatTs, orderLineLabel, orderSummary, UNKNOWN_TEXT } from '../src/display.ts';
+import { quoteReadout, displayFor, formatTs, orderLineLabel, orderSummary, UNKNOWN_TEXT } from '../src/display.ts';
 import type { Order, OrderView } from '../src/model.ts';
 
 function order(state: Order['state'], extra: Partial<Order> = {}): OrderView {
   const o: Order = {
-    command_id: 'c1', account: 'SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price: '99.75',
+    command_id: 'c1', path: 'adapter:/sim/TickBrew/sim/SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1', price: '99.75',
     state, history: [{ state: 'forwarded', ts_gateway: 1765000000000000000 }, { state, ts_event: 1765000000250000000 }], ...extra,
   };
   return { command_id: 'c1', account: 'SIM-001', side: 'buy', price: '99.75', quantity: '1', order: o, localTs: 0 };
@@ -134,5 +134,15 @@ describe('line labels and summary by order type', () => {
   it('a local placeholder keeps the v0 text', () => {
     expect(orderLineLabel(local('sending'), 'Sending', false)).toBe('Buy 1 @ 99.75 · Sending');
     expect(orderSummary(local('sending'))).toBe('Buy limit 1 @ 99.75');
+  });
+});
+
+describe('quote readout', () => {
+  it('shows prices and sizes as delivered', () => {
+    expect(quoteReadout({ bid: '99.75', ask: '100.00', bid_size: '10', ask_size: '12', ts_event: 1 }))
+      .toEqual({ bid: '99.75', ask: '100.00', bidSize: '10', askSize: '12' });
+  });
+  it('shows a dash, never 0, for sizes a source does not give', () => {
+    expect(quoteReadout({ bid: '1.08500', ask: '1.08510', ts_event: 1 })).toEqual({ bid: '1.08500', ask: '1.08510', bidSize: '—', askSize: '—' });
   });
 });

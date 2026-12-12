@@ -2,10 +2,12 @@
 
 import { CandleAggregator } from './candles.ts';
 import type { ChartPort, FillMarker, OrderLine } from './chart/port.ts';
-import { displayFor, formatTs, orderLineLabel, orderSummary } from './display.ts';
+import { tickToHundredths } from './decimal.ts';
+import { displayFor, formatTs, orderLineLabel, orderSummary, quoteReadout } from './display.ts';
 import * as api from './api.ts';
 import { MenuSession, type SubmitIntent } from './gesture.ts';
-import type { AccountInfo, OrderView } from './model.ts';
+import type { OrderView, Quote, SearchResult } from './model.ts';
+import { accountLabel, accountParts, decodeSegment, instrumentRef, quotesPath } from './names.ts';
 import { OrderStore } from './store.ts';
 
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -17,7 +19,13 @@ export class App {
   private closeOrders: (() => void) | null = null;
   private gen = 0;
   private baseUrl = '';
+  /** Canonical name of the selected account. */
   private account = '';
+  /** The charted instrument: its name, `<kind>/<symbol>` relative to the account, decoded symbol, and order tick. */
+  private instrument: { path: string; ref: string; symbol: string; tick: number | null } | null = null;
+  private instGen = 0;
+  private searchSeq = 0;
+  private searchTimer: ReturnType<typeof setTimeout> | null = null;
   private firstQuote = true;
   private menu: MenuSession | null = null;
 
@@ -33,11 +41,27 @@ export class App {
     this.chart.mount($('chart'));
     this.chart.onContextMenuPrice((p, x, y) => this.openMenu(p, x, y));
     this.store.onChange(() => this.render());
-    document.addEventListener('pointerdown', (e) => { if (!$('menu').contains(e.target as Node)) this.closeMenu(); });
-    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') this.closeMenu(); });
+    document.addEventListener('pointerdown', (e) => {
+      if (!$('menu').contains(e.target as Node)) this.closeMenu();
+      if (!$('symbol-results').contains(e.target as Node) && e.target !== $('symbol')) this.hideResults();
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { this.closeMenu(); this.hideResults(); } });
     $('user').addEventListener('change', () => void this.connect());
     $('server-url').addEventListener('change', () => void this.connect());
-    $('account').addEventListener('change', () => { this.account = ($('account') as HTMLSelectElement).value; this.watchOrders(); });
+    $('account').addEventListener('change', () => {
+      this.account = ($('account') as HTMLSelectElement).value;
+      this.watchOrders();
+      void this.useDefaultInstrument(this.gen);
+    });
+    $('symbol').addEventListener('input', () => {
+      if (this.searchTimer) clearTimeout(this.searchTimer);
+      this.searchTimer = setTimeout(() => void this.runSearch(), 150);
+    });
+    $('symbol').addEventListener('keydown', (e) => {
+      if ((e as KeyboardEvent).key !== 'Enter') return;
+      const first = $('symbol-results').querySelector('li[data-path]') as HTMLElement | null;
+      if (first?.dataset['path']) void this.chooseInstrument(first.dataset['path'], this.gen);
+    });
     void this.connect();
   }
 
@@ -51,7 +75,8 @@ export class App {
   private async connect(): Promise<void> {
     const gen = ++this.gen;
     this.closeMenu();
-    this.closeQuotes?.(); this.closeQuotes = null;
+    this.stopInstrument();
+    this.hideResults();
     this.closeOrders?.(); this.closeOrders = null;
     this.banner(null);
     this.store.clear();
@@ -65,9 +90,9 @@ export class App {
       this.agg = new CandleAggregator();
       this.firstQuote = true;
     }
-    let accounts: AccountInfo[];
+    let accounts: SearchResult[];
     try {
-      accounts = await api.listAccounts(cfg);
+      accounts = await api.searchAccounts(cfg);
     } catch (e) {
       if (gen !== this.gen) return;
       this.setConn('offline');
@@ -79,26 +104,147 @@ export class App {
     sel.innerHTML = '';
     for (const a of accounts) {
       const o = document.createElement('option');
-      o.value = a.account;
-      o.textContent = `${a.account} (${a.owner}${a.rights.includes('execute') ? '' : ', read-only'})`;
+      o.value = a.path;
+      o.textContent = accountLabel(a.path);
       sel.appendChild(o);
     }
     this.account = sel.value;
     this.setConn('connected');
-    this.watchQuotes(gen, cfg);
-    if (this.account) this.watchOrders();
+    if (this.account) { this.watchOrders(); void this.useDefaultInstrument(gen); }
   }
 
-  private watchQuotes(gen: number, cfg: api.Config): void {
-    this.closeQuotes = api.watch<api.QuoteMsg>(cfg, 'market/SYN/quotes', {
-      onMessage: (m) => {
-        if (gen !== this.gen || m.type !== 'quote') return;
-        const c = this.agg.push(m);
-        if (!c) return;
-        if (this.firstQuote) { this.firstQuote = false; this.chart.setCandles(this.agg.candles); } else this.chart.updateQuote(c);
+  // ---- instruments ----
+  /** Adapter and environment of the selected account; the search is further restricted to the account's own instruments. */
+  private accountFilter(): { adapter?: string; environment?: string } {
+    const p = accountParts(this.account);
+    return p ? { adapter: p.adapter, environment: p.environment } : {};
+  }
+
+  private stopInstrument(): void {
+    this.instGen++;
+    this.closeQuotes?.(); this.closeQuotes = null;
+    this.instrument = null;
+    this.showQuote(null, '');
+    if (!this.firstQuote) this.chart.setCandles([]); // the previous instrument's prices mean nothing for the next
+    this.agg = new CandleAggregator();
+    this.firstQuote = true;
+  }
+
+  private showQuote(q: Quote | null, symbol: string): void {
+    const r = q ? quoteReadout(q) : { bid: '', ask: '', bidSize: '', askSize: '' };
+    $('quote-symbol').textContent = symbol;
+    $('quote-bid').textContent = r.bid;
+    $('quote-bid-size').textContent = r.bidSize;
+    $('quote-ask').textContent = r.ask;
+    $('quote-ask-size').textContent = r.askSize;
+  }
+
+  /** The account's first instrument as the Gateway lists it (no list of our own). */
+  private async useDefaultInstrument(gen: number): Promise<void> {
+    const account = this.account;
+    this.stopInstrument();
+    if (!account) return;
+    const inst = this.instGen;
+    let results: SearchResult[];
+    try {
+      results = await api.searchInstruments(this.cfg(), { q: '', ...this.accountFilter(), limit: 50 });
+    } catch (e) {
+      if (gen === this.gen && account === this.account && inst === this.instGen) this.banner(`Cannot list instruments: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    if (gen !== this.gen || account !== this.account || inst !== this.instGen) return;
+    const first = results.find((r) => instrumentRef(r.path, account) !== null);
+    if (first) await this.chooseInstrument(first.path, gen);
+  }
+
+  /** Chart an instrument of the selected account: read its entry and last quote, then watch its quotes. */
+  private async chooseInstrument(path: string, gen: number): Promise<void> {
+    const account = this.account;
+    const ref = instrumentRef(path, account);
+    if (!ref || gen !== this.gen) return;
+    this.hideResults();
+    ($('symbol') as HTMLInputElement).value = '';
+    this.stopInstrument();
+    const inst = this.instGen;
+    const cfg = this.cfg();
+    const symbol = decodeSegment(ref.slice(ref.indexOf('/') + 1));
+    const live = (): boolean => gen === this.gen && account === this.account && inst === this.instGen;
+    this.instrument = { path, ref, symbol, tick: null };
+    this.showQuote(null, symbol);
+    const entry = await api.readInstrument(cfg, path).catch(() => null);
+    if (!live()) return;
+    this.instrument.tick = tickToHundredths(entry?.tick_size);
+    const last = await api.readLastQuote(cfg, path).catch(() => null);
+    if (!live()) return;
+    if (last) this.onQuote(last, symbol);
+    this.closeQuotes = api.watch<api.QuoteMsg>(cfg, quotesPath(path), {
+      onMessage: (m) => { if (live() && m.type === 'quote') this.onQuote(m, symbol); },
+      onClosed: (info) => {
+        if (!live()) return;
+        if (info.revoked) this.banner(`Access to ${account} was revoked.`);
+        else this.setConn('quotes disconnected');
       },
-      onClosed: () => { if (gen === this.gen) this.setConn('quotes disconnected'); },
     });
+  }
+
+  private onQuote(q: Quote, symbol: string): void {
+    this.showQuote(q, symbol);
+    const c = this.agg.push(q);
+    if (!c) return;
+    if (this.firstQuote) { this.firstQuote = false; this.chart.setCandles(this.agg.candles); } else this.chart.updateQuote(c);
+  }
+
+  private hideResults(): void {
+    this.searchSeq++; // an answer still in flight is dropped
+    if (this.searchTimer) { clearTimeout(this.searchTimer); this.searchTimer = null; }
+    const ul = $('symbol-results');
+    ul.innerHTML = '';
+    ul.hidden = true;
+  }
+
+  private async runSearch(): Promise<void> {
+    const text = ($('symbol') as HTMLInputElement).value.trim();
+    if (text === '') { this.hideResults(); return; }
+    const seq = ++this.searchSeq;
+    const account = this.account;
+    let results: SearchResult[];
+    try {
+      results = await api.searchInstruments(this.cfg(), { q: text, ...this.accountFilter(), limit: 20 });
+    } catch (e) {
+      if (seq === this.searchSeq) this.showResults([], `Search failed: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    if (seq !== this.searchSeq || account !== this.account) return;
+    this.showResults(account ? results.filter((r) => instrumentRef(r.path, account) !== null) : results, null);
+  }
+
+  private showResults(results: SearchResult[], error: string | null): void {
+    const ul = $('symbol-results');
+    ul.innerHTML = '';
+    for (const r of results) {
+      const li = document.createElement('li');
+      li.setAttribute('data-testid', 'symbol-result');
+      li.dataset['path'] = r.path;
+      const parts = accountParts(r.path.replace(/\/instruments\/.*$/, ''));
+      const where = [r.adapter ?? parts?.adapter, r.broker ?? parts?.broker, r.environment ?? parts?.environment].filter((x) => x).join(' · ');
+      const title = document.createElement('span');
+      title.className = 'title';
+      title.textContent = r.title;
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      meta.textContent = where;
+      li.append(title, meta);
+      li.addEventListener('click', () => void this.chooseInstrument(r.path, this.gen));
+      ul.appendChild(li);
+    }
+    if (results.length === 0) {
+      const li = document.createElement('li');
+      li.className = 'none';
+      li.setAttribute('data-testid', 'symbol-none');
+      li.textContent = error ?? 'No instruments found';
+      ul.appendChild(li);
+    }
+    ul.hidden = false;
   }
 
   private watchOrders(): void {
@@ -111,7 +257,7 @@ export class App {
     const account = this.account;
     const gen = this.gen;
     const live = (): boolean => gen === this.gen && account === this.account;
-    this.closeOrders = api.watch<api.OrdersMsg>(this.cfg(), `accounts/${account}/orders`, {
+    this.closeOrders = api.watch<api.OrdersMsg>(this.cfg(), `${account}/orders`, {
       onMessage: (m) => {
         if (!live()) return;
         if (m.type === 'snapshot') this.store.applySnapshot(m.orders);
@@ -128,10 +274,11 @@ export class App {
 
   // ---- gesture ----
   private openMenu(cursorPrice: number, x: number, y: number): void {
-    if (!this.account) return;
+    const inst = this.instrument;
+    if (!this.account || !inst || inst.tick === null) return; // no instrument, or a tick the order gesture cannot snap to
     let session: MenuSession;
     try {
-      session = new MenuSession(this.account, cursorPrice, (i) => void this.submit(i));
+      session = new MenuSession(this.account, inst.ref, cursorPrice, (i) => void this.submit(i), undefined, inst.tick);
     } catch { return; }
     this.menu = session;
     const el = $('menu');
@@ -168,8 +315,12 @@ export class App {
     const markers: FillMarker[] = [];
     const tbody = $('orders').querySelector('tbody')!;
     tbody.innerHTML = '';
+    const symbol = this.instrument?.symbol;
     for (const v of views) {
       const d = displayFor(v);
+      // The chart shows the charted instrument's orders only; the panel lists the whole account.
+      const onChart = !symbol || !v.order || v.order.symbol === symbol;
+      if (!onChart) { tbody.appendChild(rowFor(v, d)); continue; }
       if (d.showLine && v.price !== '') lines.push({ id: v.command_id, price: v.price, kind: d.line, side: v.side, label: orderLineLabel(v, d.label, d.late) });
       for (const [i, f] of d.fills.entries()) {
         markers.push({ id: `${v.command_id}#${i}`, orderId: v.command_id, price: f.price, timeMs: Math.round(f.ts_event / 1e6), side: v.side,

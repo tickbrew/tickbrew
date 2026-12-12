@@ -33,3 +33,13 @@ tr[data-tone="unknown"] .state, tr[data-tone="unknown"] .reason { color: var(--o
 .ctxmenu button:hover { background: var(--navy); }
 .ctxmenu button[data-side="buy"] { color: var(--green); }
 .ctxmenu button[data-side="sell"] { color: var(--red); }
+
+.symbol-box { position: relative; }
+#symbol-results { position: absolute; z-index: 900; top: 100%; left: 0; min-width: 360px; margin: 4px 0 0; padding: 4px; list-style: none; background: var(--panel); border: 1px solid var(--blue); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
+#symbol-results[hidden] { display: none; }
+#symbol-results li { padding: 4px 8px; border-radius: 4px; cursor: pointer; display: flex; flex-direction: column; }
+#symbol-results li:hover { background: var(--navy); }
+#symbol-results li.none { cursor: default; color: var(--muted); }
+#symbol-results .meta { color: var(--muted); font-size: 11px; }
+.quote { color: var(--muted); font-variant-numeric: tabular-nums; }
+.quote b { color: var(--ink); margin-right: 6px; }

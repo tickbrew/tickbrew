@@ -52,7 +52,7 @@ export class OrderStore {
     const first = o.history[0];
     const ts = prev?.localTs ?? (first?.ts_gateway ?? first?.ts_event ?? nowMs * 1e6) / 1e6;
     this.views.set(key, {
-      command_id: o.command_id, account: o.account, side: o.side, price: linePrice(o), quantity: o.quantity,
+      command_id: o.command_id, account: o.path, side: o.side, price: linePrice(o), quantity: o.quantity,
       order: o, localTs: ts, localLate: prev?.local === 'unknown' || prev?.localLate === true,
     });
     return true;

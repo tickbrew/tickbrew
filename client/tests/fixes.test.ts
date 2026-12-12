@@ -14,7 +14,7 @@ describe('watch close (finding 1)', () => {
     vi.stubGlobal('WebSocket', FakeWS);
     const got: unknown[] = [];
     const closed: unknown[] = [];
-    const close = api.watch({ serverUrl: 'http://h:1', token: 'dev-alice' }, 'accounts/SIM-001/orders', { onMessage: (m) => got.push(m), onClosed: (i) => closed.push(i) });
+    const close = api.watch({ serverUrl: 'http://h:1', token: 'dev-alice' }, 'adapter:/sim/TickBrew/sim/SIM-001/orders', { onMessage: (m) => got.push(m), onClosed: (i) => closed.push(i) });
     const ws = sockets[0]!;
     const handler = ws.onmessage!; // a frame the browser already queued for the old handler
     handler({ data: JSON.stringify({ type: 'snapshot', orders: [] }) });
@@ -29,7 +29,7 @@ describe('watch close (finding 1)', () => {
 });
 
 describe('client-side Unknown resolved later keeps a late mark (finding 4)', () => {
-  const o = (state: Order['state']): Order => ({ command_id: 'aaaaaaaa-0000-4000-8000-000000000001', account: 'SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit',
+  const o = (state: Order['state']): Order => ({ command_id: 'aaaaaaaa-0000-4000-8000-000000000001', path: 'adapter:/sim/TickBrew/sim/SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit',
     quantity: '1', price: '99.75', state, late: false, history: [{ state, ts_event: 1 }] });
   it('shows late although the server did not set late', () => {
     const s = new OrderStore();
@@ -70,7 +70,7 @@ describe('uuid fallback (finding 5)', () => {
 describe('409 conflict is shown as Refused (finding 6)', () => {
   it('submitOrder reports the contract error and the display is red Refused', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: { code: 'conflict', message: 'command_id already used' } }), { status: 409 })));
-    const r = await api.submitOrder({ serverUrl: 'http://h:1', token: 't' }, { commandId: 'c', account: 'SIM-002', side: 'buy', price: '1.00' });
+    const r = await api.submitOrder({ serverUrl: 'http://h:1', token: 't' }, { commandId: 'c', account: 'SIM-002', instrument: 'cfd/SYN', side: 'buy', price: '1.00' });
     expect(r).toMatchObject({ kind: 'response', status: 409, errorCode: 'conflict' });
     const s = new OrderStore();
     s.addSending({ commandId: 'c', account: 'SIM-002', side: 'buy', price: '1.00', nowMs: 1 });
