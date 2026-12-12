@@ -156,11 +156,11 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
 | T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
 | T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | done (verifier PASS; Neon recheck 4/4 FIXED; 1 new major + 1 minor carried into T4) | `be38268`, `bd80a82` |
-| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | code done, verifier and Neon pending (plus T5 close-reason race and T3 release races T4-a/T4-b) | bdcb5b4 |
+| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | code done; verifier PASS (no blocker, 5 advisories); Neon pending | `bdcb5b4`, `febab6d` |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
-| T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
+| T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | moved to its own feature after the maintainer's browser tests (L18) | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
@@ -376,3 +376,14 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   `settings.accounts` still refuses a cTrader id (harmless while trading is off). No test for the T4-b rate-limiter
   path and no e2e for a rename racing a live watch. Next: independent verifier (risk 2) and Neon on bdcb5b4, one
   correction batch, recheck limited to blockers.
+
+- L18 (2026-12-12): T4 independent verifier (risk 2) on `bdcb5b4`: S2, S6, T4-a/T4-b and the rename close reason
+  PASS, no blocker. Advisories: a disallowed `url` exits 1 at connect instead of 2 at configuration (nothing
+  connects); "outside the workspace" for the credentials file is not enforced (absolute path, mode 600, `demo` are);
+  a rename tells a just-revoked watcher the new name (pre-existing); Gateway `settings.accounts` refuses a cTrader id;
+  no test for the T4-b limiter path nor an e2e for a rename racing a live watch. Probes: seven hostile `url` values
+  refused before any socket, marker secrets absent from every engine output. `docs/protocol-v1.md` gained the
+  position replay line (`febab6d`). Maintainer decision, verbatim answer: "T4 → T7 → PR; T8 aparte (Recomendado)"
+  (close T4, then T7 and the browser test, publish this feature without T8; S10/T8 becomes its own feature after
+  the maintainer's tests).
+
