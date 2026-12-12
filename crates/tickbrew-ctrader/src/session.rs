@@ -238,6 +238,10 @@ const HISTORICAL: [P; 9] = [
     P::ProtoOaOrderDetailsReq,
 ];
 
+fn is_already_subscribed(code: &str) -> bool {
+    code.eq_ignore_ascii_case("ALREADY_SUBSCRIBED")
+}
+
 fn is_token_error(code: &str) -> bool {
     code.to_ascii_uppercase().contains("TOKEN")
 }
@@ -401,7 +405,7 @@ async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, sp
         match exchange(&mut ws, shared, cfg, P::ProtoOaSubscribeSpotsReq, &sub, P::ProtoOaSubscribeSpotsRes).await {
             Ok(_) => {}
             // Already subscribed on the server side is the state we want.
-            Err(SessionError::Remote { code, .. }) if code.eq_ignore_ascii_case("ALREADY_SUBSCRIBED") => {}
+            Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {}
             Err(e) => return Err(e),
         }
     }
@@ -463,7 +467,11 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
                     match waiting {
                         Some(p) => {
                             let result = as_error(&m).map_or(Ok(m), Err);
-                            if result.is_ok() {
+                            // ALREADY_SUBSCRIBED is the state a subscription wants: record it so
+                            // a reconnect re-subscribes it.
+                            let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
+                                && matches!(p.effect, Effect::Subscribe(_));
+                            if result.is_ok() || already {
                                 apply(spots, p.effect);
                             }
                             let _ = p.reply.send(result);
@@ -596,6 +604,12 @@ impl Session {
         Ok(session)
     }
 
+    /// The `ctidTraderAccountId` this session authenticated (after the demo guard). Every
+    /// account-scoped request of the clients built on the session uses it.
+    pub fn account(&self) -> i64 {
+        self.account
+    }
+
     pub fn state(&self) -> ConnState {
         *self.shared.state.borrow()
     }
@@ -658,7 +672,8 @@ impl Session {
     }
 
     /// Subscribes to spots with the server timestamp; the background task records the symbols
-    /// when the answer arrives (even a late one) and re-subscribes them after every reconnect.
+    /// when the answer arrives (even a late one, and an `ALREADY_SUBSCRIBED` one, which counts as
+    /// success) and re-subscribes them after every reconnect.
     pub async fn subscribe_spots(&self, ids: Vec<i64>) -> Result<ProtoOaSubscribeSpotsRes, SessionError> {
         let req = ProtoOaSubscribeSpotsReq {
             ctid_trader_account_id: self.account,
@@ -666,8 +681,14 @@ impl Session {
             subscribe_to_spot_timestamp: Some(true),
             ..Default::default()
         };
-        let res = self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe(ids)).await?;
-        decode(&res, P::ProtoOaSubscribeSpotsRes)
+        match self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe(ids)).await {
+            Ok(res) => decode(&res, P::ProtoOaSubscribeSpotsRes),
+            // Already subscribed on the server side is the state the caller wants.
+            Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {
+                Ok(ProtoOaSubscribeSpotsRes { ctid_trader_account_id: self.account, ..Default::default() })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn unsubscribe_spots(&self, ids: Vec<i64>) -> Result<ProtoOaUnsubscribeSpotsRes, SessionError> {

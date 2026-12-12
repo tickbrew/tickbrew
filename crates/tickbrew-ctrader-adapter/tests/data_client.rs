@@ -95,7 +95,7 @@ async fn fixture_with(symbols: &[&str], light_symbols: Vec<ProtoOaLightSymbol>, 
     server.set_replace(venue_script(light_symbols, fulls));
     let dir = scratch();
     let session = Session::connect(SessionConfig::new(server.url.clone(), 1), creds(&dir)).await.unwrap();
-    let config = CtraderDataClientConfig::new(ClientId::new("CTRADER-1"), Venue::new("CTRADER-DEMO"), 1, symbols.iter().map(|s| (*s).into()).collect(), session);
+    let config = CtraderDataClientConfig::new(ClientId::new("CTRADER-1"), Venue::new("CTRADER-DEMO"), symbols.iter().map(|s| (*s).into()).collect(), session);
     let client = CtraderDataClient::new(config.clone()).unwrap();
     Fx { server, client, config, rx, _dir: dir }
 }
@@ -340,4 +340,236 @@ async fn last_known_sides_are_cleared_when_the_connection_drops() {
     fx.server.push(spot(1, Some(119_990), None, Some(1_700_000_001_001)));
     let q = next_quote(&mut fx).await;
     assert_eq!((q.bid_price.to_string(), q.ask_price.to_string()), ("1.19990".into(), "1.20000".into()));
+}
+
+// ---- T2 correction batch ----
+
+const SUB_REQ: u32 = P::ProtoOaSubscribeSpotsReq as u32;
+const UNSUB_REQ: u32 = P::ProtoOaUnsubscribeSpotsReq as u32;
+
+fn error_reply(code: &str) -> ProtoMessage {
+    wrap(P::ProtoOaErrorRes as u32, &ProtoOaErrorRes { error_code: code.into(), ..Default::default() }, Some(String::new()))
+}
+
+/// Replaces the scripted answer to `ProtoOASubscribeSpotsReq` (`None` restores the plain success).
+fn answer_subscribe_with(server: &Server, answer: Option<ProtoMessage>) {
+    let mut s = server.script.lock().unwrap();
+    s.replace.retain(|(t, _)| *t != SUB_REQ);
+    let ok = wrap(P::ProtoOaSubscribeSpotsRes as u32, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: 1, ..Default::default() }, Some(String::new()));
+    s.replace.push((SUB_REQ, answer.unwrap_or(ok)));
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn already_subscribed_counts_as_active_and_is_resubscribed_after_a_reconnect() {
+    let mut fx = fixture().await;
+    answer_subscribe_with(&fx.server, Some(error_reply("ALREADY_SUBSCRIBED")));
+    connect_and_subscribe(&mut fx).await;
+    settle().await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+
+    fx.server.kick();
+    wait_for(|| !fx.client.is_connected()).await;
+    wait_for(|| fx.client.is_connected()).await;
+    // The session re-subscribes what it recorded, also from an ALREADY_SUBSCRIBED answer.
+    wait_for(|| fx.server.count(SUB_REQ) == 2).await;
+    settle().await;
+    assert_eq!(fx.server.count(SUB_REQ), 2, "the client does not send a second request for an active subscription");
+    fx.server.push(spot(1, Some(110_010), Some(110_030), Some(1_700_000_000_001)));
+    next_quote(&mut fx).await;
+}
+
+#[tokio::test]
+async fn disconnect_unsubscribes_on_the_session_so_a_later_subscribe_flows() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+    assert_eq!(fx.server.count(UNSUB_REQ), 1, "disconnect unsubscribes the active symbols");
+    let unsubs: Vec<ProtoOaUnsubscribeSpotsReq> = fx.server.requests(P::ProtoOaUnsubscribeSpotsReq);
+    assert_eq!(unsubs[0].symbol_id, vec![1]);
+
+    fx.client.connect().await.unwrap();
+    assert!(matches!(next(&mut fx).await, DataEvent::Data(Data::Instrument(_))));
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.server.count(SUB_REQ) == 2).await;
+    settle().await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+}
+
+#[tokio::test]
+async fn a_spot_with_neither_side_publishes_nothing_and_is_not_counted() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+    fx.server.push(spot(1, None, None, Some(1_700_000_000_001)));
+    no_event(&mut fx).await;
+    fx.server.push(spot(1, None, None, None));
+    no_event(&mut fx).await;
+    let stats = fx.client.stats();
+    assert_eq!((stats.quotes_published, stats.spots_without_timestamp, stats.spots_invalid), (1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_stale_failed_subscribe_never_removes_a_newer_subscription_of_the_symbol() {
+    let mut fx = fixture().await;
+    fx.client.connect().await.unwrap();
+    next(&mut fx).await;
+    {
+        let mut s = fx.server.script.lock().unwrap();
+        s.delay = vec![(SUB_REQ, Duration::from_millis(400))];
+    }
+    answer_subscribe_with(&fx.server, Some(error_reply("INVALID_REQUEST")));
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.server.count(SUB_REQ) == 1).await;
+    // The first subscribe is still in flight (and will fail): unsubscribe, subscribe again.
+    fx.server.script.lock().unwrap().delay.clear();
+    answer_subscribe_with(&fx.server, None);
+    let unsub = UnsubscribeQuotes::new(eurusd(), Some(ClientId::new("CTRADER-1")), None, UUID4::new(), UnixNanos::default(), None, None);
+    fx.client.unsubscribe_quotes(&unsub).unwrap();
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.server.count(SUB_REQ) == 2).await;
+    settle().await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+}
+
+#[tokio::test]
+async fn a_definitive_refusal_removes_the_subscription_and_is_counted() {
+    let mut fx = fixture().await;
+    fx.client.connect().await.unwrap();
+    next(&mut fx).await;
+    answer_subscribe_with(&fx.server, Some(error_reply("INVALID_REQUEST")));
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.client.stats().subscriptions_refused == 1).await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    no_event(&mut fx).await;
+}
+
+#[tokio::test]
+async fn a_subscription_made_while_the_session_reconnects_is_sent_once_it_is_connected() {
+    let mut fx = fixture().await;
+    fx.client.connect().await.unwrap();
+    next(&mut fx).await;
+    fx.server.kick();
+    wait_for(|| !fx.client.is_connected()).await;
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.client.is_connected()).await;
+    wait_for(|| fx.server.count(SUB_REQ) == 1).await;
+    settle().await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+}
+
+#[tokio::test]
+async fn stop_releases_the_subscriptions_and_the_cached_sides() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+
+    fx.client.stop().unwrap();
+    wait_for(|| fx.server.count(UNSUB_REQ) == 1).await;
+    fx.client.connect().await.unwrap();
+    assert!(matches!(next(&mut fx).await, DataEvent::Data(Data::Instrument(_))));
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.server.count(SUB_REQ) == 2).await;
+    settle().await;
+    // The old bid must not pair with the new ask.
+    fx.server.push(spot(1, None, Some(120_000), Some(1_700_000_001_000)));
+    no_event(&mut fx).await;
+    fx.server.push(spot(1, Some(119_990), None, Some(1_700_000_001_001)));
+    let q = next_quote(&mut fx).await;
+    assert_eq!((q.bid_price.to_string(), q.ask_price.to_string()), ("1.19990".into(), "1.20000".into()));
+}
+
+#[tokio::test]
+async fn a_failed_validation_leaves_no_partial_subscription() {
+    let mut fx = fixture().await;
+    fx.client.connect().await.unwrap();
+    next(&mut fx).await;
+    let mut cmd = sub_cmd();
+    cmd.instrument_ids = vec![eurusd(), InstrumentId::from("GBPUSD.CTRADER-DEMO")];
+    assert!(fx.client.subscribe_quotes(cmd).is_err());
+    settle().await;
+    assert_eq!(fx.server.count(SUB_REQ), 0);
+    fx.client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| fx.server.count(SUB_REQ) == 1).await;
+    settle().await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+}
+
+#[tokio::test]
+async fn dropping_the_client_stops_its_pump() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+    drop(fx.client);
+    settle().await;
+    fx.server.push(spot(1, Some(110_010), Some(110_030), Some(1_700_000_000_001)));
+    assert!(tokio::time::timeout(Duration::from_millis(300), fx.rx.recv()).await.is_err(), "a dropped client must not publish");
+}
+
+#[tokio::test]
+async fn a_rejected_spot_that_carried_a_side_clears_the_cached_sides() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    fx.server.push(spot(1, Some(110_000), Some(110_020), Some(1_700_000_000_000)));
+    next_quote(&mut fx).await;
+    // Rejected (no timestamp): it carried a new bid the client cannot place in time.
+    fx.server.push(spot(1, Some(110_005), None, None));
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().spots_without_timestamp, 1);
+    // The old ask must not pair with a later bid.
+    fx.server.push(spot(1, Some(110_010), None, Some(1_700_000_000_002)));
+    no_event(&mut fx).await;
+}
+
+#[tokio::test]
+async fn every_account_scoped_request_carries_the_account_the_session_authenticated() {
+    let (tx, mut rx) = unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+    let server = spawn(Script { accounts: vec![(7, Some(false))], ..Script::default() }).await;
+    server.set_replace(venue_script(vec![light(1, "EURUSD")], vec![full(1, 5, 100_000, 100_000, 10_000_000)]));
+    let dir = scratch();
+    let session = Session::connect(SessionConfig::new(server.url.clone(), 7), creds(&dir)).await.unwrap();
+    assert_eq!(session.account(), 7);
+    let config = CtraderDataClientConfig::new(ClientId::new("CTRADER-1"), Venue::new("CTRADER-DEMO"), vec!["EURUSD".into()], session);
+    let mut client = CtraderDataClient::new(config).unwrap();
+    client.connect().await.unwrap();
+    client.subscribe_quotes(sub_cmd()).unwrap();
+    wait_for(|| server.count(SUB_REQ) == 1).await;
+    assert!(matches!(rx.recv().await, Some(DataEvent::Data(Data::Instrument(_)))));
+
+    let account_of = |t: P| -> Vec<i64> {
+        match t {
+            P::ProtoOaSymbolsListReq => server.requests::<ProtoOaSymbolsListReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            P::ProtoOaSymbolByIdReq => server.requests::<ProtoOaSymbolByIdReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            P::ProtoOaAssetListReq => server.requests::<ProtoOaAssetListReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            P::ProtoOaAssetClassListReq => server.requests::<ProtoOaAssetClassListReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            P::ProtoOaSymbolCategoryReq => server.requests::<ProtoOaSymbolCategoryListReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            P::ProtoOaSubscribeSpotsReq => server.requests::<ProtoOaSubscribeSpotsReq>(t).iter().map(|r| r.ctid_trader_account_id).collect(),
+            _ => unreachable!(),
+        }
+    };
+    for t in [
+        P::ProtoOaSymbolsListReq,
+        P::ProtoOaSymbolByIdReq,
+        P::ProtoOaAssetListReq,
+        P::ProtoOaAssetClassListReq,
+        P::ProtoOaSymbolCategoryReq,
+        P::ProtoOaSubscribeSpotsReq,
+    ] {
+        let accounts = account_of(t);
+        assert_eq!(accounts, vec![7], "{t:?} must carry only the authenticated account");
+    }
+    let auth: Vec<ProtoOaAccountAuthReq> = server.requests(P::ProtoOaAccountAuthReq);
+    assert_eq!(auth.iter().map(|a| a.ctid_trader_account_id).collect::<Vec<_>>(), vec![7]);
 }

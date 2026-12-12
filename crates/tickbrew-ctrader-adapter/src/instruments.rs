@@ -50,7 +50,8 @@ async fn call<M: Message, R: Message + Default>(session: &Session, req: P, msg: 
 /// # Errors
 /// An unknown symbol name fails the whole call with an error naming it; so does a symbol whose
 /// size increment or quote asset the venue does not report.
-pub async fn load_instruments(session: &Session, account: i64, venue: Venue, symbols: &[String], ts_init: UnixNanos) -> anyhow::Result<Vec<LoadedInstrument>> {
+pub async fn load_instruments(session: &Session, venue: Venue, symbols: &[String], ts_init: UnixNanos) -> anyhow::Result<Vec<LoadedInstrument>> {
+    let account = session.account();
     let list = session.symbols_list().await.map_err(|e| anyhow!("{e}"))?;
     let by_name: HashMap<&str, &ProtoOaLightSymbol> = list.symbol.iter().filter_map(|s| Some((s.symbol_name.as_deref()?, s))).collect();
     let mut wanted: Vec<&ProtoOaLightSymbol> = Vec::new();

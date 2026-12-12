@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -46,6 +46,8 @@ pub struct Stats {
     pub spots_invalid: u64,
     /// Session events lost because this client fell behind; the real tick loss is at least this.
     pub events_lagged: u64,
+    /// Spot subscriptions the venue definitively refused (they are no longer desired).
+    pub subscriptions_refused: u64,
 }
 
 #[derive(Default)]
@@ -54,6 +56,7 @@ struct Counters {
     spots_without_timestamp: AtomicU64,
     spots_invalid: AtomicU64,
     events_lagged: AtomicU64,
+    subscriptions_refused: AtomicU64,
 }
 
 impl Counters {
@@ -63,6 +66,7 @@ impl Counters {
             spots_without_timestamp: self.spots_without_timestamp.load(Ordering::Relaxed),
             spots_invalid: self.spots_invalid.load(Ordering::Relaxed),
             events_lagged: self.events_lagged.load(Ordering::Relaxed),
+            subscriptions_refused: self.subscriptions_refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -73,8 +77,6 @@ impl Counters {
 pub struct CtraderDataClientConfig {
     pub client_id: ClientId,
     pub venue: Venue,
-    /// `ctidTraderAccountId` of the session's account (requests carry it).
-    pub ctid_trader_account_id: i64,
     /// Venue symbol names to resolve and publish.
     pub symbols: Vec<String>,
     pub session: Session,
@@ -83,8 +85,9 @@ pub struct CtraderDataClientConfig {
 }
 
 impl CtraderDataClientConfig {
-    pub fn new(client_id: ClientId, venue: Venue, ctid_trader_account_id: i64, symbols: Vec<String>, session: Session) -> Self {
-        Self { client_id, venue, ctid_trader_account_id, symbols, session, catalog: CatalogHandle::default() }
+    /// The account comes from the session (`Session::account`), never from this configuration.
+    pub fn new(client_id: ClientId, venue: Venue, symbols: Vec<String>, session: Session) -> Self {
+        Self { client_id, venue, symbols, session, catalog: CatalogHandle::default() }
     }
 }
 
@@ -93,7 +96,6 @@ impl std::fmt::Debug for CtraderDataClientConfig {
         f.debug_struct("CtraderDataClientConfig")
             .field("client_id", &self.client_id)
             .field("venue", &self.venue)
-            .field("ctid_trader_account_id", &self.ctid_trader_account_id)
             .field("symbols", &self.symbols)
             .finish_non_exhaustive()
     }
@@ -105,18 +107,30 @@ impl ClientConfig for CtraderDataClientConfig {
     }
 }
 
-/// Per subscribed symbol: how to convert and the last known sides.
+/// Per desired symbol: how to convert and the last known sides.
 struct Sub {
     instrument_id: InstrumentId,
     digits: u32,
     size_precision: u8,
     bid: Option<Price>,
     ask: Option<Price>,
+    /// Identifies this subscription; a stale command result never touches a newer one.
+    generation: u64,
+    /// The venue accepted the subscription (an `ALREADY_SUBSCRIBED` answer counts). The session
+    /// re-subscribes confirmed symbols after a reconnect; the others are sent again on `Connected`.
+    confirmed: bool,
 }
 
+/// `subs` holds the desired quote subscriptions: what NautilusTrader asked for and has not
+/// withdrawn. An entry leaves only through an unsubscribe, `disconnect`, `stop`, `dispose` or a
+/// definitive venue refusal, never because the socket was down or an outcome is unknown.
 #[derive(Default)]
 struct State {
     subs: HashMap<i64, Sub>,
+    next_generation: u64,
+    /// Symbols whose unsubscribe did not reach the venue (socket down, outcome unknown) and are
+    /// not desired: they are unsubscribed again once the session reconnects.
+    stale: BTreeSet<i64>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,8 +138,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 enum Cmd {
-    Subscribe(Vec<i64>),
+    /// `(symbol id, generation)`
+    Subscribe(Vec<(i64, u64)>),
     Unsubscribe(Vec<i64>),
+    /// The session reconnected: send what is desired but not confirmed, undo stale subscriptions.
+    Resync,
 }
 
 pub struct CtraderDataClient {
@@ -170,6 +187,51 @@ impl CtraderDataClient {
         }
         self.cmd = None;
     }
+
+    /// Forgets every desired subscription and cached side; returns the symbols to release on
+    /// the session.
+    /// `stop` and `dispose` are synchronous: the unsubscribe on the session runs as a short
+    /// detached task.
+    fn release_all_detached(&mut self) {
+        self.abort_tasks();
+        self.active = false;
+        let ids = self.take_subscriptions();
+        if ids.is_empty() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let session = self.config.session.clone();
+                handle.spawn(async move { release(&session, ids).await });
+            }
+            Err(_) => log::error!("no runtime to unsubscribe spots {ids:?} on the session"),
+        }
+    }
+
+    fn take_subscriptions(&mut self) -> Vec<i64> {
+        let mut st = lock(&self.state);
+        let ids = st.subs.keys().copied().collect();
+        st.subs.clear();
+        st.stale.clear();
+        ids
+    }
+}
+
+impl Drop for CtraderDataClient {
+    fn drop(&mut self) {
+        self.abort_tasks();
+    }
+}
+
+/// Unsubscribes `ids` on the shared session, best effort: the session outlives this client and a
+/// symbol left subscribed there would answer the next subscribe with `ALREADY_SUBSCRIBED`.
+async fn release(session: &Session, ids: Vec<i64>) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(e) = session.unsubscribe_spots(ids.clone()).await {
+        log::error!("could not unsubscribe spots {ids:?} on the session: {e}");
+    }
 }
 
 fn clear_sides(state: &Mutex<State>) {
@@ -182,7 +244,17 @@ fn clear_sides(state: &Mutex<State>) {
 /// Turns one spot into at most one quote. The sides of a one-sided spot complete from the last
 /// known ones; nothing is produced until both are known.
 fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, counters: &Counters) -> Option<QuoteTick> {
+    // A spot that carries no side changes nothing: it must not republish the cached quote.
+    if spot.bid.is_none() && spot.ask.is_none() {
+        return None;
+    }
+    // A rejected spot carried a side the client cannot place, so the cached sides are stale.
+    let reject = |sub: &mut Sub| {
+        sub.bid = None;
+        sub.ask = None;
+    };
     let Some(ts_ms) = spot.timestamp else {
+        reject(sub);
         counters.spots_without_timestamp.fetch_add(1, Ordering::Relaxed);
         log::warn!("spot for {} without a server timestamp was not published", sub.instrument_id);
         return None;
@@ -194,11 +266,13 @@ fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, c
     };
     let ts_event = ms_to_ns(ts_ms).and_then(|n| u64::try_from(n).ok());
     let (bid, ask, Some(ts_event)) = (side(spot.bid), side(spot.ask), ts_event) else {
+        reject(sub);
         counters.spots_invalid.fetch_add(1, Ordering::Relaxed);
         log::error!("spot for {} could not be converted and was not published", sub.instrument_id);
         return None;
     };
     let (Ok(bid), Ok(ask)) = (bid, ask) else {
+        reject(sub);
         counters.spots_invalid.fetch_add(1, Ordering::Relaxed);
         log::error!("spot for {} could not be converted and was not published", sub.instrument_id);
         return None;
@@ -214,7 +288,7 @@ fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, c
     Some(QuoteTick::new(sub.instrument_id, bid, ask, size, size, UnixNanos::from(ts_event), ts_init))
 }
 
-async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<State>>, counters: Arc<Counters>, sender: EventSender<DataEvent>) {
+async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<State>>, counters: Arc<Counters>, sender: EventSender<DataEvent>, cmd: mpsc::UnboundedSender<Cmd>) {
     let clock = get_atomic_clock_realtime();
     loop {
         match events.recv().await {
@@ -231,6 +305,12 @@ async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<St
             }
             // Quotes must never pair sides across a reconnect.
             Ok(SessionEvent::Disconnected) => clear_sides(&state),
+            Ok(SessionEvent::Connected) => {
+                // Subscriptions requested while the socket was down were never sent.
+                if cmd.send(Cmd::Resync).is_err() {
+                    return;
+                }
+            }
             Ok(_) => {}
             Err(broadcast::error::RecvError::Lagged(n)) => {
                 counters.events_lagged.fetch_add(n, Ordering::Relaxed);
@@ -242,26 +322,78 @@ async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<St
     }
 }
 
-async fn commands(session: Session, mut rx: mpsc::UnboundedReceiver<Cmd>, state: Arc<Mutex<State>>) {
+fn is_already_subscribed(e: &SessionError) -> bool {
+    matches!(e, SessionError::Remote { code, .. } if code.eq_ignore_ascii_case("ALREADY_SUBSCRIBED"))
+}
+
+async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters, items: Vec<(i64, u64)>) {
+    if items.is_empty() {
+        return;
+    }
+    let ids: Vec<i64> = items.iter().map(|&(id, _)| id).collect();
+    let result = session.subscribe_spots(ids.clone()).await;
+    let mut st = lock(state);
+    match result {
+        Ok(_) => confirm(&mut st, &items),
+        Err(e) if is_already_subscribed(&e) => confirm(&mut st, &items),
+        // A definitive refusal: the venue will not serve this subscription, so it is no longer desired.
+        Err(e @ SessionError::Remote { .. }) => {
+            for (id, generation) in items {
+                if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
+                    if let Some(sub) = st.subs.remove(&id) {
+                        counters.subscriptions_refused.fetch_add(1, Ordering::Relaxed);
+                        log::error!("the venue refused the spot subscription for {}: {e}", sub.instrument_id);
+                    }
+                }
+            }
+        }
+        // Socket down, not sent or outcome unknown: the subscription stays desired and is sent
+        // again after the next reconnect.
+        Err(e) => log::error!("spot subscription for symbols {ids:?} did not complete: {e}; it stays desired"),
+    }
+}
+
+fn confirm(st: &mut State, items: &[(i64, u64)]) {
+    for &(id, generation) in items {
+        if let Some(sub) = st.subs.get_mut(&id).filter(|s| s.generation == generation) {
+            sub.confirmed = true;
+        }
+    }
+}
+
+async fn unsubscribe(session: &Session, state: &Mutex<State>, ids: Vec<i64>) {
+    if ids.is_empty() {
+        return;
+    }
+    let result = session.unsubscribe_spots(ids.clone()).await;
+    let Err(e) = result else { return };
+    log::error!("spot unsubscription for symbols {ids:?} failed: {e}");
+    // Not delivered: the session may still hold them and re-subscribe after a reconnect.
+    if matches!(e, SessionError::Disconnected | SessionError::UnknownOutcome { .. }) {
+        let mut st = lock(state);
+        for id in ids {
+            if !st.subs.contains_key(&id) {
+                st.stale.insert(id);
+            }
+        }
+    }
+}
+
+async fn commands(session: Session, mut rx: mpsc::UnboundedReceiver<Cmd>, state: Arc<Mutex<State>>, counters: Arc<Counters>) {
     while let Some(cmd) = rx.recv().await {
-        let (ids, result, subscribing) = match cmd {
-            Cmd::Subscribe(ids) => {
-                let r = session.subscribe_spots(ids.clone()).await.map(|_| ());
-                (ids, r, true)
-            }
-            Cmd::Unsubscribe(ids) => {
-                let r = session.unsubscribe_spots(ids.clone()).await.map(|_| ());
-                (ids, r, false)
-            }
-        };
-        let Err(e) = result else { continue };
-        log::error!("spot {} for symbols {ids:?} failed: {e}", if subscribing { "subscription" } else { "unsubscription" });
-        // An unknown outcome stays subscribed (the session records late answers); a refused or
-        // unsent subscription is not active, so its state goes away.
-        if subscribing && !matches!(e, SessionError::UnknownOutcome { .. }) {
-            let mut st = lock(&state);
-            for id in ids {
-                st.subs.remove(&id);
+        match cmd {
+            Cmd::Subscribe(items) => subscribe(&session, &state, &counters, items).await,
+            Cmd::Unsubscribe(ids) => unsubscribe(&session, &state, ids).await,
+            Cmd::Resync => {
+                let (pending, stale) = {
+                    let mut st = lock(&state);
+                    let pending: Vec<(i64, u64)> = st.subs.iter().filter(|(_, s)| !s.confirmed).map(|(&id, s)| (id, s.generation)).collect();
+                    let stale: Vec<i64> = st.stale.iter().copied().filter(|id| !st.subs.contains_key(id)).collect();
+                    st.stale.clear();
+                    (pending, stale)
+                };
+                unsubscribe(&session, &state, stale).await;
+                subscribe(&session, &state, &counters, pending).await;
             }
         }
     }
@@ -282,8 +414,7 @@ impl DataClient for CtraderDataClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.abort_tasks();
-        self.active = false;
+        self.release_all_detached();
         Ok(())
     }
 
@@ -293,9 +424,7 @@ impl DataClient for CtraderDataClient {
     }
 
     fn dispose(&mut self) -> anyhow::Result<()> {
-        self.abort_tasks();
-        self.active = false;
-        lock(&self.state).subs.clear();
+        self.release_all_detached();
         Ok(())
     }
 
@@ -313,16 +442,18 @@ impl DataClient for CtraderDataClient {
         }
         let ts_init = get_atomic_clock_realtime().get_time_ns();
         let cfg = &self.config;
-        self.instruments = load_instruments(&cfg.session, cfg.ctid_trader_account_id, cfg.venue, &cfg.symbols, ts_init).await?;
+        self.instruments = load_instruments(&cfg.session, cfg.venue, &cfg.symbols, ts_init).await?;
         *lock(&cfg.catalog) = self.instruments.iter().map(|i| i.catalog.clone()).collect();
         for loaded in &self.instruments {
             self.send(Data::Instrument(Box::new(loaded.instrument.clone())));
         }
         let (tx, rx) = mpsc::unbounded_channel();
+        // Nothing cached before this connection may pair with a later spot.
+        clear_sides(&self.state);
         // Subscribe to session events before any spot subscription can be sent.
         let events = self.config.session.subscribe_events();
-        self.tasks.push(tokio::spawn(pump(events, self.state.clone(), self.counters.clone(), self.sender.clone())));
-        self.tasks.push(tokio::spawn(commands(self.config.session.clone(), rx, self.state.clone())));
+        self.tasks.push(tokio::spawn(pump(events, self.state.clone(), self.counters.clone(), self.sender.clone(), tx.clone())));
+        self.tasks.push(tokio::spawn(commands(self.config.session.clone(), rx, self.state.clone(), self.counters.clone())));
         self.cmd = Some(tx);
         self.active = true;
         Ok(())
@@ -331,30 +462,49 @@ impl DataClient for CtraderDataClient {
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.abort_tasks();
         self.active = false;
-        lock(&self.state).subs.clear();
+        let ids = self.take_subscriptions();
+        release(&self.config.session, ids).await;
         Ok(())
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
         let Some(tx) = self.cmd.clone() else { bail!("the cTrader data client is not connected") };
-        let mut ids = Vec::new();
+        // Resolve and validate everything before touching the desired state.
+        let mut resolved = Vec::new();
+        for instrument_id in &cmd.instrument_ids {
+            let loaded = self
+                .instruments
+                .iter()
+                .find(|l| l.instrument.id() == *instrument_id)
+                .ok_or_else(|| anyhow!("{instrument_id} is not a configured cTrader instrument"))?;
+            let InstrumentAny::Cfd(cfd) = &loaded.instrument else { bail!("{instrument_id} is not a CFD") };
+            resolved.push((loaded.symbol_id, *instrument_id, u32::from(cfd.price_precision), cfd.size_precision));
+        }
+        let mut items = Vec::new();
         {
             let mut st = lock(&self.state);
-            for instrument_id in &cmd.instrument_ids {
-                let loaded = self
-                    .instruments
-                    .iter()
-                    .find(|l| l.instrument.id() == *instrument_id)
-                    .ok_or_else(|| anyhow!("{instrument_id} is not a configured cTrader instrument"))?;
-                let InstrumentAny::Cfd(cfd) = &loaded.instrument else { bail!("{instrument_id} is not a CFD") };
-                if !st.subs.contains_key(&loaded.symbol_id) {
-                    st.subs.insert(loaded.symbol_id, Sub { instrument_id: *instrument_id, digits: u32::from(cfd.price_precision), size_precision: cfd.size_precision, bid: None, ask: None });
-                    ids.push(loaded.symbol_id);
+            for (symbol_id, instrument_id, digits, size_precision) in resolved {
+                if st.subs.contains_key(&symbol_id) {
+                    continue;
                 }
+                st.next_generation += 1;
+                let generation = st.next_generation;
+                st.subs.insert(symbol_id, Sub { instrument_id, digits, size_precision, bid: None, ask: None, generation, confirmed: false });
+                items.push((symbol_id, generation));
             }
         }
-        if !ids.is_empty() {
-            tx.send(Cmd::Subscribe(ids)).map_err(|_| anyhow!("the cTrader data client is shutting down"))?;
+        if !items.is_empty() {
+            if let Err(e) = tx.send(Cmd::Subscribe(items.clone())) {
+                // Nothing was sent: roll back what this call inserted.
+                let Cmd::Subscribe(items) = e.0 else { unreachable!() };
+                let mut st = lock(&self.state);
+                for (id, generation) in items {
+                    if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
+                        st.subs.remove(&id);
+                    }
+                }
+                bail!("the cTrader data client is shutting down");
+            }
         }
         Ok(())
     }
