@@ -156,7 +156,7 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
 | T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
 | T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | done (verifier PASS; Neon recheck 4/4 FIXED; 1 new major + 1 minor carried into T4) | `be38268`, `bd80a82` |
-| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | code done; verifier PASS (no blocker, 5 advisories); Neon pending | `bdcb5b4`, `febab6d` |
+| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | done (verifier PASS; Neon: no blocker, 1 major + 3 minors in one batch; recheck 4/4 FIXED; 2 new carried to the next engine task) | `bdcb5b4`, `febab6d`, `132ee4a` |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
@@ -402,3 +402,13 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   passed on 2026-12-11, fails the same way right after the account list (two live accounts refused, never
   authenticated). The venue is not routing the demo account during the weekend (FX closed until Sunday evening);
   rerun T7 when it routes again.
+
+- L20 (2026-12-12): Neon recheck of the T4 batch (`neon-t4-r2.md`): 4/4 FIXED, no blocker (the derived access path
+  matches `directory.rs` byte for byte, percent-encoded segments included). New, carried to the next task that
+  touches `crates/tickbrew-engine` (no second batch): the test
+  `a_non_socket_file_at_the_path_fails_fast_before_the_node_starts` writes the non-socket file after spawning the
+  engine (race, possible flake; write it before the spawn), and `server::check_free` no longer fails fast on a
+  socket path whose parent directory is missing (check the parent as `bind` does). Pre-existing: a failing
+  `--command-log` open after `bind` leaves the socket file. T4 closed. Next: T7 when the venue routes the demo
+  account again, then publication (T8 moved out, L18).
+
