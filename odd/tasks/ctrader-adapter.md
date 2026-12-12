@@ -412,3 +412,18 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   `--command-log` open after `bind` leaves the socket file. T4 closed. Next: T7 when the venue routes the demo
   account again, then publication (T8 moved out, L18).
 
+
+- L21 (2026-12-12): Maintainer browser test (zen-browser) on the simulated dev session, notes recorded for later
+  features (no spec change; details wait until this feature closes). Verbatim: "Veo muy rudimentadrio el uso de
+  limits, se pone, Vela-charts dibuja objetos sencillos como una linea y su texto descriptivo, aunque mueva la linea
+  la orden limit no se modifica, solo queda en el lugar original. cuando el prcio llega a dicho limit (no
+  modificable por el momento) se dispara y se tranforma en filled (vela agrega una flecha indicando el lado de la
+  orden en el mercado). Esto está bien por el momento, aún no tenemos position line verdadero, ni modificador de
+  ordenes. No encontré por ningún lado como agregar un stop (y modificarlo, no hay aparentemente modificadores de
+  ordenes en el gráfico)., tampoco encontré donde seleccionar la preferencia de usuario sobre el stop, no me
+  indicaste si ese setting es aún por tecto o archivo de configuración, en el gráfico no tenemos nada de so
+  aparentemente todavía." Facts given in reply: the client only places limit orders (right click); stops, modify
+  and cancel exist in the Gateway API and CLI (`exec`), not in the client; dragging the line moves only the drawing;
+  `stop_in_market` is per user in the Gateway configuration file (`settings.stop_in_market`, per-account override),
+  default `reject`, no UI yet. Candidate future work: order modify by dragging, stop entry, position line, settings
+  UI.
