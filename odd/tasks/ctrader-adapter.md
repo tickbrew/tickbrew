@@ -155,8 +155,8 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
 | T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
-| T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | committed; verifier PASS (S2, S5); Neon 1 blocker + 3 majors; correction batch open | `be38268` |
-| T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
+| T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | done (verifier PASS; Neon recheck 4/4 FIXED; 1 new major + 1 minor carried into T4) | `be38268`, `bd80a82` |
+| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | in progress (plus T5 close-reason race and T3 release races) | |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
@@ -355,3 +355,12 @@ followed, overlays leaking across symbols, search crowding), one batch `b997d2e`
 orchestrator re-ran vitest: 146). T6 deviations for the maintainer's browser test: the account label no longer shows
 owner and rights; no order menu on instruments whose tick is not whole hundredths (EURUSD); a revoked quote watch
 shows the revoked banner. T6 closed.
+
+**L16 (2026-12-12):** T3 correction batch `bd80a82` (8 items; execution_client 21, data_client 31, session 34;
+orchestrator re-ran `execution_client`: 21 passed; allow-list unchanged). Public API for T4: `resolve_oms_type`,
+`CtraderExecutionClientConfig::new(.., oms_type, ..)`, `Session::release_spots` (replaces `forget_spots`). Stop-limit
+orders without a venue `limitPrice` (cTrader sends `stopPrice` + `slippageInPoints`) are counted as unmappable until
+a price rule is decided (execution slice). Neon recheck (`neon-t3-r2.md`): blocker and 3 majors FIXED; new: a
+subscribe answer arriving after `release_spots` records the symbol again (major), and the handshake unsubscribe
+swallows every remote error and skips the rate limiter (minor). Both sent to the running T4 writer as items T4-a and
+T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer with the T5 close-reason race.
