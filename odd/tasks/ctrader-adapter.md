@@ -154,11 +154,11 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
-| T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon review pending) | `264585d` |
-| T3 | S2, S5 | writer (agy, then tickbrew-writer); Risk: item 2 (no trading request on the wire) → verifier | open | |
+| T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
+| T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | in progress (plus the T2 recheck races) | |
 | T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
-| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | reviewed (verifier PASS with 2 nits, Neon 1 blocker + 6); correction batch open; docs done | `f44ded2` |
+| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | writer (agy, then tickbrew-writer) | open | |
 | T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
@@ -303,3 +303,38 @@ authors; final tree identical; `cargo check` of the gateway and adapter at the n
 asks a permission for `read_file`, which headless mode denies: the read-only wrappers now allow it for the
 repository root and their scratch directory only. `docs/gateway-api-v1.md` and `docs/protocol-v1.md` rewritten for
 namespace v2 from the wire report, checked against the code, including the batch's intended behaviors.
+
+**L12 (2026-12-11):** T2 review (Neon, `neon-t2.md`), confirmed against the code: blocker — subscriptions are lost
+(`ALREADY_SUBSCRIBED` and `Disconnected` errors delete the entry; `disconnect()` leaves spots subscribed on the
+shared session; the session does not record `ALREADY_SUBSCRIBED` for reconnect, pre-existing from T1); majors — a
+spot with neither side republishes the cached quote, a stale failed subscribe removes a newer one (ABA), a
+subscribe during a reconnect is dropped, `stop()` keeps stale sides; minors — partial mutation in
+`subscribe_quotes`, no `Drop`, duplicate account id, a rejected spot keeps stale sides. Decision: the data client's
+subscriptions are the desired state, re-sent after reconnect, removed only by unsubscribe, disconnect, stop, dispose
+or a definitive venue refusal. The `Session::account()` getter (S5) moves into this batch. Noted for T8 (S10 audit):
+the session's event channel is a `broadcast` of 1024; a longer burst loses ticks (counted, sides cleared). T2 and
+T5 correction batches run in parallel on tickbrew-writer (Writer trigger (a): disjoint surfaces).
+
+**L13 (2026-12-12):** T2 correction batch `1aca66c` (9 items; RED 10 of 23 data-client tests before the fixes,
+item 8 compile-level; data_client 24, session 27, probe green; orchestrator re-ran `data_client`: 24 passed).
+Desired-subscription model built as decided, plus a `stale` set for unsubscribes the venue did not receive and the
+counter `subscriptions_refused`. Open gap: a disconnect while the socket is down leaves the spots recorded in the
+shared session, which re-subscribes them (a leftover, never a loss); closing it needs a session API (T3/T4). T5
+correction batch `ea683cb` (9 items, RED per item or by mutation for items 4 and 9; account_update replay test is a
+unit test in `server.rs` because `tests/protocol.rs` cannot inject one; Gateway warnings via `eprintln!` as the
+crate has no logger): runner green (tickbrew bin 5, cli 42, e2e 43, namespace 14, engine 29 + protocol 66, gateway
+49 + hello_mismatch 2, proto 31); orchestrator re-ran `namespace`: 14 passed. CLI differential (base `a04d5ea`
+binary vs `ea683cb`, request lines captured by a local stub, 22 inputs): 6 differences, all intended by S8
+(`adapter:/...`, `users:/me` and `adapter:` canonical forms; queries now accepted); `a:b/c`, `x:y:z`,
+`http://evil/x`, `adapter:sim/...` and `adapter://x` match the base. agy reviewer may read the cargo registry
+sources (`c1cd0da`) after a recheck failed on a denied read there.
+
+**L14 (2026-12-12):** Neon rechecks limited to the batch findings. T2 (`neon-t2-r2.md`): blocker and 4 majors
+FIXED; 5 new findings introduced by the batch, all races in the data client: the detached release of `stop()`
+can unsubscribe a symbol re-subscribed right after `connect()`; a queued stale `Unsubscribe` can undo a resync
+confirmation; `take_subscriptions()` drops `stale` and queued unsubscribes; one refused symbol in a resync batch
+drops the valid ones; a `Lagged` gap that swallowed `Connected` never triggers a resync. T5 (`neon-t5-r2.md`): 7/7
+FIXED; 1 new minor: a rename that races a watch's upgrade or an already-dequeued event closes it with
+`grant_revoked`/`4403` instead of `renamed`/`4410` (no unauthorized frame). Per the correction bounds new findings
+earn no second batch: the T2 races go into T3 (same crate, next writer) and the close-reason race into T4 (where a
+cTrader account is announced and can be renamed). T2 and T5 closed.
