@@ -156,7 +156,7 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
 | T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
 | T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | done (verifier PASS; Neon recheck 4/4 FIXED; 1 new major + 1 minor carried into T4) | `be38268`, `bd80a82` |
-| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | in progress (plus T5 close-reason race and T3 release races) | |
+| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | code done, verifier and Neon pending (plus T5 close-reason race and T3 release races T4-a/T4-b) | bdcb5b4 |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
@@ -364,3 +364,15 @@ a price rule is decided (execution slice). Neon recheck (`neon-t3-r2.md`): block
 subscribe answer arriving after `release_spots` records the symbol again (major), and the handshake unsubscribe
 swallows every remote error and skips the rate limiter (minor). Both sent to the running T4 writer as items T4-a and
 T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer with the T5 close-reason race.
+
+- L17 (2026-12-12): T4 writer report. Workspace suite green (exit 0); parent re-ran
+  `cargo test -p tickbrew-engine --test ctrader` (6 passed); diff inside the t4.md surfaces. Committed bdcb5b4.
+  Deviations to settle: (1) the engine retains the last `position_event` of each cTrader position and replays it
+  after `hello`/`account_update`/`account_balance` (NT reconciles before any Gateway connects);
+  `docs/protocol-v1.md` needs that line. (2) Optional `url` on the `ctrader` entry (default
+  `wss://demo.ctraderapi.com:5035`) for loopback tests; the session allow-list still refuses other hosts. (3) The e2e
+  lives in `crates/tickbrew-engine/tests/ctrader.rs`. (4) NT reconciliation is turned on only with a cTrader entry,
+  scoped by `reconciliation_instrument_ids` to the cTrader instruments, startup delay 0. (5) Gateway user
+  `settings.accounts` still refuses a cTrader id (harmless while trading is off). No test for the T4-b rate-limiter
+  path and no e2e for a rename racing a live watch. Next: independent verifier (risk 2) and Neon on bdcb5b4, one
+  correction batch, recheck limited to blockers.
