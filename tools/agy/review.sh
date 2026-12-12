@@ -59,5 +59,6 @@ If there are no blockers, end with the line: NO BLOCKERS"
 # the read-only mode. The prompt starts with plain text, so no slash command can expand.
 # No exec: the EXIT trap must still remove the scratch directory.
 cd "$repo_root"
-run_agy --model "$model" --mode plan --sandbox --settings="$here/readonly-settings.json" \
+readonly_settings "$scratch/settings.json" "$repo_root" "$scratch"
+run_agy --model "$model" --mode plan --sandbox --settings="$scratch/settings.json" \
   --add-dir "$scratch" --print="$prompt"

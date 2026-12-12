@@ -18,15 +18,18 @@ model="${TICKBREW_SCOUT_MODEL:-gemini-4-hydrogen-medium}"
 # --print takes the prompt as its value, so it is appended last.
 # No --disable-slash-commands: with it, agy 1.5.27 ignores --mode plan (observed warning), which would drop
 # the read-only mode. The prompt always starts with the preamble, so no slash command can expand.
-args=(--model "$model" --mode plan --sandbox --settings="$here/readonly-settings.json")
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+read_dirs=("$(git rev-parse --show-toplevel)")
+args=(--model "$model" --mode plan --sandbox --settings="$scratch/settings.json")
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --add-dir)
       [[ $# -ge 2 && -n "$2" ]] || usage
-      args+=(--add-dir "$2"); shift 2 ;;
+      args+=(--add-dir "$2"); read_dirs+=("$2"); shift 2 ;;
     --add-dir=*)
       [[ -n "${1#--add-dir=}" ]] || usage
-      args+=(--add-dir "${1#--add-dir=}"); shift ;;
+      args+=(--add-dir "${1#--add-dir=}"); read_dirs+=("${1#--add-dir=}"); shift ;;
     --) shift; break ;;
     -*) echo "error: unknown option: $1" >&2; usage ;;
     *) break ;;
@@ -50,5 +53,7 @@ Quote code only where a signature or contract is needed. Say plainly when someth
 
 Question:"
 
+readonly_settings "$scratch/settings.json" "${read_dirs[@]}"
+# No exec: the EXIT trap must still remove the scratch directory.
 run_agy "${args[@]}" --print="$preamble
 $question"

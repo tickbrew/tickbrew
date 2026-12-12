@@ -25,3 +25,17 @@ run_agy() {
   fi
   return 0
 }
+
+# readonly_settings OUT DIR... : writes to OUT the read-only settings (readonly-settings.json) plus one
+# `read_file(<absolute dir>)` rule per DIR. agy 1.5.29 asks a permission for its read_file tool, which headless
+# mode denies; agy accepts only absolute-path rules (never `read_file(*)`), so reads stay inside the repository
+# and the directories given here, never the home directory or its secrets.
+readonly_settings() {
+  local out="$1" dir
+  shift
+  local rules=()
+  for dir in "$@"; do
+    rules+=("read_file($(cd "$dir" && pwd -P))")
+  done
+  jq '.permissions.allow += $ARGS.positional' "$here/readonly-settings.json" --args "${rules[@]}" >"$out"
+}

@@ -1,7 +1,8 @@
 # Engine protocol v1
 
-Status: contract for feature `gateway-v1` (replaces v0). Owner: architect. Implemented by `crates/tickbrew-proto` and
-`crates/tickbrew-engine`.
+Status: contract for feature `gateway-v1` (replaces v0), extended by feature `ctrader-adapter` (account and
+instrument announcements for namespace v2, `docs/namespace-v2.md`). Owner: architect. Implemented by
+`crates/tickbrew-proto` and `crates/tickbrew-engine`.
 
 This is the wire contract between the Gateway and the engine process. Future external modules (journal, stream)
 reuse the same envelope rules. NautilusTrader is the only authority for order and position state: the engine
@@ -39,12 +40,15 @@ translates NautilusTrader events and never invents them.
   `size_increment`. Trailing zeros are accepted (`"99.750"` is `99.75`); the engine normalizes prices and quantities
   to the instrument's precision before NautilusTrader sees them. Any other combination is `error` `invalid_value`.
   All orders are GTC.
-- Accounts are TickBrew account ids. The engine maps each one to its own sandbox venue and NautilusTrader account,
+- Accounts on the wire are account ids (`"account"`), never canonical names: the engine announces each account's name
+  parts (§ `hello`, § `account_update`) and the Gateway builds the name. Simulated accounts are the configured ids.
+  The engine maps each simulated account to its own sandbox venue and NautilusTrader account,
   because NautilusTrader 0.69 allows one simulated execution client per venue: account number `n` (from 1, in
   configuration order) uses venue `SIM<n>` and NautilusTrader account `SIM<n>-001`. The TickBrew id appears only on
   the wire. Every account can open a short position from flat.
 - Decimals have at most 9 decimal places and 30 significant digits; longer values are `invalid_value`.
-- Instruments are TickBrew symbols. The engine maps a symbol to one NautilusTrader instrument per venue.
+- Instruments are the venue's symbols (`"symbol"`). The engine maps a symbol to one NautilusTrader instrument per
+  venue.
 - An order is addressed by `order_command_id`: the `command_id` of the `submit_order` that created it.
 
 ## Engine configuration
@@ -62,6 +66,8 @@ tokens. Without `--config` the engine uses the development configuration below.
 - `oms` is `netting` (one position per instrument) or `hedging` (a new position per opening fill). Default `netting`.
 - `price_precision` and `size_precision` are the number of decimals of `tick_size` and `size_increment`.
 - `start_price` is where the instrument's synthetic series starts; `top_size` is the bid and ask size it quotes.
+- Optional per instrument: `description` (text), `asset_class` and `category` (broker-style classification, announced
+  as the attributes of the same names). Files without them load unchanged.
 - Validation: at least one account and one instrument; ids and symbols unique and made only of ASCII letters,
   digits, `.`, `_` and `-` (not empty, not `.` or `..`), so they are safe as path segments; positive decimals that
   NautilusTrader can represent; `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
@@ -75,14 +81,52 @@ Sent once, first, after a connection is accepted.
 
 ```json
 {"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0",
- "accounts":[{"account":"SIM-001","oms":"netting","currency":"USD"}],
- "instruments":[{"symbol":"SYN","tick_size":"0.25","price_precision":2,"size_increment":"1","size_precision":0,
-                 "quote_currency":"USD"}]}
+ "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim","number":"SIM-001",
+              "oms":"netting","currency":"USD"}],
+ "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.25","price_precision":2,"size_increment":"1",
+                 "size_precision":0,"quote_currency":"USD","accounts":["SIM-001"]}]}
 ```
+
+- Each account carries its name parts: `adapter` (`sim`, `cTrader`), `broker` as delivered (`TickBrew` for
+  simulated accounts), `environment` (`sim`, `demo` or `live`) and `number`, the account number the broker shows
+  (the configured id for simulated accounts). `account` is the wire id used by every other message.
+- Each instrument carries `kind`, the NautilusTrader instrument kind in snake case (simulated instruments are
+  `cfd`), and `accounts`, the wire ids of the accounts that trade it. Optional: `lot_size`, `description` and
+  `attributes` (an object of strings, for example `asset_class` and `category`), present only when the adapter or
+  configuration reports them.
+- Accounts whose name parts are known only after connecting (cTrader) are not in `hello`; they arrive in
+  `account_update`.
+
+### `account_update`
+
+An account announced after `hello`, or an announced account whose name parts or instruments changed:
+
+```json
+{"v":1,"type":"account_update","account":{"account":"CT-1","adapter":"cTrader","broker":"Fusion Markets",
+ "environment":"demo","number":"10161651","oms":"hedging","currency":"USD"},"instruments":[...]}
+```
+
+- `instruments` has the same shape as in `hello` and replaces what was known for that account.
+- The engine keeps the last `account_update` of each account and sends them again right after `hello` on every new
+  connection. Simulated accounts never produce one.
+
+### `account_balance`
+
+NautilusTrader's account state, translated: the account's total balance in its base currency.
+
+```json
+{"v":1,"type":"account_balance","account":"SIM-001","currency":"USD","balance":"1000000.00",
+ "ts_event":1765000000000000000}
+```
+
+- Sent when NautilusTrader reports it and on every change; nothing before the first report. The engine sends the
+  last one of each account right after `hello` on every new connection.
 
 ### `quote`
 
-Synthetic top of book, one per generator step, per symbol (all venues share the same series of a symbol).
+Top of book. Simulated quotes come one per generator step, per symbol, and all simulated accounts share the series
+of a symbol: they carry no `account`. A quote from an account's own connection (cTrader) carries that account's wire
+id in `account` and applies to that account only.
 
 ```json
 {"v":1,"type":"quote","symbol":"SYN","bid":"100.00","ask":"100.25","bid_size":"10","ask_size":"10","ts_event":1765000000000000000}
