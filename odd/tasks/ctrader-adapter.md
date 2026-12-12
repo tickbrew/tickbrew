@@ -387,3 +387,18 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   (close T4, then T7 and the browser test, publish this feature without T8; S10/T8 becomes its own feature after
   the maintainer's tests).
 
+
+- L19 (2026-12-12): T4 correction batch `132ee4a` (tickbrew-writer): Neon's major (a revoked watcher was told the
+  renamed account's new name; now `renamed` only when the caller holds the right under the new name, else
+  `grant_revoked`), netting cycles kept in the replay (key adds `ts_opened`), `ctrader[].url` checked in `setup()`
+  (exit 2, nothing bound), socket bound only after the node is ready and none left on a startup failure. Workspace
+  suite green (writer); parent re-ran `cargo test -p tickbrew-engine --test ctrader`: 9 passed. Neon's other T4
+  note (`release_spots` bypasses the rate limiter, pre-existing from T3) and the verifier advisories (Gateway
+  `settings.accounts` refuses a cTrader id; "outside the workspace" unenforced) are follow-ups. The writer left a
+  self-matching `until ! pgrep -f` wait loop running; killed, and `.claude/agents/tickbrew-writer.md` now forbids it.
+  T7 live run authorized by the maintainer ("Autorizo la corrida en la demo 49906084 (Recomendado)") and attempted
+  on Saturday 08:50 CST: the engine stopped at startup with `server error CANT_ROUTE_REQUEST: Cannot route request`
+  and left no socket file; the read-only probe (`ctrader-probe --account 49906084 --seconds 5`, no `--trade`), which
+  passed on 2026-12-11, fails the same way right after the account list (two live accounts refused, never
+  authenticated). The venue is not routing the demo account during the weekend (FX closed until Sunday evening);
+  rerun T7 when it routes again.
