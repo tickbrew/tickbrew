@@ -159,8 +159,9 @@ enum Effect {
     None,
     Subscribe(Vec<i64>),
     Unsubscribe(Vec<i64>),
-    /// Drop recorded spots without writing anything; honored only while the socket is down.
-    Forget(Vec<i64>),
+    /// Release spots: the record drops them the moment the command is handled, in every connection
+    /// state; the unsubscribe is written only when the socket is serving.
+    Release(Vec<i64>),
 }
 
 struct Cmd {
@@ -398,20 +399,46 @@ async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, sp
     exchange(&mut ws, shared, cfg, P::ProtoOaAccountAuthReq, &auth, P::ProtoOaAccountAuthRes).await?;
 
     if !spots.is_empty() {
-        let sub = ProtoOaSubscribeSpotsReq {
-            ctid_trader_account_id: cfg.ctid_trader_account_id,
-            symbol_id: spots.iter().copied().collect(),
-            subscribe_to_spot_timestamp: Some(true),
-            ..Default::default()
-        };
-        match exchange(&mut ws, shared, cfg, P::ProtoOaSubscribeSpotsReq, &sub, P::ProtoOaSubscribeSpotsRes).await {
-            Ok(_) => {}
-            // Already subscribed on the server side is the state we want.
-            Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {}
+        let ids: Vec<i64> = spots.iter().copied().collect();
+        match subscribe_handshake(&mut ws, shared, cfg, &ids).await {
+            Ok(()) => {}
+            // An error that names no symbol says nothing about which of them are subscribed:
+            // resolve the batch symbol by symbol, where already subscribed is the wanted state.
+            Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) && ids.len() > 1 => {
+                for id in ids {
+                    match subscribe_handshake(&mut ws, shared, cfg, &[id]).await {
+                        Ok(()) => {}
+                        Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             Err(e) => return Err(e),
         }
     }
     Ok(ws)
+}
+
+/// Subscribes `ids` during the handshake; an `ALREADY_SUBSCRIBED` answer for a single symbol is the
+/// state that is wanted.
+async fn subscribe_handshake(ws: &mut Socket, shared: &Shared, cfg: &SessionConfig, ids: &[i64]) -> Result<(), SessionError> {
+    let sub = ProtoOaSubscribeSpotsReq { ctid_trader_account_id: cfg.ctid_trader_account_id, symbol_id: ids.to_vec(), subscribe_to_spot_timestamp: Some(true), ..Default::default() };
+    match exchange(ws, shared, cfg, P::ProtoOaSubscribeSpotsReq, &sub, P::ProtoOaSubscribeSpotsRes).await {
+        Ok(_) => Ok(()),
+        Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) && ids.len() == 1 => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Unsubscribes `ids` during the handshake, after a release raced it. A refusal by the venue is not
+/// fatal: the record already dropped the symbols.
+async fn unsubscribe_handshake(ws: &mut Socket, shared: &Shared, cfg: &SessionConfig, ids: Vec<i64>) -> Result<(), SessionError> {
+    let req = ProtoOaUnsubscribeSpotsReq { ctid_trader_account_id: cfg.ctid_trader_account_id, symbol_id: ids, ..Default::default() };
+    match exchange(ws, shared, cfg, P::ProtoOaUnsubscribeSpotsReq, &req, P::ProtoOaUnsubscribeSpotsRes).await {
+        // The venue refusing leaves nothing to retry: the record no longer holds the symbols.
+        Err(SessionError::Remote { .. }) => Ok(()),
+        other => other.map(|_| ()),
+    }
 }
 
 enum End {
@@ -429,11 +456,14 @@ fn apply(spots: &mut Spots, effect: Effect) {
     match effect {
         Effect::None => {}
         Effect::Subscribe(ids) => spots.extend(ids),
-        Effect::Unsubscribe(ids) | Effect::Forget(ids) => {
+        Effect::Unsubscribe(ids) => {
             for id in ids {
                 spots.remove(&id);
             }
         }
+        // Already applied when the command was handled; applying it again at the answer could
+        // remove a symbol subscribed again in between.
+        Effect::Release(_) => {}
     }
 }
 
@@ -444,13 +474,16 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
-                // Connected: the venue must be told, so the caller uses an unsubscribe instead.
-                if matches!(effect, Effect::Forget(_)) {
-                    let _ = reply.send(Err(SessionError::Refused("spots are forgotten only while the socket is down; unsubscribe them".into())));
-                    continue;
+                // A release changes the record at once, whatever happens to the write: a reconnect
+                // must never bring the symbols back.
+                if let Effect::Release(ids) = &effect {
+                    for id in ids {
+                        spots.remove(id);
+                    }
                 }
-                // The caller already gave up (timeout): the request must not reach the wire.
-                if reply.is_closed() {
+                // The caller already gave up (timeout): the request must not reach the wire, except a
+                // release, whose unsubscribe the venue still needs.
+                if reply.is_closed() && !matches!(effect, Effect::Release(_)) {
                     continue;
                 }
                 pending.insert(id, Pending { reply, effect });
@@ -476,8 +509,9 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
                             let result = as_error(&m).map_or(Ok(m), Err);
                             // ALREADY_SUBSCRIBED is the state a subscription wants: record it so
                             // a reconnect re-subscribes it.
+                            // For a batch it says nothing about which symbols are subscribed.
                             let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
-                                && matches!(p.effect, Effect::Subscribe(_));
+                                && matches!(&p.effect, Effect::Subscribe(ids) if ids.len() == 1);
                             if result.is_ok() || already {
                                 apply(spots, p.effect);
                             }
@@ -510,27 +544,69 @@ fn close(shared: &Shared, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<St
     }
 }
 
+/// What `establish_draining` ended with.
+enum Draining {
+    Ready(Result<Socket, SessionError>),
+    /// Every handle was dropped: nobody is left to serve.
+    Dropped,
+}
+
 /// Runs `establish` while answering every request that arrives meanwhile with `Disconnected`:
-/// nothing is queued behind a connection that is not ready.
-async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, spots: &Spots, rx: &mut mpsc::Receiver<Cmd>) -> Result<Socket, SessionError> {
-    let fut = establish(cfg, creds, shared, spots);
-    tokio::pin!(fut);
-    let result = loop {
-        tokio::select! {
-            r = &mut fut => break r,
-            cmd = rx.recv() => match cmd {
-                Some(c) => {
-                    let _ = c.reply.send(Err(SessionError::Disconnected));
-                }
-                None => break fut.await,
-            },
+/// nothing is queued behind a connection that is not ready. A release is the exception: it drops
+/// the symbols from `spots` and, when the handshake already subscribed them, unsubscribes them
+/// before the connection is reported as established.
+async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, spots: &mut Spots, rx: &mut mpsc::Receiver<Cmd>) -> Draining {
+    let snapshot = spots.clone();
+    let mut released: Vec<i64> = Vec::new();
+    let mut ws = {
+        let fut = establish(cfg, creds, shared, &snapshot);
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                cmd = rx.recv() => match cmd {
+                    Some(c) => {
+                        let answer = match c.effect {
+                            Effect::Release(ids) => {
+                                for id in &ids {
+                                    spots.remove(id);
+                                }
+                                released.extend(ids);
+                                Ok(ProtoMessage::default())
+                            }
+                            _ => Err(SessionError::Disconnected),
+                        };
+                        let _ = c.reply.send(answer);
+                    }
+                    None => return Draining::Dropped,
+                },
+            }
         }
     };
     // Whatever queued up before the state flips to connected was never written.
     while let Ok(c) = rx.try_recv() {
-        let _ = c.reply.send(Err(SessionError::Disconnected));
+        let answer = match c.effect {
+            Effect::Release(ids) => {
+                for id in &ids {
+                    spots.remove(id);
+                }
+                released.extend(ids);
+                Ok(ProtoMessage::default())
+            }
+            _ => Err(SessionError::Disconnected),
+        };
+        let _ = c.reply.send(answer);
     }
-    result
+    if let Ok(socket) = ws.as_mut() {
+        // The handshake subscribed the whole snapshot: take back what was released meanwhile.
+        let subscribed: Vec<i64> = released.iter().copied().filter(|id| snapshot.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
+        if !subscribed.is_empty() {
+            if let Err(e) = unsubscribe_handshake(socket, shared, cfg, subscribed).await {
+                return Draining::Ready(Err(e));
+            }
+        }
+    }
+    Draining::Ready(ws)
 }
 
 async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc<Shared>, mut rx: mpsc::Receiver<Cmd>) {
@@ -557,8 +633,10 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
                             // The venue holds none of the recorded spots now, only this record
                             // would bring them back on the next connection.
                             let answer = match c.effect {
-                                Effect::Forget(ids) => {
-                                    apply(&mut spots, Effect::Forget(ids));
+                                Effect::Release(ids) => {
+                                    for id in &ids {
+                                        spots.remove(id);
+                                    }
                                     Ok(ProtoMessage::default())
                                 }
                                 _ => Err(SessionError::Disconnected),
@@ -572,11 +650,15 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
                     },
                 }
             }
-            match establish_draining(&cfg, &creds, &shared, &spots, &mut rx).await {
-                Ok(s) => break s,
-                Err(e) if is_transient(&e) => backoff = next_backoff(backoff, cfg.backoff_max),
-                Err(e) => {
+            match establish_draining(&cfg, &creds, &shared, &mut spots, &mut rx).await {
+                Draining::Ready(Ok(s)) => break s,
+                Draining::Ready(Err(e)) if is_transient(&e) => backoff = next_backoff(backoff, cfg.backoff_max),
+                Draining::Ready(Err(e)) => {
                     close(&shared, &mut rx, &mut pending, Some(e));
+                    return;
+                }
+                Draining::Dropped => {
+                    close(&shared, &mut rx, &mut pending, None);
                     return;
                 }
             }
@@ -688,9 +770,12 @@ impl Session {
     }
 
     /// Subscribes to spots with the server timestamp; the background task records the symbols
-    /// when the answer arrives (even a late one, and an `ALREADY_SUBSCRIBED` one, which counts as
-    /// success) and re-subscribes them after every reconnect.
+    /// when the answer arrives (even a late one) and re-subscribes them after every reconnect.
+    /// `ALREADY_SUBSCRIBED` for a single symbol counts as success. For a batch it says nothing about
+    /// which symbols are subscribed: nothing is recorded and the error is returned, so the caller
+    /// resolves the batch symbol by symbol.
     pub async fn subscribe_spots(&self, ids: Vec<i64>) -> Result<ProtoOaSubscribeSpotsRes, SessionError> {
+        let single = ids.len() == 1;
         let req = ProtoOaSubscribeSpotsReq {
             ctid_trader_account_id: self.account,
             symbol_id: ids.clone(),
@@ -700,7 +785,7 @@ impl Session {
         match self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe(ids)).await {
             Ok(res) => decode(&res, P::ProtoOaSubscribeSpotsRes),
             // Already subscribed on the server side is the state the caller wants.
-            Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {
+            Err(SessionError::Remote { code, .. }) if single && is_already_subscribed(&code) => {
                 Ok(ProtoOaSubscribeSpotsRes { ctid_trader_account_id: self.account, ..Default::default() })
             }
             Err(e) => Err(e),
@@ -713,13 +798,24 @@ impl Session {
         decode(&res, P::ProtoOaUnsubscribeSpotsRes)
     }
 
-    /// Forgets recorded spot subscriptions while the socket is down, so the next reconnect does
-    /// not bring them back: the venue holds none of them then and nothing is written. While
-    /// connected (or establishing a connection) it fails; use [`Session::unsubscribe_spots`].
-    pub async fn forget_spots(&self, ids: Vec<i64>) -> Result<(), SessionError> {
+    /// Releases spot subscriptions in whatever state the connection is in, as one operation: the
+    /// session's record drops the symbols at once, so no reconnect (not one that is backing off, nor
+    /// one in its handshake) re-subscribes them. While serving, the venue is told with an
+    /// unsubscribe; while the socket is down or being established it holds nothing (or the handshake
+    /// takes the symbols back before it reports connected), so nothing extra is written. The
+    /// result is that of the unsubscribe when one was written; an error never revives a symbol.
+    pub async fn release_spots(&self, ids: Vec<i64>) -> Result<(), SessionError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.state() == ConnState::Closed {
+            return Err(SessionError::Closed);
+        }
         let id = format!("tb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let req = ProtoOaUnsubscribeSpotsReq { ctid_trader_account_id: self.account, symbol_id: ids.clone(), ..Default::default() };
         let (reply, answer) = oneshot::channel();
-        self.cmd.send(Cmd { id: id.clone(), msg: ProtoMessage::default(), reply, effect: Effect::Forget(ids) }).await.map_err(|_| SessionError::Closed)?;
+        let cmd = Cmd { id: id.clone(), msg: wrap(P::ProtoOaUnsubscribeSpotsReq as u32, &req, Some(id.clone())), reply, effect: Effect::Release(ids) };
+        self.cmd.send(cmd).await.map_err(|_| SessionError::Closed)?;
         match timeout(self.request_timeout, answer).await {
             Err(_) => Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::Timeout }),
             Ok(Err(_)) => Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::ConnectionLost }),

@@ -231,23 +231,13 @@ impl Drop for CtraderDataClient {
     }
 }
 
-/// Unsubscribes `ids` on the shared session. While the socket is down the venue holds nothing,
-/// so only the session's record is dropped (it would re-subscribe the spots after a reconnect).
-async fn drop_spots(session: &Session, ids: Vec<i64>) -> Result<(), SessionError> {
-    match session.unsubscribe_spots(ids.clone()).await {
-        Ok(_) => Ok(()),
-        Err(SessionError::Disconnected) => session.forget_spots(ids).await,
-        Err(e) => Err(e),
-    }
-}
-
 /// Releases `ids` on the shared session, best effort: the session outlives this client and a
 /// symbol left subscribed there would answer the next subscribe with `ALREADY_SUBSCRIBED`.
 async fn release(session: &Session, ids: Vec<i64>) {
     if ids.is_empty() {
         return;
     }
-    if let Err(e) = drop_spots(session, ids.clone()).await {
+    if let Err(e) = session.release_spots(ids.clone()).await {
         log::error!("could not unsubscribe spots {ids:?} on the session: {e}");
     }
 }
@@ -354,9 +344,10 @@ async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters,
     }
     let ids: Vec<i64> = items.iter().map(|&(id, _)| id).collect();
     let result = session.subscribe_spots(ids.clone()).await;
-    // A refusal names no symbol: one bad symbol must not cost the valid ones their subscription.
-    if items.len() > 1 && matches!(&result, Err(e @ SessionError::Remote { .. }) if !is_already_subscribed(e)) {
-        log::warn!("the venue refused the spot subscription for symbols {ids:?}; retrying one symbol at a time");
+    // An answer to a batch names no symbol (a refusal, or ALREADY_SUBSCRIBED for some of them): one
+    // symbol must not decide for the others, so each is resolved on its own.
+    if items.len() > 1 && matches!(&result, Err(SessionError::Remote { .. })) {
+        log::warn!("the venue answered the spot subscription for symbols {ids:?} with an error; retrying one symbol at a time");
         for item in items {
             let single = session.subscribe_spots(vec![item.0]).await;
             settle_subscribe(state, counters, vec![item], single);
@@ -411,7 +402,7 @@ async fn release_stale(session: &Session, state: &Mutex<State>) {
     if ids.is_empty() {
         return;
     }
-    let Err(e) = drop_spots(session, ids.clone()).await else { return };
+    let Err(e) = session.release_spots(ids.clone()).await else { return };
     log::error!("spot unsubscription for symbols {ids:?} failed: {e}");
     // Not delivered: the session may still hold them and re-subscribe after a reconnect.
     if matches!(e, SessionError::Disconnected | SessionError::UnknownOutcome { .. }) {
@@ -502,6 +493,10 @@ impl DataClient for CtraderDataClient {
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        // A release of an earlier `stop` must reach the venue before disconnect returns.
+        for release in self.releases.drain(..) {
+            let _ = release.await;
+        }
         self.abort_tasks();
         self.active = false;
         let ids = self.take_subscriptions();

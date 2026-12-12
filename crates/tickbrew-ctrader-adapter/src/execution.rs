@@ -29,7 +29,7 @@ use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
 use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_model::accounts::AccountAny;
-use nautilus_model::enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce};
+use nautilus_model::enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType};
 use nautilus_model::events::{OrderCancelRejected, OrderEventAny, OrderModifyRejected, OrderRejected};
 use nautilus_model::identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId, Venue, VenueOrderId};
 use nautilus_model::instruments::Instrument;
@@ -59,6 +59,9 @@ pub struct CtraderExecutionClientConfig {
     /// The NautilusTrader account the reports and events belong to.
     pub account_id: AccountId,
     pub venue: Venue,
+    /// The venue OMS, resolved before the node is built (see [`resolve_oms_type`]): NautilusTrader
+    /// copies it when the client is registered, before `connect`.
+    pub oms_type: OmsType,
     /// Shared with the data client; the cTrader account comes from `Session::account()`.
     pub session: Session,
     /// The resolved symbols, shared with the data client (`CtraderDataClientConfig::instruments`).
@@ -67,8 +70,8 @@ pub struct CtraderExecutionClientConfig {
 
 impl CtraderExecutionClientConfig {
     #[must_use]
-    pub fn new(client_id: ClientId, account_id: AccountId, venue: Venue, session: Session, instruments: Arc<SharedInstruments>) -> Self {
-        Self { client_id, account_id, venue, session, instruments }
+    pub fn new(client_id: ClientId, account_id: AccountId, venue: Venue, oms_type: OmsType, session: Session, instruments: Arc<SharedInstruments>) -> Self {
+        Self { client_id, account_id, venue, oms_type, session, instruments }
     }
 }
 
@@ -121,6 +124,18 @@ struct Mapper {
 
 fn ms_to_unix(ms: i64) -> Result<UnixNanos, String> {
     ms_to_ns(ms).and_then(|n| u64::try_from(n).ok()).map(UnixNanos::from).ok_or_else(|| format!("timestamp {ms} ms is out of range"))
+}
+
+/// The trigger type of a stop order. The protocol default is TRADE; OPPOSITE (buy on the bid, sell on
+/// the ask) has no NautilusTrader equivalent.
+fn trigger_type_of(raw: Option<i32>) -> Result<TriggerType, String> {
+    let raw = raw.unwrap_or(ProtoOaOrderTriggerMethod::Trade as i32);
+    match ProtoOaOrderTriggerMethod::try_from(raw) {
+        Ok(ProtoOaOrderTriggerMethod::Trade) => Ok(TriggerType::BidAsk),
+        Ok(ProtoOaOrderTriggerMethod::DoubleTrade) => Ok(TriggerType::DoubleBidAsk),
+        Ok(ProtoOaOrderTriggerMethod::Opposite | ProtoOaOrderTriggerMethod::DoubleOpposite) => Err("the OPPOSITE stop trigger methods have no NautilusTrader trigger type".into()),
+        Err(_) => Err(format!("unknown stop trigger method {raw}")),
+    }
 }
 
 fn side_of(raw: i32) -> Result<OrderSide, String> {
@@ -196,6 +211,15 @@ impl Mapper {
         let ts_accepted = td.open_timestamp.map(ms_to_unix).transpose()?.or(ts_last).unwrap_or(ts_init);
         let venue_order_id = VenueOrderId::new_checked(o.order_id.to_string()).map_err(|e| format!("order id {}: {e}", o.order_id))?;
         let client_order_id = o.client_order_id.as_deref().and_then(|c| ClientOrderId::new_checked(c).ok());
+        // Stop kinds only exist in NautilusTrader with a trigger price and a trigger type.
+        let stop = matches!(order_type, OrderType::StopMarket | OrderType::StopLimit);
+        let stop_price = if stop { Some(o.stop_price.ok_or_else(|| format!("stop order {} has no stopPrice", o.order_id))?) } else { None };
+        let trigger_type = if stop { Some(trigger_type_of(o.stop_trigger_method)?) } else { None };
+        // cTrader STOP_LIMIT orders carry a stopPrice and slippageInPoints, which the protocol does not
+        // define as a price: only a limitPrice the venue sent is a limit price.
+        if order_type == OrderType::StopLimit && o.limit_price.is_none() {
+            return Err(format!("stop-limit order {} has no limitPrice (the venue sends slippageInPoints, which is not a price)", o.order_id));
+        }
         let mut r = OrderStatusReport::new(
             self.account_id,
             sym.instrument_id,
@@ -215,8 +239,8 @@ impl Mapper {
         if let Some(p) = o.limit_price {
             r = r.with_price(Self::price(sym, p)?);
         }
-        if let Some(p) = o.stop_price {
-            r = r.with_trigger_price(Self::price(sym, p)?);
+        if let (Some(p), Some(t)) = (stop_price, trigger_type) {
+            r = r.with_trigger_price(Self::price(sym, p)?).with_trigger_type(t);
         }
         if let Some(p) = o.execution_price {
             r = r.with_avg_px(Self::decimal_price(sym, p)?);
@@ -232,7 +256,8 @@ impl Mapper {
         Ok(r)
     }
 
-    fn position_report(&self, p: &ProtoOaPosition, ts_init: UnixNanos) -> Result<PositionStatusReport, String> {
+    /// `None` for the empty placeholder the venue creates for a pending order.
+    fn position_report(&self, p: &ProtoOaPosition, ts_init: UnixNanos) -> Result<Option<PositionStatusReport>, String> {
         let td = &p.trade_data;
         let sym = self.sym(td.symbol_id)?;
         let (side, quantity) = match ProtoOaPositionStatus::try_from(p.position_status) {
@@ -241,11 +266,12 @@ impl Mapper {
                 (side, Self::quantity(sym, td.volume)?)
             }
             Ok(ProtoOaPositionStatus::PositionStatusClosed) => (PositionSide::Flat, Quantity::zero(sym.size_precision)),
+            Ok(ProtoOaPositionStatus::PositionStatusCreated) => return Ok(None),
             Ok(_) | Err(_) => return Err(format!("position {} has status {}, which is not a position", p.position_id, p.position_status)),
         };
         let ts_last = p.utc_last_update_timestamp.or(td.open_timestamp).map(ms_to_unix).transpose()?.unwrap_or(ts_init);
         let avg_px_open = if side == PositionSide::Flat { None } else { p.price.map(|px| Self::decimal_price(sym, px)).transpose()? };
-        Ok(PositionStatusReport::new(self.account_id, sym.instrument_id, side, quantity, ts_last, ts_init, None, self.venue_position_id(p.position_id)?, avg_px_open))
+        Ok(Some(PositionStatusReport::new(self.account_id, sym.instrument_id, side, quantity, ts_last, ts_init, None, self.venue_position_id(p.position_id)?, avg_px_open)))
     }
 
     /// `None` for a deal that executed nothing (rejected, missed, ...).
@@ -288,20 +314,36 @@ impl Mapper {
             return (Vec::new(), 1);
         }
         let (mut out, mut dropped) = (Vec::new(), 0);
-        if let Some(order) = &ev.order {
-            let deal = ev.deal.as_ref().filter(|_| fills).map(|d| self.fill_report(d, ts_init));
-            match (self.order_report(order, ts_init), deal) {
-                (Ok(r), Some(Ok(Some(fill)))) => out.push(ExecutionReport::OrderWithFills(Box::new(r), vec![fill])),
-                (Ok(r), None | Some(Ok(None))) => out.push(ExecutionReport::Order(Box::new(r))),
-                (Err(e), _) | (Ok(_), Some(Err(e))) => {
-                    log::error!("execution event for order {} was dropped: {e}", order.order_id);
+        // A fill is mapped whether or not the order part maps: a server-side stop loss closes a
+        // position with an order of its own kind (STOP_LOSS_TAKE_PROFIT) that has no report.
+        let fill = ev.deal.as_ref().filter(|_| fills).map(|d| (d, self.fill_report(d, ts_init)));
+        let order = ev.order.as_ref().map(|o| (o, self.order_report(o, ts_init)));
+        match (order, fill) {
+            (Some((_, Ok(r))), Some((_, Ok(Some(fill))))) => out.push(ExecutionReport::OrderWithFills(Box::new(r), vec![fill])),
+            (Some((_, Ok(r))), None | Some((_, Ok(None)))) => out.push(ExecutionReport::Order(Box::new(r))),
+            (Some((o, Ok(_))), Some((d, Err(e)))) => {
+                log::error!("execution event for order {} was dropped: deal {}: {e}", o.order_id, d.deal_id);
+                dropped += 1;
+            }
+            (order, fill) => {
+                if let Some((o, Err(e))) = order {
+                    log::error!("the order part of an execution event for order {} was dropped: {e}", o.order_id);
                     dropped += 1;
+                }
+                match fill {
+                    Some((_, Ok(Some(f)))) => out.push(ExecutionReport::Fill(Box::new(f))),
+                    Some((d, Err(e))) => {
+                        log::error!("the deal {} of an execution event was dropped: {e}", d.deal_id);
+                        dropped += 1;
+                    }
+                    Some((_, Ok(None))) | None => {}
                 }
             }
         }
         if let Some(position) = &ev.position {
             match self.position_report(position, ts_init) {
-                Ok(r) => out.push(ExecutionReport::Position(Box::new(r))),
+                Ok(Some(r)) => out.push(ExecutionReport::Position(Box::new(r))),
+                Ok(None) => {}
                 Err(e) => {
                     log::error!("execution event for position {} was dropped: {e}", position.position_id);
                     dropped += 1;
@@ -341,7 +383,6 @@ pub struct CtraderExecutionClient {
     trader_id: TraderId,
     cache: CacheView,
     sender: Option<EventSender<ExecutionEvent>>,
-    oms: OmsType,
     mapper: Option<Arc<Mapper>>,
     factory: Option<OrderEventFactory>,
     counters: Arc<Counters>,
@@ -361,14 +402,17 @@ impl CtraderExecutionClient {
     /// `start`; commands and `connect` fail until one exists.
     ///
     /// # Errors
-    /// Never today; kept fallible like the data client.
+    /// The configured OMS is `Unspecified`: NautilusTrader would then net the positions of a hedged
+    /// account into one.
     pub fn new(config: CtraderExecutionClientConfig, trader_id: TraderId, cache: CacheView) -> anyhow::Result<Self> {
+        if config.oms_type == OmsType::Unspecified {
+            bail!("the cTrader execution client needs a resolved OMS type (see resolve_oms_type)");
+        }
         Ok(Self {
             config,
             trader_id,
             cache,
             sender: try_get_exec_event_sender(),
-            oms: OmsType::Unspecified,
             mapper: None,
             factory: None,
             counters: Arc::default(),
@@ -400,7 +444,6 @@ impl CtraderExecutionClient {
         }
         self.mapper = None;
         self.factory = None;
-        self.oms = OmsType::Unspecified;
     }
 
     fn rejected(&self, strategy_id: StrategyId, instrument_id: InstrumentId, client_order_id: ClientOrderId) -> anyhow::Result<()> {
@@ -469,7 +512,7 @@ impl CtraderExecutionClient {
 
     fn positions_from(&self, snapshot: &ProtoOaReconcileRes, ts_init: UnixNanos) -> Vec<PositionStatusReport> {
         let mapper = self.mapper.as_ref().expect("checked by the caller");
-        snapshot.position.iter().filter_map(|p| mapper.position_report(p, ts_init).map_err(|e| self.count_report_drop("position", p.position_id, &e)).ok()).collect()
+        snapshot.position.iter().filter_map(|p| mapper.position_report(p, ts_init).map_err(|e| self.count_report_drop("position", p.position_id, &e)).ok().flatten()).collect()
     }
 
     fn count_report_drop(&self, what: &str, id: i64, why: &str) {
@@ -477,30 +520,47 @@ impl CtraderExecutionClient {
         log::error!("{what} {id} was left out of the reconciliation: {why}");
     }
 
-    /// Fills from the venue's deal list in `[start, end]` (milliseconds on the wire).
+    /// Fills from the venue's deal list in `[start, end]` (milliseconds on the wire; no start means
+    /// one week back). The range goes out in windows of at most a week, each followed through
+    /// `hasMore`, and a deal that two pages or windows both return is reported once.
     async fn fills_between(&self, start: Option<UnixNanos>, end: Option<UnixNanos>, ts_init: UnixNanos) -> anyhow::Result<Vec<FillReport>> {
         let mapper = self.mapper()?;
         let to = end.map_or_else(|| ns_to_ms(ts_init), ns_to_ms);
-        let mut from = start.map_or(to - MAX_DEAL_WINDOW_MS, ns_to_ms);
-        if to - from > MAX_DEAL_WINDOW_MS {
-            log::warn!("the deal history window is limited to one week; fills before {} ms are not requested", to - MAX_DEAL_WINDOW_MS);
-            from = to - MAX_DEAL_WINDOW_MS;
-        }
-        let deals = self.config.session.deal_list(from, to, None).await.map_err(|e| anyhow!("{e}"))?;
-        if deals.has_more {
-            log::warn!("the venue has more deals in the window than one answer holds; the older ones are missing");
-        }
-        Ok(deals
-            .deal
-            .iter()
-            .filter_map(|d| match mapper.fill_report(d, ts_init) {
-                Ok(r) => r,
-                Err(e) => {
-                    self.count_report_drop("deal", d.deal_id, &e);
-                    None
+        let from = start.map_or(to - MAX_DEAL_WINDOW_MS, ns_to_ms).max(0);
+        let mut seen = std::collections::HashSet::new();
+        let mut fills = Vec::new();
+        let mut window_start = from;
+        while window_start < to {
+            let window_end = to.min(window_start.saturating_add(MAX_DEAL_WINDOW_MS));
+            let mut cursor = window_start;
+            loop {
+                let page = self.config.session.deal_list(cursor, window_end, None).await.map_err(|e| anyhow!("{e}"))?;
+                for d in &page.deal {
+                    if !seen.insert(d.deal_id) {
+                        continue;
+                    }
+                    match mapper.fill_report(d, ts_init) {
+                        Ok(Some(r)) => fills.push(r),
+                        Ok(None) => {}
+                        Err(e) => self.count_report_drop("deal", d.deal_id, &e),
+                    }
                 }
-            })
-            .collect())
+                if !page.has_more {
+                    break;
+                }
+                // The next page starts at the last deal's time; the deal itself comes back and is skipped.
+                match page.deal.iter().map(|d| d.execution_timestamp).max() {
+                    Some(last) if last > cursor => cursor = last,
+                    _ => {
+                        self.counters.reports_dropped.fetch_add(1, Ordering::Relaxed);
+                        log::error!("the venue reports more deals after {cursor} ms but gave none to continue from; deals up to {window_end} ms may be missing");
+                        break;
+                    }
+                }
+            }
+            window_start = window_end;
+        }
+        Ok(fills)
     }
 }
 
@@ -508,6 +568,24 @@ impl Drop for CtraderExecutionClient {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+fn oms_of(trader: &ProtoOaTrader) -> anyhow::Result<OmsType> {
+    match ProtoOaAccountType::try_from(trader.account_type.unwrap_or(ProtoOaAccountType::Hedged as i32)) {
+        Ok(ProtoOaAccountType::Hedged) => Ok(OmsType::Hedging),
+        Ok(ProtoOaAccountType::Netted) => Ok(OmsType::Netting),
+        Ok(ProtoOaAccountType::SpreadBetting) | Err(_) => bail!("the cTrader account type {:?} is not supported", trader.account_type),
+    }
+}
+
+/// Asks the venue for the account's OMS: hedged is `Hedging`, netted is `Netting`, an account type
+/// the venue omits is hedged (the protocol default) and spread betting is an error. Call it before
+/// building the node and put the result in [`CtraderExecutionClientConfig::oms_type`].
+///
+/// # Errors
+/// The session request fails, or the account type is not supported.
+pub async fn resolve_oms_type(session: &Session) -> anyhow::Result<OmsType> {
+    oms_of(&session.trader().await.map_err(|e| anyhow!("{e}"))?.trader)
 }
 
 async fn account_of(session: &Session) -> anyhow::Result<(ProtoOaTrader, Currency)> {
@@ -537,7 +615,7 @@ impl ExecutionClient for CtraderExecutionClient {
     }
 
     fn oms_type(&self) -> OmsType {
-        self.oms
+        self.config.oms_type
     }
 
     fn get_account(&self) -> Option<AccountAny> {
@@ -579,11 +657,10 @@ impl ExecutionClient for CtraderExecutionClient {
         // Listen before the first request, so no event between the snapshot and the pump is lost.
         let events = self.config.session.subscribe_events();
         let (trader, currency) = account_of(&self.config.session).await?;
-        let oms = match ProtoOaAccountType::try_from(trader.account_type.unwrap_or(ProtoOaAccountType::Hedged as i32)) {
-            Ok(ProtoOaAccountType::Hedged) => OmsType::Hedging,
-            Ok(ProtoOaAccountType::Netted) => OmsType::Netting,
-            Ok(ProtoOaAccountType::SpreadBetting) | Err(_) => bail!("the cTrader account type {:?} is not supported", trader.account_type),
-        };
+        let oms = oms_of(&trader)?;
+        if oms != self.config.oms_type {
+            bail!("the cTrader account type changed since the node was built: configured {:?}, the venue now reports {oms:?}", self.config.oms_type);
+        }
         let money_digits = trader.money_digits.ok_or_else(|| anyhow!("the venue reports no moneyDigits for the account"))?;
         let mapper = Arc::new(Mapper { account_id: self.config.account_id, hedged: oms == OmsType::Hedging, currency, money_digits, symbols });
         let total = mapper.money(trader.balance, None).map_err(|e| anyhow!("account balance: {e}"))?;
@@ -591,13 +668,13 @@ impl ExecutionClient for CtraderExecutionClient {
         // The venue reports the balance only: nothing is locked as far as this client knows.
         let balance = AccountBalance::new(total, zero, total);
         self.factory = Some(OrderEventFactory::new(self.trader_id, self.config.account_id, AccountType::Margin, Some(currency)));
-        self.oms = oms;
         self.mapper = Some(mapper.clone());
-        self.task = Some(tokio::spawn(pump(events, mapper, sender, self.counters.clone())));
+        // The first account state goes out before the pump can emit a report that refers to the account.
         if let Err(e) = self.generate_account_state(vec![balance], Vec::new(), true, now(), None) {
             self.release();
             return Err(e);
         }
+        self.task = Some(tokio::spawn(pump(events, mapper, sender, self.counters.clone())));
         Ok(())
     }
 
@@ -632,7 +709,7 @@ impl ExecutionClient for CtraderExecutionClient {
         // The command names no order: the open ones of the strategy and instrument are in the cache.
         let open: Vec<(ClientOrderId, Option<VenueOrderId>)> = {
             let cache = self.cache.try_borrow().map_err(|e| anyhow!("the cache is busy: {e}"))?;
-            cache.orders_open_refs(Some(&self.config.venue), Some(&cmd.instrument_id), Some(&cmd.strategy_id), None, cmd.order_side).iter().map(|o| (o.client_order_id(), o.venue_order_id())).collect()
+            cache.orders_open_refs(Some(&self.config.venue), Some(&cmd.instrument_id), Some(&cmd.strategy_id), Some(&self.config.account_id), cmd.order_side).iter().map(|o| (o.client_order_id(), o.venue_order_id())).collect()
         };
         let mut first_error = None;
         for (client_order_id, venue_order_id) in open {

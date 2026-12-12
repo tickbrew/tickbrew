@@ -26,7 +26,7 @@ use tickbrew_ctrader::framing::wrap;
 use tickbrew_ctrader::pb::*;
 use tickbrew_ctrader::session::{Session, SessionConfig};
 use tickbrew_ctrader::testing::{P, Script, Server, creds, scratch, spawn};
-use tickbrew_ctrader_adapter::{CtraderDataClientConfig, CtraderExecutionClient, CtraderExecutionClientConfig, CtraderExecutionClientFactory, TRADING_DISABLED};
+use tickbrew_ctrader_adapter::{CtraderDataClientConfig, CtraderExecutionClient, CtraderExecutionClientConfig, CtraderExecutionClientFactory, TRADING_DISABLED, resolve_oms_type};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -173,7 +173,9 @@ async fn fixture(v: Venue_) -> Fx {
     let venue = Venue::new("CTRADER-DEMO");
     // The data client's configuration owns the shared instruments; the execution client reuses them.
     let data = CtraderDataClientConfig::new(client_id(), venue, vec!["EURUSD".into()], session.clone());
-    let config = CtraderExecutionClientConfig::new(client_id(), AccountId::from("CTRADER-1"), venue, session, data.instruments.clone());
+    // The OMS is resolved before the node is built; NautilusTrader copies it at registration.
+    let oms = resolve_oms_type(&session).await.unwrap();
+    let config = CtraderExecutionClientConfig::new(client_id(), AccountId::from("CTRADER-1"), venue, oms, session, data.instruments.clone());
     let cache_rc = Rc::new(RefCell::new(Cache::default()));
     let cache = CacheView::new(cache_rc.clone());
     let client = CtraderExecutionClient::new(config.clone(), trader_id(), cache.clone()).unwrap();
@@ -576,7 +578,7 @@ async fn the_factory_builds_a_client_from_its_config_only() {
     assert_eq!((factory.name(), factory.config_type()), ("CTRADER", "CtraderExecutionClientConfig"));
     let client = factory.create(trader_id(), "CTRADER", &config, fx.cache.clone(), clock.clone()).unwrap();
     assert_eq!(client.account_id(), AccountId::from("CTRADER-1"));
-    assert_eq!(client.oms_type(), OmsType::Unspecified, "the OMS is known only after connecting");
+    assert_eq!(client.oms_type(), OmsType::Hedging, "the OMS comes from the configuration, resolved before the node is built");
     // Another configuration type is refused.
     #[derive(Debug)]
     struct Other;
@@ -586,4 +588,219 @@ async fn the_factory_builds_a_client_from_its_config_only() {
         }
     }
     assert!(factory.create(trader_id(), "CTRADER", &Other, fx.cache.clone(), clock).is_err());
+}
+
+// T3 item 1: NautilusTrader copies `oms_type()` at registration, before `connect()`.
+#[tokio::test]
+async fn the_oms_is_known_from_construction_and_a_changed_account_type_fails_the_connect() {
+    let mut fx = fixture(Venue_::default()).await;
+    assert!(!fx.client.is_connected());
+    assert_eq!(fx.client.oms_type(), OmsType::Hedging, "a client built for a hedged account reports Hedging before connect()");
+
+    let netted = fixture(Venue_ { account_type: Some(ProtoOaAccountType::Netted), ..Venue_::default() }).await;
+    assert_eq!(netted.client.oms_type(), OmsType::Netting);
+
+    // The account type changed between building the node and connecting: refuse, never mix OMS models.
+    fx.server.set_replace(venue_script(&Venue_ { account_type: Some(ProtoOaAccountType::Netted), ..Venue_::default() }));
+    let err = fx.client.connect().await.unwrap_err().to_string();
+    assert!(err.contains("account type") && err.contains("Hedging") && err.contains("Netting"), "{err}");
+    assert!(!fx.client.is_connected());
+    assert_eq!(fx.client.oms_type(), OmsType::Hedging, "the OMS never changes after construction");
+    no_event(&mut fx).await;
+}
+
+#[tokio::test]
+async fn resolve_oms_type_maps_the_trader_and_refuses_spread_betting() {
+    for (account_type, expected) in [(Some(ProtoOaAccountType::Hedged), OmsType::Hedging), (Some(ProtoOaAccountType::Netted), OmsType::Netting), (None, OmsType::Hedging)] {
+        let server = spawn(Script::default()).await;
+        server.set_replace(venue_script(&Venue_ { account_type, ..Venue_::default() }));
+        let dir = scratch();
+        let session = Session::connect(SessionConfig::new(server.url.clone(), 1), creds(&dir)).await.unwrap();
+        assert_eq!(resolve_oms_type(&session).await.unwrap(), expected, "{account_type:?}");
+    }
+    let server = spawn(Script::default()).await;
+    server.set_replace(venue_script(&Venue_ { account_type: Some(ProtoOaAccountType::SpreadBetting), ..Venue_::default() }));
+    let dir = scratch();
+    let session = Session::connect(SessionConfig::new(server.url.clone(), 1), creds(&dir)).await.unwrap();
+    let err = resolve_oms_type(&session).await.unwrap_err().to_string();
+    assert!(err.contains("not supported"), "{err}");
+}
+
+// T3 item 2: a fill is reported whether or not the order part maps.
+#[tokio::test]
+async fn a_fill_is_reported_even_when_the_order_part_is_unmappable_or_absent() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else { panic!() };
+
+    // A server-side stop loss closes a position: the order is a STOP_LOSS_TAKE_PROFIT order.
+    let mut sltp = limit_order(503, "");
+    sltp.order_type = ProtoOaOrderType::StopLossTakeProfit as i32;
+    let mut closing = deal(9100, ProtoOaDealStatus::Filled);
+    closing.order_id = 503;
+    fx.server.push(execution_event(ProtoOaExecutionType::OrderFilled, Some(sltp), None, Some(closing)));
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = next(&mut fx).await else { panic!("expected the standalone fill") };
+    assert_eq!((fill.trade_id.to_string(), fill.venue_order_id, fill.last_qty.as_decimal()), ("9100".into(), VenueOrderId::from("503"), dec("1000")));
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 1, "the unmappable order part is still counted");
+
+    // A deal with no order at all.
+    fx.server.push(execution_event(ProtoOaExecutionType::OrderPartialFill, None, None, Some(deal(9101, ProtoOaDealStatus::PartiallyFilled))));
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = next(&mut fx).await else { panic!("expected the standalone fill") };
+    assert_eq!(fill.trade_id.to_string(), "9101");
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 1, "an absent order part is not a drop");
+}
+
+// T3 item 3: stop reports carry what NautilusTrader needs, or are dropped and counted.
+fn stop_order(id: i64, kind: ProtoOaOrderType) -> ProtoOaOrder {
+    ProtoOaOrder { order_type: kind as i32, limit_price: None, stop_price: Some(1.2), ..limit_order(id, "S") }
+}
+
+#[tokio::test]
+async fn stop_orders_carry_trigger_price_and_type_and_the_unmappable_ones_are_counted() {
+    use nautilus_model::enums::TriggerType;
+    let with_method = |id: i64, method: Option<ProtoOaOrderTriggerMethod>| {
+        let mut o = stop_order(id, ProtoOaOrderType::Stop);
+        o.stop_trigger_method = method.map(|m| m as i32);
+        o
+    };
+    let no_stop_price = ProtoOaOrder { stop_price: None, ..stop_order(605, ProtoOaOrderType::Stop) };
+    let stop_limit_stop_only = stop_order(606, ProtoOaOrderType::StopLimit);
+    let stop_limit_both = ProtoOaOrder { limit_price: Some(1.19), ..stop_order(607, ProtoOaOrderType::StopLimit) };
+    let fx_orders = vec![
+        with_method(601, Some(ProtoOaOrderTriggerMethod::Trade)),
+        with_method(602, Some(ProtoOaOrderTriggerMethod::DoubleTrade)),
+        with_method(603, None),
+        with_method(604, Some(ProtoOaOrderTriggerMethod::Opposite)),
+        no_stop_price,
+        stop_limit_stop_only,
+        stop_limit_both,
+    ];
+    let mut fx = fixture(Venue_ { orders: fx_orders, ..Venue_::default() }).await;
+    fx.client.connect().await.unwrap();
+    let mut reports = fx.client.generate_order_status_reports(&orders_cmd()).await.unwrap();
+    reports.sort_by_key(|r| r.venue_order_id.to_string());
+    let ids: Vec<String> = reports.iter().map(|r| r.venue_order_id.to_string()).collect();
+    assert_eq!(ids, ["601", "602", "603", "607"], "unmappable stop reports are left out");
+    for r in &reports {
+        assert_eq!(r.trigger_price, Some(Price::from("1.20000")), "{}", r.venue_order_id);
+    }
+    assert_eq!(reports[0].order_type, OrderType::StopMarket);
+    assert_eq!(reports[0].trigger_type, Some(TriggerType::BidAsk));
+    assert_eq!(reports[1].trigger_type, Some(TriggerType::DoubleBidAsk));
+    assert_eq!(reports[2].trigger_type, Some(TriggerType::BidAsk), "absent means the protocol default, TRADE");
+    assert_eq!(reports[3].order_type, OrderType::StopLimit);
+    assert_eq!(reports[3].price, Some(Price::from("1.19000")));
+    // OPPOSITE has no NautilusTrader trigger type; a stop without stopPrice and a stop-limit without
+    // limitPrice (cTrader sends slippageInPoints instead, which the protocol does not turn into a price) are counted.
+    assert_eq!(fx.client.stats().reports_dropped, 3);
+}
+
+// T3 item 6: deal history is requested in windows of at most a week and followed through hasMore.
+fn deal_page(deals: Vec<ProtoOaDeal>, has_more: bool) -> (u32, ProtoMessage) {
+    (P::ProtoOaDealListReq as u32, wrap(P::ProtoOaDealListRes as u32, &ProtoOaDealListRes { ctid_trader_account_id: 1, deal: deals, has_more, ..Default::default() }, Some(String::new())))
+}
+
+fn at_ms(ms: i64) -> UnixNanos {
+    UnixNanos::from(u64::try_from(ms).unwrap() * MS)
+}
+
+#[tokio::test]
+async fn deal_history_is_requested_in_windows_of_at_most_a_week() {
+    const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let end = 1_700_000_000_000 + 3 * WEEK;
+    let cmd = GenerateFillReportsBuilder::default().ts_init(ts()).start(Some(at_ms(1_700_000_000_000))).end(Some(at_ms(end))).build().unwrap();
+    fx.client.generate_fill_reports(cmd).await.unwrap();
+    let reqs = fx.server.requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(reqs.len(), 3);
+    let mut cursor = 1_700_000_000_000;
+    for r in &reqs {
+        let (from, to) = (r.from_timestamp.unwrap(), r.to_timestamp.unwrap());
+        assert_eq!(from, cursor, "windows are contiguous");
+        assert!(to - from <= WEEK && to > from);
+        cursor = to;
+    }
+    assert_eq!(cursor, end, "the last window ends at the end of the range");
+}
+
+#[tokio::test]
+async fn deal_history_follows_has_more_from_the_last_deal_without_duplicates() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let (a, mut b) = (deal(9001, ProtoOaDealStatus::Filled), deal(9002, ProtoOaDealStatus::Filled));
+    b.execution_timestamp = 1_700_000_400_000;
+    // The second page starts at the last deal's timestamp, so it repeats that deal.
+    fx.server.set_queue(vec![deal_page(vec![a.clone(), b.clone()], true), deal_page(vec![b.clone(), deal(9003, ProtoOaDealStatus::Filled)], false)]);
+    let fills = fx.client.generate_fill_reports(fills_cmd()).await.unwrap();
+    let mut ids: Vec<String> = fills.iter().map(|f| f.trade_id.to_string()).collect();
+    ids.sort();
+    assert_eq!(ids, ["9001", "9002", "9003"], "each deal once");
+    let reqs = fx.server.requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].from_timestamp, Some(1_700_000_400_000));
+    assert_eq!(reqs[1].to_timestamp, reqs[0].to_timestamp);
+}
+
+#[tokio::test]
+async fn deal_history_never_sends_a_negative_or_inverted_range() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    // No start and an end less than a week after the epoch: the lookback would go below zero.
+    let early = GenerateFillReportsBuilder::default().ts_init(ts()).end(Some(at_ms(1_000))).build().unwrap();
+    fx.client.generate_fill_reports(early).await.unwrap();
+    let reqs = fx.server.requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!((reqs[0].from_timestamp, reqs[0].to_timestamp), (Some(0), Some(1_000)));
+    // An inverted range has no fills and sends nothing.
+    let inverted = GenerateFillReportsBuilder::default().ts_init(ts()).start(Some(at_ms(5_000))).end(Some(at_ms(1_000))).build().unwrap();
+    assert!(fx.client.generate_fill_reports(inverted).await.unwrap().is_empty());
+    assert_eq!(fx.server.count(P::ProtoOaDealListReq as u32), 1);
+}
+
+// T3 item 7: a position created for a pending order is a placeholder, not an error.
+#[tokio::test]
+async fn a_position_created_for_a_pending_order_is_not_an_error() {
+    let mut placeholder = position(703, 100_000, ProtoOaTradeSide::Buy, 1.1);
+    placeholder.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+    let mut fx = fixture(Venue_ { positions: vec![placeholder.clone(), position(701, 100_000, ProtoOaTradeSide::Buy, 1.1)], ..Venue_::default() }).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else { panic!() };
+    let reports = fx.client.generate_position_status_reports(&positions_cmd()).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].venue_position_id, Some(PositionId::from("701")));
+    assert_eq!(fx.client.stats().reports_dropped, 0);
+    fx.server.push(execution_event(ProtoOaExecutionType::OrderAccepted, Some(limit_order(501, "O-1")), Some(placeholder), None));
+    let ExecutionEvent::Report(ExecutionReport::Order(_)) = next(&mut fx).await else { panic!("the order is still reported") };
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 0);
+}
+
+// T3 item 7: cancel_all_orders only answers for the orders of this client's account.
+#[tokio::test]
+async fn cancel_all_orders_ignores_the_orders_of_other_accounts() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else { panic!() };
+    let now = ts();
+    // One factory, so the two orders get different client order ids.
+    let mut factory = OrderFactory::new(trader_id(), strategy_id(), None, None, Rc::new(RefCell::new(VirtualClock::new())), false, true);
+    let mut open_for = |account: &str, venue_id: &str| {
+        let mut order = factory.market(eurusd(), OrderSide::Buy, Quantity::from("1000"), None, None, None, None, None, None, None);
+        let events = OrderEventFactory::new(trader_id(), AccountId::from(account), AccountType::Margin, None);
+        order.apply(events.generate_order_submitted(&order, now)).unwrap();
+        order.apply(events.generate_order_accepted(&order, VenueOrderId::from(venue_id), now, now)).unwrap();
+        fx.cache_rc.borrow_mut().add_order(order.clone(), None, None, false).unwrap();
+        order.client_order_id()
+    };
+    let mine = open_for("CTRADER-1", "600");
+    let _other = open_for("OTHER-9", "601");
+    fx.client.cancel_all_orders(CancelAllOrders::new(trader_id(), Some(client_id()), strategy_id(), eurusd(), None, UUID4::new(), now, None, None)).unwrap();
+    match next(&mut fx).await {
+        ExecutionEvent::Order(OrderEventAny::CancelRejected(r)) => assert_eq!(r.client_order_id, mine),
+        other => panic!("expected OrderCancelRejected, got {other:?}"),
+    }
+    no_event(&mut fx).await;
 }

@@ -674,3 +674,48 @@ async fn one_refused_symbol_in_a_batch_keeps_the_valid_ones() {
     fx.server.push(spot(2, Some(120_000), Some(120_020), Some(1_700_000_000_000)));
     no_event(&mut fx).await;
 }
+
+// T3 item 5: a batch answered ALREADY_SUBSCRIBED is resolved per symbol, like a refused batch.
+#[tokio::test]
+async fn a_batch_answered_already_subscribed_is_resolved_per_symbol() {
+    let mut fx = fixture_with(
+        &["EURUSD", "GBPUSD"],
+        vec![light(1, "EURUSD"), light(2, "GBPUSD")],
+        vec![full(1, 5, 100_000, 100_000, 10_000_000), full(2, 5, 100_000, 100_000, 10_000_000)],
+    )
+    .await;
+    fx.server.script.lock().unwrap().replace.retain(|(t, _)| *t != SUB_REQ);
+    // The venue answers ALREADY_SUBSCRIBED to any request naming symbol 1, without saying which.
+    fx.server.set_already_subscribed(vec![1]);
+    fx.client.connect().await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(next(&mut fx).await, DataEvent::Data(Data::Instrument(_))));
+    }
+    let mut cmd = sub_cmd();
+    cmd.instrument_ids = vec![eurusd(), InstrumentId::from("GBPUSD.CTRADER-DEMO")];
+    fx.client.subscribe_quotes(cmd).unwrap();
+    // The batch, then each symbol alone: symbol 2 really is subscribed.
+    wait_for(|| fx.server.count(SUB_REQ) == 3).await;
+    let reqs: Vec<ProtoOaSubscribeSpotsReq> = fx.server.requests(P::ProtoOaSubscribeSpotsReq);
+    let mut singles: Vec<Vec<i64>> = reqs[1..].iter().map(|r| r.symbol_id.clone()).collect();
+    singles.sort();
+    assert_eq!(singles, vec![vec![1], vec![2]]);
+    settle().await;
+    // After a reconnect the session re-subscribes what was confirmed, and symbol 2 gets its request.
+    fx.server.kick();
+    wait_for(|| !fx.client.is_connected()).await;
+    wait_for(|| fx.client.is_connected()).await;
+    wait_for(|| fx.server.requests_on::<ProtoOaSubscribeSpotsReq>(1, P::ProtoOaSubscribeSpotsReq).iter().any(|r| r.symbol_id == vec![2])).await;
+}
+
+// T3 item 7: disconnect waits for the releases `stop` left running, like connect.
+#[tokio::test]
+async fn disconnect_waits_for_the_release_of_an_earlier_stop() {
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    settle().await;
+    fx.server.script.lock().unwrap().delay = vec![(UNSUB_REQ, Duration::from_millis(200))];
+    fx.client.stop().unwrap();
+    fx.client.disconnect().await.unwrap();
+    assert_eq!(fx.server.count(UNSUB_REQ), 1, "disconnect returned before the release of stop reached the venue");
+}
