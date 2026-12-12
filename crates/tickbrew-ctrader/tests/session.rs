@@ -565,3 +565,26 @@ async fn already_subscribed_on_resubscribe_is_success_and_other_errors_are_fatal
         }
     }
 }
+
+// T3 item 6: a release while the socket is down must not leave spots to be re-subscribed.
+#[tokio::test]
+async fn spots_forgotten_while_disconnected_are_not_resubscribed_and_connected_forgetting_is_refused() {
+    let s = spawn(Script::default()).await;
+    let dir = scratch();
+    let c = SessionConfig { backoff_initial: Duration::from_millis(600), backoff_max: Duration::from_millis(600), ..cfg(&s) };
+    let session = Session::connect(c, creds(&dir)).await.unwrap();
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    // While the socket is up the venue must be told: forgetting is refused and changes nothing.
+    assert!(matches!(session.forget_spots(vec![2]).await, Err(SessionError::Refused(_))));
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    assert_eq!(session.unsubscribe_spots(vec![2]).await.unwrap_err(), SessionError::Disconnected);
+    session.forget_spots(vec![2]).await.unwrap();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    let sub: Vec<ProtoOaSubscribeSpotsReq> = s.requests_on(1, P::ProtoOaSubscribeSpotsReq);
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].symbol_id, vec![1], "only the spot that was not forgotten is re-subscribed");
+    // Forgetting is local: no unsubscribe was written on any connection.
+    assert_eq!(s.count(P::ProtoOaUnsubscribeSpotsReq as u32), 0);
+}

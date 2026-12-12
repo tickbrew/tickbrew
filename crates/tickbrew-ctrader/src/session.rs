@@ -159,6 +159,8 @@ enum Effect {
     None,
     Subscribe(Vec<i64>),
     Unsubscribe(Vec<i64>),
+    /// Drop recorded spots without writing anything; honored only while the socket is down.
+    Forget(Vec<i64>),
 }
 
 struct Cmd {
@@ -427,7 +429,7 @@ fn apply(spots: &mut Spots, effect: Effect) {
     match effect {
         Effect::None => {}
         Effect::Subscribe(ids) => spots.extend(ids),
-        Effect::Unsubscribe(ids) => {
+        Effect::Unsubscribe(ids) | Effect::Forget(ids) => {
             for id in ids {
                 spots.remove(&id);
             }
@@ -442,6 +444,11 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
+                // Connected: the venue must be told, so the caller uses an unsubscribe instead.
+                if matches!(effect, Effect::Forget(_)) {
+                    let _ = reply.send(Err(SessionError::Refused("spots are forgotten only while the socket is down; unsubscribe them".into())));
+                    continue;
+                }
                 // The caller already gave up (timeout): the request must not reach the wire.
                 if reply.is_closed() {
                     continue;
@@ -547,7 +554,16 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
                     () = sleep_until(wake) => break,
                     cmd = rx.recv() => match cmd {
                         Some(c) => {
-                            let _ = c.reply.send(Err(SessionError::Disconnected));
+                            // The venue holds none of the recorded spots now, only this record
+                            // would bring them back on the next connection.
+                            let answer = match c.effect {
+                                Effect::Forget(ids) => {
+                                    apply(&mut spots, Effect::Forget(ids));
+                                    Ok(ProtoMessage::default())
+                                }
+                                _ => Err(SessionError::Disconnected),
+                            };
+                            let _ = c.reply.send(answer);
                         }
                         None => {
                             close(&shared, &mut rx, &mut pending, None);
@@ -695,6 +711,20 @@ impl Session {
         let req = ProtoOaUnsubscribeSpotsReq { ctid_trader_account_id: self.account, symbol_id: ids.clone(), ..Default::default() };
         let res = self.send_request(P::ProtoOaUnsubscribeSpotsReq as u32, &req, Effect::Unsubscribe(ids)).await?;
         decode(&res, P::ProtoOaUnsubscribeSpotsRes)
+    }
+
+    /// Forgets recorded spot subscriptions while the socket is down, so the next reconnect does
+    /// not bring them back: the venue holds none of them then and nothing is written. While
+    /// connected (or establishing a connection) it fails; use [`Session::unsubscribe_spots`].
+    pub async fn forget_spots(&self, ids: Vec<i64>) -> Result<(), SessionError> {
+        let id = format!("tb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let (reply, answer) = oneshot::channel();
+        self.cmd.send(Cmd { id: id.clone(), msg: ProtoMessage::default(), reply, effect: Effect::Forget(ids) }).await.map_err(|_| SessionError::Closed)?;
+        match timeout(self.request_timeout, answer).await {
+            Err(_) => Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::Timeout }),
+            Ok(Err(_)) => Err(SessionError::UnknownOutcome { client_msg_id: id, reason: UnknownReason::ConnectionLost }),
+            Ok(Ok(r)) => r.map(|_| ()),
+        }
     }
 
     pub async fn trader(&self) -> Result<ProtoOaTraderRes, SessionError> {

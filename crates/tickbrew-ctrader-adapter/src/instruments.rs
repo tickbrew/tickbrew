@@ -3,8 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
+use std::sync::Arc;
+
 use anyhow::{Context, anyhow, bail};
 use nautilus_core::UnixNanos;
+use nautilus_core::time::get_atomic_clock_realtime;
 use nautilus_model::enums::AssetClass;
 use nautilus_model::identifiers::{InstrumentId, Symbol, Venue};
 use nautilus_model::instruments::{Cfd, InstrumentAny};
@@ -16,6 +19,34 @@ use tickbrew_ctrader::pb::*;
 use tickbrew_ctrader::session::Session;
 
 type P = ProtoOaPayloadType;
+
+/// The symbols one account resolved once and shared by the data and execution clients: whichever
+/// connects first loads them, the other reuses them (the venue is asked once).
+pub struct SharedInstruments {
+    session: Session,
+    venue: Venue,
+    symbols: Vec<String>,
+    loaded: tokio::sync::OnceCell<Vec<LoadedInstrument>>,
+}
+
+impl SharedInstruments {
+    #[must_use]
+    pub fn new(session: Session, venue: Venue, symbols: Vec<String>) -> Arc<Self> {
+        Arc::new(Self { session, venue, symbols, loaded: tokio::sync::OnceCell::new() })
+    }
+
+    /// Resolves the symbols on first use; a failure is not remembered, the next call tries again.
+    ///
+    /// # Errors
+    /// See [`load_instruments`].
+    pub async fn get(&self) -> anyhow::Result<&[LoadedInstrument]> {
+        let loaded = self
+            .loaded
+            .get_or_try_init(|| async { load_instruments(&self.session, self.venue, &self.symbols, get_atomic_clock_realtime().get_time_ns()).await })
+            .await?;
+        Ok(loaded.as_slice())
+    }
+}
 
 /// What the engine announces for one instrument (docs/namespace-v2.md): name, kind, description
 /// and attributes. Fields the venue does not report are absent, never invented.
@@ -37,7 +68,7 @@ pub struct LoadedInstrument {
     pub catalog: CatalogEntry,
 }
 
-async fn call<M: Message, R: Message + Default>(session: &Session, req: P, msg: &M, res: P) -> anyhow::Result<R> {
+pub(crate) async fn call<M: Message, R: Message + Default>(session: &Session, req: P, msg: &M, res: P) -> anyhow::Result<R> {
     let answer = session.request(req as u32, msg).await.map_err(|e| anyhow!("{e}"))?;
     if answer.payload_type != res as u32 {
         bail!("expected payload type {} but the venue answered {}", res as u32, answer.payload_type);

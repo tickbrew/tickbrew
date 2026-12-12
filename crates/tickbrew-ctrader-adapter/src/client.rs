@@ -29,7 +29,7 @@ use tickbrew_ctrader::session::{ConnState, Session, SessionError, SessionEvent};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::instruments::{CatalogEntry, LoadedInstrument, load_instruments};
+use crate::instruments::{CatalogEntry, LoadedInstrument, SharedInstruments};
 
 /// Shared handle the engine keeps to read the catalog entries after the client connected.
 pub type CatalogHandle = Arc<Mutex<Vec<CatalogEntry>>>;
@@ -82,12 +82,15 @@ pub struct CtraderDataClientConfig {
     pub session: Session,
     /// Filled when the client connects; clone it before handing the config over.
     pub catalog: CatalogHandle,
+    /// The resolved symbols, shared with the execution client of the same account.
+    pub instruments: Arc<SharedInstruments>,
 }
 
 impl CtraderDataClientConfig {
     /// The account comes from the session (`Session::account`), never from this configuration.
     pub fn new(client_id: ClientId, venue: Venue, symbols: Vec<String>, session: Session) -> Self {
-        Self { client_id, venue, symbols, session, catalog: CatalogHandle::default() }
+        let instruments = SharedInstruments::new(session.clone(), venue, symbols.clone());
+        Self { client_id, venue, symbols, session, catalog: CatalogHandle::default(), instruments }
     }
 }
 
@@ -128,8 +131,9 @@ struct Sub {
 struct State {
     subs: HashMap<i64, Sub>,
     next_generation: u64,
-    /// Symbols whose unsubscribe did not reach the venue (socket down, outcome unknown) and are
-    /// not desired: they are unsubscribed again once the session reconnects.
+    /// Symbols no longer desired whose unsubscribe has not been confirmed: queued, not delivered
+    /// (outcome unknown) or waiting for the socket. `Cmd::Unsubscribe`, `Cmd::Resync`,
+    /// `stop`, `dispose` and `disconnect` release them; a symbol desired again leaves the set.
     stale: BTreeSet<i64>,
 }
 
@@ -140,7 +144,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 enum Cmd {
     /// `(symbol id, generation)`
     Subscribe(Vec<(i64, u64)>),
-    Unsubscribe(Vec<i64>),
+    /// Release the symbols in `State::stale` that are not desired.
+    Unsubscribe,
     /// The session reconnected: send what is desired but not confirmed, undo stale subscriptions.
     Resync,
 }
@@ -154,6 +159,8 @@ pub struct CtraderDataClient {
     active: bool,
     cmd: Option<mpsc::UnboundedSender<Cmd>>,
     tasks: Vec<JoinHandle<()>>,
+    /// Releases of `stop`/`dispose` still running; `connect` waits for them before it sends anything.
+    releases: Vec<JoinHandle<()>>,
 }
 
 impl CtraderDataClient {
@@ -161,7 +168,7 @@ impl CtraderDataClient {
     /// Fails outside a NautilusTrader runner (no data event sender is installed).
     pub fn new(config: CtraderDataClientConfig) -> anyhow::Result<Self> {
         let sender = try_get_data_event_sender().ok_or_else(|| anyhow!("the data event sender is not initialized"))?;
-        Ok(Self { config, sender, instruments: Vec::new(), state: Arc::default(), counters: Arc::default(), active: false, cmd: None, tasks: Vec::new() })
+        Ok(Self { config, sender, instruments: Vec::new(), state: Arc::default(), counters: Arc::default(), active: false, cmd: None, tasks: Vec::new(), releases: Vec::new() })
     }
 
     /// Instruments resolved by `connect`, with their catalog entries.
@@ -202,7 +209,7 @@ impl CtraderDataClient {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let session = self.config.session.clone();
-                handle.spawn(async move { release(&session, ids).await });
+                self.releases.push(handle.spawn(async move { release(&session, ids).await }));
             }
             Err(_) => log::error!("no runtime to unsubscribe spots {ids:?} on the session"),
         }
@@ -210,7 +217,8 @@ impl CtraderDataClient {
 
     fn take_subscriptions(&mut self) -> Vec<i64> {
         let mut st = lock(&self.state);
-        let ids = st.subs.keys().copied().collect();
+        // Desired and not yet released symbols alike stay subscribed on the shared session.
+        let ids = st.subs.keys().chain(st.stale.iter()).copied().collect::<BTreeSet<_>>().into_iter().collect();
         st.subs.clear();
         st.stale.clear();
         ids
@@ -223,13 +231,23 @@ impl Drop for CtraderDataClient {
     }
 }
 
-/// Unsubscribes `ids` on the shared session, best effort: the session outlives this client and a
+/// Unsubscribes `ids` on the shared session. While the socket is down the venue holds nothing,
+/// so only the session's record is dropped (it would re-subscribe the spots after a reconnect).
+async fn drop_spots(session: &Session, ids: Vec<i64>) -> Result<(), SessionError> {
+    match session.unsubscribe_spots(ids.clone()).await {
+        Ok(_) => Ok(()),
+        Err(SessionError::Disconnected) => session.forget_spots(ids).await,
+        Err(e) => Err(e),
+    }
+}
+
+/// Releases `ids` on the shared session, best effort: the session outlives this client and a
 /// symbol left subscribed there would answer the next subscribe with `ALREADY_SUBSCRIBED`.
 async fn release(session: &Session, ids: Vec<i64>) {
     if ids.is_empty() {
         return;
     }
-    if let Err(e) = session.unsubscribe_spots(ids.clone()).await {
+    if let Err(e) = drop_spots(session, ids.clone()).await {
         log::error!("could not unsubscribe spots {ids:?} on the session: {e}");
     }
 }
@@ -316,6 +334,10 @@ async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<St
                 counters.events_lagged.fetch_add(n, Ordering::Relaxed);
                 log::error!("the data client fell behind the session and lost {n} events; ticks are missing");
                 clear_sides(&state);
+                // The lost events may have held `Connected`: resend what is desired but not confirmed.
+                if cmd.send(Cmd::Resync).is_err() {
+                    return;
+                }
             }
             Err(broadcast::error::RecvError::Closed) => return,
         }
@@ -332,6 +354,19 @@ async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters,
     }
     let ids: Vec<i64> = items.iter().map(|&(id, _)| id).collect();
     let result = session.subscribe_spots(ids.clone()).await;
+    // A refusal names no symbol: one bad symbol must not cost the valid ones their subscription.
+    if items.len() > 1 && matches!(&result, Err(e @ SessionError::Remote { .. }) if !is_already_subscribed(e)) {
+        log::warn!("the venue refused the spot subscription for symbols {ids:?}; retrying one symbol at a time");
+        for item in items {
+            let single = session.subscribe_spots(vec![item.0]).await;
+            settle_subscribe(state, counters, vec![item], single);
+        }
+        return;
+    }
+    settle_subscribe(state, counters, items, result);
+}
+
+fn settle_subscribe<T>(state: &Mutex<State>, counters: &Counters, items: Vec<(i64, u64)>, result: Result<T, SessionError>) {
     let mut st = lock(state);
     match result {
         Ok(_) => confirm(&mut st, &items),
@@ -349,7 +384,10 @@ async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters,
         }
         // Socket down, not sent or outcome unknown: the subscription stays desired and is sent
         // again after the next reconnect.
-        Err(e) => log::error!("spot subscription for symbols {ids:?} did not complete: {e}; it stays desired"),
+        Err(e) => {
+            let ids: Vec<i64> = items.iter().map(|&(id, _)| id).collect();
+            log::error!("spot subscription for symbols {ids:?} did not complete: {e}; it stays desired");
+        }
     }
 }
 
@@ -361,12 +399,19 @@ fn confirm(st: &mut State, items: &[(i64, u64)]) {
     }
 }
 
-async fn unsubscribe(session: &Session, state: &Mutex<State>, ids: Vec<i64>) {
+/// Unsubscribes the stale symbols that are not desired again. A symbol desired again leaves the
+/// set untouched on the venue: the unsubscribe was queued before the client wanted it back.
+async fn release_stale(session: &Session, state: &Mutex<State>) {
+    let ids: Vec<i64> = {
+        let mut st = lock(state);
+        let ids = st.stale.iter().copied().filter(|id| !st.subs.contains_key(id)).collect();
+        st.stale.clear();
+        ids
+    };
     if ids.is_empty() {
         return;
     }
-    let result = session.unsubscribe_spots(ids.clone()).await;
-    let Err(e) = result else { return };
+    let Err(e) = drop_spots(session, ids.clone()).await else { return };
     log::error!("spot unsubscription for symbols {ids:?} failed: {e}");
     // Not delivered: the session may still hold them and re-subscribe after a reconnect.
     if matches!(e, SessionError::Disconnected | SessionError::UnknownOutcome { .. }) {
@@ -383,16 +428,10 @@ async fn commands(session: Session, mut rx: mpsc::UnboundedReceiver<Cmd>, state:
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Subscribe(items) => subscribe(&session, &state, &counters, items).await,
-            Cmd::Unsubscribe(ids) => unsubscribe(&session, &state, ids).await,
+            Cmd::Unsubscribe => release_stale(&session, &state).await,
             Cmd::Resync => {
-                let (pending, stale) = {
-                    let mut st = lock(&state);
-                    let pending: Vec<(i64, u64)> = st.subs.iter().filter(|(_, s)| !s.confirmed).map(|(&id, s)| (id, s.generation)).collect();
-                    let stale: Vec<i64> = st.stale.iter().copied().filter(|id| !st.subs.contains_key(id)).collect();
-                    st.stale.clear();
-                    (pending, stale)
-                };
-                unsubscribe(&session, &state, stale).await;
+                release_stale(&session, &state).await;
+                let pending: Vec<(i64, u64)> = lock(&state).subs.iter().filter(|(_, s)| !s.confirmed).map(|(&id, s)| (id, s.generation)).collect();
                 subscribe(&session, &state, &counters, pending).await;
             }
         }
@@ -437,12 +476,15 @@ impl DataClient for CtraderDataClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        // A release of an earlier `stop` must reach the venue before anything new is sent.
+        for release in self.releases.drain(..) {
+            let _ = release.await;
+        }
         if self.active {
             return Ok(());
         }
-        let ts_init = get_atomic_clock_realtime().get_time_ns();
         let cfg = &self.config;
-        self.instruments = load_instruments(&cfg.session, cfg.venue, &cfg.symbols, ts_init).await?;
+        self.instruments = cfg.instruments.get().await?.to_vec();
         *lock(&cfg.catalog) = self.instruments.iter().map(|i| i.catalog.clone()).collect();
         for loaded in &self.instruments {
             self.send(Data::Instrument(Box::new(loaded.instrument.clone())));
@@ -517,13 +559,15 @@ impl DataClient for CtraderDataClient {
             for instrument_id in &cmd.instrument_ids {
                 if let Some(loaded) = self.instruments.iter().find(|l| l.instrument.id() == *instrument_id) {
                     if st.subs.remove(&loaded.symbol_id).is_some() {
+                        // Stale until the venue confirms: a stop before the command runs still releases it.
+                        st.stale.insert(loaded.symbol_id);
                         ids.push(loaded.symbol_id);
                     }
                 }
             }
         }
         if !ids.is_empty() {
-            tx.send(Cmd::Unsubscribe(ids)).map_err(|_| anyhow!("the cTrader data client is shutting down"))?;
+            tx.send(Cmd::Unsubscribe).map_err(|_| anyhow!("the cTrader data client is shutting down"))?;
         }
         Ok(())
     }
@@ -545,5 +589,29 @@ impl DataClientFactory for CtraderDataClientFactory {
 
     fn config_type(&self) -> &str {
         "CtraderDataClientConfig"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `Lagged` gap may have swallowed `SessionEvent::Connected`: the pump must ask for a resync,
+    /// or a subscription made while the socket was down is never sent.
+    #[tokio::test]
+    async fn a_lagged_gap_triggers_a_resync() {
+        let (events_tx, events_rx) = broadcast::channel(2);
+        // Overflow the channel before the pump reads: the receiver's first answer is `Lagged`.
+        for _ in 0..5 {
+            events_tx.send(SessionEvent::Disconnected).unwrap();
+        }
+        let (data_tx, _data_rx) = mpsc::unbounded_channel::<DataEvent>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let counters = Arc::new(Counters::default());
+        let task = tokio::spawn(pump(events_rx, Arc::default(), counters.clone(), data_tx.into(), cmd_tx));
+        let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv()).await.expect("no command in time").expect("command channel closed");
+        assert!(matches!(cmd, Cmd::Resync), "a lagged gap must trigger a resync");
+        assert_eq!(counters.snapshot().events_lagged, 3);
+        task.abort();
     }
 }

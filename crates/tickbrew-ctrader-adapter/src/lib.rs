@@ -1,7 +1,9 @@
 //! NautilusTrader clients for cTrader.
 
 pub mod client;
+pub mod execution;
 pub mod instruments;
 
 pub use client::{CatalogHandle, CtraderDataClient, CtraderDataClientConfig, CtraderDataClientFactory, Stats};
-pub use instruments::{CatalogEntry, LoadedInstrument};
+pub use execution::{CtraderExecutionClient, CtraderExecutionClientConfig, CtraderExecutionClientFactory, ExecStats, TRADING_DISABLED};
+pub use instruments::{CatalogEntry, LoadedInstrument, SharedInstruments};

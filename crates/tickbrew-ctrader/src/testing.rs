@@ -28,11 +28,14 @@ pub struct Script {
     /// Replaces the scripted answer to a payload type with this message verbatim. An empty
     /// `client_msg_id` (`Some("")`) is filled in with the request's id.
     pub replace: Vec<(u32, ProtoMessage)>,
+    /// A `ProtoOASubscribeSpotsReq` naming any of these symbol ids is refused as a whole with
+    /// `INVALID_REQUEST` (the venue names no symbol in a refusal).
+    pub refuse_spots: Vec<i64>,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![] }
+        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![], refuse_spots: vec![] }
     }
 }
 
@@ -136,6 +139,10 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
         vec![msg(P::ProtoOaSymbolCategoryRes, &ProtoOaSymbolCategoryListRes { ctid_trader_account_id: a, ..Default::default() }, id)]
     } else if is(P::ProtoOaSubscribeSpotsReq) {
         let req = ProtoOaSubscribeSpotsReq::decode(body()).unwrap();
+        if req.symbol_id.iter().any(|s| cfg.refuse_spots.contains(s)) {
+            let e = ProtoOaErrorRes { error_code: "INVALID_REQUEST".into(), ctid_trader_account_id: Some(a), ..Default::default() };
+            return vec![msg(P::ProtoOaErrorRes, &e, id)];
+        }
         let mut out = vec![msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id)];
         for &s in &req.symbol_id {
             let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: s, bid: Some(110_000), ask: Some(110_020), timestamp: req.subscribe_to_spot_timestamp.filter(|&b| b).map(|_| 1_700_000_000_000), ..Default::default() };
