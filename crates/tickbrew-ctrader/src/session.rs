@@ -157,7 +157,9 @@ const MIN_BACKOFF: Duration = Duration::from_millis(1);
 /// What a confirmed answer changes in the session's own state.
 enum Effect {
     None,
-    Subscribe(Vec<i64>),
+    /// `single`: the request named one symbol, so `ALREADY_SUBSCRIBED` is the state wanted (a release that
+    /// overtakes the request strips its symbols from `ids`, `single` stays what was sent).
+    Subscribe { ids: Vec<i64>, single: bool },
     Unsubscribe(Vec<i64>),
     /// Release spots: the record drops them the moment the command is handled, in every connection
     /// state; the unsubscribe is written only when the socket is serving.
@@ -183,6 +185,9 @@ type Spots = BTreeSet<i64>;
 struct Shared {
     state: watch::Sender<ConnState>,
     events: broadcast::Sender<SessionEvent>,
+    /// The account-list entry of the configured account, as the venue reported it after the last
+    /// handshake (broker name and trader login for the account's name).
+    entry: Mutex<Option<ProtoOaCtidTraderAccount>>,
 }
 
 impl Shared {
@@ -391,6 +396,8 @@ async fn establish(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, sp
         )));
     }
 
+    *shared.entry.lock().unwrap_or_else(|e| e.into_inner()) = ours.first().map(|a| (*a).clone());
+
     let auth = ProtoOaAccountAuthReq {
         ctid_trader_account_id: cfg.ctid_trader_account_id,
         access_token: creds.access_token.expose().into(),
@@ -430,13 +437,16 @@ async fn subscribe_handshake(ws: &mut Socket, shared: &Shared, cfg: &SessionConf
     }
 }
 
-/// Unsubscribes `ids` during the handshake, after a release raced it. A refusal by the venue is not
-/// fatal: the record already dropped the symbols.
-async fn unsubscribe_handshake(ws: &mut Socket, shared: &Shared, cfg: &SessionConfig, ids: Vec<i64>) -> Result<(), SessionError> {
+/// Unsubscribes `ids` during the handshake, after a release raced it, within the request rate limit. Only a
+/// "not subscribed" answer is benign (the venue holds nothing to take back); any other refusal is retryable, so the
+/// connection is not reported as established while the venue still streams the released symbols.
+async fn unsubscribe_handshake(ws: &mut Socket, shared: &Shared, cfg: &SessionConfig, limiter: &Mutex<RateLimiter>, ids: Vec<i64>) -> Result<(), SessionError> {
+    let at = limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).schedule(Instant::now(), false);
+    sleep_until(at).await;
     let req = ProtoOaUnsubscribeSpotsReq { ctid_trader_account_id: cfg.ctid_trader_account_id, symbol_id: ids, ..Default::default() };
     match exchange(ws, shared, cfg, P::ProtoOaUnsubscribeSpotsReq, &req, P::ProtoOaUnsubscribeSpotsRes).await {
-        // The venue refusing leaves nothing to retry: the record no longer holds the symbols.
-        Err(SessionError::Remote { .. }) => Ok(()),
+        Err(SessionError::Remote { code, .. }) if code.to_ascii_uppercase().contains("NOT_SUBSCRIBED") => Ok(()),
+        Err(SessionError::Remote { code, .. }) => Err(SessionError::Connect(format!("the venue refused to unsubscribe released spots ({code})"))),
         other => other.map(|_| ()),
     }
 }
@@ -455,7 +465,7 @@ fn fail_pending(pending: &mut HashMap<String, Pending>) {
 fn apply(spots: &mut Spots, effect: Effect) {
     match effect {
         Effect::None => {}
-        Effect::Subscribe(ids) => spots.extend(ids),
+        Effect::Subscribe { ids, .. } => spots.extend(ids),
         Effect::Unsubscribe(ids) => {
             for id in ids {
                 spots.remove(&id);
@@ -479,6 +489,12 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
                 if let Effect::Release(ids) = &effect {
                     for id in ids {
                         spots.remove(id);
+                    }
+                    // A subscribe still in flight must not record what was released after it was sent.
+                    for p in pending.values_mut() {
+                        if let Effect::Subscribe { ids: sent, .. } = &mut p.effect {
+                            sent.retain(|s| !ids.contains(s));
+                        }
                     }
                 }
                 // The caller already gave up (timeout): the request must not reach the wire, except a
@@ -511,7 +527,7 @@ async fn serve(ws: &mut Socket, rx: &mut mpsc::Receiver<Cmd>, pending: &mut Hash
                             // a reconnect re-subscribes it.
                             // For a batch it says nothing about which symbols are subscribed.
                             let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
-                                && matches!(&p.effect, Effect::Subscribe(ids) if ids.len() == 1);
+                                && matches!(&p.effect, Effect::Subscribe { single: true, .. });
                             if result.is_ok() || already {
                                 apply(spots, p.effect);
                             }
@@ -555,7 +571,7 @@ enum Draining {
 /// nothing is queued behind a connection that is not ready. A release is the exception: it drops
 /// the symbols from `spots` and, when the handshake already subscribed them, unsubscribes them
 /// before the connection is reported as established.
-async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, spots: &mut Spots, rx: &mut mpsc::Receiver<Cmd>) -> Draining {
+async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &Shared, limiter: &Mutex<RateLimiter>, spots: &mut Spots, rx: &mut mpsc::Receiver<Cmd>) -> Draining {
     let snapshot = spots.clone();
     let mut released: Vec<i64> = Vec::new();
     let mut ws = {
@@ -601,7 +617,7 @@ async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &S
         // The handshake subscribed the whole snapshot: take back what was released meanwhile.
         let subscribed: Vec<i64> = released.iter().copied().filter(|id| snapshot.contains(id)).collect::<BTreeSet<_>>().into_iter().collect();
         if !subscribed.is_empty() {
-            if let Err(e) = unsubscribe_handshake(socket, shared, cfg, subscribed).await {
+            if let Err(e) = unsubscribe_handshake(socket, shared, cfg, limiter, subscribed).await {
                 return Draining::Ready(Err(e));
             }
         }
@@ -609,7 +625,7 @@ async fn establish_draining(cfg: &SessionConfig, creds: &Credentials, shared: &S
     Draining::Ready(ws)
 }
 
-async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc<Shared>, mut rx: mpsc::Receiver<Cmd>) {
+async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc<Shared>, limiter: Arc<Mutex<RateLimiter>>, mut rx: mpsc::Receiver<Cmd>) {
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut spots = Spots::new();
     loop {
@@ -650,7 +666,7 @@ async fn run(mut ws: Socket, cfg: SessionConfig, creds: Credentials, shared: Arc
                     },
                 }
             }
-            match establish_draining(&cfg, &creds, &shared, &mut spots, &mut rx).await {
+            match establish_draining(&cfg, &creds, &shared, &limiter, &mut spots, &mut rx).await {
                 Draining::Ready(Ok(s)) => break s,
                 Draining::Ready(Err(e)) if is_transient(&e) => backoff = next_backoff(backoff, cfg.backoff_max),
                 Draining::Ready(Err(e)) => {
@@ -685,20 +701,21 @@ impl Session {
         cfg.backoff_initial = cfg.backoff_initial.clamp(MIN_BACKOFF, cfg.backoff_max);
         let (state, _) = watch::channel(ConnState::Disconnected);
         let (events, _) = broadcast::channel(1024);
-        let shared = Arc::new(Shared { state, events });
+        let shared = Arc::new(Shared { state, events, entry: Mutex::new(None) });
         let ws = establish(&cfg, &creds, &shared, &Spots::new()).await?;
         shared.state.send_replace(ConnState::Connected);
         shared.emit(SessionEvent::Connected);
         let (cmd, rx) = mpsc::channel(256);
+        let limiter = Arc::new(Mutex::new(RateLimiter::default()));
         let session = Session {
             cmd,
             shared: shared.clone(),
-            limiter: Arc::new(Mutex::new(RateLimiter::default())),
+            limiter: limiter.clone(),
             next_id: Arc::new(AtomicU64::new(1)),
             account: cfg.ctid_trader_account_id,
             request_timeout: cfg.request_timeout,
         };
-        tokio::spawn(run(ws, cfg, creds, shared, rx));
+        tokio::spawn(run(ws, cfg, creds, shared, limiter, rx));
         Ok(session)
     }
 
@@ -706,6 +723,12 @@ impl Session {
     /// account-scoped request of the clients built on the session uses it.
     pub fn account(&self) -> i64 {
         self.account
+    }
+
+    /// The venue's account-list entry for [`Session::account`] (broker short name, trader login, `isLive`),
+    /// recorded by the demo guard; it is what names the account (`docs/namespace-v2.md`).
+    pub fn account_entry(&self) -> Option<ProtoOaCtidTraderAccount> {
+        self.shared.entry.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn state(&self) -> ConnState {
@@ -782,7 +805,7 @@ impl Session {
             subscribe_to_spot_timestamp: Some(true),
             ..Default::default()
         };
-        match self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe(ids)).await {
+        match self.send_request(P::ProtoOaSubscribeSpotsReq as u32, &req, Effect::Subscribe { ids, single }).await {
             Ok(res) => decode(&res, P::ProtoOaSubscribeSpotsRes),
             // Already subscribed on the server side is the state the caller wants.
             Err(SessionError::Remote { code, .. }) if single && is_already_subscribed(&code) => {

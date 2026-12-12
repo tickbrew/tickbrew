@@ -19,13 +19,17 @@ use nautilus_common::{
     live::runner::get_data_event_sender,
     messages::{
         DataEvent,
+        data::{DataCommand, SubscribeCommand, SubscribeQuotes},
         execution::{CancelOrder, ModifyOrder, SubmitOrder, TradingCommand},
     },
     msgbus::{self, MessagingSwitchboard, TypedHandler},
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
-use nautilus_live::node::{LiveNode, NodeRunMode, NodeState};
+use nautilus_live::{
+    config::LiveExecutionEngineConfig,
+    node::{LiveNode, NodeRunMode, NodeState},
+};
 use nautilus_model::{
     data::{Data, QuoteTick},
     enums::{
@@ -36,17 +40,28 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
     },
-    instruments::{Cfd, InstrumentAny},
+    instruments::{Cfd, Instrument, InstrumentAny},
     orders::{LimitOrder, MarketOrder, Order, OrderAny, StopLimitOrder, StopMarketOrder},
     types::{Currency, Money, Price, Quantity},
 };
 use nautilus_sandbox::{SandboxExecutionClientConfig, SandboxExecutionClientFactory};
 use rust_decimal::Decimal;
+use tickbrew_ctrader::{
+    credentials::Credentials,
+    session::{Session, SessionConfig},
+};
+use tickbrew_ctrader_adapter::{
+    CtraderDataClientConfig, CtraderDataClientFactory, CtraderExecutionClientConfig,
+    CtraderExecutionClientFactory, SharedInstruments, resolve_account,
+};
 use tickbrew_proto::{
-    ConversionRoute, ConversionStage, EngineMessage, ErrorCode, MARKET_ORDER_SUFFIX,
-    OrderEventKind, OrderStatus as WireStatus, OrderType, PositionEventKind,
+    AccountInfo, ConversionRoute, ConversionStage, EngineMessage, ErrorCode, InstrumentInfo,
+    MARKET_ORDER_SUFFIX, OrderEventKind, OrderStatus as WireStatus, OrderType, PositionEventKind,
     PositionSide as WireSide, Side, StopInMarket,
-    config::{AccountConfig, EngineConfig, InstrumentConfig, Oms},
+    config::{
+        AccountConfig, CTRADER_ADAPTER, CTRADER_DEFAULT_URL, CtraderConfig, EngineConfig,
+        InstrumentConfig, Oms,
+    },
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -67,8 +82,15 @@ const STRATEGY_ID: &str = "TICKBREW-001";
 pub struct AccountDef {
     pub name: String,
     pub venue: String,
+    /// The account's position handling. A cTrader account's is the venue's, known only after connecting: this
+    /// holds a placeholder there, and nothing reads it for an account that cannot trade.
     pub oms: Oms,
+    /// Served by the cTrader clients instead of a simulated execution client.
+    pub ctrader: bool,
 }
+
+/// The internal NautilusTrader venue (and client id) of a cTrader account. Never on the wire.
+pub const CTRADER_VENUE: &str = "CTRADER";
 
 impl AccountDef {
     /// The NautilusTrader account id of this account (`SIM<n>-001`); never on the wire.
@@ -77,7 +99,7 @@ impl AccountDef {
     }
 }
 
-/// The accounts of `config` with their venues.
+/// The accounts of `config` with their venues: the simulated ones in configuration order, then the cTrader one.
 pub fn account_defs(config: &EngineConfig) -> Vec<AccountDef> {
     config
         .accounts
@@ -87,7 +109,14 @@ pub fn account_defs(config: &EngineConfig) -> Vec<AccountDef> {
             name: a.id.clone(),
             venue: format!("SIM{}", i + 1),
             oms: a.oms,
+            ctrader: false,
         })
+        .chain(config.ctrader.iter().map(|c| AccountDef {
+            name: c.id.clone(),
+            venue: CTRADER_VENUE.into(),
+            oms: Oms::Netting,
+            ctrader: true,
+        }))
         .collect()
 }
 
@@ -99,6 +128,7 @@ pub fn check_nautilus(config: &EngineConfig) -> Result<(), String> {
             name: a.id.clone(),
             venue: format!("SIM{}", i + 1),
             oms: a.oms,
+            ctrader: false,
         };
         sandbox_config(&def, a).map_err(|e| format!("account {}: {e:#}", a.id))?;
     }
@@ -289,9 +319,168 @@ pub fn parse_quantity(s: &str) -> Result<Quantity, String> {
     Quantity::from_str(s)
 }
 
+/// A cTrader entry and its credentials, loaded by the engine before anything else.
+pub struct CtraderStart {
+    pub config: CtraderConfig,
+    pub credentials: Credentials,
+}
+
+/// A connected cTrader account, kept for the life of the node.
+struct CtraderRuntime {
+    account: AccountDef,
+    session: Session,
+    instruments: Arc<SharedInstruments>,
+    oms: &'static str,
+    currency: String,
+    trader_login: Option<i64>,
+}
+
+/// Connects the account's session (demo guard included), resolves its OMS and currency and loads its
+/// instruments, then builds the two client configurations. Every failure is an engine startup error naming the
+/// account and never carrying a secret.
+async fn connect_ctrader(
+    start: CtraderStart,
+    account: AccountDef,
+) -> anyhow::Result<(
+    CtraderRuntime,
+    CtraderDataClientConfig,
+    CtraderExecutionClientConfig,
+)> {
+    let CtraderStart {
+        config,
+        credentials,
+    } = start;
+    let url = config
+        .url
+        .clone()
+        .unwrap_or_else(|| CTRADER_DEFAULT_URL.to_owned());
+    let name = account.name.clone();
+    let fail = |e: &dyn std::fmt::Display| anyhow::anyhow!("cTrader account {name}: {e}");
+    let session = Session::connect(
+        SessionConfig::new(url, config.ctid_trader_account_id),
+        credentials,
+    )
+    .await
+    .map_err(|e| fail(&e))?;
+    let resolved = resolve_account(&session).await.map_err(|e| fail(&e))?;
+    let venue = Venue::new(CTRADER_VENUE);
+    let client_id = ClientId::new(CTRADER_VENUE);
+    let data =
+        CtraderDataClientConfig::new(client_id, venue, config.symbols.clone(), session.clone());
+    // The symbols resolve now, so an unknown one stops the engine here with its name.
+    data.instruments.get().await.map_err(|e| fail(&e))?;
+    let exec = CtraderExecutionClientConfig::new(
+        client_id,
+        AccountId::from(account.nautilus_account().as_str()),
+        venue,
+        resolved.oms,
+        session.clone(),
+        data.instruments.clone(),
+    );
+    let runtime = CtraderRuntime {
+        account,
+        session,
+        instruments: data.instruments.clone(),
+        oms: match resolved.oms {
+            OmsType::Netting => "netting",
+            _ => "hedging",
+        },
+        currency: resolved.currency.code.to_string(),
+        trader_login: resolved.trader_login,
+    };
+    Ok((runtime, data, exec))
+}
+
+impl CtraderRuntime {
+    /// The announcement of the account: its name parts and instruments as the venue delivered them
+    /// (`docs/protocol-v1.md` section `account_update`).
+    async fn announcement(&self) -> anyhow::Result<EngineMessage> {
+        let entry = self
+            .session
+            .account_entry()
+            .ok_or_else(|| anyhow::anyhow!("the venue listed no entry for the account"))?;
+        let broker = entry
+            .broker_title_short
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("the venue reports no brokerTitleShort"))?;
+        let number = entry
+            .trader_login
+            .or(self.trader_login)
+            .ok_or_else(|| anyhow::anyhow!("the venue reports no traderLogin"))?;
+        let environment = if entry.is_live == Some(true) {
+            "live"
+        } else {
+            "demo"
+        };
+        let loaded = self.instruments.get().await?;
+        let instruments = loaded
+            .iter()
+            .map(|l| {
+                let i = &l.instrument;
+                InstrumentInfo {
+                    symbol: l.catalog.symbol.clone(),
+                    kind: l.catalog.kind.to_owned(),
+                    tick_size: i.price_increment().to_string(),
+                    price_precision: i.price_precision(),
+                    size_increment: i.size_increment().to_string(),
+                    size_precision: i.size_precision(),
+                    quote_currency: i.quote_currency().code.to_string(),
+                    lot_size: i.lot_size().map(|q| q.to_string()),
+                    description: l.catalog.description.clone(),
+                    attributes: l.catalog.attributes.clone(),
+                    accounts: vec![self.account.name.clone()],
+                }
+            })
+            .collect();
+        Ok(EngineMessage::AccountUpdate {
+            account: AccountInfo {
+                account: self.account.name.clone(),
+                adapter: CTRADER_ADAPTER.into(),
+                broker,
+                environment: environment.into(),
+                number: number.to_string(),
+                oms: self.oms.into(),
+                currency: self.currency.clone(),
+            },
+            instruments,
+        })
+    }
+
+    /// Asks NautilusTrader's data engine for every quote of the account's instruments: the data client turns it
+    /// into the venue's spot subscription.
+    async fn subscribe_quotes(&self) -> anyhow::Result<()> {
+        let ids: Vec<InstrumentId> = self
+            .instruments
+            .get()
+            .await?
+            .iter()
+            .map(|l| l.instrument.id())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let command = SubscribeQuotes::new(
+            ids,
+            Some(ClientId::new(&self.account.venue)),
+            Some(Venue::new(&self.account.venue)),
+            UUID4::new(),
+            UnixNanos::from(now_ns()),
+            None,
+            None,
+        );
+        msgbus::send_data_command(
+            MessagingSwitchboard::data_engine_execute(),
+            DataCommand::Subscribe(SubscribeCommand::Quotes(command)),
+        );
+        Ok(())
+    }
+}
+
 /// Configuration of the node thread.
 pub struct NodeConfig {
     pub config: EngineConfig,
+    /// The cTrader accounts of `config.ctrader` with their loaded credentials, in the same order.
+    pub ctrader: Vec<CtraderStart>,
     /// One series per instrument, in the order of `config.instruments`.
     pub sources: Vec<QuoteSource>,
     pub interval: Duration,
@@ -1125,18 +1314,53 @@ fn injected_fault() -> Injected {
 }
 
 type Meta = Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>;
+/// Answers the engine's wait for the node: once, by whoever knows first (the driver or the run loop).
+type Ready = Rc<RefCell<Option<oneshot::Sender<Result<(), String>>>>>;
+
+fn answer(ready: &Ready, result: Result<(), String>) {
+    if let Some(tx) = ready.borrow_mut().take() {
+        let _ = tx.send(result);
+    }
+}
 /// The `stop_limit` orders whose `triggered` may still have to be reported (see [`flush_triggered`]).
 type Watch = Rc<RefCell<HashSet<ClientOrderId>>>;
 
 async fn run_node(
-    config: NodeConfig,
+    mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     out: mpsc::UnboundedSender<EngineMessage>,
     ready: oneshot::Sender<Result<(), String>>,
 ) -> anyhow::Result<()> {
-    let mut ready = Some(ready);
+    let ready: Ready = Rc::new(RefCell::new(Some(ready)));
     let trader_id = TraderId::from("TICKBREW-001");
     let accounts = account_defs(&config.config);
+    // The cTrader accounts connect first: the node needs each account's OMS before it is built, and a refusal
+    // (live account, bad credentials, unknown symbol) must stop the engine before anything else starts.
+    let mut ctrader = Vec::new();
+    let mut clients = Vec::new();
+    let mut ctrader_instruments = Vec::new();
+    let defs = accounts.iter().filter(|a| a.ctrader).cloned();
+    for (start, account) in std::mem::take(&mut config.ctrader).into_iter().zip(defs) {
+        let connected = connect_ctrader(start, account).await;
+        let (runtime, data, exec) = match connected {
+            Ok(connected) => connected,
+            Err(e) => {
+                answer(&ready, Err(format!("{e:#}")));
+                return Err(e);
+            }
+        };
+        match runtime.instruments.get().await {
+            Ok(loaded) => {
+                ctrader_instruments.extend(loaded.iter().map(|l| l.instrument.id().to_string()));
+            }
+            Err(e) => {
+                answer(&ready, Err(format!("{e:#}")));
+                return Err(e);
+            }
+        }
+        ctrader.push(runtime);
+        clients.push((data, exec));
+    }
     let built = (|| -> anyhow::Result<LiveNode> {
         let mut builder = LiveNode::builder(trader_id, Environment::Sandbox)?
             .with_name("TICKBREW")
@@ -1151,8 +1375,32 @@ async fn run_node(
                 Box::new(sandbox_config(account, def)?),
             )?;
         }
+        if !clients.is_empty() {
+            // NautilusTrader scopes startup reconciliation by client only through the instruments it covers, and
+            // the node has one switch: it is turned on only when a cTrader account exists, limited to that
+            // account's instruments (the simulated venues hold nothing to reconcile and see no change), and
+            // with no extra delay before the periodic checks the node already runs.
+            let mut engine = LiveExecutionEngineConfig::default();
+            engine.reconciliation = true;
+            engine.reconciliation_startup_delay_secs = 0.0;
+            engine.reconciliation_instrument_ids = Some(ctrader_instruments);
+            builder = builder.with_exec_engine_config(engine);
+        }
+        for (data, exec) in clients {
+            builder = builder
+                .add_data_client(
+                    Some(CTRADER_VENUE.into()),
+                    Box::new(CtraderDataClientFactory),
+                    Box::new(data),
+                )?
+                .add_exec_client(
+                    Some(CTRADER_VENUE.into()),
+                    Box::new(CtraderExecutionClientFactory),
+                    Box::new(exec),
+                )?;
+        }
         let node = builder.build()?;
-        for account in &accounts {
+        for account in accounts.iter().filter(|a| !a.ctrader) {
             for def in &config.config.instruments {
                 node.kernel()
                     .cache()
@@ -1165,7 +1413,7 @@ async fn run_node(
     let mut node = match built {
         Ok(node) => node,
         Err(e) => {
-            let _ = ready.take().unwrap().send(Err(format!("{e:#}")));
+            answer(&ready, Err(format!("{e:#}")));
             return Err(e);
         }
     };
@@ -1299,14 +1547,41 @@ async fn run_node(
         );
     }
 
+    for runtime in &ctrader {
+        let out = out.clone();
+        let name = runtime.account.name.clone();
+        msgbus::subscribe_quotes(
+            format!("data.quotes.{}.*", runtime.account.venue)
+                .as_str()
+                .into(),
+            TypedHandler::from_with_id(
+                format!("tickbrew-ctrader-quotes-{name}"),
+                move |quote: &QuoteTick| {
+                    // Every tick the venue sent, in order, scoped to the account that received it.
+                    let _ = out.send(EngineMessage::Quote {
+                        account: Some(name.clone()),
+                        symbol: quote.instrument_id.symbol.to_string(),
+                        bid: quote.bid_price.to_string(),
+                        ask: quote.ask_price.to_string(),
+                        bid_size: quote.bid_size.to_string(),
+                        ask_size: quote.ask_size.to_string(),
+                        ts_event: quote.ts_event.as_u64(),
+                    });
+                },
+            ),
+            None,
+        );
+    }
+
     let cache = node.kernel().cache();
     let driver_task = tokio::task::spawn_local(driver(
         config,
         accounts,
+        ctrader,
         cmd_rx,
         jobs_rx,
         out,
-        ready.take().unwrap(),
+        Rc::clone(&ready),
         handle.clone(),
         cache,
         trader_id,
@@ -1324,6 +1599,10 @@ async fn run_node(
     });
     let result = node.run_with_mode(NodeRunMode::Hosted).await;
     handle.stop();
+    // A node that failed before the driver answered (a client that cannot connect) explains itself here.
+    if let Err(e) = &result {
+        answer(&ready, Err(format!("{e:#}")));
+    }
     match fatal.take() {
         Some(message) => Err(anyhow::anyhow!(message)),
         None => result,
@@ -1334,10 +1613,11 @@ async fn run_node(
 async fn driver(
     mut config: NodeConfig,
     accounts: Vec<AccountDef>,
+    ctrader: Vec<CtraderRuntime>,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
     out: mpsc::UnboundedSender<EngineMessage>,
-    ready: oneshot::Sender<Result<(), String>>,
+    ready: Ready,
     handle: nautilus_live::node::LiveNodeHandle,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
@@ -1350,10 +1630,34 @@ async fn driver(
     while handle.state() != NodeState::Running {
         if started.elapsed() > Duration::from_secs(30) || handle.state() == NodeState::Stopped {
             handle.stop();
-            let _ = ready.send(Err("node did not reach Running".into()));
+            answer(&ready, Err("node did not reach Running".into()));
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // The cTrader accounts are announced, and their quotes asked for, before the engine reports ready: the
+    // announcement then precedes everything a client can learn from the engine.
+    for runtime in &ctrader {
+        let announced = async {
+            let update = runtime.announcement().await?;
+            runtime.subscribe_quotes().await?;
+            anyhow::Ok(update)
+        }
+        .await;
+        match announced {
+            Ok(update) => {
+                let _ = out.send(update);
+            }
+            Err(e) => {
+                handle.stop();
+                answer(
+                    &ready,
+                    Err(format!("cTrader account {}: {e:#}", runtime.account.name)),
+                );
+                return;
+            }
+        }
     }
 
     let mut last_ts = 0u64;
@@ -1372,7 +1676,7 @@ async fn driver(
                 grid.fmt_size(top.size),
             );
             let symbol = &instrument.symbol;
-            for account in &accounts {
+            for account in accounts.iter().filter(|a| !a.ctrader) {
                 let quote = QuoteTick::new(
                     instrument_id(symbol, &account.venue),
                     Price::from(bid.as_str()),
@@ -1402,7 +1706,7 @@ async fn driver(
     // First quotes before any command so the sandbox matching engines exist before orders arrive.
     emit_quotes(&mut config);
     let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>, config: &NodeConfig| {
-        accounts.iter().all(|a| {
+        accounts.iter().filter(|a| !a.ctrader).all(|a| {
             config.config.instruments.iter().all(|i| {
                 cache
                     .borrow()
@@ -1415,12 +1719,12 @@ async fn driver(
     while !quoted(&cache, &config) {
         if waited.elapsed() > Duration::from_secs(10) {
             handle.stop();
-            let _ = ready.send(Err("initial quotes never reached the cache".into()));
+            answer(&ready, Err("initial quotes never reached the cache".into()));
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let _ = ready.send(Ok(()));
+    answer(&ready, Ok(()));
 
     let stopping = || fatal.raised() || handle.state() == NodeState::Stopped;
     let mut ticker = tokio::time::interval(config.interval);

@@ -1,0 +1,827 @@
+//! End to end: the built engine binary and the in-process Gateway against the scripted local cTrader server.
+//!
+//! One engine runs a real NautilusTrader node with the cTrader data and execution clients; the Gateway serves it
+//! over HTTP and WebSocket. Scratch state (credentials files with mode 600, sockets, configuration) lives in
+//! `tempfile` directories under the system temp dir, never in the worktree. Nothing here reaches a real venue: the
+//! session's URL allow-list admits only the demo host and the loopback scripted server.
+
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
+
+use prost::Message;
+use serde_json::{Value, json};
+use tickbrew_ctrader::{
+    framing::wrap,
+    pb::*,
+    testing::{P, Script, Server, spawn, write_config},
+};
+use tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+/// Engines are heavy (a full NautilusTrader node): tests run one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+const ALICE: &str = "dev-alice";
+const BOB: &str = "dev-bob";
+const ACCOUNT: &str = "/v1/ns/adapter/cTrader/Fusion%20Markets/demo/10161651";
+const TRADING_DISABLED: &str = "trading is disabled for cTrader accounts in this slice";
+
+fn reply<M: Message>(req: P, res: P, m: &M) -> (u32, ProtoMessage) {
+    (req as u32, wrap(res as u32, m, Some(String::new())))
+}
+
+/// What the scripted venue says about the account: Fusion Markets, login 10161651, hedged, USD, one open
+/// position and the symbol EURUSD.
+fn venue(live: bool) -> Vec<(u32, ProtoMessage)> {
+    let entry = ProtoOaCtidTraderAccount {
+        ctid_trader_account_id: 1,
+        is_live: Some(live),
+        trader_login: Some(10_161_651),
+        broker_title_short: Some("Fusion Markets".into()),
+        ..Default::default()
+    };
+    let trader = ProtoOaTrader {
+        ctid_trader_account_id: 1,
+        balance: 1_234_500,
+        deposit_asset_id: 11,
+        money_digits: Some(2),
+        account_type: Some(ProtoOaAccountType::Hedged as i32),
+        trader_login: Some(10_161_651),
+        ..Default::default()
+    };
+    let light = ProtoOaLightSymbol {
+        symbol_id: 1,
+        symbol_name: Some("EURUSD".into()),
+        description: Some("Euro vs US Dollar".into()),
+        base_asset_id: Some(10),
+        quote_asset_id: Some(11),
+        symbol_category_id: Some(20),
+        ..Default::default()
+    };
+    let full = ProtoOaSymbol {
+        symbol_id: 1,
+        digits: 5,
+        pip_position: 4,
+        step_volume: Some(1_000),
+        min_volume: Some(1_000),
+        lot_size: Some(10_000_000),
+        ..Default::default()
+    };
+    let position = ProtoOaPosition {
+        position_id: 701,
+        trade_data: ProtoOaTradeData {
+            symbol_id: 1,
+            volume: 100_000,
+            trade_side: ProtoOaTradeSide::Buy as i32,
+            open_timestamp: Some(1_700_000_000_000),
+            ..Default::default()
+        },
+        position_status: ProtoOaPositionStatus::PositionStatusOpen as i32,
+        swap: 0,
+        price: Some(1.10123),
+        utc_last_update_timestamp: Some(1_700_000_200_000),
+        ..Default::default()
+    };
+    vec![
+        reply(
+            P::ProtoOaGetAccountsByAccessTokenReq,
+            P::ProtoOaGetAccountsByAccessTokenRes,
+            &ProtoOaGetAccountListByAccessTokenRes {
+                access_token: "x".into(),
+                ctid_trader_account: vec![entry],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaTraderReq,
+            P::ProtoOaTraderRes,
+            &ProtoOaTraderRes {
+                ctid_trader_account_id: 1,
+                trader,
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaReconcileReq,
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes {
+                ctid_trader_account_id: 1,
+                position: vec![position],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaSymbolsListReq,
+            P::ProtoOaSymbolsListRes,
+            &ProtoOaSymbolsListRes {
+                ctid_trader_account_id: 1,
+                symbol: vec![light],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaSymbolByIdReq,
+            P::ProtoOaSymbolByIdRes,
+            &ProtoOaSymbolByIdRes {
+                ctid_trader_account_id: 1,
+                symbol: vec![full],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaAssetListReq,
+            P::ProtoOaAssetListRes,
+            &ProtoOaAssetListRes {
+                ctid_trader_account_id: 1,
+                asset: vec![
+                    ProtoOaAsset {
+                        asset_id: 10,
+                        name: "EUR".into(),
+                        ..Default::default()
+                    },
+                    ProtoOaAsset {
+                        asset_id: 11,
+                        name: "USD".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaAssetClassListReq,
+            P::ProtoOaAssetClassListRes,
+            &ProtoOaAssetClassListRes {
+                ctid_trader_account_id: 1,
+                asset_class: vec![ProtoOaAssetClass {
+                    id: Some(1),
+                    name: Some("Forex".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaSymbolCategoryReq,
+            P::ProtoOaSymbolCategoryRes,
+            &ProtoOaSymbolCategoryListRes {
+                ctid_trader_account_id: 1,
+                symbol_category: vec![ProtoOaSymbolCategory {
+                    id: 20,
+                    asset_class_id: 1,
+                    name: "Majors".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
+/// The scripted venue on its own runtime thread, with a ticker pushing EURUSD spots while the test runs.
+struct Venue {
+    server: Arc<Server>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Venue {
+    fn start(live: bool) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let server = Arc::new(spawn(Script::default()).await);
+                server.set_replace(venue(live));
+                tx.send(Arc::clone(&server)).unwrap();
+                let ticker = Arc::clone(&server);
+                tokio::spawn(async move {
+                    let mut n = 0u64;
+                    loop {
+                        n += 1;
+                        let spot = ProtoOaSpotEvent {
+                            ctid_trader_account_id: 1,
+                            symbol_id: 1,
+                            bid: Some(110_000 + n),
+                            ask: Some(110_020 + n),
+                            timestamp: Some(1_700_000_000_000 + n as i64),
+                            ..Default::default()
+                        };
+                        ticker.push(wrap(P::ProtoOaSpotEvent as u32, &spot, None));
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+                let _ = stopped.await;
+            });
+        });
+        let server = rx.recv().unwrap();
+        Self {
+            server,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn url(&self) -> String {
+        self.server.url.clone()
+    }
+
+    fn count(&self, t: P) -> usize {
+        self.server.count(t as u32)
+    }
+}
+
+impl Drop for Venue {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+const SYN: &str = r#"{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}"#;
+
+fn gateway_config(url: &str, credentials: &Path) -> String {
+    format!(
+        r#"{{"users":[{{"name":"alice","token":"dev-alice"}},{{"name":"bob","token":"dev-bob"}}],
+            "accounts":[{{"id":"SIM-001","owner":"alice","currency":"USD","starting_balance":"1000000"}},
+                        {{"id":"CT-1","owner":"bob"}}],
+            "instruments":[{SYN}],
+            "ctrader":[{{"id":"CT-1","credentials":{creds},"ctid_trader_account_id":1,"symbols":["EURUSD"],"url":"{url}"}}]}}"#,
+        creds = serde_json::to_string(credentials.to_str().unwrap()).unwrap()
+    )
+}
+
+struct Engine {
+    child: Child,
+    socket: PathBuf,
+    config: PathBuf,
+    log: PathBuf,
+}
+
+impl Engine {
+    fn spawn(dir: &Path, config: &Path) -> Self {
+        let socket = dir.join("engine.sock");
+        let log = dir.join("engine.err");
+        std::fs::File::create(&log).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .args(["--socket"])
+            .arg(&socket)
+            .arg("--config")
+            .arg(config)
+            .args(["--interval-ms", "100"])
+            .stdout(std::fs::File::create(&log).unwrap())
+            .stderr(std::fs::OpenOptions::new().append(true).open(&log).unwrap())
+            .spawn()
+            .expect("spawn engine");
+        Self {
+            child,
+            socket,
+            config: config.to_owned(),
+            log,
+        }
+    }
+
+    /// The engine's exit status and standard error once it has exited (the test fails if it stays up).
+    fn exit(mut self, within: Duration) -> (Option<i32>, String) {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (
+                    status.code(),
+                    std::fs::read_to_string(&self.log).unwrap_or_default(),
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the engine kept running ({})",
+                self.config.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The Gateway on its own runtime thread, connected to the engine socket.
+struct Gateway {
+    addr: SocketAddr,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Gateway {
+    /// The tail of the engine's standard error, for a failure message.
+    fn tail(log: &Path) -> String {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    }
+
+    fn start(config_file: &Path, socket: &Path) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (config_file, socket) = (config_file.to_owned(), socket.to_owned());
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let mut config = tickbrew_gateway::config::Config::dev(socket);
+                config
+                    .load_file(&config_file)
+                    .expect("gateway configuration");
+                let router = tickbrew_gateway::build(config)
+                    .await
+                    .expect("gateway build");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                tokio::select! {
+                    _ = tickbrew_gateway::serve(listener, router) => {}
+                    _ = stopped => {}
+                }
+            });
+        });
+        let addr = rx
+            .recv_timeout(Duration::from_secs(120))
+            .expect("the gateway never came up");
+        Self {
+            addr,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+
+    fn get(&self, path: &str, token: &str) -> (u16, Value) {
+        http(self.addr, "GET", path, token, None)
+    }
+
+    fn post(&self, path: &str, token: &str, body: &Value) -> (u16, Value) {
+        http(self.addr, "POST", path, token, Some(&body.to_string()))
+    }
+
+    /// Polls `path` until `pred` holds for its body.
+    fn wait(
+        &self,
+        path: &str,
+        token: &str,
+        what: &str,
+        pred: impl Fn(u16, &Value) -> bool,
+    ) -> Value {
+        self.wait_logged(None, path, token, what, pred)
+    }
+
+    fn wait_logged(
+        &self,
+        log: Option<&Path>,
+        path: &str,
+        token: &str,
+        what: &str,
+        pred: impl Fn(u16, &Value) -> bool,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, body) = self.get(path, token);
+            if pred(status, &body) {
+                return body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {status} {body}\n{}",
+                log.map(Self::tail).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&str>,
+) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n"
+    );
+    if let Some(b) = body {
+        request += &format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        );
+    }
+    request += "\r\n";
+    request += body.unwrap_or("");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        serde_json::from_str(body.trim()).unwrap_or(Value::Null),
+    )
+}
+
+/// Opens a watch and returns its next `n` JSON frames.
+fn watch(addr: SocketAddr, path: &str, token: &str, n: usize) -> Vec<Value> {
+    let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("tickbrew.v1, bearer.{token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tungstenite::connect(request).expect("websocket handshake");
+    if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+        tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    }
+    let mut frames = Vec::new();
+    while frames.len() < n {
+        match socket.read().expect("watch frame") {
+            WsMessage::Text(t) => frames.push(serde_json::from_str(t.as_str()).unwrap()),
+            WsMessage::Close(_) => break,
+            _ => {}
+        }
+    }
+    frames
+}
+
+struct Rig {
+    _scratch: tempfile::TempDir,
+    _credentials: tempfile::TempDir,
+    venue: Venue,
+    engine: Engine,
+    gateway: Gateway,
+}
+
+fn rig() -> Rig {
+    let scratch = tempfile::tempdir().unwrap();
+    let creds_dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&creds_dir, "demo", 0o600);
+    let venue = Venue::start(false);
+    let gateway_file = scratch.path().join("gateway.json");
+    std::fs::write(&gateway_file, gateway_config(&venue.url(), &credentials)).unwrap();
+    // The engine's part of the configuration is what `tickbrew serve` writes for its child.
+    let mut config = tickbrew_gateway::config::Config::dev(PathBuf::from("unused"));
+    config.load_file(&gateway_file).unwrap();
+    let engine_file = scratch.path().join("engine-config.json");
+    std::fs::write(&engine_file, config.engine_config_json()).unwrap();
+    let engine = Engine::spawn(scratch.path(), &engine_file);
+    wait_for_socket(&engine.socket);
+    let gateway = Gateway::start(&gateway_file, &engine.socket);
+    Rig {
+        _scratch: scratch,
+        _credentials: creds_dir,
+        venue,
+        engine,
+        gateway,
+    }
+}
+
+fn wait_for_socket(socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !socket.exists() || std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the engine socket never became connectable"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn paths(body: &Value) -> Vec<String> {
+    body["results"]
+        .as_array()
+        .map(|r| {
+            r.iter()
+                .map(|x| x["path"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+const TRADING_TYPES: [P; 5] = [
+    P::ProtoOaNewOrderReq,
+    P::ProtoOaAmendOrderReq,
+    P::ProtoOaAmendPositionSltpReq,
+    P::ProtoOaCancelOrderReq,
+    P::ProtoOaClosePositionReq,
+];
+
+// S6: the account is announced under the name the venue delivers and only its owner finds it.
+#[test]
+fn the_ctrader_account_appears_under_its_delivered_name_for_its_owner_only() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    let account = "adapter:/cTrader/Fusion%20Markets/demo/10161651";
+    let found = r.gateway.wait(
+        "/v1/ns/search?kind=account",
+        BOB,
+        "the announced account",
+        |_, b| paths(b).iter().any(|p| p == account),
+    );
+    let entry = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["path"] == account)
+        .unwrap();
+    assert_eq!(
+        (
+            entry["adapter"].as_str(),
+            entry["broker"].as_str(),
+            entry["environment"].as_str()
+        ),
+        (Some("cTrader"), Some("Fusion Markets"), Some("demo"))
+    );
+    assert!(
+        !paths(&r.gateway.get("/v1/ns/search?kind=account", ALICE).1)
+            .iter()
+            .any(|p| p == account),
+        "another user's account is not listed"
+    );
+    assert_eq!(
+        r.gateway.get(ACCOUNT, ALICE).0,
+        403,
+        "another user's account is forbidden"
+    );
+    let (status, body) = r.gateway.get(ACCOUNT, BOB);
+    assert_eq!(status, 200, "{body}");
+    // The instrument is announced with what the venue delivered.
+    let instruments = r.gateway.get(&format!("{ACCOUNT}/instruments"), BOB).1;
+    let eurusd = &instruments["instruments"][0];
+    assert_eq!(eurusd["path"], format!("{account}/instruments/cfd/EURUSD"));
+    assert_eq!(
+        (eurusd["kind"].as_str(), eurusd["description"].as_str()),
+        (Some("cfd"), Some("Euro vs US Dollar"))
+    );
+    assert_eq!(eurusd["lot_size"], "100000");
+    assert_eq!(
+        eurusd["attributes"],
+        json!({"asset_class": "Forex", "category": "Majors"})
+    );
+    assert_eq!(eurusd["tick_size"], "0.00001");
+    // The credentials never leave the engine: no response mentions the secrets.
+    for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+        assert!(!body.to_string().contains(secret) && !instruments.to_string().contains(secret));
+    }
+    drop(r.engine);
+}
+
+// S6, S10: quotes of the venue reach a watcher scoped to the account, as decimal strings with the venue's time.
+#[test]
+fn quotes_balance_and_positions_of_the_ctrader_account_are_served_to_its_owner() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    let quotes = format!("{ACCOUNT}/instruments/cfd/EURUSD/quotes");
+    r.gateway
+        .wait(&quotes, BOB, "the first quote", |s, _| s == 200);
+    assert_eq!(r.gateway.get(&quotes, ALICE).0, 403);
+    let frames = watch(r.gateway.addr, &quotes, BOB, 3);
+    let quotes_seen: Vec<&Value> = frames.iter().filter(|f| f["type"] == "quote").collect();
+    assert!(!quotes_seen.is_empty(), "{frames:?}");
+    for q in &quotes_seen {
+        assert_eq!(
+            q["path"],
+            "adapter:/cTrader/Fusion%20Markets/demo/10161651/instruments/cfd/EURUSD"
+        );
+        let (bid, ask) = (q["bid"].as_str().unwrap(), q["ask"].as_str().unwrap());
+        assert!(
+            bid.starts_with("1.1") && bid.len() == 7 && ask.starts_with("1.1") && ask.len() == 7,
+            "{q}"
+        );
+        assert!(
+            q["ts_event"].as_u64().unwrap() >= 1_700_000_000_000_000_000,
+            "the venue's own time: {q}"
+        );
+    }
+    // The balance of the venue, with moneyDigits applied.
+    let balance = r
+        .gateway
+        .wait(&format!("{ACCOUNT}/balance"), BOB, "the balance", |s, _| {
+            s == 200
+        });
+    assert_eq!(
+        (balance["currency"].as_str(), balance["balance"].as_str()),
+        (Some("USD"), Some("12345.00")),
+        "{balance}"
+    );
+    // The position reconciled at startup, through the usual position translation.
+    let positions = r.gateway.wait_logged(
+        Some(&r.engine.log),
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "the reconciled position",
+        |s, b| s == 200 && b["positions"].as_array().is_some_and(|p| !p.is_empty()),
+    );
+    let position = &positions["positions"][0];
+    assert_eq!(
+        (
+            position["symbol"].as_str(),
+            position["side"].as_str(),
+            position["quantity"].as_str()
+        ),
+        (Some("EURUSD"), Some("long"), Some("1000")),
+        "{positions}"
+    );
+    assert_eq!(r.gateway.get(&format!("{ACCOUNT}/positions"), ALICE).0, 403);
+    // Reconciliation read the venue and wrote nothing.
+    for t in TRADING_TYPES {
+        assert_eq!(r.venue.count(t), 0, "{t:?} reached the venue");
+    }
+    // The simulated account is untouched by the cTrader one.
+    let sim = r
+        .gateway
+        .get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/positions", ALICE);
+    assert_eq!(sim.0, 200, "{:?}", sim.1);
+    assert_eq!(sim.1["positions"].as_array().map(Vec::len), Some(0));
+    drop(r.engine);
+}
+
+// S5 and S6: an order for the account reaches NautilusTrader and comes back rejected with the S5 reason.
+#[test]
+fn an_order_for_the_ctrader_account_comes_back_rejected_and_nothing_trades() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    r.gateway.wait(
+        &format!("{ACCOUNT}/instruments/cfd/EURUSD/quotes"),
+        BOB,
+        "the first quote",
+        |s, _| s == 200,
+    );
+    let id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+    let (status, body) = r.gateway.post(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        &json!({"op":"submit","command_id":id,"instrument":"cfd/EURUSD","side":"buy","order_type":"limit","quantity":"1000","price":"1.00000"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let orders = r.gateway.wait(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        "the rejection",
+        |_, b| {
+            b["orders"].as_array().is_some_and(|o| {
+                o.iter().any(|o| {
+                    o["command_id"] == id && o["state"] != "forwarded" && o["state"] != "received"
+                })
+            })
+        },
+    );
+    let order = orders["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["command_id"] == id)
+        .unwrap();
+    assert_eq!(order["state"], "rejected", "{order}");
+    assert!(
+        order["reason"].as_str().unwrap().contains(TRADING_DISABLED),
+        "{order}"
+    );
+    // Alice has no right on the account: her submit never reaches it.
+    let (status, _) = r.gateway.post(&format!("{ACCOUNT}/orders"), ALICE, &json!({"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02","instrument":"cfd/EURUSD","side":"buy","order_type":"market","quantity":"1000"}));
+    assert_eq!(status, 403);
+    for t in TRADING_TYPES {
+        assert_eq!(r.venue.count(t), 0, "{t:?} reached the venue");
+    }
+    drop(r.engine);
+}
+
+fn engine_with(config: &str) -> (tempfile::TempDir, Engine) {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("engine-config.json");
+    std::fs::write(&file, config).unwrap();
+    let engine = Engine::spawn(scratch.path(), &file);
+    (scratch, engine)
+}
+
+fn engine_config(credentials: &str, url: &str) -> String {
+    format!(
+        r#"{{"accounts":[{{"id":"SIM-001","currency":"USD","starting_balance":"1000"}}],"instruments":[{SYN}],
+            "ctrader":[{{"id":"CT-1","credentials":{creds},"ctid_trader_account_id":1,"symbols":["EURUSD"],"url":"{url}"}}]}}"#,
+        creds = serde_json::to_string(credentials).unwrap()
+    )
+}
+
+// S2: a credentials file that is not a demo file, is open to others or is missing stops the engine before it
+// opens its socket, with a message that names the account and holds no secret.
+#[test]
+fn bad_credentials_files_stop_the_engine_with_status_2_before_the_socket() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    for (name, env, mode, needle) in [
+        ("live file", "live", 0o600, "demo"),
+        ("open mode", "demo", 0o644, "chmod 600"),
+    ] {
+        let dir = tempfile::Builder::new()
+            .prefix("ctrader-e2e-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let path = write_config(&dir, env, mode);
+        let (scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
+        let socket = engine.socket.clone();
+        let (code, err) = engine.exit(Duration::from_secs(60));
+        assert_eq!(code, Some(2), "{name}: {err}");
+        assert!(
+            err.contains("CT-1") && err.contains(needle),
+            "{name}: {err}"
+        );
+        for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+            assert!(!err.contains(secret), "{name}: {secret} leaked");
+        }
+        assert!(!socket.exists(), "{name}: the socket was opened");
+        drop(scratch);
+    }
+    let (_scratch, engine) = engine_with(&engine_config("/nonexistent/ctrader.toml", &venue.url()));
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("CT-1") && err.contains("credentials"), "{err}");
+    assert_eq!(
+        venue.server.all_types().len(),
+        0,
+        "nothing was sent to the venue"
+    );
+}
+
+// S2: an account the venue lists as live is refused: the engine fails to start and no account is authenticated.
+#[test]
+fn a_live_account_stops_the_engine_and_is_never_authenticated() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(true);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let (_scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
+    let (code, err) = engine.exit(Duration::from_secs(90));
+    assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
+    assert!(err.contains("live"), "{err}");
+    assert_eq!(
+        venue.count(P::ProtoOaAccountAuthReq),
+        0,
+        "a live account was authenticated"
+    );
+    for t in TRADING_TYPES {
+        assert_eq!(venue.count(t), 0);
+    }
+    for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+        assert!(!err.contains(secret), "{secret} leaked");
+    }
+}
+
+// S6: an unknown symbol is a startup error naming it.
+#[test]
+fn an_unknown_symbol_is_a_startup_error_naming_it() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let config =
+        engine_config(path.to_str().unwrap(), &venue.url()).replace("\"EURUSD\"", "\"NOSUCH\"");
+    let (_scratch, engine) = engine_with(&config);
+    let (code, err) = engine.exit(Duration::from_secs(90));
+    assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
+    assert!(err.contains("NOSUCH"), "{err}");
+}

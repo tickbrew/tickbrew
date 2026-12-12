@@ -5,7 +5,9 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::Context;
 use serde::Deserialize;
 
-use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms, UserSettings};
+use tickbrew_proto::config::{
+    AccountConfig, CtraderConfig, EngineConfig, InstrumentConfig, Oms, UserSettings,
+};
 
 use crate::{adapter::Account, link::LinkTiming};
 
@@ -24,10 +26,11 @@ pub struct User {
 struct AccountEntry {
     id: String,
     owner: String,
-    #[serde(default)]
-    oms: Oms,
-    currency: String,
-    starting_balance: String,
+    /// Simulated accounts only (default netting).
+    oms: Option<Oms>,
+    /// Required for a simulated account; an entry that names a `ctrader` entry only gives its owner.
+    currency: Option<String>,
+    starting_balance: Option<String>,
 }
 
 /// File format of `serve --config` (`docs/gateway-api-v1.md` § Configuration):
@@ -35,12 +38,18 @@ struct AccountEntry {
 ///   "accounts":[{"id":"SIM-001","owner":"alice","oms":"netting","currency":"USD","starting_balance":"1000000"}],
 ///   "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
 ///                   "start_price":"100.00","top_size":"10"}]}`.
+///
+/// An optional `"ctrader":[{"id":"CT-1","credentials":"/abs/path/ctrader-demo.toml",
+/// "ctid_trader_account_id":49906084,"symbols":["EURUSD"]}]` adds one cTrader demo account; its owner is an
+/// `accounts` entry with the same id and only `id` and `owner`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     users: Vec<User>,
     accounts: Vec<AccountEntry>,
     instruments: Vec<InstrumentConfig>,
+    #[serde(default)]
+    ctrader: Vec<CtraderConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -124,18 +133,47 @@ impl Config {
                 account.owner
             );
         }
+        // An entry that names a `ctrader` entry only gives its owner; every other entry is a simulated account.
+        let is_ctrader = |id: &str| file.ctrader.iter().any(|c| c.id == id);
+        let mut simulated = Vec::new();
+        for account in &file.accounts {
+            if is_ctrader(&account.id) {
+                anyhow::ensure!(
+                    account.oms.is_none()
+                        && account.currency.is_none()
+                        && account.starting_balance.is_none(),
+                    "account {} names a ctrader entry: it takes only id and owner, not oms, currency or starting_balance",
+                    account.id
+                );
+                continue;
+            }
+            let currency = account
+                .currency
+                .clone()
+                .with_context(|| format!("account {}: currency is required", account.id))?;
+            let starting_balance = account
+                .starting_balance
+                .clone()
+                .with_context(|| format!("account {}: starting_balance is required", account.id))?;
+            simulated.push(AccountConfig {
+                id: account.id.clone(),
+                oms: account.oms.unwrap_or_default(),
+                currency,
+                starting_balance,
+            });
+        }
+        for entry in &file.ctrader {
+            anyhow::ensure!(
+                file.accounts.iter().any(|a| a.id == entry.id),
+                "ctrader {} has no owner: add an \"accounts\" entry {{\"id\":\"{}\",\"owner\":...}}",
+                entry.id,
+                entry.id
+            );
+        }
         let engine = EngineConfig {
-            accounts: file
-                .accounts
-                .iter()
-                .map(|a| AccountConfig {
-                    id: a.id.clone(),
-                    oms: a.oms,
-                    currency: a.currency.clone(),
-                    starting_balance: a.starting_balance.clone(),
-                })
-                .collect(),
+            accounts: simulated,
             instruments: file.instruments,
+            ctrader: file.ctrader,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {
@@ -147,8 +185,11 @@ impl Config {
         self.accounts = file
             .accounts
             .iter()
-            .zip(&engine.accounts)
-            .map(|(a, cfg)| Account::new(cfg, &a.owner))
+            .map(|a| match engine.account(&a.id) {
+                Some(cfg) => Account::new(cfg, &a.owner),
+                // A cTrader account: its oms and currency are the venue's and arrive when it is announced.
+                None => Account::owner_only(&a.id, &a.owner),
+            })
             .collect();
         self.engine = engine;
         Ok(())
@@ -329,5 +370,117 @@ mod tests {
         // user's own commands on it.
         let users = r#"{"name":"a","token":"t"},{"name":"b","token":"u","settings":{"accounts":{"X":{"stop_in_market":"market"}}}}"#;
         assert!(load(&file(users, &one)).is_ok());
+    }
+    fn ct(id: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","credentials":"/home/u/ctrader-demo.toml","ctid_trader_account_id":49906084,"symbols":["EURUSD"]}}"#
+        )
+    }
+
+    fn with_ctrader(accounts: &str, ctrader: &str) -> String {
+        format!(
+            r#"{{"users":[{{"name":"a","token":"t"}},{{"name":"b","token":"u"}}],"accounts":[{accounts}],"instruments":[{INS}],"ctrader":[{ctrader}]}}"#
+        )
+    }
+
+    #[test]
+    fn a_ctrader_entry_gets_its_owner_through_the_accounts_list_by_wire_id() {
+        let owner = r#"{"id":"CT-1","owner":"b"}"#;
+        let config = load(&with_ctrader(
+            &format!("{},{owner}", acc("X", "a")),
+            &ct("CT-1"),
+        ))
+        .unwrap();
+        assert_eq!(config.engine.ctrader.len(), 1);
+        assert_eq!(config.engine.ctrader[0].id, "CT-1");
+        assert_eq!(
+            config.engine.accounts.len(),
+            1,
+            "the engine's simulated accounts are only the simulated ones"
+        );
+        let owners: Vec<_> = config
+            .accounts
+            .iter()
+            .map(|a| (a.id.as_str(), a.owner.as_str()))
+            .collect();
+        assert_eq!(owners, [("X", "a"), ("CT-1", "b")]);
+        // The engine part carries the credentials path and no secret, owner or user.
+        let json = config.engine_config_json();
+        assert!(json.contains("/home/u/ctrader-demo.toml"), "{json}");
+        for leaked in ["owner", "users", "token", "\"b\""] {
+            assert!(!json.contains(leaked), "{leaked} leaked into {json}");
+        }
+        let engine: EngineConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(engine, config.engine);
+        engine.validate().unwrap();
+        // A file without `ctrader` behaves as before.
+        let plain = load(&file(r#"{"name":"a","token":"t"}"#, &acc("X", "a"))).unwrap();
+        assert!(plain.engine.ctrader.is_empty());
+        assert!(!plain.engine_config_json().contains("ctrader"));
+    }
+
+    #[test]
+    fn invalid_ctrader_setups_are_configuration_errors_naming_the_field() {
+        let sim = acc("X", "a");
+        let owner = r#"{"id":"CT-1","owner":"b"}"#;
+        for (name, text, needle) in [
+            ("no owner entry", with_ctrader(&sim, &ct("CT-1")), "CT-1"),
+            (
+                "unknown owner",
+                with_ctrader(
+                    &format!("{sim},{}", owner.replace("\"b\"", "\"zed\"")),
+                    &ct("CT-1"),
+                ),
+                "zed",
+            ),
+            (
+                "owner entry with a balance",
+                with_ctrader(
+                    &format!("{sim},{}", owner.replace('}', r#","currency":"USD"}"#)),
+                    &ct("CT-1"),
+                ),
+                "currency",
+            ),
+            (
+                "simulated account without a currency",
+                with_ctrader(
+                    &format!(r#"{{"id":"X","owner":"a","starting_balance":"1"}},{owner}"#),
+                    &ct("CT-1"),
+                ),
+                "currency",
+            ),
+            (
+                "simulated account without a balance",
+                with_ctrader(
+                    &format!(r#"{{"id":"X","owner":"a","currency":"USD"}},{owner}"#),
+                    &ct("CT-1"),
+                ),
+                "starting_balance",
+            ),
+            (
+                "simulated entry sharing a ctrader id",
+                with_ctrader(&sim, &ct("X")),
+                "names a ctrader entry",
+            ),
+            (
+                "relative credentials",
+                with_ctrader(
+                    &format!("{sim},{owner}"),
+                    &ct("CT-1").replace("/home/u/", ""),
+                ),
+                "ctrader[0].credentials",
+            ),
+            (
+                "two entries",
+                with_ctrader(
+                    &format!("{sim},{owner},{{\"id\":\"CT-2\",\"owner\":\"b\"}}"),
+                    &format!("{},{}", ct("CT-1"), ct("CT-2")),
+                ),
+                "at most one",
+            ),
+        ] {
+            let err = load(&text).expect_err(name);
+            assert!(format!("{err:#}").contains(needle), "{name}: {err:#}");
+        }
     }
 }

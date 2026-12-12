@@ -197,7 +197,39 @@ struct Session {
     revocations: tokio::sync::broadcast::Receiver<crate::access::Revocation>,
 }
 
+/// Drains the revocations already announced and returns the new name when one of them renamed an account that
+/// covers `path`: a watch that lost its right to a rename racing it is closed `renamed`, not `grant_revoked`.
+fn pending_rename(
+    revocations: &mut tokio::sync::broadcast::Receiver<crate::access::Revocation>,
+    path: &str,
+) -> Option<String> {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut found = None;
+    loop {
+        match revocations.try_recv() {
+            Ok(r) => {
+                if let Some(new_name) = r.renamed_to
+                    && crate::access::covers(&r.path, path)
+                {
+                    found.get_or_insert(new_name);
+                }
+            }
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return found,
+        }
+    }
+}
+
 impl Session {
+    /// The watch lost its right: `renamed` (`4410`, with the new path) when a rename of its account is pending,
+    /// `grant_revoked` (`4403`) otherwise.
+    async fn lost(&mut self, socket: &mut WebSocket) {
+        match pending_rename(&mut self.revocations, &self.path) {
+            Some(new_name) => Self::renamed(socket, &new_name).await,
+            None => Self::revoked(socket).await,
+        }
+    }
+
     /// `true` while the caller may still watch. Every frame is gated on this, so nothing is delivered after
     /// the grant is gone, whatever the order in which the revocation and the event were announced.
     fn allowed(&self) -> bool {
@@ -228,11 +260,11 @@ impl Session {
 
     async fn run(mut self, mut socket: WebSocket) {
         if !self.allowed() {
-            return Self::revoked(&mut socket).await;
+            return self.lost(&mut socket).await;
         }
         for message in std::mem::take(&mut self.source.initial) {
             if !self.allowed() {
-                return Self::revoked(&mut socket).await;
+                return self.lost(&mut socket).await;
             }
             if send_json(&mut socket, &message).await.is_err() {
                 return;
@@ -257,13 +289,13 @@ impl Session {
                     };
                     // Re-check instead of trusting the path: another grant may still allow the watch.
                     if relevant && !self.allowed() {
-                        return Self::revoked(&mut socket).await;
+                        return self.lost(&mut socket).await;
                     }
                 }
                 event = self.source.rx.recv() => match event {
                     Ok(event) => {
                         if !self.allowed() {
-                            return Self::revoked(&mut socket).await;
+                            return self.lost(&mut socket).await;
                         }
                         if send_json(&mut socket, &event).await.is_err() {
                             return;
@@ -295,4 +327,38 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &'static str) {
             reason: reason.into(),
         })))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::AccessControl;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_pending_rename_of_the_watched_path_wins_over_a_lost_right() {
+        let a = AccessControl::new(HashMap::new());
+        let (old, new) = ("/adapter/x/Old/demo/1", "/adapter/x/New/demo/1");
+        a.set_owner(old, "alice");
+        let mut rx = a.subscribe_revocations();
+        a.rename(old, new, "adapter:/x/New/demo/1");
+        // An unrelated revocation ahead of it does not hide it.
+        a.grant(
+            "/adapter/x/Other/demo/9",
+            "bob",
+            &[crate::access::Right::Read],
+        );
+        assert_eq!(
+            pending_rename(&mut rx, &format!("{old}/instruments/cfd/EURUSD/quotes")).as_deref(),
+            Some("adapter:/x/New/demo/1")
+        );
+        // Another account's rename, or nothing pending, is no rename.
+        a.rename(
+            "/adapter/x/Z/demo/2",
+            "/adapter/x/Y/demo/2",
+            "adapter:/x/Y/demo/2",
+        );
+        assert_eq!(pending_rename(&mut rx, &format!("{old}/orders")), None);
+        assert_eq!(pending_rename(&mut rx, &format!("{old}/orders")), None);
+    }
 }

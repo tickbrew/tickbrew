@@ -54,6 +54,9 @@ pub struct Shared {
 struct Retained {
     updates: Vec<(String, EngineMessage)>,
     balances: Vec<(String, EngineMessage)>,
+    /// The last event of each position of an account a venue reports on its own (cTrader), keyed by account and
+    /// position id: what NautilusTrader reconciled at startup happened before any Gateway connected.
+    positions: Vec<((String, String), EngineMessage)>,
 }
 
 impl Retained {
@@ -62,9 +65,7 @@ impl Retained {
             EngineMessage::AccountUpdate { account, .. } => {
                 (&mut self.updates, account.account.clone())
             }
-            EngineMessage::AccountBalance { account, .. } => {
-                (&mut self.balances, account.clone())
-            }
+            EngineMessage::AccountBalance { account, .. } => (&mut self.balances, account.clone()),
             _ => return,
         };
         match list.iter_mut().find(|(k, _)| *k == id) {
@@ -73,8 +74,28 @@ impl Retained {
         }
     }
 
+    fn keep_position(&mut self, msg: &EngineMessage) {
+        let EngineMessage::PositionEvent {
+            account,
+            position_id,
+            ..
+        } = msg
+        else {
+            return;
+        };
+        let key = (account.clone(), position_id.clone());
+        match self.positions.iter_mut().find(|(k, _)| *k == key) {
+            Some(entry) => entry.1 = msg.clone(),
+            None => self.positions.push((key, msg.clone())),
+        }
+    }
+
     fn replay(&self) -> impl Iterator<Item = &EngineMessage> {
-        self.updates.iter().chain(&self.balances).map(|(_, m)| m)
+        self.updates
+            .iter()
+            .chain(&self.balances)
+            .map(|(_, m)| m)
+            .chain(self.positions.iter().map(|(_, m)| m))
     }
 }
 
@@ -114,10 +135,19 @@ impl Shared {
     /// balances are also kept for a connection that comes later.
     pub fn forward(&self, msg: &EngineMessage) {
         let client = self.client.lock().unwrap();
-        self.retained
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keep(msg);
+        {
+            let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+            retained.keep(msg);
+            // Simulated accounts replay nothing: their positions come from orders the connected Gateway saw.
+            if let EngineMessage::PositionEvent { account, .. } = msg
+                && self
+                    .accounts
+                    .iter()
+                    .any(|a| a.ctrader && a.name == *account)
+            {
+                retained.keep_position(msg);
+            }
+        }
         if let Some(tx) = client.as_ref()
             && let Ok(line) = encode_engine(msg)
         {
@@ -131,6 +161,25 @@ impl Shared {
             let _ = writeln!(file, "{}", line.trim_end());
             let _ = file.flush();
         }
+    }
+
+    /// The instrument `symbol` of `account` as its grid is checked: a simulated account trades the configured
+    /// instruments; a cTrader account trades what its venue announced in its `account_update`.
+    fn instrument(
+        &self,
+        account: &AccountDef,
+        symbol: &str,
+    ) -> Option<tickbrew_proto::InstrumentInfo> {
+        if !account.ctrader {
+            return self.config.instrument(symbol).map(|i| i.info());
+        }
+        let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        retained.updates.iter().find_map(|(id, msg)| match msg {
+            EngineMessage::AccountUpdate { instruments, .. } if *id == account.name => {
+                instruments.iter().find(|i| i.symbol == symbol).cloned()
+            }
+            _ => None,
+        })
     }
 
     fn registry(&self) -> std::sync::MutexGuard<'_, node::Registry> {
@@ -458,7 +507,7 @@ fn handle_submit(
         );
         return true;
     };
-    let Some(instrument) = shared.config.instrument(&symbol) else {
+    let Some(instrument) = shared.instrument(&account_def, &symbol) else {
         error(
             ErrorCode::UnknownSymbol,
             format!("symbol {symbol} is not configured"),
@@ -612,7 +661,7 @@ fn handle_command(
 
 /// A price of a modify rewritten to the instrument's precision, as NautilusTrader sees it.
 fn modify_price(
-    instrument: &tickbrew_proto::config::InstrumentConfig,
+    instrument: &tickbrew_proto::InstrumentInfo,
     value: &Option<String>,
 ) -> Result<Option<nautilus_model::types::Price>, ()> {
     value
@@ -910,13 +959,14 @@ fn handle_modify(
         );
         return true;
     }
-    let Some(instrument) = shared.config.instrument(&symbol) else {
+    let Some(instrument) = shared.instrument(&account_def, &symbol) else {
         error(
             ErrorCode::UnknownSymbol,
             format!("symbol {symbol} is not configured"),
         );
         return true;
     };
+    let instrument = &instrument;
     if let Err(message) = instrument.check_modify(
         order_type,
         quantity.as_deref(),
@@ -1310,9 +1360,70 @@ mod replay_tests {
         shared.forward(&update("10161651"));
         for _ in 0..2 {
             let lines = first_lines(&shared, 2).await;
-            assert!(matches!(lines[0], EngineMessage::Hello { .. }), "hello comes first");
-            assert_eq!(lines[1], update("10161651"), "then the retained account_update");
+            assert!(
+                matches!(lines[0], EngineMessage::Hello { .. }),
+                "hello comes first"
+            );
+            assert_eq!(
+                lines[1],
+                update("10161651"),
+                "then the retained account_update"
+            );
         }
+    }
+    fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
+        EngineMessage::PositionEvent {
+            event: tickbrew_proto::PositionEventKind::Opened,
+            account: account.into(),
+            symbol: "EURUSD".into(),
+            position_id: id.into(),
+            side,
+            quantity: "1000".into(),
+            avg_px_open: "1.10123".into(),
+            avg_px_close: None,
+            realized_pnl: "0.00".into(),
+            currency: "USD".into(),
+            ts_opened: 1,
+            ts_closed: None,
+            ts_event: 1,
+            ts_init: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_positions_a_venue_reconciled_before_any_connection_are_replayed_and_simulated_ones_are_not()
+     {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(tickbrew_proto::config::CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/x/c.toml".into(),
+            ctid_trader_account_id: 1,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        });
+        let shared = Shared::new(config, node_tx, None, None, exit_tx).unwrap();
+        use tickbrew_proto::PositionSide::{Long, Short};
+        shared.forward(&position("CT-1", "701", Long));
+        shared.forward(&position("CT-1", "702", Short));
+        shared.forward(&position("CT-1", "701", Short));
+        shared.forward(&position("SIM-001", "SYN.SIM1", Long));
+        let lines = first_lines(&shared, 3).await;
+        assert!(matches!(lines[0], EngineMessage::Hello { .. }));
+        assert_eq!(
+            lines[1],
+            position("CT-1", "701", Short),
+            "the last event of each position"
+        );
+        assert_eq!(lines[2], position("CT-1", "702", Short));
+        // The simulated position is not among them: the next line would never come.
+        let more = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            first_lines(&shared, 4),
+        )
+        .await;
+        assert!(more.is_err(), "a simulated position was replayed");
     }
 }
 

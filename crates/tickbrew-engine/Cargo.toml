@@ -16,6 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 tickbrew-proto = { path = "../tickbrew-proto" }
+tickbrew-ctrader = { path = "../tickbrew-ctrader" }
+tickbrew-ctrader-adapter = { path = "../tickbrew-ctrader-adapter" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -35,3 +37,7 @@ nautilus-trading = "=0.69.0"
 [dev-dependencies]
 tempfile = "3"
 serde_json.workspace = true
+tickbrew-ctrader = { path = "../tickbrew-ctrader", features = ["test-util"] }
+tickbrew-gateway = { path = "../tickbrew-gateway" }
+tungstenite = "0.30"
+prost = "0.14"

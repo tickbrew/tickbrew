@@ -35,6 +35,16 @@ pub struct Account {
 }
 
 impl Account {
+    /// An account whose oms and currency the adapter reports when it announces the account (cTrader).
+    pub fn owner_only(id: &str, owner: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            oms: Oms::default(),
+            currency: String::new(),
+        }
+    }
+
     pub fn new(config: &AccountConfig, owner: &str) -> Self {
         Self {
             id: config.id.clone(),
@@ -143,9 +153,9 @@ impl Adapter {
 
     /// Resolves the account of a parsed path. Runs after authorization only.
     fn account(&self, name: &[String]) -> Result<DirAccount, ApiError> {
-        self.directory.by_name(name).ok_or_else(|| {
-            ApiError::not_found(format!("unknown account {}", adapter_name(name)))
-        })
+        self.directory
+            .by_name(name)
+            .ok_or_else(|| ApiError::not_found(format!("unknown account {}", adapter_name(name))))
     }
 
     fn grants_json(&self, account: &DirAccount) -> Vec<Value> {
@@ -209,7 +219,12 @@ impl Adapter {
         resolve_stop_in_market(&self.settings, user, &account.wire_id, body)
     }
 
-    fn submit(&self, user: &str, account: &DirAccount, body: &Value) -> Result<ExecReply, ApiError> {
+    fn submit(
+        &self,
+        user: &str,
+        account: &DirAccount,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
         let command_id = body_str(body, "command_id")?;
         if !is_uuid(command_id) {
             return Err(ApiError::invalid("command_id must be a UUID"));
@@ -397,7 +412,9 @@ impl Adapter {
 /// `<kind>/<symbol>` of a submit's `"instrument"`, relative to the account: the symbol is one percent-encoded
 /// segment (`cfd/BTC%2FUSD`).
 fn instrument_ref(text: &str) -> Result<(String, String), ApiError> {
-    let invalid = || ApiError::invalid("\"instrument\" must be \"<kind>/<symbol>\", for example \"cfd/EURUSD\"");
+    let invalid = || {
+        ApiError::invalid("\"instrument\" must be \"<kind>/<symbol>\", for example \"cfd/EURUSD\"")
+    };
     let (kind, symbol) = text.split_once('/').ok_or_else(invalid)?;
     if kind.is_empty() || symbol.is_empty() || symbol.contains('/') {
         return Err(invalid());
@@ -465,10 +482,9 @@ impl Module for Adapter {
         };
         match (op, below) {
             (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
-            (
-                Op::Watch,
-                Below::Orders | Below::Positions | Below::Balance | Below::Quotes(..),
-            ) => Ok(Requirement::Right(Right::Read)),
+            (Op::Watch, Below::Orders | Below::Positions | Below::Balance | Below::Quotes(..)) => {
+                Ok(Requirement::Right(Right::Read))
+            }
             (Op::Watch, _) => Err(ApiError::not_found(
                 "only orders, positions, balance and quotes can be watched",
             )),
@@ -486,7 +502,8 @@ impl Module for Adapter {
 
     fn exec_precheck(&self, sub: &str) -> Option<Requirement> {
         // Every path of an account, known or not; a listing level is not an account.
-        matches!(Self::split(sub), Ok(Target::Account(..))).then_some(Requirement::Right(Right::Execute))
+        matches!(Self::split(sub), Ok(Target::Account(..)))
+            .then_some(Requirement::Right(Right::Execute))
     }
 
     async fn read(&self, caller: &Caller, sub: &str, _: &str) -> Result<Value, ApiError> {

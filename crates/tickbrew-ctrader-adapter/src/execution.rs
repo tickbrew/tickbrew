@@ -588,6 +588,26 @@ pub async fn resolve_oms_type(session: &Session) -> anyhow::Result<OmsType> {
     oms_of(&session.trader().await.map_err(|e| anyhow!("{e}"))?.trader)
 }
 
+/// What the engine announces about the account after connecting.
+#[derive(Debug, Clone)]
+pub struct ResolvedAccount {
+    pub oms: OmsType,
+    /// The deposit currency.
+    pub currency: Currency,
+    /// The trader's login as the trader record reports it, when it does.
+    pub trader_login: Option<i64>,
+}
+
+/// Asks the venue for the account's OMS (see [`resolve_oms_type`]), deposit currency and login: the facts of an
+/// account announcement, in one trader and one asset request.
+///
+/// # Errors
+/// A session request fails, the account type is not supported or the deposit asset is not a known currency.
+pub async fn resolve_account(session: &Session) -> anyhow::Result<ResolvedAccount> {
+    let (trader, currency) = account_of(session).await?;
+    Ok(ResolvedAccount { oms: oms_of(&trader)?, currency, trader_login: trader.trader_login })
+}
+
 async fn account_of(session: &Session) -> anyhow::Result<(ProtoOaTrader, Currency)> {
     let trader = session.trader().await.map_err(|e| anyhow!("{e}"))?.trader;
     let assets: ProtoOaAssetListRes = call(session, ProtoOaPayloadType::ProtoOaAssetListReq, &ProtoOaAssetListReq { ctid_trader_account_id: session.account(), ..Default::default() }, ProtoOaPayloadType::ProtoOaAssetListRes).await?;
