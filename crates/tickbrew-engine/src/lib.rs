@@ -47,6 +47,13 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     // The credentials files are read here, by the engine alone: a file that is not a demo file, is open to
     // others or cannot be read is a configuration error (exit status 2) before the socket is opened.
     let mut ctrader = Vec::new();
+    // The URL allow-list (S2) is checked before any credentials are read: a refused URL is a configuration error.
+    for (n, entry) in config.ctrader.iter().enumerate() {
+        if let Some(url) = &entry.url {
+            tickbrew_ctrader::url::validate_url(url)
+                .map_err(|e| format!("invalid configuration: ctrader[{n}].url: {e}"))?;
+        }
+    }
     for entry in &config.ctrader {
         let credentials =
             tickbrew_ctrader::credentials::load(std::path::Path::new(&entry.credentials))
@@ -110,9 +117,11 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
-    // Bind first: a live engine or a non-socket file at the path fails fast, before the node is started.
-    let listener =
-        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
+    // A live engine or a non-socket file at the path fails fast, before the node is started; the socket itself is
+    // bound only once the node is ready, so a startup failure leaves no socket file behind and a Gateway never
+    // waits in the backlog for a `hello` the node is not ready to send.
+    server::check_free(&args.socket)
+        .with_context(|| format!("binding {}", args.socket.display()))?;
     let mut node = node::spawn(node::NodeConfig {
         config: config.clone(),
         ctrader,
@@ -124,6 +133,8 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         Ok(Err(e)) => anyhow::bail!("node failed to start: {e}"),
         Err(_) => anyhow::bail!("node thread ended before it was ready"),
     }
+    let listener =
+        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
     if args.exit_on_stdin_eof {

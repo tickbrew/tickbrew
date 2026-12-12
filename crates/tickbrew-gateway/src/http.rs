@@ -197,26 +197,62 @@ struct Session {
     revocations: tokio::sync::broadcast::Receiver<crate::access::Revocation>,
 }
 
-/// Drains the revocations already announced and returns the new name when one of them renamed an account that
-/// covers `path`: a watch that lost its right to a rename racing it is closed `renamed`, not `grant_revoked`.
-fn pending_rename(
+/// What a closed watch is told.
+#[derive(Debug, PartialEq, Eq)]
+enum Closing {
+    /// The account was renamed and the caller holds the right on it under its new name.
+    Renamed(String),
+    /// The right is gone (`grant_revoked`), with no hint of any new name.
+    Revoked,
+}
+
+/// One rename that covers `path`: the account's new canonical name and the access path the same watch has under
+/// it.
+fn rename_step(r: &crate::access::Revocation, path: &str) -> Option<(String, String)> {
+    let new_name = r.renamed_to.as_ref()?;
+    if !crate::access::covers(&r.path, path) {
+        return None;
+    }
+    let account = new_name.strip_prefix("adapter:/")?;
+    Some((
+        new_name.clone(),
+        format!("/adapter/{account}{}", &path[r.path.len()..]),
+    ))
+}
+
+/// Drains the revocations already announced, following the renames of the watched account (a chain of renames
+/// ends at the last name), starting from `current` (the rename already received, if any).
+fn drain_renames(
     revocations: &mut tokio::sync::broadcast::Receiver<crate::access::Revocation>,
     path: &str,
-) -> Option<String> {
+    mut current: Option<(String, String)>,
+) -> Option<(String, String)> {
     use tokio::sync::broadcast::error::TryRecvError;
-    let mut found = None;
     loop {
         match revocations.try_recv() {
             Ok(r) => {
-                if let Some(new_name) = r.renamed_to
-                    && crate::access::covers(&r.path, path)
-                {
-                    found.get_or_insert(new_name);
+                let at = current.as_ref().map_or(path, |(_, p)| p.as_str());
+                if let Some(step) = rename_step(&r, at) {
+                    current = Some(step);
                 }
             }
             Err(TryRecvError::Lagged(_)) => {}
-            Err(TryRecvError::Empty | TryRecvError::Closed) => return found,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return current,
         }
+    }
+}
+
+/// The final message of a watch that lost its right: a rename is announced only to a caller who holds `need` on
+/// the account under its new name, so a revoked grantee never learns it.
+fn closing(
+    access: &crate::access::AccessControl,
+    user: &str,
+    need: Requirement,
+    renamed: Option<(String, String)>,
+) -> Closing {
+    match renamed {
+        Some((name, path)) if access.authorize(user, &path, need).is_ok() => Closing::Renamed(name),
+        _ => Closing::Revoked,
     }
 }
 
@@ -224,9 +260,15 @@ impl Session {
     /// The watch lost its right: `renamed` (`4410`, with the new path) when a rename of its account is pending,
     /// `grant_revoked` (`4403`) otherwise.
     async fn lost(&mut self, socket: &mut WebSocket) {
-        match pending_rename(&mut self.revocations, &self.path) {
-            Some(new_name) => Self::renamed(socket, &new_name).await,
-            None => Self::revoked(socket).await,
+        let renamed = drain_renames(&mut self.revocations, &self.path, None);
+        self.close_with(socket, renamed).await
+    }
+
+    async fn close_with(&self, socket: &mut WebSocket, renamed: Option<(String, String)>) {
+        let access = &self.gateway.access;
+        match closing(access, &self.caller.user, self.need, renamed) {
+            Closing::Renamed(name) => Self::renamed(socket, &name).await,
+            Closing::Revoked => Self::revoked(socket).await,
         }
     }
 
@@ -277,10 +319,10 @@ impl Session {
                 revoked = self.revocations.recv() => {
                     let relevant = match revoked {
                         Ok(r) => {
-                            if let Some(new_name) = &r.renamed_to
-                                && crate::access::covers(&r.path, &self.path)
-                            {
-                                return Self::renamed(&mut socket, new_name).await;
+                            if let Some(step) = rename_step(&r, &self.path) {
+                                let renamed =
+                                    drain_renames(&mut self.revocations, &self.path, Some(step));
+                                return self.close_with(&mut socket, renamed).await;
                             }
                             r.user.as_deref() == Some(self.caller.user.as_str())
                         }
@@ -335,6 +377,13 @@ mod tests {
     use crate::access::AccessControl;
     use std::collections::HashMap;
 
+    fn pending(
+        rx: &mut tokio::sync::broadcast::Receiver<crate::access::Revocation>,
+        path: &str,
+    ) -> Option<String> {
+        drain_renames(rx, path, None).map(|(name, _)| name)
+    }
+
     #[test]
     fn a_pending_rename_of_the_watched_path_wins_over_a_lost_right() {
         let a = AccessControl::new(HashMap::new());
@@ -349,7 +398,7 @@ mod tests {
             &[crate::access::Right::Read],
         );
         assert_eq!(
-            pending_rename(&mut rx, &format!("{old}/instruments/cfd/EURUSD/quotes")).as_deref(),
+            pending(&mut rx, &format!("{old}/instruments/cfd/EURUSD/quotes")).as_deref(),
             Some("adapter:/x/New/demo/1")
         );
         // Another account's rename, or nothing pending, is no rename.
@@ -358,7 +407,45 @@ mod tests {
             "/adapter/x/Y/demo/2",
             "adapter:/x/Y/demo/2",
         );
-        assert_eq!(pending_rename(&mut rx, &format!("{old}/orders")), None);
-        assert_eq!(pending_rename(&mut rx, &format!("{old}/orders")), None);
+        assert_eq!(pending(&mut rx, &format!("{old}/orders")), None);
+        assert_eq!(pending(&mut rx, &format!("{old}/orders")), None);
+    }
+
+    #[test]
+    fn a_chain_of_renames_ends_at_the_last_name_and_path() {
+        let a = AccessControl::new(HashMap::new());
+        let (one, two, three) = ("/adapter/x/A/1", "/adapter/x/B/1", "/adapter/x/C/1");
+        a.set_owner(one, "alice");
+        let mut rx = a.subscribe_revocations();
+        a.rename(one, two, "adapter:/x/B/1");
+        a.rename(two, three, "adapter:/x/C/1");
+        assert_eq!(
+            drain_renames(&mut rx, &format!("{one}/orders"), None),
+            Some(("adapter:/x/C/1".to_owned(), format!("{three}/orders")))
+        );
+    }
+
+    #[test]
+    fn a_revoked_watcher_is_not_told_the_new_name_but_a_kept_right_is() {
+        let a = AccessControl::new(HashMap::new());
+        let (old, new) = ("/adapter/x/Old/demo/1", "/adapter/x/New/demo/1");
+        let need = Requirement::Right(crate::access::Right::Read);
+        let watched = format!("{old}/instruments/cfd/EURUSD/quotes");
+        a.set_owner(old, "alice");
+        a.grant(old, "bob", &[crate::access::Right::Read]);
+        a.grant(old, "carol", &[crate::access::Right::Read]);
+        let mut bob = a.subscribe_revocations();
+        let mut carol = a.subscribe_revocations();
+        // Bob is revoked, then the account is renamed before his watch drained its revocations.
+        a.revoke(old, "bob");
+        a.rename(old, new, "adapter:/x/New/demo/1");
+        let found = drain_renames(&mut bob, &watched, None);
+        assert_eq!(closing(&a, "bob", need, found), Closing::Revoked);
+        // Carol keeps her grant (it moved with the account): she is told the new name.
+        let found = drain_renames(&mut carol, &watched, None);
+        assert_eq!(
+            closing(&a, "carol", need, found),
+            Closing::Renamed("adapter:/x/New/demo/1".to_owned())
+        );
     }
 }

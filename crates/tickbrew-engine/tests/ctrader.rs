@@ -825,3 +825,65 @@ fn an_unknown_symbol_is_a_startup_error_naming_it() {
     assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
     assert!(err.contains("NOSUCH"), "{err}");
 }
+
+// S2: a `ctrader[].url` the allow-list refuses is a configuration error (status 2) before credentials are loaded
+// and before the socket is bound.
+#[test]
+fn a_disallowed_url_is_a_configuration_error_before_anything_is_bound() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let (_scratch, engine) = engine_with(&engine_config(
+        path.to_str().unwrap(),
+        "wss://live.ctraderapi.com:5035",
+    ));
+    let socket = engine.socket.clone();
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("ctrader[0].url"), "{err}");
+    assert!(!socket.exists(), "the socket was opened");
+    for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+        assert!(!err.contains(secret), "{secret} leaked");
+    }
+}
+
+// A startup failure after the node began (here the venue lists the account as live) leaves no socket file.
+#[test]
+fn a_ctrader_startup_failure_leaves_no_socket_file() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(true);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let (_scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
+    let socket = engine.socket.clone();
+    let (code, err) = engine.exit(Duration::from_secs(90));
+    assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
+    assert!(!socket.exists(), "the socket file stayed on disk");
+}
+
+// The fail-fast checks still run before the node starts: a file that is not a socket is refused untouched, and
+// the venue is never contacted.
+#[test]
+fn a_non_socket_file_at_the_path_fails_fast_before_the_node_starts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let (_scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
+    std::fs::write(&engine.socket, "not a socket").unwrap();
+    let socket = engine.socket.clone();
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read_to_string(&socket).unwrap(), "not a socket");
+    assert_eq!(venue.server.all_types().len(), 0, "the node started anyway");
+}

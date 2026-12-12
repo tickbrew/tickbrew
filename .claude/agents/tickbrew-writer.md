@@ -23,6 +23,9 @@ While writing:
   report its path instead of deleting it.
 - Never run repository-wide formatters or generators beyond your surfaces, never install system packages, never
   commit, never push.
+- Run builds and tests in the foreground. Never start a wait loop such as `until ! pgrep -f "<pattern>"`: `pgrep -f`
+  matches the waiting shell's own command line, so the loop never ends and outlives you. Before reporting, make sure
+  no background command you started is still running.
 
 When done, report:
 

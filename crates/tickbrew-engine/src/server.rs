@@ -54,9 +54,9 @@ pub struct Shared {
 struct Retained {
     updates: Vec<(String, EngineMessage)>,
     balances: Vec<(String, EngineMessage)>,
-    /// The last event of each position of an account a venue reports on its own (cTrader), keyed by account and
-    /// position id: what NautilusTrader reconciled at startup happened before any Gateway connected.
-    positions: Vec<((String, String), EngineMessage)>,
+    /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
+    /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
+    positions: Vec<((String, String, u64), EngineMessage)>,
 }
 
 impl Retained {
@@ -78,12 +78,13 @@ impl Retained {
         let EngineMessage::PositionEvent {
             account,
             position_id,
+            ts_opened,
             ..
         } = msg
         else {
             return;
         };
-        let key = (account.clone(), position_id.clone());
+        let key = (account.clone(), position_id.clone(), *ts_opened);
         match self.positions.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = msg.clone(),
             None => self.positions.push((key, msg.clone())),
@@ -216,6 +217,13 @@ fn clear_stale_socket(path: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
         Err(e) => Err(e),
     }
+}
+
+/// The fail-fast part of [`bind`]: a live engine or a file that is not a socket at `path` is an error, a stale
+/// socket is removed. Nothing is bound, so the check can run before the node starts and [`bind`] after it is
+/// ready.
+pub fn check_free(path: &Path) -> std::io::Result<()> {
+    clear_stale_socket(path)
 }
 
 /// Binds the socket with mode 0600 and no permission window: it is created inside a fresh 0700 directory
@@ -1424,6 +1432,43 @@ mod replay_tests {
         )
         .await;
         assert!(more.is_err(), "a simulated position was replayed");
+    }
+
+    #[tokio::test]
+    async fn a_netting_cycle_that_closed_is_not_overwritten_by_the_next_one_of_the_same_id() {
+        use tickbrew_proto::{PositionEventKind, PositionSide::Long};
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(tickbrew_proto::config::CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/x/c.toml".into(),
+            ctid_trader_account_id: 1,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        });
+        let shared = Shared::new(config, node_tx, None, None, exit_tx).unwrap();
+        let cycle = |event, ts_opened, ts_closed| {
+            let mut msg = position("CT-1", "701", Long);
+            if let EngineMessage::PositionEvent {
+                event: e,
+                ts_opened: o,
+                ts_closed: c,
+                ..
+            } = &mut msg
+            {
+                (*e, *o, *c) = (event, ts_opened, ts_closed);
+            }
+            msg
+        };
+        let closed = cycle(PositionEventKind::Closed, 1, Some(5));
+        let reopened = cycle(PositionEventKind::Opened, 7, None);
+        shared.forward(&closed);
+        shared.forward(&reopened);
+        let lines = first_lines(&shared, 3).await;
+        assert!(matches!(lines[0], EngineMessage::Hello { .. }));
+        assert_eq!(lines[1], closed, "the closed cycle comes first");
+        assert_eq!(lines[2], reopened, "then the cycle that reopened it");
     }
 }
 
