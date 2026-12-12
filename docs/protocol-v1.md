@@ -273,6 +273,10 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
   one id apart.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
+- For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of
+  each position, closed ones included, and sends them again on every new connection, right after the retained
+  `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
+  Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
 
 ### `error`
 
