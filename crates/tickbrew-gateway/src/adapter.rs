@@ -506,7 +506,11 @@ impl Module for Adapter {
             .then_some(Requirement::Right(Right::Execute))
     }
 
-    async fn read(&self, caller: &Caller, sub: &str, _: &str) -> Result<Value, ApiError> {
+    async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError> {
+        // Authorization already ran; `conflate_ms` belongs to a watch, whatever its value.
+        if query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "conflate_ms") {
+            return Err(ApiError::invalid("conflate_ms applies to watch only"));
+        }
         let (name, below) = match Self::split(sub)? {
             Target::Level(segments) => return Ok(self.level(caller, &segments)),
             Target::Account(name, below) => (name, below),

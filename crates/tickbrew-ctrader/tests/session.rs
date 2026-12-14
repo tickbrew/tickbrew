@@ -771,3 +771,83 @@ async fn dropping_every_handle_cancels_a_reconnect_handshake() {
     .await;
     assert!(closed.is_ok(), "the session task kept waiting for the handshake after every handle was dropped");
 }
+
+fn spot_msg(n: i64) -> ProtoMessage {
+    let e = ProtoOaSpotEvent { ctid_trader_account_id: 1, symbol_id: 1, bid: Some(n as u64), ask: Some(n as u64 + 1), ..Default::default() };
+    msg_of(P::ProtoOaSpotEvent, &e, None)
+}
+
+// S2: a fatal end of the session closes every spot feed after its last item, and a feed subscribed afterwards is
+// already closed, so a consumer sees the end instead of waiting forever.
+#[tokio::test]
+async fn the_spot_feed_ends_when_the_session_closes_for_good() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    let mut feed = session.subscribe_spot_feed();
+    session.subscribe_spots(vec![1]).await.unwrap();
+    let _ = next_spot(&mut feed).await;
+    let err = ProtoOaErrorRes { error_code: "SOMETHING_ELSE".into(), ..Default::default() };
+    s.set_replace(vec![(P::ProtoOaSubscribeSpotsReq as u32, msg_of(P::ProtoOaErrorRes, &err, Some("")))]);
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Fatal(_)).then_some(())).await;
+    assert_eq!(session.state(), ConnState::Closed);
+    // The final items are still delivered, in order, and then the channel ends.
+    let mut tail = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = feed.recv().await {
+            tail.push(match item {
+                SpotFeed::Spot(_) => "spot",
+                SpotFeed::Connected => "connected",
+                SpotFeed::Disconnected => "disconnected",
+            });
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the feed never ended; saw {tail:?}");
+    assert_eq!(tail.iter().filter(|m| **m == "disconnected").count(), 1, "{tail:?}");
+    // A feed subscribed on the closed session is closed from the start.
+    let mut late = session.subscribe_spot_feed();
+    let first = tokio::time::timeout(Duration::from_secs(1), late.recv()).await.expect("a late feed must not hang");
+    assert!(first.is_none());
+}
+
+// S2: spots 1..N, a server kick, spots N+1..M: the feed yields Spot(1..N), Disconnected, Connected, then the
+// rest, exactly M spots, in order, with no duplicates.
+#[tokio::test]
+async fn the_spot_feed_is_ordered_and_complete_across_a_reconnect() {
+    const N: i64 = 300;
+    const M: i64 = 700;
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    let mut feed = session.subscribe_spot_feed();
+    for n in 1..=N {
+        s.push(spot_msg(n));
+    }
+    // Every spot of the first batch is read before the kick, so none is lost with the connection.
+    let mut seen: Vec<String> = Vec::new();
+    let mut bids: Vec<u64> = Vec::new();
+    while (bids.len() as i64) < N {
+        match tokio::time::timeout(Duration::from_secs(5), feed.recv()).await.expect("timed out").expect("feed ended") {
+            SpotFeed::Spot(x) => bids.push(x.bid.unwrap()),
+            other => panic!("unexpected marker before the kick: {other:?}"),
+        }
+    }
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    for n in (N + 1)..=M {
+        s.push(spot_msg(n));
+    }
+    while (bids.len() as i64) < M || !seen.contains(&"connected".to_owned()) {
+        match tokio::time::timeout(Duration::from_secs(5), feed.recv()).await.expect("timed out").expect("feed ended") {
+            SpotFeed::Spot(x) => bids.push(x.bid.unwrap()),
+            SpotFeed::Disconnected => seen.push("disconnected".into()),
+            SpotFeed::Connected => seen.push("connected".into()),
+        }
+    }
+    assert_eq!(seen, ["disconnected", "connected"]);
+    assert_eq!(bids, (1..=M as u64).collect::<Vec<_>>(), "ordered, complete, no duplicates");
+    assert!(tokio::time::timeout(Duration::from_millis(300), feed.recv()).await.is_err(), "nothing else follows");
+}

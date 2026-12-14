@@ -609,6 +609,48 @@ fn conflate_ms_is_an_integer_from_10_to_10000_on_quotes_only_after_authorization
     }
 }
 
+/// S5 (verifier probes): the `conflate_ms` matrix, its messages, and `read` refusing it.
+#[test]
+fn conflate_ms_matrix_messages_and_read_refuses_the_parameter() {
+    let mut s = setup();
+    let status_of = |path: &str, token: &str| match Ws::open(s.server.addr, path, token) {
+        Ok(_) => (101, Value::Null),
+        Err(tungstenite::Error::Http(r)) => (
+            r.status().as_u16(),
+            serde_json::from_slice(r.body().as_deref().unwrap_or_default()).unwrap_or(Value::Null),
+        ),
+        Err(e) => panic!("{e}"),
+    };
+    let message = |body: &Value| body["error"]["message"].as_str().or_else(|| body["message"].as_str()).map(str::to_owned);
+    for bad in ["9", "10001", "abc", "1.5", "", "-5", "10&conflate_ms=20"] {
+        let (status, body) = status_of(&format!("{}?conflate_ms={bad}", quote_path()), ALICE);
+        assert_eq!((status, code(&body)), (400, Some("invalid")), "conflate_ms={bad:?}");
+    }
+    for ok in ["10", "10000"] {
+        assert_eq!(status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0, 101, "conflate_ms={ok}");
+    }
+    for value in ["10", "250", "9", "10001", "abc", "1.5", "", "-5", "10&conflate_ms=20"] {
+        let (status, body) = status_of(&format!("{}?conflate_ms={value}", quote_path()), BOB);
+        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob, conflate_ms={value:?}");
+    }
+    let (status, body) = status_of(&format!("{CT1}/orders?conflate_ms=100"), ALICE);
+    assert_eq!((status, code(&body)), (400, Some("invalid")));
+    assert_eq!(message(&body).as_deref(), Some("conflate_ms applies to quotes only"), "{body}");
+    // `read` takes no `conflate_ms`, with any value, after authorization; without it nothing changes.
+    s.stub.quote(Some("CT-1"), "1.08000", "1.08010");
+    let last = wait_status(&s.server, &quote_path(), ALICE, 200);
+    assert_eq!(last["bid"], "1.08000");
+    for value in ["100", "9", "abc", "", "10&conflate_ms=20"] {
+        let (status, body) = s.server.get(&format!("{}?conflate_ms={value}", quote_path()), Some(ALICE));
+        assert_eq!((status, code(&body)), (400, Some("invalid")), "read, conflate_ms={value:?}");
+        assert_eq!(message(&body).as_deref(), Some("conflate_ms applies to watch only"), "{body}");
+        let (status, body) = s.server.get(&format!("{}?conflate_ms={value}", quote_path()), Some(BOB));
+        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob read, conflate_ms={value:?}");
+    }
+    let (status, body) = s.server.get(&format!("{}?other=1", quote_path()), Some(ALICE));
+    assert_eq!((status, body["bid"].as_str()), (200, Some("1.08000")));
+}
+
 /// Reads until the close frame, returning its code and reason.
 fn close_of(watch: &mut Ws, timeout: Duration) -> (u16, String) {
     use tungstenite::{Message, stream::MaybeTlsStream};
@@ -655,6 +697,62 @@ fn a_raw_watcher_that_falls_behind_is_closed_1013_lagged_and_a_conflated_one_nev
     s.stub.tick(Some("CT-1"), &bid_n(3002), &bid_n(3003), None, 9_999, 9_999);
     let more = read_quotes(&mut conflated, Duration::from_secs(10), |q| !q.is_empty());
     assert_eq!((more[0]["bid"].clone(), more[0]["conflated"].clone()), (json!(bid_n(3002)), json!(1)));
+}
+
+/// S5: a sustained burst must not starve the sampler's timer or the client's close frame.
+#[test]
+fn a_conflated_watch_keeps_its_cadence_and_ends_on_a_client_close_during_a_sustained_burst() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+    let mut s = setup();
+    let mut watch = s.server.ws(&format!("{}?conflate_ms=100", quote_path()), ALICE);
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        let mut count = 0usize;
+        let mut last_gap = Duration::ZERO;
+        let mut last = Instant::now();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1500) {
+            match watch.next(Duration::from_millis(100)) {
+                Frame::Json(v) if v["type"] == "quote" => {
+                    assert!(v["conflated"].as_u64().unwrap() >= 1, "{v}");
+                    count += 1;
+                    last_gap = last_gap.max(last.elapsed());
+                    last = Instant::now();
+                }
+                Frame::Timeout => {}
+                other => panic!("unexpected frame during the burst: {other:?}"),
+            }
+        }
+        // The client closes while the burst goes on; the server must end the session promptly.
+        watch.socket.close(None).unwrap();
+        let closing = Instant::now();
+        let ended = loop {
+            match watch.next(Duration::from_secs(5)) {
+                Frame::Close(_) | Frame::End => break true,
+                Frame::Timeout => break false,
+                Frame::Json(_) => {}
+            }
+        };
+        let took = closing.elapsed();
+        reader_done.store(true, Ordering::SeqCst);
+        (count, last_gap, ended, took)
+    });
+    // Unthrottled ticks until the reader is done (capped so a hang fails instead of looping forever).
+    let burst = Instant::now();
+    let mut n = 0u64;
+    while !done.load(Ordering::SeqCst) && burst.elapsed() < Duration::from_secs(20) {
+        n += 1;
+        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, n, n);
+    }
+    let (count, last_gap, ended, took) = reader.join().unwrap();
+    assert!(n > 100, "the burst was too small to prove anything: {n}");
+    // Nominally 15 messages in 1.5 s; the margins absorb a loaded machine, a starved timer sends about none.
+    assert!((5..=25).contains(&count), "messages during the burst: {count} (burst {n} ticks)");
+    assert!(last_gap < Duration::from_millis(1000), "gap between messages: {last_gap:?}");
+    assert!(ended && took < Duration::from_secs(2), "close not answered promptly: ended={ended} took={took:?}");
 }
 
 #[test]

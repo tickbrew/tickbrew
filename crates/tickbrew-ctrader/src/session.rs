@@ -586,6 +586,9 @@ fn close(shared: &Shared, rx: &mut mpsc::Receiver<Cmd>, pending: &mut HashMap<St
     if let Some(e) = fatal {
         shared.emit(SessionEvent::Fatal(e));
     }
+    // The session is over: dropping the feed senders lets every consumer see its channel end, after the items
+    // already queued.
+    shared.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
 /// What `establish_draining` ended with.
@@ -770,10 +773,16 @@ impl Session {
 
     /// Every spot from now on, in the order the venue sent them, and the connection changes among them. The queue
     /// is unbounded: nothing is dropped between the venue and the reader, so a data client never has a silent gap.
-    /// Subscribe before the spot subscription is sent.
+    /// Subscribe before the spot subscription is sent. The channel ends when the session closes for good; on a closed
+    /// session the receiver is already closed.
     pub fn subscribe_spot_feed(&self) -> mpsc::UnboundedReceiver<SpotFeed> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.shared.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tx);
+        let mut feeds = self.shared.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // On a closed session the sender is dropped at once: the receiver is already closed. The state is checked
+        // under the lock that `close` takes to clear the feeds, so a late feed is never left open.
+        if *self.shared.state.borrow() != ConnState::Closed {
+            feeds.push(tx);
+        }
         rx
     }
 

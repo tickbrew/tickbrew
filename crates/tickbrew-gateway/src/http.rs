@@ -330,7 +330,8 @@ impl Session {
             timer
         });
         loop {
-            // Revocations first: when both are ready, the close wins over the event.
+            // Order matters under a sustained burst: revocations, then the sampler's timer and the client's
+            // frames, and only then the event stream, so a ready event stream never starves them.
             tokio::select! {
                 biased;
                 revoked = self.revocations.recv() => {
@@ -351,26 +352,6 @@ impl Session {
                         return self.lost(&mut socket).await;
                     }
                 }
-                event = self.source.rx.recv() => match event {
-                    Ok(event) => {
-                        if !self.allowed() {
-                            return self.lost(&mut socket).await;
-                        }
-                        if conflate.is_some() {
-                            latest = Some(event);
-                            folded += 1;
-                        } else if send_json(&mut socket, &event).await.is_err() {
-                            return;
-                        }
-                    }
-                    // A conflated watch loses nothing it promised: the dropped events are folded into the count.
-                    Err(RecvError::Lagged(missed)) if conflate.is_some() => folded += missed,
-                    Err(RecvError::Lagged(_)) => {
-                        close(&mut socket, 1013, "lagged").await;
-                        return;
-                    }
-                    Err(RecvError::Closed) => return,
-                },
                 () = tick(&mut timer) => {
                     if let Some(event) = latest.take() {
                         if !self.allowed() {
@@ -386,6 +367,30 @@ impl Session {
                 incoming = socket.recv() => match incoming {
                     None | Some(Err(_) | Ok(Message::Close(_))) => return,
                     Some(Ok(_)) => {}
+                },
+                event = self.source.rx.recv() => match event {
+                    Ok(event) => {
+                        if !self.allowed() {
+                            return self.lost(&mut socket).await;
+                        }
+                        if conflate.is_some() {
+                            latest = Some(event);
+                            folded += 1;
+                        } else if send_json(&mut socket, &event).await.is_err() {
+                            return;
+                        }
+                    }
+                    // A conflated watch loses nothing it promised: the dropped events are folded into the count.
+                    Err(RecvError::Lagged(missed)) if conflate.is_some() => {
+                        // The latest quote predates the gap: never send it with the newer count.
+                        latest = None;
+                        folded += missed;
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        close(&mut socket, 1013, "lagged").await;
+                        return;
+                    }
+                    Err(RecvError::Closed) => return,
                 },
             }
         }

@@ -126,3 +126,105 @@ fn a_file_outside_any_git_tree_still_loads() {
     }
     assert!(credentials::load(&p).is_ok());
 }
+
+const BODY: &str = "environment = \"demo\"\nclient_id = \"CID-SECRET\"\nclient_secret = \"CSEC-SECRET\"\naccess_token = \"ACC-SECRET\"\nrefresh_token = \"REF-SECRET\"\n";
+
+fn write_private(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(p, BODY).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+// F6: the location rule over the configured path and over the resolved file, table-driven.
+#[test]
+fn the_git_rule_covers_the_configured_path_and_the_resolved_file() {
+    use std::os::unix::fs::symlink;
+    // (name, builds the layout under the scratch root and returns the path to load, expected refusal)
+    type Case = (&'static str, fn(&std::path::Path) -> std::path::PathBuf, bool);
+    let cases: [Case; 7] = [
+        ("file in repo with .git dir", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            write_private(&r.join("repo/c.toml"));
+            r.join("repo/c.toml")
+        }, true),
+        ("file in repo/sub", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+            write_private(&r.join("repo/sub/c.toml"));
+            r.join("repo/sub/c.toml")
+        }, true),
+        (".git as a plain file", |r| {
+            std::fs::create_dir_all(r.join("repo")).unwrap();
+            std::fs::write(r.join("repo/.git"), "gitdir: /elsewhere\n").unwrap();
+            write_private(&r.join("repo/c.toml"));
+            r.join("repo/c.toml")
+        }, true),
+        ("outside link to a file in repo/sub", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+            std::fs::create_dir_all(r.join("outside")).unwrap();
+            write_private(&r.join("repo/sub/c.toml"));
+            symlink(r.join("repo/sub/c.toml"), r.join("outside/link-in.toml")).unwrap();
+            r.join("outside/link-in.toml")
+        }, true),
+        ("outside directory link into repo/sub", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+            std::fs::create_dir_all(r.join("outside")).unwrap();
+            write_private(&r.join("repo/sub/c.toml"));
+            symlink(r.join("repo/sub"), r.join("outside/dirlink")).unwrap();
+            r.join("outside/dirlink/c.toml")
+        }, true),
+        ("link inside repo pointing outside", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(r.join("outside")).unwrap();
+            write_private(&r.join("outside/c.toml"));
+            symlink(r.join("outside/c.toml"), r.join("repo/link-out.toml")).unwrap();
+            r.join("repo/link-out.toml")
+        }, true),
+        ("control outside any tree", |r| {
+            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+            std::fs::create_dir_all(r.join("outside")).unwrap();
+            write_private(&r.join("outside/c.toml"));
+            r.join("outside/c.toml")
+        }, false),
+    ];
+    for (name, build, refused) in cases {
+        let d = scratch();
+        let p = build(d.path());
+        let res = credentials::load(&p);
+        if refused {
+            let e = res.expect_err(name);
+            assert!(matches!(e, ConfigError::InsideGitWorkingTree(_)), "{name}: {e}");
+            let text = format!("{e} {e:?}");
+            assert!(text.contains("git working tree"), "{name}: {text}");
+            assert!(!text.contains("SECRET"), "{name}: {text}");
+        } else {
+            assert!(res.is_ok(), "{name}");
+        }
+    }
+}
+
+// F6: a probe failure other than "absent" refuses the file instead of letting it through.
+#[test]
+fn an_unprobeable_git_marker_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch();
+    let dir = d.path().join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    let inner = dir.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    let p = inner.join("c.toml");
+    write_private(&p);
+    // Without search permission on `locked`, probing `locked/.git` (and canonicalizing below it) fails with
+    // PermissionDenied. Root bypasses the check, so skip then.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = credentials::load(&p);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if std::fs::read_dir(&dir).is_ok() && res.is_ok() {
+        return; // running with privileges that ignore directory modes
+    }
+    let e = res.unwrap_err();
+    assert!(matches!(e, ConfigError::Unreadable(std::io::ErrorKind::PermissionDenied)), "{e}");
+    assert!(!format!("{e} {e:?}").contains("SECRET"));
+}
