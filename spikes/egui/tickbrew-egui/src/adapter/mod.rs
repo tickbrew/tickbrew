@@ -113,6 +113,11 @@ impl ChartView {
         self.chart.set_symbol(symbol);
     }
 
+    /// Opens the same symbol's feed again after a failure. Only a user action calls this; nothing retries.
+    pub fn reload_feed(&mut self) {
+        self.chart.reload_feed();
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.chart.show(ui);
     }

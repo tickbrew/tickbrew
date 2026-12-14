@@ -21,7 +21,7 @@ use egui_charts::{
 use tickbrew_client::{Client, ClientError, HttpReply, MessageStream, Target, Transport};
 
 use super::spawn_worker;
-use crate::status::{FeedState, StatusBoard};
+use crate::status::{FeedState, FeedStatus, StatusBoard};
 
 const PATH: &str = "adapter:/ctrader/Fusion/demo/49906084/instruments/cfd/EURUSD";
 
@@ -30,6 +30,8 @@ enum Step {
     Fail(ClientError),
     /// The stream stays open and silent.
     Hang,
+    /// The stream waits for the signal, then goes on with the next step.
+    Wait(Arc<tokio::sync::Notify>),
 }
 
 struct FakeStream {
@@ -48,6 +50,10 @@ impl MessageStream for FakeStream {
         match self.steps.pop_front() {
             Some(Step::Frame(text)) => Ok(Some(text)),
             Some(Step::Fail(e)) => Err(e),
+            Some(Step::Wait(signal)) => {
+                signal.notified().await;
+                Box::pin(self.next_text()).await
+            }
             Some(Step::Hang) | None => std::future::pending().await,
         }
     }
@@ -88,13 +94,22 @@ impl Transport for Fake {
 }
 
 fn feed_over(fake: &Fake) -> (super::TickbrewFeed, StatusBoard) {
+    feed_with_repaint(fake, Arc::new(|_| {}))
+}
+
+/// `on_repaint` gets the status as it stood when a repaint was requested.
+fn feed_with_repaint(
+    fake: &Fake,
+    on_repaint: Arc<dyn Fn(FeedStatus) + Send + Sync>,
+) -> (super::TickbrewFeed, StatusBoard) {
     let board = StatusBoard::default();
     let (events, _rx) = std::sync::mpsc::channel();
     let fake = fake.clone();
+    let seen = board.clone();
     let feed = spawn_worker(
         move || Client::with_transport("http://127.0.0.1:1", "tok", fake).unwrap(),
         board.clone(),
-        Arc::new(|| {}),
+        Arc::new(move || on_repaint(seen.snapshot())),
         events,
     );
     (feed, board)
@@ -332,4 +347,93 @@ fn a_failed_search_is_an_error_answer() {
         found.is_some()
     });
     assert!(matches!(found.unwrap(), Err(FeedError::Other(m)) if m.starts_with("unexpected JSON")));
+}
+
+#[test]
+fn a_dropped_quote_requests_a_repaint_so_the_counter_shows_while_idle() {
+    let fake = Fake::default();
+    *fake.steps.lock().unwrap() = vec![quote_frame("abc", "1.2", base_second_ns()), Step::Hang];
+    let shown = Arc::new(AtomicBool::new(false));
+    let flag = shown.clone();
+    let (feed, board) = feed_with_repaint(
+        &fake,
+        Arc::new(move |s| {
+            if s.dropped == 1 {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }),
+    );
+    let (_reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    wait_for("the dropped count", || board.snapshot().dropped == 1);
+    wait_for("a repaint after the drop", || shown.load(Ordering::SeqCst));
+}
+
+#[test]
+fn search_with_limit_zero_or_an_offset_past_the_cap_answers_empty_without_a_request() {
+    let fake = Fake::default();
+    let (feed, _board) = feed_over(&fake);
+    let mut queries = Vec::new();
+    let mut zero = SymbolQuery::new("eur");
+    zero.limit = 0;
+    queries.push(zero);
+    for (offset, limit) in [(200, 10), (usize::MAX, usize::MAX), (usize::MAX, 5)] {
+        let mut q = SymbolQuery::new("eur");
+        (q.offset, q.limit) = (offset, limit);
+        queries.push(q);
+    }
+    for query in queries {
+        let (answer, reply) = ReplyReader::<Vec<Instrument>>::new();
+        feed.search(query, reply);
+        let mut found = None;
+        wait_for("the search answer", || {
+            found = answer.take();
+            found.is_some()
+        });
+        assert_eq!(
+            found.unwrap().expect("not an error"),
+            Vec::<Instrument>::new()
+        );
+    }
+    assert!(fake.gets.lock().unwrap().is_empty(), "no Gateway request");
+}
+
+#[test]
+fn a_sink_that_ends_while_the_watch_opens_leaves_the_status_untouched() {
+    let fake = Fake::default();
+    *fake.steps.lock().unwrap() = vec![quote_frame("1.1", "1.2", base_second_ns()), Step::Hang];
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    drop(reader);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    wait_for("the watch to be dropped", || {
+        fake.stream_dropped.load(Ordering::SeqCst)
+    });
+    let status = board.snapshot();
+    assert_eq!(status.state, FeedState::Connecting, "never went Live");
+    assert_eq!((status.quotes, status.dropped), (0, 0));
+}
+
+#[test]
+fn a_sink_that_ends_while_a_frame_is_pending_leaves_the_status_untouched() {
+    let fake = Fake::default();
+    let signal = Arc::new(tokio::sync::Notify::new());
+    *fake.steps.lock().unwrap() = vec![
+        Step::Wait(signal.clone()),
+        quote_frame("1.1", "1.2", base_second_ns()),
+        Step::Hang,
+    ];
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    collect(&reader, |u| u.status == Some(SinkStatus::Live));
+    wait_for("live", || board.snapshot().state == FeedState::Live);
+    drop(reader);
+    signal.notify_one();
+    wait_for("the watch to be dropped", || {
+        fake.stream_dropped.load(Ordering::SeqCst)
+    });
+    let status = board.snapshot();
+    assert_eq!(status.state, FeedState::Live);
+    assert_eq!((status.quotes, status.dropped), (0, 0));
 }

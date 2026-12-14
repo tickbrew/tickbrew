@@ -23,7 +23,7 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         Self {
-            url: "http://127.0.0.1:7878".into(),
+            url: "http://127.0.0.1:7600".into(),
             token: String::new(),
             backend: None,
             link: None,
@@ -72,6 +72,10 @@ impl App {
     fn open(&mut self, hit: &Hit) {
         let Some(backend) = &self.backend else { return };
         match &mut self.chart {
+            // Clicking the shown instrument again is a user-initiated re-watch; `set_symbol` would be a no-op.
+            Some(chart) if self.selected.as_deref() == Some(hit.path.as_str()) => {
+                chart.reload_feed()
+            }
             Some(chart) => chart.set_symbol(&hit.path),
             None => self.chart = Some(backend.chart(&hit.path)),
         }

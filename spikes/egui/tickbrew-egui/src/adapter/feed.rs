@@ -147,8 +147,16 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
                         Cmd::Search { query, reply } => {
                             let client = client.clone();
                             tokio::task::spawn_local(async move {
-                                let want =
-                                    (query.offset + query.limit).min(MAX_LIMIT as usize) as u32;
+                                // Nothing to ask for: no Gateway request.
+                                if query.limit == 0 || query.offset >= MAX_LIMIT as usize {
+                                    reply.send(Ok(Vec::new()));
+                                    return;
+                                }
+                                let want = query
+                                    .offset
+                                    .saturating_add(query.limit)
+                                    .min(MAX_LIMIT as usize)
+                                    as u32;
                                 let found = hits(&client, &query.text, query.offset, want).await;
                                 reply.send(found.map_err(FeedError::Other).map(|hits| {
                                     hits.into_iter()
@@ -223,7 +231,12 @@ async fn run_watch<T: Transport>(
     board.reset(FeedState::Connecting);
     sink.set_status(SinkStatus::Connecting);
     repaint();
-    let mut watch = match client.watch_quotes(&path).await {
+    let opened = client.watch_quotes(&path).await;
+    // The subscription ended while the watch opened: leave the status to its successor.
+    if !sink.is_active() {
+        return;
+    }
+    let mut watch = match opened {
         Ok(watch) => watch,
         Err(e) => return fail(describe(&e)),
     };
@@ -234,14 +247,21 @@ async fn run_watch<T: Transport>(
         if !sink.is_active() {
             return;
         }
-        match watch.next_as::<Quote>().await {
+        let next = watch.next_as::<Quote>().await;
+        if !sink.is_active() {
+            return;
+        }
+        match next {
             Ok(Some(quote)) => match quote_to_pushes(&quote, &path) {
                 Ok((tick, level1)) => {
                     sink.push_tick(tick);
                     sink.push_quote(level1);
                     board.update(|s| s.quotes += 1);
                 }
-                Err(_) => board.update(|s| s.dropped += 1),
+                Err(_) => {
+                    board.update(|s| s.dropped += 1);
+                    repaint();
+                }
             },
             Ok(None) => {
                 sink.set_status(SinkStatus::Disconnected);
