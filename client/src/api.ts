@@ -6,6 +6,15 @@ import { submitBody, type SubmitIntent } from './gesture.ts';
 
 export interface Config { serverUrl: string; token: string }
 
+/** `''` (same origin) or the value when it is an absolute http(s) URL; null when it is anything else. */
+export function validServerUrl(value: string): string | null {
+  if (value === '') return '';
+  try {
+    const u = new URL(value);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && u.host !== '' ? value : null;
+  } catch { return null; }
+}
+
 export function baseUrl(serverUrl: string): string {
   return serverUrl === '' ? window.location.origin : serverUrl.replace(/\/+$/, '');
 }

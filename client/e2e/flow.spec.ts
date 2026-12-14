@@ -351,3 +351,10 @@ test('renaming the selected account is followed: new name selected, watches re-o
   await expect(rows(page)).toHaveCount(1);
   expect((await submits(request)).submits[0]).toMatchObject({ account: NEW });
 });
+
+test('the page chrome is Vela dark (#151619) by default', async ({ page, request }) => {
+  await reset(request, 'manual');
+  await open(page);
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe('rgb(21, 22, 25)');
+});

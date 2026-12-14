@@ -456,3 +456,12 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   `tickbrew serve` on `127.0.0.1:7611`, `alice` (`dev-alice`) owns `SIM-001` and the cTrader account, `bob` owns
   nothing (grant/revoke test). Next features proposed: T8 raw ticks; tick recording and history; the L21 chart
   notes; the egui-charts evaluation the maintainer asked for.
+
+- L24 (2026-12-14): Maintainer browser test (zen-browser) of the cTrader session, verbatim: "Listo, ya funciona,
+  sigo probando y encuentro un funcionamiento normal, entiendo que TickBrew aún no tiene estilos, workspace, ni
+  muchos elementos que lo hagan un atrminal aún funcional para operar el instrumento". One finding during the test:
+  typing in «Server» instead of «Symbol» sent requests to `/eur/v1/ns/...`, got `404` and left the client offline
+  with "Cannot reach the server: search: HTTP 404"; fixed on `style/client-theme` (the field must be an absolute
+  `http(s)://` URL, else "Invalid server URL: <value>" and no request), together with the maintainer's request to
+  make the chrome black like Vela's dark theme and white for light. PRs #25-#28 merged (`main` `69a6032`). Session
+  closed.

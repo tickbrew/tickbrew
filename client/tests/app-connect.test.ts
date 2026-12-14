@@ -32,6 +32,7 @@ function setup() {
     getElementById: (id: string) => els.get(id),
     createElement: () => new El(),
     addEventListener: () => {},
+    documentElement: { dataset: {} },
   });
   vi.stubGlobal('location', { search: '', origin: 'http://h:1' });
   vi.stubGlobal('window', { location: { origin: 'http://h:1' } });
@@ -48,7 +49,7 @@ function setup() {
       });
     }));
   const chart: ChartPort = {
-    mount() {}, onContextMenuPrice() {}, setCandles() {}, updateQuote() {}, setOrderLines() {}, setFillMarkers() {},
+    mount() {}, onThemeChanged() {}, onContextMenuPrice() {}, setCandles() {}, updateQuote() {}, setOrderLines() {}, setFillMarkers() {},
   } as unknown as ChartPort;
   const app = new App(chart);
   app.start();

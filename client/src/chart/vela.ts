@@ -2,7 +2,7 @@
 
 import { Vela } from '@luxalgo/vela';
 import type { Candle } from '../candles.ts';
-import type { ChartPort, FillMarker, OrderLine } from './port.ts';
+import { themeMode, type ChartPort, type FillMarker, type OrderLine, type ThemeMode } from './port.ts';
 import { toChartNumber } from '../decimal.ts';
 
 const PROVIDER = 'tb';
@@ -20,6 +20,7 @@ export class VelaChartPort implements ChartPort {
   private subscribers = new Set<OnBar>();
   private ctxCb: ((p: number, x: number, y: number) => void) | null = null;
   private cursorPrice: number | null = null;
+  private themeCb: ((m: ThemeMode) => void) | null = null;
   private lineIds = new Map<string, string>(); // our id -> drawing id
   private markerIds = new Map<string, string[]>();
   private lastLines: readonly OrderLine[] = [];
@@ -38,6 +39,7 @@ export class VelaChartPort implements ChartPort {
       async getBars() { return feed.candles.map((c) => ({ ...c })); },
       subscribe(_t: string, _tf: string, onBar: OnBar) { feed.subscribers.add(onBar); return () => { feed.subscribers.delete(onBar); }; },
     } as never);
+    this.chart.on('theme:changed', (t: { background: string }) => this.themeCb?.(themeMode(t.background)));
     this.chart.renderer.onCrosshairMove((e: { price?: number | null; paneKind?: string | null }) => {
       this.cursorPrice = e.paneKind === 'price' && typeof e.price === 'number' ? e.price : null;
     });
@@ -59,6 +61,10 @@ export class VelaChartPort implements ChartPort {
 
   onContextMenuPrice(cb: (cursorPrice: number, clientX: number, clientY: number) => void): void {
     this.ctxCb = cb;
+  }
+
+  onThemeChanged(cb: (mode: ThemeMode) => void): void {
+    this.themeCb = cb;
   }
 
   private onContextMenu = (ev: MouseEvent): void => {
