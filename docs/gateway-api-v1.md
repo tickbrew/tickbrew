@@ -40,13 +40,14 @@ what the engine reported.
   `adapter:/sim/TickBrew/sim/<id>`, and its owner holds it from startup.
 - `settings` is optional per user. `stop_in_market` (`"reject"` or `"market"`) is the user's global choice for a stop
   or stop-limit submitted or modified with its trigger in the market; `settings.accounts.<id>.stop_in_market`
-  overrides it for one account, which must be a configured account. Unknown keys and values are a configuration
+  overrides it for one account, which must be a configured account (simulated or `ctrader`; the setting has no
+  effect on a cTrader account while its trading is off). Unknown keys and values are a configuration
   error. See § Stop moved or placed into the market.
 - An optional `ctrader` list adds a cTrader demo account; its entries and credentials rules are those of
   `docs/protocol-v1.md` § cTrader account. Its owner is given by an `accounts` entry with the same `id` that holds
   only `id` and `owner` (`{"id":"CT-1","owner":"alice"}`); a `ctrader` entry without one is a configuration error.
   The Gateway never reads the credentials file. The account's name comes from the venue when the engine announces
-  it; it is read-only in this slice (every `exec` comes back `rejected`), and `settings.accounts` cannot name it yet.
+  it; it is read-only in this slice (every `exec` comes back `rejected`).
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
@@ -145,9 +146,20 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
   only when the adapter reports them.
 
 ### `<account>/instruments/<kind>/<symbol>/quotes`
-- read → last quote `{"path":<instrument name>,"bid":"…","ask":"…","bid_size":"…","ask_size":"…","ts_event":…}`
-  (`404` `not_found` before the first quote).
-- watch → `{"type":"quote", ...}` per quote. Zero spread is valid.
+- read → last quote `{"path":<instrument name>,"bid":"…","ask":"…","bid_size":"…","ask_size":"…","ts_event":…,"ts_init":…}`
+  (`404` `not_found` before the first quote). `ts_event` is the venue's time and `ts_init` when TickBrew received
+  the tick, both integer nanoseconds. `bid_size` and `ask_size` appear only when the source provides sizes (the
+  simulated series does; cTrader spots carry none); a client shows "—" for an absent size. A quote from an engine
+  older than this field has no `ts_init`.
+- watch (raw, the default) → `{"type":"quote", ...}` for every tick, in order, starting with the last quote. Zero
+  spread is valid. A raw watcher that falls behind the stream is closed with WebSocket code `1013` and reason
+  `lagged`; it never receives a silently thinned stream, and it may watch again.
+- watch `?conflate_ms=N`, `N` an integer from 10 to 10000 given once (anything else: `400` `invalid`; on any path
+  other than `quotes`: `400` `invalid`) → at most one message per interval: the last tick of the interval with
+  `"conflated":k`, the number of ticks it stands for (an interval without ticks sends nothing; the initial last
+  quote carries `"conflated":1`). A conflated watcher is never closed for lagging: ticks it could not keep up with
+  are counted in `conflated`. The parameter is checked after authorization, so a caller without `read` gets `403`.
+  `read` with `conflate_ms` is `400` `invalid` ("conflate_ms applies to watch only").
 
 ### `<account>/orders`
 - read → `{"orders":[<order>...]}` in submission order.

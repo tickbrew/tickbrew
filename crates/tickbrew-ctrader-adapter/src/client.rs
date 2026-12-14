@@ -25,8 +25,8 @@ use nautilus_model::instruments::{Instrument, InstrumentAny};
 use nautilus_model::types::{Price, Quantity};
 use tickbrew_ctrader::convert::{ms_to_ns, price_from_e5};
 use tickbrew_ctrader::pb::ProtoOaSpotEvent;
-use tickbrew_ctrader::session::{ConnState, Session, SessionError, SessionEvent};
-use tokio::sync::{broadcast, mpsc};
+use tickbrew_ctrader::session::{ConnState, Session, SessionError, SpotFeed};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::instruments::{CatalogEntry, LoadedInstrument, SharedInstruments};
@@ -44,8 +44,6 @@ pub struct Stats {
     pub spots_without_timestamp: u64,
     /// Spots whose prices or timestamp could not be converted.
     pub spots_invalid: u64,
-    /// Session events lost because this client fell behind; the real tick loss is at least this.
-    pub events_lagged: u64,
     /// Spot subscriptions the venue definitively refused (they are no longer desired).
     pub subscriptions_refused: u64,
 }
@@ -55,7 +53,6 @@ struct Counters {
     quotes_published: AtomicU64,
     spots_without_timestamp: AtomicU64,
     spots_invalid: AtomicU64,
-    events_lagged: AtomicU64,
     subscriptions_refused: AtomicU64,
 }
 
@@ -65,7 +62,6 @@ impl Counters {
             quotes_published: self.quotes_published.load(Ordering::Relaxed),
             spots_without_timestamp: self.spots_without_timestamp.load(Ordering::Relaxed),
             spots_invalid: self.spots_invalid.load(Ordering::Relaxed),
-            events_lagged: self.events_lagged.load(Ordering::Relaxed),
             subscriptions_refused: self.subscriptions_refused.load(Ordering::Relaxed),
         }
     }
@@ -296,11 +292,13 @@ fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, c
     Some(QuoteTick::new(sub.instrument_id, bid, ask, size, size, UnixNanos::from(ts_event), ts_init))
 }
 
-async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<State>>, counters: Arc<Counters>, sender: EventSender<DataEvent>, cmd: mpsc::UnboundedSender<Cmd>) {
+/// Reads the session's spot feed (lossless and ordered) and turns every spot into at most one quote for
+/// NautilusTrader's data event sender (an unbounded channel: nothing is dropped there either).
+async fn pump(mut feed: mpsc::UnboundedReceiver<SpotFeed>, state: Arc<Mutex<State>>, counters: Arc<Counters>, sender: EventSender<DataEvent>, cmd: mpsc::UnboundedSender<Cmd>) {
     let clock = get_atomic_clock_realtime();
-    loop {
-        match events.recv().await {
-            Ok(SessionEvent::Spot(spot)) => {
+    while let Some(item) = feed.recv().await {
+        match item {
+            SpotFeed::Spot(spot) => {
                 let ts_init = clock.get_time_ns();
                 let quote = lock(&state).subs.get_mut(&spot.symbol_id).and_then(|sub| quote_from_spot(sub, &spot, ts_init, &counters));
                 if let Some(q) = quote {
@@ -311,25 +309,15 @@ async fn pump(mut events: broadcast::Receiver<SessionEvent>, state: Arc<Mutex<St
                     counters.quotes_published.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            // Quotes must never pair sides across a reconnect.
-            Ok(SessionEvent::Disconnected) => clear_sides(&state),
-            Ok(SessionEvent::Connected) => {
+            // Quotes must never pair sides across a reconnect. The feed is ordered, so every spot of the old
+            // connection has been handled by the time this marker arrives.
+            SpotFeed::Disconnected => clear_sides(&state),
+            SpotFeed::Connected => {
                 // Subscriptions requested while the socket was down were never sent.
                 if cmd.send(Cmd::Resync).is_err() {
                     return;
                 }
             }
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                counters.events_lagged.fetch_add(n, Ordering::Relaxed);
-                log::error!("the data client fell behind the session and lost {n} events; ticks are missing");
-                clear_sides(&state);
-                // The lost events may have held `Connected`: resend what is desired but not confirmed.
-                if cmd.send(Cmd::Resync).is_err() {
-                    return;
-                }
-            }
-            Err(broadcast::error::RecvError::Closed) => return,
         }
     }
 }
@@ -483,9 +471,9 @@ impl DataClient for CtraderDataClient {
         let (tx, rx) = mpsc::unbounded_channel();
         // Nothing cached before this connection may pair with a later spot.
         clear_sides(&self.state);
-        // Subscribe to session events before any spot subscription can be sent.
-        let events = self.config.session.subscribe_events();
-        self.tasks.push(tokio::spawn(pump(events, self.state.clone(), self.counters.clone(), self.sender.clone(), tx.clone())));
+        // Subscribe to the spot feed before any spot subscription can be sent.
+        let feed = self.config.session.subscribe_spot_feed();
+        self.tasks.push(tokio::spawn(pump(feed, self.state.clone(), self.counters.clone(), self.sender.clone(), tx.clone())));
         self.tasks.push(tokio::spawn(commands(self.config.session.clone(), rx, self.state.clone(), self.counters.clone())));
         self.cmd = Some(tx);
         self.active = true;
@@ -591,22 +579,18 @@ impl DataClientFactory for CtraderDataClientFactory {
 mod tests {
     use super::*;
 
-    /// A `Lagged` gap may have swallowed `SessionEvent::Connected`: the pump must ask for a resync,
-    /// or a subscription made while the socket was down is never sent.
+    /// A connection marker on the feed asks for a resync, or a subscription made while the socket was down is
+    /// never sent; nothing can swallow it (the feed is lossless).
     #[tokio::test]
-    async fn a_lagged_gap_triggers_a_resync() {
-        let (events_tx, events_rx) = broadcast::channel(2);
-        // Overflow the channel before the pump reads: the receiver's first answer is `Lagged`.
-        for _ in 0..5 {
-            events_tx.send(SessionEvent::Disconnected).unwrap();
-        }
+    async fn a_connected_marker_triggers_a_resync() {
+        let (feed_tx, feed_rx) = mpsc::unbounded_channel();
         let (data_tx, _data_rx) = mpsc::unbounded_channel::<DataEvent>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let counters = Arc::new(Counters::default());
-        let task = tokio::spawn(pump(events_rx, Arc::default(), counters.clone(), data_tx.into(), cmd_tx));
+        let task = tokio::spawn(pump(feed_rx, Arc::default(), Arc::default(), data_tx.into(), cmd_tx));
+        feed_tx.send(SpotFeed::Disconnected).unwrap();
+        feed_tx.send(SpotFeed::Connected).unwrap();
         let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv()).await.expect("no command in time").expect("command channel closed");
-        assert!(matches!(cmd, Cmd::Resync), "a lagged gap must trigger a resync");
-        assert_eq!(counters.snapshot().events_lagged, 3);
+        assert!(matches!(cmd, Cmd::Resync), "a connected marker must trigger a resync");
         task.abort();
     }
 }

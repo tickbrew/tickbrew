@@ -273,6 +273,25 @@ async fn n_spots_become_n_quotes_in_order() {
     assert_eq!(fx.client.stats().quotes_published, 200);
 }
 
+/// S2: a burst of spots far larger than any channel between the session and NautilusTrader reaches the sender
+/// of NautilusTrader without loss and in order.
+#[tokio::test]
+async fn a_burst_of_spots_larger_than_the_session_buffer_reaches_nautilus_trader_in_order_without_loss() {
+    const N: i64 = 5000;
+    let mut fx = fixture().await;
+    connect_and_subscribe(&mut fx).await;
+    for i in 0..N {
+        fx.server.push(spot(1, Some(110_000 + i as u64), Some(110_050 + i as u64), Some(1_700_000_000_000 + i)));
+    }
+    for i in 0..N {
+        let q = next_quote(&mut fx).await;
+        assert_eq!(q.ts_event.as_u64(), (1_700_000_000_000 + i as u64) * 1_000_000, "tick {i} out of order or missing");
+        assert_eq!(q.bid_price.to_string(), format!("{:.5}", 1.10000 + i as f64 / 100_000.0), "tick {i} bid");
+    }
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().quotes_published, N as u64);
+}
+
 #[tokio::test]
 async fn a_spot_without_a_server_timestamp_is_counted_and_not_published() {
     let mut fx = fixture().await;

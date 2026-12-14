@@ -984,3 +984,32 @@ fn a_credentials_file_inside_a_git_working_tree_stops_the_engine_with_status_2()
     assert!(!socket.exists());
     assert_eq!(venue.server.all_types().len(), 0);
 }
+
+// F6: a symlink inside a git working tree that points to a file outside is refused as well.
+#[test]
+fn a_credentials_symlink_inside_a_git_working_tree_stops_the_engine_with_status_2() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let real = write_config(&dir, "demo", 0o600);
+    let repo = tempfile::Builder::new()
+        .prefix("ctrader-e2e-repo-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let link = repo.path().join("link-out.toml");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (_scratch, engine) = engine_with(&engine_config(link.to_str().unwrap(), &venue.url()));
+    let socket = engine.socket.clone();
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("CT-1") && err.contains("git working tree"), "{err}");
+    for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+        assert!(!err.contains(secret), "{secret} leaked");
+    }
+    assert!(!socket.exists());
+    assert_eq!(venue.server.all_types().len(), 0);
+}

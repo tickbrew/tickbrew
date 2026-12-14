@@ -41,6 +41,7 @@ impl Market {
             bid_size,
             ask_size,
             ts_event,
+            ts_init,
         } = msg
         else {
             return;
@@ -57,10 +58,19 @@ impl Market {
             }
             for instrument in target.instruments.iter().filter(|i| i.symbol == *symbol) {
                 let key = target.instrument_key(&instrument.kind, &instrument.symbol);
-                let quote = json!({
-                    "path": key, "bid": bid, "ask": ask,
-                    "bid_size": bid_size, "ask_size": ask_size, "ts_event": ts_event,
-                });
+                // Sizes and `ts_init` appear only when the engine sent them; nothing is invented for a source
+                // (cTrader) that has no sizes or an engine that predates `ts_init`.
+                let mut quote = json!({"path": key, "bid": bid, "ask": ask});
+                if let Some(size) = bid_size {
+                    quote["bid_size"] = json!(size);
+                }
+                if let Some(size) = ask_size {
+                    quote["ask_size"] = json!(size);
+                }
+                quote["ts_event"] = json!(ts_event);
+                if let Some(ts_init) = ts_init {
+                    quote["ts_init"] = json!(ts_init);
+                }
                 last.insert(key.clone(), quote.clone());
                 // Published under the lock so a watch that subscribes and reads the last quote never misses one.
                 self.hub.publish(&topic(&key), with_type(&quote));
@@ -82,7 +92,11 @@ impl Market {
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.hub.subscribe(&topic(instrument_key));
         let initial = last.get(instrument_key).map(with_type).into_iter().collect();
-        WatchSource { initial, rx }
+        WatchSource {
+            initial,
+            rx,
+            conflate_ms: None,
+        }
     }
 }
 

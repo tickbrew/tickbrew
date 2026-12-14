@@ -1144,7 +1144,7 @@ fn config_defines_accounts_and_instruments_in_hello_and_quotes() {
                 bid_size,
                 ask_size,
                 ..
-            } if symbol == "EUR" => Some((ask.clone(), bid_size.clone(), ask_size.clone())),
+            } if symbol == "EUR" => Some((ask.clone(), bid_size.clone().unwrap(), ask_size.clone().unwrap())),
             _ => None,
         })
         .unwrap();
@@ -1159,6 +1159,44 @@ fn config_defines_accounts_and_instruments_in_hello_and_quotes() {
         error_codes(&msgs),
         vec![(Some(ID1.to_owned()), ErrorCode::UnknownSymbol)]
     );
+}
+
+/// S3/S4: a simulated quote carries its sizes and a `ts_init` equal to its own timestamp.
+#[test]
+fn a_simulated_quote_carries_its_sizes_and_a_ts_init_equal_to_its_ts_event() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        m.iter()
+            .filter(|x| matches!(x, EngineMessage::Quote { .. }))
+            .count()
+            >= 3
+    });
+    let quotes: Vec<_> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            EngineMessage::Quote {
+                account,
+                symbol,
+                bid_size,
+                ask_size,
+                ts_event,
+                ts_init,
+                ..
+            } => Some((account.clone(), symbol.clone(), bid_size.clone(), ask_size.clone(), *ts_event, *ts_init)),
+            _ => None,
+        })
+        .collect();
+    assert!(quotes.len() >= 3, "{msgs:?}");
+    for (account, symbol, bid_size, ask_size, ts_event, ts_init) in &quotes {
+        assert_eq!((account.as_deref(), symbol.as_str()), (None, "SYN"));
+        assert_eq!(bid_size.as_deref(), Some("10"));
+        assert_eq!(ask_size.as_deref(), Some("10"));
+        assert_eq!(*ts_init, Some(*ts_event), "the simulated series uses its own ts for both");
+    }
+    // The timestamps still increase strictly (ts_event behavior is unchanged).
+    assert!(quotes.windows(2).all(|w| w[0].4 < w[1].4));
 }
 
 #[test]
@@ -1277,8 +1315,8 @@ fn script_lines_may_set_the_quoted_size_and_default_to_top_size() {
             .unwrap()
     };
     let s = |v: &str| v.to_owned();
-    assert_eq!(top("EUR"), (s("1.0850"), s("1.0851"), s("3000"), s("3000")));
-    assert_eq!(top("AAA"), (s("50.00"), s("50.05"), s("20"), s("20")));
+    assert_eq!(top("EUR"), (s("1.0850"), s("1.0851"), Some(s("3000")), Some(s("3000"))));
+    assert_eq!(top("AAA"), (s("50.00"), s("50.05"), Some(s("20")), Some(s("20"))));
 }
 
 fn exit_status_of_engine_with(config: Option<&str>, extra: &[&str]) -> (Option<i32>, String, bool) {

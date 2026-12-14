@@ -506,7 +506,11 @@ impl Module for Adapter {
             .then_some(Requirement::Right(Right::Execute))
     }
 
-    async fn read(&self, caller: &Caller, sub: &str, _: &str) -> Result<Value, ApiError> {
+    async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError> {
+        // Authorization already ran; `conflate_ms` belongs to a watch, whatever its value.
+        if query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "conflate_ms") {
+            return Err(ApiError::invalid("conflate_ms applies to watch only"));
+        }
         let (name, below) = match Self::split(sub)? {
             Target::Level(segments) => return Ok(self.level(caller, &segments)),
             Target::Account(name, below) => (name, below),
@@ -556,17 +560,31 @@ impl Module for Adapter {
         }
     }
 
-    async fn watch(&self, _: &Caller, sub: &str) -> Result<WatchSource, ApiError> {
+    async fn watch(&self, caller: &Caller, sub: &str) -> Result<WatchSource, ApiError> {
+        self.watch_with_query(caller, sub, "").await
+    }
+
+    async fn watch_with_query(
+        &self,
+        _: &Caller,
+        sub: &str,
+        query: &str,
+    ) -> Result<WatchSource, ApiError> {
         let Target::Account(name, below) = Self::split(sub)? else {
             return Err(ApiError::not_found("not watchable"));
         };
         let account = self.account(&name)?;
+        let conflate_ms = conflate_ms(query)?;
+        if conflate_ms.is_some() && !matches!(below, Below::Quotes(..)) {
+            return Err(ApiError::invalid("conflate_ms applies to quotes only"));
+        }
         match below {
             Below::Positions => {
                 let (positions, rx) = self.positions.snapshot_and_subscribe(&account.key);
                 Ok(WatchSource {
                     initial: vec![json!({"type": "snapshot", "positions": positions})],
                     rx,
+                    conflate_ms: None,
                 })
             }
             Below::Orders => {
@@ -574,6 +592,7 @@ impl Module for Adapter {
                 Ok(WatchSource {
                     initial: vec![json!({"type": "snapshot", "orders": orders})],
                     rx,
+                    conflate_ms: None,
                 })
             }
             Below::Balance => {
@@ -581,13 +600,16 @@ impl Module for Adapter {
                 Ok(WatchSource {
                     initial: last.into_iter().collect(),
                     rx,
+                    conflate_ms: None,
                 })
             }
             Below::Quotes(kind, symbol) => {
                 account
                     .instrument(&kind, &symbol)
                     .ok_or_else(|| ApiError::not_found("unknown instrument"))?;
-                Ok(self.market.watch(&account.instrument_key(&kind, &symbol)))
+                let mut source = self.market.watch(&account.instrument_key(&kind, &symbol));
+                source.conflate_ms = conflate_ms;
+                Ok(source)
             }
             _ => Err(ApiError::not_found("not watchable")),
         }
@@ -613,6 +635,32 @@ impl Module for Adapter {
             _ => Err(ApiError::invalid("this op is not available on this path")),
         }
     }
+}
+
+/// Smallest and largest `conflate_ms`.
+const CONFLATE_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+
+/// The `conflate_ms` of a watch query: absent is a raw watch; present it is an integer within [`CONFLATE_MS`]
+/// (digits only: no sign, fraction or exponent) given once. Other parameters are not looked at.
+fn conflate_ms(query: &str) -> Result<Option<u64>, ApiError> {
+    let invalid = || ApiError::invalid("conflate_ms must be an integer from 10 to 10000");
+    let mut found = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key != "conflate_ms" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(invalid());
+        }
+        let ms = (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| value.parse::<u64>().ok())
+            .flatten()
+            .filter(|ms| CONFLATE_MS.contains(ms))
+            .ok_or_else(invalid)?;
+        found = Some(ms);
+    }
+    Ok(found)
 }
 
 impl Adapter {
