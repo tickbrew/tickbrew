@@ -10,8 +10,8 @@ publish.workspace = true
 tickbrew-client = { path = "../tickbrew-client" }
 tickbrew-proto = { path = "../../../crates/tickbrew-proto" }
 egui-charts = { workspace = true }
-# The egui version egui-charts 0.3.0-alpha.2 requires is 0.37; the lighter glow renderer, default fonts, X11 and Wayland.
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# The egui version egui-charts 0.3.0-alpha.2 requires is 0.37; the lighter glow renderer, default fonts, the system clipboard (paste needs it), X11 and Wayland.
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "clipboard", "x11", "wayland"] }
 egui = { version = "0.37.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = "1"
