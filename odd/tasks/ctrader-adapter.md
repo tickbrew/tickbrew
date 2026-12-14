@@ -161,7 +161,7 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
 | T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | moved to its own feature after the maintainer's browser tests (L18) | |
-| T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
+| T7 | S7 | orchestrator (run with authorization, browser session; docs by the orchestrator) | live run done (L22); maintainer browser test pending | `8123fea`, this commit |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
 crate, so they run one after the other, not in parallel. T5 (namespace v2 in Gateway, engine and CLI) has a surface disjoint
@@ -427,3 +427,20 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   `stop_in_market` is per user in the Gateway configuration file (`settings.stop_in_market`, per-account override),
   default `reject`, no UI yet. Candidate future work: order modify by dragging, stop entry, position line, settings
   UI.
+
+- L22 (2026-12-14): T7 live run, Monday 09:43 CST. The read-only probe (`ctrader-probe --account 49906084
+  --seconds 5`, no `--trade`) routed again: the two live accounts were listed as refused and never authenticated,
+  49906084 authenticated (Fusion Markets, `traderLogin` 10161651, `HEDGED`, balance 1000.00, `moneyDigits` 2),
+  EURUSD resolved (`digits` 5, `stepVolume` 1000), reconcile empty. Then `tickbrew serve` (`127.0.0.1:7611`, owner
+  `xel`, `SIM-001` + `CT-1`, web client built) and the CLI: the engine reconciled `CTRADER` (0 orders, 0 fills, 0
+  positions, 0.46 s) and subscribed `EURUSD.CTRADER`; `search:?kind=account` lists
+  `adapter:/cTrader/Fusion%20Markets/demo/10161651` (`oms` hedging, `currency` USD); `search:?kind=instrument&q=EURUSD`
+  finds `.../instruments/cfd/EURUSD` ("EURUSD — Euro vs US Dollar", tick 0.00001, size increment 1000, lot 100000,
+  attributes Forex); a 60 s watch of its `quotes` received 43 quotes in `ts_event` order, all with bid == ask (zero
+  spread on this demo, valid per S4) and sizes `0` (shown as "—" in T8); `balance` 1000.00 USD, `positions` and
+  `orders` empty. No `exec` was sent. The marker check found none of the credentials file's values in the Gateway
+  log, the engine log or the quote stream. Not checkable on this run, carried to the execution slice: the commission
+  sign (no deal in the lookback) and pending STOP_LIMIT orders (none on the account). Docs fix: `protocol-v1.md`
+  § cTrader account said no account in the token's list may be live; the guard (and S2) refuse only when the
+  configured account is not reported as demo, and never authenticate the others. The session stays running for the
+  maintainer's browser test.

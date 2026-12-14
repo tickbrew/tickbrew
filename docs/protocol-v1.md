@@ -91,7 +91,8 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
   file; its contents never appear in logs, errors, events or Gateway responses, and the path is the only part that
   reaches `engine-config.json`.
 - Demo only: before authenticating, the engine checks that the token's account list holds the configured account
-  and that no account in it is live; otherwise it exits without authenticating.
+  and that the venue reports it as demo (`isLive` false; an absent `isLive` counts as live); otherwise it exits
+  without authenticating any account. Other accounts in the list, live ones included, are never authenticated.
 - At startup the engine connects, resolves the account's OMS and currency, and lets NautilusTrader reconcile its
   balance, orders and positions (scoped to the configured symbols). The account is announced with `account_update`,
   never in `hello`, under `adapter:/cTrader/<brokerTitleShort>/<demo|live>/<traderLogin>` (`docs/namespace-v2.md`).
