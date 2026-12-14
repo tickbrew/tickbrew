@@ -166,8 +166,14 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct Order {
     pub command_id: String,
+    /// The canonical name of the order's account (`adapter:/...`); the key the book files orders under.
+    #[serde(rename = "path")]
     pub account: String,
     pub symbol: String,
+    /// The NautilusTrader kind of the order's instrument (`cfd`, `currency_pair`, ...): with the symbol it names
+    /// the instrument. Internal: the order record on the wire has no such field.
+    #[serde(skip)]
+    pub kind: String,
     pub side: String,
     pub order_type: String,
     pub quantity: String,
@@ -203,6 +209,8 @@ pub struct NewOrder {
     pub command_id: String,
     pub account: String,
     pub symbol: String,
+    /// The instrument's kind; see [`Order::kind`].
+    pub kind: String,
     pub side: String,
     pub order_type: String,
     pub quantity: String,
@@ -399,6 +407,7 @@ impl Inner {
             command_id: market_command_id.to_owned(),
             account: from.account.clone(),
             symbol: from.symbol.clone(),
+            kind: from.kind.clone(),
             side: from.side.clone(),
             order_type: "market".to_owned(),
             quantity: quantity.to_owned(),
@@ -487,6 +496,7 @@ impl OrderBook {
             command_id: new.command_id,
             account: new.account,
             symbol: new.symbol,
+            kind: new.kind,
             side: new.side,
             order_type: new.order_type,
             quantity: new.quantity,
@@ -953,6 +963,7 @@ mod tests {
             command_id: id.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
+            kind: "cfd".into(),
             side: "buy".into(),
             order_type: "limit".into(),
             quantity: "1".into(),

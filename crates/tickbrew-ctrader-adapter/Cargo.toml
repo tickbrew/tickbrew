@@ -1,0 +1,23 @@
+[package]
+name = "tickbrew-ctrader-adapter"
+description = "NautilusTrader clients for cTrader: the data client over the shared tickbrew-ctrader session"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tickbrew-ctrader = { path = "../tickbrew-ctrader" }
+tokio.workspace = true
+anyhow.workspace = true
+async-trait = "0.1"
+log = "0.4"
+prost = "0.14"
+rust_decimal = "1"
+nautilus-common = { version = "=0.69.0", features = ["live"] }
+nautilus-core = "=0.69.0"
+nautilus-model = "=0.69.0"
+
+[dev-dependencies]
+tickbrew-ctrader = { path = "../tickbrew-ctrader", features = ["test-util"] }
+tempfile = "3"

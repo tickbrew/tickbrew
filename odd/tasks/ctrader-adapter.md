@@ -76,6 +76,8 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
   - Trading is refused locally: `submit_order`, `modify_order` and `cancel_order` (and their batch forms) emit
     NautilusTrader rejection events with the reason "trading is disabled for cTrader accounts in this slice" and
     send nothing (S2).
+  - The session exposes the account it authenticated (`Session::account()`); the data and execution clients take
+    the account from it, and `ctid_trader_account_id` leaves the data client configuration (L10).
   - AC: scripted-server tests for a hedged account with one pending order and two open positions on the same
     symbol, a netted account, an empty account, money with `moneyDigits` 2 and 8, and the local refusal.
 - **S6 — Engine and Gateway integration.**
@@ -141,19 +143,22 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
     `subscribeToSpotTimestamp`).
   - `watch .../quotes?conflate_ms=N` (N 10-10000, else `400` `invalid`) delivers the last tick per interval with
     `"conflated":k`; raw is the default; a lagging raw watcher is closed `1013` `lagged`, never silently thinned.
+  - Sizes a source does not provide (cTrader spots carry none; NautilusTrader's `QuoteTick` gets `0`): the Gateway
+    omits `bid_size`/`ask_size` for that source and the client shows "—" (L10).
   - AC: a test that N quotes injected at the engine reach a raw watcher as N messages in order; a conflated watch
-    test (count and last value per interval); `conflate_ms` bounds; the lagged close; `ts_init` present.
+    test (count and last value per interval); `conflate_ms` bounds; the lagged close; `ts_init` present; a quote
+    from a sizeless source has no `bid_size`/`ask_size`.
 
 ## Tasks
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `87ec02d` |
-| T2 | S4, S10 | tickbrew-writer (agy quota spent) | in progress | |
-| T3 | S2, S5 | writer (agy, then tickbrew-writer); Risk: item 2 (no trading request on the wire) → verifier | open | |
+| T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
+| T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
+| T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | in progress (plus the T2 recheck races) | |
 | T4 | S6 | writer (agy, then tickbrew-writer); Risk: item 2 (credentials path in configuration) | open | |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
-| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | open (first agy attempt stashed, superseded) | |
+| T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | writer (agy, then tickbrew-writer) | open | |
 | T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
 | T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
@@ -246,7 +251,7 @@ events, historical limit blocking other requests, environment check; minors) —
 timestamp, the inverted rate test and the probe treating an absent `isLive` as demo (pre-existing). One correction
 batch sent to the T1 writer with all items and the verifier's probes as regression tests.
 
-**L8 (2026-12-11):** T1 correction batch `87ec02d` (13 items plus the probe's absent-`isLive` guard; RED observed
+**L8 (2026-12-11):** T1 correction batch `8a3287a` (13 items plus the probe's absent-`isLive` guard; RED observed
 for 2 items, the rest written with their tests in one pass). Orchestrator re-ran `cargo test -p tickbrew-ctrader -p
 tickbrew-ctrader-probe`: all suites green (session 27). Neon recheck limited to the blockers
 (`neon-t1-r2.md`): unknown request never written, read-only allow-list, demo check in `connect`, spot timestamp —
@@ -255,3 +260,81 @@ and history are handled: answered that no history is stored today (Gateway keeps
 candles from live ticks), NautilusTrader's `ParquetDataCatalog` is not wired yet, and tick recording and history
 are proposed as the next feature (whether the 0.69 Rust `LiveNode` records to the catalog natively is unverified).
 T2 launched on tickbrew-writer in parallel with T5 (disjoint surfaces).
+
+**L9 (2026-12-11):** T2 committed `264585d`: new crate `tickbrew-ctrader-adapter` (`CtraderDataClient`,
+factory, config with a shared `CatalogHandle`), 13 tests (RED 13/13 against a `todo!()` stub, then GREEN; mutation
+check on the clear-on-disconnect line). Orchestrator re-ran `cargo test -p tickbrew-ctrader -p
+tickbrew-ctrader-adapter -p tickbrew-ctrader-probe`: green. Decisions to review: quote sizes are zero (cTrader
+spots carry none; T8 decides display); `AssetClass` mapped from the venue name by substring (venue text kept as
+attribute); `ts_init` from NautilusTrader's atomic real-time clock; config carries `ctid_trader_account_id`
+(a `Session::account()` getter would remove it); `log` crate added. T5 committed `f44ded2` (about 3k lines, mostly
+test migration): full runner green (cli 41, e2e 43, namespace 10, engine 28 + protocol 66, gateway lib 48,
+hello_mismatch 2, proto 31) after one correction: configured sim owners are registered at Gateway startup, so a
+mismatched engine still answers `503 engine_unavailable` to the owner (v1 behavior); names known only at connect
+stay `403` until announced. RED for T5 was compile-level only; the CLI `normalize_path` differential against the
+base was not run. T5 open items for T4: relax `check_hello` for an account not in the Gateway configuration;
+records under an old name become unreachable after a rename; account search title is only the number. Wire
+report for the docs: `/home/xel/Dev/TickBrew/.handoff/ctrader-adapter/t5-report.md`. Next: Neon on T2 and T5,
+verifier on T5, docs rewrite from the wire report, then T3.
+
+**L10 (2026-12-11):** Maintainer choices on the T2 decisions (L9), verbatim: quote sizes "0 = sin dato, mostrar
+«—» (Recomendado)" (S10 updated; built in T8); asset class "Subcadena + texto original (Recomendado)" (kept);
+`ts_init` "Reloj atómico de NT (Recomendado)" (kept); account id "Getter Session::account() en T3 (Recomendado)"
+(S5 updated). PRs #17-#24 are merged; `65e2b49` is in `main`, so this feature's PR targets `main`. Neon run on a
+detached worktree under the scratch directory failed (`read_file` denied outside the agy workspace); review
+worktrees go under `/home/xel/Dev/TickBrew/`.
+
+**L11 (2026-12-11):** T5 review. Verifier (Sonnet, black-box HTTP/WebSocket probes against a real engine plus the
+T5 runner: proto 31, engine 28 + protocol 66, gateway 48 + hello_mismatch 2, tickbrew 1 + cli 41 + e2e 43 +
+namespace 10, all green): authorization, paths, search, submit and v1 behaviors PASS; nits: `normalize_path` drops
+the colon of `a:b/c`-style input, and a submit with both `instrument` and `symbol` is accepted; the engine's
+`account_update` replay has no engine-level test. Neon (`neon-t5.md`), each confirmed against the code: blocker —
+an account rename clears the old owner but leaves grants and watches, so a grantee gets `404` where others get
+`403` and would inherit a reused name; majors — `%+A` decodes (`u8::from_str_radix` accepts `+`),
+`normalize_path` trims `/` from a query and glues `scheme:x`, account-less simulated quotes would also land on a
+broker account trading the same symbol; minors — `exec` with a query breaks the follow-up path, modify resolves the
+instrument by symbol only, `announce` accepts empty or dot name parts and a canonical name already held by another
+wire id. Decision: on rename the owner and grants move to the new name and old-name watches close with `renamed`
+(`4410`); a grant on an unowned name gives no right. The verifier also found that the T5 file rename
+(`accounts.rs` → `adapter.rs`) had been committed in the T1 correction, so two commits did not build the gateway;
+maintainer: "Sí, reescribir la rama local (Recomendado)". Commits rebuilt with `commit-tree` (same messages and
+authors; final tree identical; `cargo check` of the gateway and adapter at the new T2 commit green): `87ec02d` →
+`8a3287a`, `c8cdbde` → `3e1bd65`, `bc20ccd` → `264585d`, `fe3f2f3` → `f44ded2`, `f742307` → `ac6349d`. agy 1.5.29
+asks a permission for `read_file`, which headless mode denies: the read-only wrappers now allow it for the
+repository root and their scratch directory only. `docs/gateway-api-v1.md` and `docs/protocol-v1.md` rewritten for
+namespace v2 from the wire report, checked against the code, including the batch's intended behaviors.
+
+**L12 (2026-12-11):** T2 review (Neon, `neon-t2.md`), confirmed against the code: blocker — subscriptions are lost
+(`ALREADY_SUBSCRIBED` and `Disconnected` errors delete the entry; `disconnect()` leaves spots subscribed on the
+shared session; the session does not record `ALREADY_SUBSCRIBED` for reconnect, pre-existing from T1); majors — a
+spot with neither side republishes the cached quote, a stale failed subscribe removes a newer one (ABA), a
+subscribe during a reconnect is dropped, `stop()` keeps stale sides; minors — partial mutation in
+`subscribe_quotes`, no `Drop`, duplicate account id, a rejected spot keeps stale sides. Decision: the data client's
+subscriptions are the desired state, re-sent after reconnect, removed only by unsubscribe, disconnect, stop, dispose
+or a definitive venue refusal. The `Session::account()` getter (S5) moves into this batch. Noted for T8 (S10 audit):
+the session's event channel is a `broadcast` of 1024; a longer burst loses ticks (counted, sides cleared). T2 and
+T5 correction batches run in parallel on tickbrew-writer (Writer trigger (a): disjoint surfaces).
+
+**L13 (2026-12-12):** T2 correction batch `1aca66c` (9 items; RED 10 of 23 data-client tests before the fixes,
+item 8 compile-level; data_client 24, session 27, probe green; orchestrator re-ran `data_client`: 24 passed).
+Desired-subscription model built as decided, plus a `stale` set for unsubscribes the venue did not receive and the
+counter `subscriptions_refused`. Open gap: a disconnect while the socket is down leaves the spots recorded in the
+shared session, which re-subscribes them (a leftover, never a loss); closing it needs a session API (T3/T4). T5
+correction batch `ea683cb` (9 items, RED per item or by mutation for items 4 and 9; account_update replay test is a
+unit test in `server.rs` because `tests/protocol.rs` cannot inject one; Gateway warnings via `eprintln!` as the
+crate has no logger): runner green (tickbrew bin 5, cli 42, e2e 43, namespace 14, engine 29 + protocol 66, gateway
+49 + hello_mismatch 2, proto 31); orchestrator re-ran `namespace`: 14 passed. CLI differential (base `a04d5ea`
+binary vs `ea683cb`, request lines captured by a local stub, 22 inputs): 6 differences, all intended by S8
+(`adapter:/...`, `users:/me` and `adapter:` canonical forms; queries now accepted); `a:b/c`, `x:y:z`,
+`http://evil/x`, `adapter:sim/...` and `adapter://x` match the base. agy reviewer may read the cargo registry
+sources (`c1cd0da`) after a recheck failed on a denied read there.
+
+**L14 (2026-12-12):** Neon rechecks limited to the batch findings. T2 (`neon-t2-r2.md`): blocker and 4 majors
+FIXED; 5 new findings introduced by the batch, all races in the data client: the detached release of `stop()`
+can unsubscribe a symbol re-subscribed right after `connect()`; a queued stale `Unsubscribe` can undo a resync
+confirmation; `take_subscriptions()` drops `stale` and queued unsubscribes; one refused symbol in a resync batch
+drops the valid ones; a `Lagged` gap that swallowed `Connected` never triggers a resync. T5 (`neon-t5-r2.md`): 7/7
+FIXED; 1 new minor: a rename that races a watch's upgrade or an already-dequeued event closes it with
+`grant_revoked`/`4403` instead of `renamed`/`4410` (no unauthorized frame). Per the correction bounds new findings
+earn no second batch: the T2 races go into T3 (same crate, next writer) and the close-reason race into T4 (where a
+cTrader account is announced and can be renamed). T2 and T5 closed.

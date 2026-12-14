@@ -20,6 +20,19 @@ use tickbrew_proto::{
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// A simulated account as `hello` announces it (`docs/namespace-v2.md`).
+fn sim_account(id: &str, oms: &str) -> AccountInfo {
+    AccountInfo {
+        account: id.into(),
+        adapter: "sim".into(),
+        broker: "TickBrew".into(),
+        environment: "sim".into(),
+        number: id.into(),
+        oms: oms.into(),
+        currency: "USD".into(),
+    }
+}
+
 const ID1: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
 const ID2: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02";
 const ID3: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03";
@@ -769,27 +782,24 @@ fn transport_rules_socket_mode_stale_file_busy_version_and_ping() {
     assert_eq!(
         accounts,
         &[
-            AccountInfo {
-                account: "SIM-001".into(),
-                oms: "netting".into(),
-                currency: "USD".into()
-            },
-            AccountInfo {
-                account: "SIM-002".into(),
-                oms: "netting".into(),
-                currency: "USD".into()
-            }
+            sim_account("SIM-001", "netting"),
+            sim_account("SIM-002", "netting")
         ]
     );
     assert_eq!(
         instruments,
         &[InstrumentInfo {
             symbol: "SYN".into(),
+            kind: "cfd".into(),
             tick_size: "0.25".into(),
             price_precision: 2,
             size_increment: "1".into(),
             size_precision: 0,
-            quote_currency: "USD".into()
+            quote_currency: "USD".into(),
+            lot_size: None,
+            description: None,
+            attributes: Default::default(),
+            accounts: vec!["SIM-001".into(), "SIM-002".into()],
         }]
     );
     assert_eq!(nautilus, "0.69.0");
@@ -1006,7 +1016,8 @@ const TWO_INSTRUMENTS: &str = r#"{
     {"id":"HEDGE-1","oms":"hedging","currency":"USD","starting_balance":"500000"},
     {"id":"DEFAULT-1","currency":"USD","starting_balance":"500000"}],
   "instruments":[
-    {"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD","start_price":"50.00","top_size":"20"},
+    {"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD","start_price":"50.00","top_size":"20",
+     "description":"Triple A","asset_class":"Equity","category":"Test"},
     {"symbol":"EUR","tick_size":"0.0001","size_increment":"1000","quote_currency":"USD","start_price":"1.0850","top_size":"100000"}]}"#;
 
 /// An engine started with `--config` (and optional scripts), all files in its scratch directory.
@@ -1077,37 +1088,47 @@ fn config_defines_accounts_and_instruments_in_hello_and_quotes() {
     else {
         panic!("hello first: {msgs:?}")
     };
-    let account = |id: &str, oms: &str| AccountInfo {
-        account: id.into(),
-        oms: oms.into(),
-        currency: "USD".into(),
-    };
     assert_eq!(
         accounts,
         &[
-            account("NET-1", "netting"),
-            account("HEDGE-1", "hedging"),
-            account("DEFAULT-1", "netting")
+            sim_account("NET-1", "netting"),
+            sim_account("HEDGE-1", "hedging"),
+            sim_account("DEFAULT-1", "netting")
         ]
     );
+    let every_account = vec!["NET-1".to_owned(), "HEDGE-1".into(), "DEFAULT-1".into()];
     assert_eq!(
         instruments,
         &[
             InstrumentInfo {
                 symbol: "AAA".into(),
+                kind: "cfd".into(),
                 tick_size: "0.05".into(),
                 price_precision: 2,
                 size_increment: "5".into(),
                 size_precision: 0,
-                quote_currency: "USD".into()
+                quote_currency: "USD".into(),
+                lot_size: None,
+                description: Some("Triple A".into()),
+                attributes: [
+                    ("asset_class".to_owned(), "Equity".to_owned()),
+                    ("category".to_owned(), "Test".to_owned())
+                ]
+                .into(),
+                accounts: every_account.clone(),
             },
             InstrumentInfo {
                 symbol: "EUR".into(),
+                kind: "cfd".into(),
                 tick_size: "0.0001".into(),
                 price_precision: 4,
                 size_increment: "1000".into(),
                 size_precision: 0,
-                quote_currency: "USD".into()
+                quote_currency: "USD".into(),
+                lot_size: None,
+                description: None,
+                attributes: Default::default(),
+                accounts: every_account,
             }
         ]
     );
@@ -4204,5 +4225,52 @@ fn a_converted_market_order_can_be_canceled_by_its_dot_m_id_and_a_stop_converts_
     assert_eq!(
         errors_for(&msgs, "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b06")[0].0,
         ErrorCode::InvalidState
+    );
+}
+
+/// `account_balance` is NautilusTrader's account state, translated: the starting balance of each account is
+/// reported once the node has it, and a client that connects later still receives the latest value of every
+/// account (the engine keeps what NautilusTrader reported, it computes nothing).
+#[test]
+fn account_balance_is_nautilus_account_state_and_is_replayed_to_a_later_connection() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(TWO_INSTRUMENTS, &[], &[]);
+    let balances = |msgs: &[EngineMessage]| -> Vec<(String, String, String)> {
+        let mut found: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                EngineMessage::AccountBalance {
+                    account,
+                    currency,
+                    balance,
+                    ..
+                } => Some((account.clone(), currency.clone(), balance.clone())),
+                _ => None,
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+    let expected = |id: &str| (id.to_owned(), "USD".to_owned(), "500000.00".to_owned());
+    let mut first = engine.client();
+    let msgs = first.read_until(Duration::from_secs(60), |m| balances(m).len() >= 3);
+    assert!(
+        matches!(msgs.first(), Some(EngineMessage::Hello { .. })),
+        "hello stays the first message"
+    );
+    assert_eq!(
+        balances(&msgs),
+        [expected("DEFAULT-1"), expected("HEDGE-1"), expected("NET-1")]
+    );
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut second = engine.client();
+    let msgs = second.read_until(Duration::from_secs(60), |m| balances(m).len() >= 3);
+    assert!(matches!(msgs.first(), Some(EngineMessage::Hello { .. })));
+    assert_eq!(
+        balances(&msgs),
+        [expected("DEFAULT-1"), expected("HEDGE-1"), expected("NET-1")],
+        "a later connection gets the last reported balance of every account"
     );
 }

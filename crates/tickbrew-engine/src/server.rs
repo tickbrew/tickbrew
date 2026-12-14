@@ -42,7 +42,40 @@ pub struct Shared {
     fault_fired: AtomicBool,
     exit: mpsc::UnboundedSender<i32>,
     client: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// The last account announcement and balance of every account, replayed to a connection that comes later.
+    /// Lock order: `client`, then `retained`.
+    retained: Mutex<Retained>,
     busy: AtomicBool,
+}
+
+/// What NautilusTrader and the adapters reported that a later connection must still learn: an account announced
+/// after `hello`, and the last balance of each account. Keyed by account id, in first-seen order.
+#[derive(Default)]
+struct Retained {
+    updates: Vec<(String, EngineMessage)>,
+    balances: Vec<(String, EngineMessage)>,
+}
+
+impl Retained {
+    fn keep(&mut self, msg: &EngineMessage) {
+        let (list, id) = match msg {
+            EngineMessage::AccountUpdate { account, .. } => {
+                (&mut self.updates, account.account.clone())
+            }
+            EngineMessage::AccountBalance { account, .. } => {
+                (&mut self.balances, account.clone())
+            }
+            _ => return,
+        };
+        match list.iter_mut().find(|(k, _)| *k == id) {
+            Some(entry) => entry.1 = msg.clone(),
+            None => list.push((id, msg.clone())),
+        }
+    }
+
+    fn replay(&self) -> impl Iterator<Item = &EngineMessage> {
+        self.updates.iter().chain(&self.balances).map(|(_, m)| m)
+    }
 }
 
 impl Shared {
@@ -72,13 +105,20 @@ impl Shared {
             fault_fired: AtomicBool::new(false),
             exit,
             client: Mutex::new(None),
+            retained: Mutex::default(),
             busy: AtomicBool::new(false),
         }))
     }
 
-    /// Forwards a node message (quote or order event) to the connected client, if any.
+    /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
+    /// balances are also kept for a connection that comes later.
     pub fn forward(&self, msg: &EngineMessage) {
-        if let Some(tx) = self.client.lock().unwrap().as_ref()
+        let client = self.client.lock().unwrap();
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep(msg);
+        if let Some(tx) = client.as_ref()
             && let Ok(line) = encode_engine(msg)
         {
             let _ = tx.send(line);
@@ -308,7 +348,17 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     if let Ok(line) = encode_engine(&hello(&shared.config)) {
         let _ = tx.send(line);
     }
-    *shared.client.lock().unwrap() = Some(tx.clone());
+    {
+        // Replay and registration happen under the lock `forward` takes, so no report is missed or doubled.
+        let mut client = shared.client.lock().unwrap();
+        let retained = shared.retained.lock().unwrap_or_else(|e| e.into_inner());
+        for msg in retained.replay() {
+            if let Ok(line) = encode_engine(msg) {
+                let _ = tx.send(line);
+            }
+        }
+        *client = Some(tx.clone());
+    }
 
     let send = |msg: &EngineMessage| {
         if let Ok(line) = encode_engine(msg) {
@@ -1205,6 +1255,64 @@ mod tests {
             );
         }
         assert!(shared.registry().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use tickbrew_proto::{AccountInfo, decode_engine};
+
+    fn update(number: &str) -> EngineMessage {
+        EngineMessage::AccountUpdate {
+            account: AccountInfo {
+                account: "CT-1".into(),
+                adapter: "cTrader".into(),
+                broker: "Fusion Markets".into(),
+                environment: "demo".into(),
+                number: number.into(),
+                oms: "hedging".into(),
+                currency: "USD".into(),
+            },
+            instruments: Vec::new(),
+        }
+    }
+
+    /// The messages a new connection receives before it sends anything: `n` lines.
+    async fn first_lines(shared: &Arc<Shared>, n: usize) -> Vec<EngineMessage> {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let shared = Arc::clone(shared);
+        let task = tokio::spawn(async move { handle_connection(theirs, &shared).await });
+        let mut reader = BufReader::new(ours);
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_line(&mut line),
+            )
+            .await
+            .expect("a line within 5 s")
+            .unwrap();
+            out.push(decode_engine(line.trim_end()).unwrap());
+        }
+        task.abort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_retained_account_update_is_sent_again_right_after_hello_on_a_new_connection() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        // Announced while nobody is connected, then updated: only the last announcement of the id is kept.
+        shared.forward(&update("1"));
+        shared.forward(&update("10161651"));
+        for _ in 0..2 {
+            let lines = first_lines(&shared, 2).await;
+            assert!(matches!(lines[0], EngineMessage::Hello { .. }), "hello comes first");
+            assert_eq!(lines[1], update("10161651"), "then the retained account_update");
+        }
     }
 }
 

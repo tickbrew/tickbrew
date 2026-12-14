@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AccountInfo, InstrumentInfo, StopInMarket};
 
+/// Name parts of the simulated accounts (`docs/namespace-v2.md`): adapter, broker, environment.
+pub const SIM_ADAPTER: &str = "sim";
+pub const SIM_BROKER: &str = "TickBrew";
+pub const SIM_ENVIRONMENT: &str = "sim";
+/// The NautilusTrader instrument kind of every simulated instrument (they are `Cfd`).
+pub const SIM_INSTRUMENT_KIND: &str = "cfd";
+
 /// Largest number of decimals accepted in a configured or submitted decimal.
 pub const MAX_SCALE: u8 = 9;
 /// Largest number of digits (integer and fraction together) of a decimal.
@@ -161,49 +168,48 @@ pub struct InstrumentConfig {
     pub quote_currency: String,
     pub start_price: String,
     pub top_size: String,
+    /// What the instrument is, shown by search (`docs/namespace-v2.md`); old files without it load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The broker-style classification, published as the attribute `asset_class`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<String>,
+    /// The broker-style category, published as the attribute `category`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
-impl InstrumentConfig {
-    /// Decimals of `tick_size` (valid after [`EngineConfig::validate`]).
-    pub fn price_precision(&self) -> u8 {
-        decimals(&self.tick_size).unwrap_or(0)
+/// The price and size grid of an instrument: what a submit or modify is checked against.
+struct Grid<'a> {
+    tick_size: &'a str,
+    size_increment: &'a str,
+    price_precision: u8,
+    size_precision: u8,
+}
+
+impl Grid<'_> {
+    fn price_ok(&self, price: &str) -> bool {
+        Dec::parse(price).is_some_and(|d| !d.is_zero()) && is_multiple_of(price, self.tick_size)
     }
 
-    /// Decimals of `size_increment` (valid after [`EngineConfig::validate`]).
-    pub fn size_precision(&self) -> u8 {
-        decimals(&self.size_increment).unwrap_or(0)
-    }
-
-    /// Whether `price` is a positive decimal on this instrument's tick grid.
-    pub fn price_ok(&self, price: &str) -> bool {
-        Dec::parse(price).is_some_and(|d| !d.is_zero()) && is_multiple_of(price, &self.tick_size)
-    }
-
-    /// Whether `quantity` is a positive multiple of this instrument's size increment.
-    pub fn quantity_ok(&self, quantity: &str) -> bool {
+    fn quantity_ok(&self, quantity: &str) -> bool {
         Dec::parse(quantity).is_some_and(|d| !d.is_zero())
-            && is_multiple_of(quantity, &self.size_increment)
+            && is_multiple_of(quantity, self.size_increment)
     }
 
-    /// `price` rewritten with exactly `price_precision` decimals (`"99.5"` and `"99.500"` become `"99.50"`);
-    /// `None` unless it is a positive price on the tick grid.
-    pub fn normalize_price(&self, price: &str) -> Option<String> {
+    fn normalize_price(&self, price: &str) -> Option<String> {
         self.price_ok(price)
-            .then(|| fixed(price, self.price_precision()))
+            .then(|| fixed(price, self.price_precision))
             .flatten()
     }
 
-    /// `quantity` rewritten with exactly `size_precision` decimals; `None` unless it is a valid quantity.
-    pub fn normalize_quantity(&self, quantity: &str) -> Option<String> {
+    fn normalize_quantity(&self, quantity: &str) -> Option<String> {
         self.quantity_ok(quantity)
-            .then(|| fixed(quantity, self.size_precision()))
+            .then(|| fixed(quantity, self.size_precision))
             .flatten()
     }
 
-    /// Checks the `price`, `trigger_price` and `quantity` of a submit against the field-presence table of
-    /// `order_type` and this instrument's grid (`docs/protocol-v1.md` section Value rules). The error text is the
-    /// reason a refusal carries.
-    pub fn check_order(
+    fn check_order(
         &self,
         order_type: crate::OrderType,
         quantity: &str,
@@ -230,10 +236,7 @@ impl InstrumentConfig {
         Ok(())
     }
 
-    /// Checks the fields of a modify against the order's type and this instrument's grid: at least one field,
-    /// `price` only where the type takes one, `trigger_price` likewise, and every value on the grid. A market
-    /// order cannot be modified at all.
-    pub fn check_modify(
+    fn check_modify(
         &self,
         order_type: crate::OrderType,
         quantity: Option<&str>,
@@ -278,16 +281,134 @@ impl InstrumentConfig {
         }
         Ok(())
     }
+}
 
-    /// The `hello` description of this instrument.
+impl InstrumentInfo {
+    fn grid(&self) -> Grid<'_> {
+        Grid {
+            tick_size: &self.tick_size,
+            size_increment: &self.size_increment,
+            price_precision: self.price_precision,
+            size_precision: self.size_precision,
+        }
+    }
+
+    /// Checks a submit against the field-presence table of `order_type` and this instrument's grid
+    /// (`docs/protocol-v1.md` § Value rules); the error text is the reason a refusal carries.
+    pub fn check_order(
+        &self,
+        order_type: crate::OrderType,
+        quantity: &str,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        self.grid()
+            .check_order(order_type, quantity, price, trigger_price)
+    }
+
+    /// Checks a modify against the order's type and this instrument's grid.
+    pub fn check_modify(
+        &self,
+        order_type: crate::OrderType,
+        quantity: Option<&str>,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        self.grid()
+            .check_modify(order_type, quantity, price, trigger_price)
+    }
+}
+
+impl InstrumentConfig {
+    fn grid(&self) -> Grid<'_> {
+        Grid {
+            tick_size: &self.tick_size,
+            size_increment: &self.size_increment,
+            price_precision: self.price_precision(),
+            size_precision: self.size_precision(),
+        }
+    }
+
+    /// Decimals of `tick_size` (valid after [`EngineConfig::validate`]).
+    pub fn price_precision(&self) -> u8 {
+        decimals(&self.tick_size).unwrap_or(0)
+    }
+
+    /// Decimals of `size_increment` (valid after [`EngineConfig::validate`]).
+    pub fn size_precision(&self) -> u8 {
+        decimals(&self.size_increment).unwrap_or(0)
+    }
+
+    /// Whether `price` is a positive decimal on this instrument's tick grid.
+    pub fn price_ok(&self, price: &str) -> bool {
+        self.grid().price_ok(price)
+    }
+
+    /// Whether `quantity` is a positive multiple of this instrument's size increment.
+    pub fn quantity_ok(&self, quantity: &str) -> bool {
+        self.grid().quantity_ok(quantity)
+    }
+
+    /// `price` rewritten with exactly `price_precision` decimals (`"99.5"` and `"99.500"` become `"99.50"`);
+    /// `None` unless it is a positive price on the tick grid.
+    pub fn normalize_price(&self, price: &str) -> Option<String> {
+        self.grid().normalize_price(price)
+    }
+
+    /// `quantity` rewritten with exactly `size_precision` decimals; `None` unless it is a valid quantity.
+    pub fn normalize_quantity(&self, quantity: &str) -> Option<String> {
+        self.grid().normalize_quantity(quantity)
+    }
+
+    /// Checks the `price`, `trigger_price` and `quantity` of a submit against the field-presence table of
+    /// `order_type` and this instrument's grid (`docs/protocol-v1.md` section Value rules). The error text is the
+    /// reason a refusal carries.
+    pub fn check_order(
+        &self,
+        order_type: crate::OrderType,
+        quantity: &str,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        self.grid()
+            .check_order(order_type, quantity, price, trigger_price)
+    }
+
+    /// Checks the fields of a modify against the order's type and this instrument's grid: at least one field,
+    /// `price` only where the type takes one, `trigger_price` likewise, and every value on the grid. A market
+    /// order cannot be modified at all.
+    pub fn check_modify(
+        &self,
+        order_type: crate::OrderType,
+        quantity: Option<&str>,
+        price: Option<&str>,
+        trigger_price: Option<&str>,
+    ) -> Result<(), String> {
+        self.grid()
+            .check_modify(order_type, quantity, price, trigger_price)
+    }
+
+    /// The `hello` description of this instrument. Simulated instruments are NautilusTrader CFDs; `accounts` is
+    /// filled in by [`EngineConfig::instrument_infos`].
     pub fn info(&self) -> InstrumentInfo {
+        let mut attributes = std::collections::BTreeMap::new();
+        for (key, value) in [("asset_class", &self.asset_class), ("category", &self.category)] {
+            if let Some(value) = value {
+                attributes.insert(key.to_owned(), value.clone());
+            }
+        }
         InstrumentInfo {
             symbol: self.symbol.clone(),
+            kind: SIM_INSTRUMENT_KIND.into(),
             tick_size: self.tick_size.clone(),
             price_precision: self.price_precision(),
             size_increment: self.size_increment.clone(),
             size_precision: self.size_precision(),
             quote_currency: self.quote_currency.clone(),
+            lot_size: None,
+            description: self.description.clone(),
+            attributes,
+            accounts: Vec::new(),
         }
     }
 }
@@ -374,6 +495,9 @@ impl EngineConfig {
                 quote_currency: "USD".into(),
                 start_price: "100.00".into(),
                 top_size: "10".into(),
+                description: None,
+                asset_class: None,
+                category: None,
             }],
         }
     }
@@ -450,6 +574,10 @@ impl EngineConfig {
             .iter()
             .map(|a| AccountInfo {
                 account: a.id.clone(),
+                adapter: SIM_ADAPTER.into(),
+                broker: SIM_BROKER.into(),
+                environment: SIM_ENVIRONMENT.into(),
+                number: a.id.clone(),
                 oms: a.oms.as_str().into(),
                 currency: a.currency.clone(),
             })
@@ -457,10 +585,15 @@ impl EngineConfig {
     }
 
     /// The `hello` descriptions of the configured instruments.
+    ///
+    /// Every simulated instrument is traded by every simulated account.
     pub fn instrument_infos(&self) -> Vec<InstrumentInfo> {
         self.instruments
             .iter()
-            .map(InstrumentConfig::info)
+            .map(|i| InstrumentInfo {
+                accounts: self.accounts.iter().map(|a| a.id.clone()).collect(),
+                ..i.info()
+            })
             .collect()
     }
 
@@ -550,6 +683,43 @@ mod tests {
         assert_eq!(i.normalize_quantity("1.0").as_deref(), Some("1"));
         assert_eq!(i.normalize_quantity("1.5"), None);
         assert!(!same_decimal("0.25", "0.5"));
+    }
+
+    #[test]
+    fn old_instrument_files_load_unchanged_and_optional_fields_become_attributes() {
+        let old = r#"{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
+                      "start_price":"100.00","top_size":"10"}"#;
+        let i: InstrumentConfig = serde_json::from_str(old).unwrap();
+        assert_eq!((&i.description, &i.asset_class, &i.category), (&None, &None, &None));
+        let back: serde_json::Value = serde_json::to_value(&i).unwrap();
+        assert!(back.get("description").is_none(), "absent fields are not written back");
+        let info = i.info();
+        assert_eq!(info.kind, "cfd");
+        assert!(info.description.is_none() && info.attributes.is_empty());
+        let rich: InstrumentConfig = serde_json::from_str(
+            r#"{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
+                "start_price":"100.00","top_size":"10","description":"Synthetic index",
+                "asset_class":"Index","category":"Synthetic"}"#,
+        )
+        .unwrap();
+        let info = rich.info();
+        assert_eq!(info.description.as_deref(), Some("Synthetic index"));
+        assert_eq!(
+            info.attributes,
+            [("asset_class".to_owned(), "Index".to_owned()), ("category".to_owned(), "Synthetic".to_owned())].into()
+        );
+    }
+
+    #[test]
+    fn simulated_accounts_are_announced_with_their_name_parts() {
+        let dev = EngineConfig::dev();
+        let accounts = dev.account_infos();
+        assert_eq!(
+            (&*accounts[0].adapter, &*accounts[0].broker, &*accounts[0].environment, &*accounts[0].number),
+            ("sim", "TickBrew", "sim", "SIM-001")
+        );
+        let instruments = dev.instrument_infos();
+        assert_eq!(instruments[0].accounts, ["SIM-001", "SIM-002"]);
     }
 
     #[test]

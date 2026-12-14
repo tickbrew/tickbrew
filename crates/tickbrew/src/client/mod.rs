@@ -40,14 +40,20 @@ exit codes:
   3 refused by the Gateway (401, 403, 404, 400, 409; error JSON on stderr)
   4 engine_unavailable, or the Gateway could not be reached (nothing was forwarded)";
 
-/// The namespace paths `read` and `watch` take (`docs/gateway-api-v1.md` § Namespace).
-const RESOURCES: &str = "paths:
-  accounts                         the accounts you can read (read only)
-  accounts/<id>                    one account (read only)
-  accounts/<id>/orders             orders (watch: snapshot, then order_update)
-  accounts/<id>/orders/<order command_id>   one order (read only)
-  accounts/<id>/positions          positions, open and closed (watch: snapshot, then position_update)
-  market/<symbol>/quotes           the last quote (watch: every quote)";
+/// The namespace paths `read` and `watch` take (`docs/namespace-v2.md`); `<account>` stands for
+/// `<adapter>/<broker>/<environment>/<number>`, each segment percent-encoded (`Fusion%20Markets`).
+const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/...`):
+  adapter:/                                     the adapters you can read (read only), each level lists its children
+  adapter:/<account>                            one account (read only)
+  adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
+  adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
+  adapter:/<account>/orders/<order command_id>  one order (read only)
+  adapter:/<account>/positions                  positions, open and closed (watch: snapshot, then position_update)
+  adapter:/<account>/instruments                the instruments the account trades (read only)
+  adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
+  adapter:/<account>/instruments/<kind>/<symbol>/quotes  the last quote (watch: every quote)
+  search:?q=<text>&kind=account|instrument&limit=<n>      search accounts and instruments you can read
+  users:/me                                     who you are";
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order or command is unknown)
@@ -57,7 +63,8 @@ pub fn help(command: &str) -> String {
     match command {
         "read" => format!(
             "usage: tickbrew read [options] <path>\n\nPrint the JSON snapshot of a namespace path as one line.\n\
-             <path> may start with or without a leading /.\n\n{RESOURCES}\n\n{COMMON_OPTIONS}"
+             <path> is the canonical name (adapter:/..., search:?..., users:/me) or its HTTP path form; the HTTP form may\n\
+             start with or without a leading /. Percent-encode segments (Fusion%20Markets, BTC%2FUSD).\n\n{RESOURCES}\n\n{COMMON_OPTIONS}"
         ),
         "watch" => format!(
             "usage: tickbrew watch [options] <path>\n\nStream a namespace path: one JSON line per message, flushed per line.\n\
@@ -69,7 +76,7 @@ pub fn help(command: &str) -> String {
              when the argument is - or absent. A submit, cancel or modify without command_id gets a fresh UUID v4.\n\
              A submit is followed until the order leaves forwarded/received; a cancel or modify, until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
-             accounts/<id>/orders/<order command_id>).\n\n\
+             adapter:/<account>/orders/<order command_id>).\n\n\
              A stop or stop_limit submit or modify takes an optional \"stop_in_market\": \"reject\" or \"market\", for\n\
              a trigger that is already in the market (default: your settings, then reject). With \"market\" the\n\
              order becomes a market order at <order command_id>.m: the command follows it and prints\n\
@@ -259,18 +266,49 @@ fn parse_server(url: &str) -> Result<String, String> {
     Ok(server)
 }
 
+/// The HTTP path form of a namespace path (`docs/namespace-v2.md` § Syntax). Both spellings are accepted:
+/// the canonical `<scheme>:/<segment>/...` (`adapter:/sim/TickBrew/sim/SIM-001`, `search:?q=eur`, `users:/me`) and
+/// the HTTP form (`adapter/sim/TickBrew/sim/SIM-001`), with or without a leading `/`. Segments stay
+/// percent-encoded as given; a query (`?...`) follows the path.
 fn normalize_path(path: &str) -> Result<String, String> {
-    let path = path.trim_start_matches('/');
+    let path = match canonical_form(path) {
+        Some(http) => http,
+        None => path.trim_start_matches('/').to_owned(),
+    };
     if path.is_empty() {
         return Err("the path is empty".into());
     }
-    if path.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#')) {
+    let (segments, query) = match path.split_once('?') {
+        Some((segments, query)) => (segments, Some(query)),
+        None => (path.as_str(), None),
+    };
+    let bad = |c: char| c.is_whitespace() || c.is_control() || c == '#';
+    if segments.contains(bad) || query.is_some_and(|q| q.contains(bad)) || segments.is_empty() {
         return Err(format!("invalid path {path:?}"));
     }
     if format!("/v1/ns/{path}").parse::<hyper::Uri>().is_err() {
         return Err(format!("invalid path {path:?}"));
     }
-    Ok(path.to_owned())
+    Ok(path)
+}
+
+/// The HTTP form of a canonical name: `<scheme>:/<rest>` becomes `<scheme>/<rest>`, `<scheme>:?<query>` becomes
+/// `<scheme>?<query>`, and `<scheme>:` or `<scheme>:/` becomes `<scheme>`; `<scheme>` is lower-case letters only.
+/// Nothing else is rewritten and nothing is ever trimmed (a query keeps its trailing `/`): any other text with a
+/// colon (`a:b/c`, `x:y:z`, `http://evil/x`, `adapter:sim/...`) is `None` and goes on as given.
+fn canonical_form(path: &str) -> Option<String> {
+    let (scheme, rest) = path.split_once(':')?;
+    if scheme.is_empty() || !scheme.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    match rest {
+        "" | "/" => Some(scheme.to_owned()),
+        _ if rest.starts_with('?') => Some(format!("{scheme}{rest}")),
+        _ => match rest.strip_prefix('/') {
+            Some(tail) if !tail.starts_with('/') => Some(format!("{scheme}/{tail}")),
+            _ => None,
+        },
+    }
 }
 
 /// RFC 7230 `tchar`: the only characters a token may use, so that it is valid in a header value and a subprotocol.
@@ -338,6 +376,9 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
         None => return Err("missing <path>".into()),
         Some(p) => normalize_path(p)?,
     };
+    if command == "exec" && path.contains('?') {
+        return Err("exec takes no query (?...) in its path; put the parameters in the JSON body".into());
+    }
     if parsed.positional.len() > max {
         return Err(format!("unexpected argument {:?}", parsed.positional[max]));
     }
@@ -431,4 +472,56 @@ pub fn refusal(status: u16, body: &[u8]) -> Option<i32> {
     };
     err_line(body, status);
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_path;
+
+    #[test]
+    fn a_lowercase_scheme_followed_by_slash_query_or_nothing_is_rewritten_to_the_http_form() {
+        for (given, want) in [
+            ("adapter:/sim/TickBrew/sim/SIM-001/orders", "adapter/sim/TickBrew/sim/SIM-001/orders"),
+            ("adapter:/cTrader/Fusion%20Markets/", "adapter/cTrader/Fusion%20Markets/"),
+            ("users:/me", "users/me"),
+            ("search:?q=eur&kind=instrument", "search?q=eur&kind=instrument"),
+            ("adapter:", "adapter"),
+            ("adapter:/", "adapter"),
+            // The HTTP form, with or without a leading slash, is what it was.
+            ("adapter/sim", "adapter/sim"),
+            ("/adapter/sim", "adapter/sim"),
+            ("search?q=eur", "search?q=eur"),
+        ] {
+            assert_eq!(normalize_path(given).as_deref(), Ok(want), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_query_is_never_trimmed() {
+        assert_eq!(normalize_path("search:?q=BTC/").as_deref(), Ok("search?q=BTC/"));
+        assert_eq!(normalize_path("search:?q=a/&kind=instrument/").as_deref(), Ok("search?q=a/&kind=instrument/"));
+        assert_eq!(normalize_path("search?q=BTC/").as_deref(), Ok("search?q=BTC/"));
+    }
+
+    #[test]
+    fn any_other_text_with_a_colon_is_passed_through_as_the_base_commit_did() {
+        for given in [
+            "a:b/c",
+            "x:y:z",
+            "http://evil/x",
+            "adapter:sim/TickBrew/sim/SIM-001",
+            "Adapter:/sim",
+            "adapter://x",
+        ] {
+            assert_eq!(normalize_path(given).as_deref(), Ok(given), "{given}");
+        }
+        assert_eq!(normalize_path("/a:b/c").as_deref(), Ok("a:b/c"), "a leading slash was always trimmed");
+    }
+
+    #[test]
+    fn empty_and_malformed_paths_stay_usage_errors() {
+        for bad in ["", "/", "//", "adapter/a b", "adapter/x#y", "search:?q=a b"] {
+            assert!(normalize_path(bad).is_err(), "{bad:?}");
+        }
+    }
 }

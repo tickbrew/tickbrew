@@ -32,7 +32,7 @@ use nautilus_model::{
         AccountType, AssetClass, BookType, OmsType, OrderSide, OrderStatus, PositionSide,
         TimeInForce, TriggerType,
     },
-    events::{OrderEventAny, PositionEvent},
+    events::{AccountState, OrderEventAny, PositionEvent},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
     },
@@ -1005,6 +1005,28 @@ fn position_message(
     }))
 }
 
+/// The wire message of a NautilusTrader account state: the account's total in its base currency (the first
+/// balance when the account has none). `None` when the state carries no balance. Nothing is computed.
+fn balance_message(
+    state: &AccountState,
+    accounts: &[AccountDef],
+) -> Result<Option<EngineMessage>, String> {
+    let account = accounts
+        .iter()
+        .find(|a| a.nautilus_account() == state.account_id.to_string())
+        .ok_or_else(|| format!("an account state of unknown account {}", state.account_id))?;
+    let balance = state
+        .base_currency
+        .and_then(|base| state.balances.iter().find(|b| b.currency == base))
+        .or_else(|| state.balances.first());
+    Ok(balance.map(|b| EngineMessage::AccountBalance {
+        account: account.name.clone(),
+        currency: b.currency.code.to_string(),
+        balance: fixed(b.total.as_decimal(), b.currency.precision),
+        ts_event: state.ts_event.as_u64(),
+    }))
+}
+
 /// Handle to the node thread.
 pub struct NodeThread {
     pub commands: mpsc::UnboundedSender<NodeCommand>,
@@ -1255,6 +1277,28 @@ async fn run_node(
         );
     }
 
+    {
+        let out = out.clone();
+        let fatal = fatal.clone();
+        let accounts = accounts.clone();
+        msgbus::subscribe_account_state(
+            "events.account.*".into(),
+            TypedHandler::from_with_id("tickbrew-account-state", move |state: &AccountState| {
+                if fatal.raised() {
+                    return;
+                }
+                match balance_message(state, &accounts) {
+                    Ok(Some(msg)) => {
+                        let _ = out.send(msg);
+                    }
+                    Ok(None) => {}
+                    Err(e) => fatal.raise(e),
+                }
+            }),
+            None,
+        );
+    }
+
     let cache = node.kernel().cache();
     let driver_task = tokio::task::spawn_local(driver(
         config,
@@ -1342,6 +1386,8 @@ async fn driver(
                 sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
             let _ = out.send(EngineMessage::Quote {
+                // The simulated series is shared by every account that trades the symbol.
+                account: None,
                 symbol: symbol.clone(),
                 bid,
                 ask,

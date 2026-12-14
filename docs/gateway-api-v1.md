@@ -1,6 +1,7 @@
 # Gateway API v1
 
-Status: contract for feature `gateway-v1` (replaces v0). Owner: architect.
+Status: contract for feature `gateway-v1` (replaces v0); its namespace is v2 since feature `ctrader-adapter`
+(`docs/namespace-v2.md`). Owner: architect.
 
 The Gateway is the only boundary clients reach. It authenticates the caller, authorizes the operation centrally,
 and dispatches to a module by path prefix. Modules never see an unauthorized request. NautilusTrader (through the
@@ -34,7 +35,9 @@ what the engine reported.
 ```
 
 - `users`, account `id` and `owner` are validated as in v0 (non-empty, unique names, ids and tokens; known owners).
-  Account and instrument fields follow `docs/protocol-v1.md` § Engine configuration.
+  Account and instrument fields follow `docs/protocol-v1.md` § Engine configuration (instruments may add
+  `description`, `asset_class` and `category`). A configured account is simulated: its canonical name is
+  `adapter:/sim/TickBrew/sim/<id>`, and its owner holds it from startup.
 - `settings` is optional per user. `stop_in_market` (`"reject"` or `"market"`) is the user's global choice for a stop
   or stop-limit submitted or modified with its trigger in the market; `settings.accounts.<id>.stop_in_market`
   overrides it for one account, which must be a configured account. Unknown keys and values are a configuration
@@ -59,24 +62,39 @@ what the engine reported.
 ## Authorization
 
 - Rights: `read` (allows `read` and `watch`) and `execute` (allows `exec`). Grants apply to a path and its children.
-- The owner of an account holds both rights on `/accounts/<id>` and is the only one who can grant or revoke there.
-  Grantees cannot re-grant. In v1 only `read` can be granted on accounts (`execute` grants are refused with `400`
-  `grant_not_supported`).
-- `/market/**` is readable by every authenticated user.
+- The owner of an account holds both rights on the account's canonical name
+  (`adapter:/<adapter>/<broker>/<environment>/<account>`) and everything below it, and is the only one who can grant
+  or revoke there. Grantees cannot re-grant. Only `read` can be granted on accounts (`execute` grants are refused
+  with `400` `grant_not_supported`).
+- An account gets its owner when the engine announces it (`hello` or `account_update`); the owner comes from the
+  Gateway configuration, keyed by the account's wire id. An announced account without a configured owner is not
+  published.
+- There is no public market data: an instrument and its quotes are readable by whoever can read its account.
+- The listing levels above an account (`adapter:/`, `adapter:/<adapter>`, `adapter:/<adapter>/<broker>`,
+  `adapter:/<adapter>/<broker>/<environment>`), `search:` and `users:/me` are readable by every authenticated user;
+  listings and search show only what the caller can read.
 - Denial: `403` `forbidden`. Authorization runs before dispatch: a denied `exec` never reaches the engine.
-- For an `exec` under `/accounts/<id>`, the `execute` right is checked before the body is parsed or validated: a
+- For an `exec` at an account or below, the `execute` right is checked before the body is parsed or validated: a
   caller without it gets `403` `forbidden` regardless of the body; only callers holding the right see `400`
   `invalid`.
-- Account ids cannot be enumerated: authorization decides on the path without looking the account up, so a caller
-  without rights gets the same `403` `forbidden` for an unknown id as for another user's id (the message differs
-  only by the path it echoes). Nobody owns an unknown id, so it is `403` for every user. Existence is checked only
-  after authorization passed.
+- Account names cannot be enumerated: authorization decides on the path without looking the account up, so a caller
+  without rights gets the same `403` `forbidden` for an unknown account as for another user's account (the message
+  differs only by the path it echoes). Nobody owns an unknown name, so it is `403` for every user, and a grant gives
+  no right on a name that has no owner. Existence is checked only after authorization passed.
 - Revoking a grant closes that grantee's open watches on the path with a final message
   `{"type":"closed","reason":"grant_revoked"}` and WebSocket close code `4403`, within 1 s.
+- When an `account_update` changes an account's name, the owner and every grant move to the new name, and every
+  open watch under the old name is closed with `{"type":"closed","reason":"renamed","path":"<new account name>"}`
+  and WebSocket close code `4410`. Records filed under the old name are not carried over.
 
 ## Operations
 
-`<path>` is a namespace path without the leading slash in the URL: `GET /v1/ns/accounts/SIM-001/orders`.
+`<path>` is the HTTP form of a canonical name (`docs/namespace-v2.md` § Syntax): `<scheme>:/<segments>` becomes
+`/v1/ns/<scheme>/<segments>`, for example `GET /v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders`. Segments are
+percent-encoded (RFC 3986); the Gateway decodes each one and re-encodes it canonically, so `Fusion%20Markets` and
+`Fusion Markets` name the same object while `BTC%2FUSD` stays one segment. An empty segment or a malformed escape is
+`400` `invalid`; a `.` or `..` segment is `404` `not_found`. Only `adapter:/` tolerates a trailing slash. Query
+parameters follow the path.
 
 | Operation | HTTP | Right |
 | --- | --- | --- |
@@ -84,7 +102,7 @@ what the engine reported.
 | watch | `GET /v1/ns/<path>` with WebSocket upgrade → one JSON message per text frame | read |
 | exec | `POST /v1/ns/<path>` with JSON body `{"op": ...}` | execute (owner-only ops say so) |
 
-Also `GET /v1/whoami` → `{"user":"alice"}`.
+Also `GET /v1/whoami` → `{"user":"alice"}` (the same as reading `users:/me`).
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
 `not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `engine_unavailable` (503: not
@@ -92,33 +110,58 @@ forwarded, known not to have reached the engine).
 
 ## Namespace
 
-### `/accounts`
-- read → `{"accounts":[{"account":"SIM-001","owner":"alice","rights":["read","execute"]}]}` — only accounts the
-  caller can read.
+The names, levels and search are specified in `docs/namespace-v2.md`; this section gives the bodies. Modules:
+`adapter` (`adapter:`), `search` (`search:`), `users` (`users:`). The v1 paths `/accounts/...` and `/market/...` are
+gone (`404`), without aliases. Every record carries `path`, the canonical name of its object or of its account.
 
-### `/accounts/<id>`
-- read → `{"account":"SIM-001","owner":"alice","oms":"netting","currency":"USD","grants":[{"user":"bob","rights":["read"]}]}`
-  (`grants` only for the owner).
-- exec `{"op":"grant","user":"bob","rights":["read"]}` → `200` (owner only).
-- exec `{"op":"revoke","user":"bob"}` → `200` (owner only).
+### Listing levels
+- read `adapter:/`, `adapter:/sim`, `adapter:/sim/TickBrew`, `adapter:/sim/TickBrew/sim` →
+  `{"path":"adapter:/sim","children":[{"name":"TickBrew","path":"adapter:/sim/TickBrew"}]}`, children sorted by name
+  and limited to those leading to an account the caller can read. An unknown level lists `[]`. `exec` is `404`.
 
-### `/accounts/<id>/orders`
+### Account `adapter:/<adapter>/<broker>/<environment>/<account>`
+- read → `{"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim",
+  "account":"SIM-001","owner":"alice","oms":"netting","currency":"USD","grants":[{"user":"bob","rights":["read"]}]}`
+  (`account` is the number the broker shows; `grants` only for the owner).
+- exec `{"op":"grant","user":"bob","rights":["read"]}` → `200 {"path":...,"grants":[...]}` (owner only).
+- exec `{"op":"revoke","user":"bob"}` → `200 {"path":...,"grants":[...]}` (owner only).
+
+### `<account>/balance`
+- read → `{"path":<account name>,"currency":"USD","balance":"1000000.00","ts_event":…}` from NautilusTrader's
+  account state; `404` `not_found` until the engine reported one.
+- watch → the last balance first (when known), then `{"type":"balance", ...}` on every change.
+
+### `<account>/instruments`
+- read → `{"instruments":[<entry>...]}` in the order the engine announced them.
+- `<account>/instruments/<kind>/<symbol>`: read → `<entry>`.
+- `<entry>`: `{"path":"adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN","symbol":"SYN","kind":"cfd",
+  "description":"…","quote_currency":"USD","price_precision":2,"tick_size":"0.25","size_increment":"1",
+  "lot_size":"…","attributes":{"asset_class":"…","category":"…"}}`. `description`, `lot_size` and `attributes` appear
+  only when the adapter reports them.
+
+### `<account>/instruments/<kind>/<symbol>/quotes`
+- read → last quote `{"path":<instrument name>,"bid":"…","ask":"…","bid_size":"…","ask_size":"…","ts_event":…}`
+  (`404` `not_found` before the first quote).
+- watch → `{"type":"quote", ...}` per quote. Zero spread is valid.
+
+### `<account>/orders`
 - read → `{"orders":[<order>...]}` in submission order.
 - watch → first `{"type":"snapshot","orders":[...]}`, then `{"type":"order_update","order":<order>}` on every
   change of an order or of one of its commands.
-- exec `{"op":"submit","command_id":"<uuid>","symbol":"SYN","side":"buy","order_type":"stop_limit","quantity":"10",
-  "price":"101.00","trigger_price":"100.75","stop_in_market":"market"}` → `202 {"order":<order>}`. `stop_in_market`
-  is optional (§ Stop moved or placed into the market). Field rules per `order_type` are those of
-  `docs/protocol-v1.md` § Value rules, checked against the configured instrument (`400` `invalid`; an unconfigured
-  symbol is `400` `invalid`).
+- exec `{"op":"submit","command_id":"<uuid>","instrument":"cfd/SYN","side":"buy","order_type":"stop_limit",
+  "quantity":"10","price":"101.00","trigger_price":"100.75","stop_in_market":"market"}` → `202 {"order":<order>}`.
+  `instrument` is `<kind>/<symbol>` relative to the account, the symbol one percent-encoded segment
+  (`"cfd/BTC%2FUSD"`); a v1 `symbol` field is `400` `invalid`, and so is an instrument the account does not trade.
+  `stop_in_market` is optional (§ Stop moved or placed into the market). Field rules per `order_type` are those of
+  `docs/protocol-v1.md` § Value rules, checked against the announced instrument (`400` `invalid`).
 
-### `/accounts/<id>/orders/<order command_id>`
+### `<account>/orders/<order command_id>`
 - read → `{"order":<order>}`; `404` `not_found` for an order this account does not have.
 - exec `{"op":"cancel","command_id":"<uuid>"}` → `202 {"order":<order>,"command":<command>}`.
 - exec `{"op":"modify","command_id":"<uuid>","quantity":"5","price":"99.50"}` → `202 {"order":<order>,"command":<command>}`.
   An optional `stop_in_market` applies to this modify only.
-  At least one of `quantity`, `price`, `trigger_price`, each valid for the order's type (`400` `invalid`). A market
-  order cannot be modified (`400` `invalid`).
+  At least one of `quantity`, `price`, `trigger_price`, each valid for the order's type and instrument (`400`
+  `invalid`). A market order cannot be modified (`400` `invalid`).
 - Refused with `409` `conflict` and not forwarded: cancel or modify of an order in a terminal state (`filled`,
   `canceled`, `expired`, `denied`, `rejected`, `refused`); modify of an `unknown` order; a cancel while another cancel
   of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order is
@@ -133,7 +176,7 @@ sends the resolved value to the engine, which converts the order as `docs/protoc
 into the market describes. The Gateway never checks a trigger against quotes.
 
 - On `conversion` `started` (`direct`, `together`) or `market_submitted` (`cancel_first`) the Gateway creates the
-  market order at `/accounts/<id>/orders/<market_command_id>` in state `received`, with `converted_from` set to the
+  market order at `<account>/orders/<market_command_id>` in state `received`, with `converted_from` set to the
   stopped order's `command_id`, and sets that order's `converted_to`. The market order gets the same 3 s
   `deadline_expired` rule as a submit, counted from its creation. From then on the market order follows its own
   engine events like any order, and it can be read, watched and cancelled at its path.
@@ -153,7 +196,7 @@ data about the other command, and is not forwarded.
 ### `<order>`
 
 ```json
-{"command_id":"…","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"10",
+{"command_id":"…","path":"adapter:/sim/TickBrew/sim/SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"10",
  "price":"99.75","trigger_price":null,"state":"partially_filled","client_order_id":"O-20261209-000001",
  "venue_order_id":"SIM1-0-1","filled_quantity":"4","avg_px":"99.75",
  "fills":[{"price":"99.75","quantity":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
@@ -165,6 +208,7 @@ data about the other command, and is not forwarded.
             {"state":"submitted","ts_event":1765000000100000000}]}
 ```
 
+- `path` is the account's canonical name; `symbol` is the venue's symbol.
 - `quantity`, `price` and `trigger_price` are the current values: an `updated` event replaces them.
 - `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
   `together` conversion; `converted_from` and `converted_to` link a stop order and the market order it became.
@@ -219,7 +263,7 @@ data about the other command, and is not forwarded.
 
 - Nothing is resent. A later authoritative event for the command sets its state and `late: true`.
 
-### `/accounts/<id>/positions`
+### `<account>/positions`
 - read → `{"positions":[<position>...]}`, one record per position cycle, open and closed, in opening order.
 - watch → first `{"type":"snapshot","positions":[...]}`, then `{"type":"position_update","position":<position>}` on
   every change.
@@ -228,7 +272,7 @@ data about the other command, and is not forwarded.
 `<position>`:
 
 ```json
-{"position_id":"SYN.SIM1-TICKBREW-001","account":"SIM-001","symbol":"SYN","state":"open","side":"long",
+{"position_id":"SYN.SIM1-TICKBREW-001","path":"adapter:/sim/TickBrew/sim/SIM-001","symbol":"SYN","state":"open","side":"long",
  "quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD",
  "ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000}
 ```
@@ -246,11 +290,19 @@ data about the other command, and is not forwarded.
 - `state` is `open` or `closed` from the engine, or `unknown` (Gateway) when the engine link was lost while the
   position was open. A later engine event restores the engine's state.
 
-### `/market/<symbol>/quotes`
-- One per configured instrument; another symbol is `404` `not_found`.
-- read → last quote `{"symbol":"SYN","bid":"…","ask":"…","bid_size":"…","ask_size":"…","ts_event":…}` (or `404`
-  before the first quote).
-- watch → `{"type":"quote", ...}` per quote.
+### `search:`
+- read `search:?q=syn&kind=instrument&adapter=sim&environment=sim&instrument_kind=cfd&limit=20` →
+  `{"results":[{"path":"adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN","kind":"instrument",
+  "title":"SYN — …","adapter":"sim","broker":"TickBrew","environment":"sim"}],"truncated":false}`.
+- Parameters, all optional: `q` (case-insensitive; exact match on the last segment or the title first, then prefix,
+  then substring; ties by path; empty lists everything), `kind` (`account` or `instrument`; another value is `400`
+  `invalid`), `adapter`, `environment`, `instrument_kind` (exact filters), `limit` (1-200, default 50; otherwise
+  `400` `invalid`). Unknown parameters are ignored. `truncated` is `true` when more results matched than `limit`.
+- An account's `title` is its number; an instrument's is `"<symbol> — <description>"` (the symbol alone without a
+  description). Results include only objects the caller can read.
+
+### `users:/me`
+- read → `{"user":"alice"}`. Other `users:` paths are `404` `not_found`.
 
 ## CLI
 
@@ -271,7 +323,11 @@ data about the other command, and is not forwarded.
   engine's `conversion` arrive as separate updates, after a `rejected` stop submit, or a `rejected` modify of a
   `stop`/`stop_limit`, resolved `"market"`, the CLI waits up to 1 s for the conversion before printing the refusal
   (exit `6`). A read failure during that wait is exit `5`; a stop that becomes `unknown` ends the wait with exit `5`.
-- `<path>` may start with or without `/`.
+- `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`) or
+  the HTTP form (`adapter/sim/TickBrew/sim/SIM-001/orders`, with or without a leading `/`); both are sent as the
+  HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` does not. A path with
+  whitespace, a control character or `#`, or an empty path is a usage error (exit 2). Only a lowercase scheme
+  followed by `:/`, `:?` or nothing (`adapter:`) is rewritten; any other text with a colon is sent as given. The follow-up reads of an `exec` use the order's path under the same account.
 - Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
 - Token: `TICKBREW_TOKEN` or `--token-file <path>` (one trailing newline trimmed). A token is never accepted as an
   argument: `--token` is a usage error. Without a token the request is sent anonymously and the Gateway answers 401.
@@ -300,5 +356,5 @@ omitted when the body has none). It never resends: query the order, or retry by 
 
 ## Non-goals in v1
 
-TLS, real identities, persistence, Gateway restart recovery, CORS, `execute` grants on accounts, broker
-connections, chart gestures for cancel and modify.
+TLS, real identities, persistence, Gateway restart recovery, CORS, `execute` grants on accounts, chart gestures
+for cancel and modify. Namespace v2 non-goals: `docs/namespace-v2.md` § Non-goals in v2.

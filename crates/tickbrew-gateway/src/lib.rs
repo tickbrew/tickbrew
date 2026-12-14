@@ -1,24 +1,29 @@
 //! TickBrew Gateway (`docs/gateway-api-v1.md`): bearer authentication, central authorization, a path-prefix
 //! module router, the engine link and watch fan-out.
 //!
-//! Authorization runs before dispatch. A module sits behind a prefix (`/market`, `/accounts`) and only sees
-//! requests the central policy allowed. NautilusTrader, through the engine, is the only authority for order
+//! Authorization runs before dispatch. A module sits behind a prefix (`/adapter`, `/search`, `/users`) and only
+//! sees requests the central policy allowed. Objects have one canonical name each (`docs/namespace-v2.md`). NautilusTrader, through the engine, is the only authority for order
 //! state.
 
 pub mod access;
-pub mod accounts;
+pub mod adapter;
 pub mod config;
+pub mod directory;
 pub mod error;
 mod http;
 pub mod link;
 pub mod market;
 pub mod module;
+pub mod names;
 pub mod orders;
 pub mod positions;
+pub mod search;
+pub mod users;
 
 use std::sync::Arc;
 
 use access::AccessControl;
+use directory::Directory;
 use anyhow::Context;
 use config::Config;
 use module::{Hub, Module};
@@ -70,15 +75,25 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     let handshake = link::handshake(&config.engine_socket, config.timing)
         .await
         .context("connecting to the engine")?;
-    let market = Arc::new(market::Market::new(
+    // Accounts have no owner until the engine announces them: names come from whoever delivers the object.
+    let access = Arc::new(AccessControl::new(std::collections::HashMap::new()));
+    let directory = Arc::new(Directory::new(
+        hub.clone(),
+        Arc::clone(&access),
         config
-            .engine
-            .instruments
+            .accounts
             .iter()
-            .map(|i| i.symbol.clone())
+            .map(|a| (a.id.clone(), a.owner.clone()))
             .collect(),
-        hub,
     ));
+    // Accounts of the configuration are simulated ones: their whole canonical name is configured, so their
+    // owners hold them from startup and an owner gets `503 engine_unavailable` (not 403) while the engine is
+    // unavailable. A name only known at connect time stays nonexistent until the engine announces it.
+    directory.announce_hello(
+        &config.engine.account_infos(),
+        &config.engine.instrument_infos(),
+    );
+    let market = Arc::new(market::Market::new(hub));
     let link = link::EngineLink::detached();
     let mut last_diff = None;
     match config
@@ -91,6 +106,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
             Arc::clone(&orders),
             Arc::clone(&positions),
             Arc::clone(&market),
+            Arc::clone(&directory),
             &link,
         ),
         Err(diff) => {
@@ -102,10 +118,11 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                 config.order_deadline,
                 config.engine.clone(),
             );
-            let (orders, positions, market, link) = (
+            let (orders, positions, market, directory, link) = (
                 Arc::clone(&orders),
                 Arc::clone(&positions),
                 Arc::clone(&market),
+                Arc::clone(&directory),
                 link.clone(),
             );
             let config = config.clone();
@@ -118,7 +135,15 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                     match engine.check_hello(&handshake.info.accounts, &handshake.info.instruments)
                     {
                         Ok(()) => {
-                            handshake.run(timing, order_deadline, orders, positions, market, &link);
+                            handshake.run(
+                                timing,
+                                order_deadline,
+                                orders,
+                                positions,
+                                market,
+                                directory,
+                                &link,
+                            );
                             return;
                         }
                         Err(diff) => log_mismatch(&config, &handshake.info, &diff, &mut last_diff),
@@ -128,13 +153,6 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         }
     }
 
-    let access = Arc::new(AccessControl::new(
-        config
-            .accounts
-            .iter()
-            .map(|a| (format!("/accounts/{}", a.id), a.owner.clone()))
-            .collect(),
-    ));
     let users: Vec<String> = config.users.iter().map(|u| u.name.clone()).collect();
     let mut gateway = Gateway {
         tokens: config
@@ -145,22 +163,23 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         access: Arc::clone(&access),
         modules: Vec::new(),
     };
-    gateway.register(market);
-    gateway.register(Arc::new(accounts::Accounts::new(
-        config.accounts,
+    gateway.register(Arc::new(adapter::Adapter::new(
         users,
         config
             .users
             .iter()
             .map(|u| (u.name.clone(), u.settings.clone()))
             .collect(),
-        access,
+        access.clone(),
+        Arc::clone(&directory),
         orders,
         positions,
+        market,
         link,
-        config.engine.instruments.clone(),
         config.order_deadline,
     )));
+    gateway.register(Arc::new(search::Search::new(directory, access)));
+    gateway.register(Arc::new(users::Users));
     Ok(http::router(Arc::new(gateway), config.static_dir))
 }
 

@@ -29,38 +29,65 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // Authentication: 401 without a token, with an unknown token, and with a `?token=` query.
     assert_eq!(server.get("/v1/whoami", None).0, 401);
-    let (status, body) = server.get("/v1/ns/accounts", None);
+    let (status, body) = server.get("/v1/ns/users/me", None);
     assert_eq!(
         (status, body["error"]["code"].as_str()),
         (401, Some("unauthenticated"))
     );
-    assert_eq!(server.get("/v1/ns/accounts", Some("nope")).0, 401);
-    assert_eq!(server.get("/v1/ns/accounts?token=dev-alice", None).0, 401);
+    assert_eq!(server.get("/v1/ns/users/me", Some("nope")).0, 401);
+    assert_eq!(server.get("/v1/ns/users/me?token=dev-alice", None).0, 401);
     assert_eq!(
-        server.get("/v1/ns/accounts?token=dev-alice", Some(alice)).0,
+        server.get("/v1/ns/users/me?token=dev-alice", Some(alice)).0,
         401
+    );
+    // `users:/me` is `GET /v1/whoami`.
+    assert_eq!(
+        server.get("/v1/ns/users/me", Some(alice)),
+        (200, json!({"user": "alice"}))
     );
     assert_eq!(
         server.get("/v1/whoami", Some(alice)),
         (200, json!({"user": "alice"}))
     );
     assert!(matches!(
-        Ws::open(server.addr, "/v1/ns/market/SYN/quotes?token=dev-alice", "nope"),
+        Ws::open(server.addr, "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/instruments/cfd/SYN/quotes?token=dev-alice", "nope"),
         Err(tungstenite::Error::Http(r)) if r.status() == 401
     ));
 
-    // /market/SYN/quotes: read and watch work for every authenticated user.
-    let mut quotes = server.ws("/v1/ns/market/SYN/quotes", bob);
+    // The quotes of an instrument are read and watched by whoever can read its account: bob owns SIM-002.
+    let bob_quotes = "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/instruments/cfd/SYN/quotes";
+    let mut quotes = server.ws(bob_quotes, bob);
     let quote = quotes.next_of_type("quote", Duration::from_secs(10));
     for key in ["bid", "ask", "bid_size", "ask_size"] {
         assert!(quote[key].is_string(), "{key} is a decimal string: {quote}");
     }
-    assert_eq!(quote["symbol"], "SYN");
+    assert_eq!(
+        quote["path"],
+        "adapter:/sim/TickBrew/sim/SIM-002/instruments/cfd/SYN"
+    );
     assert!(quote["ts_event"].is_u64());
-    let (status, last) = server.get("/v1/ns/market/SYN/quotes", Some(bob));
+    let (status, last) = server.get(bob_quotes, Some(bob));
     assert_eq!(status, 200);
     assert!(last["bid"].is_string() && last["ts_event"].is_u64() && last.get("type").is_none());
-    assert_eq!(server.get("/v1/ns/market/XYZ/quotes", Some(bob)).0, 404);
+    assert_eq!(
+        server
+            .get(
+                "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/instruments/cfd/XYZ/quotes",
+                Some(bob)
+            )
+            .0,
+        404
+    );
+    // There is no public market data: alice's account is bob's to read only with a grant.
+    assert_eq!(
+        server
+            .get(
+                "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes",
+                Some(bob)
+            )
+            .0,
+        403
+    );
     std::thread::sleep(Duration::from_secs(1));
     #[cfg(target_os = "linux")]
     eprintln!(
@@ -70,7 +97,7 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // AC6a: bob has no grant on SIM-001: watch and exec are 403 and the engine receives 0 commands.
     assert!(matches!(
-        Ws::open(server.addr, "/v1/ns/accounts/SIM-001/orders", bob),
+        Ws::open(server.addr, "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", bob),
         Err(tungstenite::Error::Http(r)) if r.status() == 403
     ));
     let (status, body) = server.submit(bob, "SIM-001", ID_A, "99.75");
@@ -79,13 +106,13 @@ fn real_engine_authentication_orders_grants_and_market() {
         (403, Some("forbidden"))
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some(bob)).0,
         403
     );
     assert_eq!(
         server
             .post(
-                "/v1/ns/accounts/SIM-001",
+                "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
                 bob,
                 &json!({"op":"grant","user":"bob","rights":["read"]})
             )
@@ -95,7 +122,7 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert_eq!(lines_in(&log), 0, "the engine received no command from bob");
 
     // AC3: alice's buy limit goes forwarded -> received -> submitted -> accepted -> filled.
-    let mut watch = server.ws("/v1/ns/accounts/SIM-001/orders", alice);
+    let mut watch = server.ws("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", alice);
     let snapshot = watch.next_of_type("snapshot", Duration::from_secs(5));
     assert_eq!(snapshot["orders"], json!([]));
     let (status, body) = server.submit(alice, "SIM-001", ID_A, "100.25");
@@ -156,12 +183,12 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // Value rules are enforced before anything is forwarded.
     for body in [
-        json!({"op":"submit","command_id":"not-a-uuid","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}),
-        json!({"op":"submit","command_id":ID_D,"symbol":"SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75"}),
-        json!({"op":"submit","command_id":ID_D,"symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":99.75}),
+        json!({"op":"submit","command_id":"not-a-uuid","instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}),
+        json!({"op":"submit","command_id":ID_D,"instrument":"cfd/SYN","side":"hold","order_type":"limit","quantity":"1","price":"99.75"}),
+        json!({"op":"submit","command_id":ID_D,"instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":99.75}),
         json!({"op":"nonsense"}),
     ] {
-        let (status, err) = server.post("/v1/ns/accounts/SIM-001/orders", alice, &body);
+        let (status, err) = server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", alice, &body);
         assert_eq!(
             (status, err["error"]["code"].as_str()),
             (400, Some("invalid")),
@@ -172,9 +199,9 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // AC4: NautilusTrader's own denial reason is shown.
     let (status, body) = server.post(
-        "/v1/ns/accounts/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders",
         alice,
-        &json!({"op":"submit","command_id":ID_B,"symbol":"SYN","side":"buy","order_type":"limit",
+        &json!({"op":"submit","command_id":ID_B,"instrument":"cfd/SYN","side":"buy","order_type":"limit",
                 "quantity":"100000000","price":"99.75"}),
     );
     assert_eq!(status, 202, "{body}");
@@ -188,7 +215,7 @@ fn real_engine_authentication_orders_grants_and_market() {
 
     // Grants: execute grants are not supported; only the owner can grant.
     let (status, err) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["execute"]}),
     );
@@ -197,7 +224,7 @@ fn real_engine_authentication_orders_grants_and_market() {
         (400, Some("grant_not_supported"))
     );
     let (status, err) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read","execute"]}),
     );
@@ -206,40 +233,56 @@ fn real_engine_authentication_orders_grants_and_market() {
         (400, Some("grant_not_supported"))
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some(bob)).0,
         403,
         "a refused grant grants nothing"
     );
 
     // AC6b: alice grants bob `read`; bob sees alice's order updates live, and his submit is still 403.
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let (status, info) = server.get("/v1/ns/accounts/SIM-001", Some(alice));
+    let (status, info) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", Some(alice));
     assert_eq!(status, 200);
     assert_eq!(
         info,
-        json!({"account":"SIM-001","owner":"alice","oms":"netting","currency":"USD",
+        json!({"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew",
+               "environment":"sim","account":"SIM-001","owner":"alice","oms":"netting","currency":"USD",
                "grants":[{"user":"bob","rights":["read"]}]})
     );
-    let (_, info) = server.get("/v1/ns/accounts/SIM-001", Some(bob));
+    let (_, info) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", Some(bob));
     assert_eq!(
         info,
-        json!({"account":"SIM-001","owner":"alice","oms":"netting","currency":"USD"}),
+        json!({"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew",
+               "environment":"sim","account":"SIM-001","owner":"alice","oms":"netting","currency":"USD"}),
         "grants are only shown to the owner"
     );
-    let (_, list) = server.get("/v1/ns/accounts", Some(bob));
+    let (_, list) = server.get("/v1/ns/search?kind=account", Some(bob));
     assert_eq!(
         list,
-        json!({"accounts":[
-            {"account":"SIM-001","owner":"alice","rights":["read"]},
-            {"account":"SIM-002","owner":"bob","rights":["read","execute"]},
-        ]})
+        json!({"results":[
+            {"path":"adapter:/sim/TickBrew/sim/SIM-001","kind":"account","title":"SIM-001",
+             "adapter":"sim","broker":"TickBrew","environment":"sim"},
+            {"path":"adapter:/sim/TickBrew/sim/SIM-002","kind":"account","title":"SIM-002",
+             "adapter":"sim","broker":"TickBrew","environment":"sim"},
+        ],"truncated":false}),
+        "bob finds the accounts he can read"
     );
-    let mut bob_watch = server.ws("/v1/ns/accounts/SIM-001/orders", bob);
+    // With the grant bob reads alice's quotes too.
+    assert_eq!(
+        server
+            .get(
+                "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes",
+                Some(bob)
+            )
+            .0,
+        200,
+        "a grantee reads the quotes of the granted account"
+    );
+    let mut bob_watch = server.ws("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", bob);
     let snapshot = bob_watch.next_of_type("snapshot", Duration::from_secs(5));
     assert_eq!(
         snapshot["orders"].as_array().unwrap().len(),
@@ -257,13 +300,13 @@ fn real_engine_authentication_orders_grants_and_market() {
     let (status, _) = server.submit(bob, "SIM-001", ID_D, "99.75");
     assert_eq!(status, 403, "read does not allow exec");
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         bob,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 403, "grantees cannot re-grant");
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         bob,
         &json!({"op":"revoke","user":"bob"}),
     );
@@ -279,14 +322,14 @@ fn real_engine_authentication_orders_grants_and_market() {
     server.wait_order(bob, "SIM-002", ID_D, |o| o["state"] == "accepted");
     assert_eq!(lines_in(&log), 4);
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-002/orders", Some(alice)).0,
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-002/orders", Some(alice)).0,
         403
     );
 
     // AC6c: alice revokes; bob's watch is told and closed with 4403 within 1 s.
     let started = Instant::now();
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"revoke","user":"bob"}),
     );
@@ -308,11 +351,11 @@ fn real_engine_authentication_orders_grants_and_market() {
     assert_eq!(seen, [json!({"type":"closed","reason":"grant_revoked"})]);
     assert_eq!(close, Some(4403));
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-001/orders", Some(bob)).0,
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some(bob)).0,
         403
     );
     // alice's own watch is unaffected.
-    let (status, _) = server.get("/v1/ns/accounts/SIM-001/orders", Some(alice));
+    let (status, _) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some(alice));
     assert_eq!(status, 200);
 
     // Stop: the engine child dies with the Gateway (observed through /proc, so Linux only).
@@ -363,7 +406,7 @@ fn engine_killed_after_receive_is_unknown_and_logged_once() {
         (503, Some("engine_unavailable"))
     );
     assert_eq!(lines_in(&log), 1);
-    let (_, orders) = server.get("/v1/ns/accounts/SIM-001/orders", Some("dev-alice"));
+    let (_, orders) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some("dev-alice"));
     assert_eq!(
         orders["orders"].as_array().unwrap().len(),
         1,
@@ -533,28 +576,28 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     // 401 table over HTTP.
     let bearer = |t: &str| format!("Bearer {t}");
     let cases: Vec<(&str, Vec<(&str, String)>)> = vec![
-        ("/v1/ns/accounts", vec![]),
-        ("/v1/ns/accounts?token=dev-alice", vec![]),
+        ("/v1/ns/users/me", vec![]),
+        ("/v1/ns/users/me?token=dev-alice", vec![]),
         (
-            "/v1/ns/accounts?token=dev-alice",
+            "/v1/ns/users/me?token=dev-alice",
             vec![("Authorization", bearer(alice))],
         ),
         (
-            "/v1/ns/accounts?x=1&token=",
+            "/v1/ns/users/me?x=1&token=",
             vec![("Authorization", bearer(alice))],
         ),
         (
-            "/v1/ns/accounts",
+            "/v1/ns/users/me",
             vec![("Authorization", bearer("unknown"))],
         ),
-        ("/v1/ns/accounts", vec![("Authorization", "Bearer ".into())]),
+        ("/v1/ns/users/me", vec![("Authorization", "Bearer ".into())]),
         (
-            "/v1/ns/accounts",
+            "/v1/ns/users/me",
             vec![("Authorization", "Basic dev-alice".into())],
         ),
         // A `bearer.` subprotocol only authenticates a WebSocket upgrade, never a plain GET.
         (
-            "/v1/ns/accounts",
+            "/v1/ns/users/me",
             vec![(
                 "Sec-WebSocket-Protocol",
                 "tickbrew.v1, bearer.dev-alice".into(),
@@ -580,14 +623,14 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, _) = http_with(
         addr,
         "POST",
-        "/v1/ns/accounts/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders",
         &[],
         Some("{\"op\":\"submit\"}"),
     );
     assert_eq!(status, 401);
 
     // 401 table over WebSocket.
-    let watch = "/v1/ns/accounts/SIM-001/orders";
+    let watch = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
     for (path, protocols) in [
         (watch.to_owned(), None),
         (watch.to_owned(), Some("tickbrew.v1")),
@@ -627,30 +670,30 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         "the colliding commands were not forwarded"
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-002/orders", Some(bob)).1["orders"],
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-002/orders", Some(bob)).1["orders"],
         json!([])
     );
     // The same account still gets idempotency.
     let (status, again) = server.submit(alice, "SIM-001", &ID_A.to_uppercase(), "99.75");
     assert_eq!(
-        (status, again["order"]["account"].clone()),
-        (200, json!("SIM-001"))
+        (status, again["order"]["path"].clone()),
+        (200, json!("adapter:/sim/TickBrew/sim/SIM-001"))
     );
 
     // Path tricks never give bob SIM-001.
     for path in [
-        "/v1/ns/accounts%2FSIM-001/orders",
-        "/v1/ns/accounts/SIM-001%2Forders",
-        "/v1/ns/accounts/../accounts/SIM-001/orders",
-        "/v1/ns/accounts/%2e%2e/accounts/SIM-001/orders",
-        "/v1/ns/accounts//SIM-001/orders",
-        "/v1/ns/accounts/SIM-001/orders/",
-        "/v1/ns/accounts/SIM-001/",
-        "/v1/ns/accounts/sim-001/orders",
-        "/v1/ns/accounts/SIM-001%00/orders",
-        "/v1/ns/accounts/SIM-001/orders%00",
-        "/v1/ns/market/../accounts/SIM-001/orders",
-        "/v1/ns/market/SYN/quotes/../../../accounts/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim%2FSIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001%2Forders",
+        "/v1/ns/adapter/../adapter/sim/TickBrew/sim/SIM-001/orders",
+        "/v1/ns/adapter/%2e%2e/adapter/sim/TickBrew/sim/SIM-001/orders",
+        "/v1/ns/adapter//sim/TickBrew/sim/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders/",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/",
+        "/v1/ns/adapter/sim/TickBrew/sim/sim-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001%00/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders%00",
+        "/v1/ns/search/../adapter/sim/TickBrew/sim/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/instruments/cfd/SYN/quotes/../../../../../SIM-001/orders",
     ] {
         let (status, body) = server.get(path, Some(bob));
         assert_ne!(status, 200, "{path}: {body}");
@@ -673,7 +716,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         json!({"x": 1}),
         json!({"op":"grant"}),
     ] {
-        let (status, err) = server.post("/v1/ns/accounts/SIM-001", bob, &body);
+        let (status, err) = server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", bob, &body);
         assert_eq!(
             (status, err["error"]["code"].as_str()),
             (403, Some("forbidden")),
@@ -683,30 +726,30 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, _) = http(
         addr,
         "POST",
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         Some(bob),
         Some("not json"),
     );
     assert_eq!(status, 403);
     // The owner still gets validation errors.
-    let (status, err) = server.post("/v1/ns/accounts/SIM-001", alice, &json!({"op":"submit"}));
+    let (status, err) = server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", alice, &json!({"op":"submit"}));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (400, Some("invalid"))
     );
-    let (status, err) = server.post("/v1/ns/accounts/SIM-001", alice, &json!({"x": 1}));
+    let (status, err) = server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", alice, &json!({"x": 1}));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (400, Some("invalid"))
     );
     // A grantee with `read` but not `execute` is still refused.
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let (status, _) = server.post("/v1/ns/accounts/SIM-001", bob, &json!({"op":"submit"}));
+    let (status, _) = server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", bob, &json!({"op":"submit"}));
     assert_eq!(status, 403);
     let (status, _) = server.submit(bob, "SIM-001", ID_D, "99.75");
     assert_eq!(status, 403);
@@ -715,7 +758,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     // A submit that fits the HTTP body limit but not the engine's 64 KiB line is refused before anything is
     // recorded or forwarded.
     let make = |zeros: usize| {
-        json!({"op":"submit","command_id":ID_C,"symbol":"SYN","side":"buy","order_type":"limit",
+        json!({"op":"submit","command_id":ID_C,"instrument":"cfd/SYN","side":"buy","order_type":"limit",
                "quantity":"1","price":format!("{}1", "0".repeat(zeros))})
         .to_string()
     };
@@ -725,7 +768,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
     let (status, err) = http(
         addr,
         "POST",
-        "/v1/ns/accounts/SIM-001/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders",
         Some(alice),
         Some(&body),
     );
@@ -735,7 +778,7 @@ fn authentication_table_account_scoped_command_ids_paths_and_oversized_submits()
         "{err}"
     );
     assert_eq!(lines_in(&log), 1);
-    let (_, orders) = server.get("/v1/ns/accounts/SIM-001/orders", Some(alice));
+    let (_, orders) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", Some(alice));
     assert_eq!(
         orders["orders"].as_array().unwrap().len(),
         1,
@@ -751,12 +794,12 @@ fn nothing_reaches_a_watcher_after_the_revoke_returned() {
     let mut next_id = 1000;
     for round in 0..6 {
         let (status, _) = server.post(
-            "/v1/ns/accounts/SIM-001",
+            "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
             alice,
             &json!({"op":"grant","user":"bob","rights":["read"]}),
         );
         assert_eq!(status, 200);
-        let mut watch = server.ws("/v1/ns/accounts/SIM-001/orders", bob);
+        let mut watch = server.ws("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders", bob);
         watch.next_of_type("snapshot", Duration::from_secs(5));
         let reader = std::thread::spawn(move || {
             let mut frames = Vec::new();
@@ -780,7 +823,7 @@ fn nothing_reaches_a_watcher_after_the_revoke_returned() {
             assert_eq!(status, 202);
             if i == 9 {
                 let (status, _) = server.post(
-                    "/v1/ns/accounts/SIM-001",
+                    "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
                     alice,
                     &json!({"op":"revoke","user":"bob"}),
                 );
@@ -895,12 +938,12 @@ fn read_grantee_gets_403_before_validation_of_a_malformed_exec() {
     let log = server.command_log();
     let (alice, bob) = ("dev-alice", "dev-bob");
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
-    let url = "/v1/ns/accounts/SIM-001/orders";
+    let url = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
     for raw in [
         "not json",
         "{}",
@@ -1011,14 +1054,14 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     let log = server.command_log();
     let (alice, bob) = ("dev-alice", "dev-bob");
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
     assert_eq!(status, 200);
     let before = lines_in(&log);
-    let orders = "/v1/ns/accounts/SIM-001/orders";
-    let account = "/v1/ns/accounts/SIM-001";
+    let orders = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
+    let account = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
     let order_url = format!("{orders}/{ID_A}");
     for (url, raw) in [
         (orders, r#"{"op":"nonsense"}"#),
@@ -1058,7 +1101,7 @@ fn grantee_is_forbidden_before_body_is_parsed_for_every_op() {
     let (status, err) = http(
         server.addr,
         "POST",
-        "/v1/ns/accounts/SIM-002/orders",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/orders",
         Some(bob),
         Some(r#"{"op":"nonsense"}"#),
     );
@@ -1479,7 +1522,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     let server = Server::real(None);
     let log = server.command_log();
     let (alice, bob) = ("dev-alice", "dev-bob");
-    let submit = json!({"op":"submit","command_id":ID_A,"symbol":"SYN","side":"buy",
+    let submit = json!({"op":"submit","command_id":ID_A,"instrument":"cfd/SYN","side":"buy",
                         "order_type":"limit","quantity":"1","price":"99.75"})
     .to_string();
 
@@ -1488,16 +1531,16 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
         http(
             server.addr,
             "POST",
-            &format!("/v1/ns/accounts/{id}{tail}"),
+            &format!("/v1/ns/adapter/sim/TickBrew/sim/{id}{tail}"),
             Some(bob),
             Some(raw),
         )
     };
     let outcome = |id: &str, kind: usize| -> (u16, String, String) {
         let (status, body) = match kind {
-            0 => server.get(&format!("/v1/ns/accounts/{id}"), Some(bob)),
-            7 => server.get(&format!("/v1/ns/accounts/{id}/orders"), Some(bob)),
-            1 => match Ws::open(server.addr, &format!("/v1/ns/accounts/{id}/orders"), bob) {
+            0 => server.get(&format!("/v1/ns/adapter/sim/TickBrew/sim/{id}"), Some(bob)),
+            7 => server.get(&format!("/v1/ns/adapter/sim/TickBrew/sim/{id}/orders"), Some(bob)),
+            1 => match Ws::open(server.addr, &format!("/v1/ns/adapter/sim/TickBrew/sim/{id}/orders"), bob) {
                 Err(tungstenite::Error::Http(r)) => (
                     r.status().as_u16(),
                     serde_json::from_slice(r.body().as_deref().unwrap_or(b"null"))
@@ -1531,8 +1574,8 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
 
     // Path-shape errors run before authorization and answer the same for known and unknown ids.
     let shape = |id: &str| {
-        let (gs, g) = server.get(&format!("/v1/ns/accounts/{id}/nope"), Some(bob));
-        let w = match Ws::open(server.addr, &format!("/v1/ns/accounts/{id}"), bob) {
+        let (gs, g) = server.get(&format!("/v1/ns/adapter/sim/TickBrew/sim/{id}/nope"), Some(bob));
+        let w = match Ws::open(server.addr, &format!("/v1/ns/adapter/sim/TickBrew/sim/{id}"), bob) {
             Err(tungstenite::Error::Http(r)) => (
                 r.status().as_u16(),
                 serde_json::from_slice::<Value>(r.body().as_deref().unwrap_or(b"null"))
@@ -1558,7 +1601,7 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     assert_eq!(known.2, 404, "bare-account WS status");
     assert_eq!(known.3.0, "not_found");
     // The pre-check must not reach the listing or /market: a malformed body is still a 400 there.
-    for url in ["/v1/ns/accounts", "/v1/ns/market/SYN/quotes"] {
+    for url in ["/v1/ns/users/me", "/v1/ns/adapter", "/v1/ns/search"] {
         let (status, err) = http(server.addr, "POST", url, Some(bob), Some("not json"));
         assert_eq!(
             (status, err["error"]["code"].as_str()),
@@ -1568,17 +1611,16 @@ fn unknown_account_is_indistinguishable_from_another_users_account() {
     }
 
     // Nobody owns an unknown id: alice is refused too, and her own account keeps working.
-    let (status, err) = server.get("/v1/ns/accounts/NOPE-999", Some(alice));
+    let (status, err) = server.get("/v1/ns/adapter/sim/TickBrew/sim/NOPE-999", Some(alice));
     assert_eq!(
         (status, err["error"]["code"].as_str()),
         (403, Some("forbidden"))
     );
-    let (status, body) = server.get("/v1/ns/accounts/SIM-001", Some(alice));
+    let (status, body) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001", Some(alice));
     assert_eq!((status, body["account"].as_str()), (200, Some("SIM-001")));
-    // An unknown tail under her own account is unchanged; /market is unchanged.
-    let (status, _) = server.get("/v1/ns/accounts/SIM-001/nope", Some(alice));
+    // An unknown tail under her own account is unchanged.
+    let (status, _) = server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/nope", Some(alice));
     assert_eq!(status, 404);
-    assert_eq!(server.get("/v1/ns/market/XYZ/quotes", Some(bob)).0, 404);
 }
 
 const CONFIG_FILE: &str = r#"{
@@ -1605,31 +1647,40 @@ fn serve_config_declares_users_accounts_and_instruments_and_the_engine_gets_only
         (200, json!({"user": "carol"}))
     );
     assert_eq!(server.get("/v1/whoami", Some("dev-alice")).0, 401);
-    let (_, list) = server.get("/v1/ns/accounts", Some(carol));
+    let (_, list) = server.get("/v1/ns/search?kind=account", Some(carol));
     assert_eq!(
         list,
-        json!({"accounts":[{"account":"ACC-1","owner":"carol","rights":["read","execute"]}]})
+        json!({"results":[{"path":"adapter:/sim/TickBrew/sim/ACC-1","kind":"account","title":"ACC-1",
+                           "adapter":"sim","broker":"TickBrew","environment":"sim"}],
+               "truncated":false})
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/ACC-1", Some(carol)).1,
-        json!({"account":"ACC-1","owner":"carol","oms":"hedging","currency":"USD","grants":[]})
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/ACC-1", Some(carol)).1,
+        json!({"path":"adapter:/sim/TickBrew/sim/ACC-1","adapter":"sim","broker":"TickBrew",
+               "environment":"sim","account":"ACC-1","owner":"carol","oms":"hedging","currency":"USD",
+               "grants":[]})
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/ACC-2", Some(dan)).1,
-        json!({"account":"ACC-2","owner":"dan","oms":"netting","currency":"USD","grants":[]}),
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/ACC-2", Some(dan)).1,
+        json!({"path":"adapter:/sim/TickBrew/sim/ACC-2","adapter":"sim","broker":"TickBrew",
+               "environment":"sim","account":"ACC-2","owner":"dan","oms":"netting","currency":"USD",
+               "grants":[]}),
         "netting is the default"
     );
 
     // Each configured instrument has its own quotes on its own grid; SYN is no longer configured.
-    let mut aaa = server.ws("/v1/ns/market/AAA/quotes", dan);
+    let mut aaa = server.ws("/v1/ns/adapter/sim/TickBrew/sim/ACC-2/instruments/cfd/AAA/quotes", dan);
     let quote = aaa.next_of_type("quote", Duration::from_secs(10));
-    assert_eq!(quote["symbol"], "AAA");
+    assert_eq!(quote["path"], "adapter:/sim/TickBrew/sim/ACC-2/instruments/cfd/AAA");
     assert_eq!(quote["bid_size"], "20");
-    let mut eur = server.ws("/v1/ns/market/EUR/quotes", dan);
+    let mut eur = server.ws("/v1/ns/adapter/sim/TickBrew/sim/ACC-2/instruments/cfd/EUR/quotes", dan);
     let quote = eur.next_of_type("quote", Duration::from_secs(10));
     assert_eq!(
-        (quote["symbol"].as_str(), quote["bid_size"].as_str()),
-        (Some("EUR"), Some("100000"))
+        (quote["path"].as_str(), quote["bid_size"].as_str()),
+        (
+            Some("adapter:/sim/TickBrew/sim/ACC-2/instruments/cfd/EUR"),
+            Some("100000")
+        )
     );
     let bid = quote["bid"].as_str().unwrap();
     assert_eq!(
@@ -1637,14 +1688,19 @@ fn serve_config_declares_users_accounts_and_instruments_and_the_engine_gets_only
         Some(4),
         "four decimals: {bid}"
     );
-    assert_eq!(server.get("/v1/ns/market/SYN/quotes", Some(dan)).0, 404);
+    assert_eq!(
+        server
+            .get("/v1/ns/adapter/sim/TickBrew/sim/ACC-2/instruments/cfd/SYN/quotes", Some(dan))
+            .0,
+        404
+    );
 
     // The Gateway validates against the configured instrument; the engine's hello matched or this would be 503.
     let submit = |symbol: &str, qty: &str, price: &str, id: &str| {
         server.post(
-            "/v1/ns/accounts/ACC-1/orders",
+            "/v1/ns/adapter/sim/TickBrew/sim/ACC-1/orders",
             carol,
-            &json!({"op":"submit","command_id":id,"symbol":symbol,"side":"buy","order_type":"limit",
+            &json!({"op":"submit","command_id":id,"instrument":format!("cfd/{symbol}"),"side":"buy","order_type":"limit",
                     "quantity":qty,"price":price}),
         )
     };
@@ -1666,7 +1722,7 @@ fn serve_config_declares_users_accounts_and_instruments_and_the_engine_gets_only
     let (status, body) = submit("AAA", "10", "10.00", ID_B);
     assert_eq!(status, 202, "{body}");
     server.wait_order(carol, "ACC-1", ID_B, |o| o["state"] == "accepted");
-    let (_, orders) = server.get("/v1/ns/accounts/ACC-1/orders", Some(carol));
+    let (_, orders) = server.get("/v1/ns/adapter/sim/TickBrew/sim/ACC-1/orders", Some(carol));
     assert_eq!(
         orders["orders"].as_array().unwrap().len(),
         1,
@@ -1708,16 +1764,16 @@ fn serve_without_config_keeps_the_development_setup_and_still_writes_an_engine_c
         (200, json!({"user": "bob"}))
     );
     assert_eq!(
-        server.get("/v1/ns/accounts/SIM-002", Some("dev-bob")).1,
-        json!({"account":"SIM-002","owner":"bob","oms":"netting","currency":"USD","grants":[]})
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/SIM-002", Some("dev-bob")).1,
+        json!({"path":"adapter:/sim/TickBrew/sim/SIM-002","adapter":"sim","broker":"TickBrew",
+               "environment":"sim","account":"SIM-002","owner":"bob","oms":"netting","currency":"USD",
+               "grants":[]})
     );
+    let alice_quotes = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes";
     server
-        .ws("/v1/ns/market/SYN/quotes", "dev-alice")
+        .ws(alice_quotes, "dev-alice")
         .next_of_type("quote", Duration::from_secs(10));
-    assert_eq!(
-        server.get("/v1/ns/market/SYN/quotes", Some("dev-alice")).0,
-        200
-    );
+    assert_eq!(server.get(alice_quotes, Some("dev-alice")).0, 200);
     let file = server.dir.path().join("rt/engine-config.json");
     assert_eq!(mode(&file), 0o600);
     let engine: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -1777,7 +1833,7 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
 
 // ---- order types and partial fills (gateway-v1 T2: S4, S5) ----
 
-const ORDERS: &str = "/v1/ns/accounts/SIM-001/orders";
+const ORDERS: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
 
 #[test]
 fn every_order_type_is_accepted_and_invalid_combinations_are_400_and_never_forwarded() {
@@ -2047,7 +2103,7 @@ fn cancel_and_modify_through_the_gateway_with_a_real_engine() {
         (order_url(ID_A), json!({"op":"cancel","command_id":m1})),
         (
             ORDERS.to_owned(),
-            json!({"op":"submit","command_id":m1,"symbol":"SYN","side":"buy","order_type":"market","quantity":"1"}),
+            json!({"op":"submit","command_id":m1,"instrument":"cfd/SYN","side":"buy","order_type":"market","quantity":"1"}),
         ),
         (order_url(ID_A), json!({"op":"cancel","command_id":ID_A})),
     ] {
@@ -2369,7 +2425,7 @@ fn losing_the_engine_makes_an_open_command_unknown_and_the_order_unknown() {
 
 // ---- positions (gateway-v1 T4: S8) ----
 
-const POSITIONS: &str = "/v1/ns/accounts/SIM-001/positions";
+const POSITIONS: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/positions";
 
 /// A market order on `account` for `symbol`; `side` is `buy` or `sell`.
 fn market(
@@ -2381,11 +2437,11 @@ fn market(
     quantity: &str,
     id: &str,
 ) {
-    let path = format!("/v1/ns/accounts/{account}/orders");
+    let path = format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders");
     let (status, body) = server.post(
         &path,
         token,
-        &json!({"op":"submit","command_id":id,"symbol":symbol,"side":side,
+        &json!({"op":"submit","command_id":id,"instrument":format!("cfd/{symbol}"),"side":side,
                 "order_type":"market","quantity":quantity}),
     );
     assert_eq!(status, 202, "{body}");
@@ -2437,7 +2493,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
         (200, json!({"positions": []}))
     );
     // Rights as for orders: bob has none on SIM-001, an unknown account is the same 403, no token is 401.
-    for path in [POSITIONS, "/v1/ns/accounts/SIM-009/positions"] {
+    for path in [POSITIONS, "/v1/ns/adapter/sim/TickBrew/sim/SIM-009/positions"] {
         let (status, body) = server.get(path, Some(bob));
         assert_eq!(
             (status, body["error"]["code"].as_str()),
@@ -2448,7 +2504,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     }
     assert_eq!(
         server
-            .get("/v1/ns/accounts/SIM-009/positions", Some(alice))
+            .get("/v1/ns/adapter/sim/TickBrew/sim/SIM-009/positions", Some(alice))
             .0,
         403
     );
@@ -2494,7 +2550,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     assert_eq!(
         (
             position["position_id"].clone(),
-            position["account"].clone(),
+            position["path"].clone(),
             position["symbol"].clone(),
             position["side"].clone(),
             position["quantity"].clone(),
@@ -2505,7 +2561,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
         ),
         (
             opened["position_id"].clone(),
-            json!("SIM-001"),
+            json!("adapter:/sim/TickBrew/sim/SIM-001"),
             json!("SYN"),
             json!("flat"),
             json!("0"),
@@ -2522,10 +2578,10 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     assert_eq!(
         keys,
         [
-            "account",
             "avg_px_close",
             "avg_px_open",
             "currency",
+            "path",
             "position_id",
             "quantity",
             "realized_pnl",
@@ -2540,7 +2596,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
 
     // A grantee with `read` sees the same list.
     let (status, _) = server.post(
-        "/v1/ns/accounts/SIM-001",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
         alice,
         &json!({"op":"grant","user":"bob","rights":["read"]}),
     );
@@ -2598,7 +2654,7 @@ fn a_hedging_account_from_the_config_shows_a_position_per_opening_fill() {
     market(&server, carol, "ACC-1", "AAA", "buy", "5", ID_B);
     market(&server, dan, "ACC-2", "AAA", "buy", "5", ID_C);
     market(&server, dan, "ACC-2", "AAA", "buy", "5", ID_D);
-    let hedged = wait_positions(&server, "/v1/ns/accounts/ACC-1/positions", carol, |l| {
+    let hedged = wait_positions(&server, "/v1/ns/adapter/sim/TickBrew/sim/ACC-1/positions", carol, |l| {
         l.len() == 2
     });
     assert_ne!(
@@ -2608,21 +2664,26 @@ fn a_hedging_account_from_the_config_shows_a_position_per_opening_fill() {
     for p in &hedged {
         assert_eq!(
             (
-                p["account"].clone(),
+                p["path"].clone(),
                 p["symbol"].clone(),
                 p["state"].clone(),
                 p["quantity"].clone()
             ),
-            (json!("ACC-1"), json!("AAA"), json!("open"), json!("5"))
+            (
+                json!("adapter:/sim/TickBrew/sim/ACC-1"),
+                json!("AAA"),
+                json!("open"),
+                json!("5")
+            )
         );
     }
-    let netted = wait_positions(&server, "/v1/ns/accounts/ACC-2/positions", dan, |l| {
+    let netted = wait_positions(&server, "/v1/ns/adapter/sim/TickBrew/sim/ACC-2/positions", dan, |l| {
         l.len() == 1 && l[0]["quantity"] == "10"
     });
-    assert_eq!(netted[0]["account"], "ACC-2");
+    assert_eq!(netted[0]["path"], "adapter:/sim/TickBrew/sim/ACC-2");
     // Each account's positions are its own.
     assert_eq!(
-        server.get("/v1/ns/accounts/ACC-1/positions", Some(dan)).0,
+        server.get("/v1/ns/adapter/sim/TickBrew/sim/ACC-1/positions", Some(dan)).0,
         403
     );
 }
@@ -2739,7 +2800,7 @@ const STOP_CONFIG: &str = r#"{
     {"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}]}"#;
 
 fn orders_path(account: &str) -> String {
-    format!("/v1/ns/accounts/{account}/orders")
+    format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders")
 }
 
 /// A buy stop whose trigger (100.25) is in the market at the script's constant 100.00 bid / 100.25 ask.
@@ -3005,7 +3066,7 @@ fn a_converted_submit_creates_the_market_order_at_dot_m_and_both_orders_are_watc
     let (status, body) = server.post(
         &orders_path("ACC-2"),
         carol,
-        &json!({"op":"submit","command_id":market_id,"symbol":"SYN","side":"buy","order_type":"market","quantity":"1"}),
+        &json!({"op":"submit","command_id":market_id,"instrument":"cfd/SYN","side":"buy","order_type":"market","quantity":"1"}),
     );
     assert_eq!(
         (status, body["error"]["code"].as_str()),
@@ -3146,7 +3207,7 @@ fn a_converted_modify_ends_converted_and_a_pure_exit_goes_together_with_a_reduce
     );
     assert_eq!(market["fills"][0]["price"], "100.00");
     // The position closed flat and never went short.
-    let (_, positions) = server.get("/v1/ns/accounts/ACC-2/positions", Some(carol));
+    let (_, positions) = server.get("/v1/ns/adapter/sim/TickBrew/sim/ACC-2/positions", Some(carol));
     let positions = positions["positions"].as_array().unwrap();
     assert_eq!(positions.len(), 1, "{positions:?}");
     assert_eq!(

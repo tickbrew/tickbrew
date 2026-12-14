@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use tickbrew_proto::config::{AccountConfig, EngineConfig, InstrumentConfig, Oms, UserSettings};
 
-use crate::{accounts::Account, link::LinkTiming};
+use crate::{adapter::Account, link::LinkTiming};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

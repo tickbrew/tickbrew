@@ -42,7 +42,9 @@ TickBrew demo (simulated orders on a synthetic instrument, SYN)
   Users:  alice  token dev-alice   (owns account SIM-001)
           bob    token dev-bob     (owns account SIM-002)
           Pick the user in the page header. Right-click the chart to place a limit order.
-  CLI:    TICKBREW_SERVER=http://${listen} TICKBREW_TOKEN=dev-alice '${bin}' watch accounts/SIM-001/orders
+  CLI:    TICKBREW_SERVER=http://${listen} TICKBREW_TOKEN=dev-alice '${bin}' watch adapter:/sim/TickBrew/sim/SIM-001/orders
+  Names:  accounts live under adapter:/sim/TickBrew/sim/<account>; find them with
+          TICKBREW_SERVER=http://${listen} TICKBREW_TOKEN=dev-alice '${bin}' read 'search:?kind=account'
   Stop:   press Ctrl-C (stops the Gateway and its engine)
 
 EOF
