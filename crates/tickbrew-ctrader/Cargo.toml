@@ -1,6 +1,6 @@
 [package]
 name = "tickbrew-ctrader"
-description = "cTrader Open API protocol crate: vendored protos, framing, wire conversions, campaign breakeven"
+description = "cTrader Open API crate: vendored protos, framing, wire conversions, campaign breakeven, credentials loader, URL allow-list and the demo-guarded async session"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -9,6 +9,15 @@ publish.workspace = true
 [dependencies]
 prost = "0.14"
 rust_decimal = "1"
+tokio = { workspace = true }
+serde = { workspace = true }
+toml = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 prost-build = "0.14"

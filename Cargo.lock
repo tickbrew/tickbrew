@@ -2745,10 +2745,17 @@ dependencies = [
 name = "tickbrew-ctrader"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "prost",
  "prost-build",
  "protox",
  "rust_decimal",
+ "rustls",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "toml",
 ]
 
 [[package]]

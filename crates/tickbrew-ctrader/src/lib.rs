@@ -1,9 +1,15 @@
-//! cTrader Open API protocol support: generated messages, framing, wire conversions and the
-//! campaign breakeven formula. No network code and no credentials live here.
+//! cTrader Open API support: generated messages, framing, wire conversions, the campaign
+//! breakeven formula, the credentials loader, the URL allow-list and the demo-guarded async
+//! [`session::Session`]. The session is read-only in this slice: it refuses every payload type
+//! that changes trading state.
 
 pub mod breakeven;
 pub mod convert;
+pub mod credentials;
 pub mod framing;
+pub mod rate;
+pub mod session;
+pub mod url;
 
 /// Messages generated from the vendored `.proto` files (they declare no package).
 #[allow(clippy::all, clippy::pedantic, missing_docs)]

@@ -52,33 +52,9 @@ fn now_ms() -> i64 {
 }
 
 /// Only the demo endpoint and loopback test servers are allowed; plaintext is loopback-only.
+/// Delegates to the shared allow-list in `tickbrew_ctrader::url`.
 pub fn validate_url(url: &str) -> Result<(), ProbeError> {
-    let bad = || ProbeError::BadUrl(url.to_string());
-    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("ws://") {
-        (false, r)
-    } else {
-        return Err(bad());
-    };
-    let auth = rest.strip_suffix('/').unwrap_or(rest);
-    let (host, port) = match auth.strip_prefix('[') {
-        Some(v6) => {
-            let (h, p) = v6.split_once(']').ok_or_else(bad)?;
-            (format!("[{h}]"), p.strip_prefix(':'))
-        }
-        None => match auth.split_once(':') {
-            Some((h, p)) => (h.to_string(), Some(p)),
-            None => (auth.to_string(), None),
-        },
-    };
-    let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
-    let ok = if tls {
-        host.eq_ignore_ascii_case("demo.ctraderapi.com")
-    } else {
-        (host == "127.0.0.1" || host == "[::1]") && port.is_some()
-    };
-    if ok && port_ok { Ok(()) } else { Err(bad()) }
+    tickbrew_ctrader::url::validate_url(url).map_err(|e| ProbeError::BadUrl(e.0))
 }
 
 macro_rules! call {
@@ -115,7 +91,8 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     };
     let mut demo = Vec::new();
     for a in &list.ctid_trader_account {
-        let live = a.is_live == Some(true);
+        // An absent isLive counts as live (S2).
+        let live = a.is_live != Some(false);
         let ev = if live { "account_refused" } else { "account" };
         c.emit(json!({"event":ev,"ctidTraderAccountId":a.ctid_trader_account_id,"isLive":a.is_live,
             "broker":a.broker_title_short,"traderLogin":a.trader_login,
