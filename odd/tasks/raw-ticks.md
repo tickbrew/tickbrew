@@ -72,9 +72,9 @@ is only the explicit `conflate_ms` a watcher asks for; plus the engine and sessi
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2-S5, S6 F4 | tickbrew-writer (agy Claude quota spent until about 2026-12-18); Risk: item 4 (async ordering of the tick path, session channel) → verifier | written; verifier and Neon running | `00a7a9a` |
-| T2 | S6 F1-F3, F5, F6 | tickbrew-writer, in parallel with T1 (disjoint surfaces); Risk: item 2 (credentials location rule) → verifier | written; verifier and Neon running | `d381feb` |
-| T3 | S7 | orchestrator | done | this commit |
+| T1 | S2-S5, S6 F4 | tickbrew-writer (agy Claude quota spent until about 2026-12-18); Risk: item 4 (async ordering of the tick path, session channel) → verifier | done (verifier PASS; Neon: no blocker, one batch, recheck 5/5 FIXED) | `00a7a9a`, `670f3b2` |
+| T2 | S6 F1-F3, F5, F6 | tickbrew-writer, in parallel with T1 (disjoint surfaces); Risk: item 2 (credentials location rule) → verifier | done (verifier PASS; same batch and recheck) | `d381feb`, `670f3b2` |
+| T3 | S7 | orchestrator | done | `6b4c838` |
 
 Route evidence: CLAUDE.md rule 3 sends Rust source to a writer. T1 and T2 are independent units with disjoint
 surfaces (T1: `tickbrew-ctrader` session, `tickbrew-ctrader-adapter`, `tickbrew-proto/src/lib.rs`, engine
@@ -140,3 +140,11 @@ F4 stays in T1 because it touches `session.rs`. Forecast: about 900 authored cha
   workspace 486 passed, 0 failed; parent re-ran `namespace conflate` (6 passed) and `credentials` (11 passed). The
   burst test uses wall-clock margins (5-25 messages in 1.5 s), not stress-tested. S7 docs committed with this
   entry. Next: Neon recheck limited to the batch items.
+- L6 (2026-12-14): Neon recheck (`neon-r2.md`) limited to the batch: 5/5 FIXED, `read` rule verified, no blocker.
+  New, carried to the next task that touches `crates/tickbrew-ctrader/src/credentials.rs` (no second batch): a
+  chained double symlink (`outside/dirlink -> repo/sub`, then `repo/sub/link-out.toml -> outside/c.toml`) loads,
+  because the canonical form of each lexical parent is checked but not its ancestors (fix: extend with
+  `real.ancestors()`); and `an_unprobeable_git_marker_fails_closed` cannot fail (the `0o000` directory makes
+  `canonicalize` fail first, and its root check runs after restoring the mode; fix: unit test of `holds_git_entry`).
+  Carried from L4: a one-sided spot during a failed reconnect handshake can pair across reconnects; `--socket ""`
+  passes `check_free`; the command log opens after the node starts. All tasks done; the feature is ready to publish.
