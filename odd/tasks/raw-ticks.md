@@ -148,3 +148,7 @@ F4 stays in T1 because it touches `session.rs`. Forecast: about 900 authored cha
   `canonicalize` fail first, and its root check runs after restoring the mode; fix: unit test of `holds_git_entry`).
   Carried from L4: a one-sided spot during a failed reconnect handshake can pair across reconnects; `--socket ""`
   passes `check_free`; the command log opens after the node starts. All tasks done; the feature is ready to publish.
+- L7 (2026-12-14): Maintainer choice, verbatim: "stacked-to-main en 2 PRs (Recomendado)". `d381feb` checked alone
+  (`cargo check --workspace --tests` in a detached worktree: ok). #30 `feat/raw-ticks-1-engine` (`03c125d`..`d381feb`,
+  T2, +363/-23) → `main`; #31 `feat/raw-ticks` (..this commit, T1, batch, T3, +1114/-120, size exception
+  recommended) → `feat/raw-ticks-1-engine`. Next feature: the egui-charts spike.
