@@ -222,8 +222,24 @@ fn clear_stale_socket(path: &Path) -> std::io::Result<()> {
 /// The fail-fast part of [`bind`]: a live engine or a file that is not a socket at `path` is an error, a stale
 /// socket is removed. Nothing is bound, so the check can run before the node starts and [`bind`] after it is
 /// ready.
+///
+/// The socket's parent directory must exist, as [`bind`] needs it: a missing one is the same `NotFound` error.
 pub fn check_free(path: &Path) -> std::io::Result<()> {
+    let parent = socket_parent(path);
+    if !std::fs::metadata(&parent)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", parent.display()),
+        ));
+    }
     clear_stale_socket(path)
+}
+
+fn socket_parent(path: &Path) -> std::path::PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    }
 }
 
 /// Binds the socket with mode 0600 and no permission window: it is created inside a fresh 0700 directory
@@ -235,10 +251,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
     clear_stale_socket(path)?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => std::path::PathBuf::from("."),
-    };
+    let parent = socket_parent(path);
     // Short names: a Unix socket path is limited to about 108 bytes.
     let tmp_dir = loop {
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);

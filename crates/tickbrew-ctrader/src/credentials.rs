@@ -42,6 +42,8 @@ pub enum ConfigError {
     Permissions(u32),
     Invalid { line: Option<usize> },
     NotDemo,
+    /// The file's directory or an ancestor holds a `.git` entry; the value is the path as given.
+    InsideGitWorkingTree(std::path::PathBuf),
 }
 
 impl fmt::Display for ConfigError {
@@ -59,6 +61,11 @@ impl fmt::Display for ConfigError {
                 write!(f, "credentials file is invalid (check the five required keys)")
             }
             Self::NotDemo => write!(f, "credentials file: environment must be \"demo\""),
+            Self::InsideGitWorkingTree(p) => write!(
+                f,
+                "credentials file {} lies inside a git working tree; keep it outside any repository",
+                p.display()
+            ),
         }
     }
 }
@@ -66,8 +73,19 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// Loads and validates the credentials file.
+///
+/// A file inside a git working tree (its directory or any ancestor holds a `.git` entry, file or directory) is
+/// refused before it is opened, so its contents are never read. Symlinks are resolved first.
 pub fn load(path: &Path) -> Result<Credentials, ConfigError> {
     use std::io::Read;
+    let resolved = std::fs::canonicalize(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
+    if resolved
+        .ancestors()
+        .skip(1)
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+    {
+        return Err(ConfigError::InsideGitWorkingTree(path.to_path_buf()));
+    }
     // One handle for the mode check and the read, so the file cannot change in between.
     let mut file = std::fs::File::open(path).map_err(|e| ConfigError::Unreadable(e.kind()))?;
     let meta = file.metadata().map_err(|e| ConfigError::Unreadable(e.kind()))?;
