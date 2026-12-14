@@ -2458,6 +2458,7 @@ dependencies = [
  "egui-charts",
  "serde_json",
  "tickbrew-client",
+ "tickbrew-proto",
  "tokio",
 ]
 

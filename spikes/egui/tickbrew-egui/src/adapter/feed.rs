@@ -12,13 +12,14 @@ use egui_charts::{
         Subscription, SubscriptionId,
     },
     model::Instrument,
+    services::{AccountEvent, Events},
     services::{SymbolQuery, SymbolSearch},
 };
 use tickbrew_client::{Client, ClientError, Transport, types::Quote};
 use tokio::{sync::mpsc::UnboundedSender, task::AbortHandle};
 
-use super::convert::quote_to_pushes;
-use crate::status::{FeedState, Repaint, StatusBoard};
+use super::{broker::run_account, convert::quote_to_pushes};
+use crate::status::{AccountBoard, FeedState, Repaint, StatusBoard};
 
 /// One search result, in this app's own type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,11 @@ pub enum Event {
         seq: u64,
         result: Result<Vec<Hit>, String>,
     },
+    /// The accounts the user can read (`search:?kind=account`).
+    AccountsDone {
+        seq: u64,
+        result: Result<Vec<Hit>, String>,
+    },
 }
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,6 +53,16 @@ pub(super) enum Cmd {
     AppSearch {
         seq: u64,
         text: String,
+    },
+    AppSearchAccounts {
+        seq: u64,
+        text: String,
+    },
+    /// Reads an account, then watches it; replaces the account connected before.
+    ConnectAccount {
+        path: String,
+        events: Events<AccountEvent>,
+        board: AccountBoard,
     },
     Search {
         query: SymbolQuery,
@@ -119,6 +135,7 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
             local.block_on(&runtime, async move {
                 let client = Rc::new(make_client());
                 let mut watches: HashMap<SubscriptionId, AbortHandle> = HashMap::new();
+                let mut account: Option<AbortHandle> = None;
                 // Ends when every `TickbrewFeed` is dropped; the pending tasks die with the `LocalSet`.
                 while let Some(cmd) = rx.recv().await {
                     match cmd {
@@ -139,10 +156,36 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
                             let (client, events, repaint) =
                                 (client.clone(), events.clone(), repaint.clone());
                             tokio::task::spawn_local(async move {
-                                let result = hits(&client, &text, 0, 50).await;
+                                let result = hits(&client, &text, "instrument", 0, 50).await;
                                 let _ = events.send(Event::SearchDone { seq, result });
                                 repaint();
                             });
+                        }
+                        Cmd::AppSearchAccounts { seq, text } => {
+                            let (client, events, repaint) =
+                                (client.clone(), events.clone(), repaint.clone());
+                            tokio::task::spawn_local(async move {
+                                let result = hits(&client, &text, "account", 0, MAX_LIMIT).await;
+                                let _ = events.send(Event::AccountsDone { seq, result });
+                                repaint();
+                            });
+                        }
+                        Cmd::ConnectAccount {
+                            path,
+                            events,
+                            board,
+                        } => {
+                            if let Some(old) = account.take() {
+                                old.abort();
+                            }
+                            let task = tokio::task::spawn_local(run_account(
+                                client.clone(),
+                                path,
+                                events,
+                                board,
+                                repaint.clone(),
+                            ));
+                            account = Some(task.abort_handle());
                         }
                         Cmd::Search { query, reply } => {
                             let client = client.clone();
@@ -157,7 +200,9 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
                                     .saturating_add(query.limit)
                                     .min(MAX_LIMIT as usize)
                                     as u32;
-                                let found = hits(&client, &query.text, query.offset, want).await;
+                                let found =
+                                    hits(&client, &query.text, "instrument", query.offset, want)
+                                        .await;
                                 reply.send(found.map_err(FeedError::Other).map(|hits| {
                                     hits.into_iter()
                                         .take(query.limit)
@@ -191,14 +236,15 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
     TickbrewFeed { tx }
 }
 
-/// `search:` for instruments, skipping `skip` and asking the Gateway for `want` in all.
+/// `search:` for one `kind` (`instrument` or `account`), skipping `skip` and asking the Gateway for `want` in all.
 async fn hits<T: Transport>(
     client: &Client<T>,
     text: &str,
+    kind: &str,
     skip: usize,
     want: u32,
 ) -> Result<Vec<Hit>, String> {
-    let search = client.search(text, Some("instrument"), Some(want.clamp(1, MAX_LIMIT)));
+    let search = client.search(text, Some(kind), Some(want.clamp(1, MAX_LIMIT)));
     let found = tokio::time::timeout(SEARCH_TIMEOUT, search)
         .await
         .map_err(|_| "the search timed out".to_owned())?
@@ -228,6 +274,10 @@ async fn run_watch<T: Transport>(
         board.update(|s| s.state = FeedState::Failed(message));
         repaint();
     };
+    // The subscription ended before the watch started: touch neither the status nor the network.
+    if !sink.is_active() {
+        return;
+    }
     board.reset(FeedState::Connecting);
     sink.set_status(SinkStatus::Connecting);
     repaint();

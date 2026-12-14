@@ -1,6 +1,8 @@
 //! The only module that imports `egui_charts`. The rest of the app uses [`Backend`], [`ChartView`], [`Hit`],
 //! [`Event`] and [`apply_theme`], which are this app's own types.
 
+mod account;
+mod broker;
 mod convert;
 mod feed;
 
@@ -8,17 +10,21 @@ use std::sync::{Arc, mpsc};
 
 use egui_charts::{
     ChartBuilder,
+    chart::{TradingLineOptions, render_trading_lines},
     data::Datafeed,
     model::Timeframe,
+    services::{AccountEvent, Broker, EventsReader},
     theme::{Theme, apply_to_egui},
     widget::Chart,
 };
 use tickbrew_client::{Client, Transport};
 
+use account::{AccountView, instrument_symbol};
+use broker::TickbrewBroker;
 use feed::{Cmd, TickbrewFeed, spawn_worker};
 pub use feed::{Event, Hit};
 
-use crate::status::{FeedStatus, Repaint, StatusBoard};
+use crate::status::{AccountBoard, AccountState, FeedStatus, Repaint, StatusBoard};
 
 /// The web client chrome, #151619.
 const CHROME: egui::Color32 = egui::Color32::from_rgb(0x15, 0x16, 0x19);
@@ -47,6 +53,15 @@ pub struct Backend {
     feed: TickbrewFeed,
     events: mpsc::Receiver<Event>,
     board: StatusBoard,
+    account: Option<AccountSession>,
+}
+
+/// The account the user picked: the read-only broker, the stream of its events, what the panel reads and what the
+/// events add up to.
+struct AccountSession {
+    reader: EventsReader<AccountEvent>,
+    board: AccountBoard,
+    view: AccountView,
 }
 
 impl Backend {
@@ -67,6 +82,7 @@ impl Backend {
             feed,
             events,
             board,
+            account: None,
         }
     }
 
@@ -83,8 +99,41 @@ impl Backend {
         });
     }
 
-    /// What the worker reported since the last call.
-    pub fn events(&self) -> Vec<Event> {
+    /// Lists the accounts the user can read; the answer arrives as [`Event::AccountsDone`] with the same `seq`.
+    pub fn accounts(&self, seq: u64, text: &str) {
+        self.feed.send(Cmd::AppSearchAccounts {
+            seq,
+            text: text.to_owned(),
+        });
+    }
+
+    /// Connects the read-only broker of the account `path`, replacing the one connected before. It reads the
+    /// account and watches its balance, orders and positions; nothing is ever sent to it.
+    pub fn open_account(&mut self, path: &str) {
+        let board = AccountBoard::default();
+        board.reset(path);
+        let broker = TickbrewBroker::new(self.feed.clone(), path, board.clone());
+        let (reader, events) = EventsReader::new();
+        broker.connect(events);
+        self.account = Some(AccountSession {
+            reader,
+            board,
+            view: AccountView::new(path),
+        });
+    }
+
+    /// What the account panel shows; `None` before an account is opened.
+    pub fn account_state(&self) -> Option<AccountState> {
+        self.account.as_ref().map(|a| a.board.snapshot())
+    }
+
+    /// What the worker reported since the last call. Also folds the broker's events into the chart lines.
+    pub fn events(&mut self) -> Vec<Event> {
+        if let Some(account) = &mut self.account {
+            for event in account.reader.take() {
+                account.view.apply(event);
+            }
+        }
         self.events.try_iter().collect()
     }
 
@@ -100,17 +149,25 @@ impl Backend {
             .with_timeframe(Timeframe::Sec1)
             .with_feed(feed)
             .build();
-        ChartView { chart }
+        ChartView {
+            chart,
+            symbol: symbol.to_owned(),
+        }
     }
 }
 
 pub struct ChartView {
     chart: Chart,
+    symbol: String,
 }
+
+/// The tick size when the Gateway has not listed the instrument.
+const DEFAULT_TICK: f64 = 0.00001;
 
 impl ChartView {
     pub fn set_symbol(&mut self, symbol: &str) {
         self.chart.set_symbol(symbol);
+        self.symbol = symbol.to_owned();
     }
 
     /// Opens the same symbol's feed again after a failure. Only a user action calls this; nothing retries.
@@ -118,7 +175,32 @@ impl ChartView {
         self.chart.reload_feed();
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// Draws the chart, then the order and position lines of the connected account that belong to this
+    /// instrument. Returns `true` when the user triggered a trading action on a line (drag, cancel, close,
+    /// reverse); it is dropped here, and nothing is sent anywhere.
+    pub fn show(&mut self, ui: &mut egui::Ui, backend: &Backend) -> bool {
         self.chart.show(ui);
+        let Some(account) = &backend.account else {
+            return false;
+        };
+        let state = account.board.snapshot();
+        let (orders, positions) = account.view.lines(&self.symbol, &state);
+        if orders.is_empty() && positions.is_empty() {
+            return false;
+        }
+        let tick = instrument_symbol(&self.symbol)
+            .and_then(|s| state.tick_sizes.get(&s).and_then(|t| convert::finite(t)))
+            .filter(|t| *t > 0.0)
+            .unwrap_or(DEFAULT_TICK);
+        let currency = state.currency.clone().unwrap_or_default();
+        let mut options = TradingLineOptions::new(&currency, tick);
+        // The affordances are drawn so the maintainer can see what egui-charts offers; every intent is dropped.
+        options.modify = true;
+        options.close = true;
+        options.reverse = true;
+        let mapping = self.chart.get_chart_mapping();
+        render_trading_lines(ui, &mapping, orders, positions, &options)
+            .action
+            .is_some()
     }
 }

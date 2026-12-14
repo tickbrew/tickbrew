@@ -67,6 +67,8 @@ struct Fake {
     stream_dropped: Arc<AtomicBool>,
     gets: Arc<Mutex<Vec<String>>>,
     get_body: Arc<Mutex<String>>,
+    /// When set, `open` waits for this signal before it answers.
+    open_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Transport for Fake {
@@ -82,6 +84,10 @@ impl Transport for Fake {
 
     async fn open(&self, _target: &Target<'_>) -> Result<FakeStream, ClientError> {
         self.opens.fetch_add(1, Ordering::SeqCst);
+        let gate = self.open_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if let Some(e) = self.refuse.lock().unwrap().clone() {
             return Err(e);
         }
@@ -402,16 +408,49 @@ fn search_with_limit_zero_or_an_offset_past_the_cap_answers_empty_without_a_requ
 fn a_sink_that_ends_while_the_watch_opens_leaves_the_status_untouched() {
     let fake = Fake::default();
     *fake.steps.lock().unwrap() = vec![quote_frame("1.1", "1.2", base_second_ns()), Step::Hang];
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.open_gate.lock().unwrap() = Some(gate.clone());
     let (feed, board) = feed_over(&fake);
     let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
-    drop(reader);
     feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    wait_for("the watch to be opening", || {
+        fake.opens.load(Ordering::SeqCst) == 1
+    });
+    drop(reader);
+    gate.notify_one();
     wait_for("the watch to be dropped", || {
         fake.stream_dropped.load(Ordering::SeqCst)
     });
     let status = board.snapshot();
     assert_eq!(status.state, FeedState::Connecting, "never went Live");
     assert_eq!((status.quotes, status.dropped), (0, 0));
+}
+
+#[test]
+fn a_sink_that_is_already_inactive_neither_resets_the_status_nor_opens_the_watch() {
+    let fake = Fake::default();
+    let (feed, board) = feed_over(&fake);
+    // A live watch that a stale subscribe must not disturb: its counters and state stay.
+    board.update(|s| {
+        s.state = FeedState::Live;
+        s.quotes = 7;
+    });
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    drop(reader);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    // The worker handles commands in order: once the search is answered, the subscribe has run.
+    *fake.get_body.lock().unwrap() = r#"{"results":[],"truncated":false}"#.into();
+    let (answer, reply) = ReplyReader::<Vec<Instrument>>::new();
+    feed.search(SymbolQuery::new("x"), reply);
+    wait_for("the search answer", || answer.take().is_some());
+    assert_eq!(
+        fake.opens.load(Ordering::SeqCst),
+        0,
+        "no WebSocket was opened"
+    );
+    let status = board.snapshot();
+    assert_eq!(status.state, FeedState::Live, "the status was not reset");
+    assert_eq!(status.quotes, 7);
 }
 
 #[test]

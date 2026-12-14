@@ -15,7 +15,7 @@ pub enum Dropped {
 }
 
 /// A finite `f64` from a decimal string; `None` for text, `inf` and `NaN`.
-fn finite(text: &str) -> Option<f64> {
+pub(super) fn finite(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
