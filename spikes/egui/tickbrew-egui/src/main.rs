@@ -1,7 +1,10 @@
 //! TickBrew egui spike: a native, read-only chart of a Gateway instrument. See `odd/tasks/egui-spike.md`.
+//!
+//! Set `TICKBREW_EGUI_STATS=1` to print one frame-statistics line (frames, fps, CPU ms per frame) to stderr each second.
 
 mod adapter;
 mod app;
+mod stats;
 mod status;
 
 fn main() -> eframe::Result {

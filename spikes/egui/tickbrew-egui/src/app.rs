@@ -26,6 +26,9 @@ pub struct App {
     account: Option<Hit>,
     /// Until when (egui time) the read-only note shows.
     note_until: f64,
+    stats: crate::stats::FrameStats,
+    /// Monotonic clock for the statistics (egui's own time stops advancing while idle, so it is not used).
+    started: std::time::Instant,
 }
 
 impl App {
@@ -44,6 +47,8 @@ impl App {
             accounts_seq: 0,
             account: None,
             note_until: 0.0,
+            stats: crate::stats::FrameStats::new(crate::stats::enabled_from_env()),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -108,7 +113,13 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.stats.enabled() {
+            let now = self.started.elapsed().as_secs_f64();
+            if let Some(line) = self.stats.frame(now, frame.info().cpu_usage) {
+                eprintln!("{line}");
+            }
+        }
         self.drain_events();
         let ctx = ui.ctx().clone();
         let mut open: Option<Hit> = None;
