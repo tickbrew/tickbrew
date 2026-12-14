@@ -34,6 +34,8 @@ pub enum Class {
 }
 
 const IN_FLIGHT_COMMAND: [&str; 3] = ["forwarded", "received", "pending"];
+/// The other command states of `docs/gateway-api-v1.md` `<command>` (`unknown` is handled on its own).
+const SETTLED_COMMAND: [&str; 5] = ["applied", "rejected", "refused", "converted", "superseded"];
 
 fn reason(text: &Option<String>) -> String {
     text.as_deref()
@@ -42,8 +44,9 @@ fn reason(text: &Option<String>) -> String {
 }
 
 /// Maps a TickBrew order state (`docs/gateway-api-v1.md` `<order>`) and its commands. Terminal states win, then
-/// `unknown`, then an in-flight command, then the states that are not settled, then the working ones; any other
-/// state fails closed as unknown.
+/// `unknown`; an order state this client does not know, or a command state outside the documented set, fails
+/// closed as unknown; then an in-flight command makes the order pending, then the states that are not settled,
+/// then the working ones.
 pub fn classify(order: &Order) -> Class {
     match order.state.as_str() {
         "filled" => return Class::Chart(OrderStatus::Filled),
@@ -57,11 +60,33 @@ pub fn classify(order: &Order) -> Class {
         }
         _ => {}
     }
+    if !matches!(
+        order.state.as_str(),
+        "forwarded"
+            | "received"
+            | "pending_update"
+            | "pending_cancel"
+            | "submitted"
+            | "accepted"
+            | "triggered"
+            | "partially_filled"
+    ) {
+        return Class::Unknown(format!("unrecognized state {:?}", order.state));
+    }
     if let Some(c) = order.commands.iter().find(|c| c.state == "unknown") {
         return Class::Unknown(format!(
             "{} command unknown{}",
             c.op,
             reason(&c.unknown_reason)
+        ));
+    }
+    if let Some(c) = order.commands.iter().find(|c| {
+        !IN_FLIGHT_COMMAND.contains(&c.state.as_str())
+            && !SETTLED_COMMAND.contains(&c.state.as_str())
+    }) {
+        return Class::Unknown(format!(
+            "{} command in unrecognized state {:?}",
+            c.op, c.state
         ));
     }
     if let Some(c) = order
@@ -155,6 +180,7 @@ pub fn order_view(order: &Order) -> (OrderRow, Option<AccountEvent>) {
 
 pub fn position_row(p: &Position) -> PositionRow {
     let mark = match p.state.as_str() {
+        "open" if cycle(p).is_none() => Mark::Unknown,
         "open" | "closed" => Mark::Plain,
         _ => Mark::Unknown,
     };
@@ -192,6 +218,42 @@ fn cycle(p: &Position) -> Option<(f64, f64)> {
         PositionSide::Short => (-qty, avg),
         PositionSide::Flat => (0.0, avg),
     })
+}
+
+const SCALE: f64 = 1e18;
+
+/// A decimal string as an integer of 1e-18 units, exact for plain decimals (`-12.345`); anything else (an
+/// exponent, more than 18 decimals) is rounded from its `f64`.
+fn scaled(text: &str, as_f64: f64) -> i128 {
+    let exact = (|| {
+        let t = text.trim();
+        let (neg, t) = match t.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, t.strip_prefix('+').unwrap_or(t)),
+        };
+        let (int, frac) = t.split_once('.').unwrap_or((t, ""));
+        if int.is_empty() && frac.is_empty() || frac.len() > 18 {
+            return None;
+        }
+        if !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let digits = format!("{int}{frac}{}", "0".repeat(18 - frac.len()));
+        let v: i128 = digits.parse().ok()?;
+        Some(if neg { -v } else { v })
+    })();
+    exact.unwrap_or((as_f64 * SCALE).round() as i128)
+}
+
+/// A cycle's signed quantity in 1e-18 units, for exact netting.
+fn exact_quantity(p: &Position) -> i128 {
+    let qty = finite(&p.quantity).unwrap_or(0.0);
+    let v = scaled(&p.quantity, qty);
+    match p.side {
+        PositionSide::Long => v,
+        PositionSide::Short => -v,
+        PositionSide::Flat => 0,
+    }
 }
 
 /// The cycles of every position of an account, and what was pushed to egui-charts for each symbol (egui-charts holds
@@ -250,11 +312,19 @@ impl PositionBook {
                 .filter(|p| p.state == "open")
                 .filter_map(|p| cycle(p))
                 .collect();
-            let net: f64 = open.iter().map(|(q, _)| q).sum();
+            // Netted on the decimal strings, converted to f64 only here, at the egui-charts edge.
+            let net = of
+                .iter()
+                .filter(|p| p.state == "open")
+                .map(|p| exact_quantity(p))
+                .sum::<i128>();
             let now = match open.as_slice() {
                 [] => None,
                 [(q, avg)] if *q != 0.0 => Some(ChartPosition::new(symbol.clone(), *q, *avg)),
-                _ if net != 0.0 => Some(ChartPosition::without_average_price(symbol.clone(), net)),
+                _ if net != 0 => Some(ChartPosition::without_average_price(
+                    symbol.clone(),
+                    net as f64 / SCALE,
+                )),
                 _ => None,
             };
             match (now, self.pushed.get(&symbol)) {
@@ -318,7 +388,7 @@ pub fn instrument_symbol(chart_symbol: &str) -> Option<String> {
 }
 
 /// What the events of one account add up to, on the UI thread. It only ever holds what egui-charts was pushed;
-/// `lines` then drops what the board says is not settled.
+/// `lines` then keeps only what the board says is charted and settled.
 pub struct AccountView {
     path: String,
     orders: Vec<ChartOrder>,
@@ -352,24 +422,20 @@ impl AccountView {
     }
 
     /// The working orders and open positions of the instrument `chart_symbol`, for `render_trading_lines`. An order
-    /// the board marks pending or unknown is dropped even if a working line of it was pushed earlier, and so is a
-    /// position of a symbol that has an unknown cycle.
+    /// the board does not mark as charted is dropped even if a working line of it was pushed earlier, and so is a
+    /// position of a symbol that has an unknown or unreadable cycle.
     pub fn lines<'a>(
         &'a self,
         chart_symbol: &str,
         state: &crate::status::AccountState,
     ) -> (Vec<&'a ChartOrder>, Vec<&'a ChartPosition>) {
-        let unsettled = |id: &str| {
-            state
-                .orders
-                .iter()
-                .any(|r| r.id == id && r.mark != Mark::Plain)
-        };
+        // An order is drawn only when the board positively says it is charted.
+        let charted = |id: &str| state.orders.iter().any(|r| r.id == id && r.on_chart);
         let orders = self
             .orders
             .iter()
             .filter(|o| o.status == OrderStatus::Working)
-            .filter(|o| !unsettled(&o.id.0))
+            .filter(|o| charted(&o.id.0))
             .filter(|o| on_instrument(chart_symbol, &self.path, &o.request.symbol))
             .collect();
         let positions = self

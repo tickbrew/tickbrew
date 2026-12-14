@@ -64,6 +64,8 @@ struct Fake {
     gets: Arc<Mutex<Vec<String>>>,
     opens: Arc<Mutex<Vec<String>>>,
     dropped: Arc<AtomicBool>,
+    /// A GET whose path ends with this waits until the gate is cleared.
+    gate: Arc<Mutex<Option<String>>>,
 }
 
 impl Fake {
@@ -99,6 +101,18 @@ impl Transport for Fake {
 
     async fn get(&self, target: &Target<'_>) -> Result<HttpReply, ClientError> {
         self.gets.lock().unwrap().push(target.path.to_owned());
+        loop {
+            let held = self
+                .gate
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|end| target.path.ends_with(end));
+            if !held {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         let routes = self.gets_for.lock().unwrap();
         Ok(
             match routes
@@ -655,4 +669,129 @@ fn connecting_another_account_ends_the_previous_watches() {
     wait_for("the first watches to be dropped", || {
         fake.dropped.load(Ordering::SeqCst)
     });
+}
+
+fn live_watches(fake: &Fake) {
+    fake.watch("/balance", vec![Step::Hang]);
+    fake.watch("/orders", vec![Step::Hang]);
+    fake.watch("/positions", vec![Step::Hang]);
+}
+
+#[test]
+fn a_failed_initial_read_is_disconnected_never_live() {
+    let fake = full();
+    fake.get(
+        "/49906084/orders",
+        503,
+        r#"{"error":{"code":"engine_unavailable","message":"down"}}"#,
+    );
+    live_watches(&fake);
+    let rig = rig(&fake);
+    let (reader, events) = EventsReader::new();
+    rig.broker.connect(events);
+    let mut all = Vec::new();
+    pump(&reader, &mut all, "disconnected", |all| {
+        names(all).contains(&"status:Disconnected".to_owned())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    all.extend(reader.take());
+    assert!(
+        !names(&all).contains(&"status:Live".to_owned()),
+        "{:?}",
+        names(&all)
+    );
+    assert!(matches!(
+        part(&rig.board, |s| s.parts.orders.clone()),
+        PartState::Failed(_)
+    ));
+    assert_eq!(fake.opened("/orders"), 0, "a failed part has no watch");
+}
+
+fn frame_failure(end: &str, frame: &str) -> (Fake, Rig) {
+    let fake = full();
+    live_watches(&fake);
+    fake.watches_for.lock().unwrap().retain(|(e, _)| e != end);
+    fake.watch(end, vec![Step::Frame(frame.to_owned()), Step::Hang]);
+    let rig = rig(&fake);
+    let (reader, events) = EventsReader::new();
+    std::mem::forget(reader);
+    rig.broker.connect(events);
+    (fake, rig)
+}
+
+#[test]
+fn an_unrecognized_or_missing_frame_type_fails_that_watch_visibly() {
+    for (end, frame) in [
+        ("/orders", r#"{"type":"bogus"}"#),
+        ("/orders", r#"{}"#),
+        ("/positions", r#"{"type":"bogus"}"#),
+        ("/positions", r#"{}"#),
+        ("/balance", r#"{"type":"bogus"}"#),
+        ("/balance", r#"{}"#),
+    ] {
+        let (_fake, rig) = frame_failure(end, frame);
+        wait_for("the watch to fail", || {
+            let p = rig.board.snapshot().parts;
+            let got = match end {
+                "/orders" => p.orders,
+                "/positions" => p.positions,
+                _ => p.balance,
+            };
+            matches!(got, PartState::Failed(_))
+        });
+    }
+}
+
+#[test]
+fn a_closed_frame_is_accepted_and_the_watch_stays_open() {
+    let (_fake, rig) = frame_failure("/orders", r#"{"type":"closed","reason":"renamed"}"#);
+    wait_for("orders live", || {
+        part(&rig.board, |s| s.parts.orders.clone()) == PartState::Live
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        part(&rig.board, |s| s.parts.orders.clone()),
+        PartState::Live
+    );
+}
+
+#[test]
+fn an_account_that_cannot_be_read_leaves_no_other_part_loading() {
+    let fake = Fake::default();
+    fake.get(
+        "/49906084",
+        403,
+        r#"{"error":{"code":"forbidden","message":"no read right"}}"#,
+    );
+    let rig = rig(&fake);
+    let (reader, events) = EventsReader::new();
+    rig.broker.connect(events);
+    let mut all = Vec::new();
+    pump(&reader, &mut all, "the failure", |all| {
+        names(all).contains(&"status:Disconnected".to_owned())
+    });
+    let p = rig.board.snapshot().parts;
+    assert!(matches!(p.account, PartState::Failed(_)));
+    for other in [p.instruments, p.balance, p.orders, p.positions] {
+        assert_eq!(other, PartState::Idle);
+    }
+}
+
+#[test]
+fn a_stream_dropped_during_the_account_read_makes_no_more_requests_and_leaves_the_board() {
+    let fake = full();
+    *fake.gate.lock().unwrap() = Some("/49906084".into());
+    let rig = rig(&fake);
+    let (reader, events) = EventsReader::new();
+    rig.broker.connect(events);
+    wait_for("the account request", || fake.requests() == 1);
+    drop(reader);
+    *fake.gate.lock().unwrap() = None;
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(fake.requests(), 1, "no request after the stream ended");
+    assert_eq!(
+        part(&rig.board, |s| s.parts.account.clone()),
+        PartState::Loading,
+        "the board was not touched after the stream ended"
+    );
 }

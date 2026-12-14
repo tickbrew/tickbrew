@@ -476,3 +476,108 @@ fn the_symbol_of_an_instrument_path_is_decoded() {
     );
     assert_eq!(instrument_symbol("nonsense"), None);
 }
+
+#[test]
+fn a_command_state_outside_the_documented_set_fails_closed_as_unknown() {
+    for state in ["from_the_future", ""] {
+        assert!(
+            matches!(
+                classify(&order("accepted", &command("cancel", state))),
+                Class::Unknown(_)
+            ),
+            "command state {state:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unrecognized_order_state_is_unknown_even_with_an_in_flight_command() {
+    assert_eq!(
+        classify(&order("from_the_future", &command("cancel", "forwarded"))),
+        Class::Unknown("unrecognized state \"from_the_future\"".into())
+    );
+}
+
+#[test]
+fn an_order_whose_price_became_unreadable_is_not_drawn() {
+    let chart = format!("{ACCOUNT}/instruments/cfd/EURUSD");
+    let mut view = AccountView::new(ACCOUNT);
+    let working = order("accepted", "");
+    feed_view(&mut view, &working);
+    let mut bad = working.clone();
+    bad.price = Some("abc".into());
+    // No event for the unreadable update; the board row is plain but not charted.
+    feed_view(&mut view, &bad);
+    assert!(
+        view.lines(&chart, &state_of(vec![bad], vec![]))
+            .0
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_order_missing_from_the_board_is_not_drawn() {
+    let chart = format!("{ACCOUNT}/instruments/cfd/EURUSD");
+    let mut view = AccountView::new(ACCOUNT);
+    feed_view(&mut view, &order("accepted", ""));
+    // A later snapshot left the order out.
+    assert!(view.lines(&chart, &state_of(vec![], vec![])).0.is_empty());
+}
+
+#[test]
+fn a_terminal_order_not_yet_drained_is_not_drawn() {
+    let chart = format!("{ACCOUNT}/instruments/cfd/EURUSD");
+    let mut view = AccountView::new(ACCOUNT);
+    feed_view(&mut view, &order("accepted", ""));
+    // The board already has the order unknown then filled; the view still holds the working event.
+    for later in [order("unknown", ""), order("filled", "")] {
+        assert!(
+            view.lines(&chart, &state_of(vec![later], vec![]))
+                .0
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn an_open_cycle_that_became_unreadable_is_unknown_and_its_line_dropped() {
+    let chart = format!("{ACCOUNT}/instruments/cfd/EURUSD");
+    let mut view = AccountView::new(ACCOUNT);
+    let mut book = PositionBook::default();
+    let open = position("P1", 1, "EURUSD", "open", "long", "1", "1.08");
+    for e in book.replace(vec![open.clone()]) {
+        view.apply(e);
+    }
+    let bad = position("P1", 1, "EURUSD", "open", "long", "many", "1.08");
+    for e in book.upsert(bad.clone()) {
+        view.apply(e);
+    }
+    assert_eq!(position_row(&bad).mark, Mark::Unknown);
+    assert!(
+        view.lines(&chart, &state_of(vec![], vec![bad]))
+            .1
+            .is_empty()
+    );
+}
+
+#[test]
+fn open_cycles_net_exactly_without_a_float_residue() {
+    let mut book = PositionBook::default();
+    let events = book.replace(vec![
+        position("A", 1, "EURUSD", "open", "long", "0.1", "1.0"),
+        position("B", 2, "EURUSD", "open", "long", "0.2", "1.0"),
+        position("C", 3, "EURUSD", "open", "short", "0.3", "1.0"),
+    ]);
+    assert!(
+        events.is_empty(),
+        "net is flat, nothing was pushed: {events:?}"
+    );
+    // And a real net of 0.3 - 0.1 - 0.2 + 1 is exactly 1.
+    let events = book.replace(vec![
+        position("A", 1, "EURUSD", "open", "long", "0.1", "1.0"),
+        position("B", 2, "EURUSD", "open", "long", "0.2", "1.0"),
+        position("C", 3, "EURUSD", "open", "short", "0.3", "1.0"),
+        position("D", 4, "EURUSD", "open", "long", "1", "1.0"),
+    ]);
+    assert_eq!(positions_of(&events), [("EURUSD".to_owned(), 1.0, None)]);
+}

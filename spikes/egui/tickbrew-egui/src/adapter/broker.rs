@@ -51,9 +51,7 @@ impl Broker for TickbrewBroker {
         });
         if !sent {
             self.board.reset(&self.path);
-            self.board.update(|s| {
-                s.parts.account = PartState::Failed("the Gateway worker has stopped".into())
-            });
+            fail_account(&self.board, "the Gateway worker has stopped".into());
             events.push(AccountEvent::Status(SinkStatus::Disconnected));
         }
     }
@@ -74,6 +72,16 @@ impl Broker for TickbrewBroker {
     fn account_id(&self) -> &str {
         &self.path
     }
+}
+
+/// The account cannot be read: its part failed, and the others are not coming, so none stays "loading".
+fn fail_account(board: &AccountBoard, why: String) {
+    board.update(|s| {
+        s.parts = crate::status::AccountParts {
+            account: PartState::Failed(why),
+            ..Default::default()
+        }
+    });
 }
 
 /// What the three watches share (never held across an await).
@@ -112,7 +120,11 @@ pub(super) async fn run_account<T: Transport>(
     };
 
     // The account record: without it nothing else is asked.
-    match client.account(&path).await {
+    let read = client.account(&path).await;
+    if !events.is_active() {
+        return;
+    }
+    match read {
         Ok(a) => board.update(|s| {
             s.owner = Some(a.owner);
             s.oms = Some(a.oms);
@@ -120,12 +132,17 @@ pub(super) async fn run_account<T: Transport>(
             s.parts.account = PartState::Ready;
         }),
         Err(e) => {
-            fail_read(|p| &mut p.account, &e);
+            fail_account(&board, e.to_string());
+            repaint();
             events.push(AccountEvent::Status(SinkStatus::Disconnected));
             return;
         }
     }
-    match client.instruments(&path).await {
+    let read = client.instruments(&path).await;
+    if !events.is_active() {
+        return;
+    }
+    match read {
         Ok(list) => board.update(|s| {
             s.tick_sizes = list
                 .instruments
@@ -136,27 +153,44 @@ pub(super) async fn run_account<T: Transport>(
         }),
         Err(e) => fail_read(|p| &mut p.instruments, &e),
     }
-    match client.balance(&path).await {
+    let read = client.balance(&path).await;
+    if !events.is_active() {
+        return;
+    }
+    match read {
         Ok(b) => apply_balance(&shared, b),
         // Not reported by the engine yet: no balance, not a failure. The watch brings it.
         Err(ClientError::NotFound(_)) => board.update(|s| s.parts.balance = PartState::Ready),
         Err(e) => fail_read(|p| &mut p.balance, &e),
     }
-    match client.orders(&path).await {
-        Ok(list) => apply_orders(&shared, list.orders, true),
-        Err(e) => fail_read(|p| &mut p.orders, &e),
-    }
-    match client.positions(&path).await {
-        Ok(list) => apply_positions(&shared, list.positions, true),
-        Err(e) => fail_read(|p| &mut p.positions, &e),
-    }
+    let read = client.orders(&path).await;
     if !events.is_active() {
         return;
     }
-    events.push(AccountEvent::Status(SinkStatus::Live));
+    match read {
+        Ok(list) => apply_orders(&shared, list.orders, true),
+        Err(e) => fail_read(|p| &mut p.orders, &e),
+    }
+    let read = client.positions(&path).await;
+    if !events.is_active() {
+        return;
+    }
+    match read {
+        Ok(list) => apply_positions(&shared, list.positions, true),
+        Err(e) => fail_read(|p| &mut p.positions, &e),
+    }
+    let state = board.snapshot().parts;
+    // Live only when the balance, orders and positions were all read; the failed ones stay shown as failed.
+    let read_all = ![&state.balance, &state.orders, &state.positions]
+        .iter()
+        .any(|p| matches!(p, PartState::Failed(_)));
+    events.push(AccountEvent::Status(if read_all {
+        SinkStatus::Live
+    } else {
+        SinkStatus::Disconnected
+    }));
     repaint();
 
-    let state = board.snapshot().parts;
     let balance = async {
         if matches!(state.balance, PartState::Failed(_)) {
             return;
@@ -168,11 +202,15 @@ pub(super) async fn run_account<T: Transport>(
             &shared,
             |p| &mut p.balance,
             |msg| {
-                if msg["type"] == "closed" {
-                    return Ok(());
+                match msg["type"].as_str() {
+                    Some("balance") => {
+                        let b =
+                            serde_json::from_value::<Balance>(msg).map_err(|e| e.to_string())?;
+                        apply_balance(&shared, b);
+                    }
+                    Some("closed") => {}
+                    other => return Err(unexpected_type(other)),
                 }
-                let b = serde_json::from_value::<Balance>(msg).map_err(|e| e.to_string())?;
-                apply_balance(&shared, b);
                 Ok(())
             },
         )
@@ -200,7 +238,8 @@ pub(super) async fn run_account<T: Transport>(
                             .map_err(|e| e.to_string())?;
                         apply_orders(&shared, vec![order], false);
                     }
-                    _ => {}
+                    Some("closed") => {}
+                    other => return Err(unexpected_type(other)),
                 }
                 Ok(())
             },
@@ -229,7 +268,8 @@ pub(super) async fn run_account<T: Transport>(
                             .map_err(|e| e.to_string())?;
                         apply_positions(&shared, vec![position], false);
                     }
-                    _ => {}
+                    Some("closed") => {}
+                    other => return Err(unexpected_type(other)),
                 }
                 Ok(())
             },
@@ -237,6 +277,13 @@ pub(super) async fn run_account<T: Transport>(
         .await;
     };
     tokio::join!(balance, orders, positions);
+}
+
+fn unexpected_type(got: Option<&str>) -> String {
+    match got {
+        Some(t) => format!("unrecognized frame type {t:?}"),
+        None => "a frame without a type".into(),
+    }
 }
 
 /// One watch, from open to its end. Any failure is shown and ends it; it is never reopened.

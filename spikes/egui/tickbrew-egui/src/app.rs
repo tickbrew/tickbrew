@@ -207,9 +207,18 @@ impl eframe::App for App {
                                 format!("accounts failed: {why}"),
                             );
                         }
-                        None => {
-                            ui.label("loading accounts");
-                        }
+                        None => match &self.link {
+                            // `whoami` failed: no account list is coming, and the link line says why.
+                            Some(Err(why)) => {
+                                ui.colored_label(
+                                    egui::Color32::LIGHT_RED,
+                                    format!("accounts not loaded: {why}"),
+                                );
+                            }
+                            _ => {
+                                ui.label("loading accounts");
+                            }
+                        },
                     }
                 });
                 match &self.hits {
@@ -266,6 +275,8 @@ impl eframe::App for App {
                 (Some(chart), Some(backend)) => {
                     if chart.show(ui, backend) {
                         self.note_until = now + NOTE_SECONDS;
+                        // Now, so the note shows at once; then once more when it expires, so it goes away.
+                        ui.request_repaint();
                         ui.request_repaint_after(std::time::Duration::from_secs_f64(NOTE_SECONDS));
                     }
                 }
