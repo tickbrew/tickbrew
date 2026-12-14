@@ -266,6 +266,10 @@ impl eframe::App for App {
         let note = now < self.note_until;
         egui::CentralPanel::default().show(ui, |ui| {
             if note {
+                // Wake once more when the note expires, even if nothing else repaints an idle window.
+                ui.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (self.note_until - now).max(0.0),
+                ));
                 ui.colored_label(
                     egui::Color32::YELLOW,
                     "read-only: this client never places, cancels or modifies an order; the action was ignored",
@@ -275,9 +279,8 @@ impl eframe::App for App {
                 (Some(chart), Some(backend)) => {
                     if chart.show(ui, backend) {
                         self.note_until = now + NOTE_SECONDS;
-                        // Now, so the note shows at once; then once more when it expires, so it goes away.
+                        // Now, so the note shows at once; the frame that shows it schedules the expiry wakeup.
                         ui.request_repaint();
-                        ui.request_repaint_after(std::time::Duration::from_secs_f64(NOTE_SECONDS));
                     }
                 }
                 _ => {

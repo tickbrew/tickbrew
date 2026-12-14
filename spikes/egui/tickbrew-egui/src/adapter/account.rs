@@ -223,8 +223,8 @@ fn cycle(p: &Position) -> Option<(f64, f64)> {
 const SCALE: f64 = 1e18;
 
 /// A decimal string as an integer of 1e-18 units, exact for plain decimals (`-12.345`); anything else (an
-/// exponent, more than 18 decimals) is rounded from its `f64`.
-fn scaled(text: &str, as_f64: f64) -> i128 {
+/// exponent, more than 18 decimals) is rounded from its `f64`. `None` when the value does not fit.
+fn scaled(text: &str, as_f64: f64) -> Option<i128> {
     let exact = (|| {
         let t = text.trim();
         let (neg, t) = match t.strip_prefix('-') {
@@ -240,19 +240,24 @@ fn scaled(text: &str, as_f64: f64) -> i128 {
         }
         let digits = format!("{int}{frac}{}", "0".repeat(18 - frac.len()));
         let v: i128 = digits.parse().ok()?;
-        Some(if neg { -v } else { v })
+        if neg { v.checked_neg() } else { Some(v) }
     })();
-    exact.unwrap_or((as_f64 * SCALE).round() as i128)
+    if exact.is_some() {
+        return exact;
+    }
+    // Not a plain decimal. Convert only a value that fits; never a saturating cast.
+    let v = (as_f64 * SCALE).round();
+    (v.is_finite() && v.abs() < i128::MAX as f64).then(|| v as i128)
 }
 
 /// A cycle's signed quantity in 1e-18 units, for exact netting.
-fn exact_quantity(p: &Position) -> i128 {
+fn exact_quantity(p: &Position) -> Option<i128> {
     let qty = finite(&p.quantity).unwrap_or(0.0);
-    let v = scaled(&p.quantity, qty);
+    let v = scaled(&p.quantity, qty)?;
     match p.side {
-        PositionSide::Long => v,
-        PositionSide::Short => -v,
-        PositionSide::Flat => 0,
+        PositionSide::Long => Some(v),
+        PositionSide::Short => v.checked_neg(),
+        PositionSide::Flat => Some(0),
     }
 }
 
@@ -313,11 +318,14 @@ impl PositionBook {
                 .filter_map(|p| cycle(p))
                 .collect();
             // Netted on the decimal strings, converted to f64 only here, at the egui-charts edge.
-            let net = of
+            // An overflow makes the symbol Unknown: no event, no invented flat, no wrapped quantity.
+            let Some(net) = of
                 .iter()
                 .filter(|p| p.state == "open")
-                .map(|p| exact_quantity(p))
-                .sum::<i128>();
+                .try_fold(0i128, |acc, p| acc.checked_add(exact_quantity(p)?))
+            else {
+                continue;
+            };
             let now = match open.as_slice() {
                 [] => None,
                 [(q, avg)] if *q != 0.0 => Some(ChartPosition::new(symbol.clone(), *q, *avg)),

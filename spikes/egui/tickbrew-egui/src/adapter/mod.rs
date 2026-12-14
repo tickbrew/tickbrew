@@ -149,10 +149,7 @@ impl Backend {
             .with_timeframe(Timeframe::Sec1)
             .with_feed(feed)
             .build();
-        ChartView {
-            chart,
-            symbol: symbol.to_owned(),
-        }
+        ChartView::new(chart, symbol)
     }
 }
 
@@ -164,7 +161,38 @@ pub struct ChartView {
 /// The tick size when the Gateway has not listed the instrument.
 const DEFAULT_TICK: f64 = 0.00001;
 
+/// Turns off every trading control egui-charts draws by default. The app is read-only: no SELL/BUY quote
+/// boxes (the B and S shortcuts act only while they are drawn) and no quote panel with order buttons.
+fn read_only_config(config: &mut egui_charts::config::ChartConfig) {
+    config.show_quote_boxes = false;
+    config.quote_panel = false;
+}
+
+/// The options of the order and position lines: informational only, with no drag, close, reverse, TP/SL,
+/// exit or submit affordance and no menus. `TradingLineOptions::new` starts with all of them off; this
+/// function names them so a test pins it.
+fn line_options<'a>(currency: &'a str, tick: f64) -> TradingLineOptions<'a> {
+    let mut options = TradingLineOptions::new(currency, tick);
+    options.modify = false;
+    options.close = false;
+    options.reverse = false;
+    options.take_profit = false;
+    options.stop_loss = false;
+    options.order_exits = false;
+    options.submit = false;
+    options.menu = None;
+    options
+}
+
 impl ChartView {
+    fn new(mut chart: Chart, symbol: &str) -> Self {
+        read_only_config(chart.config_mut());
+        Self {
+            chart,
+            symbol: symbol.to_owned(),
+        }
+    }
+
     pub fn set_symbol(&mut self, symbol: &str) {
         self.chart.set_symbol(symbol);
         self.symbol = symbol.to_owned();
@@ -193,14 +221,40 @@ impl ChartView {
             .filter(|t| *t > 0.0)
             .unwrap_or(DEFAULT_TICK);
         let currency = state.currency.clone().unwrap_or_default();
-        let mut options = TradingLineOptions::new(&currency, tick);
-        // The affordances are drawn so the maintainer can see what egui-charts offers; every intent is dropped.
-        options.modify = true;
-        options.close = true;
-        options.reverse = true;
+        let options = line_options(&currency, tick);
         let mapping = self.chart.get_chart_mapping();
         render_trading_lines(ui, &mapping, orders, positions, &options)
             .action
             .is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chart_hides_every_trading_control() {
+        // Start from a chart that has them on, as egui-charts builds it.
+        let mut chart = ChartBuilder::new().build();
+        chart.config_mut().show_quote_boxes = true;
+        chart.config_mut().quote_panel = true;
+        let view = ChartView::new(chart, "instrument:/x");
+        assert!(!view.chart.config().show_quote_boxes);
+        assert!(!view.chart.config().quote_panel);
+    }
+
+    #[test]
+    fn a_default_built_chart_has_the_quote_boxes_off() {
+        let view = ChartView::new(ChartBuilder::new().build(), "instrument:/x");
+        assert!(!view.chart.config().show_quote_boxes);
+    }
+
+    #[test]
+    fn the_trading_lines_offer_no_action() {
+        let o = line_options("USD", 0.01);
+        assert!(!o.modify && !o.close && !o.reverse);
+        assert!(!o.take_profit && !o.stop_loss && !o.order_exits && !o.submit);
+        assert!(o.menu.is_none());
     }
 }

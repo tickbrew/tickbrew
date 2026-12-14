@@ -581,3 +581,22 @@ fn open_cycles_net_exactly_without_a_float_residue() {
     ]);
     assert_eq!(positions_of(&events), [("EURUSD".to_owned(), 1.0, None)]);
 }
+
+#[test]
+fn a_quantity_sum_that_overflows_makes_the_symbol_unknown() {
+    // Two Long cycles whose exact sum does not fit in 1e-18 units.
+    let big = "100000000000000000000";
+    let mut book = PositionBook::default();
+    let events = book.replace(vec![
+        position("P1", 1, "EURUSD", "open", "long", big, "1.0"),
+        position("P2", 2, "EURUSD", "open", "long", big, "1.0"),
+    ]);
+    assert!(events.is_empty(), "no flat and no wrapped quantity");
+    // A Long 1e25 against a Short 2e25 does not fit either (an exponent goes through f64).
+    let mut book = PositionBook::default();
+    let events = book.replace(vec![
+        position("P1", 1, "EURUSD", "open", "long", "1e25", "1.0"),
+        position("P2", 2, "EURUSD", "open", "short", "2e25", "1.0"),
+    ]);
+    assert!(events.is_empty(), "no flat and no wrapped quantity");
+}
