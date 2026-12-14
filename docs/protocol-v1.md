@@ -73,6 +73,35 @@ tokens. Without `--config` the engine uses the development configuration below.
   NautilusTrader can represent; `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
   stderr before it opens the socket.
 
+### cTrader account (optional)
+
+A `ctrader` list adds a cTrader account next to the simulated ones; at most one entry in this slice:
+
+```json
+"ctrader":[{"id":"CT-1","credentials":"/home/me/.config/tickbrew/ctrader-demo.toml",
+            "ctid_trader_account_id":49906084,"symbols":["EURUSD"]}]
+```
+
+- `id` is the account's wire id, with the same rules as simulated ids and unique across both lists. `symbols` are
+  the venue's symbol names the engine loads and streams. Optional `url` defaults to
+  `wss://demo.ctraderapi.com:5035`; the session refuses every other host except loopback (tests).
+- `credentials` is the absolute path of a TOML file with `environment = "demo"`, `client_id`, `client_secret`,
+  `access_token` and `refresh_token`. Keep it outside any repository or workspace and give it mode `600`: the
+  engine refuses a file readable by group or others, or whose `environment` is not `demo`. Only the engine reads the
+  file; its contents never appear in logs, errors, events or Gateway responses, and the path is the only part that
+  reaches `engine-config.json`.
+- Demo only: before authenticating, the engine checks that the token's account list holds the configured account
+  and that the venue reports it as demo (`isLive` false; an absent `isLive` counts as live); otherwise it exits
+  without authenticating any account. Other accounts in the list, live ones included, are never authenticated.
+- At startup the engine connects, resolves the account's OMS and currency, and lets NautilusTrader reconcile its
+  balance, orders and positions (scoped to the configured symbols). The account is announced with `account_update`,
+  never in `hello`, under `adapter:/cTrader/<brokerTitleShort>/<demo|live>/<traderLogin>` (`docs/namespace-v2.md`).
+- Read-only in this slice: the session's request allow-list carries no trading message, so `submit_order`,
+  `cancel_order` and `modify_order` for this account reach NautilusTrader and come back `rejected` with the reason
+  "trading is disabled for cTrader accounts in this slice".
+- A connection or authentication failure at startup makes the engine exit nonzero with a message naming the
+  account; there is no fallback.
+
 ## Engine → Gateway
 
 ### `hello`
@@ -273,6 +302,10 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
   one id apart.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
+- For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of
+  each position, closed ones included, and sends them again on every new connection, right after the retained
+  `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
+  Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
 
 ### `error`
 

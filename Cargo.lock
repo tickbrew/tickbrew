@@ -2807,12 +2807,17 @@ dependencies = [
  "nautilus-sandbox",
  "nautilus-system",
  "nautilus-trading",
+ "prost",
  "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
+ "tickbrew-ctrader",
+ "tickbrew-ctrader-adapter",
+ "tickbrew-gateway",
  "tickbrew-proto",
  "tokio",
+ "tungstenite 0.30.0",
  "ustr",
 ]
 

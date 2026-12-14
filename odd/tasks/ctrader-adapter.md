@@ -156,12 +156,12 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T1 | S2, S3 | agy (quota cut mid-run), finished by tickbrew-writer; Risk: item 2 (credentials, live-account guard) → verifier | done (verifier + Neon, one correction batch, recheck FIXED) | `a04d5ea`, `8a3287a` |
 | T2 | S4, S10 | tickbrew-writer (agy quota spent) | done (Neon recheck: 5/5 FIXED; 5 new races carried into T3) | `264585d`, `1aca66c` |
 | T3 | S2, S5 | tickbrew-writer (agy quota spent); Risk: item 2 (no trading request on the wire) → verifier | done (verifier PASS; Neon recheck 4/4 FIXED; 1 new major + 1 minor carried into T4) | `be38268`, `bd80a82` |
-| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | in progress (plus T5 close-reason race and T3 release races) | |
+| T4 | S6 | tickbrew-writer (agy quota spent); Risk: item 2 (credentials path in configuration) → verifier | done (verifier PASS; Neon: no blocker, 1 major + 3 minors in one batch; recheck 4/4 FIXED; 2 new carried to the next engine task) | `bdcb5b4`, `febab6d`, `132ee4a` |
 | T0 | S8 | orchestrator (contract `docs/namespace-v2.md`, first drafted as `instruments-v1.md`) | done | `ed6d120`, `205738b`, this commit |
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
-| T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | open | |
-| T7 | S7 | orchestrator (run with authorization, browser session) + writer for docs | open | |
+| T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | moved to its own feature after the maintainer's browser tests (L18) | |
+| T7 | S7 | orchestrator (run with authorization, browser session; docs by the orchestrator) | done (L22, L23); maintainer browser test pending | `8123fea`, `e065d68` |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
 crate, so they run one after the other, not in parallel. T5 (namespace v2 in Gateway, engine and CLI) has a surface disjoint
@@ -364,3 +364,95 @@ a price rule is decided (execution slice). Neon recheck (`neon-t3-r2.md`): block
 subscribe answer arriving after `release_spots` records the symbol again (major), and the handshake unsubscribe
 swallows every remote error and skips the rate limiter (minor). Both sent to the running T4 writer as items T4-a and
 T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer with the T5 close-reason race.
+
+- L17 (2026-12-12): T4 writer report. Workspace suite green (exit 0); parent re-ran
+  `cargo test -p tickbrew-engine --test ctrader` (6 passed); diff inside the t4.md surfaces. Committed bdcb5b4.
+  Deviations to settle: (1) the engine retains the last `position_event` of each cTrader position and replays it
+  after `hello`/`account_update`/`account_balance` (NT reconciles before any Gateway connects);
+  `docs/protocol-v1.md` needs that line. (2) Optional `url` on the `ctrader` entry (default
+  `wss://demo.ctraderapi.com:5035`) for loopback tests; the session allow-list still refuses other hosts. (3) The e2e
+  lives in `crates/tickbrew-engine/tests/ctrader.rs`. (4) NT reconciliation is turned on only with a cTrader entry,
+  scoped by `reconciliation_instrument_ids` to the cTrader instruments, startup delay 0. (5) Gateway user
+  `settings.accounts` still refuses a cTrader id (harmless while trading is off). No test for the T4-b rate-limiter
+  path and no e2e for a rename racing a live watch. Next: independent verifier (risk 2) and Neon on bdcb5b4, one
+  correction batch, recheck limited to blockers.
+
+- L18 (2026-12-12): T4 independent verifier (risk 2) on `bdcb5b4`: S2, S6, T4-a/T4-b and the rename close reason
+  PASS, no blocker. Advisories: a disallowed `url` exits 1 at connect instead of 2 at configuration (nothing
+  connects); "outside the workspace" for the credentials file is not enforced (absolute path, mode 600, `demo` are);
+  a rename tells a just-revoked watcher the new name (pre-existing); Gateway `settings.accounts` refuses a cTrader id;
+  no test for the T4-b limiter path nor an e2e for a rename racing a live watch. Probes: seven hostile `url` values
+  refused before any socket, marker secrets absent from every engine output. `docs/protocol-v1.md` gained the
+  position replay line (`febab6d`). Maintainer decision, verbatim answer: "T4 → T7 → PR; T8 aparte (Recomendado)"
+  (close T4, then T7 and the browser test, publish this feature without T8; S10/T8 becomes its own feature after
+  the maintainer's tests).
+
+
+- L19 (2026-12-12): T4 correction batch `132ee4a` (tickbrew-writer): Neon's major (a revoked watcher was told the
+  renamed account's new name; now `renamed` only when the caller holds the right under the new name, else
+  `grant_revoked`), netting cycles kept in the replay (key adds `ts_opened`), `ctrader[].url` checked in `setup()`
+  (exit 2, nothing bound), socket bound only after the node is ready and none left on a startup failure. Workspace
+  suite green (writer); parent re-ran `cargo test -p tickbrew-engine --test ctrader`: 9 passed. Neon's other T4
+  note (`release_spots` bypasses the rate limiter, pre-existing from T3) and the verifier advisories (Gateway
+  `settings.accounts` refuses a cTrader id; "outside the workspace" unenforced) are follow-ups. The writer left a
+  self-matching `until ! pgrep -f` wait loop running; killed, and `.claude/agents/tickbrew-writer.md` now forbids it.
+  T7 live run authorized by the maintainer ("Autorizo la corrida en la demo 49906084 (Recomendado)") and attempted
+  on Saturday 08:50 CST: the engine stopped at startup with `server error CANT_ROUTE_REQUEST: Cannot route request`
+  and left no socket file; the read-only probe (`ctrader-probe --account 49906084 --seconds 5`, no `--trade`), which
+  passed on 2026-12-11, fails the same way right after the account list (two live accounts refused, never
+  authenticated). The venue is not routing the demo account during the weekend (FX closed until Sunday evening);
+  rerun T7 when it routes again.
+
+- L20 (2026-12-12): Neon recheck of the T4 batch (`neon-t4-r2.md`): 4/4 FIXED, no blocker (the derived access path
+  matches `directory.rs` byte for byte, percent-encoded segments included). New, carried to the next task that
+  touches `crates/tickbrew-engine` (no second batch): the test
+  `a_non_socket_file_at_the_path_fails_fast_before_the_node_starts` writes the non-socket file after spawning the
+  engine (race, possible flake; write it before the spawn), and `server::check_free` no longer fails fast on a
+  socket path whose parent directory is missing (check the parent as `bind` does). Pre-existing: a failing
+  `--command-log` open after `bind` leaves the socket file. T4 closed. Next: T7 when the venue routes the demo
+  account again, then publication (T8 moved out, L18).
+
+
+- L21 (2026-12-12): Maintainer browser test (zen-browser) on the simulated dev session, notes recorded for later
+  features (no spec change; details wait until this feature closes). Verbatim: "Veo muy rudimentadrio el uso de
+  limits, se pone, Vela-charts dibuja objetos sencillos como una linea y su texto descriptivo, aunque mueva la linea
+  la orden limit no se modifica, solo queda en el lugar original. cuando el prcio llega a dicho limit (no
+  modificable por el momento) se dispara y se tranforma en filled (vela agrega una flecha indicando el lado de la
+  orden en el mercado). Esto está bien por el momento, aún no tenemos position line verdadero, ni modificador de
+  ordenes. No encontré por ningún lado como agregar un stop (y modificarlo, no hay aparentemente modificadores de
+  ordenes en el gráfico)., tampoco encontré donde seleccionar la preferencia de usuario sobre el stop, no me
+  indicaste si ese setting es aún por tecto o archivo de configuración, en el gráfico no tenemos nada de so
+  aparentemente todavía." Facts given in reply: the client only places limit orders (right click); stops, modify
+  and cancel exist in the Gateway API and CLI (`exec`), not in the client; dragging the line moves only the drawing;
+  `stop_in_market` is per user in the Gateway configuration file (`settings.stop_in_market`, per-account override),
+  default `reject`, no UI yet. Candidate future work: order modify by dragging, stop entry, position line, settings
+  UI.
+
+- L22 (2026-12-14): T7 live run, Monday 09:43 CST. The read-only probe (`ctrader-probe --account 49906084
+  --seconds 5`, no `--trade`) routed again: the two live accounts were listed as refused and never authenticated,
+  49906084 authenticated (Fusion Markets, `traderLogin` 10161651, `HEDGED`, balance 1000.00, `moneyDigits` 2),
+  EURUSD resolved (`digits` 5, `stepVolume` 1000), reconcile empty. Then `tickbrew serve` (`127.0.0.1:7611`, owner
+  `xel`, `SIM-001` + `CT-1`, web client built) and the CLI: the engine reconciled `CTRADER` (0 orders, 0 fills, 0
+  positions, 0.46 s) and subscribed `EURUSD.CTRADER`; `search:?kind=account` lists
+  `adapter:/cTrader/Fusion%20Markets/demo/10161651` (`oms` hedging, `currency` USD); `search:?kind=instrument&q=EURUSD`
+  finds `.../instruments/cfd/EURUSD` ("EURUSD — Euro vs US Dollar", tick 0.00001, size increment 1000, lot 100000,
+  attributes Forex); a 60 s watch of its `quotes` received 43 quotes in `ts_event` order, all with bid == ask (zero
+  spread on this demo, valid per S4) and sizes `0` (shown as "—" in T8); `balance` 1000.00 USD, `positions` and
+  `orders` empty. No `exec` was sent. The marker check found none of the credentials file's values in the Gateway
+  log, the engine log or the quote stream. Not checkable on this run, carried to the execution slice: the commission
+  sign (no deal in the lookback) and pending STOP_LIMIT orders (none on the account). Docs fix: `protocol-v1.md`
+  § cTrader account said no account in the token's list may be live; the guard (and S2) refuse only when the
+  configured account is not reported as demo, and never authenticate the others. The session stays running for the
+  maintainer's browser test.
+
+- L23 (2026-12-14): Workspace suite green at `e065d68` (`cargo test --workspace` exit 0, 23 suites; client vitest 146,
+  typecheck ok); test merge with `origin/main` (`e8f535a`, 11 merges since `65e2b49`) has no conflict. Maintainer
+  choice, verbatim: "stacked-to-main en 4 PRs (Recomendado)". Slices at commit boundaries, sizes without lockfiles:
+  #25 `feat/ctrader-adapter-1-session` (`b41cded`..`3e1bd65`, T0, T1, +2387/-121) → `main`; #26
+  `feat/ctrader-adapter-2-namespace` (..`77e5a86`, T2, T5, +5131/-906); #27 `feat/ctrader-adapter-3-clients`
+  (..`6b9d926`, T6, T3, +3657/-282); #28 `feat/ctrader-adapter` (..this commit, T4, T7, +2331/-95). Each slice is
+  above 400 lines; size exception recommended in every body (one or two units each, mostly tests). PR 2 removes the
+  v1 paths and the web client moves to v2 in PR 3: merge them without a pause. Browser session for the maintainer:
+  `tickbrew serve` on `127.0.0.1:7611`, `alice` (`dev-alice`) owns `SIM-001` and the cTrader account, `bob` owns
+  nothing (grant/revoke test). Next features proposed: T8 raw ticks; tick recording and history; the L21 chart
+  notes; the egui-charts evaluation the maintainer asked for.

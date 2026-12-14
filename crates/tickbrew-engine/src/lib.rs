@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 struct Setup {
     config: EngineConfig,
     sources: Vec<QuoteSource>,
+    ctrader: Vec<node::CtraderStart>,
 }
 
 /// Reads and validates `--config` (the development configuration when absent) and builds one quote source per
@@ -43,6 +44,25 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         .map_err(|e| format!("invalid configuration: {e}"))?;
     node::check_currencies(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     node::check_nautilus(&config).map_err(|e| format!("invalid configuration: {e}"))?;
+    // The credentials files are read here, by the engine alone: a file that is not a demo file, is open to
+    // others or cannot be read is a configuration error (exit status 2) before the socket is opened.
+    let mut ctrader = Vec::new();
+    // The URL allow-list (S2) is checked before any credentials are read: a refused URL is a configuration error.
+    for (n, entry) in config.ctrader.iter().enumerate() {
+        if let Some(url) = &entry.url {
+            tickbrew_ctrader::url::validate_url(url)
+                .map_err(|e| format!("invalid configuration: ctrader[{n}].url: {e}"))?;
+        }
+    }
+    for entry in &config.ctrader {
+        let credentials =
+            tickbrew_ctrader::credentials::load(std::path::Path::new(&entry.credentials))
+                .map_err(|e| format!("invalid configuration: ctrader {}: {e}", entry.id))?;
+        ctrader.push(node::CtraderStart {
+            config: entry.clone(),
+            credentials,
+        });
+    }
     for (symbol, _) in &args.scripts {
         if config.instrument(symbol).is_none() {
             return Err(format!("--script: unknown symbol {symbol:?}"));
@@ -77,23 +97,34 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         };
         sources.push(source);
     }
-    Ok(Ok(Setup { config, sources }))
+    Ok(Ok(Setup {
+        config,
+        sources,
+        ctrader,
+    }))
 }
 
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
-    let Setup { config, sources } = match setup(&args) {
+    let Setup {
+        config,
+        sources,
+        ctrader,
+    } = match setup(&args) {
         Ok(setup) => setup?,
         Err(message) => {
             eprintln!("tickbrew-engine: {message}");
             return Ok(2);
         }
     };
-    // Bind first: a live engine or a non-socket file at the path fails fast, before the node is started.
-    let listener =
-        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
+    // A live engine or a non-socket file at the path fails fast, before the node is started; the socket itself is
+    // bound only once the node is ready, so a startup failure leaves no socket file behind and a Gateway never
+    // waits in the backlog for a `hello` the node is not ready to send.
+    server::check_free(&args.socket)
+        .with_context(|| format!("binding {}", args.socket.display()))?;
     let mut node = node::spawn(node::NodeConfig {
         config: config.clone(),
+        ctrader,
         sources,
         interval: Duration::from_millis(args.interval_ms),
     });
@@ -102,6 +133,8 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         Ok(Err(e)) => anyhow::bail!("node failed to start: {e}"),
         Err(_) => anyhow::bail!("node thread ended before it was ready"),
     }
+    let listener =
+        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
     if args.exit_on_stdin_eof {
@@ -123,6 +156,11 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
 
     let forward_shared = std::sync::Arc::clone(&shared);
     let mut output = node.output;
+    // What the node announced before it was ready (the cTrader account) is known to the server before the first
+    // connection can send a command, whatever order the tasks run in.
+    while let Ok(msg) = output.try_recv() {
+        shared.forward(&msg);
+    }
     let forwarder = tokio::spawn(async move {
         while let Some(msg) = output.recv().await {
             forward_shared.forward(&msg);

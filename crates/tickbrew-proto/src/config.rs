@@ -306,6 +306,16 @@ impl InstrumentInfo {
             .check_order(order_type, quantity, price, trigger_price)
     }
 
+    /// `price` rewritten with exactly `price_precision` decimals; `None` unless it is a positive price on the grid.
+    pub fn normalize_price(&self, price: &str) -> Option<String> {
+        self.grid().normalize_price(price)
+    }
+
+    /// `quantity` rewritten with exactly `size_precision` decimals; `None` unless it is a valid quantity.
+    pub fn normalize_quantity(&self, quantity: &str) -> Option<String> {
+        self.grid().normalize_quantity(quantity)
+    }
+
     /// Checks a modify against the order's type and this instrument's grid.
     pub fn check_modify(
         &self,
@@ -392,7 +402,10 @@ impl InstrumentConfig {
     /// filled in by [`EngineConfig::instrument_infos`].
     pub fn info(&self) -> InstrumentInfo {
         let mut attributes = std::collections::BTreeMap::new();
-        for (key, value) in [("asset_class", &self.asset_class), ("category", &self.category)] {
+        for (key, value) in [
+            ("asset_class", &self.asset_class),
+            ("category", &self.category),
+        ] {
             if let Some(value) = value {
                 attributes.insert(key.to_owned(), value.clone());
             }
@@ -411,6 +424,31 @@ impl InstrumentConfig {
             accounts: Vec::new(),
         }
     }
+}
+
+/// The adapter name of a cTrader account (`docs/namespace-v2.md`).
+pub const CTRADER_ADAPTER: &str = "cTrader";
+/// Where the engine connects when a cTrader entry names no `url`: the demo endpoint (the session's allow-list
+/// refuses any other host before connecting).
+pub const CTRADER_DEFAULT_URL: &str = "wss://demo.ctraderapi.com:5035";
+
+/// One cTrader demo account (`docs/namespace-v2.md` section Engine mapping). The credentials file itself is read
+/// only by the engine; the configuration holds its path and never its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CtraderConfig {
+    /// The account's id on the wire; unique across simulated and cTrader accounts.
+    pub id: String,
+    /// Absolute path of the credentials file (outside the workspace, mode 600, `environment = "demo"`).
+    pub credentials: String,
+    /// The `ctidTraderAccountId` to authenticate.
+    pub ctid_trader_account_id: i64,
+    /// Venue symbol names the account trades and streams.
+    pub symbols: Vec<String>,
+    /// The Open API endpoint; absent means [`CTRADER_DEFAULT_URL`]. The session refuses every host but the demo
+    /// endpoint (and loopback, for tests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// A user's override for one account (`settings.accounts.<id>`).
@@ -466,6 +504,9 @@ impl UserSettings {
 pub struct EngineConfig {
     pub accounts: Vec<AccountConfig>,
     pub instruments: Vec<InstrumentConfig>,
+    /// cTrader demo accounts, at most one in this slice. Files without the key load unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ctrader: Vec<CtraderConfig>,
 }
 
 fn positive(name: &str, what: &str, value: &str) -> Result<Dec, String> {
@@ -499,6 +540,7 @@ impl EngineConfig {
                 asset_class: None,
                 category: None,
             }],
+            ctrader: Vec::new(),
         }
     }
 
@@ -534,6 +576,7 @@ impl EngineConfig {
             }
             positive(&a.id, "starting_balance", &a.starting_balance)?;
         }
+        self.validate_ctrader(&ids)?;
         let mut symbols = std::collections::HashSet::new();
         for i in &self.instruments {
             if !is_valid_name(&i.symbol) {
@@ -563,6 +606,58 @@ impl EngineConfig {
                     "instrument {}: top_size {} is not a multiple of size_increment {}",
                     i.symbol, i.top_size, i.size_increment
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `ctrader` list: at most one entry, with a wire id unique across both account lists.
+    fn validate_ctrader(&self, simulated: &std::collections::HashSet<&str>) -> Result<(), String> {
+        if self.ctrader.len() > 1 {
+            return Err("ctrader: at most one entry is supported in this slice".into());
+        }
+        for (n, c) in self.ctrader.iter().enumerate() {
+            let at = format!("ctrader[{n}]");
+            if !is_valid_name(&c.id) {
+                return Err(format!(
+                    "{at}.id {:?} must be non-empty ASCII letters, digits, '.', '_' or '-' (not '.' or '..')",
+                    c.id
+                ));
+            }
+            if simulated.contains(c.id.as_str()) {
+                return Err(format!(
+                    "{at}.id {} is already a simulated account id",
+                    c.id
+                ));
+            }
+            if !std::path::Path::new(&c.credentials).is_absolute() {
+                return Err(format!(
+                    "{at}.credentials {:?} must be an absolute path",
+                    c.credentials
+                ));
+            }
+            if c.ctid_trader_account_id <= 0 {
+                return Err(format!(
+                    "{at}.ctid_trader_account_id {} must be positive",
+                    c.ctid_trader_account_id
+                ));
+            }
+            if c.symbols.is_empty() {
+                return Err(format!("{at}.symbols needs at least one symbol"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for symbol in &c.symbols {
+                if symbol.is_empty() || symbol.trim() != symbol {
+                    return Err(format!(
+                        "{at}.symbols has an empty or padded name {symbol:?}"
+                    ));
+                }
+                if !seen.insert(symbol.as_str()) {
+                    return Err(format!("{at}.symbols names {symbol} twice"));
+                }
+            }
+            if c.url.as_deref().is_some_and(str::is_empty) {
+                return Err(format!("{at}.url is empty"));
             }
         }
         Ok(())
@@ -690,9 +785,15 @@ mod tests {
         let old = r#"{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
                       "start_price":"100.00","top_size":"10"}"#;
         let i: InstrumentConfig = serde_json::from_str(old).unwrap();
-        assert_eq!((&i.description, &i.asset_class, &i.category), (&None, &None, &None));
+        assert_eq!(
+            (&i.description, &i.asset_class, &i.category),
+            (&None, &None, &None)
+        );
         let back: serde_json::Value = serde_json::to_value(&i).unwrap();
-        assert!(back.get("description").is_none(), "absent fields are not written back");
+        assert!(
+            back.get("description").is_none(),
+            "absent fields are not written back"
+        );
         let info = i.info();
         assert_eq!(info.kind, "cfd");
         assert!(info.description.is_none() && info.attributes.is_empty());
@@ -706,7 +807,11 @@ mod tests {
         assert_eq!(info.description.as_deref(), Some("Synthetic index"));
         assert_eq!(
             info.attributes,
-            [("asset_class".to_owned(), "Index".to_owned()), ("category".to_owned(), "Synthetic".to_owned())].into()
+            [
+                ("asset_class".to_owned(), "Index".to_owned()),
+                ("category".to_owned(), "Synthetic".to_owned())
+            ]
+            .into()
         );
     }
 
@@ -715,7 +820,12 @@ mod tests {
         let dev = EngineConfig::dev();
         let accounts = dev.account_infos();
         assert_eq!(
-            (&*accounts[0].adapter, &*accounts[0].broker, &*accounts[0].environment, &*accounts[0].number),
+            (
+                &*accounts[0].adapter,
+                &*accounts[0].broker,
+                &*accounts[0].environment,
+                &*accounts[0].number
+            ),
             ("sim", "TickBrew", "sim", "SIM-001")
         );
         let instruments = dev.instrument_infos();
@@ -814,5 +924,146 @@ mod tests {
             serde_json::from_str(r#"{"accounts":{"SIM-002":{"stop_in_market":"market"}}}"#)
                 .unwrap();
         ok.validate("alice", &dev.accounts).unwrap();
+    }
+    fn ctrader_entry() -> CtraderConfig {
+        CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/home/u/ctrader-demo.toml".into(),
+            ctid_trader_account_id: 49_906_084,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        }
+    }
+
+    #[test]
+    fn a_file_without_ctrader_loads_and_is_written_back_without_it() {
+        let text = serde_json::to_string(&EngineConfig::dev()).unwrap();
+        assert!(!text.contains("ctrader"), "{text}");
+        let back: EngineConfig = serde_json::from_str(&text).unwrap();
+        assert!(back.ctrader.is_empty());
+        assert_eq!(back, EngineConfig::dev());
+    }
+
+    #[test]
+    fn a_ctrader_entry_round_trips_with_its_documented_keys() {
+        let text = r#"{"id":"CT-1","credentials":"/home/u/ctrader-demo.toml","ctid_trader_account_id":49906084,"symbols":["EURUSD"]}"#;
+        let entry: CtraderConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(entry, ctrader_entry());
+        assert_eq!(
+            serde_json::to_string(&entry).unwrap(),
+            text,
+            "an absent url is not written back"
+        );
+        let with_url: CtraderConfig =
+            serde_json::from_str(&text.replace('}', r#","url":"ws://127.0.0.1:1"}"#)).unwrap();
+        assert_eq!(with_url.url.as_deref(), Some("ws://127.0.0.1:1"));
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(entry);
+        config.validate().unwrap();
+        let again: EngineConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(again, config);
+        assert!(
+            serde_json::from_str::<CtraderConfig>(&text.replace("symbols", "symbol")).is_err(),
+            "unknown keys do not parse"
+        );
+    }
+
+    #[test]
+    fn invalid_ctrader_entries_are_refused_naming_the_field() {
+        let check = |f: &dyn Fn(&mut CtraderConfig)| {
+            let mut c = EngineConfig::dev();
+            let mut e = ctrader_entry();
+            f(&mut e);
+            c.ctrader.push(e);
+            c.validate()
+        };
+        assert!(check(&|_| {}).is_ok());
+        for (name, f, field) in [
+            (
+                "empty id",
+                (&|e: &mut CtraderConfig| e.id.clear()) as &dyn Fn(&mut CtraderConfig),
+                "ctrader[0].id",
+            ),
+            ("id with a slash", &|e| e.id = "a/b".into(), "ctrader[0].id"),
+            (
+                "id of a simulated account",
+                &|e| e.id = "SIM-001".into(),
+                "ctrader[0].id",
+            ),
+            (
+                "relative credentials path",
+                &|e| e.credentials = "ctrader-demo.toml".into(),
+                "ctrader[0].credentials",
+            ),
+            (
+                "empty credentials path",
+                &|e| e.credentials.clear(),
+                "ctrader[0].credentials",
+            ),
+            (
+                "zero account id",
+                &|e| e.ctid_trader_account_id = 0,
+                "ctrader[0].ctid_trader_account_id",
+            ),
+            (
+                "negative account id",
+                &|e| e.ctid_trader_account_id = -5,
+                "ctrader[0].ctid_trader_account_id",
+            ),
+            ("no symbols", &|e| e.symbols.clear(), "ctrader[0].symbols"),
+            (
+                "empty symbol",
+                &|e| e.symbols.push(String::new()),
+                "ctrader[0].symbols",
+            ),
+            (
+                "duplicate symbol",
+                &|e| e.symbols.push("EURUSD".into()),
+                "ctrader[0].symbols",
+            ),
+            (
+                "empty url",
+                &|e| e.url = Some(String::new()),
+                "ctrader[0].url",
+            ),
+        ] {
+            let err = check(f).unwrap_err();
+            assert!(err.contains(field), "{name}: {err}");
+        }
+        let mut two = EngineConfig::dev();
+        two.ctrader.push(ctrader_entry());
+        let mut second = ctrader_entry();
+        second.id = "CT-2".into();
+        two.ctrader.push(second);
+        let err = two.validate().unwrap_err();
+        assert!(
+            err.contains("ctrader") && err.contains("at most one"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn hello_never_describes_the_ctrader_account() {
+        let mut config = EngineConfig::dev();
+        let sim_accounts = config.account_infos();
+        let sim_instruments = config.instrument_infos();
+        config.ctrader.push(ctrader_entry());
+        assert_eq!(config.account_infos(), sim_accounts);
+        assert_eq!(config.instrument_infos(), sim_instruments);
+        config.check_hello(&sim_accounts, &sim_instruments).unwrap();
+    }
+
+    #[test]
+    fn an_instrument_info_checks_and_normalizes_like_its_configuration() {
+        let config = &EngineConfig::dev().instruments[0];
+        let info = config.info();
+        assert_eq!(info.normalize_price("99.5"), config.normalize_price("99.5"));
+        assert_eq!(info.normalize_price("99.751"), None);
+        assert_eq!(
+            info.normalize_quantity("1.0"),
+            config.normalize_quantity("1.0")
+        );
+        assert_eq!(info.normalize_quantity("1.5"), None);
     }
 }
