@@ -161,7 +161,7 @@ and a read-only `ExecutionClient` reconciles its balance, orders and positions; 
 | T5 | S8 | tickbrew-writer (agy quota spent); Risk: item 2 (authorization by name, no enumeration) and item 3 (replaces Gateway v1 paths) → verifier | done (verifier PASS; Neon recheck 7/7 FIXED; 1 new minor carried into T4) | `f44ded2`, `754d2f8`, `ea683cb` |
 | T6 | S9 | tickbrew-writer (agy quota spent), in parallel with T3 (disjoint surface) | done (Neon: 3 majors + minors, one batch) | `59b7cbe`, `b997d2e` |
 | T8 | S10 | tickbrew-writer (after T5, Gateway and engine surface) | moved to its own feature after the maintainer's browser tests (L18) | |
-| T7 | S7 | orchestrator (run with authorization, browser session; docs by the orchestrator) | live run done (L22); maintainer browser test pending | `8123fea`, this commit |
+| T7 | S7 | orchestrator (run with authorization, browser session; docs by the orchestrator) | done (L22, L23); maintainer browser test pending | `8123fea`, `e065d68` |
 
 Route evidence: every task writes Rust source, which CLAUDE.md rule 3 assigns to a writer. T2 and T3 share the new
 crate, so they run one after the other, not in parallel. T5 (namespace v2 in Gateway, engine and CLI) has a surface disjoint
@@ -444,3 +444,15 @@ T4-b (`session.rs` is in its surface). T3 closed. T4 launched on tickbrew-writer
   § cTrader account said no account in the token's list may be live; the guard (and S2) refuse only when the
   configured account is not reported as demo, and never authenticate the others. The session stays running for the
   maintainer's browser test.
+
+- L23 (2026-12-14): Workspace suite green at `e065d68` (`cargo test --workspace` exit 0, 23 suites; client vitest 146,
+  typecheck ok); test merge with `origin/main` (`e8f535a`, 11 merges since `65e2b49`) has no conflict. Maintainer
+  choice, verbatim: "stacked-to-main en 4 PRs (Recomendado)". Slices at commit boundaries, sizes without lockfiles:
+  #25 `feat/ctrader-adapter-1-session` (`b41cded`..`3e1bd65`, T0, T1, +2387/-121) → `main`; #26
+  `feat/ctrader-adapter-2-namespace` (..`77e5a86`, T2, T5, +5131/-906); #27 `feat/ctrader-adapter-3-clients`
+  (..`6b9d926`, T6, T3, +3657/-282); #28 `feat/ctrader-adapter` (..this commit, T4, T7, +2331/-95). Each slice is
+  above 400 lines; size exception recommended in every body (one or two units each, mostly tests). PR 2 removes the
+  v1 paths and the web client moves to v2 in PR 3: merge them without a pause. Browser session for the maintainer:
+  `tickbrew serve` on `127.0.0.1:7611`, `alice` (`dev-alice`) owns `SIM-001` and the cTrader account, `bob` owns
+  nothing (grant/revoke test). Next features proposed: T8 raw ticks; tick recording and history; the L21 chart
+  notes; the egui-charts evaluation the maintainer asked for.
