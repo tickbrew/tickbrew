@@ -8,7 +8,7 @@ use tokio_tungstenite::{
     tungstenite::{Error as WsError, Message, client::IntoClientRequest, error::ProtocolError},
 };
 
-use crate::{ClientError, HttpReply, MessageStream, Target, Transport};
+use crate::{ClientError, HttpReply, MessageStream, Target, Transport, path::check_token};
 
 const SUBPROTOCOL: &str = "tickbrew.v1";
 
@@ -21,6 +21,7 @@ impl Transport for TokioTransport {
     type Stream = TokioStream;
 
     async fn get(&self, target: &Target<'_>) -> Result<HttpReply, ClientError> {
+        check_token(target.token)?;
         let stream = TcpStream::connect(target.authority)
             .await
             .map_err(|e| ClientError::Connect(format!("{}: {e}", target.authority)))?;
@@ -50,6 +51,7 @@ impl Transport for TokioTransport {
     }
 
     async fn open(&self, target: &Target<'_>) -> Result<TokioStream, ClientError> {
+        check_token(target.token)?;
         let url = format!("ws://{}{}", target.authority, target.path);
         let mut request = url
             .as_str()
@@ -72,7 +74,10 @@ impl Transport for TokioTransport {
                 if selected != Some(SUBPROTOCOL) {
                     return Err(ClientError::SubprotocolNotSelected);
                 }
-                Ok(TokioStream { socket })
+                Ok(TokioStream {
+                    socket,
+                    done: false,
+                })
             }
             Err(WsError::Http(response)) => {
                 let body = response.body().clone().unwrap_or_default();
@@ -90,14 +95,20 @@ impl Transport for TokioTransport {
 /// One open watch of the native transport.
 pub struct TokioStream {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// A close frame was seen: every later call is `Ok(None)`.
+    done: bool,
 }
 
 impl MessageStream for TokioStream {
     async fn next_text(&mut self) -> Result<Option<String>, ClientError> {
+        if self.done {
+            return Ok(None);
+        }
         loop {
             match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
                 Some(Ok(Message::Close(frame))) => {
+                    self.done = true;
                     let Some(frame) = frame else { return Ok(None) };
                     return match ClientError::from_close(
                         u16::from(frame.code),

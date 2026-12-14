@@ -272,7 +272,7 @@ async fn a_server_that_does_not_select_tickbrew_v1_is_an_error() {
 async fn close_codes_reach_the_caller_as_distinct_variants() {
     for (code, reason, want) in [
         (4403u16, "grant_revoked", ClientError::GrantRevoked),
-        (4410, "renamed", ClientError::Renamed),
+        (4410, "renamed", ClientError::Renamed { path: None }),
         (1013, "lagged", ClientError::Lagged),
         (
             4000,
@@ -353,7 +353,10 @@ async fn typed_helpers_decode_the_documented_examples() {
         .await
         .unwrap();
     assert_eq!(o.orders[0].state, "partially_filled");
-    assert_eq!(o.orders[0].fills[0].trade_id, "SIM1-0-1-001");
+    assert_eq!(
+        o.orders[0].fills[0].trade_id.as_deref(),
+        Some("SIM1-0-1-001")
+    );
     assert_eq!(o.orders[0].history[1].ts_event, Some(1765000000100000000));
     assert!(!o.orders[0].is_unknown());
     assert!(o.orders[1].is_unknown());
@@ -402,4 +405,106 @@ async fn a_body_that_is_not_json_is_a_decode_error() {
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::Decode(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn next_as_never_decodes_the_closed_frame_and_returns_the_typed_close() {
+    use tickbrew_client::types::Quote;
+    let quote = json!({"type":"quote","path":"p","bid":"1","ask":"2","ts_event":1}).to_string();
+    let revoked = json!({"type":"closed","reason":"grant_revoked"}).to_string();
+    let (url, _) = ws_server(
+        Some("tickbrew.v1"),
+        vec![quote.clone(), revoked],
+        Ending::Close(4403, "grant_revoked"),
+    )
+    .await;
+    let mut watch = Client::new(&url, "t")
+        .unwrap()
+        .watch("adapter:/x")
+        .await
+        .unwrap();
+    assert!(watch.next_as::<Quote>().await.unwrap().is_some());
+    assert_eq!(
+        watch.next_as::<Quote>().await.err(),
+        Some(ClientError::GrantRevoked)
+    );
+
+    let renamed = json!({"type":"closed","reason":"renamed","path":"adapter:/new"}).to_string();
+    let (url, _) = ws_server(
+        Some("tickbrew.v1"),
+        vec![renamed.clone()],
+        Ending::Close(4410, "renamed"),
+    )
+    .await;
+    let mut watch = Client::new(&url, "t")
+        .unwrap()
+        .watch("adapter:/x")
+        .await
+        .unwrap();
+    assert_eq!(
+        watch.next_as::<Quote>().await.err(),
+        Some(ClientError::Renamed {
+            path: Some("adapter:/new".into())
+        })
+    );
+
+    // Untyped: the closed frame first, then the typed error carrying the new path.
+    let (url, _) = ws_server(
+        Some("tickbrew.v1"),
+        vec![renamed],
+        Ending::Close(4410, "renamed"),
+    )
+    .await;
+    let mut watch = Client::new(&url, "t")
+        .unwrap()
+        .watch("adapter:/x")
+        .await
+        .unwrap();
+    assert_eq!(watch.next().await.unwrap().unwrap()["path"], "adapter:/new");
+    assert_eq!(
+        watch.next().await,
+        Err(ClientError::Renamed {
+            path: Some("adapter:/new".into())
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_direct_transport_caller_cannot_inject_a_bad_token() {
+    use tickbrew_client::{Target, TokioTransport, Transport};
+    let target = Target {
+        authority: "127.0.0.1:1",
+        path: "/v1/ns/adapter",
+        token: "tok, extra",
+    };
+    assert_eq!(
+        TokioTransport.get(&target).await.err(),
+        Some(ClientError::InvalidToken)
+    );
+    assert_eq!(
+        TokioTransport.open(&target).await.err(),
+        Some(ClientError::InvalidToken)
+    );
+}
+
+#[tokio::test]
+async fn a_closed_watch_stays_closed() {
+    let (url, _) = ws_server(Some("tickbrew.v1"), vec![], Ending::Close(1000, "")).await;
+    let mut watch = Client::new(&url, "t")
+        .unwrap()
+        .watch("adapter:/x")
+        .await
+        .unwrap();
+    assert_eq!(watch.next().await, Ok(None));
+    assert_eq!(watch.next().await, Ok(None));
+    assert_eq!(watch.next().await, Ok(None));
+}
+
+#[test]
+fn a_null_trade_id_decodes() {
+    let fill: tickbrew_client::types::Fill = serde_json::from_value(
+        json!({"price":"1","quantity":"1","trade_id":null,"position_id":null,"ts_event":1}),
+    )
+    .unwrap();
+    assert_eq!(fill.trade_id, None);
 }

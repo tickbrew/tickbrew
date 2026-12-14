@@ -57,8 +57,9 @@ pub enum ClientError {
     SubprotocolNotSelected,
     /// WebSocket close `4403`: the grant was revoked.
     GrantRevoked,
-    /// WebSocket close `4410`: the account was renamed (the final JSON message names the new path).
-    Renamed,
+    /// WebSocket close `4410`: the account was renamed. `path` is the new path from the final `closed` message
+    /// (`None` if the server did not send one).
+    Renamed { path: Option<String> },
     /// WebSocket close `1013` `lagged`: the raw watcher fell behind; it may watch again.
     Lagged,
     /// Any other abnormal WebSocket close.
@@ -85,7 +86,7 @@ impl ClientError {
         match code {
             1000 | 1001 | 1005 => None,
             4403 => Some(Self::GrantRevoked),
-            4410 => Some(Self::Renamed),
+            4410 => Some(Self::Renamed { path: None }),
             1013 => Some(Self::Lagged),
             _ => Some(Self::Closed {
                 code,
@@ -118,7 +119,10 @@ impl fmt::Display for ClientError {
                 write!(f, "the server did not select the tickbrew.v1 subprotocol")
             }
             Self::GrantRevoked => write!(f, "the grant was revoked (4403)"),
-            Self::Renamed => write!(f, "the account was renamed (4410)"),
+            Self::Renamed { path: Some(p) } => {
+                write!(f, "the account was renamed to {p} (4410)")
+            }
+            Self::Renamed { path: None } => write!(f, "the account was renamed (4410)"),
             Self::Lagged => write!(f, "the watcher lagged and was closed (1013)"),
             Self::Closed { code, reason } => write!(f, "closed with code {code}: {reason}"),
             Self::Decode(m) => write!(f, "unexpected JSON: {m}"),

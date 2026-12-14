@@ -115,7 +115,8 @@ pub struct Quote {
 pub struct Fill {
     pub price: String,
     pub quantity: String,
-    pub trade_id: String,
+    #[serde(default)]
+    pub trade_id: Option<String>,
     #[serde(default)]
     pub position_id: Option<String>,
     pub ts_event: u64,

@@ -18,17 +18,42 @@ pub fn parse_base(url: &str) -> Result<String, ClientError> {
     {
         return Err(invalid("expected http://host[:port]"));
     }
-    let authority = if rest.starts_with('[') {
+    let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
         // An IPv6 literal.
-        if rest.contains("]:") {
-            rest.to_owned()
-        } else {
-            format!("{rest}:80")
+        let Some((addr, tail)) = bracketed.split_once(']') else {
+            return Err(invalid("unterminated IPv6 literal"));
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid("not an IPv6 address"));
         }
-    } else if rest.contains(':') {
-        rest.to_owned()
+        let port = match tail {
+            "" => None,
+            _ => Some(
+                tail.strip_prefix(':')
+                    .ok_or_else(|| invalid("expected :port after the IPv6 literal"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
     } else {
-        format!("{rest}:80")
+        match rest.split_once(':') {
+            None => (rest.to_owned(), None),
+            Some((host, port)) => (host.to_owned(), Some(port)),
+        }
+    };
+    if host.is_empty() {
+        return Err(invalid("expected http://host[:port]"));
+    }
+    let authority = match port {
+        None => format!("{host}:80"),
+        Some(port) => {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return Err(invalid("the port must be a number from 0 to 65535"));
+            }
+            format!("{host}:{port}")
+        }
     };
     if format!("http://{authority}/")
         .parse::<hyper::Uri>()
@@ -157,6 +182,14 @@ mod tests {
             parse_base("http://x/y"),
             Err(ClientError::InvalidServer(_))
         ));
+        for bad in ["http://127.0.0.1:", "http://[::1]:", "http://[bad]:7600"] {
+            assert!(
+                matches!(parse_base(bad), Err(ClientError::InvalidServer(_))),
+                "{bad}"
+            );
+        }
+        assert_eq!(parse_base("http://[::1]:7600").as_deref(), Ok("[::1]:7600"));
+        assert_eq!(parse_base("http://[::1]").as_deref(), Ok("[::1]:80"));
     }
 
     #[test]

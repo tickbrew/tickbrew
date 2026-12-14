@@ -61,7 +61,7 @@ impl<T: Transport> Client<T> {
     pub async fn watch(&self, path: &str) -> Result<Watch<T::Stream>, ClientError> {
         let request = request_path(path)?;
         let stream = self.transport.open(&self.target(&request)).await?;
-        Ok(Watch { stream })
+        Ok(Watch::new(stream))
     }
 
     pub async fn whoami(&self) -> Result<Whoami, ClientError> {
@@ -134,22 +134,58 @@ fn decode<D: DeserializeOwned>(value: Value) -> Result<D, ClientError> {
 /// An open watch: one JSON message per text frame, in order.
 pub struct Watch<S: MessageStream> {
     stream: S,
+    /// The new path of the last `{"type":"closed","reason":"renamed"}` frame, for the `Renamed` error.
+    renamed_path: Option<String>,
 }
 
 impl<S: MessageStream> Watch<S> {
-    /// The next message; `Ok(None)` after a normal close. A revoked grant (4403), a rename (4410), a lag (1013) or
-    /// any other abnormal close is a typed `Err`. A frame that is not JSON is `ClientError::Decode`.
-    pub async fn next(&mut self) -> Result<Option<Value>, ClientError> {
-        match self.stream.next_text().await? {
-            None => Ok(None),
-            Some(text) => serde_json::from_str(&text)
-                .map(Some)
-                .map_err(|e| ClientError::Decode(e.to_string())),
+    fn new(stream: S) -> Self {
+        Self {
+            stream,
+            renamed_path: None,
         }
     }
 
-    /// `next`, decoded into `D`.
-    pub async fn next_as<D: DeserializeOwned>(&mut self) -> Result<Option<D>, ClientError> {
-        self.next().await?.map(decode).transpose()
+    /// The next frame as JSON, closed frame included. Fills the new path into `Renamed`.
+    async fn next_frame(&mut self) -> Result<Option<Value>, ClientError> {
+        match self.stream.next_text().await {
+            Ok(None) => Ok(None),
+            Ok(Some(text)) => {
+                let value: Value =
+                    serde_json::from_str(&text).map_err(|e| ClientError::Decode(e.to_string()))?;
+                if is_closed_frame(&value) {
+                    self.renamed_path = value["path"].as_str().map(str::to_owned);
+                }
+                Ok(Some(value))
+            }
+            Err(ClientError::Renamed { path: None }) => Err(ClientError::Renamed {
+                path: self.renamed_path.take(),
+            }),
+            Err(e) => Err(e),
+        }
     }
+
+    /// The next message; `Ok(None)` after a normal close. The Gateway's final `{"type":"closed",...}` frame is
+    /// yielded as JSON like any other, and the next call returns the typed close: a revoked grant (4403), a rename
+    /// (4410, with the new path from that frame), a lag (1013) or any other abnormal close is a typed `Err`. A frame
+    /// that is not JSON is `ClientError::Decode`.
+    pub async fn next(&mut self) -> Result<Option<Value>, ClientError> {
+        self.next_frame().await
+    }
+
+    /// `next`, decoded into `D`. A `closed` frame is never decoded as data: it is skipped, so the caller gets the
+    /// typed close error (or `Ok(None)`) that follows it.
+    pub async fn next_as<D: DeserializeOwned>(&mut self) -> Result<Option<D>, ClientError> {
+        loop {
+            match self.next_frame().await? {
+                None => return Ok(None),
+                Some(value) if is_closed_frame(&value) => continue,
+                Some(value) => return decode(value).map(Some),
+            }
+        }
+    }
+}
+
+fn is_closed_frame(value: &Value) -> bool {
+    value["type"] == "closed"
 }
