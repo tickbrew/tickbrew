@@ -72,9 +72,9 @@ is only the explicit `conflate_ms` a watcher asks for; plus the engine and sessi
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2-S5, S6 F4 | tickbrew-writer (agy Claude quota spent until about 2026-12-18); Risk: item 4 (async ordering of the tick path, session channel) → verifier | open | |
-| T2 | S6 F1-F3, F5, F6 | tickbrew-writer, in parallel with T1 (disjoint surfaces); Risk: item 2 (credentials location rule) → verifier | open | |
-| T3 | S7 | orchestrator | open | |
+| T1 | S2-S5, S6 F4 | tickbrew-writer (agy Claude quota spent until about 2026-12-18); Risk: item 4 (async ordering of the tick path, session channel) → verifier | written; verifier and Neon running | `00a7a9a` |
+| T2 | S6 F1-F3, F5, F6 | tickbrew-writer, in parallel with T1 (disjoint surfaces); Risk: item 2 (credentials location rule) → verifier | written; verifier and Neon running | `d381feb` |
+| T3 | S7 | orchestrator | done | this commit |
 
 Route evidence: CLAUDE.md rule 3 sends Rust source to a writer. T1 and T2 are independent units with disjoint
 surfaces (T1: `tickbrew-ctrader` session, `tickbrew-ctrader-adapter`, `tickbrew-proto/src/lib.rs`, engine
@@ -102,3 +102,41 @@ F4 stays in T1 because it touches `session.rs`. Forecast: about 900 authored cha
   (`proto/src/lib.rs:278-288`). The only silent gap is the session's spot broadcast (S2); the simulated generator's
   `interval` with `MissedTickBehavior::Delay` is a simulation parameter, not throttling. T1 and T2 launched in
   parallel on tickbrew-writer.
+- L3 (2026-12-14): Both writers returned inside their surfaces; committed T2 `d381feb` then T1 `00a7a9a`; parent
+  seam check `cargo test --workspace`: 33 suites, 479 passed, 0 failed. T1: spots move from the session broadcast
+  to a lossless unbounded `SpotFeed` (`Session::subscribe_spot_feed`; `Connected`/`Disconnected` ride the same feed
+  so they stay ordered with spots; `SessionEvent::Spot` and the data client's `events_lagged` removed); NautilusTrader's
+  data sender is an unbounded `mpsc` (`nautilus-common` 0.69.0 `live/sender.rs:38`, created in `nautilus-live`
+  `runner.rs:290`), so no bounded buffer remains between the venue socket and the Gateway hub; `EngineMessage::Quote`
+  gains optional `ts_init` and optional sizes (a zero size is left off); `conflate_ms` through a new default
+  `Module::watch_with_query`, parsed after authorization; the sampler in `http.rs` sends the initial quote with
+  `"conflated":1` and adds lagged ticks to `conflated` instead of closing (decisions not in the spec, kept for review);
+  the scripted server's push buffer was raised to 65536 and panics on overflow (it dropped pushes silently, hiding
+  the S2 loss). RED: S2 burst of 5000 spots failed against the old session (loss/order), S5 tests failed before the
+  sampler, S3/S4 compile-level, F4 written without an observed RED. Differential against the base (simulated SYN,
+  seed 7, 6 s): only `ts_init` added. T2: F2 `check_free` checks the socket's parent (exit 1, `NotFound`), F3 command
+  log opened before `bind` (RED: socket stayed on disk), F5 `UserSettings::validate` takes the `ctrader` list
+  (public signature change, single caller), F6 `ConfigError::InsideGitWorkingTree` in the shared loader before
+  opening the file (canonicalized, ancestors checked for `.git` file or directory; engine exit 2; the probe gets it
+  too). No test for a socket parent that is a file. Docs for S7 written (`gateway-api-v1.md` quotes and settings,
+  `protocol-v1.md` quote, transport, credentials). Independent verifier (items 2 and 4) and Neon running.
+- L4 (2026-12-14): Neon (`neon-r1.md`): no blocker; majors — a symlink inside a git tree pointing outside is
+  accepted, canonicalize-then-open-original TOCTOU, the conflated `select!` (`biased`, events first) starves the
+  interval timer and client close during a burst and can send a stale pre-lag quote; minors — `.git` probe fails open
+  on unexpected I/O errors, spot feeds stay open after a fatal close. Pre-existing, carried: a one-sided spot received
+  during a failed reconnect handshake can pair across reconnects; `--socket ""` passes `check_free`. Independent
+  verifier (items 2 and 4, black-box on a 1 ms simulated series and engine probes with fake secrets; scratch
+  `/tmp/tmp.ljYnLt1V4O`): S2-S6 PASS, no blocker, workspace 479 passed; 5001 raw quotes in order; `conflate_ms`
+  bounds, `403` before `400`, `1013` `lagged` confirmed; advisories A1 `read` ignores `conflate_ms` (decision: `400`
+  "conflate_ms applies to watch only"), A2 `watch` of an instrument path is `404` (kept: that path is not watchable),
+  A3 the command log opens after the node starts (kept: no socket is left, which is what F3 requires), A4 = Neon's
+  symlink, A5 = Neon's TOCTOU. Kept decisions to show the maintainer: a conflated watch's initial message carries
+  `"conflated":1`; a lagging conflated watcher folds the lost ticks into `conflated` instead of closing. One
+  correction batch (`fix1.md`) sent to tickbrew-writer with all five Neon items, A1 and the verifier's probes as
+  regression tests; docs updated for A1 and the symlink rule.
+- L5 (2026-12-14): Correction batch committed (`fix1.md`, all five Neon items and A1; RED observed for the symlink
+  row, the burst cadence (0 messages during a 122,523-tick burst before the fix), feed closure and `read` with
+  `conflate_ms`; the fail-closed probe and the reconnect ordering test pin behavior that already held). Writer:
+  workspace 486 passed, 0 failed; parent re-ran `namespace conflate` (6 passed) and `credentials` (11 passed). The
+  burst test uses wall-clock margins (5-25 messages in 1.5 s), not stress-tested. S7 docs committed with this
+  entry. Next: Neon recheck limited to the batch items.

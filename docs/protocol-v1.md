@@ -11,7 +11,10 @@ translates NautilusTrader events and never invents them.
 ## Transport
 
 - Unix domain socket, path given to the engine with `--socket <path>`. The engine creates it with mode `0600` and
-  removes a stale socket file at start. Windows transport is out of scope.
+  removes a stale socket file at start. A socket path whose parent directory does not exist, or a non-socket file at
+  the path, stops the engine (exit `1`) before the node starts. The socket is bound only after everything that can
+  fail at startup (the command log included), so a failed start leaves no socket file. Windows transport is out of
+  scope.
 - One client connection at a time (the Gateway). A second connection is refused with an `error` line and closed.
 - Newline-delimited JSON (NDJSON), UTF-8. One message per line, at most 64 KiB per line.
 - Every message carries `"v": 1` and a `"type"`. A message with another `v` gets an `error` with code
@@ -87,7 +90,9 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
   `wss://demo.ctraderapi.com:5035`; the session refuses every other host except loopback (tests).
 - `credentials` is the absolute path of a TOML file with `environment = "demo"`, `client_id`, `client_secret`,
   `access_token` and `refresh_token`. Keep it outside any repository or workspace and give it mode `600`: the
-  engine refuses a file readable by group or others, or whose `environment` is not `demo`. Only the engine reads the
+  engine refuses, with exit code `2` and before reading it, a file inside a git working tree (a directory above the configured
+  path, or above the file it resolves to through symlinks, holds a `.git` entry), and it refuses a file readable by group or others, or
+  whose `environment` is not `demo`. The probe applies the same rules. Only the engine reads the
   file; its contents never appear in logs, errors, events or Gateway responses, and the path is the only part that
   reaches `engine-config.json`.
 - Demo only: before authenticating, the engine checks that the token's account list holds the configured account
@@ -155,10 +160,15 @@ NautilusTrader's account state, translated: the account's total balance in its b
 
 Top of book. Simulated quotes come one per generator step, per symbol, and all simulated accounts share the series
 of a symbol: they carry no `account`. A quote from an account's own connection (cTrader) carries that account's wire
-id in `account` and applies to that account only.
+id in `account` and applies to that account only. The engine forwards every tick NautilusTrader delivers, in
+order, without sampling. `ts_event` is the venue's time and `ts_init` when TickBrew received the tick (NautilusTrader's
+`ts_init`; the simulated series uses one time for both), integer nanoseconds. `bid_size` and `ask_size` are sent only
+when the source provides sizes: cTrader spots carry none, so its quotes omit them. A Gateway accepts a quote
+without `ts_init` (older engine) and omits it.
 
 ```json
-{"v":1,"type":"quote","symbol":"SYN","bid":"100.00","ask":"100.25","bid_size":"10","ask_size":"10","ts_event":1765000000000000000}
+{"v":1,"type":"quote","symbol":"SYN","bid":"100.00","ask":"100.25","bid_size":"10","ask_size":"10","ts_event":1765000000000000000,"ts_init":1765000000000000000}
+{"v":1,"type":"quote","symbol":"EURUSD","account":"CT-1","bid":"1.08000","ask":"1.08010","ts_event":1765000000000000000,"ts_init":1765000000000000900}
 ```
 
 ### `command_received`
