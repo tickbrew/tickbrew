@@ -2,7 +2,7 @@
 # CI or `cargo test --workspace` (the root `[workspace]` lists this directory in `exclude`).
 [workspace]
 resolver = "3"
-members = ["tickbrew-client"]
+members = ["tickbrew-client", "tickbrew-egui"]
 
 [workspace.package]
 edition = "2024"

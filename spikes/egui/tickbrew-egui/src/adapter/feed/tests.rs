@@ -1,0 +1,335 @@
+//! `subscribe`, `unsubscribe`, `history` and `search` end to end, through a fake `Transport` and egui-charts'
+//! `SinkReader` and `ReplyReader`. Nothing opens a window or a socket.
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use egui_charts::{
+    data::{
+        Datafeed, FeedError, FeedStatus as SinkStatus, HistoryPage, HistoryRequest, ReplyReader,
+        SinkReader, SinkUpdates, Subscription,
+    },
+    model::{Instrument, Timeframe},
+    services::{SymbolQuery, SymbolSearch},
+};
+use tickbrew_client::{Client, ClientError, HttpReply, MessageStream, Target, Transport};
+
+use super::spawn_worker;
+use crate::status::{FeedState, StatusBoard};
+
+const PATH: &str = "adapter:/ctrader/Fusion/demo/49906084/instruments/cfd/EURUSD";
+
+enum Step {
+    Frame(String),
+    Fail(ClientError),
+    /// The stream stays open and silent.
+    Hang,
+}
+
+struct FakeStream {
+    steps: VecDeque<Step>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for FakeStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl MessageStream for FakeStream {
+    async fn next_text(&mut self) -> Result<Option<String>, ClientError> {
+        match self.steps.pop_front() {
+            Some(Step::Frame(text)) => Ok(Some(text)),
+            Some(Step::Fail(e)) => Err(e),
+            Some(Step::Hang) | None => std::future::pending().await,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fake {
+    steps: Arc<Mutex<Vec<Step>>>,
+    refuse: Arc<Mutex<Option<ClientError>>>,
+    opens: Arc<AtomicUsize>,
+    stream_dropped: Arc<AtomicBool>,
+    gets: Arc<Mutex<Vec<String>>>,
+    get_body: Arc<Mutex<String>>,
+}
+
+impl Transport for Fake {
+    type Stream = FakeStream;
+
+    async fn get(&self, target: &Target<'_>) -> Result<HttpReply, ClientError> {
+        self.gets.lock().unwrap().push(target.path.to_owned());
+        Ok(HttpReply {
+            status: 200,
+            body: self.get_body.lock().unwrap().clone().into_bytes(),
+        })
+    }
+
+    async fn open(&self, _target: &Target<'_>) -> Result<FakeStream, ClientError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(e) = self.refuse.lock().unwrap().clone() {
+            return Err(e);
+        }
+        let steps = std::mem::take(&mut *self.steps.lock().unwrap());
+        Ok(FakeStream {
+            steps: steps.into(),
+            dropped: self.stream_dropped.clone(),
+        })
+    }
+}
+
+fn feed_over(fake: &Fake) -> (super::TickbrewFeed, StatusBoard) {
+    let board = StatusBoard::default();
+    let (events, _rx) = std::sync::mpsc::channel();
+    let fake = fake.clone();
+    let feed = spawn_worker(
+        move || Client::with_transport("http://127.0.0.1:1", "tok", fake).unwrap(),
+        board.clone(),
+        Arc::new(|| {}),
+        events,
+    );
+    (feed, board)
+}
+
+fn quote_frame(bid: &str, ask: &str, ts_ns: u64) -> Step {
+    Step::Frame(format!(
+        r#"{{"path":"{PATH}","bid":"{bid}","ask":"{ask}","bid_size":"1000","ask_size":"2000","ts_event":{ts_ns}}}"#
+    ))
+}
+
+/// Accumulates what `SinkReader::take` returns until `done` holds, or five seconds pass.
+fn collect(reader: &SinkReader, done: impl Fn(&SinkUpdates) -> bool) -> SinkUpdates {
+    let mut all = SinkUpdates::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let got = reader.take();
+        if !got.bars.is_empty() {
+            all.bars = got.bars;
+        }
+        all.quote = got.quote.or(all.quote);
+        all.status = got.status.or(all.status);
+        all.error = got.error.or(all.error);
+        if done(&all) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    all
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn base_second_ns() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    (now - 10) * 1_000_000_000
+}
+
+#[test]
+fn quotes_become_bid_ticks_and_level1_then_a_4403_close_is_a_visible_failure() {
+    let fake = Fake::default();
+    let t = base_second_ns();
+    *fake.steps.lock().unwrap() = vec![
+        quote_frame("1.10", "1.12", t + 100_000_000),
+        quote_frame("1.30", "1.32", t + 200_000_000),
+        quote_frame("abc", "1.32", t + 250_000_000),
+        quote_frame("1.05", "1.07", t + 300_000_000),
+        quote_frame("1.20", "1.22", t + 400_000_000),
+        Step::Frame(r#"{"type":"closed","reason":"grant_revoked"}"#.into()),
+        Step::Fail(ClientError::GrantRevoked),
+    ];
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+
+    let got = collect(&reader, |u| u.status == Some(SinkStatus::Disconnected));
+
+    // The ticks of one second fold into one bar at the bids, with size 0 so volume 0.
+    let [bar] = got.bars.as_slice() else {
+        panic!("one bar, got {:?}", got.bars)
+    };
+    assert_eq!(
+        (bar.open, bar.high, bar.low, bar.close),
+        (1.10, 1.30, 1.05, 1.20)
+    );
+    assert_eq!(bar.volume, 0.0);
+    // The last level-1 quote carries bid and ask.
+    let l1 = got.quote.expect("a level-1 quote");
+    assert_eq!((l1.bid, l1.ask, l1.symbol.as_str()), (1.20, 1.22, PATH));
+    assert_eq!((l1.bid_size, l1.ask_size), (1000.0, 2000.0));
+    // The 4403 is a visible status and an error on the sink, not a retry.
+    assert_eq!(got.status, Some(SinkStatus::Disconnected));
+    assert_eq!(
+        got.error,
+        Some(FeedError::Other("the grant was revoked (4403)".into()))
+    );
+    let status = board.snapshot();
+    assert_eq!(
+        status.state,
+        FeedState::Failed("the grant was revoked (4403)".into())
+    );
+    assert_eq!((status.quotes, status.dropped), (4, 1));
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 1, "never reopened");
+}
+
+#[test]
+fn every_close_and_refusal_is_a_visible_failure_and_nothing_is_resent() {
+    let cases = [
+        (
+            ClientError::Renamed {
+                path: Some("adapter:/x/y/z/new".into()),
+            },
+            "the account was renamed to adapter:/x/y/z/new (4410)",
+        ),
+        (
+            ClientError::Lagged,
+            "the watcher lagged and was closed (1013)",
+        ),
+        (
+            ClientError::Transport("reset".into()),
+            "transport failure: reset",
+        ),
+    ];
+    for (error, text) in cases {
+        let fake = Fake::default();
+        *fake.steps.lock().unwrap() = vec![Step::Fail(error)];
+        let (feed, board) = feed_over(&fake);
+        let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+        feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+        let got = collect(&reader, |u| u.status == Some(SinkStatus::Disconnected));
+        assert_eq!(got.error, Some(FeedError::Other(text.into())), "{text}");
+        assert_eq!(board.snapshot().state, FeedState::Failed(text.into()));
+        assert_eq!(fake.opens.load(Ordering::SeqCst), 1, "{text}");
+    }
+
+    // A refused handshake (here a 403) never opens a stream.
+    let fake = Fake::default();
+    *fake.refuse.lock().unwrap() = Some(ClientError::from_status(
+        403,
+        br#"{"error":"forbidden","message":"no"}"#,
+    ));
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    let got = collect(&reader, |u| u.status == Some(SinkStatus::Disconnected));
+    assert!(matches!(got.error, Some(FeedError::Other(m)) if m.starts_with("forbidden (403)")));
+    assert!(matches!(board.snapshot().state, FeedState::Failed(_)));
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unsubscribe_returns_at_once_and_cancels_the_watch() {
+    let fake = Fake::default();
+    *fake.steps.lock().unwrap() = vec![quote_frame("1.1", "1.2", base_second_ns()), Step::Hang];
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    let subscription = Subscription::new(PATH, Timeframe::Sec1, sink);
+    let id = subscription.id;
+    feed.subscribe(subscription);
+    collect(&reader, |u| u.status == Some(SinkStatus::Live));
+    wait_for("the first quote", || board.snapshot().quotes == 1);
+    assert!(!fake.stream_dropped.load(Ordering::SeqCst));
+
+    let started = Instant::now();
+    feed.unsubscribe(id);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "unsubscribe must not block"
+    );
+    wait_for("the watch to be dropped", || {
+        fake.stream_dropped.load(Ordering::SeqCst)
+    });
+    assert_eq!(fake.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn dropping_the_feed_ends_the_worker_and_its_watches_without_blocking() {
+    let fake = Fake::default();
+    *fake.steps.lock().unwrap() = vec![Step::Hang];
+    let (feed, board) = feed_over(&fake);
+    let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+    feed.subscribe(Subscription::new(PATH, Timeframe::Sec1, sink));
+    collect(&reader, |u| u.status == Some(SinkStatus::Live));
+    wait_for("live", || board.snapshot().state == FeedState::Live);
+
+    let started = Instant::now();
+    drop(feed);
+    assert!(started.elapsed() < Duration::from_millis(100));
+    wait_for("the watch to be dropped", || {
+        fake.stream_dropped.load(Ordering::SeqCst)
+    });
+}
+
+#[test]
+fn history_answers_an_empty_page_that_ends_the_history() {
+    let (feed, _board) = feed_over(&Fake::default());
+    let (answer, reply) = ReplyReader::<HistoryPage>::new();
+    feed.history(HistoryRequest::new(PATH, Timeframe::Sec1, 100), reply);
+    let page = answer
+        .take()
+        .expect("answered at once")
+        .expect("not an error");
+    assert!(page.bars.is_empty());
+    assert!(page.end_of_history);
+}
+
+#[test]
+fn search_reads_the_search_namespace_and_answers_instruments() {
+    let fake = Fake::default();
+    *fake.get_body.lock().unwrap() = format!(
+        r#"{{"results":[{{"path":"{PATH}","kind":"instrument","title":"EURUSD — Euro vs US Dollar"}},{{"path":"adapter:/ctrader/Fusion/demo/49906084/instruments/cfd/GBPUSD","kind":"instrument","title":"GBPUSD"}}],"truncated":false}}"#
+    );
+    let (feed, _board) = feed_over(&fake);
+    let (answer, reply) = ReplyReader::<Vec<Instrument>>::new();
+    feed.search(SymbolQuery::new("eur"), reply);
+    let mut found = None;
+    wait_for("the search answer", || {
+        found = answer.take();
+        found.is_some()
+    });
+    let list = found.unwrap().expect("not an error");
+    let symbols: Vec<_> = list
+        .iter()
+        .map(|i| (i.symbol.as_str(), i.description.as_deref()))
+        .collect();
+    assert_eq!(symbols[0], (PATH, Some("EURUSD — Euro vs US Dollar")));
+    assert_eq!(symbols.len(), 2);
+    let gets = fake.gets.lock().unwrap().clone();
+    assert_eq!(gets.len(), 1);
+    assert!(
+        gets[0].starts_with("/v1/ns/search?q=eur&kind=instrument&limit="),
+        "{gets:?}"
+    );
+}
+
+#[test]
+fn a_failed_search_is_an_error_answer() {
+    let fake = Fake::default();
+    *fake.get_body.lock().unwrap() = "not json".into();
+    let (feed, _board) = feed_over(&fake);
+    let (answer, reply) = ReplyReader::<Vec<Instrument>>::new();
+    feed.search(SymbolQuery::new("eur"), reply);
+    let mut found = None;
+    wait_for("the search answer", || {
+        found = answer.take();
+        found.is_some()
+    });
+    assert!(matches!(found.unwrap(), Err(FeedError::Other(m)) if m.starts_with("unexpected JSON")));
+}

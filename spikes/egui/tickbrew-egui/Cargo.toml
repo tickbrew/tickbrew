@@ -1,0 +1,17 @@
+[package]
+name = "tickbrew-egui"
+description = "Native egui-charts client of the TickBrew Gateway (spike): read-only quotes on a chart"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tickbrew-client = { path = "../tickbrew-client" }
+egui-charts = { workspace = true }
+# The egui version egui-charts 0.3.0-alpha.2 requires is 0.37; the lighter glow renderer, default fonts, X11 and Wayland.
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui = { version = "0.37.0", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
