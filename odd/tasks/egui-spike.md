@@ -1,0 +1,56 @@
+# Feature: egui-spike
+
+Objective: measure whether egui-charts 0.3.0-alpha.2 can be TickBrew's client, with a native read-only app over
+the Gateway against the cTrader demo 49906084. Branch: feat/egui-spike from main 7163415 (raw-ticks #30 and #31
+merged), since the spike reads the new Quote shape. Worktree: ../tickbrew-egui-spike. Delivery: ask-on-risk.
+Test runner: cargo test inside spikes/egui.
+
+## Specs
+
+- S1 Separate workspace: `spikes/egui/` with its own `[workspace]`, listed in the root `exclude`, so that
+  egui, wgpu and egui-charts never enter the root Cargo.lock, CI or `cargo test --workspace`. Pin
+  `egui-charts = "=0.3.0-alpha.2"` with `default-features = false, features = ["widget"]`. The `studies` feature
+  is measured as an option. Path dependency on `crates/tickbrew-proto`. Build with `CARGO_BUILD_JOBS=2`.
+- S2 `tickbrew-client` crate (in spikes/egui): a typed Gateway client. It sends the bearer token, does `read`
+  over HTTP `/v1/ns/<scheme>/<segments>` and `watch` over WebSocket with the subprotocols
+  `tickbrew.v1, bearer.<token>`. It uses the tickbrew-proto types. The transport sits behind a trait, so that a
+  wasm transport can be added in T5. Close codes 4403, 4410 and 1013 (lagged) reach the caller as typed errors.
+- S3 `tickbrew-egui` app (eframe, native): enter the server URL and token; SymbolSearch over `search:`.
+  - `Datafeed::history` answers an empty page, because the Gateway has no bars yet.
+  - `subscribe` opens a `watch` on the instrument's quotes, then calls `push_tick` with price = bid and size 0,
+    plus `push_quote` (L1) with bid and ask. Maintainer decision: "Bid (Recomendado)".
+  - Decimal strings become f64 only at the egui-charts edge, and nowhere else.
+  - The only module that imports egui-charts is the adapter module.
+- S4 Read-only Broker:
+  - `connect` pushes account, balance, positions and orders from Gateway reads and watches.
+  - `place`, `cancel` and `modify` answer an error (NotSupported). They are never sent to the Gateway.
+  - An order whose TickBrew state is unknown or pending stays visible as such, through our own overlay or
+    label. It is never mapped to `Working`, because OrderStatus has no Pending or Unknown.
+- S5 Theme: black #151619, matching the Vela default and the web client chrome, applied with
+  `theme::apply_to_egui`. Dense look: corners at 0 and tight spacing.
+- S6 Measurements on Asahi (7.3 GiB RAM), written to `docs/egui-spike-report.md`:
+  - clean build time and peak build RAM, with CARGO_BUILD_JOBS=2;
+  - binary size;
+  - runtime RSS, CPU and frame rate with the live demo feed;
+  - the same numbers for the Vela web client, as the comparison.
+- S7 (gated) wasm build. It needs the maintainer to install `rust-std-static-wasm32-unknown-unknown` (sudo dnf)
+  and `wasm-bindgen-cli`, because the toolchain is Fedora rustc 1.100 without rustup. Report the wasm size.
+- S8 (gated) A drafted message to the egui-charts developer (userFRM), offering TickBrew as a test-bed with a
+  live client and a real venue connector. Nothing is published without the maintainer's explicit permission.
+
+## Tasks
+
+- T1 S1, S2: workspace, client crate and its tests. Route: tickbrew-writer (agy has no Claude quota until about 2026-12-18). Status: in progress.
+- T2 S3, S5: app with datafeed, search and theme. Route: tickbrew-writer. Status: open.
+- T3 S4: read-only broker and unknown overlay. Route: tickbrew-writer. Status: open.
+- T4 S6: measurements and report. Route: orchestrator runs it, and a writer adds scripts if needed. Status: open.
+- T5 S7: wasm, after the maintainer installs the target. Status: blocked on the maintainer installing `rust-std-static-wasm32-unknown-unknown` and `wasm-bindgen-cli`.
+- T6 S8: draft for upstream; ask before sending. Status: open; nothing is published without explicit permission.
+
+## Log
+
+- L1 (2026-12-14, maintainer, verbatim): "Continuemos con afinar el desarrollo de nuestro Gateway / server y estoy de acuerdo con explorar antes de seguir desarrollando la integración con Vela, el spike de egui-charts. Si el desarrollador nos lo permite, nuestro proyecto bien puede servir como uno de sus primeros test-beds con un cliente real en vivo con un conector usando un exchange real (cTrader)."
+- L2 (2026-12-14): decisions "Nativo primero, wasm después (Recomendado)", "Bid (Recomendado)", "Workspace aparte spikes/egui (Recomendado)".
+- L3 (2026-12-14): external feedback from the maintainer (Google AI document), assessed in `.handoff/egui-spike/assessment.md`. It is feedback, not authority.
+- L4 (2026-12-14, maintainer, verbatim): "Ya hice los merge de los PR's pendientes." Checked: #30 merged as 0a77248 and #31 (already retargeted to main) as 7163415; both heads are ancestors of origin/main. Local main fast-forwarded, worktree ../tickbrew-raw-ticks and branches feat/raw-ticks and feat/raw-ticks-1-engine removed. Rules for this feature: only demo 49906084 (the tokens cannot be revoked and include 2 live accounts; touching a live account is a security failure); read-only, no exec; tickbrew-writer directly (no agy Claude quota until about 2026-12-18), Neon for review; clippy is not installed and CI does not run it. Follow-ups inherited from raw-ticks go to the next task that touches their surface (engine, ctrader adapter, CLI): chained credentials symlinks (`dirs.extend(real.ancestors())`); a unit test for `holds_git_entry`; `--socket ""` passes `check_free`; the command log opens after the node starts; a one-sided spot can pair after a reconnect. The spike touches none of those surfaces.
+- L5 (2026-12-14): S2 checked against docs: `/v1/ns/<scheme>/<segments>` (namespace-v2.md:32, gateway-api-v1.md:99), subprotocols `tickbrew.v1`, `bearer.<token>` (gateway-api-v1.md:62), close codes 4403 (:91), 4410 (:94) and 1013 lagged (:155). The CLI in `crates/tickbrew/src/client` is the existing Gateway client (hyper 1 + tokio-tungstenite 0.29); it is a binary crate, so T1 mirrors its behavior instead of depending on it. T1 launched on tickbrew-writer.
