@@ -28,11 +28,21 @@ pub struct Script {
     /// Replaces the scripted answer to a payload type with this message verbatim. An empty
     /// `client_msg_id` (`Some("")`) is filled in with the request's id.
     pub replace: Vec<(u32, ProtoMessage)>,
+    /// A `ProtoOASubscribeSpotsReq` naming any of these symbol ids is refused as a whole with
+    /// `INVALID_REQUEST` (the venue names no symbol in a refusal).
+    pub refuse_spots: Vec<i64>,
+    /// A `ProtoOASubscribeSpotsReq` naming any of these symbol ids is answered `ALREADY_SUBSCRIBED`
+    /// as a whole (the venue names no symbol in an error).
+    pub already_subscribed: Vec<i64>,
+    /// One-shot answers: the first entry for a payload type is removed and used for the next
+    /// request of that type (an empty `client_msg_id` is filled in with the request's id). When no
+    /// entry is left the usual answer applies.
+    pub queue: Vec<(u32, ProtoMessage)>,
 }
 
 impl Default for Script {
     fn default() -> Self {
-        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![] }
+        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![], refuse_spots: vec![], already_subscribed: vec![], queue: vec![] }
     }
 }
 
@@ -62,6 +72,15 @@ impl Server {
 
     pub fn set_accounts(&self, accounts: Vec<(u64, Option<bool>)>) {
         self.script.lock().unwrap().accounts = accounts;
+    }
+
+    pub fn set_already_subscribed(&self, ids: Vec<i64>) {
+        self.script.lock().unwrap().already_subscribed = ids;
+    }
+
+    /// Queues one-shot answers, consumed in order per payload type.
+    pub fn set_queue(&self, queue: Vec<(u32, ProtoMessage)>) {
+        self.script.lock().unwrap().queue = queue;
     }
 
     pub fn set_silent(&self, silent: Vec<u32>) {
@@ -136,6 +155,14 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
         vec![msg(P::ProtoOaSymbolCategoryRes, &ProtoOaSymbolCategoryListRes { ctid_trader_account_id: a, ..Default::default() }, id)]
     } else if is(P::ProtoOaSubscribeSpotsReq) {
         let req = ProtoOaSubscribeSpotsReq::decode(body()).unwrap();
+        if req.symbol_id.iter().any(|s| cfg.refuse_spots.contains(s)) {
+            let e = ProtoOaErrorRes { error_code: "INVALID_REQUEST".into(), ctid_trader_account_id: Some(a), ..Default::default() };
+            return vec![msg(P::ProtoOaErrorRes, &e, id)];
+        }
+        if req.symbol_id.iter().any(|s| cfg.already_subscribed.contains(s)) {
+            let e = ProtoOaErrorRes { error_code: "ALREADY_SUBSCRIBED".into(), ctid_trader_account_id: Some(a), ..Default::default() };
+            return vec![msg(P::ProtoOaErrorRes, &e, id)];
+        }
         let mut out = vec![msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id)];
         for &s in &req.symbol_id {
             let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: s, bid: Some(110_000), ask: Some(110_020), timestamp: req.subscribe_to_spot_timestamp.filter(|&b| b).map(|_| 1_700_000_000_000), ..Default::default() };
@@ -162,13 +189,17 @@ async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::T
                 let Some(Ok(Ws::Binary(b))) = frame else { break };
                 let m = decode_ws(&b).unwrap();
                 log.lock().unwrap().push((idx, m.clone()));
+                let queued = {
+                    let mut g = cfg.lock().unwrap();
+                    g.queue.iter().position(|(t, _)| *t == m.payload_type).map(|i| g.queue.remove(i).1)
+                };
                 let cfg = cfg.lock().unwrap().clone();
                 if cfg.silent.contains(&m.payload_type) {
                     continue;
                 }
                 let delay = cfg.delay.iter().find(|(t, _)| *t == m.payload_type).map(|(_, d)| *d);
-                let answers = match cfg.replace.iter().find(|(t, _)| *t == m.payload_type) {
-                    Some((_, r)) => {
+                let answers = match queued.as_ref().or_else(|| cfg.replace.iter().find(|(t, _)| *t == m.payload_type).map(|(_, r)| r)) {
+                    Some(r) => {
                         let mut r = r.clone();
                         if r.client_msg_id.as_deref() == Some("") {
                             r.client_msg_id = m.client_msg_id.clone();

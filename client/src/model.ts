@@ -1,4 +1,4 @@
-// Types for the Gateway contract (docs/gateway-api-v1.md) and the client-local order view.
+// Types for the Gateway contract (docs/gateway-api-v1.md, docs/namespace-v2.md) and the client-local order view.
 
 export type OrderState =
   | 'forwarded' | 'received' | 'submitted' | 'accepted' | 'triggered' | 'pending_update' | 'pending_cancel'
@@ -25,7 +25,8 @@ export interface OrderCommand {
 
 export interface Order {
   command_id: string;
-  account: string;
+  /** Canonical name of the account the order belongs to. */
+  path: string;
   symbol: string;
   side: 'buy' | 'sell';
   order_type: OrderType | string;
@@ -46,11 +47,15 @@ export interface Order {
   history: HistoryEntry[];
 }
 
+/** A quote of an instrument; sizes are absent when the source gives none. */
 export interface Quote {
-  symbol: string; bid: string; ask: string; bid_size?: string; ask_size?: string; ts_event: number;
+  path?: string; bid: string; ask: string; bid_size?: string; ask_size?: string; ts_event: number; ts_init?: number;
 }
 
-export interface AccountInfo { account: string; owner: string; rights: string[] }
+/** One `search:` result (docs/namespace-v2.md § search:). `path` is the canonical name. */
+export interface SearchResult {
+  path: string; kind: 'account' | 'instrument' | string; title: string; adapter?: string; broker?: string; environment?: string;
+}
 
 /** Client-local pseudo-states, not authoritative. */
 
@@ -58,6 +63,8 @@ export interface AccountInfo { account: string; owner: string; rights: string[] 
 export interface OrderView {
   command_id: string;
   account: string;
+  /** Decoded symbol of a client-local placeholder's instrument; the authoritative order carries its own. */
+  symbol?: string;
   side: 'buy' | 'sell';
   price: string;
   quantity: string;

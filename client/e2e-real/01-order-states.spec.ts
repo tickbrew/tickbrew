@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import { NORMAL_COMMAND_LOG, NORMAL_URL } from './env.ts';
 import {
-  commandLog, formatTs, openApp, orders, ordersReady, placeBuy, rowIds, rowOf, Scope, shot, submitBody, tb, type Order,
+  commandLog, formatTs, nsPath, openApp, orders, ordersReady, placeBuy, rowIds, rowOf, Scope, shot, SIM1, submitBody, tb, type Order,
 } from './helpers.ts';
 
 // Real Gateway, real engine, one normal instance shared by the specs of this project (serial, in file order).
@@ -20,7 +20,7 @@ test('AC3: right-click Buy limit shows Submitted, Accepted and Filled, each from
     const held: string[] = [];
     let holding = false;
     let deliver: (frame: string) => void = () => { throw new Error('orders watch not routed yet'); };
-    await page.routeWebSocket(/\/v1\/ns\/accounts\/SIM-001\/orders$/, (ws) => {
+    await page.routeWebSocket(/\/v1\/ns\/adapter\/sim\/TickBrew\/sim\/SIM-001\/orders$/, (ws) => {
       const server = ws.connectToServer();
       deliver = (frame) => ws.send(frame);
       ws.onMessage((m) => server.send(m));
@@ -111,7 +111,7 @@ test('AC4: an order denied by the engine shows the engine\'s reason', async ({ b
     // The menu only offers small orders, so the denial is provoked through the contract: a quantity far beyond the
     // account's free balance, which NautilusTrader's risk engine denies. The page watches the same account.
     const commandId = randomUUID();
-    const r = await alice.post('/v1/ns/accounts/SIM-001/orders', { data: { ...submitBody('99.75', commandId), quantity: '100000000' } });
+    const r = await alice.post(`${nsPath(SIM1)}/orders`, { data: { ...submitBody('99.75', commandId), quantity: '100000000' } });
     expect(r.status()).toBe(202);
 
     const row = rowOf(page, commandId);

@@ -11,8 +11,8 @@ export const REPO_ROOT = path.resolve(CLIENT_DIR, '..');
 export const DIST_DIR = path.join(CLIENT_DIR, 'dist');
 export const SHOTS_DIR = path.join(HERE, 'screenshots');
 
-/** The `tickbrew` release binary, honouring `CARGO_TARGET_DIR` like `scripts/demo.sh`. */
-export const TICKBREW_BIN = path.join(
+/** The `tickbrew` binary: `TICKBREW_BIN` when set, else the release binary, honouring `CARGO_TARGET_DIR` like `scripts/demo.sh`. */
+export const TICKBREW_BIN = process.env['TICKBREW_BIN'] ?? path.join(
   process.env['CARGO_TARGET_DIR'] ? path.resolve(process.env['CARGO_TARGET_DIR']) : path.join(REPO_ROOT, 'target'),
   'release',
   'tickbrew',

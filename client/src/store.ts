@@ -14,9 +14,9 @@ export class OrderStore {
   get(commandId: string): OrderView | undefined { return this.views.get(commandId.toLowerCase()); }
   clear(): void { this.views.clear(); this.emit(); }
 
-  addSending(v: { commandId: string; account: string; side: 'buy' | 'sell'; price: string; nowMs: number }): void {
+  addSending(v: { commandId: string; account: string; symbol?: string; side: 'buy' | 'sell'; price: string; nowMs: number }): void {
     this.views.set(v.commandId.toLowerCase(), {
-      command_id: v.commandId, account: v.account, side: v.side, price: v.price, quantity: '1', local: 'sending', localTs: v.nowMs,
+      command_id: v.commandId, account: v.account, ...(v.symbol !== undefined ? { symbol: v.symbol } : {}), side: v.side, price: v.price, quantity: '1', local: 'sending', localTs: v.nowMs,
     });
     this.emit();
   }
@@ -52,7 +52,7 @@ export class OrderStore {
     const first = o.history[0];
     const ts = prev?.localTs ?? (first?.ts_gateway ?? first?.ts_event ?? nowMs * 1e6) / 1e6;
     this.views.set(key, {
-      command_id: o.command_id, account: o.account, side: o.side, price: linePrice(o), quantity: o.quantity,
+      command_id: o.command_id, account: o.path, side: o.side, price: linePrice(o), quantity: o.quantity,
       order: o, localTs: ts, localLate: prev?.local === 'unknown' || prev?.localLate === true,
     });
     return true;

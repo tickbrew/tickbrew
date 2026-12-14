@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cursorToDecimal, formatHundredths, parseHundredths, snapCursorPrice, snapHundredths, snapPrice } from '../src/decimal.ts';
+import { tickToHundredths, cursorToDecimal, formatHundredths, parseHundredths, snapCursorPrice, snapHundredths, snapPrice } from '../src/decimal.ts';
 
 describe('decimal parsing and formatting', () => {
   it('parses decimal strings to integer hundredths', () => {
@@ -53,5 +53,21 @@ describe('tick snapping (0.25 = 25 hundredths)', () => {
     expect(snapCursorPrice(100.80)).toBe('100.75');
     expect(snapCursorPrice(99.999999)).toBe('100.00');
     expect(() => snapCursorPrice(NaN)).toThrow();
+  });
+});
+
+describe('tick size from an instrument entry', () => {
+  it('converts a tick that is a whole number of hundredths', () => {
+    expect(tickToHundredths('0.25')).toBe(25);
+    expect(tickToHundredths('0.01')).toBe(1);
+    expect(tickToHundredths('1')).toBe(100);
+    expect(tickToHundredths('0.250')).toBe(25);
+  });
+  it('is null for a tick the 2-decimal order gesture cannot represent, or no tick', () => {
+    expect(tickToHundredths('0.00001')).toBeNull();
+    expect(tickToHundredths('0.005')).toBeNull();
+    expect(tickToHundredths('0')).toBeNull();
+    expect(tickToHundredths(undefined)).toBeNull();
+    expect(tickToHundredths('abc')).toBeNull();
   });
 });

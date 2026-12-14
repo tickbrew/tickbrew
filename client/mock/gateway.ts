@@ -1,5 +1,6 @@
-// Mock Gateway for development and tests. Implements docs/gateway-api-v1.md (auth, accounts, orders, quotes,
-// watch, grant/revoke) plus a /__mock control API for scenarios. Not part of the product.
+// Mock Gateway for development and tests. Implements the namespace v2 surface the client uses (docs/namespace-v2.md,
+// docs/gateway-api-v1.md): `search:`, accounts (read, grant, revoke), instrument entries, quotes, orders; plus a
+// /__mock control API for scenarios. Listing levels, balance and positions are not mocked. Not part of the product.
 //
 // Run: node mock/run.ts [--port 7600] [--static-dir dist]
 
@@ -12,11 +13,39 @@ type Json = Record<string, unknown>;
 export type Scenario = 'fill' | 'partial' | 'denied' | 'rejected' | 'unknown' | 'manual' | 'post_failure';
 
 const TOKENS: Record<string, string> = { 'dev-alice': 'alice', 'dev-bob': 'bob' };
-const OWNERS: Record<string, string> = { 'SIM-001': 'alice', 'SIM-002': 'bob' };
+
+export const SIM1 = 'adapter:/sim/TickBrew/sim/SIM-001';
+export const SIM2 = 'adapter:/sim/TickBrew/sim/SIM-002';
+export const CTRADER = 'adapter:/cTrader/Fusion%20Markets/demo/10161651';
+const INITIAL_OWNERS: Record<string, string> = { [SIM1]: 'alice', [SIM2]: 'bob', [CTRADER]: 'alice' };
+
+interface MockAccount { path: string; adapter: string; broker: string; environment: string; number: string }
+const seg = (s: string): string => decodeURIComponent(s);
+const accountOf = (path: string): MockAccount => {
+  const [adapter, broker, environment, number] = path.slice('adapter:/'.length).split('/').map(seg) as [string, string, string, string];
+  return { path, adapter, broker, environment, number };
+};
+const INITIAL_ACCOUNTS: MockAccount[] = [SIM1, SIM2, CTRADER].map(accountOf);
+
+/** `bid`, `step`, `spread` and `clamp` are integers in units of 10^-digits; `sizes: false` models a source without sizes. */
+interface MockInstrument {
+  kind: string; symbol: string; description: string; digits: number; tick: string; base: number; step: number; spread: number; sizes: boolean;
+}
+const SYN: MockInstrument = { kind: 'cfd', symbol: 'SYN', description: 'Synthetic instrument', digits: 2, tick: '0.25', base: 10000, step: 5, spread: 25, sizes: true };
+const INITIAL_INSTRUMENTS: Record<string, MockInstrument[]> = {
+  [SIM1]: [SYN],
+  [SIM2]: [SYN],
+  [CTRADER]: [
+    { kind: 'cfd', symbol: 'EURUSD', description: 'Euro vs US Dollar', digits: 5, tick: '0.00001', base: 108500, step: 5, spread: 10, sizes: false },
+    { kind: 'cfd', symbol: 'GBPUSD', description: 'British Pound vs US Dollar', digits: 5, tick: '0.00001', base: 126500, step: 5, spread: 12, sizes: false },
+  ],
+};
+const CLAMP = 500;
+const instPath = (account: string, i: MockInstrument): string => `${account}/instruments/${i.kind}/${encodeURIComponent(i.symbol)}`;
 
 interface HistoryEntry { state: string; ts_gateway?: number; ts_event?: number }
 interface MockOrder extends Json {
-  command_id: string; account: string; state: string; price: string | null; side: string;
+  command_id: string; path: string; state: string; price: string | null; side: string;
   fills: Json[]; filled_quantity: string; avg_px: string | null; trigger_price: string | null; commands: Json[]; reason: string | null; unknown_reason: string | null; late: boolean; history: HistoryEntry[];
 }
 
@@ -49,14 +78,18 @@ export class MockGateway {
   scenario: Scenario = 'fill';
   postDelayMs = 0;
   stepDelayMs: number;
+  // Accounts can be renamed through /__mock/rename, so they are per-instance state restored by reset().
+  private accounts: MockAccount[] = [...INITIAL_ACCOUNTS];
+  private owners: Record<string, string> = { ...INITIAL_OWNERS };
+  private instruments: Record<string, MockInstrument[]> = { ...INITIAL_INSTRUMENTS };
   private orders = new Map<string, MockOrder>();
   private byKey = new Map<string, string>();
-  grants = new Map<string, Set<string>>(); // account -> users with read
+  grants = new Map<string, Set<string>>(); // account name -> users with read
   submitLog: Json[] = [];
   private orderWatchers = new Set<{ ws: WebSocket; user: string; account: string }>();
-  private quoteSockets = new Set<WebSocket>();
+  private quoteSockets = new Set<{ ws: WebSocket; user: string; account: string; inst: MockInstrument; path: string }>();
   private seq = 0;
-  private bid = 10000; // hundredths
+  private bids = new Map<string, number>(); // instrument name -> bid, in units of 10^-digits
   private quoteTimer: NodeJS.Timeout | null = null;
   private timers = new Set<NodeJS.Timeout>();
   lastUpgradeProtocols: string[] = [];
@@ -84,6 +117,8 @@ export class MockGateway {
   }
 
   reset(): void {
+    this.accounts = [...INITIAL_ACCOUNTS]; this.owners = { ...INITIAL_OWNERS }; this.instruments = { ...INITIAL_INSTRUMENTS };
+    this.bids.clear();
     this.orders.clear(); this.byKey.clear(); this.submitLog = []; this.grants.clear();
     this.scenario = 'fill'; this.postDelayMs = 0; this.seq = 0; this.stepDelayMs = this.opts.stepDelayMs ?? 250;
     for (const t of this.timers) clearTimeout(t);
@@ -92,18 +127,29 @@ export class MockGateway {
 
   // ---- quotes ----
   private tickQuote(): void {
-    // deterministic-ish walk: triangle wave around 100.00, +-0.25 steps
+    // deterministic-ish walk: triangle wave around the base price, +-step per tick, clamped to +-CLAMP units
     const t = Math.floor(Date.now() / 250);
     const phase = t % 80;
-    const delta = phase < 40 ? 5 : -5;
-    this.bid = Math.max(9500, Math.min(10500, this.bid + delta));
-    const q = this.quote();
-    const msg = JSON.stringify({ type: 'quote', ...q });
-    for (const ws of this.quoteSockets) if (ws.readyState === 1) ws.send(msg);
+    const sign = phase < 40 ? 1 : -1;
+    for (const a of this.accounts) {
+      for (const i of this.instruments[a.path]!) {
+        const p = instPath(a.path, i);
+        this.bids.set(p, Math.max(i.base - CLAMP, Math.min(i.base + CLAMP, (this.bids.get(p) ?? i.base) + sign * i.step)));
+      }
+    }
+    for (const s of this.quoteSockets) if (s.ws.readyState === 1) s.ws.send(JSON.stringify({ type: 'quote', ...this.quote(s.inst, s.path) }));
   }
-  private fmt(h: number): string { return `${Math.floor(h / 100)}.${String(h % 100).padStart(2, '0')}`; }
-  private quote(): Json {
-    return { symbol: 'SYN', bid: this.fmt(this.bid), ask: this.fmt(this.bid + 25), bid_size: '10', ask_size: '10', ts_event: nowNs() };
+  private fmt(units: number, digits: number): string {
+    const d = 10 ** digits;
+    return `${Math.floor(units / d)}.${String(units % d).padStart(digits, '0')}`;
+  }
+  private quote(i: MockInstrument, path: string): Json {
+    const bid = this.bids.get(path) ?? i.base;
+    const ts = nowNs();
+    return {
+      path, bid: this.fmt(bid, i.digits), ask: this.fmt(bid + i.spread, i.digits),
+      ...(i.sizes ? { bid_size: '10', ask_size: '10' } : {}), ts_event: ts, ts_init: ts,
+    };
   }
 
   // ---- auth / rights ----
@@ -111,9 +157,9 @@ export class MockGateway {
     return token && TOKENS[token] ? TOKENS[token]! : null;
   }
   private canRead(user: string, account: string): boolean {
-    return OWNERS[account] === user || (this.grants.get(account)?.has(user) ?? false);
+    return this.owners[account] === user || (this.grants.get(account)?.has(user) ?? false);
   }
-  private canExec(user: string, account: string): boolean { return OWNERS[account] === user; }
+  private canExec(user: string, account: string): boolean { return this.owners[account] === user; }
 
   // ---- http ----
   private send(res: http.ServerResponse, status: number, body: unknown): void {
@@ -164,37 +210,97 @@ export class MockGateway {
     if (p === '/v1/whoami') return this.send(res, 200, { user });
     const m = /^\/v1\/ns\/(.*)$/.exec(p);
     if (!m) return this.err(res, 404, 'not_found', 'no such path');
-    const ns = '/' + m[1]!.replace(/\/+$/, '');
+    if (m[1]!.endsWith('/')) return this.err(res, 400, 'invalid', 'a trailing slash is not accepted'); // only adapter:/ tolerates one
+    if (new URL(req.url ?? '/', 'http://x').searchParams.has('token')) return this.err(res, 400, 'invalid', 'a ?token= query parameter is not accepted');
+    const ns = '/' + m[1]!;
     const method = req.method ?? 'GET';
 
-    if (ns === '/accounts' && method === 'GET') {
-      const accounts = Object.keys(OWNERS).filter((a) => this.canRead(user, a)).map((a) => ({
-        account: a, owner: OWNERS[a], rights: OWNERS[a] === user ? ['read', 'execute'] : ['read'],
-      }));
-      return this.send(res, 200, { accounts });
-    }
-    const am = /^\/accounts\/([^/]+)(\/orders)?$/.exec(ns);
-    if (am) {
-      const account = am[1]!;
-      if (method === 'GET') {
-        if (!this.canRead(user, account)) return this.err(res, 403, 'forbidden', 'no read right');
-        if (!(account in OWNERS)) return this.err(res, 404, 'not_found', 'no such account');
-        if (am[2]) return this.send(res, 200, { orders: this.ordersOf(account) });
-        const grants = OWNERS[account] === user
+    if (ns === '/search' && method === 'GET') return this.searchOp(user, new URL(req.url ?? '/', 'http://x').searchParams, res);
+    const target = this.target(ns);
+    if (!target) return this.err(res, 404, 'not_found', 'no such path');
+    const { account, rest } = target;
+    // Authorization decides on the name alone: an unknown account is 403 like another user's.
+    if (method === 'GET' && !this.canRead(user, account)) return this.err(res, 403, 'forbidden', 'no read right');
+    if (method === 'POST' && !this.canExec(user, account)) return this.err(res, 403, 'forbidden', 'no execute right');
+    if (method === 'GET') {
+      if (rest === '') {
+        const a = accountOf(account);
+        const grants = this.owners[account] === user
           ? [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) : undefined;
-        return this.send(res, 200, { account, owner: OWNERS[account], oms: 'netting', currency: 'USD', ...(grants ? { grants } : {}) });
+        return this.send(res, 200, {
+          path: account, adapter: a.adapter, broker: a.broker, environment: a.environment, account: a.number, owner: this.owners[account],
+          oms: 'netting', currency: 'USD', ...(grants ? { grants } : {}),
+        });
       }
-      if (method === 'POST') {
-        if (!this.canExec(user, account)) return this.err(res, 403, 'forbidden', 'no execute right');
-        if (!(account in OWNERS)) return this.err(res, 404, 'not_found', 'no such account');
-        const body = await this.readBody(req);
-        if (!am[2]) return this.accountOp(account, body, res);
-        return this.submit(account, body, res, req);
+      if (rest === '/orders') return this.send(res, 200, { orders: this.ordersOf(account) });
+      if (rest === '/instruments') return this.send(res, 200, { instruments: this.instruments[account]!.map((i) => this.entry(account, i)) });
+      const im = this.instrumentOf(account, rest);
+      if (im) return this.send(res, 200, im.quotes ? this.quote(im.inst, im.path) : this.entry(account, im.inst));
+      return this.err(res, 404, 'not_found', 'no such path');
+    }
+    if (method === 'POST') {
+      const body = await this.readBody(req);
+      if (rest === '') return this.accountOp(account, body, res);
+      if (rest === '/orders') return this.submit(account, body, res, req);
+    }
+    return this.err(res, 404, 'not_found', 'no such path');
+  }
+
+  /** Split the HTTP form of a name into the account's canonical name and the rest; segments stay as received. */
+  private target(ns: string): { account: string; rest: string } | null {
+    const m = /^\/adapter\/([^/?]+)\/([^/?]+)\/([^/?]+)\/([^/?]+)(\/[^?]*)?$/.exec(ns);
+    return m ? { account: `adapter:/${m[1]}/${m[2]}/${m[3]}/${m[4]}`, rest: m[5] ?? '' } : null;
+  }
+
+  private instrumentOf(account: string, rest: string): { inst: MockInstrument; path: string; quotes: boolean } | null {
+    const m = /^\/instruments\/([^/]+)\/([^/]+)(\/quotes)?$/.exec(rest);
+    if (!m) return null;
+    const inst = this.instruments[account]?.find((i) => i.kind === m[1] && encodeURIComponent(i.symbol) === m[2]);
+    return inst ? { inst, path: instPath(account, inst), quotes: m[3] !== undefined } : null;
+  }
+
+  private entry(account: string, i: MockInstrument): Json {
+    return {
+      path: instPath(account, i), symbol: i.symbol, kind: i.kind, description: i.description, quote_currency: 'USD',
+      price_precision: i.digits, tick_size: i.tick, size_increment: '1',
+    };
+  }
+
+  private searchOp(user: string, q: URLSearchParams, res: http.ServerResponse): void {
+    const kind = q.get('kind');
+    if (kind !== null && kind !== 'account' && kind !== 'instrument') return this.err(res, 400, 'invalid', 'kind must be account or instrument');
+    const limitText = q.get('limit');
+    const limit = limitText === null ? 50 : /^\d+$/.test(limitText) ? Number(limitText) : NaN;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) return this.err(res, 400, 'invalid', 'limit must be 1-200');
+    const text = (q.get('q') ?? '').toLowerCase();
+    interface Item { path: string; kind: string; title: string; last: string; a: MockAccount; ikind?: string }
+    const items: Item[] = [];
+    for (const a of this.accounts) {
+      if (!this.canRead(user, a.path)) continue;
+      if (kind !== 'instrument') items.push({ path: a.path, kind: 'account', title: a.number, last: a.number, a });
+      if (kind !== 'account') {
+        for (const i of this.instruments[a.path]!) {
+          items.push({ path: instPath(a.path, i), kind: 'instrument', title: `${i.symbol} — ${i.description}`, last: i.symbol, a, ikind: i.kind });
+        }
       }
     }
-    const qm = /^\/market\/SYN\/quotes$/.exec(ns);
-    if (qm && method === 'GET') return this.send(res, 200, this.quote());
-    return this.err(res, 404, 'not_found', 'no such path');
+    const rank = (it: Item): number => {
+      if (text === '') return 0;
+      const names = [it.last.toLowerCase(), it.title.toLowerCase()];
+      if (names.some((n) => n === text)) return 0;
+      if (names.some((n) => n.startsWith(text))) return 1;
+      return names.some((n) => n.includes(text)) ? 2 : 3;
+    };
+    const matched = items
+      .filter((it) => (q.get('adapter') === null || it.a.adapter === q.get('adapter'))
+        && (q.get('environment') === null || it.a.environment === q.get('environment'))
+        && (q.get('instrument_kind') === null || it.ikind === q.get('instrument_kind'))
+        && rank(it) < 3)
+      .sort((x, y) => rank(x) - rank(y) || (x.path < y.path ? -1 : x.path > y.path ? 1 : 0));
+    const results = matched.slice(0, limit).map((it) => ({
+      path: it.path, kind: it.kind, title: it.title, adapter: it.a.adapter, broker: it.a.broker, environment: it.a.environment,
+    }));
+    this.send(res, 200, { results, truncated: matched.length > limit });
   }
 
   private accountOp(account: string, body: Json, res: http.ServerResponse): void {
@@ -202,10 +308,14 @@ export class MockGateway {
       const rights = body['rights'] as string[];
       if (!Array.isArray(rights) || rights.length === 0 || !rights.every((r) => r === 'read')) return this.err(res, 400, 'grant_not_supported', 'only read can be granted');
       this.revokeOrGrant(account, String(body['user']), true);
-      return this.send(res, 200, {});
+      return this.send(res, 200, this.grantsOf(account));
     }
-    if (body['op'] === 'revoke') { this.revokeOrGrant(account, String(body['user']), false); return this.send(res, 200, {}); }
+    if (body['op'] === 'revoke') { this.revokeOrGrant(account, String(body['user']), false); return this.send(res, 200, this.grantsOf(account)); }
     this.err(res, 400, 'invalid', 'unknown op');
+  }
+
+  private grantsOf(account: string): Json {
+    return { path: account, grants: [...(this.grants.get(account) ?? [])].map((u) => ({ user: u, rights: ['read'] })) };
   }
 
   revokeOrGrant(account: string, user: string, grant: boolean): void {
@@ -219,10 +329,32 @@ export class MockGateway {
         this.orderWatchers.delete(w);
       }
     }
+    for (const s of [...this.quoteSockets]) {
+      if (s.account === account && s.user === user) {
+        s.ws.send(JSON.stringify({ type: 'closed', reason: 'grant_revoked' }));
+        s.ws.close(4403, 'grant_revoked');
+        this.quoteSockets.delete(s);
+      }
+    }
+  }
+
+  /** The account's name changes: its watches close with `closed/renamed` + 4410, its orders are not carried over. */
+  rename(from: string, to: string): void {
+    const acc = this.accounts.find((a) => a.path === from);
+    if (!acc || this.accounts.some((a) => a.path === to)) return;
+    const moved = accountOf(to);
+    this.accounts = this.accounts.map((a) => (a === acc ? moved : a));
+    this.owners[to] = this.owners[from]!; delete this.owners[from];
+    this.instruments[to] = this.instruments[from]!; delete this.instruments[from];
+    const g = this.grants.get(from);
+    if (g) { this.grants.set(to, g); this.grants.delete(from); }
+    const msg = JSON.stringify({ type: 'closed', reason: 'renamed', path: to });
+    for (const w of [...this.orderWatchers]) if (w.account === from) { w.ws.send(msg); w.ws.close(4410, 'renamed'); this.orderWatchers.delete(w); }
+    for (const q of [...this.quoteSockets]) if (q.account === from) { q.ws.send(msg); q.ws.close(4410, 'renamed'); this.quoteSockets.delete(q); }
   }
 
   private ordersOf(account: string): MockOrder[] {
-    return [...this.orders.values()].filter((o) => o.account === account);
+    return [...this.orders.values()].filter((o) => o.path === account);
   }
 
   /** postDelayMs models request latency: the Gateway sees the command only after the delay. */
@@ -240,7 +372,9 @@ export class MockGateway {
     if (typeof body['price'] !== 'string' || !dec.test(body['price'])) return this.err(res, 400, 'invalid', 'price must be a decimal string');
     if (typeof body['quantity'] !== 'string' || !dec.test(body['quantity'])) return this.err(res, 400, 'invalid', 'quantity must be a decimal string');
     if (body['side'] !== 'buy' && body['side'] !== 'sell') return this.err(res, 400, 'invalid', 'side must be buy or sell');
-    if (body['symbol'] !== 'SYN') return this.err(res, 400, 'invalid', 'symbol must be SYN');
+    if ('symbol' in body) return this.err(res, 400, 'invalid', 'a v1 "symbol" is not accepted; name the "instrument" as <kind>/<symbol>');
+    if (!this.instruments[account]?.some((i) => `${i.kind}/${encodeURIComponent(i.symbol)}` === body['instrument'])) return this.err(res, 400, 'invalid', 'instrument is not traded by this account');
+    if (account === CTRADER) return this.err(res, 400, 'invalid', 'mock: trading is disabled for this account');
     if (body['order_type'] !== 'limit') return this.err(res, 400, 'invalid', 'order_type must be limit');
     // SYN: tick_size 0.25, size_increment 1 (the development configuration of the real Gateway).
     // Trailing zeros beyond the precision are fine (99.750, 1.0); other digits beyond it are off the grid.
@@ -260,12 +394,12 @@ export class MockGateway {
     if (existing) {
       const prev = this.orders.get(existing)!;
       // idempotency is scoped to the account; a collision on another account leaks nothing and is not forwarded
-      if (prev.account !== account) return this.err(res, 409, 'conflict', 'command_id already used');
+      if (prev.path !== account) return this.err(res, 409, 'conflict', 'command_id already used');
       return this.send(res, 200, { order: prev });
     }
     if (this.scenario === 'post_failure') { req.socket.destroy(); return; }
     const o: MockOrder = {
-      command_id: cid, account, symbol: 'SYN', side: body['side'], order_type: 'limit', quantity: body['quantity'],
+      command_id: cid, path: account, symbol: 'SYN', side: body['side'], order_type: 'limit', quantity: body['quantity'],
       price: body['price'], trigger_price: null, state: 'forwarded', client_order_id: null, venue_order_id: null, fills: [], filled_quantity: '0', avg_px: null, commands: [], reason: null, unknown_reason: null, late: false,
       history: [{ state: 'forwarded', ts_gateway: nowNs() }],
     };
@@ -294,7 +428,7 @@ export class MockGateway {
 
   private broadcast(o: MockOrder): void {
     const msg = JSON.stringify({ type: 'order_update', order: o });
-    for (const w of this.orderWatchers) if (w.account === o.account && w.ws.readyState === 1) w.ws.send(msg);
+    for (const w of this.orderWatchers) if (w.account === o.path && w.ws.readyState === 1) w.ws.send(msg);
   }
 
   /** Append a fill of `qty` at the order price and move to partially_filled or filled by the totals. */
@@ -369,6 +503,7 @@ export class MockGateway {
         return this.send(res, 200, { order: o });
       }
       case '/__mock/revoke': this.revokeOrGrant(String(body['account']), String(body['user']), false); return this.send(res, 200, {});
+      case '/__mock/rename': this.rename(String(body['account']), String(body['to'])); return this.send(res, 200, {});
       case '/__mock/requests': return this.send(res, 200, { submits: this.submitLog, upgrade: { protocols: this.lastUpgradeProtocols, url: this.lastUpgradeUrl } });
       case '/__mock/orders': return this.send(res, 200, { orders: [...this.orders.values()] });
     }
@@ -387,12 +522,11 @@ export class MockGateway {
     if (!protos.includes('tickbrew.v1')) return reject(400);
     const m = /^\/v1\/ns\/(.*)$/.exec(url.pathname);
     if (!m) return reject(404);
-    const ns = '/' + m[1]!;
-    const am = /^\/accounts\/([^/]+)\/orders$/.exec(ns);
-    if (am) {
-      const account = am[1]!;
-      if (!this.canRead(user, account)) return reject(403);
-      if (!(account in OWNERS)) return reject(404);
+    const target = this.target('/' + m[1]!);
+    if (!target) return reject(404);
+    const { account, rest } = target;
+    if (!this.canRead(user, account)) return reject(403); // unknown accounts too: nobody owns them
+    if (rest === '/orders') {
       this.wssOrders.handleUpgrade(req, socket, head, (ws) => {
         ws.send(JSON.stringify({ type: 'snapshot', orders: this.ordersOf(account) }));
         const w = { ws, user, account };
@@ -401,11 +535,13 @@ export class MockGateway {
       });
       return;
     }
-    if (ns === '/market/SYN/quotes') {
+    const im = this.instrumentOf(account, rest);
+    if (im?.quotes) {
       this.wssQuotes.handleUpgrade(req, socket, head, (ws) => {
-        this.quoteSockets.add(ws);
-        ws.send(JSON.stringify({ type: 'quote', ...this.quote() }));
-        ws.on('close', () => this.quoteSockets.delete(ws));
+        const s = { ws, user, account, inst: im.inst, path: im.path };
+        this.quoteSockets.add(s);
+        ws.send(JSON.stringify({ type: 'quote', ...this.quote(im.inst, im.path) }));
+        ws.on('close', () => this.quoteSockets.delete(s));
       });
       return;
     }

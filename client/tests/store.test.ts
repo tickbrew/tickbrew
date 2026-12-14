@@ -4,7 +4,7 @@ import type { Order } from '../src/model.ts';
 import { OrderStore } from '../src/store.ts';
 
 const mk = (state: Order['state'], n: number, extra: Partial<Order> = {}): Order => ({
-  command_id: 'AAAAAAAA-0000-4000-8000-000000000001', account: 'SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1',
+  command_id: 'AAAAAAAA-0000-4000-8000-000000000001', path: 'adapter:/sim/TickBrew/sim/SIM-001', symbol: 'SYN', side: 'buy', order_type: 'limit', quantity: '1',
   price: '99.75', state, history: Array.from({ length: n }, (_, i) => ({ state: `s${i}`, ts_gateway: 1 + i })), ...extra });
 
 describe('order store', () => {

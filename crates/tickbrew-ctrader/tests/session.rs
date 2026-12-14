@@ -565,3 +565,164 @@ async fn already_subscribed_on_resubscribe_is_success_and_other_errors_are_fatal
         }
     }
 }
+
+/// The spots subscribed on connection `conn` after replaying its subscribes and unsubscribes in order.
+fn net_subscribed(s: &Server, conn: usize) -> std::collections::BTreeSet<i64> {
+    let mut set = std::collections::BTreeSet::new();
+    let log = s.log.lock().unwrap();
+    for (c, m) in log.iter().filter(|(c, _)| *c == conn) {
+        let _ = c;
+        if m.payload_type == P::ProtoOaSubscribeSpotsReq as u32 {
+            set.extend(<ProtoOaSubscribeSpotsReq as prost::Message>::decode(m.payload.as_deref().unwrap()).unwrap().symbol_id);
+        } else if m.payload_type == P::ProtoOaUnsubscribeSpotsReq as u32 {
+            for id in <ProtoOaUnsubscribeSpotsReq as prost::Message>::decode(m.payload.as_deref().unwrap()).unwrap().symbol_id {
+                set.remove(&id);
+            }
+        }
+    }
+    set
+}
+
+async fn slow_reconnect_session(s: &Server) -> Session {
+    let dir = scratch();
+    let c = SessionConfig { backoff_initial: Duration::from_millis(600), backoff_max: Duration::from_millis(600), request_timeout: Duration::from_secs(3), ..cfg(s) };
+    Session::connect(c, creds(&dir)).await.unwrap()
+}
+
+// T3 item 4: releasing spots is one operation that works in every connection state.
+#[tokio::test]
+async fn releasing_spots_while_serving_unsubscribes_on_the_wire_and_survives_a_reconnect() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    session.release_spots(vec![2]).await.unwrap();
+    let unsub: Vec<ProtoOaUnsubscribeSpotsReq> = s.requests_on(0, P::ProtoOaUnsubscribeSpotsReq);
+    assert_eq!(unsub.len(), 1);
+    assert_eq!(unsub[0].symbol_id, vec![2]);
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(net_subscribed(&s, 1), [1].into(), "the released symbol is not re-subscribed, the other is not lost");
+    assert_eq!(s.count(P::ProtoOaUnsubscribeSpotsReq as u32), 1);
+}
+
+#[tokio::test]
+async fn releasing_spots_during_backoff_drops_them_from_the_resubscription_without_writing() {
+    let s = spawn(Script::default()).await;
+    let session = slow_reconnect_session(&s).await;
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    session.release_spots(vec![2]).await.unwrap();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(net_subscribed(&s, 1), [1].into());
+    assert_eq!(s.count(P::ProtoOaUnsubscribeSpotsReq as u32), 0, "the venue held nothing: no unsubscribe is written");
+}
+
+#[tokio::test]
+async fn releasing_spots_during_the_handshake_never_leaves_them_subscribed() {
+    let s = spawn(Script::default()).await;
+    let session = slow_reconnect_session(&s).await;
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    // The account authentication of the next connection is slow: the release lands mid-handshake.
+    s.script.lock().unwrap().delay = vec![(P::ProtoOaAccountAuthReq as u32, Duration::from_millis(500))];
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s.types_on(1).contains(&(P::ProtoOaAccountAuthReq as u32)) {
+        assert!(Instant::now() < deadline, "the handshake never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    session.release_spots(vec![2]).await.unwrap();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(net_subscribed(&s, 1), [1].into(), "released during the handshake: not subscribed once connected");
+    // And the next reconnect does not bring it back either.
+    s.script.lock().unwrap().delay = vec![];
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(net_subscribed(&s, 2), [1].into());
+}
+
+#[tokio::test]
+async fn releasing_spots_across_the_disconnected_to_connected_transition_never_loses_or_revives_a_symbol() {
+    for round in 0..4u64 {
+        let s = spawn(Script::default()).await;
+        let dir = scratch();
+        let c = SessionConfig { backoff_initial: Duration::from_millis(20), backoff_max: Duration::from_millis(20), ..cfg(&s) };
+        let session = Session::connect(c, creds(&dir)).await.unwrap();
+        let mut events = session.subscribe_events();
+        session.subscribe_spots(vec![1, 2]).await.unwrap();
+        s.kick();
+        tokio::time::sleep(Duration::from_millis(round * 12)).await;
+        // Whatever state the session is in, the outcome of the release may be an error, never a revival.
+        let _ = session.release_spots(vec![2]).await;
+        if session.state() != ConnState::Connected {
+            wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let conn = s.connections() - 1;
+        assert_eq!(net_subscribed(&s, conn), [1].into(), "round {round}");
+    }
+}
+
+// T3 item 5: a batch answered ALREADY_SUBSCRIBED says nothing about which symbols are subscribed.
+#[tokio::test]
+async fn a_batch_answered_already_subscribed_is_not_recorded_as_a_whole() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    s.set_already_subscribed(vec![1]);
+    let err = session.subscribe_spots(vec![1, 2]).await.unwrap_err();
+    assert!(matches!(&err, SessionError::Remote { code, .. } if code == "ALREADY_SUBSCRIBED"), "{err:?}");
+    // A single symbol answered ALREADY_SUBSCRIBED is the state the caller wants.
+    session.subscribe_spots(vec![1]).await.unwrap();
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    assert_eq!(net_subscribed(&s, 1), [1].into(), "only the confirmed symbol is re-subscribed; the batch was never recorded");
+}
+
+#[tokio::test]
+async fn a_resubscribed_batch_answered_already_subscribed_is_resolved_per_symbol() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    s.set_already_subscribed(vec![1]);
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Connected).then_some(())).await;
+    // The venue refuses any request naming symbol 1, so only a request for symbol 2 alone can subscribe it.
+    let sent: Vec<Vec<i64>> = s.requests_on::<ProtoOaSubscribeSpotsReq>(1, P::ProtoOaSubscribeSpotsReq).into_iter().map(|r| r.symbol_id).collect();
+    assert_eq!(sent, vec![vec![1, 2], vec![1], vec![2]], "the batch, then each symbol on its own");
+    assert_eq!(session.state(), ConnState::Connected);
+}
+
+// T3 item 8: once every handle is dropped the session ends without waiting out an in-flight handshake.
+#[tokio::test]
+async fn dropping_every_handle_cancels_a_reconnect_handshake() {
+    let s = spawn(Script::default()).await;
+    let dir = scratch();
+    let c = SessionConfig { backoff_initial: Duration::from_millis(10), backoff_max: Duration::from_millis(10), request_timeout: Duration::from_secs(8), ..cfg(&s) };
+    let session = Session::connect(c, creds(&dir)).await.unwrap();
+    let mut events = session.subscribe_events();
+    s.set_silent(vec![P::ProtoOaApplicationAuthReq as u32]);
+    s.kick();
+    wait_for(&mut events, |e| matches!(e, SessionEvent::Disconnected).then_some(())).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.connections() < 2 || !s.types_on(1).contains(&(P::ProtoOaApplicationAuthReq as u32)) {
+        assert!(Instant::now() < deadline, "the handshake never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(session);
+    let closed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(events.recv().await, Err(broadcast::error::RecvError::Closed)) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the session task kept waiting for the handshake after every handle was dropped");
+}
