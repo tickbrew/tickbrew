@@ -8,9 +8,11 @@ use tokio_tungstenite::{
     tungstenite::{Error as WsError, Message, client::IntoClientRequest, error::ProtocolError},
 };
 
-use crate::{ClientError, HttpReply, MessageStream, Target, Transport, path::check_token};
-
-const SUBPROTOCOL: &str = "tickbrew.v1";
+use crate::{
+    ClientError, HttpReply, MessageStream, Target, Transport,
+    frame::{Decoder, Frame, check_selected, subprotocol_header},
+    path::check_token,
+};
 
 /// The native transport: hyper 1 over a tokio TCP stream for `get`, tokio-tungstenite for `open`. Plain `http://`
 /// only. Both are the CLI's choices.
@@ -57,7 +59,7 @@ impl Transport for TokioTransport {
             .as_str()
             .into_client_request()
             .map_err(|e| ClientError::InvalidPath(e.to_string()))?;
-        let protocols = format!("{SUBPROTOCOL}, bearer.{}", target.token);
+        let protocols = subprotocol_header(target.token);
         request.headers_mut().insert(
             "Sec-WebSocket-Protocol",
             protocols.parse().map_err(|_| ClientError::InvalidToken)?,
@@ -67,16 +69,15 @@ impl Transport for TokioTransport {
             .map_err(|e| ClientError::Connect(format!("{}: {e}", target.authority)))?;
         match tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(tcp)).await {
             Ok((socket, response)) => {
-                let selected = response
-                    .headers()
-                    .get("Sec-WebSocket-Protocol")
-                    .and_then(|v| v.to_str().ok());
-                if selected != Some(SUBPROTOCOL) {
-                    return Err(ClientError::SubprotocolNotSelected);
-                }
+                check_selected(
+                    response
+                        .headers()
+                        .get("Sec-WebSocket-Protocol")
+                        .and_then(|v| v.to_str().ok()),
+                )?;
                 Ok(TokioStream {
                     socket,
-                    done: false,
+                    decoder: Decoder::default(),
                 })
             }
             Err(WsError::Http(response)) => {
@@ -95,36 +96,29 @@ impl Transport for TokioTransport {
 /// One open watch of the native transport.
 pub struct TokioStream {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
-    /// A close frame was seen: every later call is `Ok(None)`.
-    done: bool,
+    decoder: Decoder,
 }
 
 impl MessageStream for TokioStream {
     async fn next_text(&mut self) -> Result<Option<String>, ClientError> {
-        if self.done {
-            return Ok(None);
-        }
         loop {
-            match self.socket.next().await {
-                Some(Ok(Message::Text(text))) => return Ok(Some(text.as_str().to_owned())),
-                Some(Ok(Message::Close(frame))) => {
-                    self.done = true;
-                    let Some(frame) = frame else { return Ok(None) };
-                    return match ClientError::from_close(
-                        u16::from(frame.code),
-                        frame.reason.as_str(),
-                    ) {
-                        None => Ok(None),
-                        Some(error) => Err(error),
-                    };
-                }
-                Some(Ok(_)) => continue,
+            // A close frame was seen: every later call is `Ok(None)`.
+            if self.decoder.is_done() {
+                return Ok(None);
+            }
+            let frame = match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => Frame::Text(text.as_str().to_owned()),
+                Some(Ok(Message::Close(None))) => Frame::CloseWithoutStatus,
+                Some(Ok(Message::Close(Some(frame)))) => Frame::Close {
+                    code: u16::from(frame.code),
+                    reason: frame.reason.as_str().to_owned(),
+                },
+                Some(Ok(_)) => Frame::Skip,
                 Some(Err(e)) => return Err(ClientError::Transport(e.to_string())),
-                None => {
-                    return Err(ClientError::Transport(
-                        "the stream ended without a close frame".into(),
-                    ));
-                }
+                None => Frame::Ended,
+            };
+            if let Some(result) = self.decoder.accept(frame) {
+                return result;
             }
         }
     }

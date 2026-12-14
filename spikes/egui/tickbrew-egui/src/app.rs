@@ -28,13 +28,13 @@ pub struct App {
     note_until: f64,
     stats: crate::stats::FrameStats,
     /// Monotonic clock for the statistics (egui's own time stops advancing while idle, so it is not used).
-    started: std::time::Instant,
+    started: web_time::Instant,
 }
 
 impl App {
     pub fn new() -> Self {
         Self {
-            url: "http://127.0.0.1:7600".into(),
+            url: default_url(),
             token: String::new(),
             backend: None,
             link: None,
@@ -48,7 +48,7 @@ impl App {
             account: None,
             note_until: 0.0,
             stats: crate::stats::FrameStats::new(crate::stats::enabled_from_env()),
-            started: std::time::Instant::now(),
+            started: web_time::Instant::now(),
         }
     }
 
@@ -398,4 +398,55 @@ fn account_panel(ui: &mut egui::Ui, state: &AccountState) {
                 }
             });
         });
+}
+
+/// The native default: a Gateway on this machine.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const NATIVE_DEFAULT_URL: &str = "http://127.0.0.1:7600";
+
+/// The server URL the form starts with. In a browser it is the page's own origin (the Gateway serves the page with
+/// `--static-dir`, so it is same-origin and needs no CORS); natively, or when the page has no usable origin
+/// (`file://`, which reports `"null"`), the local Gateway.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn url_from_origin(origin: Option<&str>) -> String {
+    match origin.map(str::trim) {
+        Some(o) if o.starts_with("http://") || o.starts_with("https://") => o.to_owned(),
+        _ => NATIVE_DEFAULT_URL.to_owned(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_url() -> String {
+    url_from_origin(None)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_url() -> String {
+    let origin = web_sys::window().and_then(|w| w.location().origin().ok());
+    url_from_origin(origin.as_deref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_web_default_is_the_page_origin() {
+        assert_eq!(
+            url_from_origin(Some("http://127.0.0.1:7620")),
+            "http://127.0.0.1:7620"
+        );
+        assert_eq!(
+            url_from_origin(Some("http://gw.example:8080")),
+            "http://gw.example:8080"
+        );
+    }
+
+    #[test]
+    fn without_a_usable_origin_the_default_is_the_local_gateway() {
+        for origin in [None, Some("null"), Some(""), Some("file://")] {
+            assert_eq!(url_from_origin(origin), "http://127.0.0.1:7600");
+        }
+        assert_eq!(default_url(), "http://127.0.0.1:7600");
+    }
 }

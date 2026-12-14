@@ -11,8 +11,26 @@ tickbrew-client = { path = "../tickbrew-client" }
 tickbrew-proto = { path = "../../../crates/tickbrew-proto" }
 egui-charts = { workspace = true }
 # The egui version egui-charts 0.3.0-alpha.2 requires is 0.37; the lighter glow renderer, default fonts, the system clipboard (paste needs it), X11 and Wayland.
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "clipboard", "x11", "wayland"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
 egui = { version = "0.37.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+# `Instant` that also works in a browser (it is `std::time::Instant` natively).
+web-time = "1"
+tokio = { version = "1", features = ["sync", "macros"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The system clipboard (paste needs it), X11 and Wayland.
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "clipboard", "x11", "wayland"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Pinned to the version of the installed `wasm-bindgen` CLI.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Document", "Location", "HtmlCanvasElement", "Element"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "test-util"] }

@@ -5,6 +5,7 @@ mod account;
 mod broker;
 mod convert;
 mod feed;
+mod rt;
 
 use std::sync::{Arc, mpsc};
 

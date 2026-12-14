@@ -2,7 +2,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    ClientError, MessageStream, Target, TokioTransport, Transport,
+    ClientError, DefaultTransport, MessageStream, Target, Transport,
     path::{check_token, encode_segment, parse_base, request_path},
     types::{
         Account, Balance, Instruments, Listing, Orders, Positions, Quote, SearchResults, Whoami,
@@ -10,16 +10,16 @@ use crate::{
 };
 
 /// A read-only Gateway client. It has `read` and `watch` only: there is no POST and no `exec`.
-pub struct Client<T: Transport = TokioTransport> {
+pub struct Client<T: Transport = DefaultTransport> {
     authority: String,
     token: String,
     transport: T,
 }
 
-impl Client<TokioTransport> {
+impl Client<DefaultTransport> {
     /// `base_url` is `http://host[:port]` (plain HTTP only); `token` is the bearer token.
     pub fn new(base_url: &str, token: &str) -> Result<Self, ClientError> {
-        Self::with_transport(base_url, token, TokioTransport)
+        Self::with_transport(base_url, token, DefaultTransport::default())
     }
 }
 

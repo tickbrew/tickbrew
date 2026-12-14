@@ -55,10 +55,7 @@ pub fn parse_base(url: &str) -> Result<String, ClientError> {
             format!("{host}:{port}")
         }
     };
-    if format!("http://{authority}/")
-        .parse::<hyper::Uri>()
-        .is_err()
-    {
+    if format!("http://{authority}/").parse::<http::Uri>().is_err() {
         return Err(invalid("not a valid host:port"));
     }
     Ok(authority)
@@ -87,7 +84,7 @@ pub fn request_path(path: &str) -> Result<String, ClientError> {
         return Err(ClientError::InvalidPath(format!("{path:?}")));
     }
     let full = format!("/v1/ns/{http}");
-    if full.parse::<hyper::Uri>().is_err() {
+    if full.parse::<http::Uri>().is_err() {
         return Err(ClientError::InvalidPath(format!("{path:?}")));
     }
     Ok(full)

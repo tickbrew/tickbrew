@@ -16,9 +16,13 @@ use egui_charts::{
     services::{SymbolQuery, SymbolSearch},
 };
 use tickbrew_client::{Client, ClientError, Transport, types::Quote};
-use tokio::{sync::mpsc::UnboundedSender, task::AbortHandle};
+use tokio::sync::mpsc::UnboundedSender;
 
-use super::{broker::run_account, convert::quote_to_pushes};
+use super::{
+    broker::run_account,
+    convert::quote_to_pushes,
+    rt::{self, Task},
+};
 use crate::status::{AccountBoard, FeedState, Repaint, StatusBoard};
 
 /// One search result, in this app's own type.
@@ -115,15 +119,17 @@ impl SymbolSearch for TickbrewFeed {
     }
 }
 
-/// Starts the worker thread and returns the feed handle. `make_client` runs on that thread, so the client (and its
-/// futures) never has to be `Send`.
+/// Starts the worker and returns the feed handle. `make_client` runs on the worker, so the client (and its futures)
+/// never has to be `Send`. Natively the worker is a thread running a current-thread tokio runtime with a
+/// `LocalSet`; in a browser it is one task on the page's event loop. The worker itself is the same code.
 pub(super) fn spawn_worker<T: Transport + 'static>(
     make_client: impl FnOnce() -> Client<T> + Send + 'static,
     board: StatusBoard,
     repaint: Repaint,
     events: mpsc::Sender<Event>,
 ) -> TickbrewFeed {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("tickbrew-gateway".into())
         .spawn(move || {
@@ -131,109 +137,115 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
                 .enable_all()
                 .build()
                 .expect("a current-thread runtime");
-            let local = tokio::task::LocalSet::new();
-            local.block_on(&runtime, async move {
-                let client = Rc::new(make_client());
-                let mut watches: HashMap<SubscriptionId, AbortHandle> = HashMap::new();
-                let mut account: Option<AbortHandle> = None;
-                // Ends when every `TickbrewFeed` is dropped; the pending tasks die with the `LocalSet`.
-                while let Some(cmd) = rx.recv().await {
-                    match cmd {
-                        Cmd::Whoami => {
-                            let (client, events, repaint) =
-                                (client.clone(), events.clone(), repaint.clone());
-                            tokio::task::spawn_local(async move {
-                                let result = client
-                                    .whoami()
-                                    .await
-                                    .map(|w| w.user)
-                                    .map_err(|e| e.to_string());
-                                let _ = events.send(Event::Whoami(result));
-                                repaint();
-                            });
-                        }
-                        Cmd::AppSearch { seq, text } => {
-                            let (client, events, repaint) =
-                                (client.clone(), events.clone(), repaint.clone());
-                            tokio::task::spawn_local(async move {
-                                let result = hits(&client, &text, "instrument", 0, 50).await;
-                                let _ = events.send(Event::SearchDone { seq, result });
-                                repaint();
-                            });
-                        }
-                        Cmd::AppSearchAccounts { seq, text } => {
-                            let (client, events, repaint) =
-                                (client.clone(), events.clone(), repaint.clone());
-                            tokio::task::spawn_local(async move {
-                                let result = hits(&client, &text, "account", 0, MAX_LIMIT).await;
-                                let _ = events.send(Event::AccountsDone { seq, result });
-                                repaint();
-                            });
-                        }
-                        Cmd::ConnectAccount {
-                            path,
-                            events,
-                            board,
-                        } => {
-                            if let Some(old) = account.take() {
-                                old.abort();
-                            }
-                            let task = tokio::task::spawn_local(run_account(
-                                client.clone(),
-                                path,
-                                events,
-                                board,
-                                repaint.clone(),
-                            ));
-                            account = Some(task.abort_handle());
-                        }
-                        Cmd::Search { query, reply } => {
-                            let client = client.clone();
-                            tokio::task::spawn_local(async move {
-                                // Nothing to ask for: no Gateway request.
-                                if query.limit == 0 || query.offset >= MAX_LIMIT as usize {
-                                    reply.send(Ok(Vec::new()));
-                                    return;
-                                }
-                                let want = query
-                                    .offset
-                                    .saturating_add(query.limit)
-                                    .min(MAX_LIMIT as usize)
-                                    as u32;
-                                let found =
-                                    hits(&client, &query.text, "instrument", query.offset, want)
-                                        .await;
-                                reply.send(found.map_err(FeedError::Other).map(|hits| {
-                                    hits.into_iter()
-                                        .take(query.limit)
-                                        .map(|h| Instrument::new(h.path).with_description(h.title))
-                                        .collect()
-                                }));
-                            });
-                        }
-                        Cmd::Subscribe { id, path, sink } => {
-                            let task = tokio::task::spawn_local(run_watch(
-                                client.clone(),
-                                path,
-                                sink,
-                                board.clone(),
-                                repaint.clone(),
-                            ));
-                            if let Some(old) = watches.insert(id, task.abort_handle()) {
-                                old.abort();
-                            }
-                        }
-                        Cmd::Unsubscribe(id) => {
-                            if let Some(task) = watches.remove(&id) {
-                                task.abort();
-                            }
-                        }
-                    }
-                }
-            });
+            // Built here, not before the spawn: the worker's futures hold `Rc`s and are not `Send`.
+            tokio::task::LocalSet::new()
+                .block_on(&runtime, worker(make_client, rx, board, repaint, events));
         })
         .expect("the worker thread");
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(worker(make_client, rx, board, repaint, events));
     TickbrewFeed { tx }
+}
+
+/// Serves the commands until every `TickbrewFeed` is dropped; the pending tasks die with the local executor.
+async fn worker<T: Transport + 'static>(
+    make_client: impl FnOnce() -> Client<T>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
+    board: StatusBoard,
+    repaint: Repaint,
+    events: mpsc::Sender<Event>,
+) {
+    let client = Rc::new(make_client());
+    let mut watches: HashMap<SubscriptionId, Task> = HashMap::new();
+    let mut account: Option<Task> = None;
+    // Ends when every `TickbrewFeed` is dropped; the pending tasks die with the `LocalSet`.
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::Whoami => {
+                let (client, events, repaint) = (client.clone(), events.clone(), repaint.clone());
+                rt::spawn_local(async move {
+                    let result = client
+                        .whoami()
+                        .await
+                        .map(|w| w.user)
+                        .map_err(|e| e.to_string());
+                    let _ = events.send(Event::Whoami(result));
+                    repaint();
+                });
+            }
+            Cmd::AppSearch { seq, text } => {
+                let (client, events, repaint) = (client.clone(), events.clone(), repaint.clone());
+                rt::spawn_local(async move {
+                    let result = hits(&client, &text, "instrument", 0, 50).await;
+                    let _ = events.send(Event::SearchDone { seq, result });
+                    repaint();
+                });
+            }
+            Cmd::AppSearchAccounts { seq, text } => {
+                let (client, events, repaint) = (client.clone(), events.clone(), repaint.clone());
+                rt::spawn_local(async move {
+                    let result = hits(&client, &text, "account", 0, MAX_LIMIT).await;
+                    let _ = events.send(Event::AccountsDone { seq, result });
+                    repaint();
+                });
+            }
+            Cmd::ConnectAccount {
+                path,
+                events,
+                board,
+            } => {
+                if let Some(old) = account.take() {
+                    old.abort();
+                }
+                let task = rt::spawn_local(run_account(
+                    client.clone(),
+                    path,
+                    events,
+                    board,
+                    repaint.clone(),
+                ));
+                account = Some(task);
+            }
+            Cmd::Search { query, reply } => {
+                let client = client.clone();
+                rt::spawn_local(async move {
+                    // Nothing to ask for: no Gateway request.
+                    if query.limit == 0 || query.offset >= MAX_LIMIT as usize {
+                        reply.send(Ok(Vec::new()));
+                        return;
+                    }
+                    let want = query
+                        .offset
+                        .saturating_add(query.limit)
+                        .min(MAX_LIMIT as usize) as u32;
+                    let found = hits(&client, &query.text, "instrument", query.offset, want).await;
+                    reply.send(found.map_err(FeedError::Other).map(|hits| {
+                        hits.into_iter()
+                            .take(query.limit)
+                            .map(|h| Instrument::new(h.path).with_description(h.title))
+                            .collect()
+                    }));
+                });
+            }
+            Cmd::Subscribe { id, path, sink } => {
+                let task = rt::spawn_local(run_watch(
+                    client.clone(),
+                    path,
+                    sink,
+                    board.clone(),
+                    repaint.clone(),
+                ));
+                if let Some(old) = watches.insert(id, task) {
+                    old.abort();
+                }
+            }
+            Cmd::Unsubscribe(id) => {
+                if let Some(task) = watches.remove(&id) {
+                    task.abort();
+                }
+            }
+        }
+    }
 }
 
 /// `search:` for one `kind` (`instrument` or `account`), skipping `skip` and asking the Gateway for `want` in all.
@@ -245,7 +257,7 @@ async fn hits<T: Transport>(
     want: u32,
 ) -> Result<Vec<Hit>, String> {
     let search = client.search(text, Some(kind), Some(want.clamp(1, MAX_LIMIT)));
-    let found = tokio::time::timeout(SEARCH_TIMEOUT, search)
+    let found = rt::timeout(SEARCH_TIMEOUT, search)
         .await
         .map_err(|_| "the search timed out".to_owned())?
         .map_err(|e| e.to_string())?;
