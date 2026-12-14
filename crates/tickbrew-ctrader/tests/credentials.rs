@@ -60,3 +60,69 @@ fn a_missing_file_is_unreadable() {
     let e = credentials::load(&d.path().join("missing.toml")).unwrap_err();
     assert!(matches!(e, ConfigError::Unreadable(std::io::ErrorKind::NotFound)));
 }
+
+// F6: a credentials file inside a git working tree is refused before its contents are read.
+#[test]
+fn refuses_a_file_inside_a_git_working_tree_by_directory_file_or_ancestor() {
+    for marker_is_dir in [true, false] {
+        for nested in [false, true] {
+            let d = scratch();
+            if marker_is_dir {
+                std::fs::create_dir(d.path().join(".git")).unwrap();
+            } else {
+                // A worktree or submodule has a `.git` file.
+                std::fs::write(d.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
+            }
+            let dir = if nested {
+                let n = d.path().join("a").join("b");
+                std::fs::create_dir_all(&n).unwrap();
+                n
+            } else {
+                d.path().to_path_buf()
+            };
+            let p = dir.join("c.toml");
+            std::fs::write(&p, "environment = \"demo\"\nclient_id = \"CID-SECRET\"\nclient_secret = \"CSEC-SECRET\"\naccess_token = \"ACC-SECRET\"\nrefresh_token = \"REF-SECRET\"\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let e = credentials::load(&p).unwrap_err();
+            assert!(matches!(e, ConfigError::InsideGitWorkingTree(_)), "{e}");
+            let text = format!("{e} {e:?}");
+            assert!(text.contains("git working tree"), "{text}");
+            assert!(text.contains(p.to_str().unwrap()), "{text}");
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+    }
+}
+
+// F6: the rule runs before the file is opened, so an unreadable file inside a repository still names the rule.
+#[test]
+fn the_git_rule_is_checked_before_the_file_is_read() {
+    let d = scratch();
+    std::fs::create_dir(d.path().join(".git")).unwrap();
+    let p = d.path().join("c.toml");
+    std::fs::write(&p, "not toml at all = =").unwrap();
+    // Mode 000: opening it would fail with Unreadable(PermissionDenied) (or Permissions); the rule comes first.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let e = credentials::load(&p).unwrap_err();
+    assert!(matches!(e, ConfigError::InsideGitWorkingTree(_)), "{e}");
+}
+
+// F6: a file in a tree without `.git` keeps loading, a `.git` next to (not above) the file's tree does not matter.
+#[test]
+fn a_file_outside_any_git_tree_still_loads() {
+    let d = scratch();
+    let sibling = d.path().join("repo");
+    std::fs::create_dir_all(sibling.join(".git")).unwrap();
+    let dir = d.path().join("private");
+    std::fs::create_dir(&dir).unwrap();
+    let p = dir.join("c.toml");
+    std::fs::write(&p, "environment = \"demo\"\nclient_id = \"CID-SECRET\"\nclient_secret = \"CSEC-SECRET\"\naccess_token = \"ACC-SECRET\"\nrefresh_token = \"REF-SECRET\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(credentials::load(&p).is_ok());
+}

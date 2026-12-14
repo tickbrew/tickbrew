@@ -133,10 +133,20 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         Ok(Err(e)) => anyhow::bail!("node failed to start: {e}"),
         Err(_) => anyhow::bail!("node thread ended before it was ready"),
     }
+    // The command log is opened before the socket is bound: an unopenable log path exits with an error and leaves
+    // no socket file behind.
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    let shared = server::Shared::new(
+        config,
+        node.commands.clone(),
+        args.command_log.as_deref(),
+        args.fault,
+        exit_tx.clone(),
+    )
+    .context("opening the command log")?;
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
-    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
     if args.exit_on_stdin_eof {
         // A plain thread: a blocking read on stdin must not hold up the runtime.
         let eof_tx = exit_tx.clone();
@@ -145,14 +155,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             let _ = eof_tx.send(0);
         });
     }
-    let shared = server::Shared::new(
-        config,
-        node.commands.clone(),
-        args.command_log.as_deref(),
-        args.fault,
-        exit_tx,
-    )
-    .context("opening the command log")?;
+    drop(exit_tx);
 
     let forward_shared = std::sync::Arc::clone(&shared);
     let mut output = node.output;

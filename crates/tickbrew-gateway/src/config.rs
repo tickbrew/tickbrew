@@ -178,7 +178,7 @@ impl Config {
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {
             user.settings
-                .validate(&user.name, &engine.accounts)
+                .validate(&user.name, &engine.accounts, &engine.ctrader)
                 .map_err(anyhow::Error::msg)?;
         }
         self.users = file.users;
@@ -381,6 +381,29 @@ mod tests {
         format!(
             r#"{{"users":[{{"name":"a","token":"t"}},{{"name":"b","token":"u"}}],"accounts":[{accounts}],"instruments":[{INS}],"ctrader":[{ctrader}]}}"#
         )
+    }
+
+    // F5: a user's `settings.accounts.<id>` may name a configured ctrader entry; any other id keeps the message.
+    #[test]
+    fn user_settings_accept_a_ctrader_id_and_still_refuse_an_unknown_one() {
+        let accounts = format!("{},{}", acc("X", "a"), r#"{"id":"CT-1","owner":"b"}"#);
+        let with = |id: &str| {
+            let users = format!(
+                r#"{{"name":"a","token":"t","settings":{{"accounts":{{"{id}":{{"stop_in_market":"market"}}}}}}}},{{"name":"b","token":"u"}}"#
+            );
+            format!(
+                r#"{{"users":[{users}],"accounts":[{accounts}],"instruments":[{INS}],"ctrader":[{}]}}"#,
+                ct("CT-1")
+            )
+        };
+        let config = load(&with("CT-1")).unwrap();
+        assert!(config.users[0].settings.accounts.contains_key("CT-1"));
+        assert!(load(&with("X")).is_ok());
+        let err = load(&with("NOPE")).unwrap_err().to_string();
+        assert!(
+            err.contains("settings.accounts names NOPE, which is not a configured account"),
+            "{err}"
+        );
     }
 
     #[test]

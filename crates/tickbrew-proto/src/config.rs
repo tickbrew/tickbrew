@@ -485,10 +485,15 @@ impl UserSettings {
             .unwrap_or_default()
     }
 
-    /// Every override must name a configured account.
-    pub fn validate(&self, user: &str, accounts: &[AccountConfig]) -> Result<(), String> {
+    /// Every override must name a configured account: a simulated one or a `ctrader` entry.
+    pub fn validate(
+        &self,
+        user: &str,
+        accounts: &[AccountConfig],
+        ctrader: &[CtraderConfig],
+    ) -> Result<(), String> {
         for id in self.accounts.keys() {
-            if !accounts.iter().any(|a| a.id == *id) {
+            if !accounts.iter().any(|a| a.id == *id) && !ctrader.iter().any(|c| c.id == *id) {
                 return Err(format!(
                     "user {user}: settings.accounts names {id}, which is not a configured account"
                 ));
@@ -918,12 +923,23 @@ mod tests {
         }
         let ok: UserSettings = serde_json::from_str(r#"{"accounts":{"SIM-009":{}}}"#).unwrap();
         let dev = EngineConfig::dev();
-        let err = ok.validate("alice", &dev.accounts).unwrap_err();
+        let err = ok.validate("alice", &dev.accounts, &[]).unwrap_err();
         assert!(err.contains("SIM-009") && err.contains("alice"), "{err}");
+        // An id in neither list stays an error with the same message, even when a ctrader entry exists.
+        let err = ok.validate("alice", &dev.accounts, &[ctrader_entry()]).unwrap_err();
+        assert_eq!(
+            err,
+            "user alice: settings.accounts names SIM-009, which is not a configured account"
+        );
         let ok: UserSettings =
             serde_json::from_str(r#"{"accounts":{"SIM-002":{"stop_in_market":"market"}}}"#)
                 .unwrap();
-        ok.validate("alice", &dev.accounts).unwrap();
+        ok.validate("alice", &dev.accounts, &[]).unwrap();
+        // F5: the id of a configured ctrader entry is accepted.
+        let ct: UserSettings =
+            serde_json::from_str(r#"{"accounts":{"CT-1":{"stop_in_market":"market"}}}"#).unwrap();
+        ct.validate("alice", &dev.accounts, &[ctrader_entry()]).unwrap();
+        assert!(ct.validate("alice", &dev.accounts, &[]).is_err());
     }
     fn ctrader_entry() -> CtraderConfig {
         CtraderConfig {

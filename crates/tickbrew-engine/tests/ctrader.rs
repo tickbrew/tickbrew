@@ -273,7 +273,12 @@ struct Engine {
 
 impl Engine {
     fn spawn(dir: &Path, config: &Path) -> Self {
-        let socket = dir.join("engine.sock");
+        Self::spawn_at(dir, config, &dir.join("engine.sock"), &[])
+    }
+
+    /// An engine on an explicit socket path, with extra arguments; its standard error goes to `dir`.
+    fn spawn_at(dir: &Path, config: &Path, socket: &Path, extra: &[&std::ffi::OsStr]) -> Self {
+        let socket = socket.to_owned();
         let log = dir.join("engine.err");
         std::fs::File::create(&log).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
@@ -282,6 +287,7 @@ impl Engine {
             .arg("--config")
             .arg(config)
             .args(["--interval-ms", "100"])
+            .args(extra)
             .stdout(std::fs::File::create(&log).unwrap())
             .stderr(std::fs::OpenOptions::new().append(true).open(&log).unwrap())
             .spawn()
@@ -878,12 +884,103 @@ fn a_non_socket_file_at_the_path_fails_fast_before_the_node_starts() {
         .tempdir_in("/var/tmp")
         .unwrap();
     let path = write_config(&dir, "demo", 0o600);
-    let (_scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
-    std::fs::write(&engine.socket, "not a socket").unwrap();
-    let socket = engine.socket.clone();
+    // The file exists before the engine is spawned, so the check cannot race with the write.
+    let scratch = tempfile::tempdir().unwrap();
+    let config = scratch.path().join("engine-config.json");
+    std::fs::write(
+        &config,
+        engine_config(path.to_str().unwrap(), &venue.url()),
+    )
+    .unwrap();
+    let socket = scratch.path().join("engine.sock");
+    std::fs::write(&socket, "not a socket").unwrap();
+    let engine = Engine::spawn_at(scratch.path(), &config, &socket, &[]);
     let (code, err) = engine.exit(Duration::from_secs(60));
     assert_eq!(code, Some(1), "{err}");
     assert!(err.contains("not a socket"), "{err}");
     assert_eq!(std::fs::read_to_string(&socket).unwrap(), "not a socket");
     assert_eq!(venue.server.all_types().len(), 0, "the node started anyway");
+}
+
+fn plain_config() -> String {
+    format!(
+        r#"{{"accounts":[{{"id":"SIM-001","currency":"USD","starting_balance":"1000"}}],"instruments":[{SYN}]}}"#
+    )
+}
+
+// F2: a socket path whose parent directory is missing fails fast, before the node starts, with `bind`'s kind of
+// error and the same exit code as the other fail-fast checks. The venue is never contacted.
+#[test]
+fn a_missing_socket_directory_fails_fast_before_the_node_starts() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let scratch = tempfile::tempdir().unwrap();
+    let config = scratch.path().join("engine-config.json");
+    std::fs::write(&config, engine_config(path.to_str().unwrap(), &venue.url())).unwrap();
+    let socket = scratch.path().join("missing").join("engine.sock");
+    let engine = Engine::spawn_at(scratch.path(), &config, &socket, &[]);
+    let started = Instant::now();
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("binding"), "{err}");
+    assert!(err.to_lowercase().contains("no such file"), "{err}");
+    assert!(!socket.exists());
+    assert_eq!(venue.server.all_types().len(), 0, "the node started anyway");
+    // Fail-fast: well before a node could have connected and authenticated.
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+// F3: an unopenable `--command-log` exits nonzero and leaves no socket file.
+#[test]
+fn an_unopenable_command_log_leaves_no_socket_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let config = scratch.path().join("engine-config.json");
+    std::fs::write(&config, plain_config()).unwrap();
+    let socket = scratch.path().join("engine.sock");
+    let bad_log = scratch.path().join("missing").join("commands.log");
+    let engine = Engine::spawn_at(
+        scratch.path(),
+        &config,
+        &socket,
+        &[
+            std::ffi::OsStr::new("--command-log"),
+            bad_log.as_os_str(),
+        ],
+    );
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
+    assert!(err.contains("command log"), "{err}");
+    assert!(!socket.exists(), "the socket file stayed on disk");
+}
+
+// F6: a credentials file inside a git working tree is a configuration error (status 2) that names the rule and
+// the path, never the contents, before the socket is opened or the venue is contacted.
+#[test]
+fn a_credentials_file_inside_a_git_working_tree_stops_the_engine_with_status_2() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = Venue::start(false);
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let path = write_config(&dir, "demo", 0o600);
+    let (_scratch, engine) = engine_with(&engine_config(path.to_str().unwrap(), &venue.url()));
+    let socket = engine.socket.clone();
+    let (code, err) = engine.exit(Duration::from_secs(60));
+    assert_eq!(code, Some(2), "{err}");
+    assert!(
+        err.contains("CT-1") && err.contains("git working tree") && err.contains(path.to_str().unwrap()),
+        "{err}"
+    );
+    for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
+        assert!(!err.contains(secret), "{secret} leaked");
+    }
+    assert!(!socket.exists());
+    assert_eq!(venue.server.all_types().len(), 0);
 }
