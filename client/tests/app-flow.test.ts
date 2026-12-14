@@ -72,7 +72,7 @@ function setup(world: Partial<World> = {}) {
   const els = new Map<string, El>();
   for (const id of ['server-url', 'user', 'account', 'conn', 'banner', 'menu', 'orders', 'chart', 'symbol', 'symbol-results', 'quote-symbol', 'quote-bid', 'quote-bid-size', 'quote-ask', 'quote-ask-size']) els.set(id, new El());
   els.get('user')!.value = 'dev-alice';
-  vi.stubGlobal('document', { getElementById: (id: string) => els.get(id), createElement: () => new El(), addEventListener: () => {} });
+  vi.stubGlobal('document', { getElementById: (id: string) => els.get(id), createElement: () => new El(), addEventListener: () => {}, documentElement: { dataset: {} } });
   vi.stubGlobal('location', { search: '', origin: 'http://h:1' });
   vi.stubGlobal('window', { location: { origin: 'http://h:1' } });
   vi.stubGlobal('WebSocket', Sock);
@@ -100,7 +100,7 @@ function setup(world: Partial<World> = {}) {
   const lines: OrderLine[][] = [];
   const markers: FillMarker[][] = [];
   const chart = {
-    mount() {}, onContextMenuPrice() {}, setCandles() {}, updateQuote() {},
+    mount() {}, onThemeChanged() {}, onContextMenuPrice() {}, setCandles() {}, updateQuote() {},
     setOrderLines: (l: OrderLine[]) => lines.push(l), setFillMarkers: (m: FillMarker[]) => markers.push(m),
   } as unknown as ChartPort;
   const app = new App(chart);

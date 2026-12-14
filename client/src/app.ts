@@ -38,12 +38,25 @@ export class App {
   private chart: ChartPort;
   constructor(chart: ChartPort) { this.chart = chart; }
 
-  private cfg(): api.Config {
+  /** The connection settings, or the refused Server value when it is not an absolute http(s) URL. */
+  private parseCfg(): { cfg: api.Config } | { invalid: string } {
     const saved = new URLSearchParams(location.search).get('server');
-    return { serverUrl: ($('server-url') as HTMLInputElement).value.trim() || saved || '', token: ($('user') as HTMLSelectElement).value };
+    const raw = ($('server-url') as HTMLInputElement).value.trim() || saved || '';
+    const serverUrl = api.validServerUrl(raw);
+    if (serverUrl === null) return { invalid: raw };
+    return { cfg: { serverUrl, token: ($('user') as HTMLSelectElement).value } };
+  }
+
+  /** The settings of an established connection; connect() has already refused an invalid Server value. */
+  private cfg(): api.Config {
+    const p = this.parseCfg();
+    if ('invalid' in p) throw new Error(`Invalid server URL: ${p.invalid}`);
+    return p.cfg;
   }
 
   start(): void {
+    document.documentElement.dataset['theme'] = 'dark'; // the chart is created dark
+    this.chart.onThemeChanged((mode) => { document.documentElement.dataset['theme'] = mode; });
     this.chart.mount($('chart'));
     this.chart.onContextMenuPrice((p, x, y) => this.openMenu(p, x, y));
     this.store.onChange(() => this.render());
@@ -91,7 +104,13 @@ export class App {
     this.account = '';
     ($('account') as HTMLSelectElement).innerHTML = ''; // the previous user's accounts are not this user's
     this.setConn('connecting');
-    const cfg = this.cfg();
+    const parsed = this.parseCfg();
+    if ('invalid' in parsed) {
+      this.setConn('offline');
+      this.banner(`Invalid server URL: ${parsed.invalid}`);
+      return;
+    }
+    const cfg = parsed.cfg;
     const base = api.baseUrl(cfg.serverUrl);
     if (base !== this.baseUrl) { // another server: its quote clock is unrelated to the candles held
       this.baseUrl = base;
