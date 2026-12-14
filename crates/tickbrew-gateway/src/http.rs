@@ -1,6 +1,6 @@
 //! HTTP and WebSocket surface: authentication, central authorization, then dispatch to a module.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -15,7 +15,7 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast::error::RecvError;
+use tokio::{sync::broadcast::error::RecvError, time::MissedTickBehavior};
 use tower_http::services::ServeDir;
 
 use crate::{
@@ -144,7 +144,10 @@ async fn ns_get(
         )
         .into_response()),
         Some(ws) => {
-            let source = module.watch(&caller, &sub).await?;
+            // Authorization is decided above; only now is the query of the watch looked at.
+            let source = module
+                .watch_with_query(&caller, &sub, uri.query().unwrap_or_default())
+                .await?;
             // Decide again after the snapshot was taken: a grant revoked meanwhile must not get it.
             gw.access.authorize(&caller.user, &full, need)?;
             let session = Session {
@@ -304,14 +307,28 @@ impl Session {
         if !self.allowed() {
             return self.lost(&mut socket).await;
         }
-        for message in std::mem::take(&mut self.source.initial) {
+        let conflate = self.source.conflate_ms.map(Duration::from_millis);
+        for mut message in std::mem::take(&mut self.source.initial) {
             if !self.allowed() {
                 return self.lost(&mut socket).await;
+            }
+            // Every message of a conflated watch says how many ticks it stands for.
+            if conflate.is_some() {
+                message["conflated"] = json!(1);
             }
             if send_json(&mut socket, &message).await.is_err() {
                 return;
             }
         }
+        // Conflation: the latest event of the interval and the number of events it stands for. A conflated
+        // watcher never lags: it keeps only the latest and counts what the broadcast dropped.
+        let mut latest: Option<Arc<Value>> = None;
+        let mut folded = 0u64;
+        let mut timer = conflate.map(|every| {
+            let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+            timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            timer
+        });
         loop {
             // Revocations first: when both are ready, the close wins over the event.
             tokio::select! {
@@ -339,15 +356,32 @@ impl Session {
                         if !self.allowed() {
                             return self.lost(&mut socket).await;
                         }
-                        if send_json(&mut socket, &event).await.is_err() {
+                        if conflate.is_some() {
+                            latest = Some(event);
+                            folded += 1;
+                        } else if send_json(&mut socket, &event).await.is_err() {
                             return;
                         }
                     }
+                    // A conflated watch loses nothing it promised: the dropped events are folded into the count.
+                    Err(RecvError::Lagged(missed)) if conflate.is_some() => folded += missed,
                     Err(RecvError::Lagged(_)) => {
                         close(&mut socket, 1013, "lagged").await;
                         return;
                     }
                     Err(RecvError::Closed) => return,
+                },
+                () = tick(&mut timer) => {
+                    if let Some(event) = latest.take() {
+                        if !self.allowed() {
+                            return self.lost(&mut socket).await;
+                        }
+                        let mut message = (*event).clone();
+                        message["conflated"] = json!(std::mem::take(&mut folded));
+                        if send_json(&mut socket, &message).await.is_err() {
+                            return;
+                        }
+                    }
                 },
                 incoming = socket.recv() => match incoming {
                     None | Some(Err(_) | Ok(Message::Close(_))) => return,
@@ -355,6 +389,16 @@ impl Session {
                 },
             }
         }
+    }
+}
+
+/// Waits for the next conflation interval; never ready for a raw watch.
+async fn tick(timer: &mut Option<tokio::time::Interval>) {
+    match timer {
+        Some(timer) => {
+            timer.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 

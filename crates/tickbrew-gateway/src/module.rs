@@ -57,6 +57,10 @@ impl Hub {
 pub struct WatchSource {
     pub initial: Vec<Value>,
     pub rx: broadcast::Receiver<Arc<Value>>,
+    /// Explicit conflation the watcher asked for (`conflate_ms`, validated by the module): at most one message
+    /// per interval, the latest event, with `"conflated":k` for the k events it stands for. `None` is a raw
+    /// watch: every event, in order.
+    pub conflate_ms: Option<u64>,
 }
 
 /// Reply of an `exec`.
@@ -85,6 +89,17 @@ pub trait Module: Send + Sync {
     async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError>;
 
     async fn watch(&self, caller: &Caller, sub: &str) -> Result<WatchSource, ApiError>;
+
+    /// A `watch` that also sees the raw query string of the upgrade request (without the `?`). Called after
+    /// authorization. A module that takes no watch parameters keeps this default.
+    async fn watch_with_query(
+        &self,
+        caller: &Caller,
+        sub: &str,
+        _query: &str,
+    ) -> Result<WatchSource, ApiError> {
+        self.watch(caller, sub).await
+    }
 
     async fn exec(&self, caller: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError>;
 }

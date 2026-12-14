@@ -92,7 +92,19 @@ pub enum ConnState {
     Closed,
 }
 
-/// What the session publishes besides responses.
+/// What the spot feed of [`Session::subscribe_spot_feed`] carries: every spot the venue sent, in order, with the
+/// connection changes in their place among them.
+#[derive(Debug, Clone)]
+pub enum SpotFeed {
+    Spot(ProtoOaSpotEvent),
+    /// The connection is established and the spots are re-subscribed (as [`SessionEvent::Connected`]).
+    Connected,
+    /// The connection dropped (as [`SessionEvent::Disconnected`]): spots before it are all delivered ahead of it.
+    Disconnected,
+}
+
+/// What the session publishes besides responses. Spots are not here: a burst of them must not push other events
+/// out of this bounded channel, and they must never be lost (see [`SpotFeed`]).
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     /// The connection is established, authenticated and the spots are re-subscribed.
@@ -100,7 +112,6 @@ pub enum SessionEvent {
     Disconnected,
     /// The session ended for a reason a retry cannot fix (demo guard, token, server error).
     Fatal(SessionError),
-    Spot(ProtoOaSpotEvent),
     Execution(ProtoOaExecutionEvent),
     OrderError(ProtoOaOrderErrorEvent),
     TokenInvalidated(String),
@@ -185,6 +196,9 @@ type Spots = BTreeSet<i64>;
 struct Shared {
     state: watch::Sender<ConnState>,
     events: broadcast::Sender<SessionEvent>,
+    /// The spot feeds: unbounded and ordered, so a spot is never dropped between the venue and its reader. A
+    /// reader that stops reading makes the queue grow; one whose receiver is gone is removed on the next send.
+    feeds: Mutex<Vec<mpsc::UnboundedSender<SpotFeed>>>,
     /// The account-list entry of the configured account, as the venue reported it after the last
     /// handshake (broker name and trader login for the account's name).
     entry: Mutex<Option<ProtoOaCtidTraderAccount>>,
@@ -192,8 +206,18 @@ struct Shared {
 
 impl Shared {
     fn emit(&self, e: SessionEvent) {
+        // The feed sees the connection change at the same point in its sequence as the broadcast does.
+        match e {
+            SessionEvent::Connected => self.feed(&SpotFeed::Connected),
+            SessionEvent::Disconnected => self.feed(&SpotFeed::Disconnected),
+            _ => {}
+        }
         // No subscriber is not an error.
         let _ = self.events.send(e);
+    }
+
+    fn feed(&self, item: &SpotFeed) {
+        self.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|tx| tx.send(item.clone()).is_ok());
     }
 }
 
@@ -308,7 +332,11 @@ fn dispatch(shared: &Shared, m: ProtoMessage) {
         return;
     }
     let event = if t == P::ProtoOaSpotEvent as u32 {
-        ProtoOaSpotEvent::decode(body).ok().map(SessionEvent::Spot)
+        // Spots take their own lossless path and publish no event.
+        if let Ok(spot) = ProtoOaSpotEvent::decode(body) {
+            shared.feed(&SpotFeed::Spot(spot));
+        }
+        return;
     } else if t == P::ProtoOaExecutionEvent as u32 {
         ProtoOaExecutionEvent::decode(body).ok().map(SessionEvent::Execution)
     } else if t == P::ProtoOaOrderErrorEvent as u32 {
@@ -701,7 +729,7 @@ impl Session {
         cfg.backoff_initial = cfg.backoff_initial.clamp(MIN_BACKOFF, cfg.backoff_max);
         let (state, _) = watch::channel(ConnState::Disconnected);
         let (events, _) = broadcast::channel(1024);
-        let shared = Arc::new(Shared { state, events, entry: Mutex::new(None) });
+        let shared = Arc::new(Shared { state, events, feeds: Mutex::new(Vec::new()), entry: Mutex::new(None) });
         let ws = establish(&cfg, &creds, &shared, &Spots::new()).await?;
         shared.state.send_replace(ConnState::Connected);
         shared.emit(SessionEvent::Connected);
@@ -738,6 +766,15 @@ impl Session {
     /// Venue events and connection changes from now on.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
         self.shared.events.subscribe()
+    }
+
+    /// Every spot from now on, in the order the venue sent them, and the connection changes among them. The queue
+    /// is unbounded: nothing is dropped between the venue and the reader, so a data client never has a silent gap.
+    /// Subscribe before the spot subscription is sent.
+    pub fn subscribe_spot_feed(&self) -> mpsc::UnboundedReceiver<SpotFeed> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.feeds.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(tx);
+        rx
     }
 
     /// Sends one request and waits for its answer. Trading-state requests and the
@@ -831,6 +868,13 @@ impl Session {
         if ids.is_empty() {
             return Ok(());
         }
+        if self.state() == ConnState::Closed {
+            return Err(SessionError::Closed);
+        }
+        // Like every other request, the unsubscribe takes its slot in the rate limiter (a request the socket
+        // being down never writes still takes one: the background task decides what is written).
+        let at = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).schedule(Instant::now(), false);
+        sleep_until(at).await;
         if self.state() == ConnState::Closed {
             return Err(SessionError::Closed);
         }

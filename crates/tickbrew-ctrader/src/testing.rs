@@ -228,11 +228,17 @@ async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::T
                     break;
                 }
             }
-            Ok(r) = push.recv() => {
-                if sink.send(Ws::Binary(encode_ws(&r).into())).await.is_err() {
-                    break;
+            pushed = push.recv() => match pushed {
+                Ok(r) => {
+                    if sink.send(Ws::Binary(encode_ws(&r).into())).await.is_err() {
+                        break;
+                    }
                 }
-            }
+                // A scripted server that silently dropped pushes would make a lossless-path test pass or fail
+                // for the wrong reason.
+                Err(broadcast::error::RecvError::Lagged(n)) => panic!("the scripted server's push buffer overflowed by {n} messages"),
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
             _ = kick.changed() => break,
         }
     }
@@ -244,7 +250,7 @@ pub async fn spawn(cfg: Script) -> Server {
     let log = Arc::new(Mutex::new(Vec::new()));
     let script = Arc::new(Mutex::new(cfg));
     let (kick, kick_rx) = watch::channel(0u64);
-    let (push, _) = broadcast::channel(4096);
+    let (push, _) = broadcast::channel(65_536);
     let push_tx = push.clone();
     let (l, s) = (log.clone(), script.clone());
     tokio::spawn(async move {

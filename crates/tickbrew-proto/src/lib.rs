@@ -283,9 +283,17 @@ pub enum EngineMessage {
         account: Option<String>,
         bid: String,
         ask: String,
-        bid_size: String,
-        ask_size: String,
+        /// Size at the bid, only for a source that provides sizes (the simulated series); absent for cTrader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bid_size: Option<String>,
+        /// Size at the ask, under the same rule as `bid_size`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ask_size: Option<String>,
+        /// Venue time, integer nanoseconds.
         ts_event: u64,
+        /// When TickBrew received the tick, integer nanoseconds; absent from an engine that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ts_init: Option<u64>,
     },
     CommandReceived {
         command_id: String,
@@ -917,12 +925,66 @@ mod tests {
             symbol: "SYN".into(),
             bid: "1".into(),
             ask: "2".into(),
-            bid_size: "1".into(),
-            ask_size: "1".into(),
+            bid_size: Some("1".into()),
+            ask_size: Some("1".into()),
             ts_event: 1,
+            ts_init: Some(2),
         };
         assert!(!encode_engine(&quote(None)).unwrap().contains("account"));
         assert!(encode_engine(&quote(Some("CT-1"))).unwrap().contains(r#""account":"CT-1""#));
+    }
+
+    #[test]
+    fn a_quote_carries_ts_init_and_sizes_only_when_the_source_has_them() {
+        // A source with sizes (simulated): every field, in this order.
+        let sim = EngineMessage::Quote {
+            account: None,
+            symbol: "SYN".into(),
+            bid: "100.00".into(),
+            ask: "100.25".into(),
+            bid_size: Some("10".into()),
+            ask_size: Some("10".into()),
+            ts_event: 5,
+            ts_init: Some(5),
+        };
+        let line = encode_engine(&sim).unwrap();
+        assert_eq!(
+            line,
+            r#"{"v":1,"type":"quote","symbol":"SYN","bid":"100.00","ask":"100.25","bid_size":"10","ask_size":"10","ts_event":5,"ts_init":5}"#
+        );
+        assert_eq!(decode_engine(&line).unwrap(), sim);
+        // A source without sizes (cTrader): the size fields are absent, not zero or null.
+        let ct = EngineMessage::Quote {
+            account: Some("CT-1".into()),
+            symbol: "EURUSD".into(),
+            bid: "1.08000".into(),
+            ask: "1.08010".into(),
+            bid_size: None,
+            ask_size: None,
+            ts_event: 7,
+            ts_init: Some(9),
+        };
+        let line = encode_engine(&ct).unwrap();
+        assert_eq!(
+            line,
+            r#"{"v":1,"type":"quote","symbol":"EURUSD","account":"CT-1","bid":"1.08000","ask":"1.08010","ts_event":7,"ts_init":9}"#
+        );
+        assert_eq!(decode_engine(&line).unwrap(), ct);
+        // An engine that predates `ts_init` and sizes-as-optional still decodes; `ts_init` stays absent.
+        let old = r#"{"v":1,"type":"quote","symbol":"SYN","bid":"1","ask":"2","bid_size":"3","ask_size":"4","ts_event":6}"#;
+        assert_eq!(
+            decode_engine(old).unwrap(),
+            EngineMessage::Quote {
+                account: None,
+                symbol: "SYN".into(),
+                bid: "1".into(),
+                ask: "2".into(),
+                bid_size: Some("3".into()),
+                ask_size: Some("4".into()),
+                ts_event: 6,
+                ts_init: None,
+            }
+        );
     }
 
     #[test]
@@ -957,18 +1019,20 @@ mod tests {
                 symbol: "EURUSD".into(),
                 bid: "1.08000".into(),
                 ask: "1.08010".into(),
-                bid_size: "1000000".into(),
-                ask_size: "1000000".into(),
+                bid_size: None,
+                ask_size: None,
                 ts_event: 1_765_000_000_000_000_000,
+                ts_init: Some(1_765_000_000_000_000_500),
             },
             EngineMessage::Quote {
                 account: None,
                 symbol: "SYN".into(),
                 bid: "100.00".into(),
                 ask: "100.25".into(),
-                bid_size: "10".into(),
-                ask_size: "10".into(),
+                bid_size: Some("10".into()),
+                ask_size: Some("10".into()),
                 ts_event: 1_765_000_000_000_000_000,
+                ts_init: Some(1_765_000_000_000_000_000),
             },
             EngineMessage::CommandReceived {
                 command_id: ID.into(),

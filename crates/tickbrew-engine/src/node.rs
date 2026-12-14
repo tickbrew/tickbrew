@@ -1558,15 +1558,7 @@ async fn run_node(
                 format!("tickbrew-ctrader-quotes-{name}"),
                 move |quote: &QuoteTick| {
                     // Every tick the venue sent, in order, scoped to the account that received it.
-                    let _ = out.send(EngineMessage::Quote {
-                        account: Some(name.clone()),
-                        symbol: quote.instrument_id.symbol.to_string(),
-                        bid: quote.bid_price.to_string(),
-                        ask: quote.ask_price.to_string(),
-                        bid_size: quote.bid_size.to_string(),
-                        ask_size: quote.ask_size.to_string(),
-                        ts_event: quote.ts_event.as_u64(),
-                    });
+                    let _ = out.send(quote_message(Some(name.clone()), quote));
                 },
             ),
             None,
@@ -1695,9 +1687,11 @@ async fn driver(
                 symbol: symbol.clone(),
                 bid,
                 ask,
-                bid_size: size.clone(),
-                ask_size: size,
+                // The simulated series has sizes, and its own timestamp is both the event and the init time.
+                bid_size: Some(size.clone()),
+                ask_size: Some(size),
                 ts_event: last_ts,
+                ts_init: Some(last_ts),
             });
         }
         sent
@@ -2685,9 +2679,54 @@ fn dispatch_submit(order: &OrderAny, trader_id: TraderId, client_id: ClientId) {
     );
 }
 
+/// The wire message of one tick NautilusTrader received for a broker account, in NautilusTrader's own fields.
+/// A side with size zero carries no size (the venue sent none, as cTrader spots do), so it is left out instead of
+/// being sent as a size of zero.
+fn quote_message(account: Option<String>, quote: &QuoteTick) -> EngineMessage {
+    let size = |q: &Quantity| (!q.is_zero()).then(|| q.to_string());
+    EngineMessage::Quote {
+        account,
+        symbol: quote.instrument_id.symbol.to_string(),
+        bid: quote.bid_price.to_string(),
+        ask: quote.ask_price.to_string(),
+        bid_size: size(&quote.bid_size),
+        ask_size: size(&quote.ask_size),
+        ts_event: quote.ts_event.as_u64(),
+        ts_init: Some(quote.ts_init.as_u64()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tick(bid_size: &str, ask_size: &str) -> QuoteTick {
+        QuoteTick::new(
+            instrument_id("EURUSD", "CTRADER"),
+            Price::from("1.08000"),
+            Price::from("1.08010"),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            UnixNanos::from(1_765_000_000_000_000_000u64),
+            UnixNanos::from(1_765_000_000_000_000_900u64),
+        )
+    }
+
+    /// S3/S4: a cTrader tick (sizes zero) goes on the wire with `ts_init` and without sizes.
+    #[test]
+    fn a_tick_without_sizes_goes_on_the_wire_with_ts_init_and_no_sizes() {
+        let msg = quote_message(Some("CT-1".into()), &tick("0", "0"));
+        assert_eq!(
+            tickbrew_proto::encode_engine(&msg).unwrap(),
+            r#"{"v":1,"type":"quote","symbol":"EURUSD","account":"CT-1","bid":"1.08000","ask":"1.08010","ts_event":1765000000000000000,"ts_init":1765000000000000900}"#
+        );
+        // A tick that does carry sizes keeps them.
+        let msg = quote_message(Some("CT-1".into()), &tick("1000", "2000"));
+        assert_eq!(
+            tickbrew_proto::encode_engine(&msg).unwrap(),
+            r#"{"v":1,"type":"quote","symbol":"EURUSD","account":"CT-1","bid":"1.08000","ask":"1.08010","bid_size":"1000","ask_size":"2000","ts_event":1765000000000000000,"ts_init":1765000000000000900}"#
+        );
+    }
 
     #[test]
     fn build_instrument_refuses_an_invalid_symbol_instead_of_panicking() {

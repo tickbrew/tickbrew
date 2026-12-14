@@ -136,9 +136,25 @@ impl Stub {
             symbol: "EURUSD".into(),
             bid: bid.into(),
             ask: ask.into(),
-            bid_size: "1000000".into(),
-            ask_size: "1000000".into(),
+            bid_size: Some("1000000".into()),
+            ask_size: Some("1000000".into()),
             ts_event: 1_765_000_000_000_000_000,
+            // What an engine that predates `ts_init` sends.
+            ts_init: None,
+        });
+    }
+
+    /// A quote the way the engine sends it today: `ts_init` set, sizes only when the source has them.
+    fn tick(&mut self, account: Option<&str>, bid: &str, ask: &str, sizes: Option<&str>, ts_event: u64, ts_init: u64) {
+        self.send(&EngineMessage::Quote {
+            account: account.map(str::to_owned),
+            symbol: "EURUSD".into(),
+            bid: bid.into(),
+            ask: ask.into(),
+            bid_size: sizes.map(str::to_owned),
+            ask_size: sizes.map(str::to_owned),
+            ts_event,
+            ts_init: Some(ts_init),
         });
     }
 }
@@ -436,6 +452,209 @@ fn quotes_belong_to_the_account_that_trades_the_instrument_and_need_its_read_rig
         s.server.get(&format!("{CT1}/instruments/cfd/NOPE/quotes"), Some(ALICE)).0,
         404
     );
+}
+
+/// S3/S4: the quote JSON carries `ts_init`, and sizes only when the engine sent them (a cTrader quote has none).
+#[test]
+fn a_quote_carries_ts_init_and_sizes_only_when_the_engine_sent_them() {
+    let mut s = setup();
+    let ct1_quotes = format!("{CT1}/instruments/cfd/EURUSD/quotes");
+    let sim9_quotes = format!("{SIM9}/instruments/cfd/EURUSD/quotes");
+    let mut ct_watch = s.server.ws(&ct1_quotes, ALICE);
+    let mut sim_watch = s.server.ws(&sim9_quotes, ALICE);
+    // A broker quote: no sizes on the wire, none in the JSON; both timestamps present.
+    s.stub.tick(Some("CT-1"), "1.08000", "1.08010", None, 1_765_000_000_000_000_000, 1_765_000_000_000_000_700);
+    assert_eq!(
+        ct_watch.next_of_type("quote", Duration::from_secs(10)),
+        json!({"type":"quote","path":format!("{CT1_NAME}/instruments/cfd/EURUSD"),
+               "bid":"1.08000","ask":"1.08010",
+               "ts_event":1_765_000_000_000_000_000u64,"ts_init":1_765_000_000_000_000_700u64})
+    );
+    // `read` returns the same last quote.
+    let last = wait_status(&s.server, &ct1_quotes, ALICE, 200);
+    assert_eq!(
+        last,
+        json!({"path":format!("{CT1_NAME}/instruments/cfd/EURUSD"),
+               "bid":"1.08000","ask":"1.08010",
+               "ts_event":1_765_000_000_000_000_000u64,"ts_init":1_765_000_000_000_000_700u64})
+    );
+    // A simulated quote: sizes and `ts_init` (its own timestamp).
+    s.stub.tick(None, "1.08500", "1.08525", Some("10"), 1_765_000_000_000_001_000, 1_765_000_000_000_001_000);
+    assert_eq!(
+        sim_watch.next_of_type("quote", Duration::from_secs(10)),
+        json!({"type":"quote","path":"adapter:/sim/TickBrew/sim/SIM-9/instruments/cfd/EURUSD",
+               "bid":"1.08500","ask":"1.08525","bid_size":"10","ask_size":"10",
+               "ts_event":1_765_000_000_000_001_000u64,"ts_init":1_765_000_000_000_001_000u64})
+    );
+    // A quote from an engine without `ts_init` omits it rather than failing.
+    s.stub.quote(Some("CT-1"), "1.08001", "1.08011");
+    let quote = ct_watch.next_of_type("quote", Duration::from_secs(10));
+    assert!(quote.get("ts_init").is_none(), "{quote}");
+    assert_eq!(quote["bid_size"], "1000000");
+}
+
+/// The quotes a test sends are told apart by their bid, `1.<n>`, with `n` the 1-based position in the stream.
+fn bid_n(n: u64) -> String {
+    format!("1.{n:06}")
+}
+
+fn quote_path() -> String {
+    format!("{CT1}/instruments/cfd/EURUSD/quotes")
+}
+
+/// Reads quote frames until `done` says so, failing on any other frame (a close included).
+fn read_quotes(watch: &mut Ws, timeout: Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut quotes = Vec::new();
+    while !done(&quotes) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "timed out after {} quotes", quotes.len());
+        match watch.next(left) {
+            Frame::Json(v) if v["type"] == "quote" => quotes.push(v),
+            other => panic!("expected a quote, got {other:?} after {} quotes", quotes.len()),
+        }
+    }
+    quotes
+}
+
+/// S5: a raw watch (no parameter) is the default and unchanged: every tick, in order, no `conflated` field.
+#[test]
+fn a_raw_watch_gets_every_tick_in_order_without_a_conflated_field() {
+    let mut s = setup();
+    let mut watch = s.server.ws(&quote_path(), ALICE);
+    for n in 1..=200u64 {
+        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, 1_000 + n, 2_000 + n);
+    }
+    let quotes = read_quotes(&mut watch, Duration::from_secs(20), |q| q.len() >= 200);
+    assert_eq!(quotes.len(), 200);
+    for (i, q) in quotes.iter().enumerate() {
+        let n = i as u64 + 1;
+        assert_eq!(q["bid"], bid_n(n).as_str(), "tick {n} out of order or lost");
+        assert_eq!((q["ts_event"].as_u64(), q["ts_init"].as_u64()), (Some(1_000 + n), Some(2_000 + n)));
+        assert!(q.get("conflated").is_none(), "{q}");
+    }
+    // Nothing else follows.
+    assert!(matches!(watch.next(Duration::from_millis(300)), Frame::Timeout));
+}
+
+/// S5: `conflate_ms=N` delivers at most one message per interval, the last tick of it, with `conflated` = the
+/// number of ticks it stands for; an interval without ticks sends nothing.
+#[test]
+fn a_conflated_watch_sends_the_last_tick_of_each_interval_and_how_many_it_folded() {
+    let mut s = setup();
+    let mut watch = s.server.ws(&format!("{}?conflate_ms=500", quote_path()), ALICE);
+    for n in 1..=20u64 {
+        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, 1_000 + n, 2_000 + n);
+    }
+    // The burst falls in one interval (two if it straddles a boundary): far fewer messages than ticks, the
+    // counts add up to the burst, and the last message is the last tick.
+    let quotes = read_quotes(&mut watch, Duration::from_secs(20), |q| {
+        q.iter().map(|m| m["conflated"].as_u64().unwrap_or(0)).sum::<u64>() >= 20
+    });
+    assert!((1..=2).contains(&quotes.len()), "{quotes:?}");
+    assert_eq!(quotes.iter().map(|m| m["conflated"].as_u64().unwrap()).sum::<u64>(), 20);
+    let last = quotes.last().unwrap();
+    assert_eq!(last["bid"], bid_n(20).as_str());
+    assert_eq!((last["ts_event"].as_u64(), last["ts_init"].as_u64()), (Some(1_020), Some(2_020)));
+    assert!(quotes.iter().all(|m| m["conflated"].as_u64().unwrap() >= 1));
+    // An interval without ticks sends nothing.
+    assert!(matches!(watch.next(Duration::from_millis(1500)), Frame::Timeout));
+    // One tick later, one message that stands for one tick.
+    s.stub.tick(Some("CT-1"), &bid_n(21), &bid_n(22), None, 1_021, 2_021);
+    let quotes = read_quotes(&mut watch, Duration::from_secs(10), |q| !q.is_empty());
+    assert_eq!((quotes[0]["bid"].clone(), quotes[0]["conflated"].clone()), (json!(bid_n(21)), json!(1)));
+    // The raw watcher of the same quotes is not affected by a conflated one.
+    let mut raw = s.server.ws(&quote_path(), ALICE);
+    let first = read_quotes(&mut raw, Duration::from_secs(5), |q| !q.is_empty());
+    assert!(first[0].get("conflated").is_none(), "{:?}", first[0]);
+}
+
+/// S5: `conflate_ms` is an integer 10-10000; anything else, and any other path, is `400` `invalid`, but the
+/// authorization comes first.
+#[test]
+fn conflate_ms_is_an_integer_from_10_to_10000_on_quotes_only_after_authorization() {
+    let s = setup();
+    let status_of = |path: &str, token: &str| match Ws::open(s.server.addr, path, token) {
+        Ok(_) => (101, Value::Null),
+        Err(tungstenite::Error::Http(r)) => (
+            r.status().as_u16(),
+            serde_json::from_slice(r.body().as_deref().unwrap_or_default()).unwrap_or(Value::Null),
+        ),
+        Err(e) => panic!("{e}"),
+    };
+    for ok in ["10", "10000", "250"] {
+        assert_eq!(status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0, 101, "conflate_ms={ok}");
+    }
+    for bad in ["9", "0", "10001", "abc", "1.5", "", "-10", "+10", "1e2", "99999999999999999999999", "0x10"] {
+        let (status, body) = status_of(&format!("{}?conflate_ms={bad}", quote_path()), ALICE);
+        assert_eq!((status, code(&body)), (400, Some("invalid")), "conflate_ms={bad:?}");
+    }
+    // Twice is ambiguous.
+    let (status, body) = status_of(&format!("{}?conflate_ms=100&conflate_ms=200", quote_path()), ALICE);
+    assert_eq!((status, code(&body)), (400, Some("invalid")));
+    // Other query parameters are not an error on their own, as before.
+    assert_eq!(status_of(&format!("{}?other=1", quote_path()), ALICE).0, 101);
+    // Quotes only: orders, positions and balance refuse it.
+    for below in ["orders", "positions", "balance"] {
+        let (status, body) = status_of(&format!("{CT1}/{below}?conflate_ms=100"), ALICE);
+        assert_eq!((status, code(&body)), (400, Some("invalid")), "{below}");
+        assert_eq!(status_of(&format!("{CT1}/{below}"), ALICE).0, 101, "{below} without the parameter");
+    }
+    // Authorization runs before the parameter is looked at: no right to read is 403, never 400.
+    for query in ["abc", "100", "9"] {
+        let (status, body) = status_of(&format!("{}?conflate_ms={query}", quote_path()), BOB);
+        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob, conflate_ms={query}");
+        let (status, _) = status_of(&format!("{CT1}/orders?conflate_ms={query}"), BOB);
+        assert_eq!(status, 403, "bob, orders, conflate_ms={query}");
+    }
+}
+
+/// Reads until the close frame, returning its code and reason.
+fn close_of(watch: &mut Ws, timeout: Duration) -> (u16, String) {
+    use tungstenite::{Message, stream::MaybeTlsStream};
+    if let MaybeTlsStream::Plain(tcp) = watch.socket.get_mut() {
+        tcp.set_read_timeout(Some(timeout)).unwrap();
+    }
+    loop {
+        match watch.socket.read().expect("the socket closed without a close frame") {
+            Message::Close(Some(frame)) => return (u16::from(frame.code), frame.reason.to_string()),
+            Message::Close(None) => panic!("close frame without a code"),
+            _ => {}
+        }
+    }
+}
+
+/// A flood of big quotes (the bid is a long decimal string) while a watcher reads nothing.
+fn flood(stub: &mut Stub, count: u64) {
+    let long = format!("1.{}", "0".repeat(4000));
+    for n in 1..=count {
+        stub.tick(Some("CT-1"), &long, &long, None, n, n);
+    }
+    // The last one is told apart.
+    stub.tick(Some("CT-1"), &bid_n(count + 1), &bid_n(count + 2), None, count + 1, count + 1);
+}
+
+/// S5: a raw watcher that falls behind is closed `1013` `lagged`; a conflated one never lags (its sampler keeps
+/// the latest) and its counts still add up.
+#[test]
+fn a_raw_watcher_that_falls_behind_is_closed_1013_lagged_and_a_conflated_one_never_lags() {
+    let mut s = setup();
+    let mut raw = s.server.ws(&quote_path(), ALICE);
+    let mut conflated = s.server.ws(&format!("{}?conflate_ms=200", quote_path()), ALICE);
+    // The watchers read nothing while 3000 quotes of about 4 KiB are published: the raw one overflows its
+    // buffers (the Gateway's and the socket's) and the Gateway closes it.
+    flood(&mut s.stub, 3000);
+    assert_eq!(close_of(&mut raw, Duration::from_secs(30)), (1013, "lagged".to_owned()));
+    // The conflated watcher got no close; its messages add up to every tick, and the last one is the last tick.
+    let quotes = read_quotes(&mut conflated, Duration::from_secs(30), |q| {
+        q.iter().map(|m| m["conflated"].as_u64().unwrap_or(0)).sum::<u64>() >= 3001
+    });
+    assert_eq!(quotes.iter().map(|m| m["conflated"].as_u64().unwrap()).sum::<u64>(), 3001);
+    assert_eq!(quotes.last().unwrap()["bid"], bid_n(3001).as_str());
+    // It is still watching: one more tick arrives.
+    s.stub.tick(Some("CT-1"), &bid_n(3002), &bid_n(3003), None, 9_999, 9_999);
+    let more = read_quotes(&mut conflated, Duration::from_secs(10), |q| !q.is_empty());
+    assert_eq!((more[0]["bid"].clone(), more[0]["conflated"].clone()), (json!(bid_n(3002)), json!(1)));
 }
 
 #[test]
