@@ -54,7 +54,9 @@ Rules:
 ## Maintainer testing
 
 The maintainer tests what each feature delivers, as a user, before the project grows further, and steers the next
-changes from that. At the close of every feature:
+changes from that. Checks inside a feature (smoke tests of a task, browser measurements, failure paths) are the
+orchestrator's: it runs them itself, in the browser with the Playwright tools, and removes the `.playwright-mcp/`
+directory they leave in the checkout. At the close of every feature:
 
 1. Leave a TickBrew session running (Gateway, engine and web client, started in the background from the feature
    worktree) with the configuration that exercises the feature.
