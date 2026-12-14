@@ -71,4 +71,4 @@ PSS is the fairer total for Chromium.
 Reading: with a quiet feed the native egui client uses between a sixth (against Chromium's PSS) and a seventeenth
 (against its RSS) of the memory of a browser running the web client, and between a sixth (tab renderer only) and a
 tenth (whole browser) of its CPU. A busy market (London or New York session) would show how both scale with
-the quote rate; that run is still to do.
+the quote rate; that run was not done: the maintainer judged the idle numbers enough for the spike.
