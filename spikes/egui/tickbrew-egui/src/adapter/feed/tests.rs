@@ -476,3 +476,51 @@ fn a_sink_that_ends_while_a_frame_is_pending_leaves_the_status_untouched() {
     assert_eq!(status.state, FeedState::Live);
     assert_eq!((status.quotes, status.dropped), (0, 0));
 }
+
+#[test]
+fn a_worker_that_ends_aborts_its_watches_instead_of_leaving_them_to_the_executor() {
+    // Natively the `LocalSet` drops stragglers anyway, so keep it alive: only an explicit abort ends the watch.
+    let fake = Fake::default();
+    *fake.steps.lock().unwrap() = vec![Step::Hang];
+    let board = StatusBoard::default();
+    let (events, _rx) = std::sync::mpsc::channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let dropped = fake.stream_dropped.clone();
+    local.block_on(&runtime, async move {
+        let client_fake = fake.clone();
+        let worker = tokio::task::spawn_local(super::worker(
+            move || Client::with_transport("http://127.0.0.1:1", "tok", client_fake).unwrap(),
+            rx,
+            board.clone(),
+            Arc::new(|| {}),
+            events,
+        ));
+        let (reader, sink) = SinkReader::new(PATH, Timeframe::Sec1, None);
+        let subscription = Subscription::new(PATH, Timeframe::Sec1, sink);
+        tx.send(super::Cmd::Subscribe {
+            id: subscription.id,
+            path: PATH.to_owned(),
+            sink: subscription.sink,
+        })
+        .ok()
+        .unwrap();
+        while board.snapshot().state != FeedState::Live {
+            tokio::task::yield_now().await;
+        }
+        let _keep = reader;
+        drop(tx);
+        worker.await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the watch must be aborted when the worker ends"
+        );
+    });
+}

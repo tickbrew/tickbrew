@@ -107,6 +107,24 @@ fn canonical_form(path: &str) -> Option<String> {
     }
 }
 
+/// `request_path` without its `conflate_ms` query parameter (a watch-only option, which a plain read refuses); every
+/// other part of the path and query stays as it was, and a query left empty is dropped with its `?`.
+#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+pub(crate) fn without_conflate(path: &str) -> String {
+    let Some((head, query)) = path.split_once('?') else {
+        return path.to_owned();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| pair.split('=').next() != Some("conflate_ms"))
+        .collect();
+    if kept.is_empty() {
+        head.to_owned()
+    } else {
+        format!("{head}?{}", kept.join("&"))
+    }
+}
+
 /// Percent-encodes one path segment (RFC 3986 unreserved characters stay).
 pub fn encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
@@ -123,6 +141,29 @@ pub fn encode_segment(segment: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflate_ms_is_stripped_and_everything_else_stays() {
+        for (given, want) in [
+            ("/v1/ns/quotes/EURUSD", "/v1/ns/quotes/EURUSD"),
+            (
+                "/v1/ns/quotes/EURUSD?conflate_ms=250",
+                "/v1/ns/quotes/EURUSD",
+            ),
+            (
+                "/v1/ns/quotes/EURUSD?conflate_ms=250&a=1",
+                "/v1/ns/quotes/EURUSD?a=1",
+            ),
+            (
+                "/v1/ns/quotes/EURUSD?a=1&conflate_ms=250&b=2",
+                "/v1/ns/quotes/EURUSD?a=1&b=2",
+            ),
+            ("/v1/ns/search?q=conflate_ms", "/v1/ns/search?q=conflate_ms"),
+            ("/v1/ns/x?conflate_msx=1", "/v1/ns/x?conflate_msx=1"),
+        ] {
+            assert_eq!(without_conflate(given), want, "{given}");
+        }
+    }
 
     #[test]
     fn canonical_and_http_forms_give_the_same_request_path() {

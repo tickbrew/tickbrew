@@ -147,7 +147,9 @@ pub(super) fn spawn_worker<T: Transport + 'static>(
     TickbrewFeed { tx }
 }
 
-/// Serves the commands until every `TickbrewFeed` is dropped; the pending tasks die with the local executor.
+/// Serves the commands until every `TickbrewFeed` is dropped, then aborts every watch and the account task: in a
+/// browser nothing else would (a dropped `Task` keeps running on the page's event loop, and its WebSockets with it).
+/// Short one-shot reads (`whoami`, searches) are not tracked: they end on their own.
 async fn worker<T: Transport + 'static>(
     make_client: impl FnOnce() -> Client<T>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
@@ -158,7 +160,7 @@ async fn worker<T: Transport + 'static>(
     let client = Rc::new(make_client());
     let mut watches: HashMap<SubscriptionId, Task> = HashMap::new();
     let mut account: Option<Task> = None;
-    // Ends when every `TickbrewFeed` is dropped; the pending tasks die with the `LocalSet`.
+    // Ends when every `TickbrewFeed` is dropped.
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Whoami => {
@@ -245,6 +247,12 @@ async fn worker<T: Transport + 'static>(
                 }
             }
         }
+    }
+    for (_, task) in watches.drain() {
+        task.abort();
+    }
+    if let Some(task) = account.take() {
+        task.abort();
     }
 }
 

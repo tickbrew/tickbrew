@@ -29,7 +29,7 @@ tokio = { version = "1", features = ["rt", "time"] }
 # Pinned to the version of the installed `wasm-bindgen` CLI.
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["Window", "Document", "Location", "HtmlCanvasElement", "Element"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Location", "HtmlCanvasElement", "Element", "console"] }
 gloo-timers = { version = "0.3", features = ["futures"] }
 
 [dev-dependencies]

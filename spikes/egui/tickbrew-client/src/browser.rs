@@ -14,7 +14,7 @@ use web_sys::{CloseEvent, Event, Headers, MessageEvent, RequestInit, Response, W
 use crate::{
     ClientError, HttpReply, MessageStream, Target, Transport,
     frame::{Decoder, Frame, check_selected, subprotocols},
-    path::check_token,
+    path::{check_token, without_conflate},
 };
 
 /// The browser transport. It uses the page's `fetch` and `WebSocket`, so it is plain `http://`/`ws://` like the
@@ -81,34 +81,36 @@ impl Transport for BrowserTransport {
         let socket = WebSocket::new_with_str_sequence(&url, &offer)
             .map_err(|e| ClientError::InvalidPath(js_message(&e)))?;
         let (tx, mut rx) = unbounded_channel::<Incoming>();
+        // The stream owns the socket from here on, so a dropped `open` (cancelled during the handshake) closes it.
         let handlers = Handlers::install(&socket, tx);
+        let mut stream = BrowserStream {
+            socket,
+            rx,
+            decoder: Decoder::default(),
+            handlers: Some(handlers),
+        };
         // The first event decides: `open`, or a failed handshake (`error`, then `close`).
-        let opened = match rx.recv().await {
+        let opened = match stream.rx.recv().await {
             Some(Incoming::Open) => true,
             Some(Incoming::Frame(_)) | None => false,
         };
         if !opened {
-            drop(handlers);
-            drop(socket);
+            drop(stream);
             return Err(self.diagnose(target).await);
         }
-        if let Err(e) = check_selected(Some(&socket.protocol())) {
-            let _ = socket.close();
-            return Err(e);
-        }
-        Ok(BrowserStream {
-            socket,
-            rx,
-            decoder: Decoder::default(),
-            _handlers: handlers,
-        })
+        check_selected(Some(&stream.socket.protocol()))?;
+        Ok(stream)
     }
 }
 
 impl BrowserTransport {
     /// The handshake failed and the browser says nothing more: read the same path to find out why.
     async fn diagnose(&self, target: &Target<'_>) -> ClientError {
-        match self.get(target).await {
+        let read = Target {
+            path: &without_conflate(target.path),
+            ..*target
+        };
+        match self.get(&read).await {
             Ok(reply) if reply.status != 200 => ClientError::from_status(reply.status, &reply.body),
             Ok(_) => ClientError::Connect(format!(
                 "{}: the WebSocket handshake failed (the read of the same path succeeded)",
@@ -195,7 +197,8 @@ pub struct BrowserStream {
     socket: WebSocket,
     rx: UnboundedReceiver<Incoming>,
     decoder: Decoder,
-    _handlers: Handlers,
+    /// Dropped once the socket has ended, so a later `next_text` finds the channel closed and answers at once.
+    handlers: Option<Handlers>,
 }
 
 impl MessageStream for BrowserStream {
@@ -209,6 +212,10 @@ impl MessageStream for BrowserStream {
                 Some(Incoming::Open) => Frame::Skip,
                 None => Frame::Ended,
             };
+            if matches!(frame, Frame::Ended | Frame::Close { .. }) {
+                // Nothing more can arrive: detach the callbacks (and their senders) so `recv` ends at once.
+                self.handlers = None;
+            }
             if let Some(result) = self.decoder.accept(frame) {
                 return result;
             }
