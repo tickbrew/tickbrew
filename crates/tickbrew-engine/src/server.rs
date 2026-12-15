@@ -437,6 +437,10 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     };
     let mut reader = BufReader::new(read_half);
     loop {
+        // A buffered burst never touches the socket, so tokio's cooperative budget would not force
+        // this task off the current-thread runtime. Spend one budget unit per line: the task yields
+        // when the budget runs out, in order and without dropping or resending anything.
+        tokio::task::coop::consume_budget().await;
         let line = match read_line(&mut reader).await {
             Ok(Line::Text(l)) => l,
             Ok(Line::InvalidUtf8) => {
