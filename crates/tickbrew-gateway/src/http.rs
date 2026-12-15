@@ -498,6 +498,18 @@ mod tests {
         assert_eq!(folded, 3);
     }
 
+    #[test]
+    fn a_drain_stops_at_its_limit_and_leaves_the_rest_buffered() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(DRAIN_LIMIT + 10);
+        for n in 0..(DRAIN_LIMIT as u64 + 5) {
+            tx.send(ev(n)).unwrap();
+        }
+        let (latest, folded) = drain_after_lag(&mut rx, 0);
+        assert_eq!(folded, DRAIN_LIMIT as u64);
+        assert_eq!(latest.unwrap()["n"], DRAIN_LIMIT as u64 - 1);
+        assert_eq!(rx.try_recv().unwrap()["n"], DRAIN_LIMIT as u64);
+    }
+
     fn pending(
         rx: &mut tokio::sync::broadcast::Receiver<crate::access::Revocation>,
         path: &str,
