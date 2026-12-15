@@ -1,0 +1,29 @@
+# Feature: conflated-cadence
+
+Objective: find why `a_conflated_watch_keeps_its_cadence_and_ends_on_a_client_close_during_a_sustained_burst` fails
+intermittently on CI, and fix the cause without weakening what the test protects. Branch: fix/conflated-cadence from
+main af3643c. Worktree: ../tickbrew-conflated-cadence. Delivery: ask-on-risk. Test runner: cargo test (root workspace).
+
+## Specs
+
+- S1 Diagnose with evidence: reproduce the failure locally under CI-like conditions (2 cores) and name the cause,
+  test artifact or server defect, with path:line evidence. Failure seen on CI: "messages during the burst: 3 (burst
+  44393 ticks)" at `crates/tickbrew/tests/namespace.rs:753` (expected 5 to 25).
+- S2 Fix the cause. If the server starves a conflated watch under a sustained burst, the Gateway must keep the
+  conflation cadence (nominally one message per `conflate_ms`) while the burst lasts, and nothing is resent
+  automatically. If it is the test, adjust the test without loosening the property it guards (cadence during a
+  burst, prompt close).
+- S3 Regression: the test passes repeatedly under the same 2-core conditions that reproduced the failure; the rest of
+  the workspace suite stays green.
+
+## Tasks
+
+- T1 S1: reproduce and diagnose. Route: orchestrator (scout map + local reproduction). Status: done (L3): server defect, link reader starves the current-thread runtime.
+- T2 S2, S3: fix and regression. Route: tickbrew-writer (agy has no Claude quota until about 2026-12-18). Risk: item 4
+  (concurrency, async ordering): independent verifier and Neon review. Status: in progress (launched after L3).
+
+## Log
+
+- L1 (2026-12-14, maintainer decision, verbatim): "Feature corta de diagnóstico (Recomendado)" — for: "La prueba de raw-ticks a_conflated_watch_keeps_its_cadence_... (crates/tickbrew/tests/namespace.rs:753) es intermitente en CI: falló en el merge de #32 y en la PR #33, que solo trae docs, y pasó al relanzarla."
+- L2 (2026-12-14): CI history: failed on main af3643c (rerun passed) and on docs-only PR #33 (rerun passed). Scout map (spot-checked): the Gateway runs on a `current_thread` tokio runtime (`crates/tickbrew/src/serve.rs:101`); the engine link reader task loops on `read_line` from a `BufReader` and calls `market.apply_engine` with no yield (`crates/tickbrew-gateway/src/link.rs:222-234`); the hub is a `broadcast::channel(256)` (`crates/tickbrew-gateway/src/module.rs:51`); `Session::run` uses a biased `select!` with the conflation timer before `rx.recv()` (`crates/tickbrew-gateway/src/http.rs:335-395`), and a `Lagged` on a conflated watch drops `latest` (`http.rs:384-388`). Hypothesis: the link reader serves lines from its buffer without touching the socket, so tokio's cooperative budget never forces it to yield; the session (and its timer) rarely runs during the burst, and each time it does the channel has lagged and the pending quote is dropped. Reproduction running.
+- L3 (2026-12-14): reproduced locally (8-core Asahi, shared target dir with the egui-spike worktree): pinned with `taskset -c 0,1` the test failed 10 of 10 runs, always "messages during the burst: 3" (bursts of 33,800 to 37,500 ticks); pinned to cores 0-3 it failed 3 of 3 (3 or 4 messages); unpinned it passed 3 of 3. The failure follows how slow the Gateway thread is next to the producer, which matches the hypothesis in L2: a server fairness defect on the current-thread runtime, not a test artifact. The CI runner (2 cores) sits on the failing side intermittently. T1 done; T2 launched on tickbrew-writer with the pinned run as its RED.
