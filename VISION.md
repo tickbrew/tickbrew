@@ -22,7 +22,7 @@ The architect will propose the smallest useful chart interaction and user/accoun
 
 ## Preferences and open decisions
 
-- **Client and charting.** Vela Charts is the preferred candidate. TickBrew owns the integration that turns chart gestures into trading intents and displays authoritative order state. Evaluate Tauri with Vela alongside a native Rust interface based on chart interaction, responsiveness, memory use on the reference machine, and portability.
+- **Client and charting.** Vela Charts is the preferred candidate. TickBrew owns the integration that turns chart gestures into trading intents and displays authoritative order state. Evaluate Tauri with Vela alongside a native Rust interface based on chart interaction, responsiveness, memory use on the reference machine, and portability. egui-charts was evaluated as the native Rust candidate, also built for WebAssembly, in a read-only spike over the Gateway; its measurements are in [docs/egui-spike-report.md](docs/egui-spike-report.md).
 - **Broker adapters.** Evaluate cTrader as the first candidate for custom Rust data and execution adapters for NautilusTrader. Consider Ironbeam later for US futures. Interactive Brokers is an existing NautilusTrader integration.
 - **Scripting.** Evaluate PineTS and OpenScript when the product needs user-authored indicators, strategies, or automation.
 
