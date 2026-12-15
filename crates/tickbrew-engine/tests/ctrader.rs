@@ -521,12 +521,15 @@ fn rig() -> Rig {
     }
 }
 
+/// Waits until the engine has published its socket. The path is never probed with a connection: the engine
+/// serves one client at a time, so a probe would take the slot and the Gateway could be answered `Busy`. The
+/// engine links the path only after the listener is bound, so existence is enough.
 fn wait_for_socket(socket: &Path) {
     let deadline = Instant::now() + Duration::from_secs(120);
-    while !socket.exists() || std::os::unix::net::UnixStream::connect(socket).is_err() {
+    while !socket.exists() {
         assert!(
             Instant::now() < deadline,
-            "the engine socket never became connectable"
+            "the engine socket never appeared"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
