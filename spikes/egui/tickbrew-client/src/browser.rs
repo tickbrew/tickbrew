@@ -80,7 +80,7 @@ impl Transport for BrowserTransport {
         }
         let socket = WebSocket::new_with_str_sequence(&url, &offer)
             .map_err(|e| ClientError::InvalidPath(js_message(&e)))?;
-        let (tx, mut rx) = unbounded_channel::<Incoming>();
+        let (tx, rx) = unbounded_channel::<Incoming>();
         // The stream owns the socket from here on, so a dropped `open` (cancelled during the handshake) closes it.
         let handlers = Handlers::install(&socket, tx);
         let mut stream = BrowserStream {
