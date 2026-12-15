@@ -382,9 +382,11 @@ impl Session {
                     }
                     // A conflated watch loses nothing it promised: the dropped events are folded into the count.
                     Err(RecvError::Lagged(missed)) if conflate.is_some() => {
-                        // The latest quote predates the gap: never send it with the newer count.
-                        latest = None;
-                        folded += missed;
+                        // Take what is already buffered so the next tick is not empty. A quote that
+                        // predates the gap is never kept: `latest` is only ever a newer event.
+                        let (newest, count) = drain_after_lag(&mut self.source.rx, missed);
+                        latest = newest;
+                        folded += count;
                     }
                     Err(RecvError::Lagged(_)) => {
                         close(&mut socket, 1013, "lagged").await;
@@ -395,6 +397,37 @@ impl Session {
             }
         }
     }
+}
+
+/// Upper bound on events taken after a lag: the hub's channel capacity.
+const DRAIN_LIMIT: usize = 256;
+
+/// After a `Lagged(missed)` on a conflated watch: takes the events already buffered, without waiting and
+/// at most `DRAIN_LIMIT` of them. Returns the newest one (if any) and the count to fold: `missed` plus
+/// every drained event. Nothing is sent from here.
+fn drain_after_lag(
+    rx: &mut tokio::sync::broadcast::Receiver<Arc<Value>>,
+    missed: u64,
+) -> (Option<Arc<Value>>, u64) {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut latest = None;
+    let mut folded = missed;
+    for _ in 0..DRAIN_LIMIT {
+        match rx.try_recv() {
+            Ok(event) => {
+                latest = Some(event);
+                folded += 1;
+            }
+            // A further lag: those events are gone, and so is any quote older than them.
+            Err(TryRecvError::Lagged(n)) => {
+                latest = None;
+                folded += n;
+            }
+            // Closed: keep what was drained; the next `recv` observes the close.
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    (latest, folded)
 }
 
 /// Waits for the next conflation interval; never ready for a raw watch.
@@ -425,6 +458,57 @@ mod tests {
     use super::*;
     use crate::access::AccessControl;
     use std::collections::HashMap;
+
+    fn ev(n: u64) -> Arc<Value> {
+        Arc::new(json!({ "n": n }))
+    }
+
+    #[test]
+    fn a_lag_keeps_the_newest_buffered_event_and_folds_missed_plus_drained() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(2);
+        for n in 1..=5 {
+            tx.send(ev(n)).unwrap();
+        }
+        let Err(tokio::sync::broadcast::error::TryRecvError::Lagged(missed)) = rx.try_recv() else {
+            panic!("expected a lag");
+        };
+        assert_eq!(missed, 3);
+        let (latest, folded) = drain_after_lag(&mut rx, missed);
+        assert_eq!(latest.unwrap()["n"], 5);
+        assert_eq!(folded, 5);
+        assert!(rx.try_recv().is_err(), "the channel is drained");
+    }
+
+    #[test]
+    fn a_lag_with_nothing_buffered_leaves_no_latest_and_folds_only_missed() {
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<Arc<Value>>(2);
+        let (latest, folded) = drain_after_lag(&mut rx, 7);
+        assert!(latest.is_none());
+        assert_eq!(folded, 7);
+    }
+
+    #[test]
+    fn a_drain_keeps_what_it_took_when_the_channel_closes() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        tx.send(ev(1)).unwrap();
+        tx.send(ev(2)).unwrap();
+        drop(tx);
+        let (latest, folded) = drain_after_lag(&mut rx, 1);
+        assert_eq!(latest.unwrap()["n"], 2);
+        assert_eq!(folded, 3);
+    }
+
+    #[test]
+    fn a_drain_stops_at_its_limit_and_leaves_the_rest_buffered() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(DRAIN_LIMIT + 10);
+        for n in 0..(DRAIN_LIMIT as u64 + 5) {
+            tx.send(ev(n)).unwrap();
+        }
+        let (latest, folded) = drain_after_lag(&mut rx, 0);
+        assert_eq!(folded, DRAIN_LIMIT as u64);
+        assert_eq!(latest.unwrap()["n"], DRAIN_LIMIT as u64 - 1);
+        assert_eq!(rx.try_recv().unwrap()["n"], DRAIN_LIMIT as u64);
+    }
 
     fn pending(
         rx: &mut tokio::sync::broadcast::Receiver<crate::access::Revocation>,
