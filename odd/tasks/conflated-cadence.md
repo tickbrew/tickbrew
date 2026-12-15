@@ -20,8 +20,8 @@ main af3643c. Worktree: ../tickbrew-conflated-cadence. Delivery: ask-on-risk. Te
 
 - T1 S1: reproduce and diagnose. Route: orchestrator (scout map + local reproduction). Status: done (L3): server defect, link reader starves the current-thread runtime.
 - T2 S2, S3: fix and regression. Route: tickbrew-writer (agy has no Claude quota until about 2026-12-18). Risk: item 4
-  (concurrency, async ordering): independent verifier and Neon review. Status: fix done and checked (L5); verifier and
-  Neon review pending.
+  (concurrency, async ordering): independent verifier and Neon review. Status: done (8f969ee; verifier S1-S3 PASS,
+  Neon no blockers, L6).
 
 ## Log
 
@@ -37,3 +37,14 @@ main af3643c. Worktree: ../tickbrew-conflated-cadence. Delivery: ask-on-risk. Te
   (burst 33835 ticks)"; GREEN pinned 0,1: 10 of 10 (writer) plus 3 of 3 (orchestrator spot check, about 1.6 s each);
   pinned 0-3: 5 of 5; `cargo test --workspace --locked`: all binaries ok, 0 failed. `cargo fmt --check` exits 1 on files
   the change does not touch; main has the same result (pre-existing, CI does not run it). Risk: item 4.
+- L6 (2026-12-14): independent verifier (Claude Sonnet): S1, S2, S3 PASS, no blockers. Nothing is held across the
+  added await (`read_line` allocates a fresh buffer, `link.rs:88`), so dropping the task there loses no line; the idle
+  timeout is armed after the yield, so time spent yielded does not count; tokio 1.54.1 with `rt` provides
+  `task::coop::consume_budget`; the runtime is still `current_thread`. Pinned 0,1: 5 of 5; `tickbrew-gateway` tests 55 +
+  2 passed; namespace binary unpinned 21 passed. Orchestrator probe pinned to one core (`taskset -c 0`): 3 of 3.
+  Neon review (`tools/agy/review.sh af3643c`, focus concurrency, cancellation, idle timeout, loss or resend): no
+  defects introduced, NO BLOCKERS; no correction batch needed. Follow-ups, pre-existing and out of scope: (a) in
+  `Session::run` (`http.rs:335-388`) a `Lagged` clears `latest`, and if the session's own budget runs out on that poll a
+  tick can be skipped (`folded` survives); a non-blocking `try_recv` after `Lagged` would repopulate it; (b) the engine's
+  `BufReader` loop (`crates/tickbrew-engine/src/server.rs:438-460`, current-thread runtime) has the same missing yield;
+  low impact today because Gateway-to-engine traffic is commands and pings.
