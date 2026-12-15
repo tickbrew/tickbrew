@@ -221,6 +221,11 @@ impl Handshake {
 
         tokio::spawn(async move {
             loop {
+                // A buffered burst never touches the socket, so tokio's cooperative budget would
+                // not force this task off the current-thread runtime and watch sessions (and their
+                // conflation timers) would starve. Spend one budget unit per line: the task yields
+                // when the budget runs out, in order and without dropping or resending anything.
+                tokio::task::coop::consume_budget().await;
                 let line =
                     match tokio::time::timeout(timing.idle_timeout, read_line(&mut reader)).await {
                         Ok(Ok(Line::Text(line))) => line,
