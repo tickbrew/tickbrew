@@ -54,12 +54,18 @@ Rules:
 ## Maintainer testing
 
 The maintainer tests what each feature delivers, as a user, before the project grows further, and steers the next
-changes from that. At the close of every feature:
+changes from that. Checks inside a feature (smoke tests of a task, browser measurements, failure paths) are the
+orchestrator's: it runs them itself, in the browser with the Playwright tools, and removes the `.playwright-mcp/`
+directory they leave in the checkout. At the close of every feature:
 
 1. Leave a TickBrew session running (Gateway, engine and web client, started in the background from the feature
    worktree) with the configuration that exercises the feature.
-2. Ask which browser the maintainer will use, then give step-by-step instructions for it: URL, user, what to
-   click and what each step should show, including the feature's failure and `unknown` states.
+2. Browser tests run in an isolated Chromium that the orchestrator launches in the background:
+   `chromium-browser --user-data-dir=<mktemp -d profile> --no-first-run --no-default-browser-check
+   --disable-extensions --disable-sync --disable-background-networking --new-window <url>`, stopped by its task
+   id at the end. Never use the maintainer's own browser profile (its tabs and extensions skew measurements). Give
+   step-by-step instructions: URL, user, what to click and what each step should show, including the feature's
+   failure and `unknown` states.
 3. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
 
 ## Architecture invariants

@@ -1,0 +1,28 @@
+# The egui-charts spike: a separate workspace, so that egui, wgpu and egui-charts never enter the root Cargo.lock,
+# CI or `cargo test --workspace` (the root `[workspace]` lists this directory in `exclude`).
+[workspace]
+resolver = "3"
+members = ["tickbrew-client", "tickbrew-egui"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+egui-charts = { version = "=0.3.0-alpha.2", default-features = false, features = ["widget"] }
+
+# Memory-friendly build profile for the 7.3 GiB reference machine (copied from the root workspace).
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 0
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 4

@@ -1,5 +1,6 @@
 # Rust
 /target/
+/spikes/egui/target/
 **/*.rs.bk
 
 # Node / web client
