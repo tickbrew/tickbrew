@@ -64,9 +64,9 @@ lanes, custody states) and start a format-checked capability inventory. Branch: 
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S1-S7 | orchestrator (design contract, CLAUDE.md role chain); Neon cross review (protocol); Risk: none (new contract, nothing consumes it yet) | implemented, Neon review pending | `33fb00a` |
-| T2a | S8, S10 | orchestrator (inventory rows and CLAUDE.md are orchestrator artifacts; S10 forbids writers); scout maps delivered capabilities | implemented, Neon review pending | `fce7f67` |
-| T2b | S9 | writer: `tools/agy/write.sh` first (quota spent, exit 3, no diff), then `tickbrew-writer` (CLAUDE.md rules 3 and 6); Risk: none (new standalone test file, no shared code changed) | implemented, Neon review pending | `fce7f67` |
+| T1 | S1-S7 | orchestrator (design contract, CLAUDE.md role chain); Neon cross review (protocol); Risk: none (new contract, nothing consumes it yet) | done (Neon: 3 blockers fixed, recheck NO BLOCKERS) | `33fb00a`, `48de7e4`, close commit |
+| T2a | S8, S10 | orchestrator (inventory rows and CLAUDE.md are orchestrator artifacts; S10 forbids writers); scout maps delivered capabilities | done (Neon recheck FIXED) | `fce7f67`, `48de7e4` |
+| T2b | S9 | writer: `tools/agy/write.sh` first (quota spent, exit 3, no diff), then `tickbrew-writer` (CLAUDE.md rules 3 and 6); Risk: none (new standalone test file, no shared code changed) | done (RED/GREEN by `tickbrew-writer`; Neon recheck FIXED) | `fce7f67`, `48de7e4` |
 
 Route evidence: T1 and T2a are orchestrator artifacts by the role chain. T2b is one small unit (one test file);
 no writer parallelism reason, it goes to a writer only because CLAUDE.md rule 3 says so. Forecast: about 550 authored
@@ -134,3 +134,15 @@ maintainer asks to publish.
   `conflated-cadence.md#S2`, `ctrader-probe.md#S3;#S4`); (10) `tickbrew-writer` rejects `\`, `.`, prefix, root and
   parent components in `source` (RED: `.` accepted by the old check; GREEN 11 passed). Inventory: 61 rows (22
   verified, 12 unverified, 27 missing).
+- **L9 (Neon recheck, `/var/tmp/tickbrew-phase0/review-neon-recheck.md`).** 9 of 10 FIXED, NO BLOCKERS. Still open:
+  (7) the Pending overlay omitted in-flight states; second and last correction: order `state` `forwarded`,
+  `received`, `pending_update`, `pending_cancel`, or a command `forwarded`, `received`, `pending` (checked against
+  `docs/gateway-api-v1.md` command states). Minor (4) clarified: only `bind` among `apply` ops writes instruments; an
+  owner `replace` with non-canonical bindings is `400` `invalid` and may keep a not-yet-connected account's binding.
+  Accepted nit, not fixed: `Path::components()` normalizes interior `.` (`crates/./x` passes rule 6); such a path
+  stays inside the repository and the file is orchestrator-owned.
+- **L10 (close).** Checks: `cargo test -p tickbrew --test progress_inventory` 11 passed; `cargo fmt --all --check`
+  ok; clippy unavailable (Fedora `clippy` package not installed; maintainer authorized installing it, needs
+  `sudo dnf install clippy`). No maintainer user test applies: the deliverables are a design contract and a
+  format-checked file. Inventory rows for this feature: `infra,progress,inventory format check` `unverified`.
+  Next: maintainer decides push and PR; then phase 1.

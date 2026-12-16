@@ -150,10 +150,13 @@ the owner on a path and its children; grantees cannot re-grant; authorization is
   follows the reader's current rights: a revoked account grant redacts the next message.
 - The owner's own document is never redacted for the owner, also while an account is not connected yet and its name
   is not readable; the binding is shown as stored and its data as unavailable.
-- **Bindings.** Only the `bind` op writes instrument names, and only canonical `adapter:` instrument names. The
+- **Bindings.** Among `apply` ops only `bind` writes instrument names (never `set_live`), and only canonical
+  `adapter:` instrument names. The
   actor must be able to read the target and so must the workspace owner; otherwise `403` `forbidden`, the same for
   an unknown account and a foreign one. A grantee therefore cannot bind the owner's workspace to the grantee's own
-  account. `replace` is owner-only, so a redacted binding never comes back to the Gateway.
+  account. `replace` is owner-only, so a redacted binding never comes back to the Gateway; a `replace` whose
+  bindings are not canonical instrument names is `400` `invalid`, and it may keep a binding to one of the owner's
+  accounts that is not connected yet.
 - **Share prompt.** When the owner grants on a workspace, the client lists the accounts its live views reference
   that the grantee cannot read and offers to grant `read` on each, as separate explicit account grants. The Gateway
   never adds an account right implicitly.
@@ -254,7 +257,7 @@ core's own unanswered `exec` requests:
 
 | Overlay | When | Label |
 | --- | --- | --- |
-| Pending | the order's `state` is `forwarded`, or one of its commands is `forwarded` or `received`, or an `exec` the core sent has no response yet | "Pending" |
+| Pending | the order's `state` is `forwarded`, `received`, `pending_update` or `pending_cancel`, or one of its commands is `forwarded`, `received` or `pending`, or an `exec` the core sent has no response yet | "Pending" |
 | Unknown | the order's `state` or one of its commands is `unknown`, or an `exec` the core sent lost its response (link closed before an answer) | "Unknown" |
 
 A `local` order whose cancel is pending shows "Local" and "Pending" together. An `exec` whose response was lost is
