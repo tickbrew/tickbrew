@@ -83,6 +83,7 @@ directory they leave in the checkout. At the close of every feature:
 ## Build notes (Fedora Asahi ARM64, 7.3 GiB RAM, 16 KiB pages)
 
 - Build with `CARGO_BUILD_JOBS=2` to keep peak memory bounded.
+- Format Rust with `cargo fmt --all` before reporting a change; CI runs `cargo fmt --all --check`.
 - Test scratch state goes to a `mktemp -d` directory outside the worktree.
 
 ## Legacy
