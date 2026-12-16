@@ -1380,10 +1380,12 @@ async fn run_node(
             // the node has one switch: it is turned on only when a cTrader account exists, limited to that
             // account's instruments (the simulated venues hold nothing to reconcile and see no change), and
             // with no extra delay before the periodic checks the node already runs.
-            let mut engine = LiveExecutionEngineConfig::default();
-            engine.reconciliation = true;
-            engine.reconciliation_startup_delay_secs = 0.0;
-            engine.reconciliation_instrument_ids = Some(ctrader_instruments);
+            let engine = LiveExecutionEngineConfig {
+                reconciliation: true,
+                reconciliation_startup_delay_secs: 0.0,
+                reconciliation_instrument_ids: Some(ctrader_instruments),
+                ..Default::default()
+            };
             builder = builder.with_exec_engine_config(engine);
         }
         for (data, exec) in clients {
@@ -3039,7 +3041,8 @@ mod tests {
 
     #[test]
     fn a_rejected_engine_cancel_leaves_the_stop_open_to_clients_again() {
-        for kind in [OrderEventKind::CancelRejected] {
+        {
+            let kind = OrderEventKind::CancelRejected;
             let commands = Commands::default();
             let m = registered_stop(&commands);
             registry(&commands)

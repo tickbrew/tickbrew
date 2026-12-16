@@ -209,7 +209,8 @@ async fn a_heartbeat_is_sent_every_interval() {
 // S2/S3: the demo guard refuses a live account, an absent isLive and an unknown id.
 #[tokio::test]
 async fn the_demo_guard_refuses_live_absent_and_unknown_accounts_before_account_auth() {
-    let cases: [(&str, Vec<(u64, Option<bool>)>); 5] = [
+    type Accounts = Vec<(u64, Option<bool>)>;
+    let cases: [(&str, Accounts); 5] = [
         ("live", vec![(1, Some(true))]),
         ("absent isLive", vec![(1, None)]),
         ("unknown id", vec![(2, Some(false))]),

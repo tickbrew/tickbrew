@@ -2028,7 +2028,7 @@ fn a_fill_larger_than_the_top_of_book_shows_partially_filled_with_every_fill() {
     );
     // Not terminal: it stays partially filled while the market is away.
     std::thread::sleep(Duration::from_secs(2));
-    let (_, again) = server.get(&format!("{ORDERS}"), Some(alice));
+    let (_, again) = server.get(ORDERS, Some(alice));
     assert_eq!(again["orders"][0]["state"], "partially_filled", "{again}");
 }
 
@@ -3104,7 +3104,7 @@ fn a_converted_submit_creates_the_market_order_at_dot_m_and_both_orders_are_watc
     let states = states_of(&market);
     assert_eq!(states[0], "received", "{states:?}");
     assert_eq!(states.last().unwrap(), "filled");
-    assert!(market["fills"].as_array().unwrap().len() >= 1);
+    assert!(!market["fills"].as_array().unwrap().is_empty());
     assert_eq!(market["fills"][0]["price"], "100.25");
     // Readable by its own path, and in the order list after the stop.
     let (status, single) = server.get(

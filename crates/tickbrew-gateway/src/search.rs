@@ -126,14 +126,15 @@ impl Search {
                     "environment": account.environment,
                 })
             };
-            if query.kind.as_deref() != Some("instrument") && query.instrument_kind.is_none() {
-                if let Some(rank) = rank(&q, &[&account.number]) {
-                    found.push((
-                        rank,
-                        account.key.clone(),
-                        describe(&account.key, "account", &account.number),
-                    ));
-                }
+            if query.kind.as_deref() != Some("instrument")
+                && query.instrument_kind.is_none()
+                && let Some(rank) = rank(&q, &[&account.number])
+            {
+                found.push((
+                    rank,
+                    account.key.clone(),
+                    describe(&account.key, "account", &account.number),
+                ));
             }
             if query.kind.as_deref() == Some("account") {
                 continue;

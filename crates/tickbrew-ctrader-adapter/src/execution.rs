@@ -328,10 +328,10 @@ impl Mapper {
         if let Some(p) = o.execution_price {
             r = r.with_avg_px(Self::decimal_price(sym, p)?);
         }
-        if let Some(id) = o.position_id {
-            if let Some(id) = self.venue_position_id(id)? {
-                r = r.with_venue_position_id(id);
-            }
+        if let Some(id) = o.position_id
+            && let Some(id) = self.venue_position_id(id)?
+        {
+            r = r.with_venue_position_id(id);
         }
         if let Some(ms) = o.expiration_timestamp {
             r = r.with_expire_time(ms_to_unix(ms)?);
