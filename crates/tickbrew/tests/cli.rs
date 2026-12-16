@@ -201,7 +201,10 @@ fn ac7_a_watch_through_a_pipe_sees_the_order_submitted_by_exec_and_read_reports_
     ));
     assert_eq!((code(&plain), code(&slash), code(&canonical)), (0, 0, 0));
     assert_eq!(plain.stdout, slash.stdout);
-    assert_eq!(plain.stdout, canonical.stdout, "the canonical form reads the same object");
+    assert_eq!(
+        plain.stdout, canonical.stdout,
+        "the canonical form reads the same object"
+    );
     let snapshot = stdout_json(&plain);
     assert_eq!(snapshot["orders"][0]["command_id"], command_id);
     assert_eq!(snapshot["orders"][0]["state"], "filled");
@@ -307,7 +310,10 @@ fn refusals_exit_3_with_the_contract_error_on_stderr_and_nothing_on_stdout() {
     let out = run(&mut tickbrew(
         addr,
         Some(ALICE),
-        &["read", "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/XYZ/quotes"],
+        &[
+            "read",
+            "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/XYZ/quotes",
+        ],
     ));
     assert_eq!(
         (code(&out), stderr_json(&out)["error"]["code"].clone()),
@@ -508,7 +514,10 @@ fn watch_ends_quietly_with_exit_0_when_stdout_is_closed() {
     let mut child = tickbrew(
         Some(server.addr),
         Some(ALICE),
-        &["watch", "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes"],
+        &[
+            "watch",
+            "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN/quotes",
+        ],
     )
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -541,7 +550,13 @@ fn usage_errors_exit_2_with_a_message_and_usage_on_stderr() {
             "--token-file",
         ),
         (
-            vec!["exec", "--token", "x", "adapter/sim/TickBrew/sim/SIM-001", "{}"],
+            vec![
+                "exec",
+                "--token",
+                "x",
+                "adapter/sim/TickBrew/sim/SIM-001",
+                "{}",
+            ],
             "never accepted",
         ),
         (
@@ -561,9 +576,18 @@ fn usage_errors_exit_2_with_a_message_and_usage_on_stderr() {
             vec!["exec", "adapter/sim/TickBrew/sim/SIM-001", "not json"],
             "not valid JSON",
         ),
-        (vec!["exec", "adapter/sim/TickBrew/sim/SIM-001", "[1]"], "JSON object"),
         (
-            vec!["exec", "--timeout", "0", "adapter/sim/TickBrew/sim/SIM-001", "{}"],
+            vec!["exec", "adapter/sim/TickBrew/sim/SIM-001", "[1]"],
+            "JSON object",
+        ),
+        (
+            vec![
+                "exec",
+                "--timeout",
+                "0",
+                "adapter/sim/TickBrew/sim/SIM-001",
+                "{}",
+            ],
             "--timeout",
         ),
         (
@@ -603,7 +627,10 @@ fn exec_takes_no_query_in_its_path_and_fails_before_any_connection() {
             &[command, "search:?q=eur"],
         ));
         assert_eq!(code(&out), 4, "{command}: {out:?}");
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("usage: tickbrew"), "{command}");
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("usage: tickbrew"),
+            "{command}"
+        );
     }
 }
 
@@ -681,7 +708,12 @@ fn invalid_servers_and_tokens_are_usage_errors_before_any_connection() {
     ];
     for command in ["read", "watch", "exec"] {
         for (server, expect) in servers {
-            let mut args = vec![command, "--server", server, "adapter/sim/TickBrew/sim/SIM-001"];
+            let mut args = vec![
+                command,
+                "--server",
+                server,
+                "adapter/sim/TickBrew/sim/SIM-001",
+            ];
             if command == "exec" {
                 args.push("{}");
             }
@@ -786,7 +818,12 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
         for command in ["read", "watch", "exec"] {
             let port = closed_port().port();
             let server = server.replace("{port}", &port.to_string());
-            let mut args = vec![command, "--server", &server, "adapter/sim/TickBrew/sim/SIM-001"];
+            let mut args = vec![
+                command,
+                "--server",
+                &server,
+                "adapter/sim/TickBrew/sim/SIM-001",
+            ];
             if command == "exec" {
                 args.push("{}");
             }
@@ -801,7 +838,12 @@ fn well_formed_servers_still_connect_for_read_watch_and_exec() {
         "http://127.0.0.1:65535",
     ] {
         for command in ["read", "watch", "exec"] {
-            let mut args = vec![command, "--server", server, "adapter/sim/TickBrew/sim/SIM-001"];
+            let mut args = vec![
+                command,
+                "--server",
+                server,
+                "adapter/sim/TickBrew/sim/SIM-001",
+            ];
             if command == "exec" {
                 args.push("{}");
             }
@@ -882,7 +924,12 @@ fn an_explicit_server_or_token_file_wins_over_a_non_utf8_environment_variable() 
     for command in ["read", "watch", "exec"] {
         let addr = closed_port();
         let server = format!("http://{addr}");
-        let mut args = vec![command, "--server", &server, "adapter/sim/TickBrew/sim/SIM-001"];
+        let mut args = vec![
+            command,
+            "--server",
+            &server,
+            "adapter/sim/TickBrew/sim/SIM-001",
+        ];
         if command == "exec" {
             args.push("{}");
         }

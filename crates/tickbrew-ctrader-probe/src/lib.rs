@@ -15,7 +15,10 @@ pub enum ProbeError {
     Closed,
     /// The access token was invalidated or expired; refresh it (the probe never rewrites the file).
     TokenInvalidated(String),
-    Remote { code: String, description: String },
+    Remote {
+        code: String,
+        description: String,
+    },
     Protocol(String),
     Refused(String),
     /// `--url` is not the demo endpoint or a loopback test server.
@@ -36,7 +39,10 @@ impl std::fmt::Display for ProbeError {
             Self::Remote { code, description } => write!(f, "server error {code}: {description}"),
             Self::Protocol(e) => write!(f, "protocol error: {e}"),
             Self::Refused(e) => write!(f, "refused: {e}"),
-            Self::BadUrl(u) => write!(f, "url not allowed: {u} (only wss://demo.ctraderapi.com[:port], ws://127.0.0.1:<port> or ws://[::1]:<port>)"),
+            Self::BadUrl(u) => write!(
+                f,
+                "url not allowed: {u} (only wss://demo.ctraderapi.com[:port], ws://127.0.0.1:<port> or ws://[::1]:<port>)"
+            ),
             Self::Output(k) => write!(f, "cannot write output ({k})"),
         }
     }

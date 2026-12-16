@@ -26,7 +26,11 @@ struct SlidingWindow {
 
 impl SlidingWindow {
     fn new(limit: usize, window: Duration) -> Self {
-        Self { limit: limit.max(1), window, sent: Vec::new() }
+        Self {
+            limit: limit.max(1),
+            window,
+            sent: Vec::new(),
+        }
     }
 
     /// Whether a send at `t` keeps every run of `limit + 1` sends at least a window wide.
@@ -34,12 +38,16 @@ impl SlidingWindow {
         let mut all = self.sent.clone();
         let at = all.partition_point(|&x| x <= t);
         all.insert(at, t);
-        all.windows(self.limit + 1).all(|w| w[self.limit] - w[0] >= self.window)
+        all.windows(self.limit + 1)
+            .all(|w| w[self.limit] - w[0] >= self.window)
     }
 
     /// Instants worth trying at or after `now`: `now` itself and the moments a window frees up.
     fn candidates(&self, now: Instant) -> impl Iterator<Item = Instant> + '_ {
-        self.sent.iter().map(|&s| s + self.window).filter(move |&t| t > now)
+        self.sent
+            .iter()
+            .map(|&s| s + self.window)
+            .filter(move |&t| t > now)
     }
 
     fn commit(&mut self, at: Instant, now: Instant) {
@@ -80,7 +88,10 @@ impl RateLimiter {
         }
         tries.sort();
         let fits = |l: &Self, t: Instant| l.all.fits(t) && (!historical || l.historical.fits(t));
-        let at = std::iter::once(now).chain(tries).find(|&t| fits(self, t)).unwrap_or(now);
+        let at = std::iter::once(now)
+            .chain(tries)
+            .find(|&t| fits(self, t))
+            .unwrap_or(now);
         self.all.commit(at, now);
         if historical {
             self.historical.commit(at, now);

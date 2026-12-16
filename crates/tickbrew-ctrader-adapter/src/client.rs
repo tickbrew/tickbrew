@@ -86,7 +86,14 @@ impl CtraderDataClientConfig {
     /// The account comes from the session (`Session::account`), never from this configuration.
     pub fn new(client_id: ClientId, venue: Venue, symbols: Vec<String>, session: Session) -> Self {
         let instruments = SharedInstruments::new(session.clone(), venue, symbols.clone());
-        Self { client_id, venue, symbols, session, catalog: CatalogHandle::default(), instruments }
+        Self {
+            client_id,
+            venue,
+            symbols,
+            session,
+            catalog: CatalogHandle::default(),
+            instruments,
+        }
     }
 }
 
@@ -163,8 +170,19 @@ impl CtraderDataClient {
     /// # Errors
     /// Fails outside a NautilusTrader runner (no data event sender is installed).
     pub fn new(config: CtraderDataClientConfig) -> anyhow::Result<Self> {
-        let sender = try_get_data_event_sender().ok_or_else(|| anyhow!("the data event sender is not initialized"))?;
-        Ok(Self { config, sender, instruments: Vec::new(), state: Arc::default(), counters: Arc::default(), active: false, cmd: None, tasks: Vec::new(), releases: Vec::new() })
+        let sender = try_get_data_event_sender()
+            .ok_or_else(|| anyhow!("the data event sender is not initialized"))?;
+        Ok(Self {
+            config,
+            sender,
+            instruments: Vec::new(),
+            state: Arc::default(),
+            counters: Arc::default(),
+            active: false,
+            cmd: None,
+            tasks: Vec::new(),
+            releases: Vec::new(),
+        })
     }
 
     /// Instruments resolved by `connect`, with their catalog entries.
@@ -205,7 +223,8 @@ impl CtraderDataClient {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let session = self.config.session.clone();
-                self.releases.push(handle.spawn(async move { release(&session, ids).await }));
+                self.releases
+                    .push(handle.spawn(async move { release(&session, ids).await }));
             }
             Err(_) => log::error!("no runtime to unsubscribe spots {ids:?} on the session"),
         }
@@ -214,7 +233,14 @@ impl CtraderDataClient {
     fn take_subscriptions(&mut self) -> Vec<i64> {
         let mut st = lock(&self.state);
         // Desired and not yet released symbols alike stay subscribed on the shared session.
-        let ids = st.subs.keys().chain(st.stale.iter()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let ids = st
+            .subs
+            .keys()
+            .chain(st.stale.iter())
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         st.subs.clear();
         st.stale.clear();
         ids
@@ -247,7 +273,12 @@ fn clear_sides(state: &Mutex<State>) {
 
 /// Turns one spot into at most one quote. The sides of a one-sided spot complete from the last
 /// known ones; nothing is produced until both are known.
-fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, counters: &Counters) -> Option<QuoteTick> {
+fn quote_from_spot(
+    sub: &mut Sub,
+    spot: &ProtoOaSpotEvent,
+    ts_init: UnixNanos,
+    counters: &Counters,
+) -> Option<QuoteTick> {
     // A spot that carries no side changes nothing: it must not republish the cached quote.
     if spot.bid.is_none() && spot.ask.is_none() {
         return None;
@@ -259,26 +290,42 @@ fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, c
     };
     let Some(ts_ms) = spot.timestamp else {
         reject(sub);
-        counters.spots_without_timestamp.fetch_add(1, Ordering::Relaxed);
-        log::warn!("spot for {} without a server timestamp was not published", sub.instrument_id);
+        counters
+            .spots_without_timestamp
+            .fetch_add(1, Ordering::Relaxed);
+        log::warn!(
+            "spot for {} without a server timestamp was not published",
+            sub.instrument_id
+        );
         return None;
     };
     let side = |raw: Option<u64>| -> Result<Option<Price>, ()> {
         let Some(raw) = raw else { return Ok(None) };
-        let d = i64::try_from(raw).ok().and_then(|r| price_from_e5(r, sub.digits)).ok_or(())?;
-        Price::from_decimal_dp(d, sub.digits as u8).map(Some).map_err(|_| ())
+        let d = i64::try_from(raw)
+            .ok()
+            .and_then(|r| price_from_e5(r, sub.digits))
+            .ok_or(())?;
+        Price::from_decimal_dp(d, sub.digits as u8)
+            .map(Some)
+            .map_err(|_| ())
     };
     let ts_event = ms_to_ns(ts_ms).and_then(|n| u64::try_from(n).ok());
     let (bid, ask, Some(ts_event)) = (side(spot.bid), side(spot.ask), ts_event) else {
         reject(sub);
         counters.spots_invalid.fetch_add(1, Ordering::Relaxed);
-        log::error!("spot for {} could not be converted and was not published", sub.instrument_id);
+        log::error!(
+            "spot for {} could not be converted and was not published",
+            sub.instrument_id
+        );
         return None;
     };
     let (Ok(bid), Ok(ask)) = (bid, ask) else {
         reject(sub);
         counters.spots_invalid.fetch_add(1, Ordering::Relaxed);
-        log::error!("spot for {} could not be converted and was not published", sub.instrument_id);
+        log::error!(
+            "spot for {} could not be converted and was not published",
+            sub.instrument_id
+        );
         return None;
     };
     if bid.is_some() {
@@ -289,18 +336,35 @@ fn quote_from_spot(sub: &mut Sub, spot: &ProtoOaSpotEvent, ts_init: UnixNanos, c
     }
     let (bid, ask) = (sub.bid?, sub.ask?);
     let size = Quantity::zero(sub.size_precision);
-    Some(QuoteTick::new(sub.instrument_id, bid, ask, size, size, UnixNanos::from(ts_event), ts_init))
+    Some(QuoteTick::new(
+        sub.instrument_id,
+        bid,
+        ask,
+        size,
+        size,
+        UnixNanos::from(ts_event),
+        ts_init,
+    ))
 }
 
 /// Reads the session's spot feed (lossless and ordered) and turns every spot into at most one quote for
 /// NautilusTrader's data event sender (an unbounded channel: nothing is dropped there either).
-async fn pump(mut feed: mpsc::UnboundedReceiver<SpotFeed>, state: Arc<Mutex<State>>, counters: Arc<Counters>, sender: EventSender<DataEvent>, cmd: mpsc::UnboundedSender<Cmd>) {
+async fn pump(
+    mut feed: mpsc::UnboundedReceiver<SpotFeed>,
+    state: Arc<Mutex<State>>,
+    counters: Arc<Counters>,
+    sender: EventSender<DataEvent>,
+    cmd: mpsc::UnboundedSender<Cmd>,
+) {
     let clock = get_atomic_clock_realtime();
     while let Some(item) = feed.recv().await {
         match item {
             SpotFeed::Spot(spot) => {
                 let ts_init = clock.get_time_ns();
-                let quote = lock(&state).subs.get_mut(&spot.symbol_id).and_then(|sub| quote_from_spot(sub, &spot, ts_init, &counters));
+                let quote = lock(&state)
+                    .subs
+                    .get_mut(&spot.symbol_id)
+                    .and_then(|sub| quote_from_spot(sub, &spot, ts_init, &counters));
                 if let Some(q) = quote {
                     if sender.send(DataEvent::Data(Data::Quote(q))).is_err() {
                         log::error!("data event receiver closed; stopping the quote pump");
@@ -326,7 +390,12 @@ fn is_already_subscribed(e: &SessionError) -> bool {
     matches!(e, SessionError::Remote { code, .. } if code.eq_ignore_ascii_case("ALREADY_SUBSCRIBED"))
 }
 
-async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters, items: Vec<(i64, u64)>) {
+async fn subscribe(
+    session: &Session,
+    state: &Mutex<State>,
+    counters: &Counters,
+    items: Vec<(i64, u64)>,
+) {
     if items.is_empty() {
         return;
     }
@@ -335,7 +404,9 @@ async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters,
     // An answer to a batch names no symbol (a refusal, or ALREADY_SUBSCRIBED for some of them): one
     // symbol must not decide for the others, so each is resolved on its own.
     if items.len() > 1 && matches!(&result, Err(SessionError::Remote { .. })) {
-        log::warn!("the venue answered the spot subscription for symbols {ids:?} with an error; retrying one symbol at a time");
+        log::warn!(
+            "the venue answered the spot subscription for symbols {ids:?} with an error; retrying one symbol at a time"
+        );
         for item in items {
             let single = session.subscribe_spots(vec![item.0]).await;
             settle_subscribe(state, counters, vec![item], single);
@@ -345,7 +416,12 @@ async fn subscribe(session: &Session, state: &Mutex<State>, counters: &Counters,
     settle_subscribe(state, counters, items, result);
 }
 
-fn settle_subscribe<T>(state: &Mutex<State>, counters: &Counters, items: Vec<(i64, u64)>, result: Result<T, SessionError>) {
+fn settle_subscribe<T>(
+    state: &Mutex<State>,
+    counters: &Counters,
+    items: Vec<(i64, u64)>,
+    result: Result<T, SessionError>,
+) {
     let mut st = lock(state);
     match result {
         Ok(_) => confirm(&mut st, &items),
@@ -355,8 +431,13 @@ fn settle_subscribe<T>(state: &Mutex<State>, counters: &Counters, items: Vec<(i6
             for (id, generation) in items {
                 if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
                     if let Some(sub) = st.subs.remove(&id) {
-                        counters.subscriptions_refused.fetch_add(1, Ordering::Relaxed);
-                        log::error!("the venue refused the spot subscription for {}: {e}", sub.instrument_id);
+                        counters
+                            .subscriptions_refused
+                            .fetch_add(1, Ordering::Relaxed);
+                        log::error!(
+                            "the venue refused the spot subscription for {}: {e}",
+                            sub.instrument_id
+                        );
                     }
                 }
             }
@@ -365,7 +446,9 @@ fn settle_subscribe<T>(state: &Mutex<State>, counters: &Counters, items: Vec<(i6
         // again after the next reconnect.
         Err(e) => {
             let ids: Vec<i64> = items.iter().map(|&(id, _)| id).collect();
-            log::error!("spot subscription for symbols {ids:?} did not complete: {e}; it stays desired");
+            log::error!(
+                "spot subscription for symbols {ids:?} did not complete: {e}; it stays desired"
+            );
         }
     }
 }
@@ -383,17 +466,27 @@ fn confirm(st: &mut State, items: &[(i64, u64)]) {
 async fn release_stale(session: &Session, state: &Mutex<State>) {
     let ids: Vec<i64> = {
         let mut st = lock(state);
-        let ids = st.stale.iter().copied().filter(|id| !st.subs.contains_key(id)).collect();
+        let ids = st
+            .stale
+            .iter()
+            .copied()
+            .filter(|id| !st.subs.contains_key(id))
+            .collect();
         st.stale.clear();
         ids
     };
     if ids.is_empty() {
         return;
     }
-    let Err(e) = session.release_spots(ids.clone()).await else { return };
+    let Err(e) = session.release_spots(ids.clone()).await else {
+        return;
+    };
     log::error!("spot unsubscription for symbols {ids:?} failed: {e}");
     // Not delivered: the session may still hold them and re-subscribe after a reconnect.
-    if matches!(e, SessionError::Disconnected | SessionError::UnknownOutcome { .. }) {
+    if matches!(
+        e,
+        SessionError::Disconnected | SessionError::UnknownOutcome { .. }
+    ) {
         let mut st = lock(state);
         for id in ids {
             if !st.subs.contains_key(&id) {
@@ -403,14 +496,24 @@ async fn release_stale(session: &Session, state: &Mutex<State>) {
     }
 }
 
-async fn commands(session: Session, mut rx: mpsc::UnboundedReceiver<Cmd>, state: Arc<Mutex<State>>, counters: Arc<Counters>) {
+async fn commands(
+    session: Session,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    state: Arc<Mutex<State>>,
+    counters: Arc<Counters>,
+) {
     while let Some(cmd) = rx.recv().await {
         match cmd {
             Cmd::Subscribe(items) => subscribe(&session, &state, &counters, items).await,
             Cmd::Unsubscribe => release_stale(&session, &state).await,
             Cmd::Resync => {
                 release_stale(&session, &state).await;
-                let pending: Vec<(i64, u64)> = lock(&state).subs.iter().filter(|(_, s)| !s.confirmed).map(|(&id, s)| (id, s.generation)).collect();
+                let pending: Vec<(i64, u64)> = lock(&state)
+                    .subs
+                    .iter()
+                    .filter(|(_, s)| !s.confirmed)
+                    .map(|(&id, s)| (id, s.generation))
+                    .collect();
                 subscribe(&session, &state, &counters, pending).await;
             }
         }
@@ -473,8 +576,19 @@ impl DataClient for CtraderDataClient {
         clear_sides(&self.state);
         // Subscribe to the spot feed before any spot subscription can be sent.
         let feed = self.config.session.subscribe_spot_feed();
-        self.tasks.push(tokio::spawn(pump(feed, self.state.clone(), self.counters.clone(), self.sender.clone(), tx.clone())));
-        self.tasks.push(tokio::spawn(commands(self.config.session.clone(), rx, self.state.clone(), self.counters.clone())));
+        self.tasks.push(tokio::spawn(pump(
+            feed,
+            self.state.clone(),
+            self.counters.clone(),
+            self.sender.clone(),
+            tx.clone(),
+        )));
+        self.tasks.push(tokio::spawn(commands(
+            self.config.session.clone(),
+            rx,
+            self.state.clone(),
+            self.counters.clone(),
+        )));
         self.cmd = Some(tx);
         self.active = true;
         Ok(())
@@ -493,7 +607,9 @@ impl DataClient for CtraderDataClient {
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
-        let Some(tx) = self.cmd.clone() else { bail!("the cTrader data client is not connected") };
+        let Some(tx) = self.cmd.clone() else {
+            bail!("the cTrader data client is not connected")
+        };
         // Resolve and validate everything before touching the desired state.
         let mut resolved = Vec::new();
         for instrument_id in &cmd.instrument_ids {
@@ -502,8 +618,15 @@ impl DataClient for CtraderDataClient {
                 .iter()
                 .find(|l| l.instrument.id() == *instrument_id)
                 .ok_or_else(|| anyhow!("{instrument_id} is not a configured cTrader instrument"))?;
-            let InstrumentAny::Cfd(cfd) = &loaded.instrument else { bail!("{instrument_id} is not a CFD") };
-            resolved.push((loaded.symbol_id, *instrument_id, u32::from(cfd.price_precision), cfd.size_precision));
+            let InstrumentAny::Cfd(cfd) = &loaded.instrument else {
+                bail!("{instrument_id} is not a CFD")
+            };
+            resolved.push((
+                loaded.symbol_id,
+                *instrument_id,
+                u32::from(cfd.price_precision),
+                cfd.size_precision,
+            ));
         }
         let mut items = Vec::new();
         {
@@ -514,14 +637,27 @@ impl DataClient for CtraderDataClient {
                 }
                 st.next_generation += 1;
                 let generation = st.next_generation;
-                st.subs.insert(symbol_id, Sub { instrument_id, digits, size_precision, bid: None, ask: None, generation, confirmed: false });
+                st.subs.insert(
+                    symbol_id,
+                    Sub {
+                        instrument_id,
+                        digits,
+                        size_precision,
+                        bid: None,
+                        ask: None,
+                        generation,
+                        confirmed: false,
+                    },
+                );
                 items.push((symbol_id, generation));
             }
         }
         if !items.is_empty() {
             if let Err(e) = tx.send(Cmd::Subscribe(items.clone())) {
                 // Nothing was sent: roll back what this call inserted.
-                let Cmd::Subscribe(items) = e.0 else { unreachable!() };
+                let Cmd::Subscribe(items) = e.0 else {
+                    unreachable!()
+                };
                 let mut st = lock(&self.state);
                 for (id, generation) in items {
                     if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
@@ -535,12 +671,18 @@ impl DataClient for CtraderDataClient {
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
-        let Some(tx) = self.cmd.clone() else { bail!("the cTrader data client is not connected") };
+        let Some(tx) = self.cmd.clone() else {
+            bail!("the cTrader data client is not connected")
+        };
         let mut ids = Vec::new();
         {
             let mut st = lock(&self.state);
             for instrument_id in &cmd.instrument_ids {
-                if let Some(loaded) = self.instruments.iter().find(|l| l.instrument.id() == *instrument_id) {
+                if let Some(loaded) = self
+                    .instruments
+                    .iter()
+                    .find(|l| l.instrument.id() == *instrument_id)
+                {
                     if st.subs.remove(&loaded.symbol_id).is_some() {
                         // Stale until the venue confirms: a stop before the command runs still releases it.
                         st.stale.insert(loaded.symbol_id);
@@ -550,7 +692,8 @@ impl DataClient for CtraderDataClient {
             }
         }
         if !ids.is_empty() {
-            tx.send(Cmd::Unsubscribe).map_err(|_| anyhow!("the cTrader data client is shutting down"))?;
+            tx.send(Cmd::Unsubscribe)
+                .map_err(|_| anyhow!("the cTrader data client is shutting down"))?;
         }
         Ok(())
     }
@@ -561,8 +704,18 @@ impl DataClient for CtraderDataClient {
 pub struct CtraderDataClientFactory;
 
 impl DataClientFactory for CtraderDataClientFactory {
-    fn create(&self, _name: &str, config: &dyn ClientConfig, _cache: CacheView, _clock: Rc<RefCell<dyn Clock>>) -> anyhow::Result<Box<dyn DataClient>> {
-        let config = config.as_any().downcast_ref::<CtraderDataClientConfig>().ok_or_else(|| anyhow!("CtraderDataClientFactory needs a CtraderDataClientConfig"))?.clone();
+    fn create(
+        &self,
+        _name: &str,
+        config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn DataClient>> {
+        let config = config
+            .as_any()
+            .downcast_ref::<CtraderDataClientConfig>()
+            .ok_or_else(|| anyhow!("CtraderDataClientFactory needs a CtraderDataClientConfig"))?
+            .clone();
         Ok(Box::new(CtraderDataClient::new(config)?))
     }
 
@@ -586,11 +739,23 @@ mod tests {
         let (feed_tx, feed_rx) = mpsc::unbounded_channel();
         let (data_tx, _data_rx) = mpsc::unbounded_channel::<DataEvent>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(pump(feed_rx, Arc::default(), Arc::default(), data_tx.into(), cmd_tx));
+        let task = tokio::spawn(pump(
+            feed_rx,
+            Arc::default(),
+            Arc::default(),
+            data_tx.into(),
+            cmd_tx,
+        ));
         feed_tx.send(SpotFeed::Disconnected).unwrap();
         feed_tx.send(SpotFeed::Connected).unwrap();
-        let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv()).await.expect("no command in time").expect("command channel closed");
-        assert!(matches!(cmd, Cmd::Resync), "a connected marker must trigger a resync");
+        let cmd = tokio::time::timeout(std::time::Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("no command in time")
+            .expect("command channel closed");
+        assert!(
+            matches!(cmd, Cmd::Resync),
+            "a connected marker must trigger a resync"
+        );
         task.abort();
     }
 }

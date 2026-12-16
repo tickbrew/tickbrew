@@ -25,5 +25,6 @@ pub fn campaign_breakeven(fills: &[Fill], multiplier: Decimal, costs: Decimal) -
     if open.is_zero() {
         return None;
     }
-    sum.checked_add(costs.checked_div(multiplier)?)?.checked_div(open)
+    sum.checked_add(costs.checked_div(multiplier)?)?
+        .checked_div(open)
 }

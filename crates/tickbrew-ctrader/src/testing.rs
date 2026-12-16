@@ -5,11 +5,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use prost::Message;
 use crate::credentials::{self, Credentials};
 use crate::framing::{decode_ws, encode_ws, wrap};
 use crate::pb::*;
+use futures_util::{SinkExt, StreamExt};
+use prost::Message;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::{accept_async, tungstenite::Message as Ws};
@@ -42,7 +42,15 @@ pub struct Script {
 
 impl Default for Script {
     fn default() -> Self {
-        Self { accounts: vec![(1, Some(false))], silent: vec![], delay: vec![], replace: vec![], refuse_spots: vec![], already_subscribed: vec![], queue: vec![] }
+        Self {
+            accounts: vec![(1, Some(false))],
+            silent: vec![],
+            delay: vec![],
+            replace: vec![],
+            refuse_spots: vec![],
+            already_subscribed: vec![],
+            queue: vec![],
+        }
     }
 }
 
@@ -90,11 +98,22 @@ impl Server {
     /// Payload types received on connection `conn`, heartbeats excluded.
     pub fn types_on(&self, conn: usize) -> Vec<u32> {
         let hb = ProtoPayloadType::HeartbeatEvent as u32;
-        self.log.lock().unwrap().iter().filter(|(c, m)| *c == conn && m.payload_type != hb).map(|(_, m)| m.payload_type).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(c, m)| *c == conn && m.payload_type != hb)
+            .map(|(_, m)| m.payload_type)
+            .collect()
     }
 
     pub fn all_types(&self) -> Vec<u32> {
-        self.log.lock().unwrap().iter().map(|(_, m)| m.payload_type).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, m)| m.payload_type)
+            .collect()
     }
 
     pub fn count(&self, t: u32) -> usize {
@@ -102,16 +121,31 @@ impl Server {
     }
 
     pub fn requests<M: Message + Default>(&self, t: P) -> Vec<M> {
-        self.log.lock().unwrap().iter().filter(|(_, m)| m.payload_type == t as u32).map(|(_, m)| M::decode(m.payload.as_deref().unwrap()).unwrap()).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, m)| m.payload_type == t as u32)
+            .map(|(_, m)| M::decode(m.payload.as_deref().unwrap()).unwrap())
+            .collect()
     }
 
     pub fn requests_on<M: Message + Default>(&self, conn: usize, t: P) -> Vec<M> {
         let log = self.log.lock().unwrap();
-        log.iter().filter(|(c, m)| *c == conn && m.payload_type == t as u32).map(|(_, m)| M::decode(m.payload.as_deref().unwrap()).unwrap()).collect()
+        log.iter()
+            .filter(|(c, m)| *c == conn && m.payload_type == t as u32)
+            .map(|(_, m)| M::decode(m.payload.as_deref().unwrap()).unwrap())
+            .collect()
     }
 
     pub fn connections(&self) -> usize {
-        self.log.lock().unwrap().iter().map(|(c, _)| c + 1).max().unwrap_or(0)
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(c, _)| c + 1)
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -125,62 +159,203 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
     let is = |p: P| m.payload_type == p as u32;
     let body = || m.payload.as_deref().unwrap_or_default();
     if is(P::ProtoOaApplicationAuthReq) {
-        vec![msg(P::ProtoOaApplicationAuthRes, &ProtoOaApplicationAuthRes::default(), id)]
+        vec![msg(
+            P::ProtoOaApplicationAuthRes,
+            &ProtoOaApplicationAuthRes::default(),
+            id,
+        )]
     } else if is(P::ProtoOaGetAccountsByAccessTokenReq) {
         let list = cfg
             .accounts
             .iter()
-            .map(|&(i, live)| ProtoOaCtidTraderAccount { ctid_trader_account_id: i, is_live: live, ..Default::default() })
+            .map(|&(i, live)| ProtoOaCtidTraderAccount {
+                ctid_trader_account_id: i,
+                is_live: live,
+                ..Default::default()
+            })
             .collect();
-        let r = ProtoOaGetAccountListByAccessTokenRes { access_token: "x".into(), ctid_trader_account: list, ..Default::default() };
+        let r = ProtoOaGetAccountListByAccessTokenRes {
+            access_token: "x".into(),
+            ctid_trader_account: list,
+            ..Default::default()
+        };
         vec![msg(P::ProtoOaGetAccountsByAccessTokenRes, &r, id)]
     } else if is(P::ProtoOaAccountAuthReq) {
         let req = ProtoOaAccountAuthReq::decode(body()).unwrap();
-        vec![msg(P::ProtoOaAccountAuthRes, &ProtoOaAccountAuthRes { ctid_trader_account_id: req.ctid_trader_account_id, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaAccountAuthRes,
+            &ProtoOaAccountAuthRes {
+                ctid_trader_account_id: req.ctid_trader_account_id,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaTraderReq) {
-        let tr = ProtoOaTrader { ctid_trader_account_id: a, balance: 12_345, deposit_asset_id: 3, money_digits: Some(2), ..Default::default() };
-        vec![msg(P::ProtoOaTraderRes, &ProtoOaTraderRes { ctid_trader_account_id: a, trader: tr, ..Default::default() }, id)]
+        let tr = ProtoOaTrader {
+            ctid_trader_account_id: a,
+            balance: 12_345,
+            deposit_asset_id: 3,
+            money_digits: Some(2),
+            ..Default::default()
+        };
+        vec![msg(
+            P::ProtoOaTraderRes,
+            &ProtoOaTraderRes {
+                ctid_trader_account_id: a,
+                trader: tr,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSymbolsListReq) {
-        let s = ProtoOaLightSymbol { symbol_id: 1, symbol_name: Some("EURUSD".into()), ..Default::default() };
-        vec![msg(P::ProtoOaSymbolsListRes, &ProtoOaSymbolsListRes { ctid_trader_account_id: a, symbol: vec![s], ..Default::default() }, id)]
+        let s = ProtoOaLightSymbol {
+            symbol_id: 1,
+            symbol_name: Some("EURUSD".into()),
+            ..Default::default()
+        };
+        vec![msg(
+            P::ProtoOaSymbolsListRes,
+            &ProtoOaSymbolsListRes {
+                ctid_trader_account_id: a,
+                symbol: vec![s],
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSymbolByIdReq) {
         let req = ProtoOaSymbolByIdReq::decode(body()).unwrap();
-        let syms = req.symbol_id.iter().map(|&i| ProtoOaSymbol { symbol_id: i, digits: 5, pip_position: 4, ..Default::default() }).collect();
-        vec![msg(P::ProtoOaSymbolByIdRes, &ProtoOaSymbolByIdRes { ctid_trader_account_id: a, symbol: syms, ..Default::default() }, id)]
+        let syms = req
+            .symbol_id
+            .iter()
+            .map(|&i| ProtoOaSymbol {
+                symbol_id: i,
+                digits: 5,
+                pip_position: 4,
+                ..Default::default()
+            })
+            .collect();
+        vec![msg(
+            P::ProtoOaSymbolByIdRes,
+            &ProtoOaSymbolByIdRes {
+                ctid_trader_account_id: a,
+                symbol: syms,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaAssetListReq) {
-        vec![msg(P::ProtoOaAssetListRes, &ProtoOaAssetListRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaAssetListRes,
+            &ProtoOaAssetListRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaAssetClassListReq) {
-        vec![msg(P::ProtoOaAssetClassListRes, &ProtoOaAssetClassListRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaAssetClassListRes,
+            &ProtoOaAssetClassListRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSymbolCategoryReq) {
-        vec![msg(P::ProtoOaSymbolCategoryRes, &ProtoOaSymbolCategoryListRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaSymbolCategoryRes,
+            &ProtoOaSymbolCategoryListRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSubscribeSpotsReq) {
         let req = ProtoOaSubscribeSpotsReq::decode(body()).unwrap();
         if req.symbol_id.iter().any(|s| cfg.refuse_spots.contains(s)) {
-            let e = ProtoOaErrorRes { error_code: "INVALID_REQUEST".into(), ctid_trader_account_id: Some(a), ..Default::default() };
+            let e = ProtoOaErrorRes {
+                error_code: "INVALID_REQUEST".into(),
+                ctid_trader_account_id: Some(a),
+                ..Default::default()
+            };
             return vec![msg(P::ProtoOaErrorRes, &e, id)];
         }
-        if req.symbol_id.iter().any(|s| cfg.already_subscribed.contains(s)) {
-            let e = ProtoOaErrorRes { error_code: "ALREADY_SUBSCRIBED".into(), ctid_trader_account_id: Some(a), ..Default::default() };
+        if req
+            .symbol_id
+            .iter()
+            .any(|s| cfg.already_subscribed.contains(s))
+        {
+            let e = ProtoOaErrorRes {
+                error_code: "ALREADY_SUBSCRIBED".into(),
+                ctid_trader_account_id: Some(a),
+                ..Default::default()
+            };
             return vec![msg(P::ProtoOaErrorRes, &e, id)];
         }
-        let mut out = vec![msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id)];
+        let mut out = vec![msg(
+            P::ProtoOaSubscribeSpotsRes,
+            &ProtoOaSubscribeSpotsRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )];
         for &s in &req.symbol_id {
-            let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: s, bid: Some(110_000), ask: Some(110_020), timestamp: req.subscribe_to_spot_timestamp.filter(|&b| b).map(|_| 1_700_000_000_000), ..Default::default() };
+            let e = ProtoOaSpotEvent {
+                ctid_trader_account_id: a,
+                symbol_id: s,
+                bid: Some(110_000),
+                ask: Some(110_020),
+                timestamp: req
+                    .subscribe_to_spot_timestamp
+                    .filter(|&b| b)
+                    .map(|_| 1_700_000_000_000),
+                ..Default::default()
+            };
             out.push(msg(P::ProtoOaSpotEvent, &e, &None));
         }
         out
     } else if is(P::ProtoOaUnsubscribeSpotsReq) {
-        vec![msg(P::ProtoOaUnsubscribeSpotsRes, &ProtoOaUnsubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaUnsubscribeSpotsRes,
+            &ProtoOaUnsubscribeSpotsRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaReconcileReq) {
-        vec![msg(P::ProtoOaReconcileRes, &ProtoOaReconcileRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaDealListReq) {
-        vec![msg(P::ProtoOaDealListRes, &ProtoOaDealListRes { ctid_trader_account_id: a, has_more: false, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaDealListRes,
+            &ProtoOaDealListRes {
+                ctid_trader_account_id: a,
+                has_more: false,
+                ..Default::default()
+            },
+            id,
+        )]
     } else {
         vec![]
     }
 }
 
-async fn handle(idx: usize, ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, log: Arc<Mutex<Vec<(usize, ProtoMessage)>>>, cfg: Arc<Mutex<Script>>, mut kick: watch::Receiver<u64>, mut push: broadcast::Receiver<ProtoMessage>) {
+async fn handle(
+    idx: usize,
+    ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    log: Arc<Mutex<Vec<(usize, ProtoMessage)>>>,
+    cfg: Arc<Mutex<Script>>,
+    mut kick: watch::Receiver<u64>,
+    mut push: broadcast::Receiver<ProtoMessage>,
+) {
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ProtoMessage>();
     loop {
@@ -256,19 +431,37 @@ pub async fn spawn(cfg: Script) -> Server {
     tokio::spawn(async move {
         let mut idx = 0;
         while let Ok((tcp, _)) = listener.accept().await {
-            let Ok(ws) = accept_async(tcp).await else { continue };
+            let Ok(ws) = accept_async(tcp).await else {
+                continue;
+            };
             // A fresh receiver marks the current value as seen: only later kicks end this connection.
             let mut rx = kick_rx.clone();
             rx.borrow_and_update();
-            tokio::spawn(handle(idx, ws, l.clone(), s.clone(), rx, push_tx.subscribe()));
+            tokio::spawn(handle(
+                idx,
+                ws,
+                l.clone(),
+                s.clone(),
+                rx,
+                push_tx.subscribe(),
+            ));
             idx += 1;
         }
     });
-    Server { url, log, script, kick, push }
+    Server {
+        url,
+        log,
+        script,
+        kick,
+        push,
+    }
 }
 
 pub fn scratch() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("ctrader-session-test-").tempdir_in("/var/tmp").unwrap()
+    tempfile::Builder::new()
+        .prefix("ctrader-session-test-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
 }
 
 pub fn write_config(dir: &tempfile::TempDir, env: &str, mode: u32) -> std::path::PathBuf {

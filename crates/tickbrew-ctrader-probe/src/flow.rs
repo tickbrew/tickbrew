@@ -48,7 +48,9 @@ pub struct Summary {
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Only the demo endpoint and loopback test servers are allowed; plaintext is loopback-only.
@@ -59,14 +61,26 @@ pub fn validate_url(url: &str) -> Result<(), ProbeError> {
 
 macro_rules! call {
     ($c:expr, $name:literal, $ptype:ident, $req:expr, $rtype:ident, $res:ty) => {
-        match $c.request($name, ProtoOaPayloadType::$ptype as u32, ProtoOaPayloadType::$rtype as u32, &$req).await? {
+        match $c
+            .request(
+                $name,
+                ProtoOaPayloadType::$ptype as u32,
+                ProtoOaPayloadType::$rtype as u32,
+                &$req,
+            )
+            .await?
+        {
             Some(m) => Some(payload::<$res>(&m)?),
             None => None,
         }
     };
 }
 
-pub async fn run(opts: &Options, creds: &Credentials, out: &mut dyn Write) -> Result<Summary, ProbeError> {
+pub async fn run(
+    opts: &Options,
+    creds: &Credentials,
+    out: &mut dyn Write,
+) -> Result<Summary, ProbeError> {
     validate_url(&opts.url)?;
     let mut c = Conn::connect(&opts.url, out, opts.timeout, opts.heartbeat).await?;
     let r = session(&mut c, opts, creds).await;
@@ -80,13 +94,32 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
         client_secret: creds.client_secret.expose().into(),
         ..Default::default()
     };
-    if call!(c, "ApplicationAuth", ProtoOaApplicationAuthReq, auth, ProtoOaApplicationAuthRes, ProtoOaApplicationAuthRes).is_none() {
+    if call!(
+        c,
+        "ApplicationAuth",
+        ProtoOaApplicationAuthReq,
+        auth,
+        ProtoOaApplicationAuthRes,
+        ProtoOaApplicationAuthRes
+    )
+    .is_none()
+    {
         return Ok(());
     }
     c.emit(json!({"event":"application_authenticated"}))?;
 
-    let list = ProtoOaGetAccountListByAccessTokenReq { access_token: creds.access_token.expose().into(), ..Default::default() };
-    let Some(list) = call!(c, "AccountList", ProtoOaGetAccountsByAccessTokenReq, list, ProtoOaGetAccountsByAccessTokenRes, ProtoOaGetAccountListByAccessTokenRes) else {
+    let list = ProtoOaGetAccountListByAccessTokenReq {
+        access_token: creds.access_token.expose().into(),
+        ..Default::default()
+    };
+    let Some(list) = call!(
+        c,
+        "AccountList",
+        ProtoOaGetAccountsByAccessTokenReq,
+        list,
+        ProtoOaGetAccountsByAccessTokenRes,
+        ProtoOaGetAccountListByAccessTokenRes
+    ) else {
         return Ok(());
     };
     let mut demo = Vec::new();
@@ -94,28 +127,62 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
         // An absent isLive counts as live (S2).
         let live = a.is_live != Some(false);
         let ev = if live { "account_refused" } else { "account" };
-        c.emit(json!({"event":ev,"ctidTraderAccountId":a.ctid_trader_account_id,"isLive":a.is_live,
+        c.emit(
+            json!({"event":ev,"ctidTraderAccountId":a.ctid_trader_account_id,"isLive":a.is_live,
             "broker":a.broker_title_short,"traderLogin":a.trader_login,
-            "reason": live.then_some("live accounts are never used")}))?;
+            "reason": live.then_some("live accounts are never used")}),
+        )?;
         if !live {
             demo.push(a);
         }
     }
-    let Some(id) = opts.account else { return Ok(()) };
-    let Some(acct) = demo.iter().find(|a| i64::try_from(a.ctid_trader_account_id) == Ok(id)) else {
-        return Err(ProbeError::Refused(format!("account {id} is live or not in the token's account list")));
+    let Some(id) = opts.account else {
+        return Ok(());
+    };
+    let Some(acct) = demo
+        .iter()
+        .find(|a| i64::try_from(a.ctid_trader_account_id) == Ok(id))
+    else {
+        return Err(ProbeError::Refused(format!(
+            "account {id} is live or not in the token's account list"
+        )));
     };
     if opts.trade && acct.is_live != Some(false) {
-        return Err(ProbeError::Refused("--trade needs an account the server reports as demo (isLive = false)".into()));
+        return Err(ProbeError::Refused(
+            "--trade needs an account the server reports as demo (isLive = false)".into(),
+        ));
     }
 
-    let req = ProtoOaAccountAuthReq { ctid_trader_account_id: id, access_token: creds.access_token.expose().into(), ..Default::default() };
-    if call!(c, "AccountAuth", ProtoOaAccountAuthReq, req, ProtoOaAccountAuthRes, ProtoOaAccountAuthRes).is_none() {
+    let req = ProtoOaAccountAuthReq {
+        ctid_trader_account_id: id,
+        access_token: creds.access_token.expose().into(),
+        ..Default::default()
+    };
+    if call!(
+        c,
+        "AccountAuth",
+        ProtoOaAccountAuthReq,
+        req,
+        ProtoOaAccountAuthRes,
+        ProtoOaAccountAuthRes
+    )
+    .is_none()
+    {
         return Ok(());
     }
     c.emit(json!({"event":"account_authenticated","ctidTraderAccountId":id}))?;
 
-    let Some(t) = call!(c, "Trader", ProtoOaTraderReq, ProtoOaTraderReq { ctid_trader_account_id: id, ..Default::default() }, ProtoOaTraderRes, ProtoOaTraderRes) else {
+    let Some(t) = call!(
+        c,
+        "Trader",
+        ProtoOaTraderReq,
+        ProtoOaTraderReq {
+            ctid_trader_account_id: id,
+            ..Default::default()
+        },
+        ProtoOaTraderRes,
+        ProtoOaTraderRes
+    ) else {
         return Ok(());
     };
     let t = t.trader;
@@ -128,7 +195,9 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     c.emit(json!({"event":"trader","accountType":kind,"depositAssetId":t.deposit_asset_id,"moneyDigits":md,
         "balance":convert::money_from_scaled(t.balance, md).map(|d| d.to_string())}))?;
 
-    let Some(sym) = load_symbol(c, id, &opts.symbol).await? else { return Ok(()) };
+    let Some(sym) = load_symbol(c, id, &opts.symbol).await? else {
+        return Ok(());
+    };
     let digits = valid_digits(sym.digits)?;
     c.digits.insert(sym.symbol_id, digits);
     c.symbol_id = Some(sym.symbol_id);
@@ -137,8 +206,22 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
         "lotSize":cents(sym.lot_size),"minVolume":cents(sym.min_volume),"stepVolume":cents(sym.step_volume),
         "maxVolume":cents(sym.max_volume)}))?;
 
-    let sub = ProtoOaSubscribeSpotsReq { ctid_trader_account_id: id, symbol_id: vec![sym.symbol_id], subscribe_to_spot_timestamp: Some(true), ..Default::default() };
-    if call!(c, "SubscribeSpots", ProtoOaSubscribeSpotsReq, sub, ProtoOaSubscribeSpotsRes, ProtoOaSubscribeSpotsRes).is_none() {
+    let sub = ProtoOaSubscribeSpotsReq {
+        ctid_trader_account_id: id,
+        symbol_id: vec![sym.symbol_id],
+        subscribe_to_spot_timestamp: Some(true),
+        ..Default::default()
+    };
+    if call!(
+        c,
+        "SubscribeSpots",
+        ProtoOaSubscribeSpotsReq,
+        sub,
+        ProtoOaSubscribeSpotsRes,
+        ProtoOaSubscribeSpotsRes
+    )
+    .is_none()
+    {
         return Ok(());
     }
     c.watch(opts.spot_window).await?;
@@ -151,15 +234,52 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     Ok(())
 }
 
-async fn load_symbol(c: &mut Conn<'_>, id: i64, name: &str) -> Result<Option<ProtoOaSymbol>, ProbeError> {
-    let Some(l) = call!(c, "SymbolsList", ProtoOaSymbolsListReq, ProtoOaSymbolsListReq { ctid_trader_account_id: id, ..Default::default() }, ProtoOaSymbolsListRes, ProtoOaSymbolsListRes) else {
+async fn load_symbol(
+    c: &mut Conn<'_>,
+    id: i64,
+    name: &str,
+) -> Result<Option<ProtoOaSymbol>, ProbeError> {
+    let Some(l) = call!(
+        c,
+        "SymbolsList",
+        ProtoOaSymbolsListReq,
+        ProtoOaSymbolsListReq {
+            ctid_trader_account_id: id,
+            ..Default::default()
+        },
+        ProtoOaSymbolsListRes,
+        ProtoOaSymbolsListRes
+    ) else {
         return Ok(None);
     };
-    let light = l.symbol.iter().find(|s| s.symbol_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)));
-    let Some(light) = light else { return Err(ProbeError::Refused(format!("symbol {name} not found"))) };
-    let req = ProtoOaSymbolByIdReq { ctid_trader_account_id: id, symbol_id: vec![light.symbol_id], ..Default::default() };
-    let Some(r) = call!(c, "SymbolById", ProtoOaSymbolByIdReq, req, ProtoOaSymbolByIdRes, ProtoOaSymbolByIdRes) else { return Ok(None) };
-    r.symbol.into_iter().next().map(Some).ok_or_else(|| Protocol("empty symbol response".into()))
+    let light = l.symbol.iter().find(|s| {
+        s.symbol_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    });
+    let Some(light) = light else {
+        return Err(ProbeError::Refused(format!("symbol {name} not found")));
+    };
+    let req = ProtoOaSymbolByIdReq {
+        ctid_trader_account_id: id,
+        symbol_id: vec![light.symbol_id],
+        ..Default::default()
+    };
+    let Some(r) = call!(
+        c,
+        "SymbolById",
+        ProtoOaSymbolByIdReq,
+        req,
+        ProtoOaSymbolByIdRes,
+        ProtoOaSymbolByIdRes
+    ) else {
+        return Ok(None);
+    };
+    r.symbol
+        .into_iter()
+        .next()
+        .map(Some)
+        .ok_or_else(|| Protocol("empty symbol response".into()))
 }
 
 /// `digits` must fit `Decimal`'s scale.
@@ -172,15 +292,30 @@ fn valid_digits(d: i32) -> Result<u32, ProbeError> {
 
 /// Loads the digits of the symbols not known yet with one `ProtoOaSymbolByIdReq`; unknown
 /// symbols keep no digits, so their prices print as null.
-async fn learn_digits(c: &mut Conn<'_>, id: i64, ids: impl Iterator<Item = i64>) -> Result<(), ProbeError> {
+async fn learn_digits(
+    c: &mut Conn<'_>,
+    id: i64,
+    ids: impl Iterator<Item = i64>,
+) -> Result<(), ProbeError> {
     let mut want: Vec<i64> = ids.filter(|i| !c.digits.contains_key(i)).collect();
     want.sort_unstable();
     want.dedup();
     if want.is_empty() {
         return Ok(());
     }
-    let req = ProtoOaSymbolByIdReq { ctid_trader_account_id: id, symbol_id: want, ..Default::default() };
-    if let Some(r) = call!(c, "SymbolById", ProtoOaSymbolByIdReq, req, ProtoOaSymbolByIdRes, ProtoOaSymbolByIdRes) {
+    let req = ProtoOaSymbolByIdReq {
+        ctid_trader_account_id: id,
+        symbol_id: want,
+        ..Default::default()
+    };
+    if let Some(r) = call!(
+        c,
+        "SymbolById",
+        ProtoOaSymbolByIdReq,
+        req,
+        ProtoOaSymbolByIdRes,
+        ProtoOaSymbolByIdRes
+    ) {
         for s in r.symbol {
             if let Ok(d) = valid_digits(s.digits) {
                 c.digits.insert(s.symbol_id, d);
@@ -191,7 +326,17 @@ async fn learn_digits(c: &mut Conn<'_>, id: i64, ids: impl Iterator<Item = i64>)
 }
 
 async fn reconcile(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
-    let Some(r) = call!(c, "Reconcile", ProtoOaReconcileReq, ProtoOaReconcileReq { ctid_trader_account_id: id, ..Default::default() }, ProtoOaReconcileRes, ProtoOaReconcileRes) else {
+    let Some(r) = call!(
+        c,
+        "Reconcile",
+        ProtoOaReconcileReq,
+        ProtoOaReconcileReq {
+            ctid_trader_account_id: id,
+            ..Default::default()
+        },
+        ProtoOaReconcileRes,
+        ProtoOaReconcileRes
+    ) else {
         return Ok(());
     };
     learn_digits(c, id, r.order.iter().map(|o| o.trade_data.symbol_id)).await?;
@@ -206,8 +351,23 @@ async fn reconcile(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
 
 async fn deals(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
     let now = now_ms();
-    let req = ProtoOaDealListReq { ctid_trader_account_id: id, from_timestamp: Some(now - 7 * 86_400_000), to_timestamp: Some(now), max_rows: Some(1000), ..Default::default() };
-    let Some(r) = call!(c, "DealList", ProtoOaDealListReq, req, ProtoOaDealListRes, ProtoOaDealListRes) else { return Ok(()) };
+    let req = ProtoOaDealListReq {
+        ctid_trader_account_id: id,
+        from_timestamp: Some(now - 7 * 86_400_000),
+        to_timestamp: Some(now),
+        max_rows: Some(1000),
+        ..Default::default()
+    };
+    let Some(r) = call!(
+        c,
+        "DealList",
+        ProtoOaDealListReq,
+        req,
+        ProtoOaDealListRes,
+        ProtoOaDealListRes
+    ) else {
+        return Ok(());
+    };
     learn_digits(c, id, r.deal.iter().map(|x| x.symbol_id)).await?;
     for x in &r.deal {
         let d = c.digits.get(&x.symbol_id).copied();
@@ -217,9 +377,24 @@ async fn deals(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
             "ts_ns":convert::ms_to_ns(x.execution_timestamp)}))?;
     }
     for x in r.deal.iter().take(20) {
-        let req = ProtoOaDealOffsetListReq { ctid_trader_account_id: id, deal_id: x.deal_id, ..Default::default() };
-        let Some(o) = call!(c, "DealOffsetList", ProtoOaDealOffsetListReq, req, ProtoOaDealOffsetListRes, ProtoOaDealOffsetListRes) else { continue };
-        let f = |v: &[ProtoOaDealOffset]| v.iter().map(|o| json!({"dealId":o.deal_id,"volume":convert::volume_from_cents(o.volume).to_string()})).collect::<Vec<_>>();
+        let req = ProtoOaDealOffsetListReq {
+            ctid_trader_account_id: id,
+            deal_id: x.deal_id,
+            ..Default::default()
+        };
+        let Some(o) = call!(
+            c,
+            "DealOffsetList",
+            ProtoOaDealOffsetListReq,
+            req,
+            ProtoOaDealOffsetListRes,
+            ProtoOaDealOffsetListRes
+        ) else {
+            continue;
+        };
+        let f = |v: &[ProtoOaDealOffset]| {
+            v.iter().map(|o| json!({"dealId":o.deal_id,"volume":convert::volume_from_cents(o.volume).to_string()})).collect::<Vec<_>>()
+        };
         c.emit(json!({"event":"deal_offsets","dealId":x.deal_id,"offsetBy":f(&o.offset_by),"offsetting":f(&o.offsetting)}))?;
     }
     Ok(())
@@ -231,18 +406,28 @@ async fn deals(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
 async fn trade(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Result<(), ProbeError> {
     let refuse = |m: &str| ProbeError::Refused(m.into());
     let d = valid_digits(sym.digits)?;
-    let bid = c.bid.ok_or_else(|| refuse("no bid received; cannot price the order"))?;
-    let volume = sym.min_volume.filter(|&v| v > 0).ok_or_else(|| refuse("symbol has no positive minimum volume"))?;
+    let bid = c
+        .bid
+        .ok_or_else(|| refuse("no bid received; cannot price the order"))?;
+    let volume = sym
+        .min_volume
+        .filter(|&v| v > 0)
+        .ok_or_else(|| refuse("symbol has no positive minimum volume"))?;
     if bid <= Decimal::ZERO {
         return Err(refuse("bid is not positive; cannot price the order"));
     }
-    let price = bid.checked_mul(Decimal::new(9, 1)).ok_or_else(|| refuse("price overflow"))?.round_dp_with_strategy(d, RoundingStrategy::ToZero);
+    let price = bid
+        .checked_mul(Decimal::new(9, 1))
+        .ok_or_else(|| refuse("price overflow"))?
+        .round_dp_with_strategy(d, RoundingStrategy::ToZero);
     let tick = Decimal::new(1, d);
     let amended = price - tick;
     if amended <= Decimal::ZERO {
         return Err(refuse("the amended price would not be positive"));
     }
-    let f = |p: Decimal| convert::price_to_f64(p, d).ok_or_else(|| Protocol("price not representable".into()));
+    let f = |p: Decimal| {
+        convert::price_to_f64(p, d).ok_or_else(|| Protocol("price not representable".into()))
+    };
     let cid = format!("tbprobe-{}", now_ms());
     let new = ProtoOaNewOrderReq {
         ctid_trader_account_id: id,
@@ -255,18 +440,64 @@ async fn trade(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Result<(), Pro
         ..Default::default()
     };
     let ptype = ProtoOaPayloadType::ProtoOaNewOrderReq as u32;
-    let own = Own { client_order_id: Some(&cid), order_id: None };
-    let Exec::Got(ev) = c.order("NewOrder", ptype, &new, ProtoOaExecutionType::OrderAccepted, own).await? else { return Ok(()) };
-    let order_id = ev.order.map(|o| o.order_id).ok_or_else(|| Protocol("accepted event without an order".into()))?;
-    let own = Own { client_order_id: None, order_id: Some(order_id) };
+    let own = Own {
+        client_order_id: Some(&cid),
+        order_id: None,
+    };
+    let Exec::Got(ev) = c
+        .order(
+            "NewOrder",
+            ptype,
+            &new,
+            ProtoOaExecutionType::OrderAccepted,
+            own,
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let order_id = ev
+        .order
+        .map(|o| o.order_id)
+        .ok_or_else(|| Protocol("accepted event without an order".into()))?;
+    let own = Own {
+        client_order_id: None,
+        order_id: Some(order_id),
+    };
 
-    let amend = ProtoOaAmendOrderReq { ctid_trader_account_id: id, order_id, limit_price: Some(f(amended)?), ..Default::default() };
+    let amend = ProtoOaAmendOrderReq {
+        ctid_trader_account_id: id,
+        order_id,
+        limit_price: Some(f(amended)?),
+        ..Default::default()
+    };
     let ptype = ProtoOaPayloadType::ProtoOaAmendOrderReq as u32;
-    if matches!(c.order("AmendOrder", ptype, &amend, ProtoOaExecutionType::OrderReplaced, own).await?, Exec::Unknown) {
+    if matches!(
+        c.order(
+            "AmendOrder",
+            ptype,
+            &amend,
+            ProtoOaExecutionType::OrderReplaced,
+            own
+        )
+        .await?,
+        Exec::Unknown
+    ) {
         return Ok(());
     }
-    let cancel = ProtoOaCancelOrderReq { ctid_trader_account_id: id, order_id, ..Default::default() };
+    let cancel = ProtoOaCancelOrderReq {
+        ctid_trader_account_id: id,
+        order_id,
+        ..Default::default()
+    };
     let ptype = ProtoOaPayloadType::ProtoOaCancelOrderReq as u32;
-    c.order("CancelOrder", ptype, &cancel, ProtoOaExecutionType::OrderCancelled, own).await?;
+    c.order(
+        "CancelOrder",
+        ptype,
+        &cancel,
+        ProtoOaExecutionType::OrderCancelled,
+        own,
+    )
+    .await?;
     Ok(())
 }

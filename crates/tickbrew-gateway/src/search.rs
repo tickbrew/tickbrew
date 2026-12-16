@@ -108,7 +108,10 @@ impl Search {
                 .access
                 .rights_of(&caller.user, &account.access_path)
                 .contains(&Right::Read)
-                || query.adapter.as_ref().is_some_and(|a| *a != account.adapter)
+                || query
+                    .adapter
+                    .as_ref()
+                    .is_some_and(|a| *a != account.adapter)
                 || query
                     .environment
                     .as_ref()
@@ -136,11 +139,7 @@ impl Search {
                 continue;
             }
             for i in &account.instruments {
-                if query
-                    .instrument_kind
-                    .as_ref()
-                    .is_some_and(|k| *k != i.kind)
-                {
+                if query.instrument_kind.as_ref().is_some_and(|k| *k != i.kind) {
                     continue;
                 }
                 let title = match &i.description {

@@ -926,7 +926,9 @@ mod tests {
         let err = ok.validate("alice", &dev.accounts, &[]).unwrap_err();
         assert!(err.contains("SIM-009") && err.contains("alice"), "{err}");
         // An id in neither list stays an error with the same message, even when a ctrader entry exists.
-        let err = ok.validate("alice", &dev.accounts, &[ctrader_entry()]).unwrap_err();
+        let err = ok
+            .validate("alice", &dev.accounts, &[ctrader_entry()])
+            .unwrap_err();
         assert_eq!(
             err,
             "user alice: settings.accounts names SIM-009, which is not a configured account"
@@ -938,7 +940,8 @@ mod tests {
         // F5: the id of a configured ctrader entry is accepted.
         let ct: UserSettings =
             serde_json::from_str(r#"{"accounts":{"CT-1":{"stop_in_market":"market"}}}"#).unwrap();
-        ct.validate("alice", &dev.accounts, &[ctrader_entry()]).unwrap();
+        ct.validate("alice", &dev.accounts, &[ctrader_entry()])
+            .unwrap();
         assert!(ct.validate("alice", &dev.accounts, &[]).is_err());
     }
     fn ctrader_entry() -> CtraderConfig {

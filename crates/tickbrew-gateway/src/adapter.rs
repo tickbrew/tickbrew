@@ -508,7 +508,10 @@ impl Module for Adapter {
 
     async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError> {
         // Authorization already ran; `conflate_ms` belongs to a watch, whatever its value.
-        if query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "conflate_ms") {
+        if query
+            .split('&')
+            .any(|pair| pair.split_once('=').map_or(pair, |(k, _)| k) == "conflate_ms")
+        {
             return Err(ApiError::invalid("conflate_ms applies to watch only"));
         }
         let (name, below) = match Self::split(sub)? {

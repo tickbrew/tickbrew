@@ -40,7 +40,9 @@ fn tcp_round_trip_heartbeat_and_auth() {
 
 #[test]
 fn tcp_envelope_carries_inner_message() {
-    let msg = decode_tcp(&mut encode_tcp(&auth()).unwrap()).unwrap().unwrap();
+    let msg = decode_tcp(&mut encode_tcp(&auth()).unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(msg.client_msg_id.as_deref(), Some("m1"));
     let inner = ProtoOaApplicationAuthReq::decode(msg.payload.unwrap().as_slice()).unwrap();
     assert_eq!(inner.client_id, "test");
@@ -107,8 +109,18 @@ fn empty_ws_message_is_rejected() {
 
 #[test]
 fn payload_type_zero_is_rejected_in_both_framings() {
-    let msg = ProtoMessage { payload_type: 0, payload: None, client_msg_id: None };
+    let msg = ProtoMessage {
+        payload_type: 0,
+        payload: None,
+        client_msg_id: None,
+    };
     let mut buf = encode_tcp(&msg).unwrap();
-    assert!(matches!(decode_tcp(&mut buf), Err(FrameError::ZeroPayloadType)));
-    assert!(matches!(decode_ws(&encode_ws(&msg)), Err(FrameError::ZeroPayloadType)));
+    assert!(matches!(
+        decode_tcp(&mut buf),
+        Err(FrameError::ZeroPayloadType)
+    ));
+    assert!(matches!(
+        decode_ws(&encode_ws(&msg)),
+        Err(FrameError::ZeroPayloadType)
+    ));
 }

@@ -126,7 +126,10 @@ impl Directory {
             return;
         };
         let parts = [&info.adapter, &info.broker, &info.environment, &info.number];
-        if let Some(part) = parts.iter().find(|p| p.is_empty() || **p == "." || **p == "..") {
+        if let Some(part) = parts
+            .iter()
+            .find(|p| p.is_empty() || **p == "." || **p == "..")
+        {
             eprintln!(
                 "tickbrew: WARN: ignoring the announcement of account {:?}: a name part is {part:?}, which can never name an object",
                 info.account
@@ -170,7 +173,11 @@ impl Directory {
             );
             return;
         }
-        match inner.accounts.iter_mut().find(|a| a.wire_id == info.account) {
+        match inner
+            .accounts
+            .iter_mut()
+            .find(|a| a.wire_id == info.account)
+        {
             Some(old) => {
                 if old.access_path != account.access_path {
                     // The owner and the grants follow the account; the watches under the old name are closed.
@@ -203,12 +210,18 @@ impl Directory {
         self.read()
             .accounts
             .iter()
-            .find(|a| parts.len() == 4 && a.parts().iter().zip(parts).all(|(a, b)| *a == b.as_str()))
+            .find(|a| {
+                parts.len() == 4 && a.parts().iter().zip(parts).all(|(a, b)| *a == b.as_str())
+            })
             .cloned()
     }
 
     pub fn by_wire(&self, id: &str) -> Option<DirAccount> {
-        self.read().accounts.iter().find(|a| a.wire_id == id).cloned()
+        self.read()
+            .accounts
+            .iter()
+            .find(|a| a.wire_id == id)
+            .cloned()
     }
 
     /// Stores and publishes the balance NautilusTrader reported for the account `wire_id`.
@@ -222,7 +235,8 @@ impl Directory {
         else {
             return;
         };
-        let value = json!({"path": key, "currency": currency, "balance": balance, "ts_event": ts_event});
+        let value =
+            json!({"path": key, "currency": currency, "balance": balance, "ts_event": ts_event});
         inner.balances.insert(key.clone(), value.clone());
         let mut message = value;
         message["type"] = json!("balance");
@@ -293,25 +307,45 @@ mod tests {
     #[test]
     fn an_account_exists_once_announced_under_the_delivered_name_and_has_its_owner() {
         let (dir, access) = directory();
-        assert!(dir.accounts().is_empty(), "no placeholder before the announcement");
+        assert!(
+            dir.accounts().is_empty(),
+            "no placeholder before the announcement"
+        );
         dir.announce(
             &info("CT-1", "cTrader", "Fusion Markets", "10161651"),
-            &[instrument("EURUSD", &["CT-1"]), instrument("GBPUSD", &["OTHER"])],
+            &[
+                instrument("EURUSD", &["CT-1"]),
+                instrument("GBPUSD", &["OTHER"]),
+            ],
         );
         let account = dir.by_wire("CT-1").unwrap();
-        assert_eq!(account.key, "adapter:/cTrader/Fusion%20Markets/demo/10161651");
+        assert_eq!(
+            account.key,
+            "adapter:/cTrader/Fusion%20Markets/demo/10161651"
+        );
         assert_eq!(
             account.access_path,
             "/adapter/cTrader/Fusion%20Markets/demo/10161651"
         );
-        assert_eq!(account.instruments.len(), 1, "only the instruments that name the account");
         assert_eq!(
-            access.owner_of("/adapter/cTrader/Fusion%20Markets/demo/10161651/orders").as_deref(),
+            account.instruments.len(),
+            1,
+            "only the instruments that name the account"
+        );
+        assert_eq!(
+            access
+                .owner_of("/adapter/cTrader/Fusion%20Markets/demo/10161651/orders")
+                .as_deref(),
             Some("alice")
         );
         assert!(
-            dir.by_name(&["cTrader".into(), "Fusion Markets".into(), "demo".into(), "10161651".into()])
-                .is_some()
+            dir.by_name(&[
+                "cTrader".into(),
+                "Fusion Markets".into(),
+                "demo".into(),
+                "10161651".into()
+            ])
+            .is_some()
         );
         assert!(dir.by_name(&["cTrader".into()]).is_none());
         let entry = account.instrument_entry(&account.instruments[0]);
@@ -334,7 +368,9 @@ mod tests {
         assert_eq!(dir.accounts().len(), 1);
         assert_eq!(access.owner_of("/adapter/cTrader/B/demo/1"), None);
         assert_eq!(
-            access.owner_of("/adapter/cTrader/Fusion%20Markets/demo/2").as_deref(),
+            access
+                .owner_of("/adapter/cTrader/Fusion%20Markets/demo/2")
+                .as_deref(),
             Some("alice")
         );
     }

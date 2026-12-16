@@ -23,9 +23,9 @@ pub mod users;
 use std::sync::Arc;
 
 use access::AccessControl;
-use directory::Directory;
 use anyhow::Context;
 use config::Config;
+use directory::Directory;
 use module::{Hub, Module};
 use orders::OrderBook;
 use positions::PositionBook;

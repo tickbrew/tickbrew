@@ -61,14 +61,22 @@ pub struct Server {
 
 impl Server {
     pub fn types(&self) -> Vec<u32> {
-        self.log.lock().unwrap().iter().map(|m| m.payload_type).collect()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m.payload_type)
+            .collect()
     }
     pub fn count(&self, t: P) -> usize {
         self.types().iter().filter(|&&x| x == t as u32).count()
     }
     pub fn requests<M: Message + Default>(&self, t: P) -> Vec<M> {
         let log = self.log.lock().unwrap();
-        log.iter().filter(|m| m.payload_type == t as u32).map(|m| M::decode(m.payload.as_deref().unwrap()).unwrap()).collect()
+        log.iter()
+            .filter(|m| m.payload_type == t as u32)
+            .map(|m| M::decode(m.payload.as_deref().unwrap()).unwrap())
+            .collect()
     }
 }
 
@@ -77,17 +85,35 @@ fn msg<M: Message>(t: P, m: &M, id: &Option<String>) -> ProtoMessage {
 }
 
 fn exec(kind: ProtoOaExecutionType, order_id: i64, cid: Option<String>) -> ProtoMessage {
-    let o = ProtoOaOrder { order_id, client_order_id: cid, ..Default::default() };
-    let e = ProtoOaExecutionEvent { ctid_trader_account_id: 1, execution_type: kind as i32, order: Some(o), ..Default::default() };
+    let o = ProtoOaOrder {
+        order_id,
+        client_order_id: cid,
+        ..Default::default()
+    };
+    let e = ProtoOaExecutionEvent {
+        ctid_trader_account_id: 1,
+        execution_type: kind as i32,
+        order: Some(o),
+        ..Default::default()
+    };
     wrap(P::ProtoOaExecutionEvent as u32, &e, None)
 }
 
 /// Events for an order request: optional unrelated noise first, then the real one.
-fn order_events(cfg: &Mock, kind: ProtoOaExecutionType, order_id: i64, cid: Option<String>) -> Vec<ProtoMessage> {
+fn order_events(
+    cfg: &Mock,
+    kind: ProtoOaExecutionType,
+    order_id: i64,
+    cid: Option<String>,
+) -> Vec<ProtoMessage> {
     let mut v = Vec::new();
     if cfg.noise {
         v.push(exec(kind, 99, Some("other".into())));
-        v.push(exec(ProtoOaExecutionType::OrderExpired, 98, Some("other2".into())));
+        v.push(exec(
+            ProtoOaExecutionType::OrderExpired,
+            98,
+            Some("other2".into()),
+        ));
     }
     v.push(exec(kind, order_id, cid));
     v
@@ -98,61 +124,218 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
     let a = 1;
     let t = m.payload_type;
     if cfg.invalidate_on == Some(t) {
-        let e = ProtoOaAccountsTokenInvalidatedEvent { ctid_trader_account_ids: vec![1], reason: Some("revoked".into()), ..Default::default() };
+        let e = ProtoOaAccountsTokenInvalidatedEvent {
+            ctid_trader_account_ids: vec![1],
+            reason: Some("revoked".into()),
+            ..Default::default()
+        };
         return vec![msg(P::ProtoOaAccountsTokenInvalidatedEvent, &e, &None)];
     }
     if let Some((_, code)) = cfg.proto_error.iter().find(|(pt, _)| *pt == t) {
-        let e = ProtoErrorRes { error_code: code.clone(), description: Some("scripted".into()), ..Default::default() };
+        let e = ProtoErrorRes {
+            error_code: code.clone(),
+            description: Some("scripted".into()),
+            ..Default::default()
+        };
         return vec![wrap(ProtoPayloadType::ErrorRes as u32, &e, id.clone())];
     }
     if cfg.wrong_reply == Some(t) {
-        return vec![msg(P::ProtoOaReconcileRes, &ProtoOaReconcileRes::default(), id)];
+        return vec![msg(
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes::default(),
+            id,
+        )];
     }
     let spot = |bid, ask| {
-        let e = ProtoOaSpotEvent { ctid_trader_account_id: a, symbol_id: 1, bid, ask, timestamp: Some(1_700_000_000_000), ..Default::default() };
+        let e = ProtoOaSpotEvent {
+            ctid_trader_account_id: a,
+            symbol_id: 1,
+            bid,
+            ask,
+            timestamp: Some(1_700_000_000_000),
+            ..Default::default()
+        };
         msg(P::ProtoOaSpotEvent, &e, &None)
     };
     let is = |p: P| t == p as u32;
     if is(P::ProtoOaApplicationAuthReq) {
-        vec![msg(P::ProtoOaApplicationAuthRes, &ProtoOaApplicationAuthRes::default(), id)]
+        vec![msg(
+            P::ProtoOaApplicationAuthRes,
+            &ProtoOaApplicationAuthRes::default(),
+            id,
+        )]
     } else if is(P::ProtoOaGetAccountsByAccessTokenReq) {
-        let list = cfg.accounts.iter().map(|&(i, live)| ProtoOaCtidTraderAccount { ctid_trader_account_id: i, is_live: live, broker_title_short: Some("Fusion".into()), ..Default::default() }).collect();
-        let r = ProtoOaGetAccountListByAccessTokenRes { access_token: "x".into(), ctid_trader_account: list, ..Default::default() };
+        let list = cfg
+            .accounts
+            .iter()
+            .map(|&(i, live)| ProtoOaCtidTraderAccount {
+                ctid_trader_account_id: i,
+                is_live: live,
+                broker_title_short: Some("Fusion".into()),
+                ..Default::default()
+            })
+            .collect();
+        let r = ProtoOaGetAccountListByAccessTokenRes {
+            access_token: "x".into(),
+            ctid_trader_account: list,
+            ..Default::default()
+        };
         vec![msg(P::ProtoOaGetAccountsByAccessTokenRes, &r, id)]
     } else if is(P::ProtoOaAccountAuthReq) {
-        vec![msg(P::ProtoOaAccountAuthRes, &ProtoOaAccountAuthRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaAccountAuthRes,
+            &ProtoOaAccountAuthRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaTraderReq) {
-        let tr = ProtoOaTrader { ctid_trader_account_id: a, balance: 10_053_099_944, deposit_asset_id: 3, money_digits: Some(8), account_type: Some(0), ..Default::default() };
-        vec![msg(P::ProtoOaTraderRes, &ProtoOaTraderRes { ctid_trader_account_id: a, trader: tr, ..Default::default() }, id)]
+        let tr = ProtoOaTrader {
+            ctid_trader_account_id: a,
+            balance: 10_053_099_944,
+            deposit_asset_id: 3,
+            money_digits: Some(8),
+            account_type: Some(0),
+            ..Default::default()
+        };
+        vec![msg(
+            P::ProtoOaTraderRes,
+            &ProtoOaTraderRes {
+                ctid_trader_account_id: a,
+                trader: tr,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSymbolsListReq) {
-        let s = ProtoOaLightSymbol { symbol_id: 1, symbol_name: Some("EURUSD".into()), ..Default::default() };
-        vec![msg(P::ProtoOaSymbolsListRes, &ProtoOaSymbolsListRes { ctid_trader_account_id: a, symbol: vec![s], ..Default::default() }, id)]
+        let s = ProtoOaLightSymbol {
+            symbol_id: 1,
+            symbol_name: Some("EURUSD".into()),
+            ..Default::default()
+        };
+        vec![msg(
+            P::ProtoOaSymbolsListRes,
+            &ProtoOaSymbolsListRes {
+                ctid_trader_account_id: a,
+                symbol: vec![s],
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSymbolByIdReq) {
         let req = ProtoOaSymbolByIdReq::decode(m.payload.as_deref().unwrap()).unwrap();
-        let syms = req.symbol_id.iter().map(|&i| ProtoOaSymbol { symbol_id: i, digits: if i == 2 { 3 } else { cfg.digits }, pip_position: 4, min_volume: Some(cfg.min_volume), step_volume: Some(100_000), max_volume: Some(10_000_000_000), lot_size: Some(10_000_000), ..Default::default() }).collect();
-        vec![msg(P::ProtoOaSymbolByIdRes, &ProtoOaSymbolByIdRes { ctid_trader_account_id: a, symbol: syms, ..Default::default() }, id)]
+        let syms = req
+            .symbol_id
+            .iter()
+            .map(|&i| ProtoOaSymbol {
+                symbol_id: i,
+                digits: if i == 2 { 3 } else { cfg.digits },
+                pip_position: 4,
+                min_volume: Some(cfg.min_volume),
+                step_volume: Some(100_000),
+                max_volume: Some(10_000_000_000),
+                lot_size: Some(10_000_000),
+                ..Default::default()
+            })
+            .collect();
+        vec![msg(
+            P::ProtoOaSymbolByIdRes,
+            &ProtoOaSymbolByIdRes {
+                ctid_trader_account_id: a,
+                symbol: syms,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaSubscribeSpotsReq) {
-        let ok = msg(P::ProtoOaSubscribeSpotsRes, &ProtoOaSubscribeSpotsRes { ctid_trader_account_id: a, ..Default::default() }, id);
+        let ok = msg(
+            P::ProtoOaSubscribeSpotsRes,
+            &ProtoOaSubscribeSpotsRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        );
         if cfg.split_spots {
-            vec![ok, spot(Some(cfg.bid), None), spot(None, Some(cfg.bid + 20))]
+            vec![
+                ok,
+                spot(Some(cfg.bid), None),
+                spot(None, Some(cfg.bid + 20)),
+            ]
         } else {
-            vec![ok, spot(Some(cfg.bid), Some(cfg.bid + 20)), spot(Some(cfg.bid + 10), Some(cfg.bid + 30))]
+            vec![
+                ok,
+                spot(Some(cfg.bid), Some(cfg.bid + 20)),
+                spot(Some(cfg.bid + 10), Some(cfg.bid + 30)),
+            ]
         }
     } else if is(P::ProtoOaReconcileReq) {
-        vec![msg(P::ProtoOaReconcileRes, &ProtoOaReconcileRes { ctid_trader_account_id: a, ..Default::default() }, id)]
+        vec![msg(
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes {
+                ctid_trader_account_id: a,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaDealListReq) {
-        let d = ProtoOaDeal { deal_id: 5, order_id: 6, position_id: 7, volume: 100_000, symbol_id: 1, execution_timestamp: 1_700_000_000_000, execution_price: Some(1.1), ..Default::default() };
-        let d2 = ProtoOaDeal { deal_id: 8, symbol_id: 2, execution_price: Some(1.5), ..d.clone() };
-        vec![msg(P::ProtoOaDealListRes, &ProtoOaDealListRes { ctid_trader_account_id: a, deal: vec![d, d2], has_more: false, ..Default::default() }, id)]
+        let d = ProtoOaDeal {
+            deal_id: 5,
+            order_id: 6,
+            position_id: 7,
+            volume: 100_000,
+            symbol_id: 1,
+            execution_timestamp: 1_700_000_000_000,
+            execution_price: Some(1.1),
+            ..Default::default()
+        };
+        let d2 = ProtoOaDeal {
+            deal_id: 8,
+            symbol_id: 2,
+            execution_price: Some(1.5),
+            ..d.clone()
+        };
+        vec![msg(
+            P::ProtoOaDealListRes,
+            &ProtoOaDealListRes {
+                ctid_trader_account_id: a,
+                deal: vec![d, d2],
+                has_more: false,
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaDealOffsetListReq) {
-        let o = ProtoOaDealOffset { deal_id: 9, volume: 100_000, ..Default::default() };
-        vec![msg(P::ProtoOaDealOffsetListRes, &ProtoOaDealOffsetListRes { ctid_trader_account_id: a, offset_by: vec![o], ..Default::default() }, id)]
+        let o = ProtoOaDealOffset {
+            deal_id: 9,
+            volume: 100_000,
+            ..Default::default()
+        };
+        vec![msg(
+            P::ProtoOaDealOffsetListRes,
+            &ProtoOaDealOffsetListRes {
+                ctid_trader_account_id: a,
+                offset_by: vec![o],
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaNewOrderReq) {
         let r = ProtoOaNewOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
-        order_events(cfg, ProtoOaExecutionType::OrderAccepted, 42, r.client_order_id)
+        order_events(
+            cfg,
+            ProtoOaExecutionType::OrderAccepted,
+            42,
+            r.client_order_id,
+        )
     } else if is(P::ProtoOaAmendOrderReq) {
         let r = ProtoOaAmendOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
-        let kind = if cfg.reject_amend { ProtoOaExecutionType::OrderRejected } else { ProtoOaExecutionType::OrderReplaced };
+        let kind = if cfg.reject_amend {
+            ProtoOaExecutionType::OrderRejected
+        } else {
+            ProtoOaExecutionType::OrderReplaced
+        };
         order_events(cfg, kind, r.order_id, None)
     } else if is(P::ProtoOaCancelOrderReq) {
         let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
@@ -201,5 +384,8 @@ pub fn write_config(dir: &tempfile::TempDir, env: &str, mode: u32) -> std::path:
 }
 
 pub fn scratch() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("ctrader-probe-test-").tempdir_in("/var/tmp").unwrap()
+    tempfile::Builder::new()
+        .prefix("ctrader-probe-test-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
 }

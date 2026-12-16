@@ -99,11 +99,16 @@ impl<'a> Conn<'a> {
     }
 
     pub fn emit(&mut self, v: Value) -> Result<(), ProbeError> {
-        writeln!(self.out, "{v}").and_then(|()| self.out.flush()).map_err(|e| ProbeError::Output(e.kind()))
+        writeln!(self.out, "{v}")
+            .and_then(|()| self.out.flush())
+            .map_err(|e| ProbeError::Output(e.kind()))
     }
 
     async fn send_msg(&mut self, m: &ProtoMessage) -> Result<(), ProbeError> {
-        self.ws.send(Ws::Binary(encode_ws(m).into())).await.map_err(|_| ProbeError::Closed)
+        self.ws
+            .send(Ws::Binary(encode_ws(m).into()))
+            .await
+            .map_err(|_| ProbeError::Closed)
     }
 
     /// Receives the next message, sending heartbeats meanwhile; `None` at `deadline`.
@@ -135,7 +140,10 @@ impl<'a> Conn<'a> {
             if is_token_error(&code) {
                 ProbeError::TokenInvalidated(code)
             } else {
-                ProbeError::Remote { code, description: description.unwrap_or_default() }
+                ProbeError::Remote {
+                    code,
+                    description: description.unwrap_or_default(),
+                }
             }
         };
         if t == ProtoPayloadType::ErrorRes as u32 {
@@ -148,7 +156,9 @@ impl<'a> Conn<'a> {
         }
         if t == P::ProtoOaAccountsTokenInvalidatedEvent as u32 {
             let e: ProtoOaAccountsTokenInvalidatedEvent = payload(m)?;
-            return Err(ProbeError::TokenInvalidated(e.reason.unwrap_or_else(|| "token invalidated".into())));
+            return Err(ProbeError::TokenInvalidated(
+                e.reason.unwrap_or_else(|| "token invalidated".into()),
+            ));
         }
         if t == P::ProtoOaSpotEvent as u32 {
             let e: ProtoOaSpotEvent = payload(m)?;
@@ -163,15 +173,25 @@ impl<'a> Conn<'a> {
                 self.ask = ask.or(self.ask);
             }
             let ts = e.timestamp.and_then(convert::ms_to_ns);
-            self.emit(json!({"event":"spot","symbolId":e.symbol_id,"bid":bid.map(|d| d.to_string()),
-                "ask":ask.map(|d| d.to_string()),"ts_ns":ts}))?;
+            self.emit(
+                json!({"event":"spot","symbolId":e.symbol_id,"bid":bid.map(|d| d.to_string()),
+                "ask":ask.map(|d| d.to_string()),"ts_ns":ts}),
+            )?;
             return Ok(Seen::Other);
         }
         if t == P::ProtoOaExecutionEvent as u32 {
             let e: ProtoOaExecutionEvent = payload(m)?;
-            let d = e.order.as_ref().and_then(|o| self.digits.get(&o.trade_data.symbol_id).copied());
-            let name = ProtoOaExecutionType::try_from(e.execution_type).map_or("UNKNOWN", |x| x.as_str_name());
-            let price = e.order.as_ref().and_then(|o| o.limit_price).and_then(|p| convert::price_from_f64(p, d?));
+            let d = e
+                .order
+                .as_ref()
+                .and_then(|o| self.digits.get(&o.trade_data.symbol_id).copied());
+            let name = ProtoOaExecutionType::try_from(e.execution_type)
+                .map_or("UNKNOWN", |x| x.as_str_name());
+            let price = e
+                .order
+                .as_ref()
+                .and_then(|o| o.limit_price)
+                .and_then(|p| convert::price_from_f64(p, d?));
             self.emit(json!({"event":"execution","executionType":name,
                 "orderId":e.order.as_ref().map(|o| o.order_id),
                 "clientOrderId":e.order.as_ref().and_then(|o| o.client_order_id.clone()),
@@ -182,8 +202,10 @@ impl<'a> Conn<'a> {
         }
         if t == P::ProtoOaOrderErrorEvent as u32 {
             let e: ProtoOaOrderErrorEvent = payload(m)?;
-            self.emit(json!({"event":"order_error","errorCode":e.error_code,"orderId":e.order_id,
-                "description":e.description}))?;
+            self.emit(
+                json!({"event":"order_error","errorCode":e.error_code,"orderId":e.order_id,
+                "description":e.description}),
+            )?;
             return Ok(Seen::OrderError(e));
         }
         Ok(Seen::Other)
@@ -194,7 +216,11 @@ impl<'a> Conn<'a> {
         self.emit(json!({"event":"unknown","request":name,"clientMsgId":id,"timeout_ms":self.timeout.as_millis() as u64}))
     }
 
-    async fn send_request<M: Message>(&mut self, ptype: u32, msg: &M) -> Result<String, ProbeError> {
+    async fn send_request<M: Message>(
+        &mut self,
+        ptype: u32,
+        msg: &M,
+    ) -> Result<String, ProbeError> {
         let id = format!("probe-{}", self.next_id);
         self.next_id += 1;
         self.send_msg(&wrap(ptype, msg, Some(id.clone()))).await?;
@@ -203,14 +229,23 @@ impl<'a> Conn<'a> {
 
     /// Sends one request and waits for the response carrying its `clientMsgId`. On timeout the
     /// outcome is reported as `unknown` and `Ok(None)` is returned; the request is never resent.
-    pub async fn request<M: Message>(&mut self, name: &str, ptype: u32, expect: u32, msg: &M) -> Result<Option<ProtoMessage>, ProbeError> {
+    pub async fn request<M: Message>(
+        &mut self,
+        name: &str,
+        ptype: u32,
+        expect: u32,
+        msg: &M,
+    ) -> Result<Option<ProtoMessage>, ProbeError> {
         let id = self.send_request(ptype, msg).await?;
         let deadline = Instant::now() + self.timeout;
         while let Some(m) = self.recv(deadline).await? {
             if m.client_msg_id.as_deref() == Some(id.as_str()) {
                 self.on_message(&m)?;
                 if m.payload_type != expect {
-                    return Err(ProbeError::Protocol(format!("{name}: expected payload type {expect}, got {}", m.payload_type)));
+                    return Err(ProbeError::Protocol(format!(
+                        "{name}: expected payload type {expect}, got {}",
+                        m.payload_type
+                    )));
                 }
                 return Ok(Some(m));
             }
@@ -223,26 +258,42 @@ impl<'a> Conn<'a> {
     /// Sends an order request (no synchronous reply) and waits for the execution event `want`
     /// that belongs to this request (`own`, or the echoed `clientMsgId`). Other events are
     /// emitted but never resolve the wait.
-    pub async fn order<M: Message>(&mut self, name: &str, ptype: u32, msg: &M, want: ProtoOaExecutionType, own: Own<'_>) -> Result<Exec, ProbeError> {
+    pub async fn order<M: Message>(
+        &mut self,
+        name: &str,
+        ptype: u32,
+        msg: &M,
+        want: ProtoOaExecutionType,
+        own: Own<'_>,
+    ) -> Result<Exec, ProbeError> {
         let id = self.send_request(ptype, msg).await?;
         self.emit(json!({"event":"request","request":name,"clientMsgId":id}))?;
         let deadline = Instant::now() + self.timeout;
         while let Some(m) = self.recv(deadline).await? {
             let echoed = m.client_msg_id.as_deref() == Some(id.as_str());
             let mine = |oid: Option<i64>, cid: Option<&str>| {
-                echoed || (own.order_id.is_some() && oid == own.order_id) || (own.client_order_id.is_some() && cid == own.client_order_id)
+                echoed
+                    || (own.order_id.is_some() && oid == own.order_id)
+                    || (own.client_order_id.is_some() && cid == own.client_order_id)
             };
             match self.on_message(&m)? {
                 Seen::Execution(e) => {
                     let o = e.order.as_ref();
-                    if !mine(o.map(|o| o.order_id), o.and_then(|o| o.client_order_id.as_deref())) {
+                    if !mine(
+                        o.map(|o| o.order_id),
+                        o.and_then(|o| o.client_order_id.as_deref()),
+                    ) {
                         continue;
                     }
                     if e.execution_type == want as i32 {
                         return Ok(Exec::Got(e));
                     }
-                    if matches!(ProtoOaExecutionType::try_from(e.execution_type),
-                        Ok(ProtoOaExecutionType::OrderRejected | ProtoOaExecutionType::OrderCancelRejected | ProtoOaExecutionType::OrderExpired)) {
+                    if matches!(
+                        ProtoOaExecutionType::try_from(e.execution_type),
+                        Ok(ProtoOaExecutionType::OrderRejected
+                            | ProtoOaExecutionType::OrderCancelRejected
+                            | ProtoOaExecutionType::OrderExpired)
+                    ) {
                         return Ok(Exec::Failed);
                     }
                 }
