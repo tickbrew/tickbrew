@@ -120,6 +120,10 @@ pub enum SpotFeed {
 /// What the session publishes besides responses. Spots are not here: a burst of them must not push other events
 /// out of this bounded channel, and they must never be lost (see [`SpotFeed`]).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "constructed and matched outside this crate; boxing the execution event would ripple there"
+)]
 pub enum SessionEvent {
     /// The connection is established, authenticated and the spots are re-subscribed.
     Connected,
@@ -771,6 +775,10 @@ fn close(
 }
 
 /// What `establish_draining` ended with.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived value returned once per drain; boxing the socket result adds nothing"
+)]
 enum Draining {
     Ready(Result<Socket, SessionError>),
     /// Every handle was dropped: nobody is left to serve.
@@ -839,10 +847,10 @@ async fn establish_draining(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        if !subscribed.is_empty() {
-            if let Err(e) = unsubscribe_handshake(socket, shared, cfg, limiter, subscribed).await {
-                return Draining::Ready(Err(e));
-            }
+        if !subscribed.is_empty()
+            && let Err(e) = unsubscribe_handshake(socket, shared, cfg, limiter, subscribed).await
+        {
+            return Draining::Ready(Err(e));
         }
     }
     Draining::Ready(ws)

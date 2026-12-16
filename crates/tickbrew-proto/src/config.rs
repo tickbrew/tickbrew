@@ -58,7 +58,7 @@ impl Dec {
                 .checked_mul(10u128.checked_pow(u32::from(scale - self.scale))?)
         } else {
             let div = 10u128.checked_pow(u32::from(self.scale - scale))?;
-            (self.mantissa % div == 0).then(|| self.mantissa / div)
+            (self.mantissa.is_multiple_of(div)).then(|| self.mantissa / div)
         }
     }
 

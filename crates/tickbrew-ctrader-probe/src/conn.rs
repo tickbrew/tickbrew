@@ -22,6 +22,10 @@ use crate::ProbeError;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// What an incoming non-correlated message turned out to be.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "probe-only value used outside this file; boxing would ripple to its callers"
+)]
 pub enum Seen {
     Execution(ProtoOaExecutionEvent),
     OrderError(ProtoOaOrderErrorEvent),
@@ -36,6 +40,10 @@ pub struct Own<'a> {
 }
 
 /// Outcome of waiting for an execution event.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "probe-only value used outside this file; boxing would ripple to its callers"
+)]
 pub enum Exec {
     Got(ProtoOaExecutionEvent),
     Unknown,

@@ -56,6 +56,7 @@ gateway,positions,positions resource,verified,odd/tasks/gateway-v1.md#S8,crates/
 gateway,workspaces,live operations and revisions,missing,docs/client-core-contract.md#concurrent-edits,,
 gateway,workspaces,workspace grants,missing,docs/client-core-contract.md#rights,,
 gateway,workspaces,workspaces scheme,missing,docs/client-core-contract.md#namespace-address,,
+infra,ci,clippy lint gate,unverified,odd/tasks/phase0-contracts.md#L12,.github/workflows/ci.yml,
 infra,ci,format and test workflow,unverified,odd/tasks/hardening-v0.md#S6,.github/workflows/ci.yml,
 infra,demo,one-command demo,unverified,odd/tasks/walking-skeleton.md#S10,scripts/demo.sh,
 infra,e2e,real engine e2e suite,unverified,odd/tasks/walking-skeleton.md#S10,client/e2e-real,

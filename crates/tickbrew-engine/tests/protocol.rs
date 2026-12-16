@@ -3626,7 +3626,9 @@ fn a_hedging_sell_without_a_position_id_is_pinned_to_what_nautilus_trader_does()
     c.expect_hello_and_first_quote();
     let mut all = Vec::new();
     c.send(&submit_for(ID1, "HEDGE-1", "AAA", "buy", "5", "50.50"));
-    all.extend(c.read_until(Duration::from_secs(30), |m| fill_position_ids(m).len() >= 1));
+    all.extend(c.read_until(Duration::from_secs(30), |m| {
+        !fill_position_ids(m).is_empty()
+    }));
     c.send(&submit_for(ID2, "HEDGE-1", "AAA", "sell", "5", "49.50"));
     all.extend(c.read_until(Duration::from_secs(30), |m| {
         let mut seen = all.clone();

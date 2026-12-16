@@ -156,7 +156,7 @@ impl Directory {
             ),
             instruments: instruments
                 .iter()
-                .filter(|i| i.accounts.iter().any(|a| *a == info.account))
+                .filter(|i| i.accounts.contains(&info.account))
                 .cloned()
                 .collect(),
         };

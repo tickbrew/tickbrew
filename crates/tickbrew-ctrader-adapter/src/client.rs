@@ -429,16 +429,16 @@ fn settle_subscribe<T>(
         // A definitive refusal: the venue will not serve this subscription, so it is no longer desired.
         Err(e @ SessionError::Remote { .. }) => {
             for (id, generation) in items {
-                if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
-                    if let Some(sub) = st.subs.remove(&id) {
-                        counters
-                            .subscriptions_refused
-                            .fetch_add(1, Ordering::Relaxed);
-                        log::error!(
-                            "the venue refused the spot subscription for {}: {e}",
-                            sub.instrument_id
-                        );
-                    }
+                if st.subs.get(&id).is_some_and(|s| s.generation == generation)
+                    && let Some(sub) = st.subs.remove(&id)
+                {
+                    counters
+                        .subscriptions_refused
+                        .fetch_add(1, Ordering::Relaxed);
+                    log::error!(
+                        "the venue refused the spot subscription for {}: {e}",
+                        sub.instrument_id
+                    );
                 }
             }
         }
@@ -652,20 +652,20 @@ impl DataClient for CtraderDataClient {
                 items.push((symbol_id, generation));
             }
         }
-        if !items.is_empty() {
-            if let Err(e) = tx.send(Cmd::Subscribe(items.clone())) {
-                // Nothing was sent: roll back what this call inserted.
-                let Cmd::Subscribe(items) = e.0 else {
-                    unreachable!()
-                };
-                let mut st = lock(&self.state);
-                for (id, generation) in items {
-                    if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
-                        st.subs.remove(&id);
-                    }
+        if !items.is_empty()
+            && let Err(e) = tx.send(Cmd::Subscribe(items.clone()))
+        {
+            // Nothing was sent: roll back what this call inserted.
+            let Cmd::Subscribe(items) = e.0 else {
+                unreachable!()
+            };
+            let mut st = lock(&self.state);
+            for (id, generation) in items {
+                if st.subs.get(&id).is_some_and(|s| s.generation == generation) {
+                    st.subs.remove(&id);
                 }
-                bail!("the cTrader data client is shutting down");
             }
+            bail!("the cTrader data client is shutting down");
         }
         Ok(())
     }
@@ -682,12 +682,11 @@ impl DataClient for CtraderDataClient {
                     .instruments
                     .iter()
                     .find(|l| l.instrument.id() == *instrument_id)
+                    && st.subs.remove(&loaded.symbol_id).is_some()
                 {
-                    if st.subs.remove(&loaded.symbol_id).is_some() {
-                        // Stale until the venue confirms: a stop before the command runs still releases it.
-                        st.stale.insert(loaded.symbol_id);
-                        ids.push(loaded.symbol_id);
-                    }
+                    // Stale until the venue confirms: a stop before the command runs still releases it.
+                    st.stale.insert(loaded.symbol_id);
+                    ids.push(loaded.symbol_id);
                 }
             }
         }

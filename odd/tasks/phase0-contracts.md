@@ -150,3 +150,7 @@ maintainer asks to publish.
   version). `cargo clippy --workspace --all-targets`: no warning in `crates/tickbrew/tests/progress_inventory.rs`;
   baseline of 19 pre-existing warnings in 11 files, no errors (`-D warnings` stops at `tickbrew-proto`
   `manual implementation of .is_multiple_of()`). Cleaning them and adding clippy to CI is a separate decision.
+- **L12 (2026-12-16, follow-up, maintainer choice verbatim).** "Limpiar y agregar a la CI": `tickbrew-writer` fixed
+  the 19 baseline warnings without behavior changes (four `large_enum_variant` kept with `#[expect]` and a reason)
+  and CI runs `cargo clippy --workspace --all-targets --locked -- -D warnings`; 501 tests passed, clippy clean.
+  Branch `chore/clippy`. Risk: item 5 (CI), checked by the PR's CI run.
