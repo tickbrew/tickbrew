@@ -165,11 +165,16 @@ impl Server {
         command_id: &str,
         fields: Value,
     ) -> (u16, Value) {
-        let mut body = json!({"op":"submit","command_id":command_id,"instrument":"cfd/SYN","side":"buy"});
+        let mut body =
+            json!({"op":"submit","command_id":command_id,"instrument":"cfd/SYN","side":"buy"});
         body.as_object_mut()
             .unwrap()
             .extend(fields.as_object().unwrap().clone());
-        self.post(&format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders"), token, &body)
+        self.post(
+            &format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders"),
+            token,
+            &body,
+        )
     }
 
     /// Polls the order list until `pred` holds for the order with `command_id`.
@@ -182,7 +187,10 @@ impl Server {
     ) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (_, body) = self.get(&format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders"), Some(token));
+            let (_, body) = self.get(
+                &format!("/v1/ns/adapter/sim/TickBrew/sim/{account}/orders"),
+                Some(token),
+            );
             if let Some(order) = body["orders"]
                 .as_array()
                 .and_then(|o| o.iter().find(|o| o["command_id"] == command_id))

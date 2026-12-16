@@ -931,7 +931,11 @@ mod tests {
             ts_init: Some(2),
         };
         assert!(!encode_engine(&quote(None)).unwrap().contains("account"));
-        assert!(encode_engine(&quote(Some("CT-1"))).unwrap().contains(r#""account":"CT-1""#));
+        assert!(
+            encode_engine(&quote(Some("CT-1")))
+                .unwrap()
+                .contains(r#""account":"CT-1""#)
+        );
     }
 
     #[test]

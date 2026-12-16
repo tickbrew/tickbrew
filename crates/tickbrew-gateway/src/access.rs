@@ -123,7 +123,10 @@ impl AccessControl {
             .collect();
         for (path, user) in granted {
             if let Some(rights) = grants.remove(&(path.clone(), user.clone())) {
-                grants.entry((moved(&path), user)).or_default().extend(rights);
+                grants
+                    .entry((moved(&path), user))
+                    .or_default()
+                    .extend(rights);
             }
         }
     }
@@ -214,7 +217,13 @@ mod tests {
     use super::*;
 
     fn acl() -> AccessControl {
-        AccessControl::new([("/adapter/sim/TickBrew/sim/SIM-001".to_owned(), "alice".to_owned())].into())
+        AccessControl::new(
+            [(
+                "/adapter/sim/TickBrew/sim/SIM-001".to_owned(),
+                "alice".to_owned(),
+            )]
+            .into(),
+        )
     }
 
     #[test]
@@ -231,8 +240,12 @@ mod tests {
             );
         }
         assert!(
-            a.authorize("alice", "/adapter/sim/TickBrew/sim/SIM-001", Requirement::Owner)
-                .is_ok()
+            a.authorize(
+                "alice",
+                "/adapter/sim/TickBrew/sim/SIM-001",
+                Requirement::Owner
+            )
+            .is_ok()
         );
     }
 
@@ -254,12 +267,20 @@ mod tests {
                 .is_err()
         );
         assert!(
-            a.authorize("bob", "/adapter/sim/TickBrew/sim/SIM-001", Requirement::Owner)
-                .is_err()
+            a.authorize(
+                "bob",
+                "/adapter/sim/TickBrew/sim/SIM-001",
+                Requirement::Owner
+            )
+            .is_err()
         );
         assert!(
-            a.authorize("bob", "/adapter/sim/TickBrew/sim/SIM-0010", Requirement::Right(Right::Read))
-                .is_err()
+            a.authorize(
+                "bob",
+                "/adapter/sim/TickBrew/sim/SIM-0010",
+                Requirement::Right(Right::Read)
+            )
+            .is_err()
         );
     }
 
@@ -285,19 +306,53 @@ mod tests {
     fn owners_can_be_registered_and_moved_while_running() {
         let a = AccessControl::new(HashMap::new());
         let (old, new) = ("/adapter/x/Old/demo/1", "/adapter/x/New/demo/1");
-        assert!(a.authorize("alice", old, Requirement::Owner).is_err(), "unannounced: nobody owns it");
+        assert!(
+            a.authorize("alice", old, Requirement::Owner).is_err(),
+            "unannounced: nobody owns it"
+        );
         a.set_owner(old, "alice");
-        assert!(a.authorize("alice", &format!("{old}/orders"), Requirement::Right(Right::Execute)).is_ok());
+        assert!(
+            a.authorize(
+                "alice",
+                &format!("{old}/orders"),
+                Requirement::Right(Right::Execute)
+            )
+            .is_ok()
+        );
         a.grant(old, "bob", &[Right::Read]);
         a.grant(&format!("{old}/orders"), "carol", &[Right::Read]);
         let mut rx = a.subscribe_revocations();
         a.rename(old, new, "adapter:/x/New/demo/1");
         assert!(a.authorize("alice", old, Requirement::Owner).is_err());
         assert!(a.authorize("alice", new, Requirement::Owner).is_ok());
-        assert!(a.authorize("bob", &format!("{new}/orders"), Requirement::Right(Right::Read)).is_ok());
-        assert!(a.authorize("bob", old, Requirement::Right(Right::Read)).is_err());
-        assert!(a.authorize("carol", &format!("{new}/orders"), Requirement::Right(Right::Read)).is_ok());
-        assert!(a.authorize("carol", &format!("{new}/positions"), Requirement::Right(Right::Read)).is_err());
+        assert!(
+            a.authorize(
+                "bob",
+                &format!("{new}/orders"),
+                Requirement::Right(Right::Read)
+            )
+            .is_ok()
+        );
+        assert!(
+            a.authorize("bob", old, Requirement::Right(Right::Read))
+                .is_err()
+        );
+        assert!(
+            a.authorize(
+                "carol",
+                &format!("{new}/orders"),
+                Requirement::Right(Right::Read)
+            )
+            .is_ok()
+        );
+        assert!(
+            a.authorize(
+                "carol",
+                &format!("{new}/positions"),
+                Requirement::Right(Right::Read)
+            )
+            .is_err()
+        );
         assert!(a.grants_on(old).is_empty());
         let told = rx.try_recv().unwrap();
         assert_eq!(
@@ -312,6 +367,9 @@ mod tests {
         a.grant("/adapter/x/B/demo/1", "bob", &[Right::Read]);
         assert!(a.rights_of("bob", "/adapter/x/B/demo/1/orders").is_empty());
         a.set_owner("/adapter/x/B/demo/1", "alice");
-        assert!(a.rights_of("bob", "/adapter/x/B/demo/1/orders").contains(&Right::Read));
+        assert!(
+            a.rights_of("bob", "/adapter/x/B/demo/1/orders")
+                .contains(&Right::Read)
+        );
     }
 }

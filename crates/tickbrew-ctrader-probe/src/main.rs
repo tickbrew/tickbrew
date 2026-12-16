@@ -35,17 +35,38 @@ fn main() {
     let mut path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        let mut val = |n: &str| args.next().unwrap_or_else(|| usage(&format!("{n} needs a value")));
+        let mut val = |n: &str| {
+            args.next()
+                .unwrap_or_else(|| usage(&format!("{n} needs a value")))
+        };
         match a.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
                 return;
             }
             "--config" => path = Some(val("--config").into()),
-            "--account" => opts.account = Some(val("--account").parse().unwrap_or_else(|_| usage("--account must be an integer"))),
+            "--account" => {
+                opts.account = Some(
+                    val("--account")
+                        .parse()
+                        .unwrap_or_else(|_| usage("--account must be an integer")),
+                )
+            }
             "--symbol" => opts.symbol = val("--symbol"),
-            "--seconds" => opts.spot_window = Duration::from_secs(val("--seconds").parse().unwrap_or_else(|_| usage("--seconds must be an integer"))),
-            "--timeout" => opts.timeout = Duration::from_secs(val("--timeout").parse().unwrap_or_else(|_| usage("--timeout must be an integer"))),
+            "--seconds" => {
+                opts.spot_window = Duration::from_secs(
+                    val("--seconds")
+                        .parse()
+                        .unwrap_or_else(|_| usage("--seconds must be an integer")),
+                )
+            }
+            "--timeout" => {
+                opts.timeout = Duration::from_secs(
+                    val("--timeout")
+                        .parse()
+                        .unwrap_or_else(|_| usage("--timeout must be an integer")),
+                )
+            }
             "--url" => opts.url = val("--url"),
             "--trade" => opts.trade = true,
             other => usage(&format!("unknown argument {other}")),
@@ -55,7 +76,8 @@ fn main() {
         usage(&e.to_string());
     }
     let path = path.unwrap_or_else(|| {
-        let home = std::env::var_os("HOME").unwrap_or_else(|| usage("HOME is not set; pass --config"));
+        let home =
+            std::env::var_os("HOME").unwrap_or_else(|| usage("HOME is not set; pass --config"));
         PathBuf::from(home).join(".config/tickbrew/ctrader-demo.toml")
     });
     let code = match go(&opts, &path) {

@@ -1,9 +1,14 @@
 // TickBrew project settings for Zed (https://zed.dev/docs/configuring-zed#settings-files).
 {
-  // Saving must not reformat files: CI has no rustfmt or prettier gate, many .rs files
-  // differ from rustfmt's output, and the client's style (single quotes) is not prettier's
-  // default. Format explicitly when a change calls for it.
+  // Saving must not reformat files the project does not format automatically: the
+  // client's style (single quotes) is not prettier's default, and there is no prettier
+  // gate in CI. Rust is the exception: CI checks `cargo fmt --all --check`.
   "format_on_save": "off",
+  "languages": {
+    "Rust": {
+      "format_on_save": "on"
+    }
+  },
   "lsp": {
     "rust-analyzer": {
       "initialization_options": {

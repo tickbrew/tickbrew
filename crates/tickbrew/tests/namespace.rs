@@ -47,7 +47,12 @@ fn account(id: &str, adapter: &str, broker: &str, environment: &str, number: &st
     }
 }
 
-fn instrument(symbol: &str, kind: &str, description: Option<&str>, accounts: &[&str]) -> InstrumentInfo {
+fn instrument(
+    symbol: &str,
+    kind: &str,
+    description: Option<&str>,
+    accounts: &[&str],
+) -> InstrumentInfo {
     InstrumentInfo {
         symbol: symbol.into(),
         kind: kind.into(),
@@ -145,7 +150,15 @@ impl Stub {
     }
 
     /// A quote the way the engine sends it today: `ts_init` set, sizes only when the source has them.
-    fn tick(&mut self, account: Option<&str>, bid: &str, ask: &str, sizes: Option<&str>, ts_event: u64, ts_init: u64) {
+    fn tick(
+        &mut self,
+        account: Option<&str>,
+        bid: &str,
+        ask: &str,
+        sizes: Option<&str>,
+        ts_event: u64,
+        ts_init: u64,
+    ) {
         self.send(&EngineMessage::Quote {
             account: account.map(str::to_owned),
             symbol: "EURUSD".into(),
@@ -202,7 +215,12 @@ fn grow_ct1(stub: &mut Stub, broker: &str) {
             instrument("EURUSD", "cfd", Some("Euro vs US Dollar"), &ids),
             instrument("EUR", "cfd", Some("Euro index"), &ids),
             instrument("XEUR", "cfd", None, &ids),
-            instrument("BTC/USD", "currency_pair", Some("Bitcoin vs US Dollar"), &ids),
+            instrument(
+                "BTC/USD",
+                "currency_pair",
+                Some("Bitcoin vs US Dollar"),
+                &ids,
+            ),
         ],
     });
 }
@@ -236,7 +254,11 @@ fn listing_levels_show_only_children_that_lead_to_a_readable_account() {
                 {"name":"sim","path":"adapter:/sim"}]})
         )
     );
-    assert_eq!(get("/v1/ns/adapter/", ALICE).1["path"], "adapter:/", "the root with a trailing slash");
+    assert_eq!(
+        get("/v1/ns/adapter/", ALICE).1["path"],
+        "adapter:/",
+        "the root with a trailing slash"
+    );
     assert_eq!(
         get("/v1/ns/adapter/cTrader", ALICE).1,
         json!({"path":"adapter:/cTrader","children":[
@@ -278,7 +300,9 @@ fn listing_levels_show_only_children_that_lead_to_a_readable_account() {
         json!([{"name":"cTrader","path":"adapter:/cTrader"},{"name":"sim","path":"adapter:/sim"}])
     );
     // Listing levels are read only.
-    let (status, err) = s.server.post("/v1/ns/adapter/cTrader", ALICE, &json!({"op":"submit"}));
+    let (status, err) = s
+        .server
+        .post("/v1/ns/adapter/cTrader", ALICE, &json!({"op":"submit"}));
     assert_eq!((status, code(&err)), (404, Some("not_found")));
 }
 
@@ -301,7 +325,11 @@ fn segments_are_percent_encoded_and_decoded_to_one_canonical_name() {
         "/v1/ns/adapter/cTrader/Fusion%20Markets/demo/10161651/instruments/currency_pair/BTC%2fUSD",
         "/v1/ns/adapter/%63Trader/Fusion%20Markets/demo/10161651/instruments/currency_pair/BTC%2FUSD",
     ] {
-        assert_eq!(s.server.get(spelling, Some(ALICE)), (200, entry.clone()), "{spelling}");
+        assert_eq!(
+            s.server.get(spelling, Some(ALICE)),
+            (200, entry.clone()),
+            "{spelling}"
+        );
     }
     // A raw slash splits the segment: that names another (unknown) object.
     let (status, _) = s.server.get(
@@ -338,7 +366,9 @@ fn instruments_list_and_entries_omit_what_the_adapter_did_not_report() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let list = loop {
         let (_, l) = s.server.get(&format!("{CT1}/instruments"), Some(ALICE));
-        if l["instruments"].as_array().is_some_and(|i| i.len() == 4) || std::time::Instant::now() > deadline {
+        if l["instruments"].as_array().is_some_and(|i| i.len() == 4)
+            || std::time::Instant::now() > deadline
+        {
             break l;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -350,7 +380,9 @@ fn instruments_list_and_entries_omit_what_the_adapter_did_not_report() {
         .map(|i| i["symbol"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(symbols, ["EURUSD", "EUR", "XEUR", "BTC/USD"]);
-    let xeur = s.server.get(&format!("{CT1}/instruments/cfd/XEUR"), Some(ALICE));
+    let xeur = s
+        .server
+        .get(&format!("{CT1}/instruments/cfd/XEUR"), Some(ALICE));
     assert_eq!(
         xeur,
         (
@@ -366,8 +398,15 @@ fn instruments_list_and_entries_omit_what_the_adapter_did_not_report() {
         assert_eq!((status, code(&err)), (404, Some("not_found")), "{tail}");
     }
     // Instruments are read only, for bob without a grant they are 403.
-    assert_eq!(s.server.get(&format!("{CT1}/instruments"), Some(BOB)).0, 403);
-    let (status, _) = s.server.post(&format!("{CT1}/instruments"), ALICE, &json!({"op":"submit"}));
+    assert_eq!(
+        s.server.get(&format!("{CT1}/instruments"), Some(BOB)).0,
+        403
+    );
+    let (status, _) = s.server.post(
+        &format!("{CT1}/instruments"),
+        ALICE,
+        &json!({"op":"submit"}),
+    );
     assert_eq!(status, 400, "an op that does not belong to the path");
 }
 
@@ -398,9 +437,19 @@ fn quotes_belong_to_the_account_that_trades_the_instrument_and_need_its_read_rig
     s.stub.quote(None, "1.08500", "1.08500");
     let sim9_quotes = format!("{SIM9}/instruments/cfd/EURUSD/quotes");
     let last = wait_status(&s.server, &sim9_quotes, ALICE, 200);
-    assert_eq!((last["bid"].clone(), last["ask"].clone()), (json!("1.08500"), json!("1.08500")));
-    assert_eq!(last["path"], "adapter:/sim/TickBrew/sim/SIM-9/instruments/cfd/EURUSD");
-    assert_eq!(s.server.get(&ct2_quotes, Some(BOB)).0, 404, "an account-less quote does not reach a broker account");
+    assert_eq!(
+        (last["bid"].clone(), last["ask"].clone()),
+        (json!("1.08500"), json!("1.08500"))
+    );
+    assert_eq!(
+        last["path"],
+        "adapter:/sim/TickBrew/sim/SIM-9/instruments/cfd/EURUSD"
+    );
+    assert_eq!(
+        s.server.get(&ct2_quotes, Some(BOB)).0,
+        404,
+        "an account-less quote does not reach a broker account"
+    );
     assert_eq!(
         s.server.get(&ct1_quotes, Some(ALICE)).1["bid"],
         "1.08000",
@@ -422,13 +471,26 @@ fn quotes_belong_to_the_account_that_trades_the_instrument_and_need_its_read_rig
         Ws::open(s.server.addr, &ct1_quotes, BOB),
         Err(tungstenite::Error::Http(r)) if r.status() == 403
     ));
-    let (status, _) = s.server.post(CT1, ALICE, &json!({"op":"grant","user":"bob","rights":["read"]}));
+    let (status, _) = s.server.post(
+        CT1,
+        ALICE,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
     assert_eq!(status, 200);
     let mut bob_watch = s.server.ws(&ct1_quotes, BOB);
-    assert_eq!(bob_watch.next_of_type("quote", Duration::from_secs(5))["type"], "quote");
-    assert_eq!(s.server.get(&ct1_quotes, Some(BOB)).0, 200, "a grantee reads the quotes");
+    assert_eq!(
+        bob_watch.next_of_type("quote", Duration::from_secs(5))["type"],
+        "quote"
+    );
+    assert_eq!(
+        s.server.get(&ct1_quotes, Some(BOB)).0,
+        200,
+        "a grantee reads the quotes"
+    );
     // Revoking closes the grantee's quote watch.
-    let (status, _) = s.server.post(CT1, ALICE, &json!({"op":"revoke","user":"bob"}));
+    let (status, _) = s
+        .server
+        .post(CT1, ALICE, &json!({"op":"revoke","user":"bob"}));
     assert_eq!(status, 200);
     let mut closed = false;
     for _ in 0..10 {
@@ -449,7 +511,9 @@ fn quotes_belong_to_the_account_that_trades_the_instrument_and_need_its_read_rig
     let (status, _) = s.server.post(&ct1_quotes, ALICE, &json!({"op":"submit"}));
     assert_eq!(status, 400);
     assert_eq!(
-        s.server.get(&format!("{CT1}/instruments/cfd/NOPE/quotes"), Some(ALICE)).0,
+        s.server
+            .get(&format!("{CT1}/instruments/cfd/NOPE/quotes"), Some(ALICE))
+            .0,
         404
     );
 }
@@ -463,7 +527,14 @@ fn a_quote_carries_ts_init_and_sizes_only_when_the_engine_sent_them() {
     let mut ct_watch = s.server.ws(&ct1_quotes, ALICE);
     let mut sim_watch = s.server.ws(&sim9_quotes, ALICE);
     // A broker quote: no sizes on the wire, none in the JSON; both timestamps present.
-    s.stub.tick(Some("CT-1"), "1.08000", "1.08010", None, 1_765_000_000_000_000_000, 1_765_000_000_000_000_700);
+    s.stub.tick(
+        Some("CT-1"),
+        "1.08000",
+        "1.08010",
+        None,
+        1_765_000_000_000_000_000,
+        1_765_000_000_000_000_700,
+    );
     assert_eq!(
         ct_watch.next_of_type("quote", Duration::from_secs(10)),
         json!({"type":"quote","path":format!("{CT1_NAME}/instruments/cfd/EURUSD"),
@@ -479,7 +550,14 @@ fn a_quote_carries_ts_init_and_sizes_only_when_the_engine_sent_them() {
                "ts_event":1_765_000_000_000_000_000u64,"ts_init":1_765_000_000_000_000_700u64})
     );
     // A simulated quote: sizes and `ts_init` (its own timestamp).
-    s.stub.tick(None, "1.08500", "1.08525", Some("10"), 1_765_000_000_000_001_000, 1_765_000_000_000_001_000);
+    s.stub.tick(
+        None,
+        "1.08500",
+        "1.08525",
+        Some("10"),
+        1_765_000_000_000_001_000,
+        1_765_000_000_000_001_000,
+    );
     assert_eq!(
         sim_watch.next_of_type("quote", Duration::from_secs(10)),
         json!({"type":"quote","path":"adapter:/sim/TickBrew/sim/SIM-9/instruments/cfd/EURUSD",
@@ -503,7 +581,11 @@ fn quote_path() -> String {
 }
 
 /// Reads quote frames until `done` says so, failing on any other frame (a close included).
-fn read_quotes(watch: &mut Ws, timeout: Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
+fn read_quotes(
+    watch: &mut Ws,
+    timeout: Duration,
+    mut done: impl FnMut(&[Value]) -> bool,
+) -> Vec<Value> {
     let deadline = std::time::Instant::now() + timeout;
     let mut quotes = Vec::new();
     while !done(&quotes) {
@@ -511,7 +593,10 @@ fn read_quotes(watch: &mut Ws, timeout: Duration, mut done: impl FnMut(&[Value])
         assert!(!left.is_zero(), "timed out after {} quotes", quotes.len());
         match watch.next(left) {
             Frame::Json(v) if v["type"] == "quote" => quotes.push(v),
-            other => panic!("expected a quote, got {other:?} after {} quotes", quotes.len()),
+            other => panic!(
+                "expected a quote, got {other:?} after {} quotes",
+                quotes.len()
+            ),
         }
     }
     quotes
@@ -523,18 +608,31 @@ fn a_raw_watch_gets_every_tick_in_order_without_a_conflated_field() {
     let mut s = setup();
     let mut watch = s.server.ws(&quote_path(), ALICE);
     for n in 1..=200u64 {
-        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, 1_000 + n, 2_000 + n);
+        s.stub.tick(
+            Some("CT-1"),
+            &bid_n(n),
+            &bid_n(n + 1),
+            None,
+            1_000 + n,
+            2_000 + n,
+        );
     }
     let quotes = read_quotes(&mut watch, Duration::from_secs(20), |q| q.len() >= 200);
     assert_eq!(quotes.len(), 200);
     for (i, q) in quotes.iter().enumerate() {
         let n = i as u64 + 1;
         assert_eq!(q["bid"], bid_n(n).as_str(), "tick {n} out of order or lost");
-        assert_eq!((q["ts_event"].as_u64(), q["ts_init"].as_u64()), (Some(1_000 + n), Some(2_000 + n)));
+        assert_eq!(
+            (q["ts_event"].as_u64(), q["ts_init"].as_u64()),
+            (Some(1_000 + n), Some(2_000 + n))
+        );
         assert!(q.get("conflated").is_none(), "{q}");
     }
     // Nothing else follows.
-    assert!(matches!(watch.next(Duration::from_millis(300)), Frame::Timeout));
+    assert!(matches!(
+        watch.next(Duration::from_millis(300)),
+        Frame::Timeout
+    ));
 }
 
 /// S5: `conflate_ms=N` delivers at most one message per interval, the last tick of it, with `conflated` = the
@@ -542,27 +640,55 @@ fn a_raw_watch_gets_every_tick_in_order_without_a_conflated_field() {
 #[test]
 fn a_conflated_watch_sends_the_last_tick_of_each_interval_and_how_many_it_folded() {
     let mut s = setup();
-    let mut watch = s.server.ws(&format!("{}?conflate_ms=500", quote_path()), ALICE);
+    let mut watch = s
+        .server
+        .ws(&format!("{}?conflate_ms=500", quote_path()), ALICE);
     for n in 1..=20u64 {
-        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, 1_000 + n, 2_000 + n);
+        s.stub.tick(
+            Some("CT-1"),
+            &bid_n(n),
+            &bid_n(n + 1),
+            None,
+            1_000 + n,
+            2_000 + n,
+        );
     }
     // The burst falls in one interval (two if it straddles a boundary): far fewer messages than ticks, the
     // counts add up to the burst, and the last message is the last tick.
     let quotes = read_quotes(&mut watch, Duration::from_secs(20), |q| {
-        q.iter().map(|m| m["conflated"].as_u64().unwrap_or(0)).sum::<u64>() >= 20
+        q.iter()
+            .map(|m| m["conflated"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+            >= 20
     });
     assert!((1..=2).contains(&quotes.len()), "{quotes:?}");
-    assert_eq!(quotes.iter().map(|m| m["conflated"].as_u64().unwrap()).sum::<u64>(), 20);
+    assert_eq!(
+        quotes
+            .iter()
+            .map(|m| m["conflated"].as_u64().unwrap())
+            .sum::<u64>(),
+        20
+    );
     let last = quotes.last().unwrap();
     assert_eq!(last["bid"], bid_n(20).as_str());
-    assert_eq!((last["ts_event"].as_u64(), last["ts_init"].as_u64()), (Some(1_020), Some(2_020)));
+    assert_eq!(
+        (last["ts_event"].as_u64(), last["ts_init"].as_u64()),
+        (Some(1_020), Some(2_020))
+    );
     assert!(quotes.iter().all(|m| m["conflated"].as_u64().unwrap() >= 1));
     // An interval without ticks sends nothing.
-    assert!(matches!(watch.next(Duration::from_millis(1500)), Frame::Timeout));
+    assert!(matches!(
+        watch.next(Duration::from_millis(1500)),
+        Frame::Timeout
+    ));
     // One tick later, one message that stands for one tick.
-    s.stub.tick(Some("CT-1"), &bid_n(21), &bid_n(22), None, 1_021, 2_021);
+    s.stub
+        .tick(Some("CT-1"), &bid_n(21), &bid_n(22), None, 1_021, 2_021);
     let quotes = read_quotes(&mut watch, Duration::from_secs(10), |q| !q.is_empty());
-    assert_eq!((quotes[0]["bid"].clone(), quotes[0]["conflated"].clone()), (json!(bid_n(21)), json!(1)));
+    assert_eq!(
+        (quotes[0]["bid"].clone(), quotes[0]["conflated"].clone()),
+        (json!(bid_n(21)), json!(1))
+    );
     // The raw watcher of the same quotes is not affected by a conflated one.
     let mut raw = s.server.ws(&quote_path(), ALICE);
     let first = read_quotes(&mut raw, Duration::from_secs(5), |q| !q.is_empty());
@@ -583,27 +709,61 @@ fn conflate_ms_is_an_integer_from_10_to_10000_on_quotes_only_after_authorization
         Err(e) => panic!("{e}"),
     };
     for ok in ["10", "10000", "250"] {
-        assert_eq!(status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0, 101, "conflate_ms={ok}");
+        assert_eq!(
+            status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0,
+            101,
+            "conflate_ms={ok}"
+        );
     }
-    for bad in ["9", "0", "10001", "abc", "1.5", "", "-10", "+10", "1e2", "99999999999999999999999", "0x10"] {
+    for bad in [
+        "9",
+        "0",
+        "10001",
+        "abc",
+        "1.5",
+        "",
+        "-10",
+        "+10",
+        "1e2",
+        "99999999999999999999999",
+        "0x10",
+    ] {
         let (status, body) = status_of(&format!("{}?conflate_ms={bad}", quote_path()), ALICE);
-        assert_eq!((status, code(&body)), (400, Some("invalid")), "conflate_ms={bad:?}");
+        assert_eq!(
+            (status, code(&body)),
+            (400, Some("invalid")),
+            "conflate_ms={bad:?}"
+        );
     }
     // Twice is ambiguous.
-    let (status, body) = status_of(&format!("{}?conflate_ms=100&conflate_ms=200", quote_path()), ALICE);
+    let (status, body) = status_of(
+        &format!("{}?conflate_ms=100&conflate_ms=200", quote_path()),
+        ALICE,
+    );
     assert_eq!((status, code(&body)), (400, Some("invalid")));
     // Other query parameters are not an error on their own, as before.
-    assert_eq!(status_of(&format!("{}?other=1", quote_path()), ALICE).0, 101);
+    assert_eq!(
+        status_of(&format!("{}?other=1", quote_path()), ALICE).0,
+        101
+    );
     // Quotes only: orders, positions and balance refuse it.
     for below in ["orders", "positions", "balance"] {
         let (status, body) = status_of(&format!("{CT1}/{below}?conflate_ms=100"), ALICE);
         assert_eq!((status, code(&body)), (400, Some("invalid")), "{below}");
-        assert_eq!(status_of(&format!("{CT1}/{below}"), ALICE).0, 101, "{below} without the parameter");
+        assert_eq!(
+            status_of(&format!("{CT1}/{below}"), ALICE).0,
+            101,
+            "{below} without the parameter"
+        );
     }
     // Authorization runs before the parameter is looked at: no right to read is 403, never 400.
     for query in ["abc", "100", "9"] {
         let (status, body) = status_of(&format!("{}?conflate_ms={query}", quote_path()), BOB);
-        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob, conflate_ms={query}");
+        assert_eq!(
+            (status, code(&body)),
+            (403, Some("forbidden")),
+            "bob, conflate_ms={query}"
+        );
         let (status, _) = status_of(&format!("{CT1}/orders?conflate_ms={query}"), BOB);
         assert_eq!(status, 403, "bob, orders, conflate_ms={query}");
     }
@@ -621,33 +781,83 @@ fn conflate_ms_matrix_messages_and_read_refuses_the_parameter() {
         ),
         Err(e) => panic!("{e}"),
     };
-    let message = |body: &Value| body["error"]["message"].as_str().or_else(|| body["message"].as_str()).map(str::to_owned);
+    let message = |body: &Value| {
+        body["error"]["message"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .map(str::to_owned)
+    };
     for bad in ["9", "10001", "abc", "1.5", "", "-5", "10&conflate_ms=20"] {
         let (status, body) = status_of(&format!("{}?conflate_ms={bad}", quote_path()), ALICE);
-        assert_eq!((status, code(&body)), (400, Some("invalid")), "conflate_ms={bad:?}");
+        assert_eq!(
+            (status, code(&body)),
+            (400, Some("invalid")),
+            "conflate_ms={bad:?}"
+        );
     }
     for ok in ["10", "10000"] {
-        assert_eq!(status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0, 101, "conflate_ms={ok}");
+        assert_eq!(
+            status_of(&format!("{}?conflate_ms={ok}", quote_path()), ALICE).0,
+            101,
+            "conflate_ms={ok}"
+        );
     }
-    for value in ["10", "250", "9", "10001", "abc", "1.5", "", "-5", "10&conflate_ms=20"] {
+    for value in [
+        "10",
+        "250",
+        "9",
+        "10001",
+        "abc",
+        "1.5",
+        "",
+        "-5",
+        "10&conflate_ms=20",
+    ] {
         let (status, body) = status_of(&format!("{}?conflate_ms={value}", quote_path()), BOB);
-        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob, conflate_ms={value:?}");
+        assert_eq!(
+            (status, code(&body)),
+            (403, Some("forbidden")),
+            "bob, conflate_ms={value:?}"
+        );
     }
     let (status, body) = status_of(&format!("{CT1}/orders?conflate_ms=100"), ALICE);
     assert_eq!((status, code(&body)), (400, Some("invalid")));
-    assert_eq!(message(&body).as_deref(), Some("conflate_ms applies to quotes only"), "{body}");
+    assert_eq!(
+        message(&body).as_deref(),
+        Some("conflate_ms applies to quotes only"),
+        "{body}"
+    );
     // `read` takes no `conflate_ms`, with any value, after authorization; without it nothing changes.
     s.stub.quote(Some("CT-1"), "1.08000", "1.08010");
     let last = wait_status(&s.server, &quote_path(), ALICE, 200);
     assert_eq!(last["bid"], "1.08000");
     for value in ["100", "9", "abc", "", "10&conflate_ms=20"] {
-        let (status, body) = s.server.get(&format!("{}?conflate_ms={value}", quote_path()), Some(ALICE));
-        assert_eq!((status, code(&body)), (400, Some("invalid")), "read, conflate_ms={value:?}");
-        assert_eq!(message(&body).as_deref(), Some("conflate_ms applies to watch only"), "{body}");
-        let (status, body) = s.server.get(&format!("{}?conflate_ms={value}", quote_path()), Some(BOB));
-        assert_eq!((status, code(&body)), (403, Some("forbidden")), "bob read, conflate_ms={value:?}");
+        let (status, body) = s.server.get(
+            &format!("{}?conflate_ms={value}", quote_path()),
+            Some(ALICE),
+        );
+        assert_eq!(
+            (status, code(&body)),
+            (400, Some("invalid")),
+            "read, conflate_ms={value:?}"
+        );
+        assert_eq!(
+            message(&body).as_deref(),
+            Some("conflate_ms applies to watch only"),
+            "{body}"
+        );
+        let (status, body) = s
+            .server
+            .get(&format!("{}?conflate_ms={value}", quote_path()), Some(BOB));
+        assert_eq!(
+            (status, code(&body)),
+            (403, Some("forbidden")),
+            "bob read, conflate_ms={value:?}"
+        );
     }
-    let (status, body) = s.server.get(&format!("{}?other=1", quote_path()), Some(ALICE));
+    let (status, body) = s
+        .server
+        .get(&format!("{}?other=1", quote_path()), Some(ALICE));
     assert_eq!((status, body["bid"].as_str()), (200, Some("1.08000")));
 }
 
@@ -658,8 +868,14 @@ fn close_of(watch: &mut Ws, timeout: Duration) -> (u16, String) {
         tcp.set_read_timeout(Some(timeout)).unwrap();
     }
     loop {
-        match watch.socket.read().expect("the socket closed without a close frame") {
-            Message::Close(Some(frame)) => return (u16::from(frame.code), frame.reason.to_string()),
+        match watch
+            .socket
+            .read()
+            .expect("the socket closed without a close frame")
+        {
+            Message::Close(Some(frame)) => {
+                return (u16::from(frame.code), frame.reason.to_string());
+            }
             Message::Close(None) => panic!("close frame without a code"),
             _ => {}
         }
@@ -673,7 +889,14 @@ fn flood(stub: &mut Stub, count: u64) {
         stub.tick(Some("CT-1"), &long, &long, None, n, n);
     }
     // The last one is told apart.
-    stub.tick(Some("CT-1"), &bid_n(count + 1), &bid_n(count + 2), None, count + 1, count + 1);
+    stub.tick(
+        Some("CT-1"),
+        &bid_n(count + 1),
+        &bid_n(count + 2),
+        None,
+        count + 1,
+        count + 1,
+    );
 }
 
 /// S5: a raw watcher that falls behind is closed `1013` `lagged`; a conflated one never lags (its sampler keeps
@@ -682,31 +905,51 @@ fn flood(stub: &mut Stub, count: u64) {
 fn a_raw_watcher_that_falls_behind_is_closed_1013_lagged_and_a_conflated_one_never_lags() {
     let mut s = setup();
     let mut raw = s.server.ws(&quote_path(), ALICE);
-    let mut conflated = s.server.ws(&format!("{}?conflate_ms=200", quote_path()), ALICE);
+    let mut conflated = s
+        .server
+        .ws(&format!("{}?conflate_ms=200", quote_path()), ALICE);
     // The watchers read nothing while 3000 quotes of about 4 KiB are published: the raw one overflows its
     // buffers (the Gateway's and the socket's) and the Gateway closes it.
     flood(&mut s.stub, 3000);
-    assert_eq!(close_of(&mut raw, Duration::from_secs(30)), (1013, "lagged".to_owned()));
+    assert_eq!(
+        close_of(&mut raw, Duration::from_secs(30)),
+        (1013, "lagged".to_owned())
+    );
     // The conflated watcher got no close; its messages add up to every tick, and the last one is the last tick.
     let quotes = read_quotes(&mut conflated, Duration::from_secs(30), |q| {
-        q.iter().map(|m| m["conflated"].as_u64().unwrap_or(0)).sum::<u64>() >= 3001
+        q.iter()
+            .map(|m| m["conflated"].as_u64().unwrap_or(0))
+            .sum::<u64>()
+            >= 3001
     });
-    assert_eq!(quotes.iter().map(|m| m["conflated"].as_u64().unwrap()).sum::<u64>(), 3001);
+    assert_eq!(
+        quotes
+            .iter()
+            .map(|m| m["conflated"].as_u64().unwrap())
+            .sum::<u64>(),
+        3001
+    );
     assert_eq!(quotes.last().unwrap()["bid"], bid_n(3001).as_str());
     // It is still watching: one more tick arrives.
-    s.stub.tick(Some("CT-1"), &bid_n(3002), &bid_n(3003), None, 9_999, 9_999);
+    s.stub
+        .tick(Some("CT-1"), &bid_n(3002), &bid_n(3003), None, 9_999, 9_999);
     let more = read_quotes(&mut conflated, Duration::from_secs(10), |q| !q.is_empty());
-    assert_eq!((more[0]["bid"].clone(), more[0]["conflated"].clone()), (json!(bid_n(3002)), json!(1)));
+    assert_eq!(
+        (more[0]["bid"].clone(), more[0]["conflated"].clone()),
+        (json!(bid_n(3002)), json!(1))
+    );
 }
 
 /// S5: a sustained burst must not starve the sampler's timer or the client's close frame.
 #[test]
 fn a_conflated_watch_keeps_its_cadence_and_ends_on_a_client_close_during_a_sustained_burst() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
     let mut s = setup();
-    let mut watch = s.server.ws(&format!("{}?conflate_ms=100", quote_path()), ALICE);
+    let mut watch = s
+        .server
+        .ws(&format!("{}?conflate_ms=100", quote_path()), ALICE);
     let done = Arc::new(AtomicBool::new(false));
     let reader_done = Arc::clone(&done);
     let reader = std::thread::spawn(move || {
@@ -745,14 +988,24 @@ fn a_conflated_watch_keeps_its_cadence_and_ends_on_a_client_close_during_a_susta
     let mut n = 0u64;
     while !done.load(Ordering::SeqCst) && burst.elapsed() < Duration::from_secs(20) {
         n += 1;
-        s.stub.tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, n, n);
+        s.stub
+            .tick(Some("CT-1"), &bid_n(n), &bid_n(n + 1), None, n, n);
     }
     let (count, last_gap, ended, took) = reader.join().unwrap();
     assert!(n > 100, "the burst was too small to prove anything: {n}");
     // Nominally 15 messages in 1.5 s; the margins absorb a loaded machine, a starved timer sends about none.
-    assert!((5..=25).contains(&count), "messages during the burst: {count} (burst {n} ticks)");
-    assert!(last_gap < Duration::from_millis(1000), "gap between messages: {last_gap:?}");
-    assert!(ended && took < Duration::from_secs(2), "close not answered promptly: ended={ended} took={took:?}");
+    assert!(
+        (5..=25).contains(&count),
+        "messages during the burst: {count} (burst {n} ticks)"
+    );
+    assert!(
+        last_gap < Duration::from_millis(1000),
+        "gap between messages: {last_gap:?}"
+    );
+    assert!(
+        ended && took < Duration::from_secs(2),
+        "close not answered promptly: ended={ended} took={took:?}"
+    );
 }
 
 #[test]
@@ -760,7 +1013,11 @@ fn balance_is_read_and_watched_once_the_engine_reports_it() {
     let mut s = setup();
     let balance = format!("{CT1}/balance");
     let (status, err) = s.server.get(&balance, Some(ALICE));
-    assert_eq!((status, code(&err)), (404, Some("not_found")), "absent until reported");
+    assert_eq!(
+        (status, code(&err)),
+        (404, Some("not_found")),
+        "absent until reported"
+    );
     let mut watch = s.server.ws(&balance, ALICE);
     s.stub.send(&EngineMessage::AccountBalance {
         account: "CT-1".into(),
@@ -778,14 +1035,20 @@ fn balance_is_read_and_watched_once_the_engine_reports_it() {
     );
     // A watch that opens later starts with the last balance; a change is delivered.
     let mut late = s.server.ws(&balance, ALICE);
-    assert_eq!(late.next_of_type("balance", Duration::from_secs(5))["balance"], "1000.00");
+    assert_eq!(
+        late.next_of_type("balance", Duration::from_secs(5))["balance"],
+        "1000.00"
+    );
     s.stub.send(&EngineMessage::AccountBalance {
         account: "CT-1".into(),
         currency: "USD".into(),
         balance: "1010.50".into(),
         ts_event: 9,
     });
-    assert_eq!(late.next_of_type("balance", Duration::from_secs(10))["balance"], "1010.50");
+    assert_eq!(
+        late.next_of_type("balance", Duration::from_secs(10))["balance"],
+        "1010.50"
+    );
     // It is alice's: bob gets 403 for it, and the balance of another account stays separate.
     assert_eq!(s.server.get(&balance, Some(BOB)).0, 403);
     assert_eq!(s.server.get(&format!("{CT2}/balance"), Some(BOB)).0, 404);
@@ -798,7 +1061,8 @@ fn balance_is_read_and_watched_once_the_engine_reports_it() {
 fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
     let mut s = setup();
     grow_ct1(&mut s.stub, "Fusion Markets");
-    let search = |query: &str, token: &str| s.server.get(&format!("/v1/ns/search?{query}"), Some(token));
+    let search =
+        |query: &str, token: &str| s.server.get(&format!("/v1/ns/search?{query}"), Some(token));
     let paths = |body: &Value| -> Vec<String> {
         body["results"]
             .as_array()
@@ -810,7 +1074,10 @@ fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
     // Wait for the update: the BTC/USD instrument exists.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while paths(&search("q=btc", ALICE).1).is_empty() {
-        assert!(std::time::Instant::now() < deadline, "the account update never arrived");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the account update never arrived"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     // Ranking: exact (EUR), then prefix (EURUSD on two accounts, by path), then substring (XEUR).
@@ -833,12 +1100,22 @@ fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
                "environment":"demo"})
     );
     // Case-insensitive, and a match in the title counts (the description names the dollar).
-    assert_eq!(paths(&search("q=EUR&kind=instrument", ALICE).1), paths(&body));
-    assert!(paths(&search("q=bitcoin", ALICE).1).iter().any(|p| p.ends_with("BTC%2FUSD")));
+    assert_eq!(
+        paths(&search("q=EUR&kind=instrument", ALICE).1),
+        paths(&body)
+    );
+    assert!(
+        paths(&search("q=bitcoin", ALICE).1)
+            .iter()
+            .any(|p| p.ends_with("BTC%2FUSD"))
+    );
     // An empty q lists everything readable of the filtered kinds, accounts first by path.
     let (_, all) = search("", ALICE);
     assert_eq!(
-        paths(&all).iter().filter(|p| !p.contains("/instruments/")).collect::<Vec<_>>(),
+        paths(&all)
+            .iter()
+            .filter(|p| !p.contains("/instruments/"))
+            .collect::<Vec<_>>(),
         [CT1_NAME, "adapter:/sim/TickBrew/sim/SIM-9"]
     );
     // Filters are exact and optional.
@@ -850,29 +1127,54 @@ fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
             .map(|r| r["kind"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert!(kinds(&search("kind=account", ALICE).1).iter().all(|k| k == "account"));
-    assert_eq!(paths(&search("kind=account", ALICE).1), [CT1_NAME, "adapter:/sim/TickBrew/sim/SIM-9"]);
+    assert!(
+        kinds(&search("kind=account", ALICE).1)
+            .iter()
+            .all(|k| k == "account")
+    );
+    assert_eq!(
+        paths(&search("kind=account", ALICE).1),
+        [CT1_NAME, "adapter:/sim/TickBrew/sim/SIM-9"]
+    );
     assert!(
         paths(&search("kind=instrument&adapter=sim", ALICE).1)
             .iter()
             .all(|p| p.starts_with("adapter:/sim/"))
     );
-    assert_eq!(paths(&search("kind=account&environment=sim", ALICE).1), ["adapter:/sim/TickBrew/sim/SIM-9"]);
+    assert_eq!(
+        paths(&search("kind=account&environment=sim", ALICE).1),
+        ["adapter:/sim/TickBrew/sim/SIM-9"]
+    );
     assert_eq!(
         paths(&search("instrument_kind=currency_pair", ALICE).1),
         [format!("{CT1_NAME}/instruments/currency_pair/BTC%2FUSD")]
     );
-    assert_eq!(paths(&search("adapter=CTRADER", ALICE).1), Vec::<String>::new(), "exact, case-sensitive");
+    assert_eq!(
+        paths(&search("adapter=CTRADER", ALICE).1),
+        Vec::<String>::new(),
+        "exact, case-sensitive"
+    );
     // limit and truncated.
     let (_, limited) = search("q=eur&kind=instrument&limit=2", ALICE);
     assert_eq!(paths(&limited).len(), 2);
     assert_eq!(limited["truncated"], true);
     assert_eq!(paths(&limited), paths(&body)[..2]);
     let (_, exact) = search("q=eur&kind=instrument&limit=4", ALICE);
-    assert_eq!((paths(&exact).len(), exact["truncated"].clone()), (4, json!(false)));
+    assert_eq!(
+        (paths(&exact).len(), exact["truncated"].clone()),
+        (4, json!(false))
+    );
     assert_eq!(search("limit=200", ALICE).0, 200);
     assert_eq!(search("limit=1", ALICE).0, 200);
-    for bad in ["limit=0", "limit=201", "limit=-1", "limit=abc", "limit=", "limit=1.5", "kind=order"] {
+    for bad in [
+        "limit=0",
+        "limit=201",
+        "limit=-1",
+        "limit=abc",
+        "limit=",
+        "limit=1.5",
+        "kind=order",
+    ] {
         let (status, err) = search(bad, ALICE);
         assert_eq!((status, code(&err)), (400, Some("invalid")), "{bad}");
     }
@@ -886,14 +1188,27 @@ fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
         ]
     );
     assert!(paths(&search("q=btc", BOB).1).is_empty());
-    assert!(paths(&search("q=10161651", BOB).1).is_empty(), "another user's account number is not found");
+    assert!(
+        paths(&search("q=10161651", BOB).1).is_empty(),
+        "another user's account number is not found"
+    );
     // A grant makes the account (and its instruments) findable.
-    let (status, _) = s.server.post(CT1, ALICE, &json!({"op":"grant","user":"bob","rights":["read"]}));
+    let (status, _) = s.server.post(
+        CT1,
+        ALICE,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
     assert_eq!(status, 200);
-    assert!(paths(&search("q=btc", BOB).1).iter().any(|p| p.ends_with("BTC%2FUSD")));
+    assert!(
+        paths(&search("q=btc", BOB).1)
+            .iter()
+            .any(|p| p.ends_with("BTC%2FUSD"))
+    );
     // Search is read only and needs a token.
     assert_eq!(s.server.get("/v1/ns/search", None).0, 401);
-    let (status, _) = s.server.post("/v1/ns/search", ALICE, &json!({"op":"submit"}));
+    let (status, _) = s
+        .server
+        .post("/v1/ns/search", ALICE, &json!({"op":"submit"}));
     assert_eq!(status, 404);
     assert_eq!(s.server.get("/v1/ns/search/x", Some(ALICE)).0, 404);
 }
@@ -902,14 +1217,24 @@ fn search_ranks_filters_limits_and_only_finds_what_the_caller_can_read() {
 fn an_unknown_account_and_a_foreign_one_are_the_same_403() {
     let s = setup();
     let unknown = "/v1/ns/adapter/cTrader/Fusion%20Markets/demo/99999999";
-    for tail in ["", "/balance", "/orders", "/positions", "/instruments", "/instruments/cfd/EURUSD/quotes"] {
+    for tail in [
+        "",
+        "/balance",
+        "/orders",
+        "/positions",
+        "/instruments",
+        "/instruments/cfd/EURUSD/quotes",
+    ] {
         let foreign = s.server.get(&format!("{CT1}{tail}"), Some(BOB));
         let missing = s.server.get(&format!("{unknown}{tail}"), Some(BOB));
         assert_eq!(foreign.0, 403, "{tail}");
         assert_eq!(foreign.1["error"]["code"], "forbidden");
         // The message differs only by the path it echoes.
         let message = |r: &(u16, Value), name: &str| {
-            r.1["error"]["message"].as_str().unwrap().replace(name, "<NAME>")
+            r.1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .replace(name, "<NAME>")
         };
         assert_eq!(
             message(&foreign, "/adapter/cTrader/Fusion%20Markets/demo/10161651"),
@@ -917,11 +1242,17 @@ fn an_unknown_account_and_a_foreign_one_are_the_same_403() {
             "{tail}"
         );
         // The owner of nothing is refused too: nobody owns an unknown name.
-        assert_eq!(s.server.get(&format!("{unknown}{tail}"), Some(ALICE)).0, 403, "{tail}");
+        assert_eq!(
+            s.server.get(&format!("{unknown}{tail}"), Some(ALICE)).0,
+            403,
+            "{tail}"
+        );
     }
     // Exec and watch alike, with a body that would otherwise be invalid.
     for path in [CT1, unknown] {
-        let (status, err) = s.server.post(&format!("{path}/orders"), BOB, &json!({"x":1}));
+        let (status, err) = s
+            .server
+            .post(&format!("{path}/orders"), BOB, &json!({"x":1}));
         assert_eq!((status, code(&err)), (403, Some("forbidden")), "{path}");
         assert!(matches!(
             Ws::open(s.server.addr, &format!("{path}/orders"), BOB),
@@ -945,12 +1276,20 @@ fn v1_paths_are_gone_and_users_me_names_the_caller() {
         let (status, _) = s.server.post(path, ALICE, &json!({"op":"submit"}));
         assert_eq!(status, 404, "POST {path}");
     }
-    assert_eq!(s.server.get("/v1/ns/users/me", Some(ALICE)), (200, json!({"user":"alice"})));
-    assert_eq!(s.server.get("/v1/whoami", Some(ALICE)), (200, json!({"user":"alice"})));
+    assert_eq!(
+        s.server.get("/v1/ns/users/me", Some(ALICE)),
+        (200, json!({"user":"alice"}))
+    );
+    assert_eq!(
+        s.server.get("/v1/whoami", Some(ALICE)),
+        (200, json!({"user":"alice"}))
+    );
     assert_eq!(s.server.get("/v1/ns/users", Some(ALICE)).0, 404);
     assert_eq!(s.server.get("/v1/ns/users/bob", Some(ALICE)).0, 404);
     assert_eq!(s.server.get("/v1/ns/users/me", None).0, 401);
-    let (status, _) = s.server.post("/v1/ns/users/me", ALICE, &json!({"op":"submit"}));
+    let (status, _) = s
+        .server
+        .post("/v1/ns/users/me", ALICE, &json!({"op":"submit"}));
     assert_eq!(status, 404);
 }
 
@@ -958,13 +1297,20 @@ fn v1_paths_are_gone_and_users_me_names_the_caller() {
 fn submit_names_the_instrument_relative_to_the_account_and_records_carry_the_account_path() {
     let mut s = setup();
     grow_ct1(&mut s.stub, "Fusion Markets");
-    wait_status(&s.server, &format!("{CT1}/instruments/currency_pair/BTC%2FUSD"), ALICE, 200);
+    wait_status(
+        &s.server,
+        &format!("{CT1}/instruments/currency_pair/BTC%2FUSD"),
+        ALICE,
+        200,
+    );
     let orders = format!("{CT1}/orders");
     let id = ID_A;
     let submit = |fields: Value| {
         let mut body = json!({"op":"submit","command_id":id,"side":"buy","order_type":"limit",
                               "quantity":"1000","price":"1.08000"});
-        body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
         s.server.post(&orders, ALICE, &body)
     };
     // The v1 `symbol` field is gone; the kind must be the one the account's instrument has; the symbol is one
@@ -983,24 +1329,44 @@ fn submit_names_the_instrument_relative_to_the_account_and_records_carry_the_acc
         let (status, err) = submit(bad.clone());
         assert_eq!((status, code(&err)), (400, Some("invalid")), "{bad}");
     }
-    assert!(s.stub.commands.try_recv().is_err(), "refused submits never reached the engine");
+    assert!(
+        s.stub.commands.try_recv().is_err(),
+        "refused submits never reached the engine"
+    );
     // A venue symbol with a slash travels as the raw symbol to the engine, with the account id of the wire.
     let (status, body) = submit(json!({"instrument":"currency_pair/BTC%2FUSD"}));
     assert_eq!(status, 202, "{body}");
     assert_eq!(body["order"]["path"], CT1_NAME);
     assert_eq!(body["order"]["symbol"], "BTC/USD");
-    assert!(body["order"].get("account").is_none(), "the v1 `account` field is replaced by `path`");
-    let sent = s.stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        body["order"].get("account").is_none(),
+        "the v1 `account` field is replaced by `path`"
+    );
+    let sent = s
+        .stub
+        .commands
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
     assert_eq!(
-        (sent["type"].clone(), sent["account"].clone(), sent["symbol"].clone()),
+        (
+            sent["type"].clone(),
+            sent["account"].clone(),
+            sent["symbol"].clone()
+        ),
         (json!("submit_order"), json!("CT-1"), json!("BTC/USD"))
     );
     // The order lives under the account's canonical name; another account does not see it.
     let (_, list) = s.server.get(&orders, Some(ALICE));
     assert_eq!(list["orders"][0]["path"], CT1_NAME);
     let (status, one) = s.server.get(&format!("{orders}/{id}"), Some(ALICE));
-    assert_eq!((status, one["order"]["command_id"].clone()), (200, json!(id)));
-    assert_eq!(s.server.get(&format!("{CT2}/orders/{id}"), Some(BOB)).0, 404);
+    assert_eq!(
+        (status, one["order"]["command_id"].clone()),
+        (200, json!(id))
+    );
+    assert_eq!(
+        s.server.get(&format!("{CT2}/orders/{id}"), Some(BOB)).0,
+        404
+    );
     // Cancel travels with the account id of the wire as well.
     let (status, _) = s.server.post(
         &format!("{orders}/{id}"),
@@ -1008,16 +1374,30 @@ fn submit_names_the_instrument_relative_to_the_account_and_records_carry_the_acc
         &json!({"op":"cancel","command_id":ID_B}),
     );
     assert_eq!(status, 202);
-    let sent = s.stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!((sent["type"].clone(), sent["account"].clone()), (json!("cancel_order"), json!("CT-1")));
+    let sent = s
+        .stub
+        .commands
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        (sent["type"].clone(), sent["account"].clone()),
+        (json!("cancel_order"), json!("CT-1"))
+    );
 }
 
 #[test]
 fn an_account_update_renames_the_account_and_the_old_name_stops_existing() {
     let mut s = setup();
-    assert_eq!(s.server.get(&format!("{CT1}/instruments"), Some(ALICE)).0, 200);
+    assert_eq!(
+        s.server.get(&format!("{CT1}/instruments"), Some(ALICE)).0,
+        200
+    );
     let renamed = "/v1/ns/adapter/cTrader/Fusion%20Markets%20Ltd/demo/10161651";
-    assert_eq!(s.server.get(renamed, Some(ALICE)).0, 403, "not announced yet: it does not exist");
+    assert_eq!(
+        s.server.get(renamed, Some(ALICE)).0,
+        403,
+        "not announced yet: it does not exist"
+    );
     grow_ct1(&mut s.stub, "Fusion Markets Ltd");
     wait_status(&s.server, renamed, ALICE, 200);
     // The old name is nobody's now, for its owner too; the new one is alice's, with the same grants rules.
@@ -1076,14 +1456,24 @@ fn expect_renamed(watch: &mut Ws, new_name: &str, what: &str) {
 fn a_rename_moves_the_owner_and_the_grants_and_closes_every_watch_under_the_old_name() {
     let mut s = setup();
     let old_quotes = format!("{CT1}/instruments/cfd/EURUSD/quotes");
-    let (status, _) = s.server.post(CT1, ALICE, &json!({"op":"grant","user":"bob","rights":["read"]}));
+    let (status, _) = s.server.post(
+        CT1,
+        ALICE,
+        &json!({"op":"grant","user":"bob","rights":["read"]}),
+    );
     assert_eq!(status, 200);
     let mut watches = vec![
         ("bob quotes", s.server.ws(&old_quotes, BOB)),
         ("bob orders", s.server.ws(&format!("{CT1}/orders"), BOB)),
         ("alice orders", s.server.ws(&format!("{CT1}/orders"), ALICE)),
-        ("alice positions", s.server.ws(&format!("{CT1}/positions"), ALICE)),
-        ("alice balance", s.server.ws(&format!("{CT1}/balance"), ALICE)),
+        (
+            "alice positions",
+            s.server.ws(&format!("{CT1}/positions"), ALICE),
+        ),
+        (
+            "alice balance",
+            s.server.ws(&format!("{CT1}/balance"), ALICE),
+        ),
     ];
     let renamed = "/v1/ns/adapter/cTrader/Fusion%20Markets%20Ltd/demo/10161651";
     let renamed_name = "adapter:/cTrader/Fusion%20Markets%20Ltd/demo/10161651";
@@ -1096,25 +1486,47 @@ fn a_rename_moves_the_owner_and_the_grants_and_closes_every_watch_under_the_old_
     let (_, info) = s.server.get(renamed, Some(ALICE));
     assert_eq!(info["grants"], json!([{"user":"bob","rights":["read"]}]));
     assert_eq!(s.server.get(&format!("{renamed}/orders"), Some(BOB)).0, 200);
-    assert_eq!(s.server.get(&format!("{renamed}/instruments/cfd/EURUSD"), Some(BOB)).0, 200);
+    assert_eq!(
+        s.server
+            .get(&format!("{renamed}/instruments/cfd/EURUSD"), Some(BOB))
+            .0,
+        200
+    );
     // Under the old name the owner, the grantee and a stranger get the same 403.
     let message = |token: &str| {
         let (status, err) = s.server.get(&format!("{CT1}/orders"), Some(token));
         assert_eq!((status, code(&err)), (403, Some("forbidden")), "{token}");
-        err["error"]["message"].as_str().unwrap().replace("alice", "<U>").replace("bob", "<U>")
+        err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .replace("alice", "<U>")
+            .replace("bob", "<U>")
     };
     assert_eq!(message(ALICE), message(BOB));
-    assert_eq!(s.server.get(&format!("{CT2}/orders"), Some(ALICE)).0, 403, "a stranger");
+    assert_eq!(
+        s.server.get(&format!("{CT2}/orders"), Some(ALICE)).0,
+        403,
+        "a stranger"
+    );
     // A watch opened on the old name is refused like any other unknown name.
     assert!(matches!(
         Ws::open(s.server.addr, &format!("{CT1}/orders"), BOB),
         Err(tungstenite::Error::Http(r)) if r.status() == 403
     ));
     // Another account that is later announced under the old name grants the old grantee nothing.
-    announce(&mut s.stub, "SIM-9", ["cTrader", "Fusion Markets", "demo", "10161651"], vec![]);
+    announce(
+        &mut s.stub,
+        "SIM-9",
+        ["cTrader", "Fusion Markets", "demo", "10161651"],
+        vec![],
+    );
     let info = wait_status(&s.server, CT1, ALICE, 200);
     assert_eq!(info["grants"], json!([]));
-    assert_eq!(s.server.get(CT1, Some(BOB)).0, 403, "the old grantee has no right on the new holder of the name");
+    assert_eq!(
+        s.server.get(CT1, Some(BOB)).0,
+        403,
+        "the old grantee has no right on the new holder of the name"
+    );
     assert_eq!(s.server.get(&format!("{CT1}/orders"), Some(BOB)).0, 403);
     // The renamed account keeps its grant.
     assert_eq!(s.server.get(&format!("{renamed}/orders"), Some(BOB)).0, 200);
@@ -1124,7 +1536,12 @@ fn a_rename_moves_the_owner_and_the_grants_and_closes_every_watch_under_the_old_
 fn an_encoded_plus_is_not_a_hex_digit() {
     let mut s = setup();
     grow_ct1(&mut s.stub, "Fusion Markets");
-    wait_status(&s.server, &format!("{CT1}/instruments/currency_pair/BTC%2FUSD"), ALICE, 200);
+    wait_status(
+        &s.server,
+        &format!("{CT1}/instruments/currency_pair/BTC%2FUSD"),
+        ALICE,
+        200,
+    );
     for path in [
         "/v1/ns/adapter/cTrader/%+A".to_owned(),
         format!("{CT1}/instruments/cfd/%+A"),
@@ -1145,7 +1562,15 @@ fn an_encoded_plus_is_not_a_hex_digit() {
     assert!(s.stub.commands.try_recv().is_err());
     // Real escapes still decode, upper or lower case.
     assert_eq!(s.server.get("/v1/ns/search?q=%42tc", Some(ALICE)).0, 200);
-    assert_eq!(s.server.get(&format!("{CT1}/instruments/currency_pair/BTC%2fUSD"), Some(ALICE)).0, 200);
+    assert_eq!(
+        s.server
+            .get(
+                &format!("{CT1}/instruments/currency_pair/BTC%2fUSD"),
+                Some(ALICE)
+            )
+            .0,
+        200
+    );
 }
 
 #[test]
@@ -1156,8 +1581,18 @@ fn a_modify_is_checked_against_the_grid_of_the_orders_own_instrument_kind() {
     coarse.tick_size = "0.01".into();
     coarse.price_precision = 2;
     let fine = instrument("X", "currency_pair", None, &ids);
-    announce(&mut s.stub, "CT-1", ["cTrader", "Fusion Markets", "demo", "10161651"], vec![coarse, fine]);
-    wait_status(&s.server, &format!("{CT1}/instruments/currency_pair/X"), ALICE, 200);
+    announce(
+        &mut s.stub,
+        "CT-1",
+        ["cTrader", "Fusion Markets", "demo", "10161651"],
+        vec![coarse, fine],
+    );
+    wait_status(
+        &s.server,
+        &format!("{CT1}/instruments/currency_pair/X"),
+        ALICE,
+        200,
+    );
     let orders = format!("{CT1}/orders");
     let submit = |kind: &str, id: &str, price: &str| {
         s.server.post(
@@ -1171,7 +1606,10 @@ fn a_modify_is_checked_against_the_grid_of_the_orders_own_instrument_kind() {
     assert_eq!(submit("cfd", ID_C, "1.08123").0, 400);
     let (status, body) = submit("currency_pair", ID_A, "1.08123");
     assert_eq!(status, 202, "{body}");
-    assert!(body["order"].get("kind").is_none(), "the kind stays internal: the order record has no such field");
+    assert!(
+        body["order"].get("kind").is_none(),
+        "the kind stays internal: the order record has no such field"
+    );
     let modify = |id: &str, command: &str, price: &str| {
         s.server.post(
             &format!("{orders}/{id}"),
@@ -1200,7 +1638,12 @@ fn an_announcement_with_an_unusable_name_part_or_a_name_another_account_holds_is
         for bad in ["", ".", ".."] {
             let mut parts = ct1;
             parts[field] = bad;
-            announce(&mut s.stub, "CT-1", parts, vec![instrument("EURUSD", "cfd", None, &ids)]);
+            announce(
+                &mut s.stub,
+                "CT-1",
+                parts,
+                vec![instrument("EURUSD", "cfd", None, &ids)],
+            );
         }
     }
     // Another account asks for the name CT-1 holds: the first holder keeps the name and its owner.
@@ -1212,14 +1655,28 @@ fn an_announcement_with_an_unusable_name_part_or_a_name_another_account_holds_is
         ["sim", "TickBrew", "sim", "SIM-9"],
         vec![instrument("SENTINEL", "cfd", None, &["SIM-9"])],
     );
-    wait_status(&s.server, &format!("{SIM9}/instruments/cfd/SENTINEL"), ALICE, 200);
+    wait_status(
+        &s.server,
+        &format!("{SIM9}/instruments/cfd/SENTINEL"),
+        ALICE,
+        200,
+    );
     let (status, info) = s.server.get(CT1, Some(ALICE));
     assert_eq!(status, 200, "CT-1 kept its name: {info}");
     assert_eq!(info["owner"], "alice");
     assert_eq!(info["oms"], "hedging");
-    assert_eq!(s.server.get(CT1, Some(BOB)).0, 403, "bob does not own the name CT-2 asked for");
+    assert_eq!(
+        s.server.get(CT1, Some(BOB)).0,
+        403,
+        "bob does not own the name CT-2 asked for"
+    );
     // CT-2 keeps the name it was announced with in hello.
     assert_eq!(s.server.get(CT2, Some(BOB)).1["owner"], "bob");
-    let (_, level) = s.server.get("/v1/ns/adapter/cTrader/Fusion%20Markets/demo", Some(ALICE));
-    assert_eq!(level["children"], json!([{"name":"10161651","path":CT1_NAME}]));
+    let (_, level) = s
+        .server
+        .get("/v1/ns/adapter/cTrader/Fusion%20Markets/demo", Some(ALICE));
+    assert_eq!(
+        level["children"],
+        json!([{"name":"10161651","path":CT1_NAME}])
+    );
 }

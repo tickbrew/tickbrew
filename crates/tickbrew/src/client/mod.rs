@@ -377,7 +377,9 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
         Some(p) => normalize_path(p)?,
     };
     if command == "exec" && path.contains('?') {
-        return Err("exec takes no query (?...) in its path; put the parameters in the JSON body".into());
+        return Err(
+            "exec takes no query (?...) in its path; put the parameters in the JSON body".into(),
+        );
     }
     if parsed.positional.len() > max {
         return Err(format!("unexpected argument {:?}", parsed.positional[max]));
@@ -481,10 +483,19 @@ mod tests {
     #[test]
     fn a_lowercase_scheme_followed_by_slash_query_or_nothing_is_rewritten_to_the_http_form() {
         for (given, want) in [
-            ("adapter:/sim/TickBrew/sim/SIM-001/orders", "adapter/sim/TickBrew/sim/SIM-001/orders"),
-            ("adapter:/cTrader/Fusion%20Markets/", "adapter/cTrader/Fusion%20Markets/"),
+            (
+                "adapter:/sim/TickBrew/sim/SIM-001/orders",
+                "adapter/sim/TickBrew/sim/SIM-001/orders",
+            ),
+            (
+                "adapter:/cTrader/Fusion%20Markets/",
+                "adapter/cTrader/Fusion%20Markets/",
+            ),
             ("users:/me", "users/me"),
-            ("search:?q=eur&kind=instrument", "search?q=eur&kind=instrument"),
+            (
+                "search:?q=eur&kind=instrument",
+                "search?q=eur&kind=instrument",
+            ),
             ("adapter:", "adapter"),
             ("adapter:/", "adapter"),
             // The HTTP form, with or without a leading slash, is what it was.
@@ -498,9 +509,18 @@ mod tests {
 
     #[test]
     fn a_query_is_never_trimmed() {
-        assert_eq!(normalize_path("search:?q=BTC/").as_deref(), Ok("search?q=BTC/"));
-        assert_eq!(normalize_path("search:?q=a/&kind=instrument/").as_deref(), Ok("search?q=a/&kind=instrument/"));
-        assert_eq!(normalize_path("search?q=BTC/").as_deref(), Ok("search?q=BTC/"));
+        assert_eq!(
+            normalize_path("search:?q=BTC/").as_deref(),
+            Ok("search?q=BTC/")
+        );
+        assert_eq!(
+            normalize_path("search:?q=a/&kind=instrument/").as_deref(),
+            Ok("search?q=a/&kind=instrument/")
+        );
+        assert_eq!(
+            normalize_path("search?q=BTC/").as_deref(),
+            Ok("search?q=BTC/")
+        );
     }
 
     #[test]
@@ -515,7 +535,11 @@ mod tests {
         ] {
             assert_eq!(normalize_path(given).as_deref(), Ok(given), "{given}");
         }
-        assert_eq!(normalize_path("/a:b/c").as_deref(), Ok("a:b/c"), "a leading slash was always trimmed");
+        assert_eq!(
+            normalize_path("/a:b/c").as_deref(),
+            Ok("a:b/c"),
+            "a leading slash was always trimmed"
+        );
     }
 
     #[test]

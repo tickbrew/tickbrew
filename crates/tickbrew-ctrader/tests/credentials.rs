@@ -1,7 +1,10 @@
 use tickbrew_ctrader::credentials::{self, ConfigError};
 
 fn scratch() -> tempfile::TempDir {
-    tempfile::Builder::new().prefix("ctrader-creds-test-").tempdir_in("/var/tmp").unwrap()
+    tempfile::Builder::new()
+        .prefix("ctrader-creds-test-")
+        .tempdir_in("/var/tmp")
+        .unwrap()
 }
 
 fn write_config(dir: &tempfile::TempDir, env: &str, mode: u32) -> std::path::PathBuf {
@@ -48,7 +51,11 @@ fn debug_redacts_every_secret() {
 fn invalid_file_errors_do_not_echo_contents() {
     let d = scratch();
     let p = write_config(&d, "demo", 0o600);
-    std::fs::write(&p, "client_id = \"CID-SECRET\"\nbroken = = \"REF-SECRET\"\n").unwrap();
+    std::fs::write(
+        &p,
+        "client_id = \"CID-SECRET\"\nbroken = = \"REF-SECRET\"\n",
+    )
+    .unwrap();
     let e = credentials::load(&p).unwrap_err();
     assert!(matches!(e, ConfigError::Invalid { .. }));
     assert!(!format!("{e} {e:?}").contains("SECRET"));
@@ -58,7 +65,10 @@ fn invalid_file_errors_do_not_echo_contents() {
 fn a_missing_file_is_unreadable() {
     let d = scratch();
     let e = credentials::load(&d.path().join("missing.toml")).unwrap_err();
-    assert!(matches!(e, ConfigError::Unreadable(std::io::ErrorKind::NotFound)));
+    assert!(matches!(
+        e,
+        ConfigError::Unreadable(std::io::ErrorKind::NotFound)
+    ));
 }
 
 // F6: a credentials file inside a git working tree is refused before its contents are read.
@@ -140,54 +150,86 @@ fn write_private(p: &std::path::Path) {
 fn the_git_rule_covers_the_configured_path_and_the_resolved_file() {
     use std::os::unix::fs::symlink;
     // (name, builds the layout under the scratch root and returns the path to load, expected refusal)
-    type Case = (&'static str, fn(&std::path::Path) -> std::path::PathBuf, bool);
+    type Case = (
+        &'static str,
+        fn(&std::path::Path) -> std::path::PathBuf,
+        bool,
+    );
     let cases: [Case; 7] = [
-        ("file in repo with .git dir", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            write_private(&r.join("repo/c.toml"));
-            r.join("repo/c.toml")
-        }, true),
-        ("file in repo/sub", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
-            write_private(&r.join("repo/sub/c.toml"));
-            r.join("repo/sub/c.toml")
-        }, true),
-        (".git as a plain file", |r| {
-            std::fs::create_dir_all(r.join("repo")).unwrap();
-            std::fs::write(r.join("repo/.git"), "gitdir: /elsewhere\n").unwrap();
-            write_private(&r.join("repo/c.toml"));
-            r.join("repo/c.toml")
-        }, true),
-        ("outside link to a file in repo/sub", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
-            std::fs::create_dir_all(r.join("outside")).unwrap();
-            write_private(&r.join("repo/sub/c.toml"));
-            symlink(r.join("repo/sub/c.toml"), r.join("outside/link-in.toml")).unwrap();
-            r.join("outside/link-in.toml")
-        }, true),
-        ("outside directory link into repo/sub", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(r.join("repo/sub")).unwrap();
-            std::fs::create_dir_all(r.join("outside")).unwrap();
-            write_private(&r.join("repo/sub/c.toml"));
-            symlink(r.join("repo/sub"), r.join("outside/dirlink")).unwrap();
-            r.join("outside/dirlink/c.toml")
-        }, true),
-        ("link inside repo pointing outside", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(r.join("outside")).unwrap();
-            write_private(&r.join("outside/c.toml"));
-            symlink(r.join("outside/c.toml"), r.join("repo/link-out.toml")).unwrap();
-            r.join("repo/link-out.toml")
-        }, true),
-        ("control outside any tree", |r| {
-            std::fs::create_dir_all(r.join("repo/.git")).unwrap();
-            std::fs::create_dir_all(r.join("outside")).unwrap();
-            write_private(&r.join("outside/c.toml"));
-            r.join("outside/c.toml")
-        }, false),
+        (
+            "file in repo with .git dir",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                write_private(&r.join("repo/c.toml"));
+                r.join("repo/c.toml")
+            },
+            true,
+        ),
+        (
+            "file in repo/sub",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+                write_private(&r.join("repo/sub/c.toml"));
+                r.join("repo/sub/c.toml")
+            },
+            true,
+        ),
+        (
+            ".git as a plain file",
+            |r| {
+                std::fs::create_dir_all(r.join("repo")).unwrap();
+                std::fs::write(r.join("repo/.git"), "gitdir: /elsewhere\n").unwrap();
+                write_private(&r.join("repo/c.toml"));
+                r.join("repo/c.toml")
+            },
+            true,
+        ),
+        (
+            "outside link to a file in repo/sub",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+                std::fs::create_dir_all(r.join("outside")).unwrap();
+                write_private(&r.join("repo/sub/c.toml"));
+                symlink(r.join("repo/sub/c.toml"), r.join("outside/link-in.toml")).unwrap();
+                r.join("outside/link-in.toml")
+            },
+            true,
+        ),
+        (
+            "outside directory link into repo/sub",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                std::fs::create_dir_all(r.join("repo/sub")).unwrap();
+                std::fs::create_dir_all(r.join("outside")).unwrap();
+                write_private(&r.join("repo/sub/c.toml"));
+                symlink(r.join("repo/sub"), r.join("outside/dirlink")).unwrap();
+                r.join("outside/dirlink/c.toml")
+            },
+            true,
+        ),
+        (
+            "link inside repo pointing outside",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                std::fs::create_dir_all(r.join("outside")).unwrap();
+                write_private(&r.join("outside/c.toml"));
+                symlink(r.join("outside/c.toml"), r.join("repo/link-out.toml")).unwrap();
+                r.join("repo/link-out.toml")
+            },
+            true,
+        ),
+        (
+            "control outside any tree",
+            |r| {
+                std::fs::create_dir_all(r.join("repo/.git")).unwrap();
+                std::fs::create_dir_all(r.join("outside")).unwrap();
+                write_private(&r.join("outside/c.toml"));
+                r.join("outside/c.toml")
+            },
+            false,
+        ),
     ];
     for (name, build, refused) in cases {
         let d = scratch();
@@ -195,7 +237,10 @@ fn the_git_rule_covers_the_configured_path_and_the_resolved_file() {
         let res = credentials::load(&p);
         if refused {
             let e = res.expect_err(name);
-            assert!(matches!(e, ConfigError::InsideGitWorkingTree(_)), "{name}: {e}");
+            assert!(
+                matches!(e, ConfigError::InsideGitWorkingTree(_)),
+                "{name}: {e}"
+            );
             let text = format!("{e} {e:?}");
             assert!(text.contains("git working tree"), "{name}: {text}");
             assert!(!text.contains("SECRET"), "{name}: {text}");
@@ -225,6 +270,12 @@ fn an_unprobeable_git_marker_fails_closed() {
         return; // running with privileges that ignore directory modes
     }
     let e = res.unwrap_err();
-    assert!(matches!(e, ConfigError::Unreadable(std::io::ErrorKind::PermissionDenied)), "{e}");
+    assert!(
+        matches!(
+            e,
+            ConfigError::Unreadable(std::io::ErrorKind::PermissionDenied)
+        ),
+        "{e}"
+    );
     assert!(!format!("{e} {e:?}").contains("SECRET"));
 }

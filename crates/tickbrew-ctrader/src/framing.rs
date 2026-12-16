@@ -25,7 +25,10 @@ impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::FrameTooLarge { len } => {
-                write!(f, "frame of {len} bytes exceeds the {MAX_FRAME_SIZE} byte limit")
+                write!(
+                    f,
+                    "frame of {len} bytes exceeds the {MAX_FRAME_SIZE} byte limit"
+                )
             }
             Self::Decode(e) => write!(f, "invalid ProtoMessage: {e}"),
             Self::EmptyFrame => write!(f, "empty frame"),

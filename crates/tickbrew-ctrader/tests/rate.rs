@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use tickbrew_ctrader::rate::{MAX_HISTORICAL_PER_SECOND, MAX_REQUESTS_PER_SECOND, RateLimiter, WINDOW};
+use tickbrew_ctrader::rate::{
+    MAX_HISTORICAL_PER_SECOND, MAX_REQUESTS_PER_SECOND, RateLimiter, WINDOW,
+};
 use tokio::time::Instant;
 
 #[test]
@@ -52,11 +54,24 @@ fn no_window_holds_more_than_the_limit() {
     let t0 = Instant::now();
     let times: Vec<Instant> = (0..40).map(|i| l.schedule(t0, i % 3 == 0)).collect();
     for (i, &t) in times.iter().enumerate() {
-        let in_window = times.iter().filter(|&&x| x >= t && x < t + Duration::from_secs(1)).count();
-        assert!(in_window <= 5, "{in_window} sends in the second starting at send {i}");
+        let in_window = times
+            .iter()
+            .filter(|&&x| x >= t && x < t + Duration::from_secs(1))
+            .count();
+        assert!(
+            in_window <= 5,
+            "{in_window} sends in the second starting at send {i}"
+        );
     }
     for (i, &t) in times.iter().enumerate().filter(|(i, _)| i % 3 == 0) {
-        let hist = times.iter().enumerate().filter(|(j, x)| j % 3 == 0 && **x >= t && **x < t + Duration::from_secs(1)).count();
-        assert!(hist <= 2, "{hist} historical sends in the second starting at send {i}");
+        let hist = times
+            .iter()
+            .enumerate()
+            .filter(|(j, x)| j % 3 == 0 && **x >= t && **x < t + Duration::from_secs(1))
+            .count();
+        assert!(
+            hist <= 2,
+            "{hist} historical sends in the second starting at send {i}"
+        );
     }
 }

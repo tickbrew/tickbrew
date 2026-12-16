@@ -91,7 +91,11 @@ impl Market {
     pub fn watch(&self, instrument_key: &str) -> WatchSource {
         let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.hub.subscribe(&topic(instrument_key));
-        let initial = last.get(instrument_key).map(with_type).into_iter().collect();
+        let initial = last
+            .get(instrument_key)
+            .map(with_type)
+            .into_iter()
+            .collect();
         WatchSource {
             initial,
             rx,

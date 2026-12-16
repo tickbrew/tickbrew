@@ -890,11 +890,7 @@ fn a_non_socket_file_at_the_path_fails_fast_before_the_node_starts() {
     // The file exists before the engine is spawned, so the check cannot race with the write.
     let scratch = tempfile::tempdir().unwrap();
     let config = scratch.path().join("engine-config.json");
-    std::fs::write(
-        &config,
-        engine_config(path.to_str().unwrap(), &venue.url()),
-    )
-    .unwrap();
+    std::fs::write(&config, engine_config(path.to_str().unwrap(), &venue.url())).unwrap();
     let socket = scratch.path().join("engine.sock");
     std::fs::write(&socket, "not a socket").unwrap();
     let engine = Engine::spawn_at(scratch.path(), &config, &socket, &[]);
@@ -950,10 +946,7 @@ fn an_unopenable_command_log_leaves_no_socket_file() {
         scratch.path(),
         &config,
         &socket,
-        &[
-            std::ffi::OsStr::new("--command-log"),
-            bad_log.as_os_str(),
-        ],
+        &[std::ffi::OsStr::new("--command-log"), bad_log.as_os_str()],
     );
     let (code, err) = engine.exit(Duration::from_secs(60));
     assert!(code.is_some_and(|c| c != 0), "{code:?} {err}");
@@ -978,7 +971,9 @@ fn a_credentials_file_inside_a_git_working_tree_stops_the_engine_with_status_2()
     let (code, err) = engine.exit(Duration::from_secs(60));
     assert_eq!(code, Some(2), "{err}");
     assert!(
-        err.contains("CT-1") && err.contains("git working tree") && err.contains(path.to_str().unwrap()),
+        err.contains("CT-1")
+            && err.contains("git working tree")
+            && err.contains(path.to_str().unwrap()),
         "{err}"
     );
     for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
@@ -1009,7 +1004,10 @@ fn a_credentials_symlink_inside_a_git_working_tree_stops_the_engine_with_status_
     let socket = engine.socket.clone();
     let (code, err) = engine.exit(Duration::from_secs(60));
     assert_eq!(code, Some(2), "{err}");
-    assert!(err.contains("CT-1") && err.contains("git working tree"), "{err}");
+    assert!(
+        err.contains("CT-1") && err.contains("git working tree"),
+        "{err}"
+    );
     for secret in ["CID-SECRET", "CSEC-SECRET", "ACC-SECRET", "REF-SECRET"] {
         assert!(!err.contains(secret), "{secret} leaked");
     }

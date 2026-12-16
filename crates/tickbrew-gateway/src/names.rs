@@ -79,8 +79,9 @@ pub fn canonical_segments(raw: &str) -> Result<Vec<String>, ApiError> {
         if part.is_empty() {
             return Err(ApiError::invalid("a path segment is empty"));
         }
-        let decoded = decode_segment(part)
-            .ok_or_else(|| ApiError::invalid("a path segment is not valid percent-encoded UTF-8"))?;
+        let decoded = decode_segment(part).ok_or_else(|| {
+            ApiError::invalid("a path segment is not valid percent-encoded UTF-8")
+        })?;
         if decoded == "." || decoded == ".." {
             return Err(ApiError::not_found("no such path"));
         }
@@ -94,7 +95,10 @@ pub fn adapter_name<S: AsRef<str>>(segments: &[S]) -> String {
     if segments.is_empty() {
         return "adapter:/".into();
     }
-    let encoded: Vec<String> = segments.iter().map(|s| encode_segment(s.as_ref())).collect();
+    let encoded: Vec<String> = segments
+        .iter()
+        .map(|s| encode_segment(s.as_ref()))
+        .collect();
     format!("adapter:/{}", encoded.join("/"))
 }
 
@@ -127,22 +131,46 @@ mod tests {
     #[test]
     fn a_request_path_is_canonicalized_segment_by_segment() {
         assert_eq!(
-            canonical_segments("adapter/cTrader/Fusion%20Markets/demo/1/instruments/cfd/BTC%2fUSD").unwrap(),
-            ["adapter", "cTrader", "Fusion%20Markets", "demo", "1", "instruments", "cfd", "BTC%2FUSD"]
+            canonical_segments("adapter/cTrader/Fusion%20Markets/demo/1/instruments/cfd/BTC%2fUSD")
+                .unwrap(),
+            [
+                "adapter",
+                "cTrader",
+                "Fusion%20Markets",
+                "demo",
+                "1",
+                "instruments",
+                "cfd",
+                "BTC%2FUSD"
+            ]
         );
-        assert_eq!(canonical_segments("adapter/%7ea").unwrap(), ["adapter", "~a"]);
+        assert_eq!(
+            canonical_segments("adapter/%7ea").unwrap(),
+            ["adapter", "~a"]
+        );
         assert_eq!(canonical_segments("adapter/").unwrap(), ["adapter"]);
         for bad in ["adapter//x", "adapter/x/", "adapter/%zz", "/adapter"] {
-            assert_eq!(canonical_segments(bad).unwrap_err().code, "invalid", "{bad}");
+            assert_eq!(
+                canonical_segments(bad).unwrap_err().code,
+                "invalid",
+                "{bad}"
+            );
         }
         for bad in ["adapter/..", "adapter/%2e%2E/x", "adapter/."] {
-            assert_eq!(canonical_segments(bad).unwrap_err().code, "not_found", "{bad}");
+            assert_eq!(
+                canonical_segments(bad).unwrap_err().code,
+                "not_found",
+                "{bad}"
+            );
         }
     }
 
     #[test]
     fn adapter_names_are_built_from_decoded_segments() {
         assert_eq!(adapter_name::<&str>(&[]), "adapter:/");
-        assert_eq!(adapter_name(&["cTrader", "Fusion Markets"]), "adapter:/cTrader/Fusion%20Markets");
+        assert_eq!(
+            adapter_name(&["cTrader", "Fusion Markets"]),
+            "adapter:/cTrader/Fusion%20Markets"
+        );
     }
 }

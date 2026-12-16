@@ -1144,7 +1144,11 @@ fn config_defines_accounts_and_instruments_in_hello_and_quotes() {
                 bid_size,
                 ask_size,
                 ..
-            } if symbol == "EUR" => Some((ask.clone(), bid_size.clone().unwrap(), ask_size.clone().unwrap())),
+            } if symbol == "EUR" => Some((
+                ask.clone(),
+                bid_size.clone().unwrap(),
+                ask_size.clone().unwrap(),
+            )),
             _ => None,
         })
         .unwrap();
@@ -1184,7 +1188,14 @@ fn a_simulated_quote_carries_its_sizes_and_a_ts_init_equal_to_its_ts_event() {
                 ts_event,
                 ts_init,
                 ..
-            } => Some((account.clone(), symbol.clone(), bid_size.clone(), ask_size.clone(), *ts_event, *ts_init)),
+            } => Some((
+                account.clone(),
+                symbol.clone(),
+                bid_size.clone(),
+                ask_size.clone(),
+                *ts_event,
+                *ts_init,
+            )),
             _ => None,
         })
         .collect();
@@ -1193,7 +1204,11 @@ fn a_simulated_quote_carries_its_sizes_and_a_ts_init_equal_to_its_ts_event() {
         assert_eq!((account.as_deref(), symbol.as_str()), (None, "SYN"));
         assert_eq!(bid_size.as_deref(), Some("10"));
         assert_eq!(ask_size.as_deref(), Some("10"));
-        assert_eq!(*ts_init, Some(*ts_event), "the simulated series uses its own ts for both");
+        assert_eq!(
+            *ts_init,
+            Some(*ts_event),
+            "the simulated series uses its own ts for both"
+        );
     }
     // The timestamps still increase strictly (ts_event behavior is unchanged).
     assert!(quotes.windows(2).all(|w| w[0].4 < w[1].4));
@@ -1315,8 +1330,14 @@ fn script_lines_may_set_the_quoted_size_and_default_to_top_size() {
             .unwrap()
     };
     let s = |v: &str| v.to_owned();
-    assert_eq!(top("EUR"), (s("1.0850"), s("1.0851"), Some(s("3000")), Some(s("3000"))));
-    assert_eq!(top("AAA"), (s("50.00"), s("50.05"), Some(s("20")), Some(s("20"))));
+    assert_eq!(
+        top("EUR"),
+        (s("1.0850"), s("1.0851"), Some(s("3000")), Some(s("3000")))
+    );
+    assert_eq!(
+        top("AAA"),
+        (s("50.00"), s("50.05"), Some(s("20")), Some(s("20")))
+    );
 }
 
 fn exit_status_of_engine_with(config: Option<&str>, extra: &[&str]) -> (Option<i32>, String, bool) {
@@ -4299,7 +4320,11 @@ fn account_balance_is_nautilus_account_state_and_is_replayed_to_a_later_connecti
     );
     assert_eq!(
         balances(&msgs),
-        [expected("DEFAULT-1"), expected("HEDGE-1"), expected("NET-1")]
+        [
+            expected("DEFAULT-1"),
+            expected("HEDGE-1"),
+            expected("NET-1")
+        ]
     );
     drop(first);
     std::thread::sleep(Duration::from_millis(300));
@@ -4308,7 +4333,11 @@ fn account_balance_is_nautilus_account_state_and_is_replayed_to_a_later_connecti
     assert!(matches!(msgs.first(), Some(EngineMessage::Hello { .. })));
     assert_eq!(
         balances(&msgs),
-        [expected("DEFAULT-1"), expected("HEDGE-1"), expected("NET-1")],
+        [
+            expected("DEFAULT-1"),
+            expected("HEDGE-1"),
+            expected("NET-1")
+        ],
         "a later connection gets the last reported balance of every account"
     );
 }
