@@ -20,11 +20,25 @@ In a local simulation with synthetic data, a user can submit one order from a mi
 
 The architect will propose the smallest useful chart interaction and user/account scoping check for this workflow. Live order routing, external broker access, production multi-user administration, and desktop packaging are outside the first demonstration.
 
+## Client decision
+
+- **Client and charting: egui-charts.** The first production client is native Rust on egui-charts, on Linux, macOS and Windows and in the browser through WebAssembly. Vela is no longer the preferred candidate. The read-only spike over the Gateway is in [docs/egui-spike-report.md](docs/egui-spike-report.md). GPUI stays on a passive watch as a native-only alternative; no GPUI spike opens before the order write path, custody, brackets and portfolio, and the active-market stress tests are done.
+- **An egui-free client core.** The `tickbrew-client-core` crate holds the Gateway transport, the reactive stores for market data, the order book, orders, positions and portfolio, the versioned workspace document, and the translation of gestures into trading intents. It does not depend on egui. A thin adapter is the only code that imports egui-charts; it converts decimal strings to `f64` for rendering only. Replacing the UI later must not touch the core.
+- **Workspace layout, docking-ready.** The first workspace follows the layout traders know from TradingView and Quantower, themeable for TickBrew's own identity, with time, range, tick and volume bars. Its state model is docking-ready from the start: identified view instances, link groups by instrument, and a serializable workspace document exposed as a Gateway resource. A docking container (`egui_dock` or `egui_tiles`) waits until a real need appears, such as two DOMs at once or non-chart panels on another monitor.
+- **Two transport lanes.** High-frequency market data is conflated per frame. Order, execution and custody events are delivered strictly, without drops. Nothing is deleted silently on disconnect and an unknown outcome is never resent automatically.
+- **Order custody is visible.** Every order shows where it lives: at the venue (the default), or held by NautilusTrader's `OrderEmulator` in TickBrew's engine, labeled "Local". Engine-held orders that cannot act, because market data or the venue link is missing, are shown as inactive and are not deleted. The client never holds orders. Pending and unknown states stay visible.
+
+## Next phases
+
+1. **Phase 0.** Update this document and fix the base contracts of `tickbrew-client-core`: the docking-ready workspace document, its addressing in the Gateway namespace, permissions, the two transport lanes and the custody states.
+2. **Phase 1 (blocking).** Verify on the cTrader demo account 49906084 only, before the Broker integration closes: that the `nautilus-live` 0.69 node runs the `OrderEmulator` with the cTrader adapter, what happens to emulated orders when market data or the venue link drops, how cTrader answers a stop beyond the market (amended position stop loss and new stop order), whether an already-crossed emulated stop releases at once, and whether the engine's cache database keeps held orders across a restart.
+3. **Phase 2.** Connect the Broker to the Gateway and to the egui-charts client: brackets, the crossed-stop policy, custody and portfolio overlays, and the first operable workspace with time, range, tick and volume bars, in NautilusTrader simulation and on the cTrader demo.
+4. **Phase 3.** Stress tests in an active market (tick bursts, conflation, memory and frame time) before more modules are added.
+
 ## Preferences and open decisions
 
-- **Client and charting.** Vela Charts is the preferred candidate. TickBrew owns the integration that turns chart gestures into trading intents and displays authoritative order state. Evaluate Tauri with Vela alongside a native Rust interface based on chart interaction, responsiveness, memory use on the reference machine, and portability. egui-charts was evaluated as the native Rust candidate, also built for WebAssembly, in a read-only spike over the Gateway; its measurements are in [docs/egui-spike-report.md](docs/egui-spike-report.md).
-- **Broker adapters.** Evaluate cTrader as the first candidate for custom Rust data and execution adapters for NautilusTrader. Consider Ironbeam later for US futures. Interactive Brokers is an existing NautilusTrader integration.
-- **Scripting.** Evaluate PineTS and OpenScript when the product needs user-authored indicators, strategies, or automation.
+- **Broker adapters.** cTrader is the first custom Rust data and execution adapter for NautilusTrader. Consider Ironbeam later for US futures. Interactive Brokers is an existing NautilusTrader integration.
+- **Later stages, not yet designed.** Order flow in the style of ATAS (footprint, tape, DOM heatmap), computed server-side and served as aggregated series. User scripting for indicators, alerts and strategies: OpenScript is the leading candidate, PineTS is no longer the primary runtime; neither is verified. An agent pane in the client, where users' own keys and agent settings live, connected through MCP or ACP. A multi-account journal, and tax consolidation as a separate module.
 
 ## Future directions
 
