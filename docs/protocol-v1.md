@@ -101,11 +101,35 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
 - At startup the engine connects, resolves the account's OMS and currency, and lets NautilusTrader reconcile its
   balance, orders and positions (scoped to the configured symbols). The account is announced with `account_update`,
   never in `hello`, under `adapter:/cTrader/<brokerTitleShort>/<demo|live>/<traderLogin>` (`docs/namespace-v2.md`).
-- Read-only in this slice: the session's request allow-list carries no trading message, so `submit_order`,
-  `cancel_order` and `modify_order` for this account reach NautilusTrader and come back `rejected` with the reason
-  "trading is disabled for cTrader accounts in this slice".
+- Minimal order path (phase 1, demo only): the session's request allow-list carries exactly three trading
+  messages, `ProtoOANewOrderReq`, `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`; every other trading request
+  (closing or amending a position, and so on) is refused by the session before it is sent. `submit_order` sends
+  market, limit, stop and stop-limit orders, `modify_order` amends and `cancel_order` cancels; the order events
+  follow cTrader's answers only, and a cTrader error is carried verbatim in the event's `reason`
+  (`<errorCode>: <description>`). A request whose answer is lost is reported as unknown and never resent; the order
+  keeps its last state reported by cTrader until reconciliation settles it.
 - A connection or authentication failure at startup makes the engine exit nonzero with a message naming the
   account; there is no fallback.
+
+### Cache database (optional)
+
+Without `cache_database` the engine keeps NautilusTrader's cache in memory only: orders held by the engine (Local
+custody) are lost when it stops. With it, NautilusTrader's cache is backed by a database: the engine saves state when
+it stops and loads it when it starts, so held orders survive a restart.
+
+```json
+"cache_database":{"type":"redis","host":"127.0.0.1","port":6379}
+```
+
+- `type` is `redis`: NautilusTrader's Redis cache adapter (`nautilus-infrastructure`), used with a Valkey or Redis
+  server. It is the only type in this slice; an embedded backend for a single-user installation and service
+  databases for larger ones come with the installer.
+- `host` is a loopback address (`127.0.0.1`, `::1` or `localhost`) and `port` a TCP port; default `127.0.0.1` and
+  `6379`. This slice has no username, password or TLS, so any other host is refused at load (exit code `2`).
+- Keys are namespaced by the trader id only (not by the engine's instance id), so a restarted engine finds them;
+  the database is never flushed at start. Two engines must not share one database.
+- If the database cannot be reached at startup the engine exits nonzero with a message naming the host and port;
+  there is no fallback to memory.
 
 ## Engine → Gateway
 
