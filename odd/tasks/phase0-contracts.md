@@ -146,3 +146,7 @@ maintainer asks to publish.
   `sudo dnf install clippy`). No maintainer user test applies: the deliverables are a design contract and a
   format-checked file. Inventory rows for this feature: `infra,progress,inventory format check` `unverified`.
   Next: maintainer decides push and PR; then phase 1.
+- **L11 (2026-12-16, after the PR).** The maintainer installed clippy (`clippy-1.100.0-1.fc45`, the CI toolchain
+  version). `cargo clippy --workspace --all-targets`: no warning in `crates/tickbrew/tests/progress_inventory.rs`;
+  baseline of 19 pre-existing warnings in 11 files, no errors (`-D warnings` stops at `tickbrew-proto`
+  `manual implementation of .is_multiple_of()`). Cleaning them and adding clippy to CI is a separate decision.
