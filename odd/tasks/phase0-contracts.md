@@ -1,0 +1,105 @@
+# Phase 0: tickbrew-client-core contract and progress inventory
+
+Objective: fix the base contract of `tickbrew-client-core` (workspace document, namespace address, rights, transport
+lanes, custody states) and start a format-checked capability inventory. Branch: `feat/phase0-contracts` from `main`
+`229f8da`. Delivery: `ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`).
+
+## Specs
+
+- **S1 — Origin and scope.** VISION.md § Next phases, phase 0. Maintainer request, verbatim (L1): "(T1) el contrato
+  de tickbrew-client-core en docs/: documento de workspace versionado y listo para docking (ids de instancias de
+  vista, grupos de enlace por instrumento, serializable y expuesto como recurso del Gateway), su dirección en el
+  namespace, permisos read/execute, los dos carriles de transporte (datos de mercado agrupados por frame; eventos de
+  órdenes, ejecuciones y custodia sin descartes ni reenvíos) y los estados de custodia (venue, Local, Local inactiva,
+  Pending, Unknown)". Not in scope, verbatim: "Sin sitio web, badges, despliegue a Pages ni capturas." This is a
+  contract only: no crate, storage or Gateway code in this feature (phase 2 implements it).
+- **S2 — Workspace document: layout plus live views.** Versioned (schema version and a revision), docking-ready:
+  every view instance has a stable id, views join link groups by instrument, the whole document serializes to JSON
+  and is a Gateway resource. Maintainer choice (L3), verbatim: "Una rama: layout + vistas vivas". The maintainer's
+  model (L2), verbatim: "Aquí conviene hacer una distinción entre que un workspace es solamente el orden o "layout"
+  que se da entre los módulos de interface para usuario en TickBrew y/o, que un workspace sea un objeto
+  estrictamente ligado a un usuario, lo que este desplega en vivo y este se pueda exportar como video, acceso reomoto
+  tipo RCP, o screenshots para compartir, etc... Creo que "workspace" obtiene estos dos atributos a la vez, sus
+  "settings" pueden ser globales y compartidas para ser usadas por cada usuario cada cual con su dominio propio y la
+  otra el dominio propiio del usuario haciendo uso de dicho workspace queriendo otorgar permisos de solo lectura o
+  acceso remoto a otro usuario." The layout carries no account binding; live views bind to instruments of the
+  owner's accounts.
+- **S3 — Namespace address.** Maintainer choice (L2), verbatim: "workspaces:/<usuario>/<workspace>", with the note:
+  "Aunue la lógica cabe perfecto en settings:, tu recomendación me suena lógica toda vez que los workspaces pueden
+  ser objetos compartidos que por su peculiaridad, pueden generar mayor o menor popularidad entre usuarios." Layout
+  at `workspaces:/<user>/<workspace>/layout`, live views at `workspaces:/<user>/<workspace>/views/<id>`. Publishing a
+  layout to every user is reserved for later.
+- **S4 — Rights.** Maintainer choice (L2), verbatim: "read y execute (solo el documento)": `read` reads and watches,
+  `execute` changes the document and never grants trading rights. Maintainer choice (L3), verbatim: "El grant no da
+  datos de cuentas", with the note: "El sistema de permisos de los usuarios debe ser coherente, como sugerencia bajo
+  tu análisis TickBrew puede mandar un warning message (pop-up) donde pida la consesión de ciertos derechos. Otra
+  opción que podemos definir es que mostrar datos delicados como Numeros de cuenta, montos PnL dinerable en divisa $,
+  capacidad de compara y valor de portafolio sean escondidos o suplantados en el cliente remoto, video compartido o
+  screenshot exportado con un texto que defina que el usuario decidió no mostrar cada campo seleccionado. (mas
+  settings pero mas control al usuario)". Masking is a display preference, not an authorization boundary;
+  confidentiality comes only from grants.
+- **S5 — Concurrent edits.** Maintainer choice (L3), verbatim: "Ops en orden + revisión al reemplazar": small live
+  operations applied in server order, each raising the revision and reaching every watcher; replacing the whole
+  document or layout requires the base revision, else `409` `conflict`.
+- **S6 — Two transport lanes.** Market data conflated per frame; order, execution and custody events delivered
+  without drops and never resent automatically (S1 wording). Consistent with `docs/namespace-v2.md` § Data streams
+  (raw by default, explicit `conflate_ms`, `1013` `lagged`) and `docs/gateway-api-v1.md` (snapshot then updates).
+- **S7 — Custody states.** venue, Local, Local inactive, Pending, Unknown (S1 wording; VISION § Client decision,
+  "Order custody is visible"). Behaviors that phase 1 must verify on demo 49906084 stay marked as open, not assumed.
+- **S8 — Progress inventory.** Maintainer request, verbatim (L1): "(T2) el inventario docs/progress/features.csv con
+  columnas area, group, feature, status, spec, source, issues; estados verified, unverified, incomplete y missing
+  (verified solo si yo lo probé como usuario al cerrar una feature y quedó en el Log, o con veredicto por S# de un
+  verificador independiente; los checks del orquestador o de los escritores solo llegan a unverified); filas de las
+  fases 1 y 2 sembradas como missing". Maintainer choice (L2), verbatim: "Sí, con estado según el Log": delivered
+  capabilities are rows too, each `verified` only with the evidence above, else `unverified`.
+- **S9 — Format test.** Verbatim (L1): "un test de Rust dentro de cargo test que valide solo el formato (columnas,
+  estados, filas únicas y ordenadas, rutas de source existentes, filas missing sin source; nunca porcentajes)".
+  Format details fixed by the orchestrator: header exactly `area,group,feature,status,spec,source,issues`; no quoting,
+  so no field contains `,` or `"`; several values in one field are separated by `;`; rows sorted and unique by
+  (`area`, `group`, `feature`), byte order; `source` paths are repository-relative and must exist. No new dependency.
+- **S10 — Ownership rule.** Verbatim (L1): "una regla en CLAUDE.md: el orquestador actualiza las filas al cerrar cada
+  tarea y los escritores no tocan el archivo."
+
+## Tasks
+
+| ID | Specs | Route | Status | Commit |
+| --- | --- | --- | --- | --- |
+| T1 | S1-S7 | orchestrator (design contract, CLAUDE.md role chain); Neon cross review (protocol); Risk: none (new contract, nothing consumes it yet) | pending | |
+| T2a | S8, S10 | orchestrator (inventory rows and CLAUDE.md are orchestrator artifacts; S10 forbids writers); scout maps delivered capabilities | pending | |
+| T2b | S9 | writer: `tools/agy/write.sh` first, `tickbrew-writer` fallback (CLAUDE.md rule 3: tests go to a writer); Risk: item 5 (CI runs it in `cargo test --workspace`) → checked by CI run, no independent verifier | pending | |
+
+Route evidence: T1 and T2a are orchestrator artifacts by the role chain. T2b is one small unit (one test file);
+no writer parallelism reason, it goes to a writer only because CLAUDE.md rule 3 says so. Forecast: about 550 authored
+changed lines (T1 about 300, T2a about 80, T2b about 170): above 400, the delivery strategy applies when the
+maintainer asks to publish.
+
+## Log
+
+- **L1 (2026-12-16, maintainer, verbatim).** "Tarea: empieza la Fase 0. Crea su documento de feature en odd/tasks/
+  (rama nueva desde main) con dos tareas: (T1) el contrato de tickbrew-client-core en docs/: documento de workspace
+  versionado y listo para docking (ids de instancias de vista, grupos de enlace por instrumento, serializable y
+  expuesto como recurso del Gateway), su dirección en el namespace, permisos read/execute, los dos carriles de
+  transporte (datos de mercado agrupados por frame; eventos de órdenes, ejecuciones y custodia sin descartes ni
+  reenvíos) y los estados de custodia (venue, Local, Local inactiva, Pending, Unknown); (T2) el inventario
+  docs/progress/features.csv con columnas area, group, feature, status, spec, source, issues; estados verified,
+  unverified, incomplete y missing (verified solo si yo lo probé como usuario al cerrar una feature y quedó en el Log,
+  o con veredicto por S# de un verificador independiente; los checks del orquestador o de los escritores solo llegan
+  a unverified); filas de las fases 1 y 2 sembradas como missing; un test de Rust dentro de cargo test que valide solo
+  el formato (columnas, estados, filas únicas y ordenadas, rutas de source existentes, filas missing sin source; nunca
+  porcentajes); y una regla en CLAUDE.md: el orquestador actualiza las filas al cerrar cada tarea y los escritores no
+  tocan el archivo. Sin sitio web, badges, despliegue a Pages ni capturas. El código va al escritor
+  (tools/agy/write.sh primero, tickbrew-writer de respaldo) y los mapeos de rutas al scout. Si algo del contrato es
+  una decisión de producto, pregúntame con AskUserQuestion y tu recomendación primero. Después de la Fase 0 sigue la
+  Fase 1 (bloqueante): verificar en la demo 49906084 el OrderEmulator de nautilus-live 0.69 con el adaptador de
+  cTrader, qué pasa con las órdenes emuladas si se caen los datos o el enlace con el broker, la respuesta de cTrader
+  a stops más allá del mercado, si un stop emulado ya cruzado se libera de inmediato y la base de datos del cache del
+  engine."
+- **L2 (2026-12-16, AskUserQuestion, verbatim).** Address: "workspaces:/<usuario>/<workspace>" (note quoted in S3).
+  Rights: "read y execute (solo el documento)" (note quoted in S2). Concurrency: "Analiza mis comentarios de la
+  pregunta 1 y 2, creo que definirian esta respuesta con el scope mas claro." Inventory: "Sí, con estado según el
+  Log".
+- **L3 (2026-12-16, AskUserQuestion after the orchestrator's analysis of L2, verbatim).** Model: "Una rama: layout +
+  vistas vivas". Account data: "El grant no da datos de cuentas" (note quoted in S4). Concurrency: "Ops en orden +
+  revisión al reemplazar".
+- **L4 (orchestrator).** Branch created. Scout launched to map delivered capabilities and their Log evidence for
+  T2a (raw output in `/var/tmp/tickbrew-phase0/`, untrusted).
