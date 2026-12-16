@@ -68,6 +68,19 @@ directory they leave in the checkout. At the close of every feature:
    failure and `unknown` states.
 3. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
 
+## Progress inventory
+
+`docs/progress/features.csv` lists every capability (`area,group,feature,status,spec,source,issues`).
+
+- The orchestrator updates its rows when it closes each task, in the same commit as the task's record in the feature
+  document. Writers never edit the file; a writer prompt never lists it as an allowed edit surface.
+- `verified` only when the maintainer tested it as a user at a feature close, recorded in that feature's `## Log`, or
+  when an independent verifier returned a verdict per `S#` covering it. Orchestrator and writer checks reach only
+  `unverified`. `incomplete` is partly built; `missing` is not built and has an empty `source`.
+- Rows are sorted and unique by (`area`, `group`, `feature`); no field contains `,` or `"`; `;` separates several
+  values in one field; `source` paths are repository-relative and exist. `cargo test` checks the format
+  (`crates/tickbrew/tests/progress_inventory.rs`); nothing computes percentages, badges or a site from it.
+
 ## Architecture invariants
 
 - NautilusTrader owns orders, executions, positions and risk. TickBrew never fabricates an order state.
