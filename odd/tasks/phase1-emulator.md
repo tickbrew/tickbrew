@@ -94,10 +94,10 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | this commit |
-| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | pending | |
-| T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | pending | |
-| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | pending | |
+| T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
+| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
+| T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | in progress (writer launched) | |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
 | T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
 | T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
 | T7 | S7-S10, S12 | orchestrator demo runs, contract update, inventory; Neon cross review; maintainer test session | pending | |
@@ -138,5 +138,7 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   (`send_emulator_command`). The cTrader execution client rejects every submit, modify and cancel today
   (`crates/tickbrew-ctrader-adapter/src/execution.rs:1058-1079`); the session's allow-list refuses order requests
   (`crates/tickbrew-ctrader/src/session.rs:268-289`). Scout output: `/var/tmp/tickbrew-phase1/scout-01.md`.
-- **Next:** T1 inline; launch T2, T3, T4 writers together; Valkey must be installed (`sudo dnf install valkey`) by
+- **L6 (progress).** T1 done (`820aa90`). Contract for T2 and T4 written in `docs/protocol-v1.md` (`f59b8b3`). T2, T3, T4
+  writers launched together on `tickbrew-writer`.
+- **Next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
   the maintainer before T4's integration test and T7.

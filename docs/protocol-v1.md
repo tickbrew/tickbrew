@@ -217,15 +217,20 @@ One per NautilusTrader order event, in emission order for that order.
  "last_px":"99.75","last_qty":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
  "filled_qty":"4","leaves_qty":"6","avg_px":"99.75",
  "quantity":null,"price":null,"trigger_price":null,
- "reason":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}
+ "reason":null,"custody":"venue","ts_event":1765000000250000000,"ts_init":1765000000250000000}
 ```
 
 - `event` is the NautilusTrader event: `submitted`, `accepted`, `denied`, `rejected`, `triggered`,
-  `pending_update`, `pending_cancel`, `updated`, `modify_rejected`, `cancel_rejected`, `canceled`, `expired`, or a
+  `pending_update`, `pending_cancel`, `updated`, `modify_rejected`, `cancel_rejected`, `canceled`, `expired`,
+  `emulated`, `released`, or a
   fill. A fill is sent as `partially_filled` when quantity remains open and as `filled` when none does.
 - `status` is NautilusTrader's order status after the event (`submitted`, `accepted`, `denied`, `rejected`,
-  `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`). It is the
-  authoritative order state; the Gateway copies it and computes no transitions.
+  `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`, `emulated`,
+  `released`). It is the authoritative order state; the Gateway copies it and computes no transitions.
+- `emulated` and `released` (events and statuses) occur only for local custody: the `OrderEmulator` took the order,
+  and later released it to the venue as a market or limit order with the same `client_order_id`.
+- `custody` is on every event: `"local"` while the emulator holds the order (from `emulated` until `released`),
+  `"venue"` otherwise.
 - `command_id` is always the order's `submit_order` command, or the `market_command_id` of a conversion for the
   market order it created.
 - NautilusTrader's risk-engine denials of a cancel or modify (`CancelDenied`, `ModifyDenied`) are sent as
@@ -369,8 +374,15 @@ market order), `busy` (second connection).
  "stop_in_market":"reject"}
 ```
 
-`stop_in_market` is required and only acts on `stop` and `stop_limit` orders. A missing or non-string value is
-`error` `malformed`; another string is `error` `invalid_value`, as for `side` and `order_type`.
+`stop_in_market` is required and only acts on `stop` and `stop_limit` orders in venue custody. A missing or
+non-string value is `error` `malformed`; another string is `error` `invalid_value`, as for `side` and `order_type`.
+
+Optional `custody` is `"venue"` (absent means venue) or `"local"`; another value is `error` `invalid_value`, and a
+local `market` order is `error` `invalid_value`. For `"local"` the engine sets the order's emulation trigger to the
+bid/ask quotes and hands the submit to NautilusTrader's `OrderEmulator` instead of the risk engine (in 0.69 only the
+Strategy layer routes emulated orders there, so the engine does it itself); `stop_in_market` is not applied. A
+`cancel_order` or `modify_order` of an order the emulator holds goes to the emulator too. Once released, the order
+follows the normal path to the venue.
 
 ### `cancel_order`
 
