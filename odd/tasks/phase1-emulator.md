@@ -1,0 +1,142 @@
+# Phase 1: OrderEmulator with the cTrader adapter, on demo 49906084 only
+
+Objective: verify, on the cTrader demo account 49906084 only, how NautilusTrader 0.69's `OrderEmulator` behaves with
+TickBrew's cTrader adapter (release, data and venue link loss, crossed stops, restart with a cache database) and how
+cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `main` `7129c0b`. Delivery:
+`ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`).
+
+## Specs
+
+- **S1 — Origin and scope.** VISION.md § Next phases, phase 1; `docs/client-core-contract.md` § Order custody, open
+  items. Maintainer request, verbatim (L1): "verificar, solo en la demo 49906084: que el OrderEmulator de nautilus-live
+  0.69 funciona con el adaptador de cTrader, qué pasa con las órdenes emuladas si se caen los datos o el enlace con el
+  broker, la respuesta de cTrader a stops más allá del mercado (stop loss de posición enmendado y orden stop nueva), si
+  un stop emulado ya cruzado se libera de inmediato y si la base de datos del cache del engine conserva las órdenes
+  retenidas tras un reinicio."
+  - Not in scope (phase 2): brackets, the crossed-stop policy for users, custody and portfolio overlays in the
+    egui-charts client, Gateway representation of orders restored after an engine restart, closing positions from
+    TickBrew, amending a position's stop loss from TickBrew, the embedded cache backend and the installer.
+- **S2 — Safety invariants** (each is a test; unchanged ones keep their tests). Maintainer, verbatim (handoff): "Solo
+  la cuenta demo 49906084; tocar una cuenta real es una falla de seguridad."
+  - The session still connects only to `demo.ctraderapi.com` (loopback for tests), still requires
+    `environment = "demo"` in the credentials file and still refuses any account list with an `isLive` account
+    (`crates/tickbrew-ctrader/src/url.rs`, `session.rs` `connect` and `establish`).
+  - The session's request allow-list grows only by the order requests this feature needs (S3); every other
+    trading request (close position, amend position SL/TP, deposit, and so on) stays refused by the session.
+  - A request whose answer is lost (timeout or connection lost) is reported as unknown and never resent.
+- **S3 — Minimal cTrader order path.** Maintainer choice (L3), verbatim: "Mínimo para verificar (Recomendado)" for
+  the option "El cliente de ejecución envía órdenes market, limit y stop, cancel y modify a cTrader solo en la demo,
+  con lo justo para que el emulador libere y para probar stops más allá del mercado; brackets, política de stop
+  cruzado y UI quedan en la Fase 2."
+  - `submit_order` sends market, limit, stop-market and stop-limit orders as `ProtoOANewOrderReq`; `modify_order`
+    sends `ProtoOAAmendOrderReq`; `cancel_order` sends `ProtoOACancelOrderReq`. The NautilusTrader events follow
+    cTrader's answers only: submitted when sent, then accepted, rejected, filled, partially filled, updated,
+    modify-rejected, canceled or cancel-rejected as cTrader reports; a cTrader error code and description are kept
+    verbatim in the reason. An unknown outcome produces no fabricated order state (CLAUDE.md invariants).
+  - A stop-limit that cTrader cannot represent (cTrader's `STOP_LIMIT` takes a slippage in points, not a limit
+    price) is rejected locally with a reason naming the mismatch, or mapped exactly; never approximated silently.
+- **S4 — cTrader's answer to stops beyond the market** (raw, through `ctrader-probe`, demo only). Two cases, each
+  recorded with cTrader's exact answer (execution type, error code, description) in `docs/` and the Log:
+  - **Amended position stop loss:** open one minimum-volume position with a market order, send
+    `ProtoOAAmendPositionSLTPReq` with a stop loss already beyond the market (a buy position's stop loss at or above
+    the bid), then close the position. Assumption: opening and closing one minimum-volume demo position is implied by
+    "stop loss de posición enmendado"; the flow reports any position it could not close as unknown, never resends.
+  - **New stop order:** a stop order whose stop price is already beyond the market (a buy stop at or below the ask,
+    a sell stop at or above the bid); cancel it if cTrader accepts it.
+  - Also record whether an existing stop order amended to beyond the market is answered like the new one.
+- **S5 — Cache database: selector and Valkey.** Maintainer requirement (L2), verbatim: "Esta decisión de diseño justo
+  es la que debe tomar en consideración que hoy TickBrew pueda soportar al menos 10 usuarios retail y en un futuro
+  pueda crecer su capacidad a bases de datos de servicio tipo SaaS." Maintainer choice (L4), verbatim: "Valkey ahora,
+  embebido después (Recomendado)" for the option "El engine gana un ajuste cache_database seleccionable; la Fase 1
+  implementa y verifica el perfil servidor con Valkey y el RedisCacheDatabaseAdapter upstream (el único completo en
+  0.69, ligero para 10 usuarios). El backend embebido del binario de un solo usuario y PostgreSQL/SaaS quedan como
+  opciones del selector para la fase del instalador."
+  - Engine configuration gains an optional `cache_database`. Absent: today's behavior (no database, load and save
+    state off). `{"type": "redis", "host": ..., "port": ...}`: the node gets the upstream `RedisCacheConfig` factory
+    (`nautilus-infrastructure` 0.69, `with_cache_database_factory`) with load and save state on, keys without the
+    instance id (`CacheConfig.use_instance_id = false`, so a restart finds them) and no flush on start.
+  - Assumption (security, until the installer phase): phase 1 accepts only a loopback host, without username,
+    password or TLS; any other host is refused at configuration load with a clear error.
+  - The upstream PostgreSQL adapter is not offered: in 0.69 `index_venue_order_id` is `todo!()`
+    (`nautilus-infrastructure-0.69.0/src/sql/cache.rs`), a panic as soon as an order gets a venue id.
+- **S6 — Emulated ("Local") orders through the Gateway.** An optional submit field asks for engine custody; the
+  engine sets the order's emulation trigger and sends it to the `OrderEmulator` itself, because in 0.69 only the
+  Strategy layer routes emulated orders there (`nautilus-trading-0.69.0/src/strategy/mod.rs` `send_emulator_command`)
+  and TickBrew's engine sends straight to the risk engine (`crates/tickbrew-engine/src/node.rs` `dispatch_submit`).
+  Cancel and modify of an emulated order go to the emulator too. The order record carries `custody` as the contract
+  defines (`local` while emulated, `venue` once released), and the engine maps NautilusTrader's emulated and released
+  events instead of dropping them. Exact wire field names and states are fixed in `docs/gateway-api-v1.md` before
+  the task's writer starts.
+- **S7 — The emulator works with the cTrader adapter.** On the demo: a Local stop and a Local limit are held by the
+  engine (not visible at cTrader), and when the bid/ask reaches the trigger the emulator releases them (market or
+  limit order) to cTrader, where they fill or rest as cTrader reports.
+- **S8 — Market data loss and venue link loss.** On the demo, with Local orders held: what the emulator and the
+  engine do when the instrument's quotes stop while the link is up, and when the link to cTrader drops and comes
+  back; whether a held order stays held, triggers on stale or resumed prices, or is lost; how TickBrew can detect
+  `local_inactive` (contract § Order custody). The way to cut data or the link on purpose is part of the task.
+- **S9 — Already-crossed emulated stop.** On the demo: a Local stop whose trigger is already crossed when submitted
+  is released at once if a price exists, or waits for the first quote, as the 0.69 sources say (research map).
+- **S10 — Held orders across an engine restart.** On the demo with Valkey (S5): Local orders held before an engine
+  stop are held again after it starts and still release on their trigger; with no cache database they are lost.
+- **S11 — Installation interview recorded.** Maintainer idea (L2), verbatim: "Creo que aquí debemos tomar en
+  consideración la etapa o entrevista de instalación (script o llamado y administrado el mismo por agente) en donde
+  demos la opción de construir un binario estático si el uso es para un solo usuario en su propio equipo, o si se
+  selecciona la opción de inslar el server/gateway como servicios por separado del cliente, aunque esten en el mismo
+  equipo, este llame a otra etapa de la entrevista de instalación para preguntar por los servicios adicionales mas
+  recomendables o adecuados según el host donde se estén instalando." Maintainer choice (L4), verbatim: "Sí, en
+  VISION e inventario (Recomendado)".
+- **S12 — Close.** Findings of S4 and S7-S10 resolve the open items of `docs/client-core-contract.md` § Order custody
+  (how the engine detects `local_inactive` and its transitions); inventory rows `engine,order-emulation` and
+  `adapter,ctrader` are updated at each task close; a TickBrew session on the demo is left running for the
+  maintainer's test (CLAUDE.md § Maintainer testing).
+
+## Tasks
+
+| ID | Specs | Route | Status | Commit |
+| --- | --- | --- | --- | --- |
+| T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | this commit |
+| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | pending | |
+| T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | pending | |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | pending | |
+| T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
+| T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
+| T7 | S7-S10, S12 | orchestrator demo runs, contract update, inventory; Neon cross review; maintainer test session | pending | |
+
+Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
+`tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
+files or 150+ lines: launched together in one turn (Writer trigger a). Code goes to writers by CLAUDE.md rule 3.
+Parallel writers format only their own packages (`cargo fmt -p ...`), never `cargo fmt --all`. Forecast: about 1700
+authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, T6 about 150, docs about 100): above
+400, the delivery strategy applies when the maintainer asks to publish.
+
+## Log
+
+- **L1 (2026-12-16, maintainer request, verbatim):** "Tarea: empieza la Fase 1 (bloqueante). Crea su documento de
+  feature en odd/tasks/ (rama nueva desde main) para verificar, solo en la demo 49906084: que el OrderEmulator de
+  nautilus-live 0.69 funciona con el adaptador de cTrader, qué pasa con las órdenes emuladas si se caen los datos o el
+  enlace con el broker, la respuesta de cTrader a stops más allá del mercado (stop loss de posición enmendado y orden
+  stop nueva), si un stop emulado ya cruzado se libera de inmediato y si la base de datos del cache del engine conserva
+  las órdenes retenidas tras un reinicio." Also: "Actualiza las filas engine,order-emulation y adapter,ctrader de
+  docs/progress/features.csv al cerrar cada tarea."
+- **L2 (2026-12-16, maintainer answer on the cache backend, verbatim):** "Esta decisión de diseño justo es la que debe
+  tomar en consideración que hoy TickBrew pueda soportar al menos 10 usuarios retail y en un futuro pueda crecer su
+  capacidad a bases de datos de servicio tipo SaaS. Creo que aquí debemos tomar en consideración la etapa o entrevista
+  de instalación (script o llamado y administrado el mismo por agente) en donde demos la opción de construir un
+  binario estático si el uso es para un solo usuario en su propio equipo, o si se selecciona la opción de inslar el
+  server/gateway como servicios por separado del cliente, aunque esten en el mismo equipo, este llame a otra etapa de
+  la entrevista de instalación para preguntar por los servicios adicionales mas recomendables o adecuados según el
+  host donde se estén instalando."
+- **L3 (2026-12-16, maintainer choice):** order path "Mínimo para verificar (Recomendado)".
+- **L4 (2026-12-16, maintainer choices):** cache "Valkey ahora, embebido después (Recomendado)"; installer "Sí, en
+  VISION e inventario (Recomendado)".
+- **L5 (exploration).** Correction to the research map: `nautilus-infrastructure` 0.69 is on crates.io (it was only
+  absent from the local registry); `RedisCacheDatabaseAdapter` implements the whole `CacheDatabaseAdapter`, the
+  PostgreSQL adapter has a `todo!()` in `index_venue_order_id`. `LiveNodeBuilder::with_cache_database_factory`
+  (`nautilus-live-0.69.0/src/node/builder.rs:317`) takes a `CacheDatabaseFactory` (`RedisCacheConfig` implements
+  it); Redis keys include the instance id only if `CacheConfig.use_instance_id` (default false). Routing: the 0.69
+  RiskEngine and ExecEngine do not send submits to the emulator; only the Strategy layer does
+  (`send_emulator_command`). The cTrader execution client rejects every submit, modify and cancel today
+  (`crates/tickbrew-ctrader-adapter/src/execution.rs:1058-1079`); the session's allow-list refuses order requests
+  (`crates/tickbrew-ctrader/src/session.rs:268-289`). Scout output: `/var/tmp/tickbrew-phase1/scout-01.md`.
+- **Next:** T1 inline; launch T2, T3, T4 writers together; Valkey must be installed (`sudo dnf install valkey`) by
+  the maintainer before T4's integration test and T7.
