@@ -64,9 +64,9 @@ lanes, custody states) and start a format-checked capability inventory. Branch: 
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S1-S7 | orchestrator (design contract, CLAUDE.md role chain); Neon cross review (protocol); Risk: none (new contract, nothing consumes it yet) | pending | |
-| T2a | S8, S10 | orchestrator (inventory rows and CLAUDE.md are orchestrator artifacts; S10 forbids writers); scout maps delivered capabilities | pending | |
-| T2b | S9 | writer: `tools/agy/write.sh` first, `tickbrew-writer` fallback (CLAUDE.md rule 3: tests go to a writer); Risk: item 5 (CI runs it in `cargo test --workspace`) → checked by CI run, no independent verifier | pending | |
+| T1 | S1-S7 | orchestrator (design contract, CLAUDE.md role chain); Neon cross review (protocol); Risk: none (new contract, nothing consumes it yet) | implemented, Neon review pending | `33fb00a` |
+| T2a | S8, S10 | orchestrator (inventory rows and CLAUDE.md are orchestrator artifacts; S10 forbids writers); scout maps delivered capabilities | implemented, Neon review pending | `fce7f67` |
+| T2b | S9 | writer: `tools/agy/write.sh` first (quota spent, exit 3, no diff), then `tickbrew-writer` (CLAUDE.md rules 3 and 6); Risk: none (new standalone test file, no shared code changed) | implemented, Neon review pending | `fce7f67` |
 
 Route evidence: T1 and T2a are orchestrator artifacts by the role chain. T2b is one small unit (one test file);
 no writer parallelism reason, it goes to a writer only because CLAUDE.md rule 3 says so. Forecast: about 550 authored
@@ -103,3 +103,34 @@ maintainer asks to publish.
   revisión al reemplazar".
 - **L4 (orchestrator).** Branch created. Scout launched to map delivered capabilities and their Log evidence for
   T2a (raw output in `/var/tmp/tickbrew-phase0/`, untrusted).
+- **L5 (orchestrator).** Scout inventory (`/var/tmp/tickbrew-phase0/scout-inventory.md`, untrusted) spot-checked
+  against the Logs: verifier verdicts in `gateway-v1.md` L30 ("S1-S12 met ... NO BLOCKERS"), `raw-ticks.md` ("S2-S6
+  PASS, no blocker"), `lag-followups.md` and `conflated-cadence.md` ("S1, S2, S3 PASS"), `ctrader-adapter.md` ("S5
+  PASS"), `ctrader-probe.md` ("S1-S4 pass"); maintainer tests in `ctrader-adapter.md` ("Listo, ya funciona") and
+  `egui-spike.md` ("listo, conecté y se ve el gráfico de EURUSD."). Superseded capabilities (Gateway v0, v1 paths)
+  are not rows. egui-spike frame stats stay `unverified`: "Basta con reposo" is a scope decision, not a test.
+  Inventory: 61 rows (25 verified, 9 unverified, 27 missing).
+- **L6 (T2b).** `tools/agy/write.sh` exit 3: agy Claude quota spent (resets in about 43 h), no diff left. Relaunched
+  on `tickbrew-writer`: RED observed (9 rule tests failed against a stub), GREEN 11 passed; `cargo fmt --all --check`
+  ok; clippy not installed (unavailable, not run). Diff inside the declared surface. Orchestrator spot check:
+  `cargo test -p tickbrew --test progress_inventory` 11 passed. Accepted nit: a file without a final newline reports
+  only that error.
+- **L7 (T1, T2a).** Contract written (`docs/client-core-contract.md`); one orchestrator correction before commit:
+  `live.bindings` keyed by link group only, unlinked views bind in `live.views.<id>.instrument`. CLAUDE.md §
+  Progress inventory added. RDD off (global); `gentle-ai review assess` on `229f8da..fce7f67`: medium, review not due
+  (`under_budget`). Neon cross review launched on `229f8da` (output `/var/tmp/tickbrew-phase0/review-neon.md`).
+- **L8 (Neon review of `229f8da..fce7f67`, raw output `/var/tmp/tickbrew-phase0/review-neon.md`, untrusted).**
+  3 blockers, 5 major, 2 minor; all checked against the sources and accepted, fixed in one batch: (1) redaction per
+  reader at send time on every snapshot and update, bindings written only by `bind`, `403` alike for unknown and
+  foreign accounts; (2) grants only on the workspace (`read`, `execute`) and on `.../layout` (`read`), others `400`
+  `grant_not_supported`, filtered `layout_update` and `view_update` schemas; (3) `delete` removes the subtree's
+  grants and closes watches (`deleted`, `4404`); (4) the owner is never redacted, grantees cannot bind to accounts
+  the owner cannot read; (5) op table, exec responses, `409` body with `revision`, `from` only `.../layout` and `403`
+  alike; (6) `conflate_ms` and last-value conflation on `quotes` only, close-code table (`1013`, `4410`, `4403`,
+  `4404`); (7) custody (`venue`/`local`/`local_inactive`, field `custody`, absent = `venue`) split from the Pending
+  and Unknown command overlay; (8) egui-spike rows `native chart and search`, `read-only broker overlay`, `wasm
+  browser transport` to `unverified` (maintainer tests at L14-L30 preceded the L36 fix batch; the close had only the
+  orchestrator's Playwright check, L37); (9) spec anchors corrected (`walking-skeleton.md#S2`, `#S1`,
+  `conflated-cadence.md#S2`, `ctrader-probe.md#S3;#S4`); (10) `tickbrew-writer` rejects `\`, `.`, prefix, root and
+  parent components in `source` (RED: `.` accepted by the old check; GREEN 11 passed). Inventory: 61 rows (22
+  verified, 12 unverified, 27 missing).

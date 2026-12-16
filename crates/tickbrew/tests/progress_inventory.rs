@@ -4,7 +4,7 @@
 //! `source` paths, `missing` rows without a source). It never counts rows per status and never
 //! derives percentages.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const STATUSES: [&str; 4] = ["verified", "unverified", "incomplete", "missing"];
 
@@ -74,7 +74,17 @@ fn validate(text: &str, root: &Path) -> Vec<String> {
             for path in source.split(';') {
                 if path.is_empty() {
                     errors.push(format!("line {n}: empty source path"));
-                } else if path.starts_with('/') || path.split('/').any(|seg| seg == "..") {
+                } else if path.contains('\\')
+                    || Path::new(path).components().any(|c| {
+                        matches!(
+                            c,
+                            Component::Prefix(_)
+                                | Component::RootDir
+                                | Component::ParentDir
+                                | Component::CurDir
+                        )
+                    })
+                {
                     errors.push(format!(
                         "line {n}: source path must be repository-relative: {path}"
                     ));
@@ -191,10 +201,19 @@ fn rule6_source_paths_must_exist_and_be_relative() {
         check("a,g,f,unverified,,/etc/passwd,\n"),
         vec!["line 2: source path must be repository-relative: /etc/passwd"]
     );
-    assert_eq!(
-        check("a,g,f,unverified,,crates/../Cargo.toml,\n"),
-        vec!["line 2: source path must be repository-relative: crates/../Cargo.toml"]
-    );
+    for bad in [
+        "crates/../Cargo.toml",
+        ".",
+        "./Cargo.toml",
+        "..\\Cargo.toml",
+    ] {
+        assert_eq!(
+            check(&format!("a,g,f,unverified,,{bad},\n")),
+            vec![format!(
+                "line 2: source path must be repository-relative: {bad}"
+            )]
+        );
+    }
 }
 
 #[test]
