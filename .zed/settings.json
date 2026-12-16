@@ -1,0 +1,24 @@
+// TickBrew project settings for Zed (https://zed.dev/docs/configuring-zed#settings-files).
+{
+  // Saving must not reformat files: CI has no rustfmt or prettier gate, many .rs files
+  // differ from rustfmt's output, and the client's style (single quotes) is not prettier's
+  // default. Format explicitly when a change calls for it.
+  "format_on_save": "off",
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        // Keep rust-analyzer's cargo runs within the reference machine's memory budget
+        // (7.3 GiB RAM, see CLAUDE.md build notes).
+        "cargo": {
+          "extraEnv": {
+            "CARGO_BUILD_JOBS": "2"
+          }
+        },
+        "numThreads": 2,
+        "cachePriming": {
+          "numThreads": 1
+        }
+      }
+    }
+  }
+}
