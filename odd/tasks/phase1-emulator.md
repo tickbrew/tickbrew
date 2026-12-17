@@ -97,7 +97,7 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
 | T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier deferred to the next quota window | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
-| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | implemented (restart test passed against real Valkey 127.0.0.1:6390; proto tests not observed RED); Neon review running; independent verifier pending | `8eb5672` |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier deferred to the next quota window | `8eb5672`, `8dd353d` |
 | T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
 | T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
 | T7 | S7-S10, S12 | orchestrator demo runs, contract update, inventory; Neon cross review; maintainer test session | pending | |
@@ -176,5 +176,21 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   (`/var/tmp/tickbrew-phase1/review-t4.md`): blockers confirmed by the orchestrator (clean shutdown exits without
   stopping LiveNode, so no save_state; the client order id sequence restarts at 0 and collides with restored ids),
   3 majors, 1 minor: correction batch sent to the T4 writer.
-- **Next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
+- **L11 (T4 close, 2026-12-16).** Correction `8dd353d`: SIGINT and stdin EOF send a shutdown command and wait up to
+  10 s, so LiveNode stops, saves state and closes the Redis adapter; the client order id sequence is seeded above
+  today's restored ids; loading the cache replaced the simulated instruments (orders were denied
+  `INSTRUMENT_NOT_FOUND` with a cache database), so missing ones are re-added once the node runs; the cache failure
+  context is attached only to the adapter's creation; the loopback guard is re-checked in `run_node`. Neon recheck
+  (`/var/tmp/tickbrew-phase1/review-t4-recheck.md`) 6/6 FIXED, NO BLOCKERS. Follow-up (not a blocker): a simulated
+  instrument whose definition changes in the engine config keeps the definition restored from the cache database.
+  Thread closed by the maintainer with 7% weekly Claude quota; branch pushed without a PR.
+- **Next (new thread, after the weekly reset):** independent Claude verifiers for T2 (Risk item 2) and T4 (items 1
+  and 5), one each with the whole document and baseline `7129c0b`; then T5 (Local custody via the Gateway, contract in
+  `838fdfc`, writer after reading `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § submit_order);
+  T6 fault switches (design: unsubscribe spots = data loss, drop the socket and delay reconnect = link loss, behind an
+  off-by-default cargo feature, triggered by signals; write its spec first); T7 demo runs S7-S10, contract § Order
+  custody update, inventory, maintainer session. Restart Valkey for tests: `valkey-server --port 6390 --bind
+  127.0.0.1 --dir <mktemp -d> --save "" --appendonly no` (background tasks stop at their time limit). Demo position
+  54839084 from probe run 1 may still be open.
+- **Old next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
   the maintainer before T4's integration test and T7.
