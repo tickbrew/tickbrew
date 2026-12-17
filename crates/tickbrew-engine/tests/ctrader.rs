@@ -29,7 +29,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const ALICE: &str = "dev-alice";
 const BOB: &str = "dev-bob";
 const ACCOUNT: &str = "/v1/ns/adapter/cTrader/Fusion%20Markets/demo/10161651";
-const TRADING_DISABLED: &str = "trading is disabled for cTrader accounts in this slice";
+const VENUE_REFUSAL: &str = "TRADING_BAD_PRICE: price is too far from the market";
 
 fn reply<M: Message>(req: P, res: P, m: &M) -> (u32, ProtoMessage) {
     (req as u32, wrap(res as u32, m, Some(String::new())))
@@ -684,11 +684,25 @@ fn quotes_balance_and_positions_of_the_ctrader_account_are_served_to_its_owner()
     drop(r.engine);
 }
 
-// S5 and S6: an order for the account reaches NautilusTrader and comes back rejected with the S5 reason.
+// S3 and S6: an order for the account reaches the venue as a new order request; the venue's refusal comes back as the
+// order's rejection with its code and description verbatim, and no other trading request is sent.
 #[test]
-fn an_order_for_the_ctrader_account_comes_back_rejected_and_nothing_trades() {
+fn an_order_for_the_ctrader_account_reaches_the_venue_and_its_refusal_comes_back() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let r = rig();
+    r.venue.server.set_queue(vec![(
+        P::ProtoOaNewOrderReq as u32,
+        wrap(
+            P::ProtoOaOrderErrorEvent as u32,
+            &ProtoOaOrderErrorEvent {
+                ctid_trader_account_id: 1,
+                error_code: "TRADING_BAD_PRICE".into(),
+                description: Some("price is too far from the market".into()),
+                ..Default::default()
+            },
+            Some(String::new()),
+        ),
+    )]);
     r.gateway.wait(
         &format!("{ACCOUNT}/instruments/cfd/EURUSD/quotes"),
         BOB,
@@ -722,14 +736,18 @@ fn an_order_for_the_ctrader_account_comes_back_rejected_and_nothing_trades() {
         .unwrap();
     assert_eq!(order["state"], "rejected", "{order}");
     assert!(
-        order["reason"].as_str().unwrap().contains(TRADING_DISABLED),
+        order["reason"].as_str().unwrap().contains(VENUE_REFUSAL),
         "{order}"
     );
     // Alice has no right on the account: her submit never reaches it.
     let (status, _) = r.gateway.post(&format!("{ACCOUNT}/orders"), ALICE, &json!({"op":"submit","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02","instrument":"cfd/EURUSD","side":"buy","order_type":"market","quantity":"1000"}));
     assert_eq!(status, 403);
+    // Only Bob's order was sent, as one new order request; nothing else that trades.
+    assert_eq!(r.venue.count(P::ProtoOaNewOrderReq), 1);
     for t in TRADING_TYPES {
-        assert_eq!(r.venue.count(t), 0, "{t:?} reached the venue");
+        if t != P::ProtoOaNewOrderReq {
+            assert_eq!(r.venue.count(t), 0, "{t:?} reached the venue");
+        }
     }
     drop(r.engine);
 }

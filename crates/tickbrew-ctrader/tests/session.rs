@@ -301,10 +301,7 @@ async fn trading_payloads_are_refused_before_the_wire() {
     let s = spawn(Script::default()).await;
     let session = connect(&s).await;
     let refused = [
-        P::ProtoOaNewOrderReq as u32,
-        P::ProtoOaAmendOrderReq as u32,
         P::ProtoOaAmendPositionSltpReq as u32,
-        P::ProtoOaCancelOrderReq as u32,
         P::ProtoOaClosePositionReq as u32,
         // The session owns authentication; callers cannot authenticate another account.
         P::ProtoOaAccountAuthReq as u32,
@@ -553,10 +550,7 @@ async fn only_read_only_payload_types_are_accepted_by_the_generic_request() {
         P::ProtoOaAccountLogoutReq,
         P::ProtoOaMarginCallUpdateReq,
         P::ProtoOaGetAccountsByAccessTokenReq,
-        P::ProtoOaNewOrderReq,
-        P::ProtoOaAmendOrderReq,
         P::ProtoOaAmendPositionSltpReq,
-        P::ProtoOaCancelOrderReq,
         P::ProtoOaClosePositionReq,
         P::ProtoOaAccountAuthReq,
         P::ProtoOaApplicationAuthReq,
@@ -1367,4 +1361,130 @@ async fn the_spot_feed_is_ordered_and_complete_across_a_reconnect() {
             .is_err(),
         "nothing else follows"
     );
+}
+
+fn new_order(client_order_id: &str) -> ProtoOaNewOrderReq {
+    ProtoOaNewOrderReq {
+        ctid_trader_account_id: 1,
+        symbol_id: 1,
+        order_type: ProtoOaOrderType::Market as i32,
+        trade_side: ProtoOaTradeSide::Buy as i32,
+        volume: 100_000,
+        client_order_id: Some(client_order_id.into()),
+        ..Default::default()
+    }
+}
+
+fn execution(kind: ProtoOaExecutionType) -> ProtoMessage {
+    wrap(
+        P::ProtoOaExecutionEvent as u32,
+        &ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: kind as i32,
+            order: Some(ProtoOaOrder {
+                order_id: 77,
+                client_order_id: Some("O-1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Some(String::new()),
+    )
+}
+
+// S2/S3: the three order requests are allowed; their answers (execution event, order error) resolve the request,
+// and an execution event answer is also published to the subscribers, once.
+#[tokio::test]
+async fn the_three_order_requests_are_allowed_and_resolve_on_their_answers() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    s.set_queue(vec![
+        (
+            P::ProtoOaNewOrderReq as u32,
+            execution(ProtoOaExecutionType::OrderAccepted),
+        ),
+        (
+            P::ProtoOaAmendOrderReq as u32,
+            wrap(
+                P::ProtoOaOrderErrorEvent as u32,
+                &ProtoOaOrderErrorEvent {
+                    ctid_trader_account_id: 1,
+                    error_code: "ORDER_NOT_FOUND".into(),
+                    description: Some("gone".into()),
+                    ..Default::default()
+                },
+                Some(String::new()),
+            ),
+        ),
+        (
+            P::ProtoOaCancelOrderReq as u32,
+            execution(ProtoOaExecutionType::OrderCancelled),
+        ),
+    ]);
+    let a = session
+        .request(P::ProtoOaNewOrderReq as u32, &new_order("O-1"))
+        .await
+        .unwrap();
+    assert_eq!(a.payload_type, P::ProtoOaExecutionEvent as u32);
+    let b = session
+        .request(
+            P::ProtoOaAmendOrderReq as u32,
+            &ProtoOaAmendOrderReq {
+                ctid_trader_account_id: 1,
+                order_id: 77,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.payload_type, P::ProtoOaOrderErrorEvent as u32);
+    let c = session
+        .request(
+            P::ProtoOaCancelOrderReq as u32,
+            &ProtoOaCancelOrderReq {
+                ctid_trader_account_id: 1,
+                order_id: 77,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(c.payload_type, P::ProtoOaExecutionEvent as u32);
+    assert_eq!(s.count(P::ProtoOaNewOrderReq as u32), 1);
+    assert_eq!(s.count(P::ProtoOaAmendOrderReq as u32), 1);
+    assert_eq!(s.count(P::ProtoOaCancelOrderReq as u32), 1);
+    // Published: the accepted and the cancelled execution events, in order; the order error is not.
+    let mut kinds = Vec::new();
+    while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+        match e {
+            SessionEvent::Execution(ev) => kinds.push(ev.execution_type),
+            SessionEvent::OrderError(_) => panic!("an order error answer was published"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            ProtoOaExecutionType::OrderAccepted as i32,
+            ProtoOaExecutionType::OrderCancelled as i32
+        ]
+    );
+}
+
+// S2: an order request whose answer is lost is unknown and is never resent, also after a reconnect.
+#[tokio::test]
+async fn a_lost_order_answer_is_unknown_and_never_resent() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    s.set_silent(vec![P::ProtoOaNewOrderReq as u32]);
+    let e = session
+        .request(P::ProtoOaNewOrderReq as u32, &new_order("O-1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SessionError::UnknownOutcome { .. }), "{e:?}");
+    s.kick();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    session.trader().await.unwrap();
+    assert_eq!(s.count(P::ProtoOaNewOrderReq as u32), 1);
 }

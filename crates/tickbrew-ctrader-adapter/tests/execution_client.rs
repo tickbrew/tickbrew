@@ -11,7 +11,7 @@ use nautilus_common::clock::VirtualClock;
 use nautilus_common::factories::{ExecutionClientFactory, OrderEventFactory, OrderFactory};
 use nautilus_common::live::runner::replace_exec_event_sender;
 use nautilus_common::messages::execution::{
-    BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReportsBuilder,
+    BatchCancelOrders, CancelAllOrders, CancelOrder, GenerateFillReportsBuilder,
     GenerateOrderStatusReportBuilder, GenerateOrderStatusReportsBuilder,
     GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder, SubmitOrderList,
 };
@@ -35,7 +35,7 @@ use tickbrew_ctrader::session::{Session, SessionConfig};
 use tickbrew_ctrader::testing::{P, Script, Server, creds, scratch, spawn};
 use tickbrew_ctrader_adapter::{
     CtraderDataClientConfig, CtraderExecutionClient, CtraderExecutionClientConfig,
-    CtraderExecutionClientFactory, TRADING_DISABLED, resolve_oms_type,
+    CtraderExecutionClientFactory, resolve_oms_type,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -271,14 +271,24 @@ fn client_id() -> ClientId {
 }
 
 async fn fixture(v: Venue_) -> Fx {
+    fixture_with(v, Duration::from_secs(10)).await
+}
+
+async fn fixture_with(v: Venue_, request_timeout: Duration) -> Fx {
     let (tx, rx) = unbounded_channel::<ExecutionEvent>();
     replace_exec_event_sender(tx);
     let server = spawn(Script::default()).await;
     server.set_replace(venue_script(&v));
     let dir = scratch();
-    let session = Session::connect(SessionConfig::new(server.url.clone(), 1), creds(&dir))
-        .await
-        .unwrap();
+    let session = Session::connect(
+        SessionConfig {
+            request_timeout,
+            ..SessionConfig::new(server.url.clone(), 1)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
     let venue = Venue::new("CTRADER-DEMO");
     // The data client's configuration owns the shared instruments; the execution client reuses them.
     let data =
@@ -355,13 +365,8 @@ fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
 
-const TRADING_TYPES: [P; 5] = [
-    P::ProtoOaNewOrderReq,
-    P::ProtoOaAmendOrderReq,
-    P::ProtoOaAmendPositionSltpReq,
-    P::ProtoOaCancelOrderReq,
-    P::ProtoOaClosePositionReq,
-];
+/// The trading requests the client never writes (the order path writes new, amend and cancel order only).
+const TRADING_TYPES: [P; 2] = [P::ProtoOaAmendPositionSltpReq, P::ProtoOaClosePositionReq];
 
 fn assert_no_trading_on_the_wire(server: &Server) {
     for t in TRADING_TYPES {
@@ -842,200 +847,496 @@ fn market_order() -> OrderAny {
     )
 }
 
-fn rejection_reason(e: &ExecutionEvent) -> String {
-    match e {
-        ExecutionEvent::Order(OrderEventAny::Rejected(r)) => r.reason.to_string(),
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(r)) => r.reason.to_string(),
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(r)) => r.reason.to_string(),
-        other => panic!("expected a rejection event, got {other:?}"),
-    }
+fn new_factory() -> OrderFactory {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    OrderFactory::new(trader_id(), strategy_id(), None, None, clock, false, true)
 }
 
-#[tokio::test]
-async fn every_trading_method_is_refused_locally_with_its_rejection_event_and_sends_nothing() {
-    let mut fx = fixture(Venue_::default()).await;
-    fx.client.connect().await.unwrap();
-    let ExecutionEvent::Account(_) = next(&mut fx).await else {
-        panic!()
-    };
-    assert_eq!(
-        TRADING_DISABLED,
-        "trading is disabled for cTrader accounts in this slice"
-    );
-    let (cid, now) = (Some(client_id()), ts());
-    let order = market_order();
-    let coid = order.client_order_id();
+fn limit_nt(side: OrderSide, price: &str, tif: Option<TimeInForce>) -> OrderAny {
+    new_factory().limit(
+        eurusd(),
+        side,
+        Quantity::from("1000"),
+        Price::from(price),
+        tif,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
 
-    // submit_order
-    let submit = SubmitOrder::new(
+fn stop_nt(price: &str) -> OrderAny {
+    new_factory().stop_market(
+        eurusd(),
+        OrderSide::Sell,
+        Quantity::from("1000"),
+        Price::from(price),
+        None,
+        Some(TimeInForce::Gtc),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn stop_limit_nt() -> OrderAny {
+    new_factory().stop_limit(
+        eurusd(),
+        OrderSide::Buy,
+        Quantity::from("1000"),
+        Price::from("1.10500"),
+        Price::from("1.10400"),
+        None,
+        Some(TimeInForce::Gtc),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn submit_cmd(order: &OrderAny) -> SubmitOrder {
+    SubmitOrder::new(
         trader_id(),
-        cid,
+        Some(client_id()),
         strategy_id(),
         eurusd(),
-        coid,
+        order.client_order_id(),
         order.init_event().clone(),
         None,
         None,
         None,
         UUID4::new(),
-        now,
+        ts(),
         None,
-    );
-    fx.client.submit_order(submit).unwrap();
-    match next(&mut fx).await {
-        ExecutionEvent::Order(OrderEventAny::Rejected(r)) => {
-            assert_eq!(
-                (
-                    r.client_order_id,
-                    r.strategy_id,
-                    r.instrument_id,
-                    r.account_id,
-                    r.trader_id
-                ),
-                (
-                    coid,
-                    strategy_id(),
-                    eurusd(),
-                    AccountId::from("CTRADER-1"),
-                    trader_id()
-                )
-            );
-            assert_eq!(r.reason.to_string(), TRADING_DISABLED);
-        }
-        other => panic!("expected OrderRejected, got {other:?}"),
-    }
+    )
+}
 
-    // submit_order_list: one rejection per order.
-    let (a, b) = (market_order(), market_order());
-    let mut inits = vec![a.init_event().clone(), b.init_event().clone()];
-    inits[1].client_order_id = ClientOrderId::from("O-second");
-    let list = OrderList::new(
-        nautilus_model::identifiers::OrderListId::from("OL-1"),
-        eurusd(),
+fn modify_cmd(coid: ClientOrderId, venue: Option<&str>) -> ModifyOrder {
+    ModifyOrder::new(
+        trader_id(),
+        Some(client_id()),
         strategy_id(),
-        vec![inits[0].client_order_id, inits[1].client_order_id],
-        now,
-    );
-    fx.client
-        .submit_order_list(SubmitOrderList::new(
-            trader_id(),
-            cid,
-            strategy_id(),
-            list,
-            inits,
-            None,
-            None,
-            None,
-            UUID4::new(),
-            now,
-            None,
-        ))
-        .unwrap();
-    for expected in [a.client_order_id(), ClientOrderId::from("O-second")] {
-        let ExecutionEvent::Order(OrderEventAny::Rejected(r)) = next(&mut fx).await else {
-            panic!("expected OrderRejected")
+        eurusd(),
+        coid,
+        venue.map(VenueOrderId::from),
+        Some(Quantity::from("2000")),
+        Some(Price::from("1.09000")),
+        None,
+        UUID4::new(),
+        ts(),
+        None,
+        None,
+    )
+}
+
+fn cancel_cmd(coid: ClientOrderId, venue: Option<&str>) -> CancelOrder {
+    CancelOrder::new(
+        trader_id(),
+        Some(client_id()),
+        strategy_id(),
+        eurusd(),
+        coid,
+        venue.map(VenueOrderId::from),
+        UUID4::new(),
+        ts(),
+        None,
+        None,
+    )
+}
+
+/// A cTrader answer to the next request of type `req`.
+fn answer(req: P, kind: ProtoOaExecutionType, order: ProtoOaOrder) -> (u32, ProtoMessage) {
+    reply(
+        req,
+        P::ProtoOaExecutionEvent,
+        &ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: kind as i32,
+            order: Some(order),
+            ..Default::default()
+        },
+    )
+}
+
+fn order_error(req: P, code: &str, description: &str) -> (u32, ProtoMessage) {
+    reply(
+        req,
+        P::ProtoOaOrderErrorEvent,
+        &ProtoOaOrderErrorEvent {
+            ctid_trader_account_id: 1,
+            error_code: code.into(),
+            description: Some(description.into()),
+            ..Default::default()
+        },
+    )
+}
+
+/// The order as cTrader reports it, for the client order id of a NautilusTrader order.
+fn venue_order(id: i64, coid: ClientOrderId, kind: ProtoOaOrderType) -> ProtoOaOrder {
+    let mut o = limit_order(id, coid.as_ref());
+    o.order_type = kind as i32;
+    o
+}
+
+async fn connected() -> Fx {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else {
+        panic!("expected the account state first")
+    };
+    fx
+}
+
+async fn order_event(fx: &mut Fx) -> OrderEventAny {
+    match next(fx).await {
+        ExecutionEvent::Order(e) => e,
+        other => panic!("expected an order event, got {other:?}"),
+    }
+}
+
+fn new_orders(fx: &Fx) -> Vec<ProtoOaNewOrderReq> {
+    fx.server.requests(P::ProtoOaNewOrderReq)
+}
+
+// S3: each supported order type goes out as the matching new order request; the events are submitted when it is sent,
+// then accepted as cTrader answers, with the venue order id, and nothing else.
+#[tokio::test]
+async fn market_limit_and_stop_orders_are_sent_and_reported_submitted_then_accepted() {
+    let mut fx = connected().await;
+    let market = market_order();
+    let limit = limit_nt(OrderSide::Buy, "1.09500", None);
+    let stop = stop_nt("1.08000");
+    let cases = [
+        (&market, ProtoOaOrderType::Market, 901),
+        (&limit, ProtoOaOrderType::Limit, 902),
+        (&stop, ProtoOaOrderType::Stop, 903),
+    ];
+    for (order, kind, venue_id) in cases {
+        let mut init = order.init_event().clone();
+        if order.order_type() == OrderType::Limit {
+            init.time_in_force = TimeInForce::Gtd;
+            init.expire_time = Some(UnixNanos::from(1_800_000_000_000 * MS));
+        }
+        fx.server.set_queue(vec![answer(
+            P::ProtoOaNewOrderReq,
+            ProtoOaExecutionType::OrderAccepted,
+            venue_order(venue_id, order.client_order_id(), kind),
+        )]);
+        let mut cmd = submit_cmd(order);
+        cmd.order_init = init;
+        fx.client.submit_order(cmd).unwrap();
+        let OrderEventAny::Submitted(sub) = order_event(&mut fx).await else {
+            panic!("expected OrderSubmitted")
         };
         assert_eq!(
-            (r.client_order_id, r.reason.to_string()),
-            (expected, TRADING_DISABLED.to_string())
+            (
+                sub.client_order_id,
+                sub.strategy_id,
+                sub.instrument_id,
+                sub.account_id,
+                sub.trader_id
+            ),
+            (
+                order.client_order_id(),
+                strategy_id(),
+                eurusd(),
+                AccountId::from("CTRADER-1"),
+                trader_id()
+            )
+        );
+        let OrderEventAny::Accepted(acc) = order_event(&mut fx).await else {
+            panic!("expected OrderAccepted")
+        };
+        assert_eq!(
+            acc.venue_order_id,
+            VenueOrderId::from(venue_id.to_string().as_str())
+        );
+        assert_eq!(acc.client_order_id, order.client_order_id());
+        no_event(&mut fx).await;
+    }
+    let sent = new_orders(&fx);
+    assert_eq!(sent.len(), 3);
+    for (req, (order, kind, _)) in sent.iter().zip(cases) {
+        assert_eq!(req.ctid_trader_account_id, 1);
+        assert_eq!(req.symbol_id, 1);
+        assert_eq!(req.order_type, kind as i32);
+        assert_eq!(req.volume, 100_000, "1000 units are 100000 cents");
+        assert_eq!(
+            req.client_order_id.as_deref(),
+            Some(order.client_order_id().as_str())
+        );
+        assert_eq!(
+            req.trade_side,
+            if order.order_side() == OrderSide::Buy {
+                ProtoOaTradeSide::Buy
+            } else {
+                ProtoOaTradeSide::Sell
+            } as i32
         );
     }
-
-    // modify_order, with the venue id the command carried
-    let modify = ModifyOrder::new(
-        trader_id(),
-        cid,
-        strategy_id(),
-        eurusd(),
-        coid,
-        Some(VenueOrderId::from("501")),
-        Some(Quantity::from("2000")),
-        None,
-        None,
-        UUID4::new(),
-        now,
-        None,
-        None,
+    assert_eq!(
+        sent[0].time_in_force, None,
+        "a market order sends no time in force"
     );
-    let command_id = modify.command_id;
-    fx.client.modify_order(modify.clone()).unwrap();
-    match next(&mut fx).await {
-        ExecutionEvent::Order(OrderEventAny::ModifyRejected(r)) => {
-            assert_eq!(
-                (r.client_order_id, r.venue_order_id, r.reason.to_string()),
-                (
-                    coid,
-                    Some(VenueOrderId::from("501")),
-                    TRADING_DISABLED.to_string()
-                )
-            );
-            assert_eq!(r.causation_id, Some(command_id));
-        }
-        other => panic!("expected OrderModifyRejected, got {other:?}"),
-    }
-    // batch_modify_orders: one per modify
+    assert_eq!((sent[0].limit_price, sent[0].stop_price), (None, None));
+    assert_eq!(sent[1].limit_price, Some(1.095));
+    assert_eq!(
+        sent[1].time_in_force,
+        Some(ProtoOaTimeInForce::GoodTillDate as i32)
+    );
+    assert_eq!(sent[1].expiration_timestamp, Some(1_800_000_000_000));
+    assert_eq!(sent[2].stop_price, Some(1.08));
+    assert_eq!(sent[2].limit_price, None);
+    assert_eq!(
+        sent[2].time_in_force,
+        Some(ProtoOaTimeInForce::GoodTillCancel as i32)
+    );
+}
+
+// S3: cTrader's refusal is the rejection reason, verbatim, whether it is an order error event or an error response.
+#[tokio::test]
+async fn a_refusal_from_ctrader_is_the_rejection_reason_verbatim() {
+    let mut fx = connected().await;
+    let a = limit_nt(OrderSide::Buy, "1.00000", None);
+    let b = limit_nt(OrderSide::Buy, "1.00000", None);
+    let mut b_init = b.init_event().clone();
+    b_init.client_order_id = ClientOrderId::from("O-second");
+    fx.server.set_queue(vec![
+        order_error(
+            P::ProtoOaNewOrderReq,
+            "TRADING_BAD_PRICE",
+            "price is too far from the market",
+        ),
+        reply(
+            P::ProtoOaNewOrderReq,
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                error_code: "MARKET_CLOSED".into(),
+                description: Some("the market is closed".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    fx.client.submit_order(submit_cmd(&a)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert_eq!(r.client_order_id, a.client_order_id());
+    assert_eq!(
+        r.reason.to_string(),
+        "TRADING_BAD_PRICE: price is too far from the market"
+    );
+    let mut cmd = submit_cmd(&b);
+    cmd.order_init = b_init;
+    fx.client.submit_order(cmd).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert_eq!(r.client_order_id, ClientOrderId::from("O-second"));
+    assert_eq!(r.reason.to_string(), "MARKET_CLOSED: the market is closed");
+    no_event(&mut fx).await;
+    assert_eq!(new_orders(&fx).len(), 2);
+}
+
+// S3: a market order fill is reported with cTrader's price, quantity, trade id and position, once, although the pump
+// also sees the answer and the later events.
+#[tokio::test]
+async fn a_market_fill_is_reported_once_with_the_deal_of_ctrader() {
+    let mut fx = connected().await;
+    let order = market_order();
+    let coid = order.client_order_id();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        venue_order(501, coid, ProtoOaOrderType::Market),
+    )]);
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Accepted(_)
+    ));
+    let mut filled = venue_order(501, coid, ProtoOaOrderType::Market);
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        Some(position(701, 100_000, ProtoOaTradeSide::Buy, 1.10123)),
+        Some(deal(8001, ProtoOaDealStatus::Filled)),
+    ));
+    let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
+        panic!("expected OrderFilled")
+    };
+    assert_eq!(f.client_order_id, coid);
+    assert_eq!(f.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(f.trade_id.to_string(), "8001");
+    assert_eq!(f.last_qty.as_decimal(), dec("1000"));
+    assert_eq!(f.last_px, Price::from("1.10123"));
+    assert_eq!(f.position_id, Some(PositionId::from("701")));
+    assert_eq!(f.order_side, OrderSide::Buy);
+    assert_eq!(f.order_type, OrderType::Market);
+    assert_eq!(f.commission.map(|c| c.as_decimal()), Some(dec("3.50")));
+    no_event(&mut fx).await;
+}
+
+// S3: modify sends the amend request and follows the answer: updated, or modify-rejected with the venue's reason.
+#[tokio::test]
+async fn modify_is_updated_or_modify_rejected_as_ctrader_answers() {
+    let mut fx = connected().await;
+    let coid = ClientOrderId::from("O-1");
+    let mut replaced = venue_order(501, coid, ProtoOaOrderType::Limit);
+    replaced.limit_price = Some(1.09);
+    replaced.trade_data.volume = 200_000;
+    fx.server.set_queue(vec![
+        answer(
+            P::ProtoOaAmendOrderReq,
+            ProtoOaExecutionType::OrderReplaced,
+            replaced,
+        ),
+        order_error(P::ProtoOaAmendOrderReq, "ORDER_NOT_FOUND", "no such order"),
+    ]);
     fx.client
-        .batch_modify_orders(BatchModifyOrders::new(
-            trader_id(),
-            cid,
-            strategy_id(),
-            eurusd(),
-            vec![modify.clone(), modify],
-            UUID4::new(),
-            now,
-            None,
-            None,
-        ))
+        .modify_order(modify_cmd(coid, Some("501")))
         .unwrap();
-    for _ in 0..2 {
-        assert_eq!(rejection_reason(&next(&mut fx).await), TRADING_DISABLED);
-    }
-
-    // cancel_order and batch_cancel_orders
-    let cancel = CancelOrder::new(
-        trader_id(),
-        cid,
-        strategy_id(),
-        eurusd(),
-        coid,
-        Some(VenueOrderId::from("501")),
-        UUID4::new(),
-        now,
-        None,
-        None,
+    let OrderEventAny::Updated(u) = order_event(&mut fx).await else {
+        panic!("expected OrderUpdated")
+    };
+    assert_eq!(u.client_order_id, coid);
+    assert_eq!(u.venue_order_id, Some(VenueOrderId::from("501")));
+    assert_eq!(u.quantity, Quantity::from("2000"));
+    assert_eq!(u.price, Some(Price::from("1.09000")));
+    let cmd = modify_cmd(coid, Some("501"));
+    let command_id = cmd.command_id;
+    fx.client.modify_order(cmd).unwrap();
+    let OrderEventAny::ModifyRejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderModifyRejected")
+    };
+    assert_eq!(r.reason.to_string(), "ORDER_NOT_FOUND: no such order");
+    assert_eq!(r.causation_id, Some(command_id));
+    assert_eq!(r.venue_order_id, Some(VenueOrderId::from("501")));
+    // Without a venue order id nothing can be asked of cTrader.
+    fx.client.modify_order(modify_cmd(coid, None)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::ModifyRejected(_)
+    ));
+    no_event(&mut fx).await;
+    let amends: Vec<ProtoOaAmendOrderReq> = fx.server.requests(P::ProtoOaAmendOrderReq);
+    assert_eq!(amends.len(), 2);
+    assert_eq!(
+        (
+            amends[0].order_id,
+            amends[0].volume,
+            amends[0].limit_price,
+            amends[0].stop_price
+        ),
+        (501, Some(200_000), Some(1.09), None)
     );
-    fx.client.cancel_order(cancel.clone()).unwrap();
-    match next(&mut fx).await {
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(r)) => {
-            assert_eq!(
-                (r.client_order_id, r.venue_order_id, r.reason.to_string()),
-                (
-                    coid,
-                    Some(VenueOrderId::from("501")),
-                    TRADING_DISABLED.to_string()
-                )
-            );
-        }
-        other => panic!("expected OrderCancelRejected, got {other:?}"),
-    }
+}
+
+// S3: cancel (and its batch and cancel-all forms) sends the cancel request and follows the answer.
+#[tokio::test]
+async fn cancel_is_canceled_or_cancel_rejected_as_ctrader_answers() {
+    let mut fx = connected().await;
+    let coid = ClientOrderId::from("O-1");
+    fx.server.set_queue(vec![
+        answer(
+            P::ProtoOaCancelOrderReq,
+            ProtoOaExecutionType::OrderCancelled,
+            {
+                let mut o = venue_order(501, coid, ProtoOaOrderType::Limit);
+                o.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+                o
+            },
+        ),
+        order_error(P::ProtoOaCancelOrderReq, "ORDER_NOT_FOUND", "no such order"),
+    ]);
+    fx.client
+        .cancel_order(cancel_cmd(coid, Some("501")))
+        .unwrap();
+    let OrderEventAny::Canceled(c) = order_event(&mut fx).await else {
+        panic!("expected OrderCanceled")
+    };
+    assert_eq!(
+        (c.client_order_id, c.venue_order_id),
+        (coid, Some(VenueOrderId::from("501")))
+    );
+    let cmd = cancel_cmd(coid, Some("501"));
+    let command_id = cmd.command_id;
+    fx.client.cancel_order(cmd).unwrap();
+    let OrderEventAny::CancelRejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderCancelRejected")
+    };
+    assert_eq!(r.reason.to_string(), "ORDER_NOT_FOUND: no such order");
+    assert_eq!(r.causation_id, Some(command_id));
+    // No venue order id: refused locally.
+    fx.client.cancel_order(cancel_cmd(coid, None)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::CancelRejected(_)
+    ));
+    assert_eq!(fx.server.count(P::ProtoOaCancelOrderReq as u32), 2);
+
+    // Batch and cancel-all go through the same request.
+    fx.server.set_queue(vec![
+        order_error(P::ProtoOaCancelOrderReq, "E1", "one"),
+        order_error(P::ProtoOaCancelOrderReq, "E2", "two"),
+    ]);
+    let cancel = cancel_cmd(coid, Some("501"));
     fx.client
         .batch_cancel_orders(BatchCancelOrders::new(
             trader_id(),
-            cid,
+            Some(client_id()),
             strategy_id(),
             eurusd(),
             vec![cancel.clone(), cancel],
             UUID4::new(),
-            now,
+            ts(),
             None,
             None,
         ))
         .unwrap();
     for _ in 0..2 {
-        assert_eq!(rejection_reason(&next(&mut fx).await), TRADING_DISABLED);
+        assert!(matches!(
+            order_event(&mut fx).await,
+            OrderEventAny::CancelRejected(_)
+        ));
     }
-
-    // cancel_all_orders rejects each open order of the cache for the strategy and instrument.
     let mut open = market_order();
     let events = OrderEventFactory::new(
         trader_id(),
@@ -1043,52 +1344,116 @@ async fn every_trading_method_is_refused_locally_with_its_rejection_event_and_se
         AccountType::Margin,
         None,
     );
-    open.apply(events.generate_order_submitted(&open, now))
+    open.apply(events.generate_order_submitted(&open, ts()))
         .unwrap();
-    open.apply(events.generate_order_accepted(&open, VenueOrderId::from("600"), now, now))
+    open.apply(events.generate_order_accepted(&open, VenueOrderId::from("600"), ts(), ts()))
         .unwrap();
     fx.cache_rc
         .borrow_mut()
         .add_order(open.clone(), None, None, false)
         .unwrap();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaCancelOrderReq,
+        ProtoOaExecutionType::OrderCancelled,
+        venue_order(600, open.client_order_id(), ProtoOaOrderType::Market),
+    )]);
     fx.client
         .cancel_all_orders(CancelAllOrders::new(
-            trader_id(),
-            cid,
-            strategy_id(),
-            eurusd(),
-            None,
-            UUID4::new(),
-            now,
-            None,
-            None,
-        ))
-        .unwrap();
-    match next(&mut fx).await {
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(r)) => assert_eq!(
-            (r.client_order_id, r.reason.to_string()),
-            (open.client_order_id(), TRADING_DISABLED.to_string())
-        ),
-        other => panic!("expected OrderCancelRejected, got {other:?}"),
-    }
-    no_event(&mut fx).await;
-
-    // Nothing reached the venue, and nothing else was asked of the account after connecting.
-    assert_no_trading_on_the_wire(&fx.server);
-}
-
-#[tokio::test]
-async fn trading_is_refused_even_before_the_client_connected() {
-    let mut fx = fixture(Venue_::default()).await;
-    let order = market_order();
-    fx.client
-        .submit_order(SubmitOrder::new(
             trader_id(),
             Some(client_id()),
             strategy_id(),
             eurusd(),
-            order.client_order_id(),
-            order.init_event().clone(),
+            None,
+            UUID4::new(),
+            ts(),
+            None,
+            None,
+        ))
+        .unwrap();
+    let OrderEventAny::Canceled(c) = order_event(&mut fx).await else {
+        panic!("expected OrderCanceled")
+    };
+    assert_eq!(c.client_order_id, open.client_order_id());
+    let cancels: Vec<ProtoOaCancelOrderReq> = fx.server.requests(P::ProtoOaCancelOrderReq);
+    assert_eq!(cancels.last().map(|c| c.order_id), Some(600));
+    no_event(&mut fx).await;
+}
+
+// S3: what cTrader cannot take as given is rejected locally with the reason, and nothing reaches the wire.
+#[tokio::test]
+async fn orders_ctrader_cannot_represent_are_rejected_locally_without_a_request() {
+    let mut fx = connected().await;
+    let day = limit_nt(OrderSide::Buy, "1.09500", Some(TimeInForce::Day));
+    for (order, needle) in [
+        (stop_limit_nt(), "slippageInPoints"),
+        (day, "time in force"),
+    ] {
+        fx.client.submit_order(submit_cmd(&order)).unwrap();
+        let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+            panic!("expected OrderRejected")
+        };
+        assert_eq!(r.client_order_id, order.client_order_id());
+        assert!(r.reason.to_string().contains(needle), "{}", r.reason);
+    }
+    no_event(&mut fx).await;
+    assert!(new_orders(&fx).is_empty());
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+// S2/S3: an answer that never comes leaves the order in its last reported state and nothing is resent.
+#[tokio::test]
+async fn an_unknown_outcome_reports_nothing_and_is_not_resent() {
+    let mut fx = fixture_with(Venue_::default(), Duration::from_millis(300)).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else {
+        panic!()
+    };
+    fx.server.set_silent(vec![P::ProtoOaNewOrderReq as u32]);
+    let order = market_order();
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    no_event(&mut fx).await;
+    assert_eq!(new_orders(&fx).len(), 1, "the request was resent");
+}
+
+// S3: an order list sends each order as its own request.
+#[tokio::test]
+async fn an_order_list_sends_each_order() {
+    let mut fx = connected().await;
+    let a = market_order();
+    let b = market_order();
+    let mut inits = vec![a.init_event().clone(), b.init_event().clone()];
+    inits[1].client_order_id = ClientOrderId::from("O-second");
+    let list = OrderList::new(
+        nautilus_model::identifiers::OrderListId::from("OL-1"),
+        eurusd(),
+        strategy_id(),
+        vec![inits[0].client_order_id, inits[1].client_order_id],
+        ts(),
+    );
+    fx.server.set_queue(vec![
+        answer(
+            P::ProtoOaNewOrderReq,
+            ProtoOaExecutionType::OrderAccepted,
+            venue_order(701, inits[0].client_order_id, ProtoOaOrderType::Market),
+        ),
+        answer(
+            P::ProtoOaNewOrderReq,
+            ProtoOaExecutionType::OrderAccepted,
+            venue_order(702, inits[1].client_order_id, ProtoOaOrderType::Market),
+        ),
+    ]);
+    fx.client
+        .submit_order_list(SubmitOrderList::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            list,
+            inits.clone(),
             None,
             None,
             None,
@@ -1097,7 +1462,38 @@ async fn trading_is_refused_even_before_the_client_connected() {
             None,
         ))
         .unwrap();
-    assert_eq!(rejection_reason(&next(&mut fx).await), TRADING_DISABLED);
+    let mut submitted = Vec::new();
+    let mut accepted = Vec::new();
+    for _ in 0..4 {
+        match order_event(&mut fx).await {
+            OrderEventAny::Submitted(e) => submitted.push(e.client_order_id),
+            OrderEventAny::Accepted(e) => accepted.push(e.client_order_id),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(
+        submitted,
+        vec![inits[0].client_order_id, inits[1].client_order_id]
+    );
+    accepted.sort_by_key(ToString::to_string);
+    assert_eq!(accepted.len(), 2);
+    no_event(&mut fx).await;
+    assert_eq!(new_orders(&fx).len(), 2);
+}
+
+#[tokio::test]
+async fn an_order_before_the_client_connected_is_rejected_and_sends_nothing() {
+    let mut fx = fixture(Venue_::default()).await;
+    let order = market_order();
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert!(
+        r.reason.to_string().contains("not connected"),
+        "{}",
+        r.reason
+    );
     assert_no_trading_on_the_wire(&fx.server);
 }
 
@@ -1553,6 +1949,11 @@ async fn cancel_all_orders_ignores_the_orders_of_other_accounts() {
     };
     let mine = open_for("CTRADER-1", "600");
     let _other = open_for("OTHER-9", "601");
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaCancelOrderReq,
+        ProtoOaExecutionType::OrderCancelled,
+        venue_order(600, mine, ProtoOaOrderType::Market),
+    )]);
     fx.client
         .cancel_all_orders(CancelAllOrders::new(
             trader_id(),
@@ -1567,10 +1968,14 @@ async fn cancel_all_orders_ignores_the_orders_of_other_accounts() {
         ))
         .unwrap();
     match next(&mut fx).await {
-        ExecutionEvent::Order(OrderEventAny::CancelRejected(r)) => {
-            assert_eq!(r.client_order_id, mine)
-        }
-        other => panic!("expected OrderCancelRejected, got {other:?}"),
+        ExecutionEvent::Order(OrderEventAny::Canceled(c)) => assert_eq!(c.client_order_id, mine),
+        other => panic!("expected OrderCanceled, got {other:?}"),
     }
     no_event(&mut fx).await;
+    // Only the order of this account was asked of cTrader.
+    let cancels: Vec<ProtoOaCancelOrderReq> = fx.server.requests(P::ProtoOaCancelOrderReq);
+    assert_eq!(
+        cancels.iter().map(|c| c.order_id).collect::<Vec<_>>(),
+        vec![600]
+    );
 }

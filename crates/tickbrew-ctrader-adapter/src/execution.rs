@@ -1,9 +1,17 @@
-//! The cTrader NautilusTrader execution client: read-only reconciliation, trading refused.
+//! The cTrader NautilusTrader execution client: reconciliation and a minimal, demo-only order path.
 //!
 //! Account state, orders, positions and fills come from the shared session's read-only requests.
-//! Nothing here can write a trading request: the session's allow-list refuses those payload types
-//! and this client never asks for them; `submit_order`, `modify_order` and `cancel_order` (and
-//! their batch forms) answer locally with NautilusTrader's rejection events (S2, S5).
+//! The only trading requests this client writes are `ProtoOANewOrderReq` (market, limit, stop and
+//! stop-limit when cTrader can represent it), `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`; the
+//! session's allow-list refuses every other trading payload type.
+//!
+//! Event ownership: `OrderSubmitted` is emitted when the request is sent. An execution event cTrader
+//! answers with (or pushes later) for an order this client sent or amended is turned into NautilusTrader
+//! order events by the event pump only, in the venue's order; the request's own answer is published by the
+//! session to the pump, so the request task emits nothing for it. A request refused by cTrader with an
+//! error (an order error event or an error response) is the request's to report, as a rejected,
+//! modify-rejected or cancel-rejected event with `<errorCode>: <description>` verbatim. An unknown outcome
+//! emits nothing and is logged. Execution events for orders this client did not send keep flowing as reports.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -11,6 +19,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, bail};
@@ -35,7 +44,8 @@ use nautilus_model::enums::{
     TimeInForce, TriggerType,
 };
 use nautilus_model::events::{
-    OrderCancelRejected, OrderEventAny, OrderModifyRejected, OrderRejected,
+    OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
+    OrderInitialized, OrderModifyRejected, OrderRejected, OrderSubmitted, OrderUpdated,
 };
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -47,17 +57,18 @@ use nautilus_model::reports::{
     ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
 };
 use nautilus_model::types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity};
+use prost::Message as _;
 use rust_decimal::Decimal;
-use tickbrew_ctrader::convert::{money_from_scaled, ms_to_ns, price_from_f64, volume_from_cents};
+use rust_decimal::prelude::ToPrimitive;
+use tickbrew_ctrader::convert::{
+    money_from_scaled, ms_to_ns, price_from_f64, price_to_f64, volume_from_cents,
+};
 use tickbrew_ctrader::pb::*;
-use tickbrew_ctrader::session::{Session, SessionEvent};
+use tickbrew_ctrader::session::{Session, SessionError, SessionEvent};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 use crate::instruments::{LoadedInstrument, SharedInstruments, call};
-
-/// The reason every refused trading command carries.
-pub const TRADING_DISABLED: &str = "trading is disabled for cTrader accounts in this slice";
 
 /// The venue serves deal history in windows of at most one week.
 const MAX_DEAL_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -136,7 +147,9 @@ struct Counters {
 
 /// How a venue symbol becomes an instrument.
 struct Sym {
+    symbol_id: i64,
     instrument_id: InstrumentId,
+    quote_currency: Currency,
     price_precision: u8,
     size_precision: u8,
 }
@@ -144,11 +157,14 @@ struct Sym {
 /// Turns venue entities into NautilusTrader reports. Built at connect time from the trader and
 /// the shared instruments; every conversion that cannot be exact is an error, never a guess.
 struct Mapper {
+    trader_id: TraderId,
     account_id: AccountId,
     hedged: bool,
     currency: Currency,
     money_digits: u32,
     symbols: HashMap<i64, Sym>,
+    /// Orders this client sent or amended, by client order id: their execution events become order events.
+    tracked: Mutex<HashMap<String, (StrategyId, InstrumentId)>>,
 }
 
 fn ms_to_unix(ms: i64) -> Result<UnixNanos, String> {
@@ -169,6 +185,27 @@ fn trigger_type_of(raw: Option<i32>) -> Result<TriggerType, String> {
             Err("the OPPOSITE stop trigger methods have no NautilusTrader trigger type".into())
         }
         Err(_) => Err(format!("unknown stop trigger method {raw}")),
+    }
+}
+
+fn order_type_of(raw: i32) -> Result<OrderType, String> {
+    match ProtoOaOrderType::try_from(raw) {
+        Ok(ProtoOaOrderType::Market | ProtoOaOrderType::MarketRange) => Ok(OrderType::Market),
+        Ok(ProtoOaOrderType::Limit) => Ok(OrderType::Limit),
+        Ok(ProtoOaOrderType::Stop) => Ok(OrderType::StopMarket),
+        Ok(ProtoOaOrderType::StopLimit) => Ok(OrderType::StopLimit),
+        Ok(ProtoOaOrderType::StopLossTakeProfit) => {
+            Err("stop loss / take profit orders have no NautilusTrader order report".into())
+        }
+        Err(_) => Err(format!("unknown order type {raw}")),
+    }
+}
+
+/// `<errorCode>: <description>` as cTrader sent it.
+fn venue_reason(code: &str, description: Option<&str>) -> String {
+    match description {
+        Some(d) if !d.is_empty() => format!("{code}: {d}"),
+        _ => code.to_string(),
     }
 }
 
@@ -224,18 +261,7 @@ impl Mapper {
     ) -> Result<OrderStatusReport, String> {
         let td = &o.trade_data;
         let sym = self.sym(td.symbol_id)?;
-        let order_type = match ProtoOaOrderType::try_from(o.order_type) {
-            Ok(ProtoOaOrderType::Market | ProtoOaOrderType::MarketRange) => OrderType::Market,
-            Ok(ProtoOaOrderType::Limit) => OrderType::Limit,
-            Ok(ProtoOaOrderType::Stop) => OrderType::StopMarket,
-            Ok(ProtoOaOrderType::StopLimit) => OrderType::StopLimit,
-            Ok(ProtoOaOrderType::StopLossTakeProfit) => {
-                return Err(
-                    "stop loss / take profit orders have no NautilusTrader order report".into(),
-                );
-            }
-            Err(_) => return Err(format!("unknown order type {}", o.order_type)),
-        };
+        let order_type = order_type_of(o.order_type)?;
         let tif_raw = o
             .time_in_force
             .unwrap_or(ProtoOaTimeInForce::ImmediateOrCancel as i32);
@@ -439,6 +465,198 @@ impl Mapper {
         )))
     }
 
+    fn track(
+        &self,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+    ) {
+        self.tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(client_order_id.to_string(), (strategy_id, instrument_id));
+    }
+
+    fn untrack(&self, client_order_id: &ClientOrderId) {
+        self.tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&client_order_id.to_string());
+    }
+
+    /// The order events of an execution event for an order this client sent or amended; `None` when the order is
+    /// not tracked (the event then goes out as reports). The second element counts the parts that map to none.
+    fn tracked_events(
+        &self,
+        ev: &ProtoOaExecutionEvent,
+        ts_init: UnixNanos,
+    ) -> Option<(Vec<OrderEventAny>, u64)> {
+        use ProtoOaExecutionType as T;
+        let o = ev.order.as_ref()?;
+        let client_order_id = ClientOrderId::new_checked(o.client_order_id.as_deref()?).ok()?;
+        let (strategy_id, instrument_id) = *self
+            .tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&client_order_id.to_string())?;
+        let kind = T::try_from(ev.execution_type).ok()?;
+        let built = (|| -> Result<Option<(OrderEventAny, bool)>, String> {
+            let venue_order_id = VenueOrderId::new_checked(o.order_id.to_string())
+                .map_err(|e| format!("order id {}: {e}", o.order_id))?;
+            let ts_event = o
+                .utc_last_update_timestamp
+                .map(ms_to_unix)
+                .transpose()?
+                .unwrap_or(ts_init);
+            let (trader_id, account_id) = (self.trader_id, self.account_id);
+            Ok(Some(match kind {
+                T::OrderAccepted => (
+                    OrderEventAny::Accepted(OrderAccepted::new(
+                        trader_id,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        venue_order_id,
+                        account_id,
+                        UUID4::new(),
+                        ts_event,
+                        ts_init,
+                        false,
+                    )),
+                    false,
+                ),
+                T::OrderRejected => (
+                    OrderEventAny::Rejected(OrderRejected::new(
+                        trader_id,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        account_id,
+                        ev.error_code
+                            .clone()
+                            .unwrap_or_else(|| "ORDER_REJECTED".into())
+                            .into(),
+                        UUID4::new(),
+                        ts_event,
+                        ts_init,
+                        false,
+                        false,
+                    )),
+                    true,
+                ),
+                T::OrderReplaced => {
+                    let sym = self.sym(o.trade_data.symbol_id)?;
+                    (
+                        OrderEventAny::Updated(OrderUpdated::new(
+                            trader_id,
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            Self::quantity(sym, o.trade_data.volume)?,
+                            UUID4::new(),
+                            ts_event,
+                            ts_init,
+                            false,
+                            Some(venue_order_id),
+                            Some(account_id),
+                            o.limit_price.map(|p| Self::price(sym, p)).transpose()?,
+                            o.stop_price.map(|p| Self::price(sym, p)).transpose()?,
+                            None,
+                            false,
+                        )),
+                        false,
+                    )
+                }
+                T::OrderCancelled => (
+                    OrderEventAny::Canceled(OrderCanceled::new(
+                        trader_id,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        UUID4::new(),
+                        ts_event,
+                        ts_init,
+                        false,
+                        Some(venue_order_id),
+                        Some(account_id),
+                        None,
+                    )),
+                    true,
+                ),
+                T::OrderExpired => (
+                    OrderEventAny::Expired(OrderExpired::new(
+                        trader_id,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        UUID4::new(),
+                        ts_event,
+                        ts_init,
+                        false,
+                        Some(venue_order_id),
+                        Some(account_id),
+                    )),
+                    true,
+                ),
+                T::OrderFilled | T::OrderPartialFill => {
+                    let Some(deal) = ev.deal.as_ref() else {
+                        return Err("a fill without a deal".into());
+                    };
+                    let Some(f) = self.fill_report(deal, ts_init)? else {
+                        return Ok(None);
+                    };
+                    let sym = self.sym(deal.symbol_id)?;
+                    let done = ProtoOaOrderStatus::try_from(o.order_status)
+                        == Ok(ProtoOaOrderStatus::OrderStatusFilled);
+                    (
+                        OrderEventAny::Filled(OrderFilled::new(
+                            trader_id,
+                            strategy_id,
+                            instrument_id,
+                            client_order_id,
+                            f.venue_order_id,
+                            account_id,
+                            f.trade_id,
+                            f.order_side,
+                            order_type_of(o.order_type)?,
+                            f.last_qty,
+                            f.last_px,
+                            sym.quote_currency,
+                            f.liquidity_side,
+                            UUID4::new(),
+                            f.ts_event,
+                            ts_init,
+                            false,
+                            f.venue_position_id,
+                            Some(f.commission),
+                            None,
+                        )),
+                        done,
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "execution type {} has no order event",
+                        ev.execution_type
+                    ));
+                }
+            }))
+        })();
+        match built {
+            Ok(Some((event, terminal))) => {
+                if terminal {
+                    self.untrack(&client_order_id);
+                }
+                Some((vec![event], 0))
+            }
+            Ok(None) => Some((Vec::new(), 0)),
+            Err(e) => {
+                log::error!("execution event for order {} was dropped: {e}", o.order_id);
+                Some((Vec::new(), 1))
+            }
+        }
+    }
+
     /// The reports one execution event stands for, and how many of its parts map to none.
     fn event_reports(
         &self,
@@ -529,6 +747,331 @@ impl Mapper {
     }
 }
 
+const NOT_CONNECTED: &str = "the cTrader execution client is not connected";
+
+/// Which order operation a request is, for the rejection it can end in.
+#[derive(Clone, Copy)]
+enum Kind {
+    Submit,
+    Modify,
+    Cancel,
+}
+
+/// The order a request is about.
+struct Ident {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: Option<VenueOrderId>,
+    causation_id: Option<UUID4>,
+}
+
+/// Sends order events of the requests this client writes.
+#[derive(Clone)]
+struct Events {
+    trader_id: TraderId,
+    account_id: AccountId,
+    sender: EventSender<ExecutionEvent>,
+}
+
+impl Events {
+    fn emit(&self, event: OrderEventAny) -> anyhow::Result<()> {
+        self.sender
+            .send(ExecutionEvent::Order(event))
+            .map_err(|e| anyhow!("failed to emit an execution event: {e}"))
+    }
+
+    fn submitted(&self, id: &Ident) -> anyhow::Result<()> {
+        let ts = now();
+        self.emit(OrderEventAny::Submitted(OrderSubmitted::new(
+            self.trader_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.client_order_id,
+            self.account_id,
+            UUID4::new(),
+            ts,
+            ts,
+        )))
+    }
+
+    fn rejected(&self, id: &Ident, reason: &str) -> anyhow::Result<()> {
+        let ts = now();
+        self.emit(OrderEventAny::Rejected(OrderRejected::new(
+            self.trader_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.client_order_id,
+            self.account_id,
+            reason.into(),
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            false,
+        )))
+    }
+
+    fn modify_rejected(&self, id: &Ident, reason: &str) -> anyhow::Result<()> {
+        let ts = now();
+        let mut event = OrderModifyRejected::new(
+            self.trader_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.client_order_id,
+            reason.into(),
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            id.venue_order_id,
+            Some(self.account_id),
+        );
+        event.causation_id = id.causation_id;
+        self.emit(OrderEventAny::ModifyRejected(event))
+    }
+
+    fn cancel_rejected(&self, id: &Ident, reason: &str) -> anyhow::Result<()> {
+        let ts = now();
+        let mut event = OrderCancelRejected::new(
+            self.trader_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.client_order_id,
+            reason.into(),
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            id.venue_order_id,
+            Some(self.account_id),
+        );
+        event.causation_id = id.causation_id;
+        self.emit(OrderEventAny::CancelRejected(event))
+    }
+}
+
+/// Ends a request. An execution event answer is the pump's (the session published it before resolving the
+/// request); an error from cTrader is a rejection carrying its code and description verbatim; a lost answer
+/// emits nothing, because nothing was reported.
+fn settle(
+    result: Result<ProtoMessage, SessionError>,
+    kind: Kind,
+    events: &Events,
+    mapper: &Mapper,
+    id: &Ident,
+) {
+    let reason = match result {
+        Ok(m) if m.payload_type == ProtoOaPayloadType::ProtoOaExecutionEvent as u32 => return,
+        Ok(m) if m.payload_type == ProtoOaPayloadType::ProtoOaOrderErrorEvent as u32 => {
+            match ProtoOaOrderErrorEvent::decode(m.payload.as_deref().unwrap_or_default()) {
+                Ok(e) => venue_reason(&e.error_code, e.description.as_deref()),
+                Err(e) => {
+                    log::error!(
+                        "order {}: undecodable order error answer ({e}); the outcome is unknown",
+                        id.client_order_id
+                    );
+                    return;
+                }
+            }
+        }
+        Ok(m) => {
+            log::error!(
+                "order {}: unexpected answer of payload type {}; the outcome is unknown",
+                id.client_order_id,
+                m.payload_type
+            );
+            return;
+        }
+        Err(SessionError::UnknownOutcome {
+            client_msg_id,
+            reason,
+        }) => {
+            log::error!(
+                "order {}: the outcome of request {client_msg_id} is unknown ({reason:?}); it was not resent and the order keeps its last reported state",
+                id.client_order_id
+            );
+            return;
+        }
+        Err(SessionError::Protocol(e)) => {
+            log::error!(
+                "order {}: protocol error ({e}); the outcome is unknown",
+                id.client_order_id
+            );
+            return;
+        }
+        Err(SessionError::Remote { code, description }) => venue_reason(&code, Some(&description)),
+        // Not sent: refused by the session, not connected, or closed.
+        Err(e) => e.to_string(),
+    };
+    let sent = match kind {
+        Kind::Submit => {
+            mapper.untrack(&id.client_order_id);
+            events.rejected(id, &reason)
+        }
+        Kind::Modify => events.modify_rejected(id, &reason),
+        Kind::Cancel => events.cancel_rejected(id, &reason),
+    };
+    if let Err(e) = sent {
+        log::error!("order {}: {e}", id.client_order_id);
+    }
+}
+
+impl Mapper {
+    fn price_f64(sym_price_precision: u8, p: Price) -> Result<f64, String> {
+        price_to_f64(p.as_decimal(), u32::from(sym_price_precision))
+            .ok_or_else(|| format!("price {p} cannot be sent"))
+    }
+
+    fn volume_cents(q: Quantity) -> Result<i64, String> {
+        let cents = q.as_decimal() * Decimal::from(100);
+        if cents.fract() != Decimal::ZERO {
+            return Err(format!(
+                "quantity {q} is not a whole number of cents of a unit"
+            ));
+        }
+        cents
+            .to_i64()
+            .filter(|c| *c > 0)
+            .ok_or_else(|| format!("quantity {q} cannot be sent"))
+    }
+
+    fn symbol_for(&self, instrument_id: InstrumentId) -> Result<&Sym, String> {
+        self.symbols
+            .values()
+            .find(|s| s.instrument_id == instrument_id)
+            .ok_or_else(|| format!("instrument {instrument_id} is not a configured cTrader symbol"))
+    }
+
+    /// The `ProtoOANewOrderReq` for an order, or why cTrader cannot take it as given: nothing is approximated.
+    fn new_order_req(
+        &self,
+        account: i64,
+        init: &OrderInitialized,
+    ) -> Result<ProtoOaNewOrderReq, String> {
+        let sym = self.symbol_for(init.instrument_id)?;
+        let pp = sym.price_precision;
+        let client_order_id = init.client_order_id.to_string();
+        if client_order_id.len() > 50 {
+            return Err(format!(
+                "client order id {client_order_id} is longer than the 50 characters cTrader accepts"
+            ));
+        }
+        if init.post_only
+            || init.reduce_only
+            || init.quote_quantity
+            || init.display_qty.is_some()
+            || init.contingency_type.is_some()
+            || init.order_list_id.is_some()
+        {
+            return Err("post-only, reduce-only, quote-quantity, display-quantity and contingent (bracket, OCO, OTO) orders are not supported by the cTrader order path".into());
+        }
+        let mut req = ProtoOaNewOrderReq {
+            ctid_trader_account_id: account,
+            symbol_id: sym.symbol_id,
+            trade_side: match init.order_side {
+                OrderSide::Buy => ProtoOaTradeSide::Buy,
+                OrderSide::Sell => ProtoOaTradeSide::Sell,
+            } as i32,
+            volume: Self::volume_cents(init.quantity)?,
+            client_order_id: Some(client_order_id),
+            ..Default::default()
+        };
+        let order_type = match init.order_type {
+            OrderType::Market => {
+                req.order_type = ProtoOaOrderType::Market as i32;
+                OrderType::Market
+            }
+            OrderType::Limit => {
+                req.order_type = ProtoOaOrderType::Limit as i32;
+                let p = init.price.ok_or("a limit order has no price")?;
+                req.limit_price = Some(Self::price_f64(pp, p)?);
+                OrderType::Limit
+            }
+            OrderType::StopMarket => {
+                req.order_type = ProtoOaOrderType::Stop as i32;
+                let p = init
+                    .trigger_price
+                    .ok_or("a stop order has no trigger price")?;
+                req.stop_price = Some(Self::price_f64(pp, p)?);
+                req.stop_trigger_method = match init.trigger_type {
+                    None | Some(TriggerType::Default) => None,
+                    Some(TriggerType::BidAsk) => Some(ProtoOaOrderTriggerMethod::Trade as i32),
+                    Some(TriggerType::DoubleBidAsk) => {
+                        Some(ProtoOaOrderTriggerMethod::DoubleTrade as i32)
+                    }
+                    Some(other) => {
+                        return Err(format!(
+                            "trigger type {other:?} has no cTrader stop trigger method"
+                        ));
+                    }
+                };
+                OrderType::StopMarket
+            }
+            OrderType::StopLimit => {
+                return Err("a stop-limit order cannot be sent exactly: cTrader's STOP_LIMIT takes a stop price and slippageInPoints, not a limit price, so the order's limit price has no cTrader equivalent".into());
+            }
+            other => {
+                return Err(format!(
+                    "order type {other:?} is not supported by the cTrader order path"
+                ));
+            }
+        };
+        match init.time_in_force {
+            // GTC is NautilusTrader's default for every order type; a market order executes at once, so it
+            // sends no time in force and cTrader applies its own.
+            TimeInForce::Gtc if order_type == OrderType::Market => {}
+            TimeInForce::Gtc => req.time_in_force = Some(ProtoOaTimeInForce::GoodTillCancel as i32),
+            TimeInForce::Gtd => {
+                let at = init.expire_time.ok_or("a GTD order has no expire time")?;
+                req.time_in_force = Some(ProtoOaTimeInForce::GoodTillDate as i32);
+                req.expiration_timestamp = Some(ns_to_ms(at));
+            }
+            TimeInForce::Ioc => {
+                req.time_in_force = Some(ProtoOaTimeInForce::ImmediateOrCancel as i32)
+            }
+            TimeInForce::Fok => req.time_in_force = Some(ProtoOaTimeInForce::FillOrKill as i32),
+            other => {
+                return Err(format!(
+                    "time in force {other:?} is not supported by cTrader"
+                ));
+            }
+        }
+        Ok(req)
+    }
+
+    fn amend_order_req(
+        &self,
+        account: i64,
+        cmd: &ModifyOrder,
+    ) -> Result<ProtoOaAmendOrderReq, String> {
+        let sym = self.symbol_for(cmd.instrument_id)?;
+        let order_id = cmd
+            .venue_order_id
+            .ok_or("the order has no venue order id yet, so cTrader cannot be asked to amend it")?
+            .to_string()
+            .parse::<i64>()
+            .map_err(|_| "the venue order id is not a cTrader order id".to_string())?;
+        if cmd.quantity.is_none() && cmd.price.is_none() && cmd.trigger_price.is_none() {
+            return Err("nothing to amend: no quantity, price or trigger price".into());
+        }
+        Ok(ProtoOaAmendOrderReq {
+            ctid_trader_account_id: account,
+            order_id,
+            volume: cmd.quantity.map(Self::volume_cents).transpose()?,
+            limit_price: cmd
+                .price
+                .map(|p| Self::price_f64(sym.price_precision, p))
+                .transpose()?,
+            stop_price: cmd
+                .trigger_price
+                .map(|p| Self::price_f64(sym.price_precision, p))
+                .transpose()?,
+            ..Default::default()
+        })
+    }
+}
+
 async fn pump(
     mut events: broadcast::Receiver<SessionEvent>,
     mapper: Arc<Mapper>,
@@ -539,6 +1082,22 @@ async fn pump(
     loop {
         match events.recv().await {
             Ok(SessionEvent::Execution(ev)) => {
+                if let Some((order_events, dropped)) =
+                    mapper.tracked_events(&ev, clock.get_time_ns())
+                {
+                    counters
+                        .events_dropped
+                        .fetch_add(dropped, Ordering::Relaxed);
+                    for e in order_events {
+                        if sender.send(ExecutionEvent::Order(e)).is_err() {
+                            log::error!(
+                                "execution event receiver closed; stopping the execution pump"
+                            );
+                            return;
+                        }
+                    }
+                    continue;
+                }
                 let (reports, dropped) = mapper.event_reports(&ev, clock.get_time_ns());
                 counters
                     .events_dropped
@@ -641,82 +1200,136 @@ impl CtraderExecutionClient {
         self.factory = None;
     }
 
-    fn rejected(
+    fn events(&self) -> anyhow::Result<Events> {
+        Ok(Events {
+            trader_id: self.trader_id,
+            account_id: self.config.account_id,
+            sender: self
+                .sender
+                .clone()
+                .ok_or_else(|| anyhow!("the execution event sender is not initialized"))?,
+        })
+    }
+
+    /// Sends one request on the runtime and settles it: see the module documentation for who owns which event.
+    fn spawn_request<M: prost::Message + Send + 'static>(
         &self,
-        strategy_id: StrategyId,
-        instrument_id: InstrumentId,
-        client_order_id: ClientOrderId,
+        events: Events,
+        mapper: Arc<Mapper>,
+        kind: Kind,
+        id: Ident,
+        payload: ProtoOaPayloadType,
+        msg: M,
     ) -> anyhow::Result<()> {
-        let ts = now();
-        let event = OrderRejected::new(
-            self.trader_id,
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| anyhow!("no async runtime to send the request on: {e}"))?;
+        let session = self.config.session.clone();
+        handle.spawn(async move {
+            let result = session.request(payload as u32, &msg).await;
+            settle(result, kind, &events, &mapper, &id);
+        });
+        Ok(())
+    }
+
+    fn submit_one(&self, strategy_id: StrategyId, init: &OrderInitialized) -> anyhow::Result<()> {
+        let events = self.events()?;
+        let id = Ident {
             strategy_id,
-            instrument_id,
-            client_order_id,
-            self.config.account_id,
-            TRADING_DISABLED.into(),
-            UUID4::new(),
-            ts,
-            ts,
-            false,
-            false,
-        );
-        self.emit(ExecutionEvent::Order(OrderEventAny::Rejected(event)))
-    }
-
-    fn modify_rejected(&self, cmd: &ModifyOrder) -> anyhow::Result<()> {
-        let ts = now();
-        let mut event = OrderModifyRejected::new(
-            self.trader_id,
-            cmd.strategy_id,
-            cmd.instrument_id,
-            cmd.client_order_id,
-            TRADING_DISABLED.into(),
-            UUID4::new(),
-            ts,
-            ts,
-            false,
-            cmd.venue_order_id,
-            Some(self.config.account_id),
-        );
-        event.causation_id = Some(cmd.command_id);
-        self.emit(ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)))
-    }
-
-    fn cancel_rejected(&self, cmd: &CancelOrder) -> anyhow::Result<()> {
-        self.cancel_rejected_for(
-            cmd.strategy_id,
-            cmd.instrument_id,
-            cmd.client_order_id,
-            cmd.venue_order_id,
-            Some(cmd.command_id),
+            instrument_id: init.instrument_id,
+            client_order_id: init.client_order_id,
+            venue_order_id: None,
+            causation_id: None,
+        };
+        let Ok(mapper) = self.mapper() else {
+            return events.rejected(&id, NOT_CONNECTED);
+        };
+        let req = match mapper.new_order_req(self.config.session.account(), init) {
+            Ok(r) => r,
+            Err(reason) => return events.rejected(&id, &reason),
+        };
+        mapper.track(init.client_order_id, strategy_id, init.instrument_id);
+        if let Err(e) = events.submitted(&id) {
+            mapper.untrack(&init.client_order_id);
+            return Err(e);
+        }
+        self.spawn_request(
+            events,
+            mapper.clone(),
+            Kind::Submit,
+            id,
+            ProtoOaPayloadType::ProtoOaNewOrderReq,
+            req,
         )
     }
 
-    fn cancel_rejected_for(
-        &self,
-        strategy_id: StrategyId,
-        instrument_id: InstrumentId,
-        client_order_id: ClientOrderId,
-        venue_order_id: Option<VenueOrderId>,
-        causation_id: Option<UUID4>,
-    ) -> anyhow::Result<()> {
-        let ts = now();
-        let mut event = OrderCancelRejected::new(
-            self.trader_id,
-            strategy_id,
-            instrument_id,
-            client_order_id,
-            TRADING_DISABLED.into(),
-            UUID4::new(),
-            ts,
-            ts,
-            false,
-            venue_order_id,
-            Some(self.config.account_id),
-        );
-        event.causation_id = causation_id;
-        self.emit(ExecutionEvent::Order(OrderEventAny::CancelRejected(event)))
+    fn modify_one(&self, cmd: &ModifyOrder) -> anyhow::Result<()> {
+        let events = self.events()?;
+        let id = Ident {
+            strategy_id: cmd.strategy_id,
+            instrument_id: cmd.instrument_id,
+            client_order_id: cmd.client_order_id,
+            venue_order_id: cmd.venue_order_id,
+            causation_id: Some(cmd.command_id),
+        };
+        let Ok(mapper) = self.mapper() else {
+            return events.modify_rejected(&id, NOT_CONNECTED);
+        };
+        let req = match mapper.amend_order_req(self.config.session.account(), cmd) {
+            Ok(r) => r,
+            Err(reason) => return events.modify_rejected(&id, &reason),
+        };
+        mapper.track(cmd.client_order_id, cmd.strategy_id, cmd.instrument_id);
+        self.spawn_request(
+            events,
+            mapper.clone(),
+            Kind::Modify,
+            id,
+            ProtoOaPayloadType::ProtoOaAmendOrderReq,
+            req,
+        )
+    }
+
+    fn cancel_one(&self, id: Ident) -> anyhow::Result<()> {
+        let events = self.events()?;
+        let Ok(mapper) = self.mapper() else {
+            return events.cancel_rejected(&id, NOT_CONNECTED);
+        };
+        let order_id = match id.venue_order_id.map(|v| v.to_string().parse::<i64>()) {
+            Some(Ok(n)) => n,
+            Some(Err(_)) => {
+                return events.cancel_rejected(&id, "the venue order id is not a cTrader order id");
+            }
+            None => {
+                return events.cancel_rejected(
+                    &id,
+                    "the order has no venue order id yet, so cTrader cannot be asked to cancel it",
+                );
+            }
+        };
+        mapper.track(id.client_order_id, id.strategy_id, id.instrument_id);
+        let req = ProtoOaCancelOrderReq {
+            ctid_trader_account_id: self.config.session.account(),
+            order_id,
+            ..Default::default()
+        };
+        self.spawn_request(
+            events,
+            mapper.clone(),
+            Kind::Cancel,
+            id,
+            ProtoOaPayloadType::ProtoOaCancelOrderReq,
+            req,
+        )
+    }
+
+    fn cancel_ident(cmd: &CancelOrder) -> Ident {
+        Ident {
+            strategy_id: cmd.strategy_id,
+            instrument_id: cmd.instrument_id,
+            client_order_id: cmd.client_order_id,
+            venue_order_id: cmd.venue_order_id,
+            causation_id: Some(cmd.command_id),
+        }
     }
 
     /// Pending orders and open positions as the venue reports them now.
@@ -996,7 +1609,9 @@ impl ExecutionClient for CtraderExecutionClient {
                 (
                     l.symbol_id,
                     Sym {
+                        symbol_id: l.symbol_id,
                         instrument_id: l.instrument.id(),
+                        quote_currency: l.instrument.quote_currency(),
                         price_precision: l.instrument.price_precision(),
                         size_precision: l.instrument.size_precision(),
                     },
@@ -1017,6 +1632,8 @@ impl ExecutionClient for CtraderExecutionClient {
             .money_digits
             .ok_or_else(|| anyhow!("the venue reports no moneyDigits for the account"))?;
         let mapper = Arc::new(Mapper {
+            trader_id: self.trader_id,
+            tracked: Mutex::default(),
             account_id: self.config.account_id,
             hedged: oms == OmsType::Hedging,
             currency,
@@ -1056,14 +1673,13 @@ impl ExecutionClient for CtraderExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.rejected(cmd.strategy_id, cmd.instrument_id, cmd.client_order_id)
+        self.submit_one(cmd.strategy_id, &cmd.order_init)
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let mut first_error = None;
         for init in &cmd.order_inits {
-            if let Err(e) = self.rejected(cmd.strategy_id, init.instrument_id, init.client_order_id)
-            {
+            if let Err(e) = self.submit_one(cmd.strategy_id, init) {
                 first_error.get_or_insert(e);
             }
         }
@@ -1071,11 +1687,11 @@ impl ExecutionClient for CtraderExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.modify_rejected(&cmd)
+        self.modify_one(&cmd)
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.cancel_rejected(&cmd)
+        self.cancel_one(Self::cancel_ident(&cmd))
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
@@ -1099,13 +1715,14 @@ impl ExecutionClient for CtraderExecutionClient {
         };
         let mut first_error = None;
         for (client_order_id, venue_order_id) in open {
-            if let Err(e) = self.cancel_rejected_for(
-                cmd.strategy_id,
-                cmd.instrument_id,
+            let id = Ident {
+                strategy_id: cmd.strategy_id,
+                instrument_id: cmd.instrument_id,
                 client_order_id,
                 venue_order_id,
-                Some(cmd.command_id),
-            ) {
+                causation_id: Some(cmd.command_id),
+            };
+            if let Err(e) = self.cancel_one(id) {
                 first_error.get_or_insert(e);
             }
         }
@@ -1115,7 +1732,7 @@ impl ExecutionClient for CtraderExecutionClient {
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
         let mut first_error = None;
         for cancel in &cmd.cancels {
-            if let Err(e) = self.cancel_rejected(cancel) {
+            if let Err(e) = self.cancel_one(Self::cancel_ident(cancel)) {
                 first_error.get_or_insert(e);
             }
         }
