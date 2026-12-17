@@ -367,3 +367,19 @@ What the maintainer provides:
 - An Open API application approved by Spotware, with its client id and secret, and the Playground redirect URI.
 - A demo account under the same cTID at Fusion Markets or FP Markets (not the funded accounts).
 - An access and refresh token obtained through the Playground, stored outside the workspace.
+
+## 14. Stops beyond the market: cTrader's answers (measured, phase 1)
+
+Measured on demo 49906084 (EURUSD, minimum volume) on 2026-12-16 with `ctrader-probe --stops-beyond-market`, twice,
+with the same answers (`odd/tasks/phase1-emulator.md` S4, L7, L8):
+
+| Request | cTrader's answer |
+| --- | --- |
+| New BUY `STOP` below the ask, new SELL `STOP` above the bid | `ORDER_ACCEPTED`, then `ORDER_FILLED` at once: executed at market, not rejected |
+| Valid BUY `STOP` amended to below the ask (`ProtoOAAmendOrderReq`) | `ORDER_REPLACED`, then `ORDER_FILLED` at once |
+| BUY position's stop loss amended to above the bid (`ProtoOAAmendPositionSLTPReq`) | `ORDER_ERROR` `TRADING_BAD_STOPS`: "New SL for BUY position should be <= current BID price. current BID: 1.06696, SL: 1.06796"; the position is unchanged |
+
+- A stop order placed or moved through the market converts itself to a market execution at cTrader; a position's
+  stop loss through the market is rejected. The crossed-stop policy of phase 2 starts from these two behaviors.
+- A fill can arrive in the answer window of a later request (here, the cancel sent after the amend), so correlating
+  one answer per request is not enough; the adapter must track fills from every execution event.

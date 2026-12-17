@@ -7,7 +7,7 @@ adapter,ctrader,order submit modify and cancel,missing,odd/tasks/phase1-emulator
 adapter,ctrader,probe cli,verified,odd/tasks/ctrader-probe.md#S5,crates/tickbrew-ctrader-probe/src/main.rs,
 adapter,ctrader,read-only execution client,verified,odd/tasks/ctrader-adapter.md#S5,crates/tickbrew-ctrader-adapter/src/execution.rs,
 adapter,ctrader,reusable session,unverified,odd/tasks/ctrader-adapter.md#S3,crates/tickbrew-ctrader/src/session.rs,
-adapter,ctrader,stop beyond market answer,missing,odd/tasks/phase1-emulator.md#S4,,
+adapter,ctrader,stop beyond market answer,unverified,odd/tasks/phase1-emulator.md#S4,crates/tickbrew-ctrader-probe/src/stops.rs;docs/ctrader-adapter-eval.md,
 cli,commands,read watch exec,verified,odd/tasks/gateway-v1.md#S9,crates/tickbrew/src/client/commands.rs,
 cli,serve,single serve lock,verified,odd/tasks/hardening-v0.md#S3,crates/tickbrew/src/serve.rs,
 client,chart,range bars,missing,VISION.md#next-phases,,
