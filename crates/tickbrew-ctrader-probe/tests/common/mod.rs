@@ -13,6 +13,30 @@ use tokio_tungstenite::{accept_async, tungstenite::Message as Ws};
 
 pub type P = ProtoOaPayloadType;
 
+/// How the fake answers a new STOP order (the `--stops-beyond-market` flow).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StopNew {
+    /// `ORDER_ACCEPTED`; the order rests.
+    Accept,
+    /// `ORDER_REJECTED` with `errorCode` `TRADING_BAD_STOPS`.
+    Reject,
+    /// A `ProtoOaOrderErrorEvent` (`TRADING_BAD_STOPS`, with a description) echoing the request id.
+    OrderError,
+    /// `ORDER_ACCEPTED` then `ORDER_FILLED`, opening position 600.
+    Fill,
+}
+
+/// How the fake answers `ProtoOaAmendPositionSLTPReq`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SlAnswer {
+    /// `ORDER_REPLACED` only; the position stays open.
+    Replaced,
+    /// `ORDER_REPLACED`, then `ORDER_FILLED` closing the position (stop loss hit).
+    ReplacedThenClosed,
+    /// A `ProtoOaOrderErrorEvent` (`TRADING_BAD_STOPS`).
+    OrderError,
+}
+
 #[derive(Clone)]
 pub struct Mock {
     /// `(ctidTraderAccountId, isLive)`
@@ -31,6 +55,8 @@ pub struct Mock {
     pub reject_amend: bool,
     /// Send the first spot bid-only and the second ask-only.
     pub split_spots: bool,
+    pub stop_new: StopNew,
+    pub sl: SlAnswer,
     pub bid: u64,
     pub digits: i32,
     pub min_volume: i64,
@@ -47,6 +73,8 @@ impl Default for Mock {
             noise: false,
             reject_amend: false,
             split_spots: false,
+            stop_new: StopNew::Accept,
+            sl: SlAnswer::Replaced,
             bid: 110_000,
             digits: 5,
             min_volume: 100_000,
@@ -97,6 +125,65 @@ fn exec(kind: ProtoOaExecutionType, order_id: i64, cid: Option<String>) -> Proto
         ..Default::default()
     };
     wrap(P::ProtoOaExecutionEvent as u32, &e, None)
+}
+
+fn position(id: i64, volume: i64, closed: bool) -> ProtoOaPosition {
+    ProtoOaPosition {
+        position_id: id,
+        trade_data: ProtoOaTradeData {
+            symbol_id: 1,
+            volume,
+            trade_side: ProtoOaTradeSide::Buy as i32,
+            ..Default::default()
+        },
+        position_status: if closed {
+            ProtoOaPositionStatus::PositionStatusClosed
+        } else {
+            ProtoOaPositionStatus::PositionStatusOpen
+        } as i32,
+        swap: 0,
+        ..Default::default()
+    }
+}
+
+/// An execution event carrying a position (open or closed) and an optional error code.
+fn exec_pos(
+    kind: ProtoOaExecutionType,
+    order_id: i64,
+    cid: Option<String>,
+    pos: Option<ProtoOaPosition>,
+    error: Option<&str>,
+) -> ProtoMessage {
+    let o = ProtoOaOrder {
+        order_id,
+        client_order_id: cid,
+        ..Default::default()
+    };
+    let e = ProtoOaExecutionEvent {
+        ctid_trader_account_id: 1,
+        execution_type: kind as i32,
+        order: Some(o),
+        position: pos,
+        error_code: error.map(Into::into),
+        ..Default::default()
+    };
+    wrap(P::ProtoOaExecutionEvent as u32, &e, None)
+}
+
+fn order_error(
+    order_id: Option<i64>,
+    position_id: Option<i64>,
+    id: &Option<String>,
+) -> ProtoMessage {
+    let e = ProtoOaOrderErrorEvent {
+        ctid_trader_account_id: 1,
+        error_code: "TRADING_BAD_STOPS".into(),
+        order_id,
+        position_id,
+        description: Some("stop is beyond the market".into()),
+        ..Default::default()
+    };
+    wrap(P::ProtoOaOrderErrorEvent as u32, &e, id.clone())
 }
 
 /// Events for an order request: optional unrelated noise first, then the real one.
@@ -323,6 +410,47 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
         )]
     } else if is(P::ProtoOaNewOrderReq) {
         let r = ProtoOaNewOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let ot = ProtoOaOrderType::try_from(r.order_type).unwrap();
+        if ot == ProtoOaOrderType::Market {
+            return vec![
+                exec(
+                    ProtoOaExecutionType::OrderAccepted,
+                    60,
+                    r.client_order_id.clone(),
+                ),
+                exec_pos(
+                    ProtoOaExecutionType::OrderFilled,
+                    60,
+                    r.client_order_id,
+                    Some(position(77, r.volume, false)),
+                    None,
+                ),
+            ];
+        }
+        if ot == ProtoOaOrderType::Stop {
+            let cid = r.client_order_id.clone();
+            return match cfg.stop_new {
+                StopNew::Accept => vec![exec(ProtoOaExecutionType::OrderAccepted, 50, cid)],
+                StopNew::Reject => vec![exec_pos(
+                    ProtoOaExecutionType::OrderRejected,
+                    50,
+                    cid,
+                    None,
+                    Some("TRADING_BAD_STOPS"),
+                )],
+                StopNew::OrderError => vec![order_error(None, None, id)],
+                StopNew::Fill => vec![
+                    exec(ProtoOaExecutionType::OrderAccepted, 50, cid.clone()),
+                    exec_pos(
+                        ProtoOaExecutionType::OrderFilled,
+                        50,
+                        cid,
+                        Some(position(600, r.volume, false)),
+                        None,
+                    ),
+                ],
+            };
+        }
         order_events(
             cfg,
             ProtoOaExecutionType::OrderAccepted,
@@ -337,6 +465,38 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
             ProtoOaExecutionType::OrderReplaced
         };
         order_events(cfg, kind, r.order_id, None)
+    } else if is(P::ProtoOaAmendPositionSltpReq) {
+        let r = ProtoOaAmendPositionSltpReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let replaced = exec_pos(
+            ProtoOaExecutionType::OrderReplaced,
+            0,
+            None,
+            Some(position(r.position_id, cfg.min_volume, false)),
+            None,
+        );
+        match cfg.sl {
+            SlAnswer::Replaced => vec![replaced],
+            SlAnswer::ReplacedThenClosed => vec![
+                replaced,
+                exec_pos(
+                    ProtoOaExecutionType::OrderFilled,
+                    61,
+                    None,
+                    Some(position(r.position_id, cfg.min_volume, true)),
+                    None,
+                ),
+            ],
+            SlAnswer::OrderError => vec![order_error(None, Some(r.position_id), id)],
+        }
+    } else if is(P::ProtoOaClosePositionReq) {
+        let r = ProtoOaClosePositionReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        vec![exec_pos(
+            ProtoOaExecutionType::OrderFilled,
+            62,
+            None,
+            Some(position(r.position_id, r.volume, true)),
+            None,
+        )]
     } else if is(P::ProtoOaCancelOrderReq) {
         let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
         order_events(cfg, ProtoOaExecutionType::OrderCancelled, r.order_id, None)

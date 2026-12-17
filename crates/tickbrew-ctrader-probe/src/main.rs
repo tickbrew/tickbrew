@@ -16,6 +16,10 @@ OPTIONS:
   --seconds <N>       seconds of spots to record (default 60)
   --trade             place one minimum-volume LIMIT order far from the market, amend it, cancel it
                       (demo only; never a market order)
+  --stops-beyond-market
+                      measure cTrader's answers to stops already beyond the market: new STOP orders, an
+                      amended STOP order and an amended position stop loss (demo only; opens and closes one
+                      minimum-volume position with a market order; never on a live account). Runs after --trade
   --timeout <SECS>    per-request and connect timeout; a request without a response is reported as unknown (default 10)
   --url <WS-URL>      WebSocket endpoint (default wss://demo.ctraderapi.com:5035). Only wss://demo.ctraderapi.com[:port]
                       and loopback test servers ws://127.0.0.1:<port> / ws://[::1]:<port> are accepted
@@ -69,6 +73,7 @@ fn main() {
             }
             "--url" => opts.url = val("--url"),
             "--trade" => opts.trade = true,
+            "--stops-beyond-market" => opts.stops_beyond_market = true,
             other => usage(&format!("unknown argument {other}")),
         }
     }
