@@ -20,7 +20,10 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tools/agy/lib.sh
 source "$here/lib.sh"
 
-model="${TICKBREW_VERIFY_MODEL:-gemini-4-neon-high}"
+# Hydrogen by default: the adversarial defect hunt is Neon's cross review (review.sh); the per-S# check against code
+# and evidence is more mechanical. Escalate to Neon (TICKBREW_VERIFY_MODEL=gemini-4-neon-high) the S# that Hydrogen
+# marks FAIL, or a high-risk S# it leaves NOT VERIFIED without a clear cause, before acting on it.
+model="${TICKBREW_VERIFY_MODEL:-gemini-4-hydrogen-high}"
 evidence=()
 while [[ $# -gt 0 && "$1" == --evidence ]]; do
   [[ $# -ge 2 && -f "$2" ]] || { echo "error: --evidence needs an existing file" >&2; exit 2; }

@@ -20,7 +20,7 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | Code writer (fallback) | `tickbrew-writer` sub-agent (Claude Sonnet in Claude Code) | Same, when the agy writer fails or its quota is spent |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
 | Reviewer / cross auditor | `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) | Nothing; returns findings on a diff |
-| Independent verifier | `tools/agy/verify.sh` (Gemini Neon, plan mode, read-only), once per feature that has units naming a high-risk item; fallback: Claude Code sub-agent (Claude Sonnet) | Nothing; returns a verdict per `S#` and probes |
+| Independent verifier | `tools/agy/verify.sh` (Gemini Hydrogen, escalating to Neon; plan mode, read-only), once per feature that has units naming a high-risk item; fallback: Claude Code sub-agent (Claude Sonnet) | Nothing; returns a verdict per `S#` and probes |
 
 Rules:
 
@@ -49,7 +49,9 @@ Rules:
    directly and never pause or defer work waiting for agy to reset. agy's `--sandbox` does not confine writes: check every
    diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
    (same model family, little independent signal; L22).
-7. **Verification runs on Neon with executed evidence.** The verifier cannot build in plan mode (every directory is
+7. **Verification runs on Gemini with executed evidence.** Hydrogen by default; the `S#` it marks FAIL, or a
+   high-risk `S#` it leaves NOT VERIFIED without a clear cause, is verified again on Neon
+   (`TICKBREW_VERIFY_MODEL=gemini-4-neon-high`) before acting. The verifier cannot build in plan mode (every directory is
    mounted read-only), so the orchestrator runs the builds and tests the specs need and passes each full output with
    `--evidence` (first line `$ <command>`); commands the verifier lists under "Commands needed" are run and the
    verification repeated once. It is not switched to a writing mode. The Claude Sonnet sub-agent is the fallback

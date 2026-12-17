@@ -196,6 +196,11 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   the verifier stays read-only and the orchestrator passes executed outputs with `--evidence`. Trial
   (`/var/tmp/tickbrew-phase1/verify-trial4.md`): S4 PASS with code, docs and test evidence; worktree unchanged.
   CLAUDE.md role chain and rule 7 updated.
+- **L14 (2026-12-16, maintainer choice):** "Hydrogen, escala a Neon (Recomendado)" for the verifier's model. A/B on
+  the same S4 trial with the same evidence: `gemini-4-hydrogen-high` 50 s, Gemini 5-hour quota 84% → 83%, weekly 86%
+  → 86%; `gemini-4-neon-high` 72 s, 83% → 82%, weekly 86% → 85%; both PASS with equivalent evidence (agy reports one
+  shared Gemini pool at 1% granularity, no per-model cost). `verify.sh` defaults to Hydrogen; FAIL or unexplained
+  NOT VERIFIED on a high-risk S# is rechecked on Neon.
 - **Next (new thread, after the weekly reset):** T5 (Local custody via the Gateway, contract in
   `838fdfc`, writer after reading `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § submit_order);
   T6 fault switches (design: unsubscribe spots = data loss, drop the socket and delay reconnect = link loss, behind an
