@@ -100,7 +100,7 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
 | T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
 | T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
-| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (Claude Sonnet sub-agent) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | pending | |
+| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -189,10 +189,18 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   The independent verifier (Claude Sonnet sub-agent, CLAUDE.md role chain) runs once after T7 with the whole
   document and baseline `7129c0b`, and covers T2 (Risk item 2) and T4 (items 1 and 5); Neon stays the per-slice
   cross reviewer.
+- **L13 (2026-12-16, maintainer choice):** "Neon vía agy, con prueba previa (Recomendado)" for the independent
+  verifier. `tools/agy/verify.sh` (`05d176d`, then `fd3eb68` with `--evidence`): plan mode mounts every directory read-only,
+  so cargo cannot run inside it (trials: "Read-only file system" in `target/` and in an added directory); switching it
+  to accept-edits was blocked by Claude Code's auto mode as weakening oversight and was not pursued. Final design:
+  the verifier stays read-only and the orchestrator passes executed outputs with `--evidence`. Trial
+  (`/var/tmp/tickbrew-phase1/verify-trial4.md`): S4 PASS with code, docs and test evidence; worktree unchanged.
+  CLAUDE.md role chain and rule 7 updated.
 - **Next (new thread, after the weekly reset):** T5 (Local custody via the Gateway, contract in
   `838fdfc`, writer after reading `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § submit_order);
   T6 fault switches (design: unsubscribe spots = data loss, drop the socket and delay reconnect = link loss, behind an
-  off-by-default cargo feature, triggered by signals; write its spec first); T7 demo runs S7-S10, then the single independent verifier for the whole feature, contract § Order
+  off-by-default cargo feature, triggered by signals; write its spec first); T7 demo runs S7-S10, then the single independent verifier for the whole feature (`tools/agy/verify.sh` with `--evidence` outputs of the
+  test suites and demo runs), contract § Order
   custody update, inventory, maintainer session. Restart Valkey for tests: `valkey-server --port 6390 --bind
   127.0.0.1 --dir <mktemp -d> --save "" --appendonly no` (background tasks stop at their time limit). Demo position
   54839084 from probe run 1 may still be open.
