@@ -15,9 +15,10 @@ order write path, custody, brackets and portfolio, and the active-market stress 
 Longbridge's open-source organization (`github.com/longbridge`) is what we watch, not the commercial product at
 `longbridge.com`.
 
-## What to check each week
+## What to check each month
 
-Keep it to a few minutes per project; record only changes that move a decision, in this file's § Log.
+Once a month, by hand at the start of a working session (no scheduled job), to give the projects time to move and
+keep token use low (maintainer choice, 2026-12-16: "Mensual (Recomendado)"). Keep it to a few minutes per project; record only changes that move a decision, in this file's § Log.
 
 - Releases and breaking changes (GPUI is pre-1.0; gpui-kit pins one GPUI version, so a GPUI bump means a gpui-kit
   bump).
@@ -65,3 +66,5 @@ them is therefore one more view layer over the same stores, the same Gateway ope
 - 2026-12-16: radar opened. GPUI was already on passive watch (VISION). Added `longbridge/gpui-kit` and
   `longbridge/nsh` at the maintainer's request. Observed today: all three repositories active this week, each with a `LICENSE-APACHE` file,
   gpui-kit pins `gpui = "=0.3.0"`, NSH has a GPUI backend (`nsh-platform-gpui`, Linux needs Vulkan).
+- 2026-12-16: cadence set to monthly, by hand, no scheduled job (maintainer: "Mensual (Recomendado)"). Next review:
+  2027-01-16 or the first session after it.
