@@ -512,6 +512,56 @@ pub struct EngineConfig {
     /// cTrader demo accounts, at most one in this slice. Files without the key load unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ctrader: Vec<CtraderConfig>,
+    /// The database behind NautilusTrader's cache (`docs/protocol-v1.md` § Cache database). Absent: memory only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_database: Option<CacheDatabaseConfig>,
+}
+
+/// `cache_database`: the upstream Redis cache adapter, used with a Valkey or Redis server on this host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheDatabaseConfig {
+    /// The backend; only `redis` in this slice.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default = "default_cache_host")]
+    pub host: String,
+    #[serde(default = "default_cache_port")]
+    pub port: u16,
+}
+
+fn default_cache_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_cache_port() -> u16 {
+    6379
+}
+
+impl CacheDatabaseConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.kind != "redis" {
+            return Err(format!(
+                "cache_database.type {:?} is not supported; the only type is \"redis\"",
+                self.kind
+            ));
+        }
+        let loopback = self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(format!(
+                "cache_database.host {:?}: only a loopback cache database is supported in this slice",
+                self.host
+            ));
+        }
+        if self.port == 0 {
+            return Err("cache_database.port must not be 0".into());
+        }
+        Ok(())
+    }
 }
 
 fn positive(name: &str, what: &str, value: &str) -> Result<Dec, String> {
@@ -546,6 +596,7 @@ impl EngineConfig {
                 category: None,
             }],
             ctrader: Vec::new(),
+            cache_database: None,
         }
     }
 
@@ -582,6 +633,9 @@ impl EngineConfig {
             positive(&a.id, "starting_balance", &a.starting_balance)?;
         }
         self.validate_ctrader(&ids)?;
+        if let Some(cache) = &self.cache_database {
+            cache.validate()?;
+        }
         let mut symbols = std::collections::HashSet::new();
         for i in &self.instruments {
             if !is_valid_name(&i.symbol) {
@@ -783,6 +837,61 @@ mod tests {
         assert_eq!(i.normalize_quantity("1.0").as_deref(), Some("1"));
         assert_eq!(i.normalize_quantity("1.5"), None);
         assert!(!same_decimal("0.25", "0.5"));
+    }
+
+    #[test]
+    fn a_file_without_cache_database_loads_unchanged_and_writes_no_key() {
+        let config = EngineConfig::dev();
+        let back = serde_json::to_value(&config).unwrap();
+        assert!(back.get("cache_database").is_none());
+        let loaded: EngineConfig = serde_json::from_value(back).unwrap();
+        assert_eq!(loaded.cache_database, None);
+        assert_eq!(loaded.validate(), Ok(()));
+    }
+
+    fn with_cache(text: &str) -> Result<EngineConfig, String> {
+        let mut value = serde_json::to_value(EngineConfig::dev()).unwrap();
+        value["cache_database"] = serde_json::from_str(text).unwrap();
+        let config: EngineConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn cache_database_takes_the_documented_defaults() {
+        let c = with_cache(r#"{"type":"redis"}"#).unwrap().cache_database;
+        let c = c.unwrap();
+        assert_eq!(
+            (c.kind.as_str(), c.host.as_str(), c.port),
+            ("redis", "127.0.0.1", 6379)
+        );
+        for host in ["127.0.0.1", "127.3.4.5", "::1", "localhost"] {
+            let text = format!(r#"{{"type":"redis","host":"{host}","port":6380}}"#);
+            assert!(with_cache(&text).is_ok(), "{host}");
+        }
+    }
+
+    #[test]
+    fn cache_database_refuses_what_the_slice_does_not_support() {
+        let cases = [
+            (r#"{"type":"redis","host":"10.0.0.5"}"#, "10.0.0.5"),
+            (
+                r#"{"type":"redis","host":"example.com"}"#,
+                "only a loopback cache database is supported in this slice",
+            ),
+            (r#"{"type":"redis","port":0}"#, "port"),
+            (r#"{"type":"postgres"}"#, "postgres"),
+            (r#"{"type":"redis","password":"x"}"#, "password"),
+        ];
+        for (text, needle) in cases {
+            let err = with_cache(text).unwrap_err();
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+        let err = with_cache(r#"{"type":"redis","host":"10.0.0.5"}"#).unwrap_err();
+        assert!(
+            err.contains("only a loopback cache database is supported in this slice"),
+            "{err}"
+        );
     }
 
     #[test]

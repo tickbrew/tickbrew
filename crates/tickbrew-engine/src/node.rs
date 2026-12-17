@@ -1325,6 +1325,50 @@ fn answer(ready: &Ready, result: Result<(), String>) {
 /// The `stop_limit` orders whose `triggered` may still have to be reported (see [`flush_triggered`]).
 type Watch = Rc<RefCell<HashSet<ClientOrderId>>>;
 
+/// The upstream Redis cache adapter's configuration for `cache_database`: no username, password or TLS. The
+/// adapter retries a refused connection 100 times by default; a short bound makes an unreachable database fail
+/// startup within a few seconds instead.
+fn redis_cache_config(
+    database: &tickbrew_proto::config::CacheDatabaseConfig,
+) -> nautilus_infrastructure::redis::cache::RedisCacheConfig {
+    nautilus_infrastructure::redis::cache::RedisCacheConfig {
+        host: Some(database.host.clone()),
+        port: Some(database.port),
+        connection_timeout: 2,
+        response_timeout: 5,
+        number_of_retries: 2,
+        max_delay: 1,
+        ..Default::default()
+    }
+}
+
+/// Builds the Redis adapter on NautilusTrader's own multi-threaded runtime. The adapter's startup load blocks
+/// the calling thread until its Redis tasks answer; its connections must therefore not be driven by the node's
+/// single-threaded runtime, which that very block would stall (every load would time out).
+#[derive(Debug)]
+struct OnNautilusRuntime(nautilus_infrastructure::redis::cache::RedisCacheConfig);
+
+#[async_trait::async_trait]
+impl nautilus_common::cache::database::CacheDatabaseFactory for OnNautilusRuntime {
+    async fn create(
+        &self,
+        trader_id: TraderId,
+        instance_id: UUID4,
+        config: nautilus_common::cache::CacheConfig,
+    ) -> anyhow::Result<Box<dyn nautilus_common::cache::database::CacheDatabaseAdapter>> {
+        use nautilus_infrastructure::redis::cache::{
+            RedisCacheDatabase, RedisCacheDatabaseAdapter,
+        };
+        let settings = self.0.clone();
+        let database = nautilus_common::live::get_runtime()
+            .spawn(async move {
+                RedisCacheDatabase::new(trader_id, instance_id, config, settings).await
+            })
+            .await??;
+        Ok(Box::new(RedisCacheDatabaseAdapter { database }))
+    }
+}
+
 async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
@@ -1361,13 +1405,27 @@ async fn run_node(
         ctrader.push(runtime);
         clients.push((data, exec));
     }
+    let cache_database = config.config.cache_database.clone();
     let built = (|| -> anyhow::Result<LiveNode> {
         let mut builder = LiveNode::builder(trader_id, Environment::Sandbox)?
             .with_name("TICKBREW")
-            .with_load_state(false)
-            .with_save_state(false)
+            .with_load_state(cache_database.is_some())
+            .with_save_state(cache_database.is_some())
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0);
+        if let Some(database) = &cache_database {
+            // Keys are namespaced by the trader id only (`use_instance_id = false`) and the database is never
+            // flushed at start, so a restarted engine finds what the previous one saved.
+            let cache = nautilus_common::cache::CacheConfig::builder()
+                .use_instance_id(false)
+                .flush_on_start(false)
+                .build()?;
+            builder = builder
+                .with_cache_config(cache)
+                .with_cache_database_factory(Box::new(OnNautilusRuntime(redis_cache_config(
+                    database,
+                ))));
+        }
         for (account, def) in accounts.iter().zip(&config.config.accounts) {
             builder = builder.add_simulated_exec_client(
                 Some(account.venue.clone()),
@@ -1591,7 +1649,16 @@ async fn run_node(
             watcher.raise(format!("the node driver failed: {e}"));
         }
     });
-    let result = node.run_with_mode(NodeRunMode::Hosted).await;
+    let result = node
+        .run_with_mode(NodeRunMode::Hosted)
+        .await
+        .map_err(|e| match &cache_database {
+            Some(db) => e.context(format!(
+                "cache database {}:{} (no fallback to memory)",
+                db.host, db.port
+            )),
+            None => e,
+        });
     handle.stop();
     // A node that failed before the driver answered (a client that cannot connect) explains itself here.
     if let Err(e) = &result {

@@ -174,6 +174,7 @@ impl Config {
             accounts: simulated,
             instruments: file.instruments,
             ctrader: file.ctrader,
+            cache_database: None,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {

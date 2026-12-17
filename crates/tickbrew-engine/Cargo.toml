@@ -25,6 +25,7 @@ anyhow.workspace = true
 ahash = "0.8"
 rust_decimal = "1"
 ustr = "1"
+async-trait = "0.1"
 nautilus-live = "=0.69.0"
 nautilus-sandbox = "=0.69.0"
 nautilus-common = "=0.69.0"
@@ -33,6 +34,7 @@ nautilus-model = "=0.69.0"
 nautilus-execution = "=0.69.0"
 nautilus-system = "=0.69.0"
 nautilus-trading = "=0.69.0"
+nautilus-infrastructure = { version = "=0.69.0", default-features = false, features = ["redis"] }
 
 [dev-dependencies]
 tempfile = "3"
