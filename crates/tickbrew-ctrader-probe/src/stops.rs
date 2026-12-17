@@ -89,16 +89,23 @@ fn resting(a: &Answers) -> Option<i64> {
     })
 }
 
-/// Positions in these answers by status: `(id, volume, closed)`.
-fn positions(a: &Answers) -> Vec<(i64, i64, bool)> {
+/// Positions in these answers: `(id, volume, status, from a fill)`. The volume falls back to
+/// the deal's filled volume.
+fn positions(a: &Answers) -> Vec<(i64, i64, i32, bool)> {
     a.iter()
         .flatten()
         .filter_map(|g| match g {
             Got::Exec(e) => e.position.as_ref().map(|p| {
+                let deal = e.deal.as_ref().map_or(0, |d| d.filled_volume);
                 (
                     p.position_id,
-                    p.trade_data.volume,
-                    p.position_status == ProtoOaPositionStatus::PositionStatusClosed as i32,
+                    if p.trade_data.volume > 0 {
+                        p.trade_data.volume
+                    } else {
+                        deal
+                    },
+                    p.position_status,
+                    e.execution_type == ProtoOaExecutionType::OrderFilled as i32,
                 )
             }),
             Got::Err(_) => None,
@@ -183,11 +190,23 @@ impl Flow {
         Ok((a, cid))
     }
 
+    /// Updates the open positions from the events of any step's answer. A `CREATED` position
+    /// (the empty one cTrader reports for a pending order) is ignored; an open or filled one
+    /// needs a positive volume, else it is reported as unknown and never closed with 0.
     fn track(&mut self, a: &Answers) {
-        for (p, v, closed) in positions(a) {
-            self.open.retain(|(x, _)| *x != p);
-            if !closed {
-                self.open.push((p, v));
+        for (p, v, status, filled) in positions(a) {
+            if status == ProtoOaPositionStatus::PositionStatusClosed as i32 {
+                self.open.retain(|(x, _)| *x != p);
+            } else if status == ProtoOaPositionStatus::PositionStatusOpen as i32
+                || (filled && status != ProtoOaPositionStatus::PositionStatusCreated as i32)
+            {
+                self.open.retain(|(x, _)| *x != p);
+                if v > 0 {
+                    self.open.push((p, v));
+                } else {
+                    self.left_open
+                        .push(json!({"positionId":p,"state":"unknown volume"}));
+                }
             }
         }
     }
@@ -219,7 +238,9 @@ impl Flow {
                 false,
             )
             .await?;
-        if !is_exec(&a, ProtoOaExecutionType::OrderCancelled) {
+        self.track(&a);
+        let filled = is_exec(&a, ProtoOaExecutionType::OrderFilled);
+        if !filled && !is_exec(&a, ProtoOaExecutionType::OrderCancelled) {
             eprintln!(
                 "ctrader-probe: order {order_id} not confirmed cancelled ({})",
                 labels(&a)
@@ -402,5 +423,7 @@ pub(crate) async fn run(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Resul
     fl.case(case, &steps);
     fl.cleanup(c, case).await?;
 
+    // Anything left open makes the exit nonzero (the count feeds the exit code 4).
+    c.unknown = c.unknown.max(fl.left_open.len());
     c.emit(json!({"event":"stops_summary","cases":fl.cases,"left_open":fl.left_open}))
 }

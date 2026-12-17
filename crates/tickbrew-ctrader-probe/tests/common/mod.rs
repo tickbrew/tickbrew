@@ -56,6 +56,11 @@ pub struct Mock {
     /// Send the first spot bid-only and the second ask-only.
     pub split_spots: bool,
     pub stop_new: StopNew,
+    /// Answer every cancel with `ORDER_FILLED` opening position 700 with this volume (the amend
+    /// answer then carries that position as `CREATED` with volume 0, as cTrader does).
+    pub cancel_fills: Option<i64>,
+    /// Answer a close with an order error instead of a fill.
+    pub close_error: bool,
     pub sl: SlAnswer,
     pub bid: u64,
     pub digits: i32,
@@ -74,6 +79,8 @@ impl Default for Mock {
             reject_amend: false,
             split_spots: false,
             stop_new: StopNew::Accept,
+            cancel_fills: None,
+            close_error: false,
             sl: SlAnswer::Replaced,
             bid: 110_000,
             digits: 5,
@@ -464,6 +471,11 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
         } else {
             ProtoOaExecutionType::OrderReplaced
         };
+        if cfg.cancel_fills.is_some() && !cfg.reject_amend {
+            let mut p = position(700, 0, false);
+            p.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+            return vec![exec_pos(kind, r.order_id, None, Some(p), None)];
+        }
         order_events(cfg, kind, r.order_id, None)
     } else if is(P::ProtoOaAmendPositionSltpReq) {
         let r = ProtoOaAmendPositionSltpReq::decode(m.payload.as_deref().unwrap()).unwrap();
@@ -490,6 +502,9 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
         }
     } else if is(P::ProtoOaClosePositionReq) {
         let r = ProtoOaClosePositionReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        if cfg.close_error {
+            return vec![order_error(None, Some(r.position_id), id)];
+        }
         vec![exec_pos(
             ProtoOaExecutionType::OrderFilled,
             62,
@@ -499,6 +514,15 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
         )]
     } else if is(P::ProtoOaCancelOrderReq) {
         let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        if let Some(v) = cfg.cancel_fills {
+            return vec![exec_pos(
+                ProtoOaExecutionType::OrderFilled,
+                r.order_id,
+                None,
+                Some(position(700, v, false)),
+                None,
+            )];
+        }
         order_events(cfg, ProtoOaExecutionType::OrderCancelled, r.order_id, None)
     } else {
         vec![]

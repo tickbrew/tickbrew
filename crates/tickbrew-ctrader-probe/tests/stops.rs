@@ -333,3 +333,65 @@ async fn live_account_is_refused_before_any_trading_request() {
     assert!(matches!(r, Err(ProbeError::Refused(_))));
     assert!(trading(&s).is_empty());
 }
+
+#[tokio::test]
+async fn fill_delivered_in_the_cancel_answer_is_closed_with_its_volume() {
+    let mock = Mock {
+        cancel_fills: Some(100_000),
+        ..Mock::default()
+    };
+    let (s, r, l) = go(mock, |_| {}).await;
+    assert_eq!(r.unwrap().unknown, 0);
+    let close: Vec<ProtoOaClosePositionReq> = s.requests(P::ProtoOaClosePositionReq);
+    let ids: Vec<_> = close.iter().map(|c| (c.position_id, c.volume)).collect();
+    // Three cancels filled (700), plus the market position 77; never a volume of 0.
+    assert_eq!(
+        ids,
+        vec![
+            (700, 100_000),
+            (700, 100_000),
+            (700, 100_000),
+            (77, 100_000)
+        ]
+    );
+    // A cancel answered ORDER_FILLED is not an order left open.
+    let sum = events(&l, "stops_summary")[0];
+    assert!(sum["left_open"].as_array().unwrap().is_empty(), "{sum}");
+}
+
+#[tokio::test]
+async fn unknown_fill_volume_is_reported_not_closed_with_zero() {
+    let mock = Mock {
+        cancel_fills: Some(0),
+        ..Mock::default()
+    };
+    let (s, r, l) = go(mock, |_| {}).await;
+    let close: Vec<ProtoOaClosePositionReq> = s.requests(P::ProtoOaClosePositionReq);
+    assert!(close.iter().all(|c| c.volume > 0));
+    let left = events(&l, "stops_summary")[0]["left_open"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(left.iter().any(|x| x["positionId"] == 700), "{left:?}");
+    assert!(r.unwrap().unknown > 0, "nonzero exit");
+}
+
+#[tokio::test]
+async fn rejected_close_leaves_the_position_open_and_the_exit_nonzero() {
+    let mock = Mock {
+        close_error: true,
+        ..Mock::default()
+    };
+    let (s, r, l) = go(mock, |_| {}).await;
+    assert_eq!(s.count(P::ProtoOaClosePositionReq), 1, "never resent");
+    let sum = events(&l, "stops_summary")[0];
+    assert_eq!(sum["left_open"][0]["positionId"], 77);
+    assert_eq!(
+        sum["left_open"][0]["state"],
+        "ORDER_ERROR:TRADING_BAD_STOPS"
+    );
+    assert!(
+        r.unwrap().unknown > 0,
+        "any left_open makes the exit nonzero"
+    );
+}
