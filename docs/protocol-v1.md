@@ -106,7 +106,9 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
   (closing or amending a position, and so on) is refused by the session before it is sent. `submit_order` sends
   market, limit, stop and stop-limit orders, `modify_order` amends and `cancel_order` cancels; the order events
   follow cTrader's answers only, and a cTrader error is carried verbatim in the event's `reason`
-  (`<errorCode>: <description>`). A request whose answer is lost is reported as unknown and never resent; the order
+  (`<errorCode>: <description>`). A command the client refuses before anything is sent (not connected, an order type, time in
+  force or stop-limit cTrader cannot honor exactly, a contingent order, a given position to close or reduce) comes
+  back `denied` with the reason; a refusal reported by cTrader comes back `rejected`. A request whose answer is lost is reported as unknown and never resent; the order
   keeps its last state reported by cTrader until reconciliation settles it.
 - A connection or authentication failure at startup makes the engine exit nonzero with a message naming the
   account; there is no fallback.

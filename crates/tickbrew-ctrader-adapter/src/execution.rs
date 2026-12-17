@@ -44,8 +44,9 @@ use nautilus_model::enums::{
     TimeInForce, TriggerType,
 };
 use nautilus_model::events::{
-    OrderAccepted, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
-    OrderInitialized, OrderModifyRejected, OrderRejected, OrderSubmitted, OrderUpdated,
+    OrderAccepted, OrderCancelRejected, OrderCanceled, OrderDenied, OrderEventAny, OrderExpired,
+    OrderFilled, OrderInitialized, OrderModifyRejected, OrderRejected, OrderSubmitted,
+    OrderUpdated,
 };
 use nautilus_model::identifiers::{
     AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -154,6 +155,13 @@ struct Sym {
     size_precision: u8,
 }
 
+#[derive(Clone)]
+struct Tracked {
+    strategy_id: StrategyId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+}
+
 /// Turns venue entities into NautilusTrader reports. Built at connect time from the trader and
 /// the shared instruments; every conversion that cannot be exact is an error, never a guess.
 struct Mapper {
@@ -164,7 +172,9 @@ struct Mapper {
     money_digits: u32,
     symbols: HashMap<i64, Sym>,
     /// Orders this client sent or amended, by client order id: their execution events become order events.
-    tracked: Mutex<HashMap<String, (StrategyId, InstrumentId)>>,
+    /// Keys are `c:<client order id>` and `v:<venue order id>`: events without a client order id (orders placed
+    /// elsewhere that this client amends or cancels) map by venue order id.
+    tracked: Mutex<HashMap<String, Tracked>>,
 }
 
 fn ms_to_unix(ms: i64) -> Result<UnixNanos, String> {
@@ -465,23 +475,35 @@ impl Mapper {
         )))
     }
 
+    fn tracked_map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tracked>> {
+        self.tracked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn track(
         &self,
         client_order_id: ClientOrderId,
         strategy_id: StrategyId,
         instrument_id: InstrumentId,
+        venue_order_id: Option<VenueOrderId>,
     ) {
-        self.tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(client_order_id.to_string(), (strategy_id, instrument_id));
+        let t = Tracked {
+            strategy_id,
+            instrument_id,
+            client_order_id,
+        };
+        let mut map = self.tracked_map();
+        map.insert(format!("c:{client_order_id}"), t.clone());
+        if let Some(v) = venue_order_id {
+            map.insert(format!("v:{v}"), t);
+        }
     }
 
+    /// Forgets an order under both of its keys.
     fn untrack(&self, client_order_id: &ClientOrderId) {
-        self.tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&client_order_id.to_string());
+        self.tracked_map()
+            .retain(|_, t| t.client_order_id != *client_order_id);
     }
 
     /// The order events of an execution event for an order this client sent or amended; `None` when the order is
@@ -493,12 +515,22 @@ impl Mapper {
     ) -> Option<(Vec<OrderEventAny>, u64)> {
         use ProtoOaExecutionType as T;
         let o = ev.order.as_ref()?;
-        let client_order_id = ClientOrderId::new_checked(o.client_order_id.as_deref()?).ok()?;
-        let (strategy_id, instrument_id) = *self
-            .tracked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&client_order_id.to_string())?;
+        let found = {
+            let mut map = self.tracked_map();
+            let by_client = o
+                .client_order_id
+                .as_deref()
+                .and_then(|c| map.get(&format!("c:{c}")).cloned());
+            let t = by_client.or_else(|| map.get(&format!("v:{}", o.order_id)).cloned())?;
+            // The venue id is learned from the first event: later ones map by it too.
+            map.insert(format!("v:{}", o.order_id), t.clone());
+            t
+        };
+        let Tracked {
+            strategy_id,
+            instrument_id,
+            client_order_id,
+        } = found;
         let kind = T::try_from(ev.execution_type).ok()?;
         let built = (|| -> Result<Option<(OrderEventAny, bool)>, String> {
             let venue_order_id = VenueOrderId::new_checked(o.order_id.to_string())
@@ -567,6 +599,25 @@ impl Mapper {
                         false,
                     )
                 }
+                T::OrderCancelRejected => (
+                    OrderEventAny::CancelRejected(OrderCancelRejected::new(
+                        trader_id,
+                        strategy_id,
+                        instrument_id,
+                        client_order_id,
+                        ev.error_code
+                            .clone()
+                            .unwrap_or_else(|| "ORDER_CANCEL_REJECTED".into())
+                            .into(),
+                        UUID4::new(),
+                        ts_event,
+                        ts_init,
+                        false,
+                        Some(venue_order_id),
+                        Some(account_id),
+                    )),
+                    false,
+                ),
                 T::OrderCancelled => (
                     OrderEventAny::Canceled(OrderCanceled::new(
                         trader_id,
@@ -795,6 +846,22 @@ impl Events {
         )))
     }
 
+    /// A command refused before anything was sent: the order never left NautilusTrader (an order released by the
+    /// emulator cannot be rejected, only denied).
+    fn denied(&self, id: &Ident, reason: &str) -> anyhow::Result<()> {
+        let ts = now();
+        self.emit(OrderEventAny::Denied(OrderDenied::new(
+            self.trader_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.client_order_id,
+            reason.into(),
+            UUID4::new(),
+            ts,
+            ts,
+        )))
+    }
+
     fn rejected(&self, id: &Ident, reason: &str) -> anyhow::Result<()> {
         let ts = now();
         self.emit(OrderEventAny::Rejected(OrderRejected::new(
@@ -862,7 +929,23 @@ fn settle(
     id: &Ident,
 ) {
     let reason = match result {
-        Ok(m) if m.payload_type == ProtoOaPayloadType::ProtoOaExecutionEvent as u32 => return,
+        Ok(m) if m.payload_type == ProtoOaPayloadType::ProtoOaExecutionEvent as u32 => {
+            // The pump owns an execution event that names an order. One that names none cannot reach an order
+            // there, so a refusal in it is this request's to report.
+            match ProtoOaExecutionEvent::decode(m.payload.as_deref().unwrap_or_default()) {
+                Ok(ev)
+                    if ev.order.is_none()
+                        && matches!(
+                            ProtoOaExecutionType::try_from(ev.execution_type),
+                            Ok(ProtoOaExecutionType::OrderRejected
+                                | ProtoOaExecutionType::OrderCancelRejected)
+                        ) =>
+                {
+                    venue_reason(ev.error_code.as_deref().unwrap_or("ORDER_REJECTED"), None)
+                }
+                _ => return,
+            }
+        }
         Ok(m) if m.payload_type == ProtoOaPayloadType::ProtoOaOrderErrorEvent as u32 => {
             match ProtoOaOrderErrorEvent::decode(m.payload.as_deref().unwrap_or_default()) {
                 Ok(e) => venue_reason(&e.error_code, e.description.as_deref()),
@@ -957,14 +1040,20 @@ impl Mapper {
                 "client order id {client_order_id} is longer than the 50 characters cTrader accepts"
             ));
         }
-        if init.post_only
-            || init.reduce_only
-            || init.quote_quantity
-            || init.display_qty.is_some()
-            || init.contingency_type.is_some()
-            || init.order_list_id.is_some()
+        if init.post_only || init.reduce_only || init.quote_quantity || init.display_qty.is_some() {
+            return Err("post-only, reduce-only, quote-quantity and display-quantity orders are not supported by the cTrader order path".into());
+        }
+        if init.contingency_type.is_some()
+            || init.parent_order_id.is_some()
+            || init
+                .linked_order_ids
+                .as_ref()
+                .is_some_and(|l| !l.is_empty())
         {
-            return Err("post-only, reduce-only, quote-quantity, display-quantity and contingent (bracket, OCO, OTO) orders are not supported by the cTrader order path".into());
+            return Err(
+                "contingent (bracket, OCO, OTO) orders are not supported by the cTrader order path"
+                    .into(),
+            );
         }
         let mut req = ProtoOaNewOrderReq {
             ctid_trader_account_id: account,
@@ -1231,7 +1320,12 @@ impl CtraderExecutionClient {
         Ok(())
     }
 
-    fn submit_one(&self, strategy_id: StrategyId, init: &OrderInitialized) -> anyhow::Result<()> {
+    fn submit_one(
+        &self,
+        strategy_id: StrategyId,
+        init: &OrderInitialized,
+        position_id: Option<PositionId>,
+    ) -> anyhow::Result<()> {
         let events = self.events()?;
         let id = Ident {
             strategy_id,
@@ -1240,14 +1334,24 @@ impl CtraderExecutionClient {
             venue_order_id: None,
             causation_id: None,
         };
-        let Ok(mapper) = self.mapper() else {
-            return events.rejected(&id, NOT_CONNECTED);
-        };
+        if !self.is_connected() {
+            return events.denied(&id, NOT_CONNECTED);
+        }
+        let mapper = self.mapper()?;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return events.denied(&id, "no async runtime to send the request on");
+        }
+        if position_id.is_some() {
+            return events.denied(
+                &id,
+                "closing or reducing a given position is not supported in this slice",
+            );
+        }
         let req = match mapper.new_order_req(self.config.session.account(), init) {
             Ok(r) => r,
-            Err(reason) => return events.rejected(&id, &reason),
+            Err(reason) => return events.denied(&id, &reason),
         };
-        mapper.track(init.client_order_id, strategy_id, init.instrument_id);
+        mapper.track(init.client_order_id, strategy_id, init.instrument_id, None);
         if let Err(e) = events.submitted(&id) {
             mapper.untrack(&init.client_order_id);
             return Err(e);
@@ -1278,7 +1382,12 @@ impl CtraderExecutionClient {
             Ok(r) => r,
             Err(reason) => return events.modify_rejected(&id, &reason),
         };
-        mapper.track(cmd.client_order_id, cmd.strategy_id, cmd.instrument_id);
+        mapper.track(
+            cmd.client_order_id,
+            cmd.strategy_id,
+            cmd.instrument_id,
+            cmd.venue_order_id,
+        );
         self.spawn_request(
             events,
             mapper.clone(),
@@ -1306,7 +1415,12 @@ impl CtraderExecutionClient {
                 );
             }
         };
-        mapper.track(id.client_order_id, id.strategy_id, id.instrument_id);
+        mapper.track(
+            id.client_order_id,
+            id.strategy_id,
+            id.instrument_id,
+            id.venue_order_id,
+        );
         let req = ProtoOaCancelOrderReq {
             ctid_trader_account_id: self.config.session.account(),
             order_id,
@@ -1673,13 +1787,13 @@ impl ExecutionClient for CtraderExecutionClient {
     }
 
     fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.submit_one(cmd.strategy_id, &cmd.order_init)
+        self.submit_one(cmd.strategy_id, &cmd.order_init, cmd.position_id)
     }
 
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         let mut first_error = None;
         for init in &cmd.order_inits {
-            if let Err(e) = self.submit_one(cmd.strategy_id, init) {
+            if let Err(e) = self.submit_one(cmd.strategy_id, init, cmd.position_id) {
                 first_error.get_or_insert(e);
             }
         }

@@ -315,7 +315,11 @@ fn is_token_error(code: &str) -> bool {
 
 fn remote(code: String, description: Option<String>) -> SessionError {
     if is_token_error(&code) {
-        SessionError::TokenInvalidated(code)
+        // The venue's description stays with the code: an order refused for a token reason keeps its reason.
+        SessionError::TokenInvalidated(match description.as_deref() {
+            Some(d) if !d.is_empty() => format!("{code}: {d}"),
+            _ => code,
+        })
     } else {
         SessionError::Remote {
             code,
