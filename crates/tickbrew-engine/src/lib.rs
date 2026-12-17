@@ -144,6 +144,10 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         exit_tx.clone(),
     )
     .context("opening the command log")?;
+    shared.seed_sequence(
+        node.restored_sequence
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
@@ -171,22 +175,32 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     });
     let acceptor = tokio::spawn(server::accept_loop(listener, shared));
 
+    // A stop the operator asked for (ctrl-c, stdin EOF) lets the node stop itself: state saved, cache database
+    // closed. A failure or an injected fault does not wait.
+    let mut graceful = false;
     let result = tokio::select! {
-        code = exit_rx.recv() => Ok(code.unwrap_or(70)),
+        code = exit_rx.recv() => {
+            graceful = code == Some(0);
+            Ok(code.unwrap_or(70))
+        },
         finished = &mut node.finished => match finished {
             Ok(Ok(())) => Ok(0),
             Ok(Err(e)) => Err(anyhow::anyhow!("node stopped: {e}")),
             Err(_) => Err(anyhow::anyhow!("node thread vanished")),
         },
-        signal = tokio::signal::ctrl_c() => signal
-            .map(|()| 0)
-            .context("waiting for ctrl-c"),
+        signal = tokio::signal::ctrl_c() => {
+            graceful = true;
+            signal.map(|()| 0).context("waiting for ctrl-c")
+        },
     };
-    // Dropping the last command sender lets the node thread stop.
     acceptor.abort();
     forwarder.abort();
     let _ = acceptor.await;
     let _ = forwarder.await;
+    if graceful {
+        let _ = node.commands.send(node::NodeCommand::Shutdown);
+        let _ = tokio::time::timeout(Duration::from_secs(10), &mut node.finished).await;
+    }
     result
 }
 

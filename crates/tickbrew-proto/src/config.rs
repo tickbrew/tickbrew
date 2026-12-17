@@ -539,7 +539,8 @@ fn default_cache_port() -> u16 {
 }
 
 impl CacheDatabaseConfig {
-    fn validate(&self) -> Result<(), String> {
+    /// The checks of `docs/protocol-v1.md` § Cache database (the engine repeats them before it connects).
+    pub fn validate(&self) -> Result<(), String> {
         if self.kind != "redis" {
             return Err(format!(
                 "cache_database.type {:?} is not supported; the only type is \"redis\"",
