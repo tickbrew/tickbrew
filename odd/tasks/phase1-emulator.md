@@ -95,9 +95,9 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
-| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
+| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier deferred to the next quota window | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
-| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | implemented (restart test passed against real Valkey 127.0.0.1:6390; proto tests not observed RED); Neon review running; independent verifier pending | `8eb5672` |
 | T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
 | T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
 | T7 | S7-S10, S12 | orchestrator demo runs, contract update, inventory; Neon cross review; maintainer test session | pending | |
@@ -155,5 +155,26 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   empty, exit 0. Position 54839084 from run 1 is still open on the demo (the probe closes only what it opened in the
   same run). Answers recorded in `docs/ctrader-adapter-eval.md` § 14; inventory row `adapter,ctrader,stop beyond
   market answer` is `unverified` (orchestrator check only).
+- **L9 (T2 and T4, 2026-12-16).** All three writers hit the Claude 5-hour limit mid-work and were resumed. T2
+  `0ee04b5`: execution events are owned by the pump (the session publishes an execution event that answers a
+  request before resolving it), errors by the request; stop-limit at the venue is rejected locally (cTrader's
+  `STOP_LIMIT` has no limit price; a Local stop-limit is unaffected because the emulator releases it as a limit);
+  a market order with GTC is sent without `timeInForce` (orchestrator decision: rejecting it would break the
+  emulator, which releases stops as market GTC). T4 `8eb5672`: the Redis adapter's startup load blocks the caller,
+  so the factory builds it on NautilusTrader's runtime (`OnNautilusRuntime` in `node.rs`); `RedisCacheConfig`
+  timeouts bounded (2 s connect, 5 s response, 2 retries). The restart test asserts the order's Redis key survives
+  a restart, not that the emulator restores it (that is S10, T7). The gateway's `EngineConfig` literal needed
+  `cache_database: None` (surface extended by the orchestrator). Writer scratch removed. Weekly Claude quota about
+  10%: independent verifiers for T2 and T4 deferred to the next window; Neon reviews run now (agy, no Claude
+  quota).
+- **L10 (T2 review, 2026-12-16).** Neon (`/var/tmp/tickbrew-phase1/review-t2.md`): blocker 1 confirmed by the
+  orchestrator in `nautilus-model-0.69.0/src/orders/mod.rs:238-241` (from `Released` only Submitted, Denied, Canceled,
+  Updated are valid), so a local refusal after the emulator released an order must be Denied, not Rejected; blocker
+  2 (`ORDER_CANCEL_REJECTED` dropped); major (no venue-id tracking); 4 minors. Fixed in `22bb328` with the protocol
+  wording (local refusal = `denied`, cTrader refusal = `rejected`); recheck
+  (`/var/tmp/tickbrew-phase1/review-t2-recheck.md`) 7/7 FIXED, NO BLOCKERS. T4 review
+  (`/var/tmp/tickbrew-phase1/review-t4.md`): blockers confirmed by the orchestrator (clean shutdown exits without
+  stopping LiveNode, so no save_state; the client order id sequence restarts at 0 and collides with restored ids),
+  3 majors, 1 minor: correction batch sent to the T4 writer.
 - **Next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
   the maintainer before T4's integration test and T7.
