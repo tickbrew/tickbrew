@@ -6,6 +6,8 @@
 pub mod breakeven;
 pub mod convert;
 pub mod credentials;
+#[cfg(feature = "fault-switches")]
+pub mod fault;
 pub mod framing;
 pub mod rate;
 pub mod session;

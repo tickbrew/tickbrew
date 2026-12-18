@@ -3,7 +3,7 @@
 //! and can drop the current connection on demand.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::credentials::{self, Credentials};
 use crate::framing::{decode_ws, encode_ws, wrap};
@@ -61,6 +61,7 @@ pub struct Server {
     pub script: Arc<Mutex<Script>>,
     kick: watch::Sender<u64>,
     push: broadcast::Sender<ProtoMessage>,
+    accepted: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Server {
@@ -146,6 +147,21 @@ impl Server {
             .map(|(c, _)| c + 1)
             .max()
             .unwrap_or(0)
+    }
+
+    /// TCP connections accepted, including ones that have sent no request yet.
+    pub fn accepted_connections(&self) -> usize {
+        self.accepted.lock().unwrap().len()
+    }
+
+    /// When the server accepted the indexed TCP connection.
+    pub fn accepted_at(&self, conn: usize) -> Option<Instant> {
+        self.accepted.lock().unwrap().get(conn).copied()
+    }
+
+    /// WebSocket connections still being served.
+    pub fn active_connections(&self) -> usize {
+        self.push.receiver_count()
     }
 }
 
@@ -427,10 +443,13 @@ pub async fn spawn(cfg: Script) -> Server {
     let (kick, kick_rx) = watch::channel(0u64);
     let (push, _) = broadcast::channel(65_536);
     let push_tx = push.clone();
+    let accepted = Arc::new(Mutex::new(Vec::new()));
+    let accepted_log = accepted.clone();
     let (l, s) = (log.clone(), script.clone());
     tokio::spawn(async move {
         let mut idx = 0;
         while let Ok((tcp, _)) = listener.accept().await {
+            accepted_log.lock().unwrap().push(Instant::now());
             let Ok(ws) = accept_async(tcp).await else {
                 continue;
             };
@@ -454,6 +473,7 @@ pub async fn spawn(cfg: Script) -> Server {
         script,
         kick,
         push,
+        accepted,
     }
 }
 
