@@ -752,9 +752,7 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
     Ok(())
 }
 
-/// Value rules for `cancel_order` and `modify_order`: UUID command and order ids; a modify carries at least one
-/// of `quantity`, `price` and `trigger_price`, each a positive decimal string.
-/// Value rules for `close_position`: UUID `command_id`, non-empty `account` and `position_id`.
+/// Value rules for `close_position`: UUID `command_id`, non-empty `account` and non-blank `position_id`.
 fn validate_close_position(msg: &GatewayMessage) -> Result<(), String> {
     let GatewayMessage::ClosePosition {
         command_id,
@@ -770,12 +768,14 @@ fn validate_close_position(msg: &GatewayMessage) -> Result<(), String> {
     if account.is_empty() {
         return Err("account must not be empty".into());
     }
-    if position_id.is_empty() {
-        return Err("position_id must not be empty".into());
+    if position_id.trim().is_empty() {
+        return Err("position_id must not be blank".into());
     }
     Ok(())
 }
 
+/// Value rules for `cancel_order` and `modify_order`: UUID command and order ids; a modify carries at least one
+/// of `quantity`, `price` and `trigger_price`, each a positive decimal string.
 fn validate_cancel_or_modify(msg: &GatewayMessage) -> Result<(), String> {
     let (command_id, order_command_id, fields) = match msg {
         GatewayMessage::CancelOrder {
@@ -1337,6 +1337,22 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidValue);
+    }
+
+    #[test]
+    fn close_position_rejects_blank_position_ids() {
+        for position_id in ["", "   ", "\t\n", "\u{2003}"] {
+            let line = encode_gateway(&GatewayMessage::ClosePosition {
+                command_id: ID.into(),
+                account: "CT-1".into(),
+                position_id: position_id.into(),
+            })
+            .unwrap();
+            let err = decode_gateway(&line).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidValue, "{line}");
+            assert_eq!(err.command_id.as_deref(), Some(ID));
+            assert!(!err.closes_connection());
+        }
     }
 
     #[test]

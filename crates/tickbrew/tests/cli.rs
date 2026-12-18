@@ -1554,6 +1554,76 @@ fn exec_help_documents_cancel_and_modify() {
 
 const POSITIONS: &str = "adapter/sim/TickBrew/sim/SIM-001/positions";
 
+#[test]
+fn exec_help_documents_position_close_and_refused_orders() {
+    let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
+    assert_eq!(code(&out), 0);
+    let help = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "close",
+        "without command_id",
+        "adapter:/<account>/positions/<position_id>",
+        "forwarded/received",
+        "refused by the engine",
+    ] {
+        assert!(help.contains(needle), "exec help lacks {needle}: {help}");
+    }
+    assert!(
+        help.lines()
+            .any(|line| line.contains("6 the order") && line.contains("refused")),
+        "{help}"
+    );
+}
+
+#[test]
+fn exec_exits_6_when_a_followed_close_or_submit_is_refused() {
+    let position_path = format!("{POSITIONS}/P-1");
+    let close = json!({"op":"close", "command_id":ID_A}).to_string();
+    let submit = limit_json(ID_A);
+    for (path, body, reason) in [
+        (
+            position_path.as_str(),
+            close.as_str(),
+            "not_owned: external position",
+        ),
+        (ORDERS, submit.as_str(), "invalid_value: order refused"),
+    ] {
+        let forwarded = json!({"order":{"command_id":ID_A,"state":"forwarded"}});
+        let refused = json!({"command_id":ID_A,"state":"refused", "reason":reason});
+        let (follow_path, reply) = if path == ORDERS {
+            (ORDERS.to_string(), json!({"orders":[refused.clone()]}))
+        } else {
+            (format!("{ORDERS}/{ID_A}"), json!({"order":refused.clone()}))
+        };
+        let (addr, requests) = sequence_server(vec![
+            ("202 Accepted", forwarded.to_string()),
+            ("200 OK", reply.to_string()),
+        ]);
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["exec", path, body],
+        ));
+        assert_eq!(code(&out), 6, "{out:?}");
+        assert_eq!(stdout_json(&out), json!({"order":refused}));
+        let (post, sent) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            post.starts_with(&format!("POST /v1/ns/{path} HTTP/1.1")),
+            "{post}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).unwrap(),
+            serde_json::from_str::<Value>(body).unwrap()
+        );
+        let (poll, _) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            poll.starts_with(&format!("GET /v1/ns/{follow_path} HTTP/1.1")),
+            "{poll}"
+        );
+        assert!(requests.recv_timeout(Duration::from_secs(5)).is_err());
+    }
+}
+
 fn market_json(side: &str, quantity: &str) -> String {
     json!({"op":"submit","instrument":"cfd/SYN","side":side,"order_type":"market","quantity":quantity})
         .to_string()
@@ -1667,6 +1737,7 @@ fn read_and_watch_help_list_the_resources_including_positions() {
             "adapter:/",
             "adapter:/<account>/orders",
             "adapter:/<account>/positions",
+            "adapter:/<account>/positions/<position_id>",
             "adapter:/<account>/balance",
             "adapter:/<account>/instruments/<kind>/<symbol>/quotes",
             "search:?q=",
@@ -1674,6 +1745,13 @@ fn read_and_watch_help_list_the_resources_including_positions() {
         ] {
             assert!(text.contains(path), "{command} help lacks {path}: {text}");
         }
+        assert!(
+            text.lines().any(
+                |line| line.contains("adapter:/<account>/positions/<position_id>")
+                    && line.contains("exec only")
+            ),
+            "{command} help: {text}"
+        );
         // Accounts answer 404 on watch: the help says they are read only.
         for line in text.lines().filter(|l| {
             let t = l.trim_start();

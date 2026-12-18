@@ -4895,6 +4895,160 @@ fn a_repeated_close_command_id_is_a_duplicate_and_sends_no_second_order() {
 }
 
 #[test]
+fn a_close_command_id_cannot_be_reused_for_another_position_or_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(
+        TWO_INSTRUMENTS,
+        &[("AAA", "50.00\n"), ("EUR", "1.0850\n")],
+        &[],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let mut opened = Vec::new();
+    for (id, symbol, qty, price) in [(ID1, "AAA", "5", "50.50"), (ID2, "EUR", "1000", "1.0860")] {
+        c.send(&submit_for(id, "NET-1", symbol, "buy", qty, price));
+        let msgs = c.read_until(Duration::from_secs(30), |m| {
+            kinds(m).contains(&OrderEventKind::Filled)
+                && positions(m)
+                    .iter()
+                    .any(|p| p.event == PositionEventKind::Opened)
+        });
+        let ps = positions(&msgs);
+        assert_eq!(ps.len(), 1, "{msgs:?}");
+        opened.push(ps[0].position_id.clone());
+    }
+    let close = |id: &str, account: &str, position_id: &str| GatewayMessage::ClosePosition {
+        command_id: id.into(),
+        account: account.into(),
+        position_id: position_id.into(),
+    };
+    c.send(&close(CLOSE_ID1, "NET-1", &opened[0]));
+    let first = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| {
+            positions(m)
+                .iter()
+                .any(|p| p.event == PositionEventKind::Closed)
+        },
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        kinds(&first).last(),
+        Some(&OrderEventKind::Filled),
+        "{first:?}"
+    );
+    let client_order_id = first
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::CommandReceived {
+                command_id,
+                client_order_id,
+                duplicate: false,
+            } if command_id == CLOSE_ID1 => Some(client_order_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    c.send(&close(&CLOSE_ID1.to_uppercase(), "NET-1", &opened[0]));
+    c.send(&close(CLOSE_ID1, "NET-1", &opened[1]));
+    c.send(&close(CLOSE_ID1, "HEDGE-1", &opened[0]));
+    let replies = c.read_until(Duration::from_secs(2), |_| false);
+    assert_eq!(
+        error_codes(&replies),
+        vec![(Some(CLOSE_ID1.into()), ErrorCode::InvalidValue); 2],
+        "{replies:?}"
+    );
+    let received: Vec<_> = replies
+        .iter()
+        .filter_map(|m| match m {
+            EngineMessage::CommandReceived {
+                client_order_id,
+                duplicate,
+                ..
+            } => Some((client_order_id.clone(), *duplicate)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(received, vec![(client_order_id, true)], "{replies:?}");
+    assert!(order_events(&replies).is_empty(), "{replies:?}");
+    assert!(positions(&replies).is_empty(), "{replies:?}");
+}
+
+#[test]
+fn close_and_submit_command_ids_conflict_in_both_directions() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "2");
+    c.send(&close_msg(ID1, &position_id));
+    let refused = c.read_until(Duration::from_secs(2), |_| false);
+    assert_eq!(
+        error_codes(&refused),
+        vec![(Some(ID1.into()), ErrorCode::InvalidValue)],
+        "{refused:?}"
+    );
+    assert!(order_events(&refused).is_empty());
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    let filled = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Filled),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        kinds(&filled).last(),
+        Some(&OrderEventKind::Filled),
+        "{filled:?}"
+    );
+    c.send(&typed(CLOSE_ID1, "buy", "1", "market", None, None));
+    // A closing order is still a known order for cancel, including once terminal.
+    c.send(&cancel_msg(CLOSE_ID2, CLOSE_ID1));
+    let refused = c.read_until(Duration::from_secs(2), |_| false);
+    assert_eq!(
+        error_codes(&refused),
+        vec![
+            (Some(CLOSE_ID1.into()), ErrorCode::InvalidValue),
+            (Some(CLOSE_ID2.into()), ErrorCode::InvalidState)
+        ],
+        "{refused:?}"
+    );
+    assert!(
+        !refused
+            .iter()
+            .any(|m| matches!(m, EngineMessage::CommandReceived { .. }))
+    );
+    assert!(order_events(&refused).is_empty());
+}
+
+#[test]
+fn a_blank_close_position_id_is_refused_and_the_engine_stays_alive() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    for position_id in ["   ", "\t\n", "\u{2003}"] {
+        c.send(&close_msg(CLOSE_ID1, position_id));
+        let reply = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+        assert_eq!(
+            error_codes(&reply),
+            vec![(Some(CLOSE_ID1.into()), ErrorCode::InvalidValue)],
+            "{reply:?}"
+        );
+        assert!(order_events(&reply).is_empty());
+    }
+    c.send(&GatewayMessage::Ping { nonce: 42 });
+    let reply = c.read_until(Duration::from_secs(5), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 42 })
+    });
+    assert!(
+        reply.contains(&EngineMessage::Pong { nonce: 42 }),
+        "{reply:?}"
+    );
+    assert!(!open_long(&mut c, "1").is_empty());
+}
+
+#[test]
 fn close_position_refuses_an_unknown_closed_or_in_flight_position_and_a_malformed_command() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let engine = engine_with_script(&script_text(&[("100.00", 2000)]));

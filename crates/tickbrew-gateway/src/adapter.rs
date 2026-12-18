@@ -306,7 +306,7 @@ impl Adapter {
             custody: new.custody,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        self.forward_order(new, line)
+        self.forward_order(self.orders.submit(new), line)
     }
 
     fn close_position(
@@ -321,7 +321,21 @@ impl Adapter {
         }
         let position = self
             .positions
-            .position_of_account(&account.key, position_id)
+            .position_of_account(&account.key, position_id);
+        let line = encode_gateway(&GatewayMessage::ClosePosition {
+            command_id: command_id.to_owned(),
+            account: account.wire_id.clone(),
+            position_id: position_id.to_owned(),
+        })
+        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        // A retry must still resolve after its closing order filled, even if the position is now flat.
+        if let Some(existing) =
+            self.orders
+                .existing_submission(command_id, &account.key, Some(position_id))
+        {
+            return self.forward_order(existing, line);
+        }
+        let position = position
             .ok_or_else(|| ApiError::not_found(format!("unknown position {position_id}")))?;
         if position.state == PositionState::Closed {
             return Err(ApiError::conflict("the position is closed"));
@@ -351,18 +365,12 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: Some(position_id.to_owned()),
         };
-        let line = encode_gateway(&GatewayMessage::ClosePosition {
-            command_id: new.command_id.clone(),
-            account: account.wire_id.clone(),
-            position_id: position_id.to_owned(),
-        })
-        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        self.forward_order(new, line)
+        self.forward_order(self.orders.submit(new), line)
     }
 
-    /// A submit and a position close share record creation, forwarding and the order deadline.
-    fn forward_order(&self, new: NewOrder, line: String) -> Result<ExecReply, ApiError> {
-        match self.orders.submit(new) {
+    /// A submit and a position close share forwarding, the reply and the order deadline.
+    fn forward_order(&self, submitted: Submitted, line: String) -> Result<ExecReply, ApiError> {
+        match submitted {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
                 body: json!({"order": order}),
@@ -808,6 +816,127 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::Hub;
+    use tickbrew_proto::{AccountInfo, EngineMessage, PositionEventKind, decode_engine};
+
+    #[tokio::test]
+    async fn close_retries_resolve_the_command_id_before_the_closed_position() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        const NEW_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+        const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+        const PATH: &str = "/sim/TickBrew/sim/SIM-001/positions/P-1";
+        let hub = Hub::default();
+        let access = Arc::new(AccessControl::new(HashMap::new()));
+        let directory = Arc::new(Directory::new(
+            hub.clone(),
+            access.clone(),
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        ));
+        directory.announce(
+            &AccountInfo {
+                account: "SIM-001".into(),
+                adapter: "sim".into(),
+                broker: "TickBrew".into(),
+                environment: "sim".into(),
+                number: "SIM-001".into(),
+                oms: "netting".into(),
+                currency: "USD".into(),
+            },
+            &[],
+        );
+        let orders = Arc::new(OrderBook::new(hub.clone()));
+        orders.set_link_up();
+        let positions = Arc::new(PositionBook::new(hub.clone()));
+        let adapter = Adapter::new(
+            vec!["alice".into()],
+            HashMap::new(),
+            access,
+            directory,
+            orders.clone(),
+            positions.clone(),
+            Arc::new(Market::new(hub)),
+            EngineLink::detached(),
+            Duration::from_secs(3),
+        );
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        let position_event = |id: &str, event: PositionEventKind| {
+            let closed = event == PositionEventKind::Closed;
+            EngineMessage::PositionEvent {
+                event,
+                account: ACCOUNT.into(),
+                symbol: "SYN".into(),
+                position_id: id.into(),
+                side: if closed {
+                    PositionSide::Flat
+                } else {
+                    PositionSide::Long
+                },
+                quantity: if closed { "0" } else { "2" }.into(),
+                avg_px_open: "100.25".into(),
+                avg_px_close: closed.then(|| "100.00".into()),
+                realized_pnl: "0.00".into(),
+                currency: "USD".into(),
+                ts_opened: 10,
+                ts_closed: closed.then_some(30),
+                ts_event: 30,
+                ts_init: 30,
+            }
+        };
+        let body = |id: &str| json!({"op":"close", "command_id":id});
+        positions.apply_engine(&position_event("P-1", PositionEventKind::Opened));
+        let first = adapter.exec(&caller, PATH, body(ID)).await.unwrap();
+        assert_eq!(first.status, StatusCode::ACCEPTED);
+        assert_eq!(first.body["order"]["state"], "forwarded");
+        assert_eq!(first.body["order"]["closes_position"], "P-1");
+        orders.apply_engine(&decode_engine(&format!(r#"{{"v":1,"type":"order_event","event":"filled","status":"filled","command_id":"{ID}","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","filled_qty":"2","ts_event":20,"ts_init":20}}"#)).unwrap());
+        positions.apply_engine(&position_event("P-1", PositionEventKind::Closed));
+        positions.apply_engine(&position_event("P-2", PositionEventKind::Closed));
+        let retry = adapter
+            .exec(&caller, PATH, body(&ID.to_uppercase()))
+            .await
+            .unwrap();
+        assert_eq!(retry.status, StatusCode::OK);
+        assert_eq!(retry.body["order"]["state"], "filled");
+        assert_eq!(retry.body["order"]["command_id"], ID);
+        assert_eq!(
+            retry.body,
+            adapter
+                .read(
+                    &caller,
+                    &format!("/sim/TickBrew/sim/SIM-001/orders/{ID}"),
+                    ""
+                )
+                .await
+                .unwrap()
+        );
+        let conflict = adapter
+            .exec(&caller, "/sim/TickBrew/sim/SIM-001/positions/P-2", body(ID))
+            .await
+            .err()
+            .expect("conflicting command id");
+        assert_eq!(
+            (conflict.status, conflict.code),
+            (StatusCode::CONFLICT, "conflict")
+        );
+        assert!(
+            conflict.message.contains("command_id"),
+            "{}",
+            conflict.message
+        );
+        let closed = adapter
+            .exec(&caller, PATH, body(NEW_ID))
+            .await
+            .err()
+            .expect("closed position");
+        assert_eq!(
+            (closed.status, closed.code),
+            (StatusCode::CONFLICT, "conflict")
+        );
+        assert!(closed.message.contains("closed"), "{}", closed.message);
+        assert_eq!(orders.orders_of(ACCOUNT).len(), 1);
+    }
 
     fn settings() -> HashMap<String, UserSettings> {
         let parse = |text: &str| serde_json::from_str::<UserSettings>(text).unwrap();

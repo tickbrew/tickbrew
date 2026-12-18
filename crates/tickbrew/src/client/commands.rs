@@ -149,7 +149,8 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
     TRANSPORT
 }
 
-/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel` or `modify` without `command_id` gets one.
+/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel`, `modify`
+/// or `close` (on `<account>/positions/<position_id>`) without `command_id` gets one.
 pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         Some(a) if a != "-" => a.to_owned(),
@@ -278,7 +279,10 @@ async fn follow_market(
             .unwrap_or_else(|| command.clone());
     }
     let printed = out_line(&line.to_string());
-    if matches!(market["state"].as_str(), Some("denied" | "rejected")) {
+    if matches!(
+        market["state"].as_str(),
+        Some("denied" | "rejected" | "refused")
+    ) {
         return DENIED;
     }
     printed.err().unwrap_or(OK)
@@ -537,7 +541,7 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         let printed = out_line(&reply_json.to_string());
         if matches!(
             reply_json["order"]["state"].as_str(),
-            Some("denied" | "rejected")
+            Some("denied" | "rejected" | "refused")
         ) {
             return DENIED;
         }

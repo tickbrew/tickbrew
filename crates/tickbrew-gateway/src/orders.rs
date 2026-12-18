@@ -464,6 +464,26 @@ impl Inner {
     fn command_at(&self, command_id: &str) -> Option<(usize, usize)> {
         self.by_sub_command.get(&key(command_id)).copied()
     }
+
+    /// A reused id resolves to its order only for the same operation and target.
+    fn existing_submission(
+        &self,
+        key: &str,
+        account: &str,
+        closes_position: Option<&str>,
+    ) -> Option<Submitted> {
+        if self.by_sub_command.contains_key(key) {
+            return Some(Submitted::Conflict);
+        }
+        let order = &self.orders[*self.by_command.get(key)?];
+        Some(
+            if order.account == account && order.closes_position.as_deref() == closes_position {
+                Submitted::Duplicate(Box::new(order.clone()))
+            } else {
+                Submitted::Conflict
+            },
+        )
+    }
 }
 
 impl OrderBook {
@@ -500,23 +520,27 @@ impl OrderBook {
         self.lock().link_up
     }
 
+    /// Resolves a previously used command id before a caller checks the target's current state. `submit`
+    /// repeats this check atomically with reservation if the id was unused here.
+    pub(crate) fn existing_submission(
+        &self,
+        command_id: &str,
+        account: &str,
+        closes_position: Option<&str>,
+    ) -> Option<Submitted> {
+        self.lock()
+            .existing_submission(&key(command_id), account, closes_position)
+    }
+
     /// Records a new order as `forwarded`, returns the existing one for a repeated `command_id` on the same
     /// account and target, or reports a conflict. Close reservations are checked under the same lock as creation.
     pub fn submit(&self, new: NewOrder) -> Submitted {
         let mut inner = self.lock();
         let key = key(&new.command_id);
-        if inner.by_sub_command.contains_key(&key) {
-            return Submitted::Conflict;
-        }
-        if let Some(&idx) = inner.by_command.get(&key) {
-            // Idempotency is per account: a foreign order is never returned, only refused.
-            return if inner.orders[idx].account == new.account
-                && inner.orders[idx].closes_position == new.closes_position
-            {
-                Submitted::Duplicate(Box::new(inner.orders[idx].clone()))
-            } else {
-                Submitted::Conflict
-            };
+        if let Some(existing) =
+            inner.existing_submission(&key, &new.account, new.closes_position.as_deref())
+        {
+            return existing;
         }
         if let Some(position_id) = &new.closes_position
             && inner.orders.iter().any(|order| {

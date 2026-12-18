@@ -1,6 +1,6 @@
 //! The command line client: `read`, `watch` and `exec` over the Gateway's plain HTTP/WebSocket API
 //! (`docs/gateway-api-v1.md`). Exit codes: 0 success, 1 transport failure, 2 usage, 3 refused, 4 known not
-//! forwarded, 5 unknown outcome of `exec` (never resent), 6 order denied or rejected.
+//! forwarded, 5 unknown outcome of `exec` (never resent), 6 order denied, rejected or refused.
 
 mod commands;
 mod http;
@@ -20,7 +20,7 @@ pub const USAGE: i32 = 2;
 pub const REFUSED: i32 = 3;
 pub const UNAVAILABLE: i32 = 4;
 pub const UNKNOWN: i32 = 5;
-/// The followed order ended `denied` (engine risk) or `rejected` (venue): an authoritative outcome.
+/// The followed order ended `denied` (engine risk), `rejected` (venue) or `refused` (engine).
 pub const DENIED: i32 = 6;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7600";
@@ -40,7 +40,7 @@ exit codes:
   3 refused by the Gateway (401, 403, 404, 400, 409; error JSON on stderr)
   4 engine_unavailable, or the Gateway could not be reached (nothing was forwarded)";
 
-/// The namespace paths `read` and `watch` take (`docs/namespace-v2.md`); `<account>` stands for
+/// The namespace paths (`docs/namespace-v2.md`); `<account>` stands for
 /// `<adapter>/<broker>/<environment>/<number>`, each segment percent-encoded (`Fusion%20Markets`).
 const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/...`):
   adapter:/                                     the adapters you can read (read only), each level lists its children
@@ -49,6 +49,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (read only)
   adapter:/<account>/positions                  positions, open and closed (watch: snapshot, then position_update)
+  adapter:/<account>/positions/<position_id>    close a position (exec only)
   adapter:/<account>/instruments                the instruments the account trades (read only)
   adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
   adapter:/<account>/instruments/<kind>/<symbol>/quotes  the last quote (watch: every quote)
@@ -57,7 +58,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order or command is unknown)
-  6 the order was denied (engine risk) or rejected (venue), or a cancel or modify was rejected, superseded or\n    refused by the engine, or a conversion to a market order was aborted; the outcome is still printed, with its reason";
+  6 the order was denied (engine risk), rejected (venue) or refused by the engine, or a cancel or modify was\n    rejected, superseded or refused by the engine, or a conversion to a market order was aborted; the outcome\n    is still printed, with its reason";
 
 pub fn help(command: &str) -> String {
     match command {
@@ -73,8 +74,10 @@ pub fn help(command: &str) -> String {
         ),
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\
-             when the argument is - or absent. A submit, cancel or modify without command_id gets a fresh UUID v4.\n\
-             A submit is followed until the order leaves forwarded/received; a cancel or modify, until its command\n\
+             when the argument is - or absent. A submit, cancel, modify or close without command_id gets a fresh UUID v4.\n\
+             A submit or close is followed until the order leaves forwarded/received. A close ({{\"op\":\"close\",...}})\n\
+             operates on adapter:/<account>/positions/<position_id> and follows the closing order at its order path.\n\
+             A cancel or modify is followed until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
              adapter:/<account>/orders/<order command_id>).\n\n\
              A limit, stop or stop_limit submit takes an optional \"custody\": \"venue\" (default) or \"local\".\n\

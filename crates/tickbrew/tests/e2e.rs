@@ -2837,6 +2837,26 @@ fn close_position_through_the_gateway_with_a_real_engine() {
     assert_eq!(closed["quantity"], "0");
     assert_eq!(closed["ts_opened"], position["ts_opened"]);
 
+    assert_eq!(
+        server.post(
+            &path,
+            alice,
+            &json!({"op":"close","command_id":ID_B.to_uppercase()})
+        ),
+        (200, json!({"order":filled}))
+    );
+    let (status, conflict) = server.post(&path, alice, &json!({"op":"close","command_id":ID_A}));
+    assert_eq!(
+        (status, conflict["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("command_id")
+    );
+
     let (status, body) = server.post(&path, alice, &json!({"op":"close","command_id":ID_C}));
     assert_eq!(
         (status, body["error"]["code"].as_str()),
@@ -2854,6 +2874,8 @@ fn close_position_through_the_gateway_with_a_real_engine() {
     server.wait_order(alice, "SIM-001", ID_D, |o| o["state"] == "filled");
     let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
     assert_eq!(closed["ts_opened"], reopened["ts_opened"]);
+    // Neither the duplicate nor a refused reuse was forwarded to the engine.
+    assert_eq!(lines_in(&server.command_log()), 4);
 }
 
 #[test]
