@@ -15,7 +15,7 @@ use std::{
 use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    ConversionRoute, ConversionStage, EngineMessage, OrderEventKind, OrderStatus,
+    ConversionRoute, ConversionStage, Custody, EngineMessage, OrderEventKind, OrderStatus,
     PositionEventKind, PositionSide, config::EngineConfig, encode_engine,
 };
 
@@ -549,6 +549,7 @@ fn unanswered_order_becomes_unknown_after_the_deadline_and_a_late_event_resolves
         trigger_price: None,
         ts_event: 1_765_000_000_000_000_000,
         ts_init: 1_765_000_000_000_000_000,
+        custody: Custody::Venue,
     });
     let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "accepted");
     assert_eq!(order["late"], true);
@@ -2332,6 +2333,7 @@ fn stub_event(
         quantity: None,
         price: None,
         trigger_price: None,
+        custody: Custody::Venue,
         ts_event: 1_765_000_000_000_000_000,
         ts_init: 1_765_000_000_000_000_000,
     }
@@ -3416,4 +3418,154 @@ fn settings_with_unknown_keys_values_or_accounts_stop_serve_before_an_engine_is_
             "no engine config was written"
         );
     }
+}
+
+// ---- local custody through the Gateway (phase 1, T5: S6) ----
+
+/// An engine event with the custody it reports.
+fn stub_custody_event(
+    kind: OrderEventKind,
+    status: OrderStatus,
+    order: &str,
+    custody: Custody,
+) -> EngineMessage {
+    let mut msg = stub_event(kind, status, order, None);
+    if let EngineMessage::OrderEvent { custody: c, .. } = &mut msg {
+        *c = custody;
+    }
+    msg
+}
+
+fn local_fields(extra: Value) -> Value {
+    let mut fields =
+        json!({"order_type":"stop","quantity":"2","trigger_price":"100.75","custody":"local"});
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    fields
+}
+
+#[test]
+fn a_local_submit_is_validated_forwarded_with_custody_and_recorded_as_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    // The three refusals are 400 `invalid` and nothing reaches the engine.
+    let refusals = [
+        (
+            json!({"order_type":"market","quantity":"1","custody":"local"}),
+            "a market order cannot be held locally",
+        ),
+        (
+            local_fields(json!({"stop_in_market":"market"})),
+            "stop_in_market does not apply to local custody",
+        ),
+        (
+            local_fields(json!({"custody":"emulated"})),
+            "custody must be",
+        ),
+    ];
+    for (n, (fields, text)) in refusals.into_iter().enumerate() {
+        let (status, body) = server.submit_with(alice, "SIM-001", &uuid(10 + n as u32), fields);
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid")),
+            "{body}"
+        );
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(text),
+            "{body}"
+        );
+    }
+    let (_, list) = server.get(&orders_path("SIM-001"), Some(alice));
+    assert_eq!(list["orders"], json!([]), "no refusal created an order");
+    assert!(stub.commands.try_recv().is_err(), "nothing was forwarded");
+
+    // A local stop: forwarded with `custody`, recorded as local with no `stop_in_market`.
+    let (status, body) = server.submit_with(alice, "SIM-001", ID_A, local_fields(json!({})));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["custody"], "local");
+    assert_eq!(body["order"]["stop_in_market"], Value::Null);
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "submit_order");
+    assert_eq!(sent["custody"], "local");
+    // `emulated` ends the wait for an answer: no `deadline_expired` follows, however long it is held.
+    stub.send(&stub_custody_event(
+        OrderEventKind::Emulated,
+        OrderStatus::Emulated,
+        ID_A,
+        Custody::Local,
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "emulated");
+    assert_eq!(order["custody"], "local");
+    std::thread::sleep(Duration::from_millis(3500));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "emulated");
+    assert_eq!(order["unknown_reason"], Value::Null, "{order}");
+
+    // A modify of the held order ignores `stop_in_market`: not even validated, and sent as "reject".
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"modify","command_id":uuid(1),"trigger_price":"101.25","stop_in_market":"market"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["requested"]["stop_in_market"], "reject");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "modify_order");
+    assert_eq!(sent["stop_in_market"], "reject");
+
+    // The engine released it: the record follows its custody and state.
+    stub.send(&stub_custody_event(
+        OrderEventKind::Released,
+        OrderStatus::Released,
+        ID_A,
+        Custody::Venue,
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "released");
+    assert_eq!(order["custody"], "venue");
+    assert_eq!(order["stop_in_market"], Value::Null);
+    // A cancel is accepted for an emulated or released order.
+    let (status, _) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"cancel","command_id":uuid(2)}),
+    );
+    assert_eq!(status, 202);
+}
+
+#[test]
+fn a_venue_submit_and_its_modify_keep_their_stop_in_market_and_carry_no_custody_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    let (status, body) = server.submit_with(
+        alice,
+        "SIM-001",
+        ID_A,
+        json!({"order_type":"stop","quantity":"2","trigger_price":"100.75"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["custody"], "venue");
+    assert_eq!(body["order"]["stop_in_market"], "reject");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(sent.get("custody").is_none(), "{sent}");
+    assert_eq!(sent["stop_in_market"], "reject");
+    stub.send(&stub_event(
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        ID_A,
+        None,
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "accepted");
+    assert_eq!(order["custody"], "venue");
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        alice,
+        &json!({"op":"modify","command_id":uuid(1),"trigger_price":"101.25","stop_in_market":"market"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["command"]["requested"]["stop_in_market"], "market");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["stop_in_market"], "market");
 }

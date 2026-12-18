@@ -11,7 +11,8 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, GatewayMessage, OrderEventKind, StopInMarket, decode_engine, encode_gateway,
+    Custody, EngineMessage, GatewayMessage, OrderEventKind, StopInMarket, decode_engine,
+    encode_gateway,
 };
 
 const ACCOUNTS: &str = r#""accounts":[{"id":"SIM-001","currency":"USD","starting_balance":"1000000"}],
@@ -198,6 +199,7 @@ fn submit(command_id: &str) -> GatewayMessage {
         price: Some("50.00".into()),
         trigger_price: None,
         stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
     }
 }
 

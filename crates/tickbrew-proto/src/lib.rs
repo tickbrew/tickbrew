@@ -48,6 +48,10 @@ pub enum OrderEventKind {
     CancelRejected,
     Canceled,
     Expired,
+    /// The `OrderEmulator` took the order (local custody).
+    Emulated,
+    /// The `OrderEmulator` released the order to the venue.
+    Released,
 }
 
 /// The NautilusTrader position events the engine translates.
@@ -83,6 +87,40 @@ pub enum OrderStatus {
     Filled,
     Canceled,
     Expired,
+    Emulated,
+    Released,
+}
+
+/// Who holds an order until its price or trigger is reached (`docs/gateway-api-v1.md` § Local custody).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Custody {
+    /// The venue holds the order (the default).
+    #[default]
+    Venue,
+    /// The engine's `OrderEmulator` holds the order and releases it when the bid/ask reaches its price.
+    Local,
+}
+
+impl Custody {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "venue" => Some(Self::Venue),
+            "local" => Some(Self::Local),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Venue => "venue",
+            Self::Local => "local",
+        }
+    }
+
+    pub fn is_venue(&self) -> bool {
+        *self == Self::Venue
+    }
 }
 
 /// What the engine does with a stop or stop-limit whose trigger NautilusTrader refuses because it is in the market
@@ -335,6 +373,9 @@ pub enum EngineMessage {
         trigger_price: Option<String>,
         #[serde(default)]
         reason: Option<String>,
+        /// `local` from `emulated` until `released`, `venue` otherwise (also for a line without the field).
+        #[serde(default)]
+        custody: Custody,
         ts_event: u64,
         ts_init: u64,
     },
@@ -404,8 +445,11 @@ pub enum GatewayMessage {
         /// Present exactly for `stop` and `stop_limit`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger_price: Option<String>,
-        /// Required; only acts on `stop` and `stop_limit` orders.
+        /// Required; only acts on `stop` and `stop_limit` orders in venue custody.
         stop_in_market: StopInMarket,
+        /// Optional; absent means `venue`. `local` hands the order to the engine's `OrderEmulator`.
+        #[serde(default, skip_serializing_if = "Custody::is_venue")]
+        custody: Custody,
     },
     CancelOrder {
         command_id: String,
@@ -606,6 +650,15 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         bad_stop_in_market = Some(s.clone());
         obj.insert("stop_in_market".into(), Value::String("reject".into()));
     }
+    // `custody` follows the same rule: an unknown string is `invalid_value`, a non-string is `malformed`.
+    let mut bad_custody = None;
+    if ty == "submit_order"
+        && let Some(Value::String(s)) = obj.get("custody")
+        && Custody::parse(s).is_none()
+    {
+        bad_custody = Some(s.clone());
+        obj.insert("custody".into(), Value::String("venue".into()));
+    }
     let msg: GatewayMessage =
         serde_json::from_value(Value::Object(obj)).map_err(|e| DecodeError {
             command_id: command_id.clone(),
@@ -622,6 +675,10 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         Some(s) => Err(format!(
             "stop_in_market must be \"reject\" or \"market\", got {s:?}"
         )),
+        None => Ok(()),
+    })
+    .and_then(|()| match bad_custody {
+        Some(s) => Err(format!("custody must be \"venue\" or \"local\", got {s:?}")),
         None => Ok(()),
     });
     valid.map_err(|message| DecodeError {
@@ -647,6 +704,7 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
         quantity,
         price,
         trigger_price,
+        custody,
         ..
     } = msg
     else {
@@ -669,6 +727,9 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
         ));
     }
     order_type.check_fields(price.as_deref(), trigger_price.as_deref())?;
+    if *custody == Custody::Local && order_type == OrderType::Market {
+        return Err("a market order cannot be held locally".into());
+    }
     for (name, value) in [("price", price), ("trigger_price", trigger_price)] {
         if let Some(value) = value
             && !is_positive_decimal(value)
@@ -768,6 +829,7 @@ mod tests {
             price: Some("99.75".into()),
             trigger_price: None,
             stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
         }
     }
 
@@ -808,6 +870,7 @@ mod tests {
             price: price.map(Into::into),
             trigger_price: trigger.map(Into::into),
             stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
         };
         encode_gateway(&msg).unwrap()
     }
@@ -1065,6 +1128,7 @@ mod tests {
                 reason: None,
                 ts_event: 1_765_000_000_250_000_000,
                 ts_init: 1_765_000_000_250_000_000,
+                custody: Custody::Venue,
             },
             EngineMessage::OrderEvent {
                 event: OrderEventKind::Denied,
@@ -1088,6 +1152,7 @@ mod tests {
                 reason: Some("some reason".into()),
                 ts_event: 1,
                 ts_init: 2,
+                custody: Custody::Venue,
             },
             EngineMessage::Error {
                 command_id: Some(ID.into()),
@@ -1147,6 +1212,7 @@ mod tests {
             reason: None,
             ts_event: 5,
             ts_init: 6,
+            custody: Custody::Venue,
         };
         let v: Value = serde_json::from_str(&encode_engine(&msg).unwrap()).unwrap();
         assert_eq!(v["v"], 1);
@@ -1258,6 +1324,7 @@ mod tests {
             price: Some("1".into()),
             trigger_price: None,
             stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
         };
         assert!(encode_gateway(&big).is_err());
         let long = format!(
@@ -1672,5 +1739,143 @@ mod tests {
             decode_gateway(&bad_submit).unwrap_err().code,
             ErrorCode::InvalidValue
         );
+    }
+
+    // ---- local custody (phase 1, T5) ----
+
+    fn local_submit(order_type: &str, price: Option<&str>, trigger: Option<&str>) -> String {
+        let line = typed(order_type, price, trigger);
+        line.replace(
+            "\"stop_in_market\":\"reject\"",
+            "\"stop_in_market\":\"reject\",\"custody\":\"local\"",
+        )
+    }
+
+    #[test]
+    fn a_submit_without_custody_is_venue_custody_and_encodes_without_the_field() {
+        let line = encode_gateway(&submit()).unwrap();
+        assert!(!line.contains("custody"), "{line}");
+        let GatewayMessage::SubmitOrder { custody, .. } = decode_gateway(&line).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(custody, Custody::Venue);
+        let explicit = line.replace("}", ",\"custody\":\"venue\"}");
+        let GatewayMessage::SubmitOrder { custody, .. } = decode_gateway(&explicit).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(custody, Custody::Venue);
+    }
+
+    #[test]
+    fn a_local_submit_round_trips_and_carries_custody_on_the_wire() {
+        let GatewayMessage::SubmitOrder {
+            command_id,
+            account,
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+            stop_in_market,
+            ..
+        } = submit()
+        else {
+            unreachable!()
+        };
+        let msg = GatewayMessage::SubmitOrder {
+            command_id,
+            account,
+            symbol,
+            side,
+            order_type,
+            quantity,
+            price,
+            trigger_price,
+            stop_in_market,
+            custody: Custody::Local,
+        };
+        let line = encode_gateway(&msg).unwrap();
+        assert!(line.contains("\"custody\":\"local\""), "{line}");
+        assert_eq!(decode_gateway(&line).unwrap(), msg);
+        for (ty, price, trigger) in [
+            ("limit", Some("99.75"), None),
+            ("stop", None, Some("100.75")),
+            ("stop_limit", Some("101.00"), Some("100.75")),
+        ] {
+            assert!(
+                decode_gateway(&local_submit(ty, price, trigger)).is_ok(),
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_market_order_and_an_unknown_custody_are_invalid_value() {
+        let err = decode_gateway(&local_submit("market", None, None)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValue);
+        assert_eq!(err.command_id.as_deref(), Some(ID));
+        for bad in ["\"Local\"", "\"emulated\"", "\"\""] {
+            let line = local_submit("limit", Some("99.75"), None).replace("\"local\"", bad);
+            let err = decode_gateway(&line).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidValue, "{line}");
+            assert_eq!(err.command_id.as_deref(), Some(ID));
+        }
+        for bad in ["null", "true", "7"] {
+            let line = local_submit("limit", Some("99.75"), None).replace("\"local\"", bad);
+            assert_eq!(
+                decode_gateway(&line).unwrap_err().code,
+                ErrorCode::Malformed,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn emulated_and_released_are_wire_names_of_events_and_statuses() {
+        for (kind, status, name) in [
+            (OrderEventKind::Emulated, OrderStatus::Emulated, "emulated"),
+            (OrderEventKind::Released, OrderStatus::Released, "released"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+            assert_eq!(serde_json::to_value(status).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn every_order_event_carries_custody_and_an_older_line_without_it_is_venue() {
+        let msg = EngineMessage::OrderEvent {
+            event: OrderEventKind::Emulated,
+            status: OrderStatus::Emulated,
+            command_id: ID.into(),
+            cause_command_id: None,
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            client_order_id: "O-1".into(),
+            venue_order_id: None,
+            last_px: None,
+            last_qty: None,
+            trade_id: None,
+            position_id: None,
+            filled_qty: None,
+            leaves_qty: None,
+            avg_px: None,
+            quantity: None,
+            price: None,
+            trigger_price: None,
+            reason: None,
+            custody: Custody::Local,
+            ts_event: 5,
+            ts_init: 6,
+        };
+        let line = encode_engine(&msg).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["custody"], "local");
+        assert_eq!(decode_engine(&line).unwrap(), msg);
+        let venue = line.replace("\"custody\":\"local\",", "");
+        let EngineMessage::OrderEvent { custody, .. } = decode_engine(&venue).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(custody, Custody::Venue);
     }
 }

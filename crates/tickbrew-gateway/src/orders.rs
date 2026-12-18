@@ -7,7 +7,8 @@ use std::{collections::HashMap, sync::Mutex};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    ConversionRoute, ConversionStage, EngineMessage, OrderEventKind, OrderStatus, StopInMarket,
+    ConversionRoute, ConversionStage, Custody, EngineMessage, OrderEventKind, OrderStatus,
+    StopInMarket,
 };
 
 use crate::module::Hub;
@@ -20,6 +21,10 @@ pub enum State {
     Submitted,
     Accepted,
     Triggered,
+    /// Held by the engine's `OrderEmulator` (local custody).
+    Emulated,
+    /// Released by the emulator to the venue.
+    Released,
     PendingUpdate,
     PendingCancel,
     PartiallyFilled,
@@ -54,6 +59,8 @@ impl From<OrderStatus> for State {
             OrderStatus::Submitted => Self::Submitted,
             OrderStatus::Accepted => Self::Accepted,
             OrderStatus::Triggered => Self::Triggered,
+            OrderStatus::Emulated => Self::Emulated,
+            OrderStatus::Released => Self::Released,
             OrderStatus::PendingUpdate => Self::PendingUpdate,
             OrderStatus::PendingCancel => Self::PendingCancel,
             OrderStatus::PartiallyFilled => Self::PartiallyFilled,
@@ -190,14 +197,18 @@ pub struct Order {
     pub reason: Option<String>,
     pub unknown_reason: Option<UnknownReason>,
     pub late: bool,
-    /// The choice resolved for the submit (for a market order a conversion created, the choice that made it).
-    pub stop_in_market: StopInMarket,
+    /// The choice resolved for the submit (for a market order a conversion created, the choice that made it);
+    /// `null` for an order submitted with local custody, to which it does not apply.
+    pub stop_in_market: Option<StopInMarket>,
     /// `true` only for a market order created by a `together` conversion.
     pub reduce_only: bool,
     /// The `command_id` of the stop this market order replaced.
     pub converted_from: Option<String>,
     /// The `command_id` of the market order this stop became.
     pub converted_to: Option<String>,
+    /// `local` while the engine holds the order, `venue` otherwise: the submit's value at first, then the
+    /// `custody` of the engine's last `order_event` (kept when the order becomes `unknown`).
+    pub custody: Custody,
     /// Every cancel and modify of the order, in the order they were sent.
     pub commands: Vec<Command>,
     pub history: Vec<HistoryEntry>,
@@ -216,7 +227,9 @@ pub struct NewOrder {
     pub quantity: String,
     pub price: Option<String>,
     pub trigger_price: Option<String>,
-    pub stop_in_market: StopInMarket,
+    /// `None` for a local order: the choice does not apply to it.
+    pub stop_in_market: Option<StopInMarket>,
+    pub custody: Custody,
 }
 
 pub fn now_ns() -> u64 {
@@ -422,10 +435,11 @@ impl Inner {
             reason: None,
             unknown_reason: None,
             late: false,
-            stop_in_market: StopInMarket::Market,
+            stop_in_market: Some(StopInMarket::Market),
             reduce_only,
             converted_from: Some(from.command_id.clone()),
             converted_to: None,
+            custody: Custody::Venue,
             commands: Vec::new(),
             history: vec![HistoryEntry {
                 state: State::Received,
@@ -515,6 +529,7 @@ impl OrderBook {
             reduce_only: false,
             converted_from: None,
             converted_to: None,
+            custody: new.custody,
             commands: Vec::new(),
             history: vec![HistoryEntry {
                 state: State::Forwarded,
@@ -759,6 +774,7 @@ impl OrderBook {
                 price,
                 trigger_price,
                 reason,
+                custody,
                 ts_event,
                 ..
             } => {
@@ -771,6 +787,7 @@ impl OrderBook {
                 }
                 let order = &mut inner.orders[idx];
                 order.client_order_id = Some(client_order_id.clone());
+                order.custody = *custody;
                 if venue_order_id.is_some() {
                     order.venue_order_id = venue_order_id.clone();
                 }
@@ -969,7 +986,8 @@ mod tests {
             quantity: "1".into(),
             price: Some("99.75".into()),
             trigger_price: None,
-            stop_in_market: StopInMarket::Reject,
+            stop_in_market: Some(StopInMarket::Reject),
+            custody: Custody::Venue,
         }
     }
 
@@ -994,6 +1012,7 @@ mod tests {
             quantity: None,
             price: None,
             trigger_price: None,
+            custody: Custody::Venue,
             ts_event: 5,
             ts_init: 5,
         }
@@ -1039,6 +1058,7 @@ mod tests {
             trigger_price: None,
             ts_event: 9,
             ts_init: 9,
+            custody: Custody::Venue,
         }
     }
 
@@ -1357,6 +1377,7 @@ mod tests {
                 trigger_price: None,
                 ts_event: ts,
                 ts_init: ts,
+                custody: Custody::Venue,
             }
         };
         book.apply_engine(&fill(
@@ -1459,7 +1480,7 @@ mod tests {
         new.order_type = "stop".into();
         new.price = None;
         new.trigger_price = Some("100.25".into());
-        new.stop_in_market = StopInMarket::Market;
+        new.stop_in_market = Some(StopInMarket::Market);
         assert!(matches!(book.submit(new), Submitted::New(_)));
         book.apply_engine(&event(
             OrderEventKind::Rejected,
@@ -1482,7 +1503,7 @@ mod tests {
             "the stop keeps NautilusTrader's answer"
         );
         assert_eq!(stop.converted_to.as_deref(), Some("aa.m"));
-        assert_eq!(stop.stop_in_market, StopInMarket::Market);
+        assert_eq!(stop.stop_in_market, Some(StopInMarket::Market));
         let market = order_of(&book, "aa.m");
         assert_eq!(
             (
@@ -1700,7 +1721,7 @@ mod tests {
         new.order_type = "stop".into();
         new.price = None;
         new.trigger_price = Some("100.25".into());
-        new.stop_in_market = StopInMarket::Market;
+        new.stop_in_market = Some(StopInMarket::Market);
         assert!(matches!(book.submit(new), Submitted::New(_)));
         book.apply_engine(&event(
             OrderEventKind::Rejected,
@@ -1747,5 +1768,134 @@ mod tests {
         // A known stop whose cause is no command of the book still gets its market order.
         book.apply_engine(&lines("other", "aa"));
         assert_eq!(book.orders_of("SIM-001").len(), 2);
+    }
+
+    fn local_event(kind: OrderEventKind, status: OrderStatus, custody: Custody) -> EngineMessage {
+        let mut msg = event(kind, status, "aa");
+        if let EngineMessage::OrderEvent { custody: c, .. } = &mut msg {
+            *c = custody;
+        }
+        msg
+    }
+
+    fn local_new_order() -> NewOrder {
+        NewOrder {
+            order_type: "stop".into(),
+            price: None,
+            trigger_price: Some("100.75".into()),
+            stop_in_market: None,
+            custody: Custody::Local,
+            ..new_order("aa")
+        }
+    }
+
+    #[test]
+    fn a_local_order_starts_local_and_follows_the_custody_of_the_engines_last_event() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let Submitted::New(order) = book.submit(local_new_order()) else {
+            panic!("not recorded")
+        };
+        let json = serde_json::to_value(&*order).unwrap();
+        assert_eq!(json["custody"], "local");
+        assert_eq!(json["stop_in_market"], Value::Null);
+        assert_eq!(json["state"], "forwarded");
+        for (kind, status, custody, state, wire) in [
+            (
+                OrderEventKind::Emulated,
+                OrderStatus::Emulated,
+                Custody::Local,
+                State::Emulated,
+                "local",
+            ),
+            (
+                OrderEventKind::Released,
+                OrderStatus::Released,
+                Custody::Venue,
+                State::Released,
+                "venue",
+            ),
+            (
+                OrderEventKind::Submitted,
+                OrderStatus::Submitted,
+                Custody::Venue,
+                State::Submitted,
+                "venue",
+            ),
+        ] {
+            book.apply_engine(&local_event(kind, status, custody));
+            let order = book.orders_of("SIM-001").remove(0);
+            assert_eq!(order.state, state);
+            assert_eq!(serde_json::to_value(&order).unwrap()["custody"], wire);
+            assert_eq!(
+                serde_json::to_value(order.state).unwrap(),
+                serde_json::to_value(status).unwrap(),
+                "the state name is the engine's status name"
+            );
+        }
+    }
+
+    #[test]
+    fn a_venue_order_has_custody_venue_and_a_stop_in_market_choice() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let Submitted::New(order) = book.submit(new_order("aa")) else {
+            panic!("not recorded")
+        };
+        let json = serde_json::to_value(&*order).unwrap();
+        assert_eq!(
+            (json["custody"].as_str(), json["stop_in_market"].as_str()),
+            (Some("venue"), Some("reject"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_local_order_keeps_its_last_custody_and_a_late_event_resolves_it() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(matches!(book.submit(local_new_order()), Submitted::New(_)));
+        book.apply_engine(&local_event(
+            OrderEventKind::Emulated,
+            OrderStatus::Emulated,
+            Custody::Local,
+        ));
+        book.link_lost();
+        let order = book.orders_of("SIM-001").remove(0);
+        assert_eq!(
+            (order.state, order.custody),
+            (State::Unknown, Custody::Local)
+        );
+        book.apply_engine(&local_event(
+            OrderEventKind::Released,
+            OrderStatus::Released,
+            Custody::Venue,
+        ));
+        let order = book.orders_of("SIM-001").remove(0);
+        assert_eq!(
+            (order.state, order.custody, order.late),
+            (State::Released, Custody::Venue, true)
+        );
+    }
+
+    #[test]
+    fn an_emulated_order_satisfies_the_deadline_and_is_not_terminal() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(matches!(book.submit(local_new_order()), Submitted::New(_)));
+        book.apply_engine(&local_event(
+            OrderEventKind::Emulated,
+            OrderStatus::Emulated,
+            Custody::Local,
+        ));
+        book.deadline_expired("aa");
+        let order = book.orders_of("SIM-001").remove(0);
+        assert_eq!(order.state, State::Emulated);
+        assert!(!order.state.is_terminal());
+        assert_eq!(order.unknown_reason, None);
+        // A cancel of an emulated order is accepted for forwarding.
+        assert!(matches!(
+            book.dispatch("SIM-001", "AA", CommandOp::Cancel, "c1", None),
+            Dispatched::New(..)
+        ));
     }
 }
