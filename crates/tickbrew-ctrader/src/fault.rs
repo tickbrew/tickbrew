@@ -211,6 +211,15 @@ impl Faults {
         self.cfg.armed && self.lock().cut.contains(&symbol)
     }
 
+    pub(crate) fn uncut(&self, ids: &[i64]) {
+        if self.cfg.armed {
+            let mut inner = self.lock();
+            for id in ids {
+                inner.cut.remove(id);
+            }
+        }
+    }
+
     pub(crate) fn is_armed(&self) -> bool {
         self.cfg.armed
     }
@@ -324,8 +333,14 @@ impl Listener {
         }
         loop {
             tokio::select! {
-                _ = self.usr1.recv() => self.faults.toggle_data(),
-                _ = self.usr2.recv() => self.faults.cut_link(),
+                event = self.usr1.recv() => match event {
+                    Some(()) => self.faults.toggle_data(),
+                    None => return,
+                },
+                event = self.usr2.recv() => match event {
+                    Some(()) => self.faults.cut_link(),
+                    None => return,
+                },
                 changed = state.changed() => {
                     if changed.is_err() || *state.borrow() == crate::session::ConnState::Closed {
                         return;

@@ -128,6 +128,43 @@ async fn data_cut_drops_late_spots_and_survives_reconnection() {
 }
 
 #[tokio::test]
+async fn resubscribing_during_a_cut_does_not_resend_the_symbol_on_restore() {
+    let server = spawn(Script::default()).await;
+    let session = connect(&server).await;
+    let mut feed = session.subscribe_spot_feed();
+    session.subscribe_spots(vec![1, 2]).await.unwrap();
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 1);
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 2);
+
+    session.fault_switches().toggle_data();
+    until(|| server.count(P::ProtoOaUnsubscribeSpotsReq as u32) == 1).await;
+    assert_cut(&server, &mut feed).await;
+
+    session.subscribe_spots(vec![1]).await.unwrap();
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 1);
+    push_spot(&server, 2);
+    push_spot(&server, 1);
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 1);
+
+    session.fault_switches().toggle_data();
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 2);
+    let subs: Vec<ProtoOaSubscribeSpotsReq> = server.requests_on(0, P::ProtoOaSubscribeSpotsReq);
+    assert_eq!(subs.len(), 3);
+    assert_eq!(subs[0].symbol_id, [1, 2]);
+    assert_eq!(subs[1].symbol_id, [1]);
+    assert_eq!(subs[2].symbol_id, [2]);
+    assert_eq!(subs[2].ctid_trader_account_id, 1);
+    assert_eq!(subs[2].subscribe_to_spot_timestamp, Some(true));
+    push_spot(&server, 1);
+    push_spot(&server, 2);
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 1);
+    assert_eq!(next_spot(&mut feed).await.symbol_id, 2);
+    assert_eq!(session.state(), ConnState::Connected);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.count(P::ProtoOaNewOrderReq as u32), 0);
+}
+
+#[tokio::test]
 async fn link_cut_closes_socket_delays_reconnection_and_loses_pending_answer() {
     let server = spawn(Script::default()).await;
     let session = connect(&server).await;

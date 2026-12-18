@@ -234,6 +234,25 @@ struct Shared {
 }
 
 impl Shared {
+    fn apply(&self, spots: &mut Spots, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Subscribe { ids, .. } => {
+                #[cfg(feature = "fault-switches")]
+                self.fault.uncut(&ids);
+                spots.extend(ids);
+            }
+            Effect::Unsubscribe(ids) => {
+                for id in ids {
+                    spots.remove(&id);
+                }
+            }
+            // Already applied when the command was handled; applying it again at the answer could
+            // remove a symbol subscribed again in between.
+            Effect::Release(_) => {}
+        }
+    }
+
     async fn fault_notification(&self) {
         #[cfg(feature = "fault-switches")]
         self.fault.notified().await;
@@ -712,21 +731,6 @@ fn fail_pending(pending: &mut HashMap<String, Pending>) {
     }
 }
 
-fn apply(spots: &mut Spots, effect: Effect) {
-    match effect {
-        Effect::None => {}
-        Effect::Subscribe { ids, .. } => spots.extend(ids),
-        Effect::Unsubscribe(ids) => {
-            for id in ids {
-                spots.remove(&id);
-            }
-        }
-        // Already applied when the command was handled; applying it again at the answer could
-        // remove a symbol subscribed again in between.
-        Effect::Release(_) => {}
-    }
-}
-
 /// Serves one connection until it is lost or every handle is dropped.
 async fn serve(
     ws: &mut Socket,
@@ -821,7 +825,7 @@ async fn serve(
                             let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
                                 && matches!(&p.effect, Effect::Subscribe { single: true, .. });
                             if result.is_ok() || already {
-                                apply(spots, p.effect);
+                                shared.apply(spots, p.effect);
                             }
                             let _ = p.reply.send(result);
                         }
@@ -1121,13 +1125,9 @@ impl Session {
             faults,
             cfg.ctid_trader_account_id,
         ));
-        let listener = if signals {
-            Some(crate::fault::listen(fault.clone())?)
-        } else {
-            None
-        };
         let session = Self::connect_inner(cfg, creds, fault).await?;
-        if let Some(l) = listener {
+        if signals {
+            let l = crate::fault::listen(session.shared.fault.clone())?;
             tokio::spawn(l.run(session.shared.state.subscribe()));
         }
         Ok(session)
@@ -1457,5 +1457,121 @@ impl Session {
         };
         self.call(P::ProtoOaDealListReq, &req, P::ProtoOaDealListRes)
             .await
+    }
+}
+
+#[cfg(all(test, feature = "fault-switches"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resubscribing_during_a_cut_restores_spots_without_resending() {
+        let (cfg, _) = crate::fault::FaultConfig::parse(Some("1"), None);
+        let (feed_tx, mut feed) = mpsc::unbounded_channel();
+        let shared = Shared {
+            state: watch::channel(ConnState::Connected).0,
+            events: broadcast::channel(1).0,
+            feeds: Mutex::new(vec![feed_tx]),
+            entry: Mutex::new(None),
+            fault: Arc::new(crate::fault::Faults::new(cfg, 1)),
+        };
+        let mut spots = Spots::from([1, 2]);
+        assert!(matches!(
+            shared.fault.toggle_data_now(&spots),
+            Some(crate::fault::Wire::Unsubscribe(ids)) if ids == [1, 2]
+        ));
+        shared.apply(
+            &mut spots,
+            Effect::Subscribe {
+                ids: vec![1],
+                single: true,
+            },
+        );
+        for symbol_id in [1, 2] {
+            dispatch(
+                &shared,
+                wrap(
+                    P::ProtoOaSpotEvent as u32,
+                    &ProtoOaSpotEvent {
+                        ctid_trader_account_id: 1,
+                        symbol_id,
+                        bid: Some(110_001),
+                        ask: Some(110_021),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            );
+        }
+        let mut delivered = Vec::new();
+        while let Ok(SpotFeed::Spot(spot)) = feed.try_recv() {
+            delivered.push(spot.symbol_id);
+        }
+        let reconnect = shared.fault.filter(&spots);
+        let wire = shared.fault.toggle_data_now(&spots).unwrap();
+        let msg = shared.fault.request(wire);
+        let restored: ProtoOaSubscribeSpotsReq = decode(&msg, P::ProtoOaSubscribeSpotsReq).unwrap();
+        assert_eq!(
+            (delivered, reconnect, restored.symbol_id),
+            (vec![1], Spots::from([1]), vec![2])
+        );
+        assert_eq!(shared.fault.filter(&spots), spots);
+    }
+
+    #[tokio::test]
+    async fn failed_connect_preserves_default_signal_dispositions() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        use tokio::signal::unix::SignalKind;
+
+        const CHILD: &str = "TICKBREW_TEST_REFUSED_CONNECT_SIGNAL";
+        if let Ok(signal) = std::env::var(CHILD) {
+            let creds = toml::from_str(
+                r#"
+environment = "demo"
+client_id = "test"
+client_secret = "test"
+access_token = "test"
+refresh_token = "test"
+"#,
+            )
+            .unwrap();
+            let result = Session::connect(SessionConfig::new("invalid", 1), creds).await;
+            assert!(matches!(result, Err(SessionError::BadUrl(_))));
+            assert!(
+                Command::new("kill")
+                    .arg(signal)
+                    .arg(std::process::id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+
+        for (signal, kind) in [
+            ("-USR1", SignalKind::user_defined1()),
+            ("-USR2", SignalKind::user_defined2()),
+        ] {
+            let output = Command::new("sh")
+                .args(["-c", "trap - USR1 USR2; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::failed_connect_preserves_default_signal_dispositions",
+                    "--nocapture",
+                ])
+                .env(CHILD, signal)
+                .env(crate::fault::ENV_ARM, "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.signal(),
+                Some(kind.as_raw_value()),
+                "{signal}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
