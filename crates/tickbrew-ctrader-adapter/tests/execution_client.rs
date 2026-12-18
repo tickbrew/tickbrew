@@ -365,7 +365,8 @@ fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
 }
 
-/// The trading requests the client never writes (the order path writes new, amend and cancel order only).
+/// The trading requests that a denied or refused order never puts on the wire (the order path writes new, amend and
+/// cancel order, and the close of a position, only for an order it accepts).
 const TRADING_TYPES: [P; 2] = [P::ProtoOaAmendPositionSltpReq, P::ProtoOaClosePositionReq];
 
 fn assert_no_trading_on_the_wire(server: &Server) {
@@ -1664,6 +1665,315 @@ async fn a_reduce_only_market_order_with_a_position_closes_it_and_its_events_are
         panic!("a later closing order was matched to a finished close")
     };
     assert_eq!(close_requests(&fx).len(), 1);
+}
+
+/// A close command of a reduce-only market order with the given client order id.
+fn close_cmd_as(client_order_id: &str, position: &str) -> SubmitOrder {
+    let mut cmd = close_cmd(&reducing_market(OrderSide::Sell, true), position);
+    cmd.client_order_id = ClientOrderId::from(client_order_id);
+    cmd.order_init.client_order_id = ClientOrderId::from(client_order_id);
+    cmd
+}
+
+/// The fill of a closing order of `position_id`, with its deal.
+fn closing_fill(order_id: i64, position_id: i64, deal_id: i64) -> ProtoMessage {
+    let mut filled = closing_order(order_id, position_id);
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    let mut closing_deal = deal(deal_id, ProtoOaDealStatus::Filled);
+    closing_deal.order_id = order_id;
+    closing_deal.position_id = position_id;
+    closing_deal.trade_side = ProtoOaTradeSide::Sell as i32;
+    execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        None,
+        Some(closing_deal),
+    )
+}
+
+/// A server-side stop loss or take profit order of `position_id`: a closing order with no client order id.
+fn sltp_closing_order(id: i64, position_id: i64) -> ProtoOaOrder {
+    ProtoOaOrder {
+        order_type: ProtoOaOrderType::StopLossTakeProfit as i32,
+        ..closing_order(id, position_id)
+    }
+}
+
+/// Submits a close of position 701 whose request is never answered, so the pending close stays unbound.
+async fn pending_close(fx: &mut Fx) -> ClientOrderId {
+    fx.server
+        .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
+    let order = reducing_market(OrderSide::Sell, true);
+    let coid = order.client_order_id();
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    let OrderEventAny::Submitted(s) = order_event(fx).await else {
+        panic!("expected OrderSubmitted")
+    };
+    assert_eq!(s.client_order_id, coid);
+    coid
+}
+
+/// Pushes the closing order `venue_id` of position 701 as accepted and expects it under `coid`.
+async fn assert_close_accepted_as(fx: &mut Fx, coid: ClientOrderId, venue_id: i64) {
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(closing_order(venue_id, 701)),
+        None,
+        None,
+    ));
+    let OrderEventAny::Accepted(a) = order_event(fx).await else {
+        panic!("expected OrderAccepted")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::new(venue_id.to_string()));
+}
+
+// S13: an order that carries a client order id is never the pending close (cTrader's closing order has none): it is
+// reported as before, and the pending close is still unbound afterwards. An empty client order id counts as absent.
+#[tokio::test]
+async fn a_closing_order_event_with_a_client_order_id_is_not_matched_to_the_pending_close() {
+    let mut fx = connected().await;
+    let coid = pending_close(&mut fx).await;
+
+    let mut external = closing_order(502, 701);
+    external.client_order_id = Some("EXT-999".into());
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(external),
+        None,
+        None,
+    ));
+    let ExecutionEvent::Report(_) = next(&mut fx).await else {
+        panic!("a closing order with its own client order id was matched to the pending close")
+    };
+    no_event(&mut fx).await;
+
+    // The close is still pending: its own closing order (an empty client order id is none) binds to it.
+    let mut own = closing_order(501, 701);
+    own.client_order_id = Some(String::new());
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(own),
+        None,
+        None,
+    ));
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::from("501"));
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1);
+}
+
+// S13: the pending close matches at most once. After its closing order (501) is bound, another closing order of the
+// same position (an external close, or a server-side stop loss) arriving before 501 is filled is not the close's:
+// the close still fills under its client order id.
+#[tokio::test]
+async fn a_second_closing_order_of_the_position_does_not_touch_a_close_in_flight() {
+    let mut fx = connected().await;
+    let order = reducing_market(OrderSide::Sell, true);
+    let coid = order.client_order_id();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaClosePositionReq,
+        ProtoOaExecutionType::OrderAccepted,
+        closing_order(501, 701),
+    )]);
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::from("501"));
+
+    // Another market closing order of the position is accepted, then canceled: reports, never the close's events.
+    for kind in [
+        ProtoOaExecutionType::OrderAccepted,
+        ProtoOaExecutionType::OrderCancelled,
+    ] {
+        fx.server.push(execution_event(
+            kind,
+            Some(closing_order(502, 701)),
+            None,
+            None,
+        ));
+        let ExecutionEvent::Report(_) = next(&mut fx).await else {
+            panic!("a second closing order was matched to the close in flight ({kind:?})")
+        };
+    }
+    // A server-side stop loss order of the position is canceled: it maps to no order event of the close either.
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderCancelled,
+        Some(sltp_closing_order(600, 701)),
+        None,
+        None,
+    ));
+    no_event(&mut fx).await;
+
+    fx.server.push(closing_fill(501, 701, 8001));
+    let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
+        panic!("expected OrderFilled")
+    };
+    assert_eq!(f.client_order_id, coid);
+    assert_eq!(f.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(f.trade_id.to_string(), "8001");
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1);
+}
+
+// S13: a server-side stop loss or take profit order of the position that fills or is canceled while the close is
+// pending (before its own closing order is seen) is reported as before: its fill is a standalone fill report and
+// its cancel maps to nothing; neither is the close's, which is still pending afterwards.
+#[tokio::test]
+async fn an_sltp_closing_order_is_not_reported_under_a_pending_close() {
+    let mut fx = connected().await;
+    let coid = pending_close(&mut fx).await;
+
+    let mut sltp_deal = deal(9100, ProtoOaDealStatus::Filled);
+    sltp_deal.order_id = 600;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(sltp_closing_order(600, 701)),
+        None,
+        Some(sltp_deal),
+    ));
+    let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = next(&mut fx).await else {
+        panic!("the fill of a stop loss order was not reported as a standalone fill")
+    };
+    assert_eq!(fill.trade_id.to_string(), "9100");
+    assert_eq!(fill.venue_order_id, VenueOrderId::from("600"));
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 1);
+
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderCancelled,
+        Some(sltp_closing_order(601, 701)),
+        None,
+        None,
+    ));
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 2);
+
+    assert_close_accepted_as(&mut fx, coid, 501).await;
+    no_event(&mut fx).await;
+}
+
+// S13: a server stop-out closing order is not the pending close.
+#[tokio::test]
+async fn a_stop_out_closing_order_is_not_matched_to_the_pending_close() {
+    let mut fx = connected().await;
+    let coid = pending_close(&mut fx).await;
+
+    let mut stop_out = closing_order(503, 701);
+    stop_out.is_stop_out = Some(true);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(stop_out),
+        None,
+        None,
+    ));
+    let ExecutionEvent::Report(_) = next(&mut fx).await else {
+        panic!("a stop-out was matched to the pending close")
+    };
+    no_event(&mut fx).await;
+
+    assert_close_accepted_as(&mut fx, coid, 501).await;
+    no_event(&mut fx).await;
+}
+
+// S13: a second close of a position is denied locally, with nothing on the wire, while the first is pending (no
+// closing order seen yet) and while it is in flight; once the first is terminal a close is accepted again.
+#[tokio::test]
+async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
+    let mut fx = connected().await;
+    let first = pending_close(&mut fx).await;
+    let second = close_cmd_as("O-close-2", "701");
+    fx.client.submit_order(second).unwrap();
+    let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
+        panic!("expected OrderDenied for a close while another is pending")
+    };
+    assert_eq!(d.client_order_id, ClientOrderId::from("O-close-2"));
+    assert!(d.reason.to_string().contains("already in flight"));
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1);
+
+    // In flight: the first close's closing order is bound.
+    assert_close_accepted_as(&mut fx, first, 501).await;
+    fx.client
+        .submit_order(close_cmd_as("O-close-3", "701"))
+        .unwrap();
+    let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
+        panic!("expected OrderDenied for a close while another is in flight")
+    };
+    assert_eq!(d.client_order_id, ClientOrderId::from("O-close-3"));
+    assert!(d.reason.to_string().contains("already in flight"));
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1);
+    assert_no_new_orders_and_no_amend(&fx);
+
+    // Terminal: the position can be closed again.
+    fx.server.push(closing_fill(501, 701, 8001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    fx.server.set_silent(Vec::new());
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaClosePositionReq,
+        ProtoOaExecutionType::OrderAccepted,
+        closing_order(504, 701),
+    )]);
+    fx.client
+        .submit_order(close_cmd_as("O-close-4", "701"))
+        .unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted")
+    };
+    assert_eq!(a.client_order_id, ClientOrderId::from("O-close-4"));
+    assert_eq!(close_requests(&fx).len(), 2);
+}
+
+fn assert_no_new_orders_and_no_amend(fx: &Fx) {
+    assert!(new_orders(fx).is_empty(), "a close was sent as a new order");
+    assert_eq!(fx.server.count(P::ProtoOaAmendPositionSltpReq as u32), 0);
+}
+
+// S13: a close with a time in force other than GTC, or a position id that is not canonical (leading zeros), is
+// denied locally and nothing reaches the wire.
+#[tokio::test]
+async fn a_non_gtc_close_or_a_non_canonical_position_id_is_denied_locally() {
+    let mut fx = connected().await;
+    let mut ioc = close_cmd_as("O-ioc", "701");
+    ioc.order_init.time_in_force = TimeInForce::Ioc;
+    let cases = [
+        (ioc, "time in force"),
+        (
+            close_cmd_as("O-zeros", "00701"),
+            "not a cTrader position id",
+        ),
+    ];
+    for (cmd, needle) in cases {
+        let coid = cmd.client_order_id;
+        fx.client.submit_order(cmd).unwrap();
+        let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
+            panic!("expected OrderDenied for {coid}")
+        };
+        assert_eq!(d.client_order_id, coid);
+        assert!(d.reason.to_string().contains(needle), "{}", d.reason);
+    }
+    no_event(&mut fx).await;
+    assert!(close_requests(&fx).is_empty());
+    assert_no_new_orders_and_no_amend(&fx);
+    assert_no_trading_on_the_wire(&fx.server);
 }
 
 // S13: cTrader's refusal of the close is the rejection reason, verbatim, and the pending close is forgotten.
