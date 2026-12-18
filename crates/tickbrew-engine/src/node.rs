@@ -2211,6 +2211,7 @@ impl Env<'_> {
             order_type: OrderType::Market,
             price: None,
             trigger_price: None,
+            emulation_trigger: None,
             reduce_only,
             init_id: UUID4::new(),
             ts_init: UnixNanos::from(now_ns()),
@@ -2641,6 +2642,7 @@ struct OrderParams {
     order_type: OrderType,
     price: Option<Price>,
     trigger_price: Option<Price>,
+    emulation_trigger: Option<TriggerType>,
     reduce_only: bool,
     init_id: UUID4,
     ts_init: UnixNanos,
@@ -2654,7 +2656,7 @@ enum NewOrderError {
 }
 
 /// Builds the NautilusTrader order of a submit or of a conversion's market order. All orders are GTC with the
-/// default trigger type.
+/// default venue trigger type and the requested emulation trigger.
 fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
     let OrderParams {
         trader_id,
@@ -2666,6 +2668,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
         order_type,
         price,
         trigger_price,
+        emulation_trigger,
         reduce_only,
         init_id,
         ts_init,
@@ -2707,7 +2710,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2735,7 +2738,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2765,7 +2768,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2812,18 +2815,13 @@ fn submit(
         order_type: spec.order_type,
         price,
         trigger_price,
+        emulation_trigger: (spec.custody == Custody::Local).then_some(TriggerType::BidAsk),
         reduce_only: false,
         init_id,
         ts_init,
     };
     let order = match new_order(&params) {
-        Ok(mut order) => {
-            if spec.custody == Custody::Local {
-                // Before the order enters the cache, which indexes emulated orders by their trigger.
-                order.set_emulation_trigger(Some(TriggerType::BidAsk));
-            }
-            order
-        }
+        Ok(order) => order,
         Err(NewOrderError::MissingPrice(ty)) => {
             reject(
                 spec,
@@ -2970,6 +2968,38 @@ mod tests {
         }
         def.symbol = "SYN".into();
         assert!(build_instrument(&def, "SIM1").is_ok());
+    }
+
+    #[test]
+    fn emulation_trigger_survives_order_event_replay() {
+        for order_type in [OrderType::Limit, OrderType::Stop, OrderType::StopLimit] {
+            for emulation_trigger in [None, Some(TriggerType::BidAsk)] {
+                let order = new_order(&OrderParams {
+                    trader_id: TraderId::from("TICKBREW-001"),
+                    strategy_id: StrategyId::from(STRATEGY_ID),
+                    instrument_id: instrument_id("SYN", "SIM1"),
+                    client_order_id: ClientOrderId::from("O-1"),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("1"),
+                    order_type,
+                    price: Some(Price::from("100.00")),
+                    trigger_price: Some(Price::from("99.00")),
+                    emulation_trigger,
+                    reduce_only: false,
+                    init_id: UUID4::new(),
+                    ts_init: UnixNanos::from(1u64),
+                })
+                .unwrap_or_else(|_| panic!("could not build {order_type:?} order"));
+                assert_eq!(order.emulation_trigger(), emulation_trigger);
+                let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect())
+                    .expect("the order's events replay");
+                assert_eq!(
+                    replayed.emulation_trigger(),
+                    emulation_trigger,
+                    "{order_type:?} order lost its emulation trigger on replay"
+                );
+            }
+        }
     }
 
     fn meta_of(id: &str) -> OrderMeta {

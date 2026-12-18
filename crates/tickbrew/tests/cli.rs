@@ -2007,11 +2007,16 @@ fn a_stop_that_becomes_unknown_ends_the_conversion_wait_with_exit_5() {
 }
 
 #[test]
-fn exec_help_documents_the_stop_in_market_field_and_the_aborted_conversion() {
+fn exec_help_documents_custody_stop_in_market_and_the_aborted_conversion() {
     let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
     assert_eq!(code(&out), 0);
     let text = String::from_utf8_lossy(&out.stdout);
     for needle in [
+        "limit, stop or stop_limit submit",
+        "\"custody\": \"venue\" (default) or \"local\"",
+        "OrderEmulator",
+        "bid/ask reaches its price or trigger",
+        "\"stop_in_market\" does not apply to local custody",
         "stop_in_market",
         "market_order",
         "<order command_id>.m",
