@@ -118,12 +118,12 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
-| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier: one for the whole feature after T7 (L12) | `0ee04b5`, `22bb328` |
+| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done, independent verifier PASS (L19) (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier: one for the whole feature after T7 (L12) | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
-| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done, independent verifier PASS (L19) (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
 | T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck FIXED) | `3fdd0e8`, `74d619f` |
 | T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon: NO BLOCKERS, 1 major + 2 minors fixed by Codex in `2ca1f83` (RED observed by Codex; 99 passed outside the sandbox), recheck 3/3 FIXED) | `85b6318`, `2ca1f83` |
-| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier and maintainer session pending | docs commit (L18) |
+| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier S1-S12 PASS (L19); maintainer session on NAS100 pending | `db9336b`, verifier record (L19) |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -302,3 +302,25 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
     54839084 may still be open.
   - `docs/gateway-api-v1.md` no longer calls the cTrader account read-only. Inventory: the five
     `engine,order-emulation` rows of S7-S10 are `unverified` (orchestrator checks) until the independent verifier.
+- **L19 (2026-12-18).** Independent verifier (`tools/agy/verify.sh`, Hydrogen, baseline `7129c0b`, evidence in
+  `/var/tmp/tickbrew-phase1/evidence/`: workspace tests 552 passed and clippy, `tickbrew-ctrader` with
+  `fault-switches` 99 passed, demo engine logs A-D, Gateway order summary, probe run 2): S1-S4 and S6-S12 PASS, S5 NOT
+  VERIFIED because `a_resting_order_survives_a_restart_in_the_cache_database` returns early without
+  `TICKBREW_TEST_VALKEY`. The orchestrator ran the command it named against a fresh Valkey on 6391
+  (`TICKBREW_TEST_VALKEY=127.0.0.1:6391 cargo test -p tickbrew-engine --test cache_database`: 3 passed, no skip line)
+  and the S5 recheck returned PASS (`/var/tmp/tickbrew-phase1/verify-phase1.md`, `verify-phase1-s5.md`): every S#
+  PASS, covering T2 (item 2) and T4 (items 1 and 5). Inventory rows of S3-S10 are `verified`. Verifier findings
+  outside the specs (follow-ups, not blockers): the Valkey restart test passes silently when skipped (no `#[ignore]`);
+  client order ids reused across restarts without a cache database (L18); `tickbrew serve --config` cannot set
+  `cache_database` (Valkey needs `--no-spawn-engine`); `modify_one` and `cancel_one` check the mapper instead of
+  `is_connected()` (the session still refuses before the wire). Probes for writers: Local order id seeding after a
+  Valkey restart; modify and cancel of a released Local stop-limit routed to the venue; more refused trading payloads;
+  modify and cancel while disconnected never hit the wire; unarmed fault-switch build keeps default signal
+  termination. Branch pushed (`2ca1f83`, `db9336b`).
+  Maintainer, verbatim: "Tu sesión de tickbrew sigue corriendo con Vela-charts, creí que ya estaba descartada. Si hay
+  algo que se me haya escapado avisame. Dos, estas usando EURUSD para hacer tus pruebas, considera usar algún indice
+  sintético de USA dado que en estos momentos corre la hora de cierre de NY y tendrá seguramente mas actividad que el
+  EUR." Choices: "Solo CLI, cierro Vela (Recomendado)", "NAS100 (Recomendado)", "Sí, ambos (Recomendado)" (S5
+  recheck and push). Read-only probe, 8 s per symbol on the demo: NAS100 76 spots, US30 37, US500 7 (EURUSD about
+  1 per second); USTEC and SPX500 do not exist at Fusion Markets. The maintainer session runs on NAS100 (tick 0.01,
+  size increment 0.01) without the web client.
