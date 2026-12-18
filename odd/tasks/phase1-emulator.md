@@ -372,3 +372,10 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   and 2/0, e2e 47/0, cli 47/0, fmt and clippy clean. Neon recheck: 7/7 FIXED, NO BLOCKERS
   (`/var/tmp/tickbrew-phase1/review-t8bc-recheck.md`). Next: verifier recheck of S2 and S13 with evidence, then T9 on
   BTCUSD (`/var/tmp/tickbrew-phase1/t9/run.py`), announced to the maintainer first.
+- **L23 (2026-12-18, maintainer, verbatim).** "Queda mas de 10% de cuota, trata de cerrar limpiamente engram, si
+  consideras que puedes hacer las pruebas todavía con mercado abierto hazlo, puedes hacerte valer de codex o gemini
+  como los auxiliares para tareas mecánicas.  La prueba de CLI la puedes realizar tú también, yo como usuario rara
+  vez usaré el CLI, solo documenta lo que hace, como lo hace y si lo hace bien.  Hacemos esto aquí o en chat
+  nuevo..?" Consequence: the feature-close CLI test is run by the orchestrator, which documents what each command
+  does, how, and whether it works; the maintainer does not run it. Forex and index CFDs close at 22:00 UTC Friday;
+  T9 uses BTCUSD, which trades through the weekend.
