@@ -230,7 +230,8 @@ One per NautilusTrader order event, in emission order for that order.
   `triggered`, `pending_update`, `pending_cancel`, `partially_filled`, `filled`, `canceled`, `expired`, `emulated`,
   `released`). It is the authoritative order state; the Gateway copies it and computes no transitions.
 - `emulated` and `released` (events and statuses) occur only for local custody: the `OrderEmulator` took the order,
-  and later released it to the venue as a market or limit order with the same `client_order_id`.
+  and later released it to the venue with the same `client_order_id`: a `stop` or `limit` as a market order, a
+  `stop_limit` as a limit order (`docs/gateway-api-v1.md` § Local custody).
 - `custody` is on every event: `"local"` while the emulator holds the order (from `emulated` until `released`),
   `"venue"` otherwise.
 - `command_id` is always the order's `submit_order` command, or the `market_command_id` of a conversion for the
