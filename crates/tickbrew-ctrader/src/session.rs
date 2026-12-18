@@ -308,10 +308,11 @@ pub struct Session {
 }
 
 /// The only payload types the generic request API accepts: read-only requests the data and
-/// reconciliation clients need, plus the three order requests of the minimal order path (new, amend and cancel
-/// order; the answers are an execution event or an order error). Everything else (other trading state, token, logout, margin call
-/// updates, the authentication requests the session owns) is refused before anything is written.
-const ALLOWED: [P; 23] = [
+/// reconciliation clients need, plus the order requests of the minimal order path (new, amend and cancel
+/// order, and the close of a position; the answers are an execution event or an order error). Everything else
+/// (other trading state such as amending a position's stop loss, token, logout, margin call updates, the
+/// authentication requests the session owns) is refused before anything is written.
+const ALLOWED: [P; 24] = [
     P::ProtoOaVersionReq,
     P::ProtoOaSymbolsListReq,
     P::ProtoOaSymbolByIdReq,
@@ -336,6 +337,8 @@ const ALLOWED: [P; 23] = [
     P::ProtoOaNewOrderReq,
     P::ProtoOaAmendOrderReq,
     P::ProtoOaCancelOrderReq,
+    // Closing a position TickBrew opened (S13): a reduce-only market order tied to the position.
+    P::ProtoOaClosePositionReq,
 ];
 
 const HISTORICAL: [P; 9] = [

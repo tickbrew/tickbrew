@@ -295,14 +295,14 @@ async fn disallowed_urls_are_refused_before_any_connection() {
     assert!(accepted.is_err(), "a refused URL still opened a connection");
 }
 
-// S2: no request that changes trading state reaches the wire.
+// S2: no request that changes trading state reaches the wire, except the order requests of the minimal order path
+// and the close of a position (S13), which is sent.
 #[tokio::test]
 async fn trading_payloads_are_refused_before_the_wire() {
     let s = spawn(Script::default()).await;
     let session = connect(&s).await;
     let refused = [
         P::ProtoOaAmendPositionSltpReq as u32,
-        P::ProtoOaClosePositionReq as u32,
         // The session owns authentication; callers cannot authenticate another account.
         P::ProtoOaAccountAuthReq as u32,
         P::ProtoOaApplicationAuthReq as u32,
@@ -331,6 +331,27 @@ async fn trading_payloads_are_refused_before_the_wire() {
         );
     }
     assert!(!seen.contains(&T_NEW_ORDER));
+    // The close of a position is the one other trading request that is sent, as given.
+    s.set_queue(vec![(
+        P::ProtoOaClosePositionReq as u32,
+        execution(ProtoOaExecutionType::OrderAccepted),
+    )]);
+    let close = ProtoOaClosePositionReq {
+        ctid_trader_account_id: 1,
+        position_id: 701,
+        volume: 100_000,
+        ..Default::default()
+    };
+    let answer = session
+        .request(P::ProtoOaClosePositionReq as u32, &close)
+        .await
+        .unwrap();
+    assert_eq!(answer.payload_type, P::ProtoOaExecutionEvent as u32);
+    assert_eq!(
+        s.requests::<ProtoOaClosePositionReq>(P::ProtoOaClosePositionReq),
+        vec![close]
+    );
+    assert_eq!(s.count(P::ProtoOaAmendPositionSltpReq as u32), 0);
 }
 
 /// Waits for the first spot of the feed, failing after three seconds; connection markers are skipped.
@@ -551,7 +572,6 @@ async fn only_read_only_payload_types_are_accepted_by_the_generic_request() {
         P::ProtoOaMarginCallUpdateReq,
         P::ProtoOaGetAccountsByAccessTokenReq,
         P::ProtoOaAmendPositionSltpReq,
-        P::ProtoOaClosePositionReq,
         P::ProtoOaAccountAuthReq,
         P::ProtoOaApplicationAuthReq,
     ] {
