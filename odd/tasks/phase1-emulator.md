@@ -248,3 +248,10 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   `fill_market_order`, :1330-1336), not a limit order; only `stop_limit` is released as a limit. Fixed in
   `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § order_event. T6 spec written under S8; T5 and T6
   launched together on `tickbrew-writer` (agy Claude quota returns about 09:45).
+- **L16 (2026-12-18, maintainer feedback, verbatim):** "Ten cuidado con usar en paralelo agentes de alto consumo de
+  cuota, con la tarea que acabas de realizar, estas se comieron casi un 60% de la cuota de 5h en menos de 30 minutos."
+  Choices: rules "1-6 (Recomendado)" and the quota threshold, with "tu puedes trabajar, te comento que en este equipo
+  tengo instalado 'tokscale', a lo mejor puedes usarlo tu mismo para evaluar los tokens que tenemos disponibles";
+  switching the orchestrator to Sonnet rejected ("induce a pausas que requieran mas mi atención"). T6 writer: "Esperar
+  a que acabe T5 (Recomendado)" (it is paused on a Bash permission prompt; the maintainer approves it after T5).
+  CLAUDE.md rule 6 amended and rule 9 added. `tokscale usage` at 08:00: Claude 5-hour window 35% left.

@@ -45,8 +45,9 @@ Rules:
    `tickbrew-writer` launch gets, with its `## Allowed edit surfaces`). It spends the agy Claude quota before the Claude
    Pro window. If it exits nonzero (no answer, no `## Report`, quota spent), check the diff it left, then relaunch the
    unit, or its remainder, on the `tickbrew-writer` sub-agent. agy is opportunistic: its small Google quota is
-   used so it does not sit idle, never as a gate. When its quota is known to be spent, launch on `tickbrew-writer`
-   directly and never pause or defer work waiting for agy to reset. agy's `--sandbox` does not confine writes: check every
+   used so it does not sit idle. When its Claude quota resets in less than about 2 hours, do the work that spends no
+   Claude Pro quota first (specs, scout, Neon reviews, test runs) and launch the code unit on agy after the reset;
+   otherwise launch on `tickbrew-writer` directly. agy's `--sandbox` does not confine writes: check every
    diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
    (same model family, little independent signal; L22).
 7. **Verification runs on Gemini with executed evidence.** Hydrogen by default; the `S#` it marks FAIL, or a
@@ -59,6 +60,20 @@ Rules:
 8. **Privacy.** For git state, pass agy only `git diff` output; never `git log`, `git show`, author emails, tokens or
    local secrets. Keep secret files out of the workspace and of any `--add-dir` directory given to agy, because agy
    can read files there.
+9. **Claude Pro quota is the scarce resource** (L16 in `odd/tasks/phase1-emulator.md`; two parallel
+   `tickbrew-writer` runs spent about 60% of a 5-hour window in under 30 minutes):
+   - At most one Claude writer at a time on the Pro quota. Parallel units run only when one of them is on agy.
+   - Small sequential units: split a task that spans several crates (for example engine plus Gateway plus CLI) into
+     units of one or two crates, each committed before the next starts.
+   - Line maps in prompts: the scout returns exact line ranges, and the writer prompt names them; writers read those
+     ranges, not whole large files.
+   - Bounded cargo output: writers pipe builds and tests through `tail -40` or
+     `grep -E "^test result|FAILED|panicked|^error|^warning"`, never the full output.
+   - Writers run only the focused tests of their unit; the orchestrator runs clippy and the full suites as
+     background Bash commands and reads only their summaries.
+   - Check the quota yourself before launching a Claude writer: `tokscale usage --light --no-spinner` (Claude
+     section only; never copy account names or emails from its output). Below about 35% of the 5-hour window left,
+     do only work that spends no Claude Pro quota (agy, Gemini, docs) and prepare the handoff.
 
 ## Maintainer testing
 
