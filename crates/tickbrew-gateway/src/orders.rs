@@ -198,10 +198,12 @@ pub struct Order {
     pub unknown_reason: Option<UnknownReason>,
     pub late: bool,
     /// The choice resolved for the submit (for a market order a conversion created, the choice that made it);
-    /// `null` for an order submitted with local custody, to which it does not apply.
+    /// `null` for a local order or a position close, to which it does not apply.
     pub stop_in_market: Option<StopInMarket>,
-    /// `true` only for a market order created by a `together` conversion.
+    /// `true` for a closing order or a market order created by a `together` conversion.
     pub reduce_only: bool,
+    /// The `position_id` of the position this order closes.
+    pub closes_position: Option<String>,
     /// The `command_id` of the stop this market order replaced.
     pub converted_from: Option<String>,
     /// The `command_id` of the market order this stop became.
@@ -214,7 +216,7 @@ pub struct Order {
     pub history: Vec<HistoryEntry>,
 }
 
-/// The validated parameters of a submit.
+/// The validated parameters of a submit or a close.
 #[derive(Debug, Clone)]
 pub struct NewOrder {
     pub command_id: String,
@@ -227,9 +229,10 @@ pub struct NewOrder {
     pub quantity: String,
     pub price: Option<String>,
     pub trigger_price: Option<String>,
-    /// `None` for a local order: the choice does not apply to it.
+    /// `None` for a local order or position close: the choice does not apply to it.
     pub stop_in_market: Option<StopInMarket>,
     pub custody: Custody,
+    pub closes_position: Option<String>,
 }
 
 pub fn now_ns() -> u64 {
@@ -242,11 +245,12 @@ pub fn now_ns() -> u64 {
 pub enum Submitted {
     /// Recorded as `forwarded`; the caller must now write it to the engine.
     New(Box<Order>),
-    /// The `command_id` (case-insensitive) was seen before as this submit; nothing is forwarded.
+    /// The `command_id` (case-insensitive) was seen before on this account and target; nothing is forwarded.
     Duplicate(Box<Order>),
-    /// The `command_id` is already used on a different account, or for a cancel or modify; nothing is returned
-    /// or forwarded.
+    /// The `command_id` is already used for a different command; nothing is returned or forwarded.
     Conflict,
+    /// Another close of this position is in flight.
+    CloseInFlight,
     /// The engine link is down; nothing was recorded.
     LinkDown,
 }
@@ -283,6 +287,10 @@ pub struct OrderBook {
 
 fn topic(account: &str) -> String {
     format!("orders:{account}")
+}
+
+fn order_topic(account: &str, command_id: &str) -> String {
+    format!("order:{account}/{}", key(command_id))
 }
 
 fn update_message(order: &Order) -> Value {
@@ -437,6 +445,7 @@ impl Inner {
             late: false,
             stop_in_market: Some(StopInMarket::Market),
             reduce_only,
+            closes_position: None,
             converted_from: Some(from.command_id.clone()),
             converted_to: None,
             custody: Custody::Venue,
@@ -477,6 +486,10 @@ impl OrderBook {
     fn publish(&self, order: &Order) {
         self.hub
             .publish(&topic(&order.account), update_message(order));
+        self.hub.publish(
+            &order_topic(&order.account, &order.command_id),
+            update_message(order),
+        );
     }
 
     pub fn set_link_up(&self) {
@@ -488,7 +501,7 @@ impl OrderBook {
     }
 
     /// Records a new order as `forwarded`, returns the existing one for a repeated `command_id` on the same
-    /// account, or reports a conflict when another account, or a cancel or modify, already used it.
+    /// account and target, or reports a conflict. Close reservations are checked under the same lock as creation.
     pub fn submit(&self, new: NewOrder) -> Submitted {
         let mut inner = self.lock();
         let key = key(&new.command_id);
@@ -497,11 +510,25 @@ impl OrderBook {
         }
         if let Some(&idx) = inner.by_command.get(&key) {
             // Idempotency is per account: a foreign order is never returned, only refused.
-            return if inner.orders[idx].account == new.account {
+            return if inner.orders[idx].account == new.account
+                && inner.orders[idx].closes_position == new.closes_position
+            {
                 Submitted::Duplicate(Box::new(inner.orders[idx].clone()))
             } else {
                 Submitted::Conflict
             };
+        }
+        if let Some(position_id) = &new.closes_position
+            && inner.orders.iter().any(|order| {
+                order.account == new.account
+                    && order.closes_position.as_ref() == Some(position_id)
+                    && matches!(
+                        order.state,
+                        State::Forwarded | State::Received | State::Submitted | State::Accepted
+                    )
+            })
+        {
+            return Submitted::CloseInFlight;
         }
         if !inner.link_up {
             return Submitted::LinkDown;
@@ -526,7 +553,8 @@ impl OrderBook {
             unknown_reason: None,
             late: false,
             stop_in_market: new.stop_in_market,
-            reduce_only: false,
+            reduce_only: new.closes_position.is_some(),
+            closes_position: new.closes_position,
             converted_from: None,
             converted_to: None,
             custody: new.custody,
@@ -549,6 +577,25 @@ impl OrderBook {
         let inner = self.lock();
         let idx = *inner.by_command.get(&key(command_id))?;
         (inner.orders[idx].account == account).then(|| inner.orders[idx].clone())
+    }
+
+    /// Subscribes to one order and snapshots it under the same lock as its updates.
+    pub fn order_snapshot_and_subscribe(
+        &self,
+        account: &str,
+        command_id: &str,
+    ) -> Option<(
+        Order,
+        tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
+    )> {
+        let inner = self.lock();
+        let idx = *inner.by_command.get(&key(command_id))?;
+        let order = &inner.orders[idx];
+        if order.account != account {
+            return None;
+        }
+        let rx = self.hub.subscribe(&order_topic(account, command_id));
+        Some((order.clone(), rx))
     }
 
     /// Records a cancel or modify of the order `account` submitted with `order_command_id`, subject to the
@@ -988,7 +1035,73 @@ mod tests {
             trigger_price: None,
             stop_in_market: Some(StopInMarket::Reject),
             custody: Custody::Venue,
+            closes_position: None,
         }
+    }
+
+    #[test]
+    fn closing_orders_reserve_the_position_while_in_flight() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let close = |id: &str| NewOrder {
+            closes_position: Some("P-1".into()),
+            order_type: "market".into(),
+            price: None,
+            stop_in_market: None,
+            ..new_order(id)
+        };
+        let Submitted::New(order) = book.submit(close("aa")) else {
+            panic!("close not recorded");
+        };
+        assert_eq!(order.closes_position.as_deref(), Some("P-1"));
+        assert!(order.reduce_only);
+        assert!(matches!(book.submit(close("AA")), Submitted::Duplicate(_)));
+        assert!(matches!(book.submit(new_order("aa")), Submitted::Conflict));
+        assert!(matches!(book.submit(close("bb")), Submitted::CloseInFlight));
+        book.apply_engine(&EngineMessage::CommandReceived {
+            command_id: "aa".into(),
+            client_order_id: "O-1".into(),
+            duplicate: false,
+        });
+        assert!(matches!(book.submit(close("bb")), Submitted::CloseInFlight));
+        book.apply_engine(&event(
+            OrderEventKind::Submitted,
+            OrderStatus::Submitted,
+            "aa",
+        ));
+        assert!(matches!(book.submit(close("bb")), Submitted::CloseInFlight));
+        book.apply_engine(&event(
+            OrderEventKind::Accepted,
+            OrderStatus::Accepted,
+            "aa",
+        ));
+        assert!(matches!(book.submit(close("bb")), Submitted::CloseInFlight));
+        book.apply_engine(&event(
+            OrderEventKind::Rejected,
+            OrderStatus::Rejected,
+            "aa",
+        ));
+        assert!(matches!(book.submit(close("bb")), Submitted::New(_)));
+        book.deadline_expired("bb");
+        let order = book.order_of_account("SIM-001", "bb").unwrap();
+        assert_eq!(order.unknown_reason, Some(UnknownReason::DeadlineExpired));
+        book.apply_engine(&EngineMessage::Error {
+            command_id: Some("bb".into()),
+            code: tickbrew_proto::ErrorCode::NotOwned,
+            message: "external position".into(),
+        });
+        let order = book.order_of_account("SIM-001", "bb").unwrap();
+        assert_eq!(order.state, State::Refused);
+        assert_eq!(
+            order.reason.as_deref(),
+            Some("not_owned: external position")
+        );
+        assert_eq!(order.closes_position.as_deref(), Some("P-1"));
+        let Submitted::New(plain) = book.submit(new_order("cc")) else {
+            panic!("submit not recorded");
+        };
+        let plain = serde_json::to_value(&*plain).unwrap();
+        assert_eq!(plain.get("closes_position"), Some(&Value::Null));
     }
 
     fn event(kind: OrderEventKind, status: OrderStatus, id: &str) -> EngineMessage {

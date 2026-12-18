@@ -1560,6 +1560,39 @@ fn market_json(side: &str, quantity: &str) -> String {
 }
 
 #[test]
+fn cli_close_position_generates_a_command_id_and_follows_the_closing_order() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    let mut watch = server.ws(&format!("/v1/ns/{POSITIONS}"), ALICE);
+    watch.next_of_type("snapshot", Duration::from_secs(10));
+    let opened = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", ORDERS, &market_json("buy", "3")],
+    ));
+    assert_eq!(code(&opened), 0, "{opened:?}");
+    let update = watch.next_of_type("position_update", Duration::from_secs(10));
+    let position_id = update["position"]["position_id"].as_str().unwrap();
+    let path = format!("{POSITIONS}/{position_id}");
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"close"}"#],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let reply = stdout_json(&out);
+    let id = reply["order"]["command_id"].as_str().unwrap();
+    assert!(tickbrew_proto::is_uuid(id));
+    assert_eq!(reply["order"]["closes_position"], position_id);
+    let order = server.wait_order(ALICE, "SIM-001", id, |o| o["state"] == "filled");
+    assert_eq!(order["filled_quantity"], "3");
+    let update = watch.next_of_type("position_update", Duration::from_secs(10));
+    assert_eq!(update["position"]["state"], "closed");
+    assert_eq!(update["position"]["position_id"], position_id);
+}
+
+#[test]
 fn read_and_watch_work_on_the_positions_path() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::real(None);

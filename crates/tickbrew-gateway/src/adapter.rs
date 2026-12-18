@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use tickbrew_proto::{
-    Custody, GatewayMessage, OrderType, Side, StopInMarket,
+    Custody, GatewayMessage, OrderType, PositionSide, Side, StopInMarket,
     config::{AccountConfig, Oms, UserSettings},
     encode_gateway, is_uuid,
 };
@@ -22,7 +22,7 @@ use crate::{
     module::{Caller, ExecReply, Module, Op, WatchSource},
     names::{adapter_name, decode_segment, encode_segment},
     orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted},
-    positions::PositionBook,
+    positions::{PositionBook, PositionState},
 };
 
 /// A configured account and its owner: who owns the account the engine announces under the id `id`.
@@ -73,6 +73,7 @@ enum Below {
     Orders,
     Order(String),
     Positions,
+    Position(String),
     Instruments,
     Instrument(String, String),
     Quotes(String, String),
@@ -139,6 +140,7 @@ impl Adapter {
             [g] if g == "orders" => Below::Orders,
             [g, id] if g == "orders" => Below::Order(id.clone()),
             [g] if g == "positions" => Below::Positions,
+            [g, id] if g == "positions" => Below::Position(id.clone()),
             [g] if g == "instruments" => Below::Instruments,
             [g, kind, symbol] if g == "instruments" => {
                 Below::Instrument(kind.clone(), symbol.clone())
@@ -288,6 +290,7 @@ impl Adapter {
             trigger_price: trigger_price.map(str::to_owned),
             stop_in_market,
             custody,
+            closes_position: None,
         };
         // Encode before recording anything: a command that cannot be written must not become `forwarded`.
         let line = encode_gateway(&GatewayMessage::SubmitOrder {
@@ -303,13 +306,72 @@ impl Adapter {
             custody: new.custody,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        match self.orders.submit(new.clone()) {
+        self.forward_order(new, line)
+    }
+
+    fn close_position(
+        &self,
+        account: &DirAccount,
+        position_id: &str,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let position = self
+            .positions
+            .position_of_account(&account.key, position_id)
+            .ok_or_else(|| ApiError::not_found(format!("unknown position {position_id}")))?;
+        if position.state == PositionState::Closed {
+            return Err(ApiError::conflict("the position is closed"));
+        }
+        let side = match position.side {
+            PositionSide::Long => "sell",
+            PositionSide::Short => "buy",
+            PositionSide::Flat => return Err(ApiError::conflict("the position is flat")),
+        };
+        let kind = account
+            .instruments
+            .iter()
+            .find(|i| i.symbol == position.symbol)
+            .map(|i| i.kind.clone())
+            .unwrap_or_default();
+        let new = NewOrder {
+            command_id: command_id.to_owned(),
+            account: account.key.clone(),
+            symbol: position.symbol,
+            kind,
+            side: side.to_owned(),
+            order_type: "market".to_owned(),
+            quantity: position.quantity,
+            price: None,
+            trigger_price: None,
+            stop_in_market: None,
+            custody: Custody::Venue,
+            closes_position: Some(position_id.to_owned()),
+        };
+        let line = encode_gateway(&GatewayMessage::ClosePosition {
+            command_id: new.command_id.clone(),
+            account: account.wire_id.clone(),
+            position_id: position_id.to_owned(),
+        })
+        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        self.forward_order(new, line)
+    }
+
+    /// A submit and a position close share record creation, forwarding and the order deadline.
+    fn forward_order(&self, new: NewOrder, line: String) -> Result<ExecReply, ApiError> {
+        match self.orders.submit(new) {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
                 body: json!({"order": order}),
             }),
             Submitted::Conflict => Err(ApiError::conflict(
                 "command_id is already in use for another command",
+            )),
+            Submitted::CloseInFlight => Err(ApiError::conflict(
+                "another close of this position is in flight",
             )),
             Submitted::LinkDown => Err(ApiError::engine_unavailable(
                 "the engine link is down; the command was not forwarded",
@@ -319,7 +381,7 @@ impl Adapter {
                 self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let deadline = self.deadline;
-                let id = new.command_id;
+                let id = order.command_id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(deadline).await;
                     orders.deadline_expired(&id);
@@ -506,9 +568,14 @@ impl Module for Adapter {
         };
         match (op, below) {
             (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
-            (Op::Watch, Below::Orders | Below::Positions | Below::Balance | Below::Quotes(..)) => {
-                Ok(Requirement::Right(Right::Read))
-            }
+            (
+                Op::Watch,
+                Below::Orders
+                | Below::Order(_)
+                | Below::Positions
+                | Below::Balance
+                | Below::Quotes(..),
+            ) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found(
                 "only orders, positions, balance and quotes can be watched",
             )),
@@ -516,9 +583,11 @@ impl Module for Adapter {
             // the path is rejected by `exec`, after authorization.
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
                 Some("grant" | "revoke") => Ok(Requirement::Owner),
-                Some("submit" | "cancel" | "modify") => Ok(Requirement::Right(Right::Execute)),
+                Some("submit" | "cancel" | "modify" | "close") => {
+                    Ok(Requirement::Right(Right::Execute))
+                }
                 _ => Err(ApiError::invalid(
-                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\" or \"modify\"",
+                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\", \"modify\" or \"close\"",
                 )),
             },
         }
@@ -561,6 +630,7 @@ impl Module for Adapter {
                 .ok_or_else(|| ApiError::not_found("no balance reported yet")),
             Below::Orders => Ok(json!({"orders": self.orders.orders_of(&account.key)})),
             Below::Positions => Ok(json!({"positions": self.positions.positions_of(&account.key)})),
+            Below::Position(_) => Err(ApiError::not_found("not readable")),
             Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
                 Some(order) => Ok(json!({"order": order})),
                 None => Err(ApiError::not_found(format!("unknown order {order_id}"))),
@@ -622,6 +692,17 @@ impl Module for Adapter {
                     conflate_ms: None,
                 })
             }
+            Below::Order(order_id) => {
+                let (order, rx) = self
+                    .orders
+                    .order_snapshot_and_subscribe(&account.key, &order_id)
+                    .ok_or_else(|| ApiError::not_found(format!("unknown order {order_id}")))?;
+                Ok(WatchSource {
+                    initial: vec![json!({"type": "snapshot", "order": order})],
+                    rx,
+                    conflate_ms: None,
+                })
+            }
             Below::Balance => {
                 let (last, rx) = self.directory.balance_and_subscribe(&account.key);
                 Ok(WatchSource {
@@ -651,6 +732,9 @@ impl Module for Adapter {
             (Some("grant"), Below::Account) => self.grant(&account, &body),
             (Some("revoke"), Below::Account) => self.revoke(&account, &body),
             (Some("submit"), Below::Orders) => self.submit(&caller.user, &account, &body),
+            (Some("close"), Below::Position(position_id)) => {
+                self.close_position(&account, &position_id, &body)
+            }
             (Some(op @ ("cancel" | "modify")), Below::Order(order_id)) => {
                 let op = if op == "cancel" {
                     CommandOp::Cancel
