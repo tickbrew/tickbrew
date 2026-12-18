@@ -121,9 +121,9 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier: one for the whole feature after T7 (L12) | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
 | T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
-| T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck pending) | `3fdd0e8`, `74d619f` |
-| T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon review pending) | `85b6318` |
-| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | pending | |
+| T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck FIXED) | `3fdd0e8`, `74d619f` |
+| T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon: NO BLOCKERS, 1 major + 2 minors fixed by Codex in `2ca1f83` (RED observed by Codex; 99 passed outside the sandbox), recheck 3/3 FIXED) | `85b6318`, `2ca1f83` |
+| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier and maintainer session pending | docs commit (L18) |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -271,3 +271,34 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   hydrogen-medium 55 s 8/8, neon-medium 56 s 8/8, carbon-medium 203 s 8/8 (about 3% of the 5-hour pool), neon-low
   229 s 8/8. Maintainer choice: "Scout y digest (Recomendado)": scout default `gemini-4-hydrogen-low`, new
   `tools/agy/digest.sh` (trial on the fault-switch test log matched the orchestrator's count of 96).
+- **L18 (2026-12-18, new thread).** T6 correction: Codex fixed the three Neon findings (a symbol subscribed again
+  during a data cut leaves the cut; the signal listener ends when a signal stream ends; signal handlers are installed
+  only after the session is established); diff limited to `fault.rs`, `session.rs` and `tests/fault_switches.rs`;
+  outside the sandbox `cargo test -p tickbrew-ctrader --features fault-switches` 99 passed, 0 failed, clippy
+  `-D warnings` and `cargo fmt --all --check` ok; commit `2ca1f83`; Neon recheck
+  (`/var/tmp/tickbrew-phase1/review-t6-recheck.md`) 3/3 FIXED, NO BLOCKERS. T7 demo runs (demo 49906084, Fusion
+  Markets demo login 10161651, EURUSD, 1000 units, 19:50-20:00 UTC): `tickbrew-engine` built with
+  `--features fault-switches` and run directly with `TICKBREW_FAULT_SWITCHES=1` (the `tickbrew` binary does not
+  forward the feature), `tickbrew serve --no-spawn-engine`, Valkey on 6390. Evidence in `/var/tmp/tickbrew-phase1/t7/`
+  (engine logs A, B with Valkey; C, C2, D without; `orders-a.jsonl`, `quotes-a.jsonl`, `digest.md` from
+  `tools/agy/digest.sh`, counts spot-checked). Findings, recorded in `docs/client-core-contract.md` § Order custody:
+  - S7: local stop, limit and stop-limit held (`emulated`/`local`), then released when touched: stop and limit as
+    market orders (filled), stop-limit as a limit at 1.06828 (accepted, resting; canceled through the Gateway).
+    cTrader reports `accepted` before `filled` for released market orders.
+  - S9: a local stop crossed at submit (trigger 2 pips below the ask) released at once, never `emulated`.
+  - S8 data cut (`kill -USR1`, 62 s): held orders stayed `emulated` with no event; a crossed local stop submitted
+    during the cut was released on the stale cached quote and filled at the real price. Link cut (`kill -USR2`):
+    held orders stayed `emulated`; a crossed local stop released during the outage was `denied` "the cTrader
+    execution client is not connected" (not resent); quotes resumed after about 32 s. A natural 39 s quote gap with
+    the link up was seen, so quote age cannot detect `local_inactive`.
+  - S10: after SIGINT and a restart with Valkey the emulator held all four orders again (`Emulating` x4) and released
+    one on its trigger 2 s after start (filled at cTrader); without `cache_database` (engines C2, D) no held order
+    survived. On engine link loss the Gateway reported held orders `unknown`/`local`.
+  - Follow-up: without a cache database the client order id sequence restarts at `O-<date>-000001` on every engine
+    start, reusing ids already sent to cTrader the same day (T4 seeds it only from a restored cache).
+  - Incident: one submit script read no price (the Gateway had no quote yet) and sent a local buy stop with trigger
+    0.00030, released at once as a 1000-unit market buy on the demo; later submits abort without a valid price.
+    T7 left about six 1000-unit demo positions open (closing positions stays outside phase 1, S2); probe position
+    54839084 may still be open.
+  - `docs/gateway-api-v1.md` no longer calls the cTrader account read-only. Inventory: the five
+    `engine,order-emulation` rows of S7-S10 are `unverified` (orchestrator checks) until the independent verifier.

@@ -263,11 +263,44 @@ core's own unanswered `exec` requests:
 A `local` order whose cancel is pending shows "Local" and "Pending" together. An `exec` whose response was lost is
 never resent (§ Strict lane); the core queries the order to settle it.
 
-- **Open (phase 1, demo 49906084 only):** whether `nautilus-live` 0.69 runs the `OrderEmulator` with the cTrader
-  adapter; when an emulated order becomes inactive and whether it becomes active again by itself when data or the
-  venue link returns; whether an already-crossed emulated stop is released at once; how cTrader answers a stop
-  beyond the market; whether the engine's cache database keeps held orders across a restart. The custody values are
-  named here; how the engine detects them and their transitions are fixed only after phase 1.
+### Phase 1 findings (demo 49906084, 2026-12-18)
+
+Measured with the cTrader adapter, NautilusTrader 0.69 and the engine's fault switches (`odd/tasks/phase1-emulator.md`
+L18; cTrader's answers to stops beyond the market are in `docs/ctrader-adapter-eval.md` § 14):
+
+- The `OrderEmulator` runs with the cTrader adapter. Local orders are held by the engine (nothing reaches cTrader)
+  and are released when the bid/ask touches them: a local `stop` and a local `limit` go to cTrader as market orders
+  and fill; a local `stop_limit` goes as a limit order and rests at cTrader until it fills or is canceled. On the
+  Gateway the record goes `emulated`/`local`, `released`/`venue`, then cTrader's `submitted`, `accepted`, `filled`.
+- An already-crossed local stop submitted while a quote exists is released at once and is never `emulated`.
+- The emulator itself never deactivates a held order. When the instrument's quotes stop (link up) or the venue link
+  drops, held orders stay `emulated`, with no event, and resume by themselves when quotes come back.
+- During a quote outage the emulator still triggers on the last cached quote: a crossed local stop submitted during
+  the outage was released on the stale price and filled at the real market price.
+- During a venue link outage an order the emulator releases is refused locally (`denied`, "the cTrader execution
+  client is not connected"): it is lost, not resent and not held again.
+- Quote age alone cannot tell lost data from a quiet market: a 39 s gap with the link up was observed on a Friday
+  evening, longer than the 30 s link-cut outage.
+- Engine restart: with a cache database (Valkey) the held orders are held again after the restart and still release
+  on their trigger; without one they are lost (they never reached the venue). On engine link loss the Gateway reports
+  held orders `unknown`, keeping `custody` `local`.
+
+### How the engine detects `local_inactive` (phase 2)
+
+The emulator gives no signal, so the engine derives `local_inactive` from state it owns, never from quote age:
+
+- **Venue link:** every held order of an account is `local_inactive` while that account's venue session is not
+  connected and authorized (the cTrader session's connection state), and `local` again once it is connected and its
+  spot subscriptions are restored. A release during this window is refused (`denied`), so `local_inactive` warns
+  the user that a trigger now would lose the order.
+- **Market data:** every held order of an instrument is `local_inactive` while the engine has no active quote
+  subscription for it (unsubscribed, refused, or not yet restored after a reconnect), and `local` again when the
+  subscription is confirmed. Quote age may be shown as information but never changes `custody`.
+- **Engine restart:** orders restored from the cache database are held again as `local`. Held orders lost because
+  no cache database is configured stay `unknown` on the Gateway today.
+- **Open for phase 2 (product decisions):** whether a local submit or release while `local_inactive` is refused
+  instead of triggering on a stale quote; how the Gateway represents orders restored after an engine restart and
+  settles held orders lost by one (phase 1 S1 out of scope).
 
 ## Not in this contract
 

@@ -47,7 +47,8 @@ what the engine reported.
   `docs/protocol-v1.md` § cTrader account. Its owner is given by an `accounts` entry with the same `id` that holds
   only `id` and `owner` (`{"id":"CT-1","owner":"alice"}`); a `ctrader` entry without one is a configuration error.
   The Gateway never reads the credentials file. The account's name comes from the venue when the engine announces
-  it; it is read-only in this slice (every `exec` comes back `rejected`).
+  it. Since phase 1 its orders follow the minimal cTrader order path of `docs/protocol-v1.md` § cTrader account
+  (demo only).
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
