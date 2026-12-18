@@ -101,9 +101,13 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
 - At startup the engine connects, resolves the account's OMS and currency, and lets NautilusTrader reconcile its
   balance, orders and positions (scoped to the configured symbols). The account is announced with `account_update`,
   never in `hello`, under `adapter:/cTrader/<brokerTitleShort>/<demo|live>/<traderLogin>` (`docs/namespace-v2.md`).
-- Minimal order path (phase 1, demo only): the session's request allow-list carries exactly three trading
-  messages, `ProtoOANewOrderReq`, `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`; every other trading request
-  (closing or amending a position, and so on) is refused by the session before it is sent. `submit_order` sends
+- Minimal order path (phase 1, demo only): the session's request allow-list carries exactly four trading
+  messages, `ProtoOANewOrderReq`, `ProtoOAAmendOrderReq`, `ProtoOACancelOrderReq` and `ProtoOAClosePositionReq`;
+  every other trading request (amending a position's stop loss or take profit, and so on) is refused by the session
+  before it is sent. A reduce-only market order tied to a position (`close_position`) is sent as
+  `ProtoOAClosePositionReq` with that position's id and the order's volume; any other order with a position or
+  reduce-only stays `denied`. cTrader's closing order carries no client order id, so the client matches its
+  execution events to the pending close by position id (`closingOrder` true). `submit_order` sends
   market, limit, stop and stop-limit orders, `modify_order` amends and `cancel_order` cancels; the order events
   follow cTrader's answers only, and a cTrader error is carried verbatim in the event's `reason`
   (`<errorCode>: <description>`). A command the client refuses before anything is sent (not connected, an order type, time in
@@ -359,6 +363,7 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 ```
 
 Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
+`unknown_position`, `not_owned` (`close_position`),
 `invalid_value`, `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
 market order), `busy` (second connection).
@@ -403,6 +408,21 @@ follows the normal path to the venue.
 `stop_in_market` is required, as in `submit_order`.
 
 At least one of `quantity`, `price`, `trigger_price` is present, each valid for the order's type.
+
+### `close_position`
+
+```json
+{"v":1,"type":"close_position","command_id":"3c7a...","account":"CT-1","position_id":"55709243"}
+```
+
+Closes the whole open quantity of one position that TickBrew opened. `position_id` is the record's `position_id`
+from `position_event`. The engine answers `error` `unknown_position` when the account has no such position,
+`invalid_state` when it is closed or a close of it is already in flight, and `not_owned` when the position was not
+opened by TickBrew's own orders (its strategy is not TickBrew's; positions found by reconciliation are external).
+Otherwise it answers `command_received`, builds a market order (opposite side, the position's open quantity,
+reduce-only, GTC) and submits it through the risk engine tied to that position (`SubmitOrder.position_id`). Its
+`order_event` lines carry this `command_id`, as for `submit_order`. On a cTrader account the order is sent as
+`ProtoOAClosePositionReq` (§ cTrader account).
 
 Every command is answered with exactly one `command_received` or `error`. Then NautilusTrader's events follow as
 `order_event` and `position_event` lines.

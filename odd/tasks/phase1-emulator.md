@@ -21,8 +21,9 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
   - The session still connects only to `demo.ctraderapi.com` (loopback for tests), still requires
     `environment = "demo"` in the credentials file and still refuses any account list with an `isLive` account
     (`crates/tickbrew-ctrader/src/url.rs`, `session.rs` `connect` and `establish`).
-  - The session's request allow-list grows only by the order requests this feature needs (S3); every other
-    trading request (close position, amend position SL/TP, deposit, and so on) stays refused by the session.
+  - The session's request allow-list grows only by the order requests this feature needs (S3) and by
+    `ProtoOAClosePositionReq` for S13 (L21); every other trading request (amend position SL/TP, deposit, and so on)
+    stays refused by the session.
   - A request whose answer is lost (timeout or connection lost) is reported as unknown and never resent.
 - **S3 — Minimal cTrader order path.** Maintainer choice (L3), verbatim: "Mínimo para verificar (Recomendado)" for
   the option "El cliente de ejecución envía órdenes market, limit y stop, cancel y modify a cTrader solo en la demo,
@@ -113,6 +114,20 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
   `adapter,ctrader` are updated at each task close; a TickBrew session on the demo is left running for the
   maintainer's test (CLAUDE.md § Maintainer testing).
 
+- **S13 — Close what TickBrew opened (L20, L21).** Maintainer, verbatim (L20): "Lo que abras en una cuenta agena al
+  simulador local, siempre debe cerrarse antes de cualquier continuidad por seguridad." and (L21): "si ya escribiste
+  los adaptadores para abrir, debiste haber creado para poder cerrar posiciones. Todo lo que tu abras automatico, lo
+  debes de cerrar antes de abandonar la sesión." Choice: "T8: cierre demo-only + corrida automática (Recomendado)".
+  - Gateway `exec <account>/positions/<position_id>` `{"op":"close"}` and engine `close_position`, exactly as
+    `docs/gateway-api-v1.md` § `<account>/positions/<position_id>` and `docs/protocol-v1.md` § `close_position` and
+    § cTrader account define them: the whole open quantity, only positions opened by TickBrew's own orders
+    (`not_owned` otherwise), a reduce-only market order tied to the position, sent to cTrader as
+    `ProtoOAClosePositionReq`; its events matched to the pending close by position id.
+  - An automated demo run (BTCUSD over the weekend) exercises S7-S10, then closes every position its orders opened
+    and cancels its working orders through TickBrew, and compares the account's positions and orders with the state
+    before the run; anything left is printed and the run exits nonzero. The maintainer watches the run from the
+    cTrader app.
+
 ## Tasks
 
 | ID | Specs | Route | Status | Commit |
@@ -124,6 +139,10 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck FIXED) | `3fdd0e8`, `74d619f` |
 | T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon: NO BLOCKERS, 1 major + 2 minors fixed by Codex in `2ca1f83` (RED observed by Codex; 99 passed outside the sandbox), recheck 3/3 FIXED) | `85b6318`, `2ca1f83` |
 | T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier S1-S12 PASS (L19); maintainer session on NAS100 pending | `db9336b`, verifier record (L19) |
+| T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | pending | |
+| T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | pending | |
+| T8c | S13 | writer after T8b; `tickbrew-gateway` positions exec and `closes_position`; Risk: none (operation added) | pending | |
+| T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -330,3 +349,15 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   accounts (outside the local simulator). Still open from the orchestrator: the NAS100 long 0.01 smoke-test position
   55709243 (entry 27777.24), read through the Gateway; the account is hedging, so an opposite order would open a
   second position, and neither TickBrew (S2) nor `ctrader-probe` can close an arbitrary position.
+- **L21 (2026-12-18, maintainer, verbatim notes on the choices).** On closing the NAS100 smoke position: "Ya la cerré,
+  verificalo." (verified through the Gateway: 55709243 `flat 0.00`, no working orders). On the test session: "¿Que
+  vamos a probar, porque debo hacer esto yo desde cTrader..?  Estoy perdido con este paso, si ya escribiste los
+  adaptadores para abrir, debiste haber creado para poder cerrar posiciones.  Todo lo que tu abras automatico, lo
+  debes de cerrar antes de abandonar la sesión., yo solo puedo monitorear cTrader desde mi teléfono
+  esporadicamente, si veo algo abierto que no es ejercicio de alguna prueba que estes corriendo, la cerraré.." On
+  the phase close: "T8: cierre demo-only + corrida automática (Recomendado)" with "No entiendo como diseñaste algo
+  que no tiene manera de abrir y cerrar ordenes por igual." On the session: "Sí, detenla ahora (Recomendado)" with
+  "Estamos perdiendo tiempo de oro, el mercado cerrará y lo único que quedará abierto el fin de semana serán criptos
+  para realizar pruebas.." Cause: L3's minimal order path left closing positions out (S1 phase 2 list) while the
+  demo runs generated fills; corrected by S13. Session stopped and its scratch removed. Read-only probe: BTCUSD 85
+  spots in 6 s, ETHUSD 14. Contract for S13 written in `docs/protocol-v1.md` and `docs/gateway-api-v1.md`.
