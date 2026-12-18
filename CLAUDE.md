@@ -87,8 +87,9 @@ changes from that. Checks inside a feature (smoke tests of a task, browser measu
 orchestrator's: it runs them itself, in the browser with the Playwright tools, and removes the `.playwright-mcp/`
 directory they leave in the checkout. At the close of every feature:
 
-1. Leave a TickBrew session running (Gateway, engine and web client, started in the background from the feature
-   worktree) with the configuration that exercises the feature.
+1. Leave a TickBrew session running (Gateway and engine, plus a client only when the feature has one, started in
+   the background from the feature worktree) with the configuration that exercises the feature. The Vela web client
+   in `client/` is discarded (VISION.md § Client decision): do not start it for tests.
 2. Browser tests run in an isolated Chromium that the orchestrator launches in the background:
    `chromium-browser --user-data-dir=<mktemp -d profile> --no-first-run --no-default-browser-check
    --disable-extensions --disable-sync --disable-background-networking --new-window <url>`, stopped by its task
@@ -96,6 +97,21 @@ directory they leave in the checkout. At the close of every feature:
    step-by-step instructions: URL, user, what to click and what each step should show, including the feature's
    failure and `unknown` states.
 3. Record the maintainer's feedback in the feature document's `## Log` verbatim; it may reopen tasks.
+
+## Broker accounts (outside the local simulator)
+
+Maintainer rule (2026-12-18, verbatim): "Lo que abras en una cuenta agena al simulador local, siempre debe cerrarse
+antes de cualquier continuidad por seguridad."
+
+- Only demo 49906084 may be touched; a real account is a security failure.
+- Every position or working order the orchestrator, a writer or a tool opens on a broker account is closed or
+  canceled before the next step of the work, and before a handoff or a maintainer session. Before opening one, know
+  how it will be closed with the tools available (on a hedging account an opposite order opens a second position;
+  it does not close the first). If it cannot be closed with the available tools, do not open it.
+- After each demo run, read the account's positions and orders and compare them with the state before the run;
+  anything left from the run is closed at once or reported to the maintainer as the first item.
+- Guard every scripted submit: abort when a price is missing or out of range, never send a computed default.
+- Positions the maintainer opens in their own test session are theirs; the instructions say how to close them.
 
 ## Progress inventory
 

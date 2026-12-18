@@ -324,3 +324,9 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   recheck and push). Read-only probe, 8 s per symbol on the demo: NAS100 76 spots, US30 37, US500 7 (EURUSD about
   1 per second); USTEC and SPX500 do not exist at Fusion Markets. The maintainer session runs on NAS100 (tick 0.01,
   size increment 0.01) without the web client.
+- **L20 (2026-12-18, maintainer, verbatim):** "Dato adicional:  Ya cerré todas las posiciones abiertas que dejaste en
+  la demo de Fusion Markets en EURUSD.  Que esto no vuelva a pasar.  Lo que abras en una cuenta agena al simulador
+  local, siempre debe cerrarse antes de cualquier continuidad por seguridad." Rule added to CLAUDE.md § Broker
+  accounts (outside the local simulator). Still open from the orchestrator: the NAS100 long 0.01 smoke-test position
+  55709243 (entry 27777.24), read through the Gateway; the account is hedging, so an opposite order would open a
+  second position, and neither TickBrew (S2) nor `ctrader-probe` can close an arbitrary position.
