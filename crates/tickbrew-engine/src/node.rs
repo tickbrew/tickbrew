@@ -39,7 +39,8 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny, PositionEvent},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId, Venue,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Symbol, TraderId,
+        Venue,
     },
     instruments::{Cfd, Instrument, InstrumentAny},
     orders::{LimitOrder, MarketOrder, Order, OrderAny, StopLimitOrder, StopMarketOrder},
@@ -194,6 +195,8 @@ pub struct OrderRecord {
     /// A conversion of this stop started and the stop is not terminal yet: a client `cancel_order` or
     /// `modify_order` of it is `invalid_state`, and the engine's own cancel answers no client command.
     pub converting: bool,
+    /// The `position_id` this order closes (`close_position`); `None` for every other order.
+    pub closes_position: Option<String>,
 }
 
 /// Idempotency table and order records shared with the server. A command entry is a reservation from the
@@ -305,6 +308,17 @@ pub struct CancelSpec {
     pub commands: Commands,
 }
 
+/// A `close_position` the server reserved and handed to the node thread. The node thread finds the position in
+/// NautilusTrader's cache and either answers `error` or submits the closing order.
+#[derive(Debug, Clone)]
+pub struct CloseSpec {
+    pub command_id: String,
+    pub client_order_id: String,
+    pub account: AccountDef,
+    pub position_id: String,
+    pub commands: Commands,
+}
+
 /// A validated modify handed to the node thread. At least one of the values is present.
 #[derive(Debug, Clone)]
 pub struct ModifySpec {
@@ -325,6 +339,7 @@ pub enum NodeCommand {
     Submit(SubmitSpec),
     Cancel(CancelSpec),
     Modify(ModifySpec),
+    ClosePosition(CloseSpec),
     /// Stop the node cleanly (state saved, cache database closed), then end the thread.
     Shutdown,
 }
@@ -1932,6 +1947,7 @@ async fn driver(
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
+                        NodeCommand::ClosePosition(spec) => close_position(&spec, &cache, trader_id, &meta, &out),
                         NodeCommand::Shutdown => {
                             handle.stop();
                             return;
@@ -2195,6 +2211,7 @@ impl Env<'_> {
                     cancel: None,
                     modify: None,
                     converting: false,
+                    closes_position: None,
                 },
             );
             id
@@ -2873,15 +2890,185 @@ fn submit(
     dispatch_submit(&order, trader_id, client_id);
 }
 
+/// Why a position cannot be closed by TickBrew, from the facts of the cached position: `None` when it can.
+fn close_refusal(strategy_id: &str, open: bool, position_id: &str) -> Option<(ErrorCode, String)> {
+    if !open {
+        return Some((
+            ErrorCode::InvalidState,
+            format!("position {position_id} is closed"),
+        ));
+    }
+    if strategy_id != STRATEGY_ID {
+        return Some((
+            ErrorCode::NotOwned,
+            format!("position {position_id} was not opened by TickBrew"),
+        ));
+    }
+    None
+}
+
+/// Answers a `close_position` that never reached NautilusTrader with `error` and releases its reservation.
+fn refuse_close(
+    spec: &CloseSpec,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+    code: ErrorCode,
+    message: String,
+) {
+    {
+        let mut registry = registry(&spec.commands);
+        registry.commands.remove(&command_key(&spec.command_id));
+        registry.orders.remove(&spec.client_order_id);
+    }
+    let _ = out.send(EngineMessage::Error {
+        command_id: Some(spec.command_id.clone()),
+        code,
+        message,
+    });
+}
+
+/// Closes the whole open quantity of a position TickBrew opened: a reduce-only GTC market order on the opposite
+/// side, submitted through the risk engine tied to the position. Its events carry the close's `command_id`.
+fn close_position(
+    spec: &CloseSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+) {
+    let position_id = PositionId::from(spec.position_id.as_str());
+    let nautilus_account = AccountId::from(spec.account.nautilus_account().as_str());
+    let found = {
+        let cache = cache.borrow();
+        cache
+            .position(&position_id)
+            .filter(|p| p.account_id == nautilus_account)
+            .map(|p| {
+                (
+                    p.strategy_id.to_string(),
+                    p.is_open(),
+                    p.instrument_id,
+                    p.side,
+                    p.quantity,
+                )
+            })
+    };
+    let Some((strategy_id, open, instrument_id, position_side, quantity)) = found else {
+        refuse_close(
+            spec,
+            out,
+            ErrorCode::UnknownPosition,
+            format!(
+                "account {} has no position {}",
+                spec.account.name, spec.position_id
+            ),
+        );
+        return;
+    };
+    if let Some((code, message)) = close_refusal(&strategy_id, open, &spec.position_id) {
+        refuse_close(spec, out, code, message);
+        return;
+    }
+    let side = match position_side {
+        PositionSide::Long => OrderSide::Sell,
+        PositionSide::Short => OrderSide::Buy,
+        _ => {
+            refuse_close(
+                spec,
+                out,
+                ErrorCode::InvalidState,
+                format!("position {} is flat", spec.position_id),
+            );
+            return;
+        }
+    };
+    let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
+    let client_id = ClientId::new(spec.account.venue.as_str());
+    let params = OrderParams {
+        trader_id,
+        strategy_id: StrategyId::from(STRATEGY_ID),
+        instrument_id,
+        client_order_id,
+        side,
+        quantity,
+        order_type: OrderType::Market,
+        price: None,
+        trigger_price: None,
+        emulation_trigger: None,
+        reduce_only: true,
+        init_id: UUID4::new(),
+        ts_init: UnixNanos::from(now_ns()),
+    };
+    let order = match new_order(&params) {
+        Ok(order) => order,
+        Err(NewOrderError::MissingPrice(ty)) => {
+            refuse_close(
+                spec,
+                out,
+                ErrorCode::InvalidValue,
+                format!("{} order lacks a required price", ty.as_str()),
+            );
+            return;
+        }
+        Err(NewOrderError::Invalid(e)) => {
+            refuse_close(spec, out, ErrorCode::InvalidValue, e.to_string());
+            return;
+        }
+    };
+    let symbol = instrument_id.symbol.to_string();
+    if let Some(record) = registry(&spec.commands)
+        .orders
+        .get_mut(&spec.client_order_id)
+    {
+        record.symbol.clone_from(&symbol);
+    }
+    meta.borrow_mut().insert(
+        client_order_id,
+        OrderMeta::new(
+            &spec.command_id,
+            &spec.client_order_id,
+            &spec.commands,
+            &spec.account.name,
+            &symbol,
+            OrderType::Market,
+            StopInMarket::Reject,
+        ),
+    );
+    if let Err(e) =
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), Some(position_id), Some(client_id), false)
+    {
+        meta.borrow_mut().remove(&client_order_id);
+        refuse_close(spec, out, ErrorCode::InvalidValue, e.to_string());
+        return;
+    }
+    let _ = out.send(EngineMessage::CommandReceived {
+        command_id: spec.command_id.clone(),
+        client_order_id: spec.client_order_id.clone(),
+        duplicate: false,
+    });
+    dispatch_submit_for(&order, trader_id, client_id, Some(position_id));
+}
+
 /// Hands a new order to NautilusTrader: to the `OrderEmulator` when the order has an emulation trigger (the
 /// Strategy layer does that in NautilusTrader, and TickBrew has none), otherwise to the risk engine. The command
 /// path of a client's submit and of a conversion's market order.
 fn dispatch_submit(order: &OrderAny, trader_id: TraderId, client_id: ClientId) {
+    dispatch_submit_for(order, trader_id, client_id, None);
+}
+
+/// [`dispatch_submit`] for an order tied to `position_id` (a position close).
+fn dispatch_submit_for(
+    order: &OrderAny,
+    trader_id: TraderId,
+    client_id: ClientId,
+    position_id: Option<PositionId>,
+) {
     let cmd = SubmitOrder::from_order(
         order,
         trader_id,
         Some(client_id),
-        None,
+        position_id,
         UUID4::new(),
         UnixNanos::from(now_ns()),
     );
@@ -3250,6 +3437,7 @@ mod tests {
                 cancel: None,
                 modify: None,
                 converting: false,
+                closes_position: None,
             },
         );
         let m = OrderMeta::new(
@@ -3513,5 +3701,21 @@ mod tests {
                 other => panic!("{event:?}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_position_not_opened_by_tickbrew_is_not_owned_and_a_closed_one_is_invalid_state() {
+        // Ownership is the strategy of the position: reconciliation creates positions under another one.
+        assert_eq!(close_refusal(STRATEGY_ID, true, "P-1"), None);
+        let external = close_refusal("EXTERNAL", true, "P-1").unwrap();
+        assert_eq!(external.0, ErrorCode::NotOwned);
+        assert!(external.1.contains("P-1"), "{}", external.1);
+        let closed = close_refusal(STRATEGY_ID, false, "P-1").unwrap();
+        assert_eq!(closed.0, ErrorCode::InvalidState);
+        // A closed external position is reported as closed first: there is nothing left to close.
+        assert_eq!(
+            close_refusal("EXTERNAL", false, "P-1").unwrap().0,
+            ErrorCode::InvalidState
+        );
     }
 }
