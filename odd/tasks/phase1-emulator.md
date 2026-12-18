@@ -379,3 +379,15 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   nuevo..?" Consequence: the feature-close CLI test is run by the orchestrator, which documents what each command
   does, how, and whether it works; the maintainer does not run it. Forex and index CFDs close at 22:00 UTC Friday;
   T9 uses BTCUSD, which trades through the weekend.
+- **L24 (2026-12-18, maintainer and orchestrator).** Maintainer, verbatim: "Otra cosa que debes notar, Gemini acaba de
+  sacar su nuevo modelo Helium para tareas mecánicas me parece,  considera ese 12% que nos queda de cuota para
+  evaluarlo y ver si conviene modificar los parámetros de nuestro arnés actuales.." Measured
+  (`/var/tmp/tickbrew-phase1/ab/run2.sh`, `summary2.txt`): on the L17 lookup question (8 known facts)
+  `gemini-helium-low` 16 s 8/8 209 words, `gemini-helium-medium` 22 s 8/8 235 words, control `gemini-4-hydrogen-low`
+  16 s 8/8 126 words. On a review of the pre-fix T8b/T8c range (2131bf7..8d2ba5c, worktree removed afterwards),
+  `gemini-helium-high` took 110 s and about 2% of the 5-hour pool; it found 4 of Neon's 7 findings: the reused close
+  command_id, submit/close id confusion, Gateway idempotency and the CLI exit code. It graded the two blockers as
+  majors and missed the blank position_id engine panic (blocker) and the misplaced doc comment. Decision: no harness
+  change. Scout and digest stay on Hydrogen low (same accuracy and speed, shorter answers that cost fewer Claude
+  tokens to read); review stays on Neon high. Not measured yet: Helium as the boilerplate writer (now Hydrogen
+  medium) and as the verifier (now Hydrogen high); try it on the next fully specified boilerplate unit.
