@@ -15,7 +15,8 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | Role | Runs as | Writes |
 | --- | --- | --- |
 | Orchestrator / architect | Claude Opus (this session) | Orchestration artifacts only: `odd/tasks/*.md`, `docs/*.md` design contracts, `CLAUDE.md`, `.claude/**`, `tools/agy/**`, git commits |
-| Explorer / context scout | `tools/agy/scout.sh` (Gemini Hydrogen, plan mode, read-only) | Nothing; returns a compact summary |
+| Explorer / context scout | `tools/agy/scout.sh` (Gemini Hydrogen low, plan mode, read-only; `TICKBREW_SCOUT_MODEL=gemini-4-hydrogen-medium` when an answer comes back incomplete) | Nothing; returns a compact summary |
+| Digest | `tools/agy/digest.sh FILE... -- QUESTION` (Gemini Hydrogen low through the scout, read-only) | Nothing; returns a short table of counts and values from long outputs |
 | Code writer (primary) | `tools/agy/write.sh` (Claude Sonnet via agy, accept-edits, command allow-list) | Source code and tests inside its allowed edit surfaces |
 | Code writer (fallback) | `tickbrew-writer` sub-agent (Claude Sonnet in Claude Code) | Same, when the agy writer fails or its quota is spent |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
@@ -71,6 +72,10 @@ Rules:
      `grep -E "^test result|FAILED|panicked|^error|^warning"`, never the full output.
    - Writers run only the focused tests of their unit; the orchestrator runs clippy and the full suites as
      background Bash commands and reads only their summaries.
+   - Long outputs (cargo logs, demo-run JSONL, writer reports) go through `tools/agy/digest.sh`; the orchestrator
+     reads the digest and spot-checks one count or line, never the whole file. Model choice measured on
+     2026-12-18 (L17): for lookups Hydrogen low matched medium, Neon and Carbon (8/8) in 33 s with the shortest
+     answer; Carbon was the slowest and costliest and is not used.
    - Check the quota yourself before launching a Claude writer: `tokscale usage --light --no-spinner` (Claude
      section only; never copy account names or emails from its output). Below about 35% of the 5-hour window left,
      do only work that spends no Claude Pro quota (agy, Gemini, docs) and prepare the handoff.

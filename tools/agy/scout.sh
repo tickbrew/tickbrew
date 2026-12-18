@@ -17,7 +17,7 @@ source "$here/lib.sh"
 
 usage() { echo "usage: tools/agy/scout.sh [--add-dir DIR]... [--cargo-registry] [--] QUESTION" >&2; exit 2; }
 
-model="${TICKBREW_SCOUT_MODEL:-gemini-4-hydrogen-medium}"
+model="${TICKBREW_SCOUT_MODEL:-gemini-4-hydrogen-low}"
 # --print takes the prompt as its value, so it is appended last.
 # No --disable-slash-commands: with it, agy 1.5.27 ignores --mode plan (observed warning), which would drop
 # the read-only mode. The prompt always starts with the preamble, so no slash command can expand.
