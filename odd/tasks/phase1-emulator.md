@@ -15,7 +15,8 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
   retenidas tras un reinicio."
   - Not in scope (phase 2): brackets, the crossed-stop policy for users, custody and portfolio overlays in the
     egui-charts client, Gateway representation of orders restored after an engine restart, closing positions from
-    TickBrew, amending a position's stop loss from TickBrew, the embedded cache backend and the installer.
+    TickBrew other than the demo-only close of positions TickBrew opened (S13, L21), amending a position's stop
+    loss from TickBrew, the embedded cache backend and the installer.
 - **S2 — Safety invariants** (each is a test; unchanged ones keep their tests). Maintainer, verbatim (handoff): "Solo
   la cuenta demo 49906084; tocar una cuenta real es una falla de seguridad."
   - The session still connects only to `demo.ctraderapi.com` (loopback for tests), still requires
@@ -122,7 +123,8 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
     `docs/gateway-api-v1.md` § `<account>/positions/<position_id>` and `docs/protocol-v1.md` § `close_position` and
     § cTrader account define them: the whole open quantity, only positions opened by TickBrew's own orders
     (`not_owned` otherwise), a reduce-only market order tied to the position, sent to cTrader as
-    `ProtoOAClosePositionReq`; its events matched to the pending close by position id.
+    `ProtoOAClosePositionReq`; its events matched to the pending close by the close's client order id, which
+    cTrader echoes from the request's `clientMsgId` (L26), and by position id only for a closing order without one.
   - An automated demo run (BTCUSD over the weekend) exercises S7-S10, then closes every position its orders opened
     and cancels its working orders through TickBrew, and compares the account's positions and orders with the state
     before the run; anything left is printed and the run exits nonzero. The maintainer watches the run from the
@@ -138,11 +140,12 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done, independent verifier PASS (L19) (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
 | T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck FIXED) | `3fdd0e8`, `74d619f` |
 | T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon: NO BLOCKERS, 1 major + 2 minors fixed by Codex in `2ca1f83` (RED observed by Codex; 99 passed outside the sandbox), recheck 3/3 FIXED) | `85b6318`, `2ca1f83` |
-| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier S1-S12 PASS (L19); maintainer session on NAS100 pending | `db9336b`, verifier record (L19) |
-| T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | done; Neon blockers fixed (recheck 5/5 FIXED, L22); verifier recheck S2/S13 pending | 2131bf7, 5e90582 |
-| T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | done; Neon blockers fixed in 855f4ae (recheck 7/7 FIXED, L22); verifier recheck S13 pending | ccbf1d6, 855f4ae |
+| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier S1-S12 PASS (L19); maintainer session not needed (L28): phase summary instead | `db9336b`, verifier record (L19) |
+| T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | done; Neon blockers fixed (recheck 5/5 FIXED, L22); independent verifier S2, S13 PASS (L27) | 2131bf7, 5e90582 |
+| T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | done; Neon blockers fixed in 855f4ae (recheck 7/7 FIXED, L22); independent verifier S13 PASS (L27) | ccbf1d6, 855f4ae |
 | T8c | S13 | writer after T8b; `tickbrew-gateway` positions exec and `closes_position`; Risk: none (operation added) | done; review majors fixed in 855f4ae | 8d2ba5c, 4b0c316, 855f4ae |
-| T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | pending | |
+| T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | done: run 1 (L25) S13 failed → T10; run 2 (L27) exit 0, closing orders `filled`, account clean before and after | `ceeeb32`, L27 record |
+| T10 | S13 | writer (agy `write.sh` first, CLAUDE.md rule 6): first the probe records the closing order fields the adapter matches on, the orchestrator runs it on the demo, then the adapter matches cTrader's real closing order with a RED test built from those fields; Risk: item 2 (close guard) → Neon review, verifier recheck | done: T10a probe fields; measurement (L26); T10b fix; Neon NO BLOCKERS, 2 majors fixed (recheck 2/2 FIXED); T10c CLI help (L27); independent verifier S2, S13 PASS | `4ffdd28`, `e67dc6f`, `477084e`, `d6db324` |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -391,3 +394,82 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   change. Scout and digest stay on Hydrogen low (same accuracy and speed, shorter answers that cost fewer Claude
   tokens to read); review stays on Neon high. Not measured yet: Helium as the boilerplate writer (now Hydrogen
   medium) and as the verifier (now Hydrogen high); try it on the next fully specified boilerplate unit.
+- **L25 (2026-12-19, orchestrator).** Verifier recheck of S2/S13 (base `cb5aace`), run on Hydrogen high (171 s) and
+  on Helium high (128 s) to evaluate Helium as the verifier: both S2 PASS; both left S13 NOT VERIFIED for missing
+  evidence only (unit suites, `tickbrew-engine --test ctrader`, T9) and proposed overlapping regression probes
+  (partial-fill close, `MarketRange` close, `not_owned` end to end, Gateway vs engine in-flight close states). The
+  extra evidence passed: proto 47/0, engine lib 39/0, gateway lib 65/0, `tickbrew --bin tickbrew` 7/0 (the crate has
+  no `--lib`), progress_inventory 11/0, engine ctrader 13/0; execution_client 40/0, session 39/0, protocol 82/0,
+  e2e 47/0, cli 47/0. The maintainer updated the system to Rust 1.100.1 (Fedora) during the session: every artifact
+  was rebuilt on it; `cargo fmt --all --check` and the CI clippy command pass. Confirmed doc findings fixed: the
+  positions `state` bullet sat under `<account>/positions/<position_id>`; single-order `watch` was undocumented; the
+  CLI section omitted `close` (generated UUID, followed at its closing order, `refused` exits `6`); S1 still listed the
+  demo-only close as out of scope. Still open for a writer: CLI help says "one order (read only)".
+  T9 run 1 (BTCUSD, 03:55-04:14 UTC, `/var/tmp/tickbrew-phase1/t9/out-20261219T0353/`). Before the run the script was
+  hardened: cleanup after S9 (balance about 1000 USD), S10 triggers at `d`, a wait until both restored S10 orders log
+  `OrderReleased` (the restarted Gateway cannot see or cancel them), engine stopped first and Valkey left up until the
+  account was checked. Account before and after, read with `ctrader-probe` without `--trade`: 0 positions, 0 orders.
+  S7: BTCUSD did not reach the triggers in 180 s, the three Local orders stayed `emulated` and were canceled (S7
+  release was verified in T7). S9: the crossed Local stop was released at once and filled. S8: held orders stayed
+  `emulated` through the data cut and the link cut; a crossed stop submitted during the data cut filled; one submitted
+  during the link cut was denied locally ("the cTrader execution client is not connected"). S10: both orders restored
+  from Valkey were released after the restart (`O-20261219-000011`, `-000012`). S13 FAILED: cTrader closed all four
+  positions (deal offsets in `probe-after.jsonl`), but every TickBrew closing order stayed `submitted` with no fill,
+  and the Gateway still showed position 55733426 `open` 63 s after its close, so the run exited 1. The engine log
+  shows cTrader's closing order arriving as an external order (`Created external order tb-14 (36641599) ...
+  [ACCEPTED]`, then `Reconciling fill for tb-14`) instead of matching the pending close `O-20261219-000005`.
+  Hypothesis, not measured: the adapter matches a pending close by `order.positionId` of the execution event
+  (`execution.rs` `tracked_events`, `is_close_position_order`), the scripted tests set it, and the real event may
+  carry it only in `position.positionId` (what the T3 probe recorded) or differ in another matched field. Next: T10.
+- **L26 (2026-12-19, orchestrator).** T10a `4ffdd28` (agy `write.sh`; the boilerplate writer on
+  `gemini-helium-medium` stopped after 9 s because `boilerplate.sh` allows no commands and the prompt asked for
+  RED/GREEN, so Helium as boilerplate writer is still not measured): the probe's execution answers carry the order
+  fields the close matcher reads (probe tests 1 + 8 + 22 + 11 passed). Measured on demo 49906084 with
+  `ctrader-probe --account 49906084 --symbol BTCUSD --trade --stops-beyond-market` (`/var/tmp/tickbrew-phase1/t10/`;
+  account 0 positions, 0 orders before and after; `left_open` empty): for all 4 closes, the closing order's ORDER_ACCEPTED
+  and ORDER_FILLED carry `clientOrderId` equal to the `clientMsgId` of the `ProtoOAClosePositionReq` (`probe-35`,
+  `probe-37`, `probe-41`, `probe-44`), `closingOrder: true`, `orderType: MARKET`, `isStopOut: null`, and
+  `order.positionId` equal to the position. Root cause of the T9 failure: TickBrew's session names requests `tb-N`, so
+  the closing order arrived with `clientOrderId: "tb-14"` and `is_close_position_order` refuses any closing order with
+  a client order id; the scripted tests built closing orders without one. The positionId hypothesis of L25 was wrong.
+  Fix (T10b, prompt `/var/tmp/tickbrew-phase1/prompts/t10b.md`): the session gains `request_with_id`, and the adapter
+  sends the close with the close order's `client_order_id` as `clientMsgId`, so cTrader echoes it and the existing
+  `c:` lookup matches; the `p:` fallback and the refusal of foreign client order ids stay. Same run, recorded for S4:
+  new buy and sell stops beyond the market were accepted and filled at once; an amended stop beyond the market was
+  replaced and filled; a position stop loss amended beyond the market was refused with `TRADING_BAD_STOPS`.
+- **L27 (2026-12-19, orchestrator).** T10 closed. Neon review of T10a-T10b (`/var/tmp/tickbrew-phase1/review-t10.md`):
+  NO BLOCKERS, 2 majors (a dropped `request_with_id` future released its reserved id, so it could be sent again with
+  an unknown outcome; a `tb-` close client order id ended `rejected` instead of `denied`), fixed in `477084e` by agy
+  with RED observed; recheck 2/2 FIXED, NO BLOCKERS. Orchestrator checks at `477084e`: session 44/0, execution_client
+  42/0, engine ctrader 13/0, e2e 47/0, fault-switches 103/0, fmt and CI clippy clean. T9 run 2 (BTCUSD, 04:42-05:07
+  UTC, `/var/tmp/tickbrew-phase1/t9/out-20261219T0442/`): exit 0, nothing left; account 0 positions, 0 orders before
+  and after by `ctrader-probe`; all three TickBrew closing orders reached `filled` with their price; no external order
+  after the restart (the 16 at the first start are the startup reconciliation of the probe's historical orders). S7:
+  triggers not reached again (quiet market; verified in T7). S8 and S9 as in run 1. S10: `O-20261219-000011` and
+  `-000012` were restored from Valkey after the restart (`Emulating`); `-000012` was released, `-000011` did not reach its
+  trigger in 900 s and died with the engine, which the script stops first. Independent verifier rerun of S2/S13 with
+  that evidence (base `cb5aace`): Hydrogen high 204 s and Helium high 107 s, both S2 PASS and S13 PASS
+  (`/var/tmp/tickbrew-phase1/verify2-*.md`); inventory rows for closing positions set to verified. On both verifier
+  passes Helium matched Hydrogen's verdicts in about half the time; its findings overlapped Hydrogen's. Feature-close CLI
+  check run by the orchestrator (L23) on the local simulator: 34 checks, all as the contract says, recorded in
+  `docs/cli-phase1-check.md`; it found the help calling one order "read only", fixed in `d6db324` (T10c: the agy
+  Claude quota ran out after the RED assertion, about 159 h to reset; finished on `tickbrew-writer`). Follow-ups, not
+  blocking: the Gateway does not block a second close while a closing order is `partially_filled` (the engine refuses
+  it, leaving a `refused` record); the Valkey restart test passes when `TICKBREW_TEST_VALKEY` is unset instead of being
+  ignored; the verifiers' regression probes (partial-fill close, `MarketRange` close, `not_owned` end to end). Open for
+  the maintainer: the T7 maintainer session (S12) and publishing the branch.
+- **L28 (2026-12-19, maintainer choices, verbatim).** Publishing: "Push y PRs stacked-to-main (Recomendado)". Maintainer
+  test session (S12): "Sin sesión; cierro la fase así (Recomendado)", with the note: "Dame un resumen al cierre de la
+  fase de que fue lo que hiciste, de que es capáz con esto ya TickBrew en su SIM y con cTrader y que es lo que le hace
+  falta en base a su proyección en función operativa." Verifier: "Helium high por defecto (Recomendado)":
+  `tools/agy/verify.sh` defaults to `gemini-helium-high` and CLAUDE.md rule 7 says so; escalation to Neon is unchanged.
+  T7 closes without a maintainer session; the phase summary goes to the maintainer in the chat.
+- **L29 (2026-12-19, orchestrator).** Published as a stacked-to-main chain (L28), one honest slicing pass by work unit
+  over contiguous commit ranges from `7129c0b`; changed lines per PR (additions plus deletions): #45
+  `phase1/01-contracts` to `838fdfc` (240), #46 `02-probe-stops` to `582fa9f` (1141), #47 `03-ctrader-orders` to
+  `0ee04b5` (1769), #48 `04-cache-database` to `1f51fa1` (1123), #49 `05-harness-verifier` to `5d886bd` (214), #50
+  `06-local-custody` to `74d619f` (1259), #51 `07-fault-switches` to `2ca1f83` (1373), #52 `08-demo-runs` to `016cb7d`
+  (229), #53 `09-close-position-core` to `ccbf1d6` (1087), #54 `10-close-position-gateway` to `c6630e6` (1625), #55
+  `11-real-close-match` to the end of this branch (903 plus this entry). Eight slices exceed 400 lines; each is one
+  behavior with its tests and docs, so their bodies recommend `size:exception`. Merge in order; GitHub retargets the
+  next PR to `main` after each merge (the repository merges with merge commits). Phase 1 is complete.

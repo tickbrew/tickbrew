@@ -1752,6 +1752,13 @@ fn read_and_watch_help_list_the_resources_including_positions() {
             ),
             "{command} help: {text}"
         );
+        assert!(
+            text.lines().any(
+                |line| line.contains("adapter:/<account>/orders/<order command_id>")
+                    && line.contains("one order (watch: snapshot, then order_update)")
+            ),
+            "{command} help: {text}"
+        );
         // Accounts answer 404 on watch: the help says they are read only.
         for line in text.lines().filter(|l| {
             let t = l.trim_start();

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Independent verifier: Gemini Neon through agy in plan mode (read-only) over the committed changes since BASE_REF.
+# Independent verifier: Gemini Helium (escalating to Neon) through agy in plan mode (read-only) over the committed changes since BASE_REF.
 # It reads the whole feature document, checks every spec item (S#) against the code and the evidence files, and
 # returns a verdict per S# plus regression probes as text. It never edits the repository; the probes go to a writer.
 # Plan mode mounts every directory read-only, so the verifier cannot run cargo (observed: "Read-only file system").
@@ -20,10 +20,11 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tools/agy/lib.sh
 source "$here/lib.sh"
 
-# Hydrogen by default: the adversarial defect hunt is Neon's cross review (review.sh); the per-S# check against code
-# and evidence is more mechanical. Escalate to Neon (TICKBREW_VERIFY_MODEL=gemini-4-neon-high) the S# that Hydrogen
+# Helium by default (maintainer choice, odd/tasks/phase1-emulator.md L28: same verdicts as Hydrogen high in about half
+# the time on two runs). The adversarial defect hunt is Neon's cross review (review.sh); the per-S# check against code
+# and evidence is more mechanical. Escalate to Neon (TICKBREW_VERIFY_MODEL=gemini-4-neon-high) the S# that Helium
 # marks FAIL, or a high-risk S# it leaves NOT VERIFIED without a clear cause, before acting on it.
-model="${TICKBREW_VERIFY_MODEL:-gemini-4-hydrogen-high}"
+model="${TICKBREW_VERIFY_MODEL:-gemini-helium-high}"
 evidence=()
 while [[ $# -gt 0 && "$1" == --evidence ]]; do
   [[ $# -ge 2 && -f "$2" ]] || { echo "error: --evidence needs an existing file" >&2; exit 2; }

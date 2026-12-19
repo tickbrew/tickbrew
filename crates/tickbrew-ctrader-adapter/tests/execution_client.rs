@@ -1578,7 +1578,9 @@ fn close_requests(fx: &Fx) -> Vec<ProtoOaClosePositionReq> {
     fx.server.requests(P::ProtoOaClosePositionReq)
 }
 
-/// The closing order as cTrader reports it: no client order id, `closingOrder` true and the position it closes.
+/// A closing order with no client order id, `closingOrder` true and the position it closes: what the adapter
+/// matches by position id (the fallback). cTrader itself echoes the close request's `clientMsgId` as the client order
+/// id (measured on the demo, L26): see [`closing_order_of`].
 fn closing_order(id: i64, position_id: i64) -> ProtoOaOrder {
     ProtoOaOrder {
         order_id: id,
@@ -1592,12 +1594,34 @@ fn closing_order(id: i64, position_id: i64) -> ProtoOaOrder {
     }
 }
 
+/// The closing order as cTrader really reports it: it carries the `clientMsgId` of the `ProtoOAClosePositionReq`
+/// as its client order id, which the adapter sends as the close order's client order id.
+fn closing_order_of(coid: ClientOrderId, id: i64, position_id: i64) -> ProtoOaOrder {
+    ProtoOaOrder {
+        client_order_id: Some(coid.to_string()),
+        ..closing_order(id, position_id)
+    }
+}
+
+/// The `clientMsgId` of every close request on the wire, in order.
+fn close_msg_ids(fx: &Fx) -> Vec<Option<String>> {
+    fx.server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| m.payload_type == P::ProtoOaClosePositionReq as u32)
+        .map(|(_, m)| m.client_msg_id.clone())
+        .collect()
+}
+
 // S13: a reduce-only market order tied to a position is sent as `ProtoOAClosePositionReq` (never as a new order),
-// and the closing order that cTrader reports without a client order id reaches NautilusTrader as accepted then filled
-// for that client order, once; the pending close is forgotten when the order is terminal.
+// and a closing order that cTrader reports without a client order id (the fallback; cTrader echoes one for the
+// closes it creates) reaches NautilusTrader as accepted then filled for that client order, once; the pending close
+// is forgotten when the order is terminal.
 #[tokio::test]
-async fn a_reduce_only_market_order_with_a_position_closes_it_and_its_events_are_matched_by_position_id()
- {
+async fn a_closing_order_without_a_client_order_id_is_matched_to_the_pending_close_by_position_id()
+{
     let mut fx = connected().await;
     let order = reducing_market(OrderSide::Sell, true);
     let coid = order.client_order_id();
@@ -1675,9 +1699,18 @@ fn close_cmd_as(client_order_id: &str, position: &str) -> SubmitOrder {
     cmd
 }
 
-/// The fill of a closing order of `position_id`, with its deal.
-fn closing_fill(order_id: i64, position_id: i64, deal_id: i64) -> ProtoMessage {
-    let mut filled = closing_order(order_id, position_id);
+/// The fill of the closing order that carries the close's client order id (what cTrader sends), with its deal.
+fn closing_fill_of(
+    coid: ClientOrderId,
+    order_id: i64,
+    position_id: i64,
+    deal_id: i64,
+) -> ProtoMessage {
+    fill_of(closing_order_of(coid, order_id, position_id), deal_id)
+}
+
+fn fill_of(mut filled: ProtoOaOrder, deal_id: i64) -> ProtoMessage {
+    let (order_id, position_id) = (filled.order_id, filled.position_id.unwrap());
     filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
     filled.executed_volume = Some(100_000);
     let mut closing_deal = deal(deal_id, ProtoOaDealStatus::Filled);
@@ -1718,7 +1751,7 @@ async fn pending_close(fx: &mut Fx) -> ClientOrderId {
 async fn assert_close_accepted_as(fx: &mut Fx, coid: ClientOrderId, venue_id: i64) {
     fx.server.push(execution_event(
         ProtoOaExecutionType::OrderAccepted,
-        Some(closing_order(venue_id, 701)),
+        Some(closing_order_of(coid, venue_id, 701)),
         None,
         None,
     ));
@@ -1729,8 +1762,106 @@ async fn assert_close_accepted_as(fx: &mut Fx, coid: ClientOrderId, venue_id: i6
     assert_eq!(a.venue_order_id, VenueOrderId::new(venue_id.to_string()));
 }
 
-// S13: an order that carries a client order id is never the pending close (cTrader's closing order has none): it is
-// reported as before, and the pending close is still unbound afterwards. An empty client order id counts as absent.
+// S13: cTrader copies the `clientMsgId` of a `ProtoOAClosePositionReq` into `order.clientOrderId` of the closing
+// order's events (measured on the demo, L26), so the adapter sends the close under the close order's client order id.
+// The closing order's accepted and filled events then reach NautilusTrader for that client order, and none goes out
+// as an external order.
+#[tokio::test]
+async fn a_closing_order_echoing_the_close_request_client_msg_id_is_matched_to_the_close() {
+    let mut fx = connected().await;
+    let order = reducing_market(OrderSide::Sell, true);
+    let coid = order.client_order_id();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaClosePositionReq,
+        ProtoOaExecutionType::OrderAccepted,
+        closing_order_of(coid, 501, 701),
+    )]);
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    let OrderEventAny::Submitted(s) = order_event(&mut fx).await else {
+        panic!("expected OrderSubmitted")
+    };
+    assert_eq!(s.client_order_id, coid);
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted for the close, not a report of an external order")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(close_msg_ids(&fx), vec![Some(coid.to_string())]);
+    assert_eq!(close_requests(&fx).len(), 1);
+
+    fx.server.push(closing_fill_of(coid, 501, 701, 8001));
+    let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
+        panic!("expected OrderFilled for the close, not a report of an external order")
+    };
+    assert_eq!(f.client_order_id, coid);
+    assert_eq!(f.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(f.trade_id.to_string(), "8001");
+    assert_eq!(f.order_side, OrderSide::Sell);
+    assert_eq!(f.last_qty.as_decimal(), dec("1000"));
+    assert_eq!(f.position_id, Some(PositionId::from("701")));
+    // Nothing else went out: no order status report or fill report of an external order.
+    no_event(&mut fx).await;
+    assert_eq!(fx.client.stats().events_dropped, 0);
+    assert!(
+        new_orders(&fx).is_empty(),
+        "a close was sent as a new order"
+    );
+}
+
+// S13: cTrader echoes whatever `clientMsgId` the request carried, so the closing order is matched by the id found
+// on the wire, never by a name the test knows beforehand: its events, pushed with the request's own id as their
+// client order id, are the close's.
+#[tokio::test]
+async fn the_closing_order_is_matched_by_the_client_msg_id_the_close_request_carried_on_the_wire() {
+    let mut fx = connected().await;
+    fx.server
+        .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
+    let order = reducing_market(OrderSide::Sell, true);
+    let coid = order.client_order_id();
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let wire_id = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(Some(id)) = close_msg_ids(&fx).into_iter().next() {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the close request did not reach the wire");
+    let echoed = ClientOrderId::from(wire_id.as_str());
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(closing_order_of(echoed, 501, 701)),
+        None,
+        None,
+    ));
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted: the echoed client order id {wire_id} is not the close's")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::from("501"));
+    fx.server.push(closing_fill_of(
+        ClientOrderId::from(wire_id.as_str()),
+        501,
+        701,
+        8001,
+    ));
+    let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
+        panic!("expected OrderFilled")
+    };
+    assert_eq!(f.client_order_id, coid);
+    assert_eq!(f.trade_id.to_string(), "8001");
+    no_event(&mut fx).await;
+}
+
+// S13: a closing order that carries a client order id other than the close's is never the pending close (the
+// close's own closing order echoes its id, or has none): it is reported as before, and the pending close is still
+// unbound afterwards. An empty client order id counts as absent (the position id fallback).
 #[tokio::test]
 async fn a_closing_order_event_with_a_client_order_id_is_not_matched_to_the_pending_close() {
     let mut fx = connected().await;
@@ -1778,7 +1909,7 @@ async fn a_second_closing_order_of_the_position_does_not_touch_a_close_in_flight
     fx.server.set_queue(vec![answer(
         P::ProtoOaClosePositionReq,
         ProtoOaExecutionType::OrderAccepted,
-        closing_order(501, 701),
+        closing_order_of(coid, 501, 701),
     )]);
     fx.client.submit_order(close_cmd(&order, "701")).unwrap();
     assert!(matches!(
@@ -1815,7 +1946,7 @@ async fn a_second_closing_order_of_the_position_does_not_touch_a_close_in_flight
     ));
     no_event(&mut fx).await;
 
-    fx.server.push(closing_fill(501, 701, 8001));
+    fx.server.push(closing_fill_of(coid, 501, 701, 8001));
     let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
         panic!("expected OrderFilled")
     };
@@ -1917,7 +2048,7 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
     assert_no_new_orders_and_no_amend(&fx);
 
     // Terminal: the position can be closed again.
-    fx.server.push(closing_fill(501, 701, 8001));
+    fx.server.push(closing_fill_of(first, 501, 701, 8001));
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Filled(_)
@@ -1926,7 +2057,7 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
     fx.server.set_queue(vec![answer(
         P::ProtoOaClosePositionReq,
         ProtoOaExecutionType::OrderAccepted,
-        closing_order(504, 701),
+        closing_order_of(ClientOrderId::from("O-close-4"), 504, 701),
     )]);
     fx.client
         .submit_order(close_cmd_as("O-close-4", "701"))
@@ -1940,6 +2071,11 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
     };
     assert_eq!(a.client_order_id, ClientOrderId::from("O-close-4"));
     assert_eq!(close_requests(&fx).len(), 2);
+    // Each close went out under its own client order id as the `clientMsgId`.
+    assert_eq!(
+        close_msg_ids(&fx),
+        vec![Some(first.to_string()), Some("O-close-4".to_string())]
+    );
 }
 
 fn assert_no_new_orders_and_no_amend(fx: &Fx) {
@@ -1954,8 +2090,15 @@ async fn a_non_gtc_close_or_a_non_canonical_position_id_is_denied_locally() {
     let mut fx = connected().await;
     let mut ioc = close_cmd_as("O-ioc", "701");
     ioc.order_init.time_in_force = TimeInForce::Ioc;
+    // The client order id travels as the close request's `clientMsgId` and comes back as the closing order's client
+    // order id, so one longer than cTrader keeps (50 characters) is denied instead of never matching.
+    let long_id = format!("O-{}", "x".repeat(60));
     let cases = [
         (ioc, "time in force"),
+        (close_cmd_as(&long_id, "701"), "longer than the 50"),
+        // `tb-` is the prefix the session names its own requests with: the session would refuse the id after the
+        // order was already tracked and submitted, so it is denied before either.
+        (close_cmd_as("tb-14", "701"), "starts with \"tb-\""),
         (
             close_cmd_as("O-zeros", "00701"),
             "not a cTrader position id",
