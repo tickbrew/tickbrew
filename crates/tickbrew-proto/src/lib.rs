@@ -346,6 +346,69 @@ pub struct ClxResult {
     pub reason: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Splits `items` into groups that each fit, with `empty_len` bytes of the message around them, in one line.
+/// At least one group is returned (empty when there are no items); an item too large for a line of its own is
+/// still given a group of its own.
+fn chunk_items<T: Serialize>(items: Vec<T>, empty_len: usize) -> Vec<Vec<T>> {
+    // Slack for the length of a `command_id` is already in `empty_len`; this covers separators and rounding.
+    let budget = MAX_LINE_BYTES.saturating_sub(empty_len + 16);
+    let mut groups: Vec<Vec<T>> = vec![Vec::new()];
+    let mut used = 0usize;
+    for item in items {
+        let size = serde_json::to_string(&item).map_or(0, |s| s.len()) + 1;
+        let current = groups.last_mut().expect("a group exists");
+        if !current.is_empty() && used + size > budget {
+            groups.push(Vec::new());
+            used = 0;
+        }
+        used += size;
+        groups.last_mut().expect("a group exists").push(item);
+    }
+    groups
+}
+
+/// The `clx_plan` lines of `actions`, each within [`MAX_LINE_BYTES`] (one when it fits, one empty when there
+/// are no actions).
+pub fn clx_plan_lines(command_id: &str, actions: Vec<ClxAction>) -> Vec<EngineMessage> {
+    let empty = EngineMessage::ClxPlan {
+        command_id: command_id.to_owned(),
+        actions: Vec::new(),
+    };
+    let empty_len = encode(&empty).map_or(0, |l| l.len());
+    chunk_items(actions, empty_len)
+        .into_iter()
+        .map(|actions| EngineMessage::ClxPlan {
+            command_id: command_id.to_owned(),
+            actions,
+        })
+        .collect()
+}
+
+/// The `clx_summary` lines of `results`, each within [`MAX_LINE_BYTES`], the final one with `last` set.
+pub fn clx_summary_lines(command_id: &str, results: Vec<ClxResult>) -> Vec<EngineMessage> {
+    let empty = EngineMessage::ClxSummary {
+        command_id: command_id.to_owned(),
+        results: Vec::new(),
+        last: true,
+    };
+    let empty_len = encode(&empty).map_or(0, |l| l.len());
+    let groups = chunk_items(results, empty_len);
+    let count = groups.len();
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, results)| EngineMessage::ClxSummary {
+            command_id: command_id.to_owned(),
+            results,
+            last: i + 1 == count,
+        })
+        .collect()
+}
+
 /// Messages sent by the engine to the Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -482,10 +545,14 @@ pub enum EngineMessage {
         actions: Vec<ClxAction>,
     },
     /// The end of a `panic_close`: every action with its outcome, sent when every action is terminal or the
-    /// deadline passed.
+    /// deadline passed. A large one is split over several lines (each within [`MAX_LINE_BYTES`]); `last` marks
+    /// the final line.
     ClxSummary {
         command_id: String,
         results: Vec<ClxResult>,
+        /// `true` on the final `clx_summary` of the `command_id` (an absent field reads as `true`).
+        #[serde(default = "default_true")]
+        last: bool,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1472,6 +1539,69 @@ mod tests {
     }
 
     #[test]
+    fn a_large_clx_plan_and_summary_are_split_into_lines_that_fit_and_nothing_is_dropped() {
+        let actions: Vec<ClxAction> = (0..1000)
+            .map(|n| clx_action(ClxTarget::Order, &format!("O-20261219-{n:06}")))
+            .collect();
+        let plans = clx_plan_lines(ID, actions.clone());
+        assert!(plans.len() > 1, "{} lines", plans.len());
+        let mut back = Vec::new();
+        for plan in &plans {
+            let line = encode_engine(plan).expect("every plan line fits");
+            assert!(line.len() <= MAX_LINE_BYTES);
+            let EngineMessage::ClxPlan { actions, .. } = decode_engine(&line).unwrap() else {
+                panic!("a plan");
+            };
+            back.extend(actions);
+        }
+        assert_eq!(back, actions);
+        let results: Vec<ClxResult> = actions
+            .into_iter()
+            .map(|action| ClxResult {
+                action,
+                outcome: ClxOutcome::Canceled,
+                reason: Some("because".into()),
+            })
+            .collect();
+        let summaries = clx_summary_lines(ID, results.clone());
+        assert!(summaries.len() > 1);
+        let mut back = Vec::new();
+        for (i, summary) in summaries.iter().enumerate() {
+            let line = encode_engine(summary).expect("every summary line fits");
+            assert!(line.len() <= MAX_LINE_BYTES);
+            let EngineMessage::ClxSummary { results, last, .. } = decode_engine(&line).unwrap()
+            else {
+                panic!("a summary");
+            };
+            assert_eq!(
+                last,
+                i + 1 == summaries.len(),
+                "only the final line is last"
+            );
+            back.extend(results);
+        }
+        assert_eq!(back, results);
+    }
+
+    #[test]
+    fn a_small_or_empty_clx_message_is_one_line_and_a_summary_without_last_reads_as_last() {
+        assert_eq!(clx_plan_lines(ID, Vec::new()).len(), 1);
+        let one = clx_summary_lines(ID, Vec::new());
+        assert_eq!(one.len(), 1);
+        assert!(matches!(
+            &one[0],
+            EngineMessage::ClxSummary { last: true, .. }
+        ));
+        let EngineMessage::ClxSummary { last, .. } = decode_engine(&format!(
+            r#"{{"v":1,"type":"clx_summary","command_id":"{ID}","results":[]}}"#
+        ))
+        .unwrap() else {
+            panic!("a summary");
+        };
+        assert!(last);
+    }
+
+    #[test]
     fn panic_close_decodes_and_round_trips() {
         let line = format!(
             r#"{{"v":1,"type":"panic_close","command_id":"{ID}","accounts":["CT-1","SIM-001"]}}"#
@@ -1530,6 +1660,7 @@ mod tests {
         assert!(line.contains(r#""target":"order""#) && line.contains(r#""target":"position""#));
         assert_eq!(decode_engine(&line).unwrap(), plan);
         let summary = EngineMessage::ClxSummary {
+            last: true,
             command_id: ID.into(),
             results: vec![
                 ClxResult {

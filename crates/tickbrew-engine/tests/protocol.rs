@@ -5179,14 +5179,18 @@ fn clx_summaries(msgs: &[EngineMessage], command_id: &str) -> Vec<Vec<ClxResult>
             EngineMessage::ClxSummary {
                 command_id: id,
                 results,
+                ..
             } if id == command_id => Some(results.clone()),
             _ => None,
         })
         .collect()
 }
 
+/// Whether the final `clx_summary` of `command_id` arrived.
 fn has_clx_summary(msgs: &[EngineMessage], command_id: &str) -> bool {
-    !clx_summaries(msgs, command_id).is_empty()
+    msgs.iter().any(|m| {
+        matches!(m, EngineMessage::ClxSummary { command_id: id, last: true, .. } if id == command_id)
+    })
 }
 
 /// The `(event, command_id, cause_command_id)` of every order event, in order.
@@ -5458,7 +5462,7 @@ fn a_repeated_panic_close_command_id_is_a_duplicate_with_no_second_round() {
     );
     assert_eq!(clx_actions(&first, CLX_ID1).len(), 1, "{first:?}");
     assert_eq!(count_of(&first, OrderEventKind::Canceled), 1, "{first:?}");
-    // The same id again, and with the accounts in another order than listed first (same set).
+    // The same id again.
     c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
     let second = c.read_until(Duration::from_secs(2), |_| false);
     assert!(
@@ -5478,6 +5482,117 @@ fn a_repeated_panic_close_command_id_is_a_duplicate_with_no_second_round() {
         error_codes(&reused),
         vec![(Some(CLX_ID1.to_string()), ErrorCode::InvalidValue)],
         "{reused:?}"
+    );
+}
+
+#[test]
+fn a_repeated_panic_close_with_the_same_accounts_in_another_order_is_a_duplicate_and_its_id_is_not_reusable()
+ {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&clx_msg(CLX_ID1, &["SIM-001", "SIM-002"]));
+    let first = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID1));
+    assert!(error_codes(&first).is_empty(), "{first:?}");
+    c.send(&clx_msg(CLX_ID1, &["SIM-002", "SIM-001"]));
+    let second = c.read_until(Duration::from_secs(2), |_| false);
+    assert!(
+        second.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: true, .. } if command_id == CLX_ID1
+        )),
+        "{second:?}"
+    );
+    assert!(error_codes(&second).is_empty(), "{second:?}");
+    assert!(clx_summaries(&second, CLX_ID1).is_empty(), "{second:?}");
+    // The id of a panic close is not reusable by another command, and the reverse.
+    c.send(&typed(CLX_ID1, "buy", "1", "limit", Some("99.00"), None));
+    let reused = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&reused),
+        vec![(Some(CLX_ID1.to_string()), ErrorCode::InvalidValue)],
+        "{reused:?}"
+    );
+    c.send(&typed(ID2, "buy", "1", "limit", Some("99.00"), None));
+    let rested = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(error_codes(&rested).is_empty(), "{rested:?}");
+    c.send(&clx_msg(ID2, &["SIM-001"]));
+    let clash = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&clash),
+        vec![(Some(ID2.to_string()), ErrorCode::InvalidValue)],
+        "{clash:?}"
+    );
+}
+
+#[test]
+fn a_panic_close_of_many_orders_is_split_into_lines_that_fit_and_loses_no_action_or_result() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    const ORDERS: usize = 600;
+    // NautilusTrader's risk engine throttles submits (100 a second), so they go in batches.
+    for batch in 0..ORDERS / 80 + 1 {
+        let ids = (batch * 80..ORDERS.min(batch * 80 + 80)).collect::<Vec<_>>();
+        for n in &ids {
+            c.send(&typed(
+                &format!("c1c10000-5d4a-4e1b-9c7a-{:012}", 1000 + n),
+                "buy",
+                "1",
+                "limit",
+                Some("99.00"),
+                None,
+            ));
+        }
+        let rested = c.read_until(Duration::from_secs(60), |m| {
+            count_of(m, OrderEventKind::Accepted) == ids.len() || !error_codes(m).is_empty()
+        });
+        assert!(
+            error_codes(&rested).is_empty(),
+            "{:?}",
+            error_codes(&rested)
+        );
+        assert_eq!(count_of(&rested, OrderEventKind::Accepted), ids.len());
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let msgs = c.read_until(Duration::from_secs(120), |m| has_clx_summary(m, CLX_ID1));
+    assert!(error_codes(&msgs).is_empty(), "{:?}", error_codes(&msgs));
+    // The client decodes every line with the protocol's own limit: a line over it would have been dropped.
+    let plans = msgs
+        .iter()
+        .filter(|m| matches!(m, EngineMessage::ClxPlan { command_id, .. } if command_id == CLX_ID1))
+        .count();
+    assert!(plans > 1, "{plans} plan lines for {ORDERS} actions");
+    assert_eq!(clx_actions(&msgs, CLX_ID1).len(), ORDERS);
+    let summaries: Vec<bool> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            EngineMessage::ClxSummary {
+                command_id, last, ..
+            } if command_id == CLX_ID1 => Some(*last),
+            _ => None,
+        })
+        .collect();
+    assert!(summaries.len() > 1, "{summaries:?}");
+    assert_eq!(
+        summaries.iter().filter(|last| **last).count(),
+        1,
+        "only the final summary line is last: {summaries:?}"
+    );
+    assert_eq!(summaries.last(), Some(&true));
+    let results: Vec<ClxResult> = clx_summaries(&msgs, CLX_ID1)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(results.len(), ORDERS);
+    assert!(
+        results.iter().all(|r| r.outcome == ClxOutcome::Canceled),
+        "{results:?}"
     );
 }
 
@@ -5515,6 +5630,21 @@ fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position
         "exactly one closing order: {msgs:?}"
     );
     assert_eq!(count_of(&msgs, OrderEventKind::Filled), 1, "{msgs:?}");
+    // The sandbox fills the single close before the panic close looks (the race itself is covered by the unit
+    // tests of `node.rs`), so the position is closed by the single close and the panic close reports it so.
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "{msgs:?}"
+    );
     // Whatever the panic close planned for the position, it is the single close's command id or nothing.
     for action in clx_actions(&msgs, CLX_ID1) {
         assert_eq!(action.target, ClxTarget::Position, "{action:?}");

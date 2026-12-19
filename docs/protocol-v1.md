@@ -331,8 +331,9 @@ One per conversion step, after the event that caused it:
   `null` and only the cancel is sent.
 - `stage` `market_submitted`: `cancel_first` only; the stop was canceled and the market order for `quantity` is
   submitted. Comes before its first `order_event`.
-- `stage` `aborted`: `cancel_first` only; no market order was sent. `reason` says why (`stop_filled`,
-  `cancel_rejected` with NautilusTrader's text, or the stop's terminal status).
+- `stage` `aborted`: no market order was sent. `reason` says why (`stop_filled`, `cancel_rejected` with
+  NautilusTrader's text, the stop's terminal status, or `panic_close`: a panic close is acting on the account, so
+  the conversion submits nothing, whatever its route).
 - `cause_command_id` is the converted command: the `submit_order` (equal to `order_command_id`) or the
   `modify_order`.
 
@@ -376,11 +377,28 @@ The actions of a `panic_close`, sent right after its `command_received` and befo
   for an order from elsewhere.
 - `child_command_id` is the `command_id` the engine gave the action, so the order and position events that follow can
   be correlated: the events of a canceled order carry it as `cause_command_id`, and the closing order's events (and
-  the fill that closes the position) carry it as `command_id`, as for `close_position`. When a single `close_position`
-  of the position is already in flight, the action carries that close's `command_id` and no second close is sent.
-- The plan lists the working orders and the positions open when the command was handled. The positions are read
-  again after the cancels end (a stop may have filled meanwhile): a position that opened since is announced in a
-  further `clx_plan` of the same `command_id`, and the actions of all of them make up the panic close.
+  the fill that closes the position) carry it as `command_id`, as for `close_position`. Correlate by this field:
+  - When a client's `cancel_order` of the order, or a single `close_position` of the position, is already in flight,
+    the action carries that command's `command_id` and no second cancel or close is sent.
+  - An order the engine's own `stop_in_market` conversion is canceling keeps that cancel (no second one is sent):
+    its events carry the conversion's cause, not `child_command_id`. An order that did not come from TickBrew has no
+    command: its events carry no `cause_command_id`, so correlate those by `target_id`.
+  - An action may be announced again in a later `clx_plan` of the same `command_id` with another
+    `child_command_id`, before anything was sent under the old one: a cancel or close of a client was found in
+    flight after the first plan, or the client's close ended before the closes began. The last announcement of an
+    action (same `account`, `target` and `target_id`) replaces the earlier ones.
+  - A close in flight of a client that ends without closing the position (rejected, canceled, or filled with the
+    position still open) keeps its own action and result (`rejected`, with the reason); the engine then closes the
+    position under a new action with a new `child_command_id`, announced in a further `clx_plan` before its close is
+    sent. That close is a new decision on the confirmed state, not a resend.
+- The plan lists the working orders and the positions open when the command was handled. A working order is every
+  order of the account's venue that has not ended, including one not acknowledged yet (it is canceled when the venue
+  acknowledges it, or reported `unknown` at the deadline with a reason saying that no cancel was sent). The positions
+  are read again after the cancels end (a stop may have filled meanwhile, and a netting position may have closed and
+  opened again): a position that opened since is announced in a further `clx_plan` of the same `command_id`, and the
+  actions of all of them make up the panic close.
+- No line exceeds the 64 KiB line limit (§ Transport): a plan with many actions is sent as several `clx_plan` lines of
+  the same `command_id`, never truncated or dropped.
 
 ### `clx_summary`
 
@@ -388,8 +406,12 @@ The end of a `panic_close`: one result per action of the plans (accounts in the 
 the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
 get an empty plan and an immediate summary.
 
+A summary with many results is sent as several `clx_summary` lines of the same `command_id` (each within the 64 KiB
+frame limit), in order; `last` is `true` on the final line only (an absent `last` reads as `true`). The panic close
+has ended when the line with `last: true` arrived.
+
 ```json
-{"v":1,"type":"clx_summary","command_id":"c1c1...","results":[
+{"v":1,"type":"clx_summary","command_id":"c1c1...","last":true,"results":[
   {"action":{"account":"CT-1","target":"order","target_id":"O-20261219-000002","symbol":"EURUSD",
              "child_command_id":"c1c1....1","order_command_id":"0b9c..."},"outcome":"canceled"},
   {"action":{"account":"CT-1","target":"position","target_id":"55709243","symbol":"EURUSD",
@@ -397,7 +419,7 @@ get an empty plan and an immediate summary.
 ```
 
 `outcome` is `canceled`, `closed`, `rejected` (`reason` is the venue's or NautilusTrader's text, verbatim: the
-`cancel_rejected`, `rejected` or `denied` reason), `filled` (an order that filled instead of canceling), `unknown` (no
+`cancel_rejected` (a `cancel_denied` too), `rejected` or `denied` reason), `filled` (an order that filled instead of canceling), `unknown` (no
 terminal answer by the deadline: it stays unknown and nothing is resent) or `not_closed` (the account's execution
 client was not connected, so nothing was sent). A position that was already closed when the closes began is `closed`
 with a `reason` saying so.
@@ -488,14 +510,16 @@ For each account, independently of the others, the engine:
 
 1. cancels every working order of the account in NautilusTrader's cache, whoever owns it (TickBrew's, from elsewhere,
    or held by the `OrderEmulator`), through the path of `cancel_order`;
-2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes;
+2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes (an
+   order the venue has not acknowledged yet is canceled once it is, and a pending `stop_in_market` conversion of the
+   account submits no market order meanwhile: its `conversion` line says `aborted` with the reason `panic_close`);
 3. reads the account's open positions again and closes each, whoever opened it (the `not_owned` refusal of
    `close_position` does not apply: this is an explicit user action), through the path of `close_position`
    (reduce-only market order tied to the position; on a cTrader account `ProtoOAClosePositionReq`).
 
 The answer is `command_received` (`client_order_id` empty), then `clx_plan`, then the `order_event` and
 `position_event` lines of the actions, then `clx_summary`. A position whose single close is already in flight is not
-closed twice. When NautilusTrader's execution engine reports the account's client as not connected, its actions are
+closed twice, and a cancel in flight (a client's, or an earlier panic close's) is not sent twice. When NautilusTrader's execution engine reports the account's client as not connected, its actions are
 reported `not_closed` and nothing is sent. Nothing is ever resent: an action without a terminal answer by the
 deadline is `unknown` and stays so.
 

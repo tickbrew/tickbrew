@@ -636,6 +636,7 @@ fn handle_submit(
                 modify: None,
                 converting: false,
                 closes_position: None,
+                command_id: command_id.clone(),
             },
         );
         client_order_id
@@ -1024,6 +1025,7 @@ fn handle_close_position(
                 modify: None,
                 converting: false,
                 closes_position: Some(position_id.clone()),
+                command_id: command_id.clone(),
             },
         );
         (client_order_id, account_def)
@@ -1357,6 +1359,7 @@ mod tests {
                     modify: None,
                     converting: false,
                     closes_position: None,
+                    command_id: ORDER.into(),
                 },
             );
         }
