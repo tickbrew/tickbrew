@@ -55,4 +55,6 @@ The architect will propose the smallest useful chart interaction and user/accoun
 
 Copy trading: an execution on one chart is replicated on selected accounts, on the same instrument or, as a setting, on another one; on another instrument, limit orders become market orders because the exact price does not carry over. It is designed together with the campaign breakeven and the internal portfolio.
 
+Position virtualization upstream: once TickBrew's netting-over-hedging layer has been exercised live with its own adapters, propose it to the NautilusTrader developers as a pull request for their own netting implementation, whose strategy OMS NETTING over a hedging client does not reconcile the venue's positions today.
+
 Extend the trading workspace with a journal, portfolio management, tax estimation, and prop firm simulation. AI agents are optional: the product remains usable by people without a connected agent. Core trading, visual projections, and derived analytical or accounting views preserve their distinct sources and authority.
