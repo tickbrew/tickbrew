@@ -102,7 +102,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | pending | |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | code done (L10); Neon 5 blockers, 3 majors, 1 minor: correction batch running | `0b68201` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
@@ -235,3 +235,19 @@ strategy applies when the maintainer asks to publish.
   accounts; per account cancel every open order, wait for terminal cancels or a deadline, then close every open
   position read fresh (no `not_owned`; no second close of one in flight); a plan message with child command ids at
   once and a summary with every outcome at the end; never resent.
+- **L10 (2026-12-19, orchestrator).** T3 code `0b68201` (`tickbrew-writer`; about 1750 changed lines against a 450
+  forecast: the CLX driver, plan/summary messages and 9 new tests). The writer worked in a scratch copy and needed one
+  line outside its surface (`crates/tickbrew-gateway/src/config.rs`, the new `clx_deadline_ms` in an `EngineConfig`
+  literal): surface extended by the orchestrator, line added by the writer. Proto RED observed; engine tests were
+  written after the code, their failure shown by mutation (the writer's admission). `not_closed` comes from
+  NautilusTrader's `ExecutionEngine::client_connection_status()` (cTrader disconnected path not tested). Orchestrator:
+  workspace clippy clean, `cargo test --workspace` 626 passed, 0 failed. Neon review
+  (`/var/tmp/tickbrew-phase2/review-t3.md`): blockers: plan/summary can exceed the 64 KiB `MAX_LINE_BYTES` frame;
+  orders without a venue id or `Initialized`/`Released` not canceled before closes; a pending `stop_in_market`
+  conversion can submit a market order during CLX; a netting position reopened during the cancel phase is left open;
+  a `close_in_flight` race can duplicate a close or collide on `command_id`. Majors: no in-flight tracking for
+  external cancels and `dispatch_cancel` signs every cancel `TICKBREW-001`; plan `child_command_id` mismatches the
+  events when a client command is in flight; a vacuous test. Minor: `CancelDenied` ignored. Spot-checked
+  (`MAX_LINE_BYTES` at `crates/tickbrew-proto/src/lib.rs:16`; `dispatch_cancel` strategy id). Claude quota at 26% of
+  the 5-hour window; the maintainer asked to continue ("Con 26% de la cuota creo que todavía puedes seguir."): one
+  correction batch on a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix-prompt.md`).

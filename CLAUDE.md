@@ -79,7 +79,11 @@ Rules:
      answer; Carbon was the slowest and costliest and is not used.
    - Check the quota yourself before launching a Claude writer: `tokscale usage --light --no-spinner` (Claude
      section only; never copy account names or emails from its output). Below about 35% of the 5-hour window left,
-     do only work that spends no Claude Pro quota (agy, Gemini, docs) and prepare the handoff.
+     do only work that spends no Claude Pro quota (agy, Gemini, docs) and prepare the handoff; the maintainer may
+     ask to continue below it. Below about 8% left, spend what remains only on updating Engram (mirror, handoff)
+     and the repository so a new thread can continue: resuming after a wait of more than about 1 hour reloads the
+     whole context at a high token cost (maintainer, 2026-12-19). Watch the context size too and hand off before
+     Claude Code's auto-compaction.
 
 ## Maintainer testing
 
