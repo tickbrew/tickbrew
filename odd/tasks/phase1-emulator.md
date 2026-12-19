@@ -15,7 +15,8 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
   retenidas tras un reinicio."
   - Not in scope (phase 2): brackets, the crossed-stop policy for users, custody and portfolio overlays in the
     egui-charts client, Gateway representation of orders restored after an engine restart, closing positions from
-    TickBrew, amending a position's stop loss from TickBrew, the embedded cache backend and the installer.
+    TickBrew other than the demo-only close of positions TickBrew opened (S13, L21), amending a position's stop
+    loss from TickBrew, the embedded cache backend and the installer.
 - **S2 — Safety invariants** (each is a test; unchanged ones keep their tests). Maintainer, verbatim (handoff): "Solo
   la cuenta demo 49906084; tocar una cuenta real es una falla de seguridad."
   - The session still connects only to `demo.ctraderapi.com` (loopback for tests), still requires
@@ -142,7 +143,8 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | done; Neon blockers fixed (recheck 5/5 FIXED, L22); verifier recheck S2/S13 pending | 2131bf7, 5e90582 |
 | T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | done; Neon blockers fixed in 855f4ae (recheck 7/7 FIXED, L22); verifier recheck S13 pending | ccbf1d6, 855f4ae |
 | T8c | S13 | writer after T8b; `tickbrew-gateway` positions exec and `closes_position`; Risk: none (operation added) | done; review majors fixed in 855f4ae | 8d2ba5c, 4b0c316, 855f4ae |
-| T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | pending | |
+| T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | run 1 (L25): S8-S10 observed, account clean by the probe, S13 failed (closing orders stuck `submitted`) → T10; run 2 after T10 | |
+| T10 | S13 | writer (agy `write.sh` first, CLAUDE.md rule 6): first the probe records the closing order fields the adapter matches on, the orchestrator runs it on the demo, then the adapter matches cTrader's real closing order with a RED test built from those fields; Risk: item 2 (close guard) → Neon review, verifier recheck | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -391,3 +393,30 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   change. Scout and digest stay on Hydrogen low (same accuracy and speed, shorter answers that cost fewer Claude
   tokens to read); review stays on Neon high. Not measured yet: Helium as the boilerplate writer (now Hydrogen
   medium) and as the verifier (now Hydrogen high); try it on the next fully specified boilerplate unit.
+- **L25 (2026-12-19, orchestrator).** Verifier recheck of S2/S13 (base `cb5aace`), run on Hydrogen high (171 s) and
+  on Helium high (128 s) to evaluate Helium as the verifier: both S2 PASS; both left S13 NOT VERIFIED for missing
+  evidence only (unit suites, `tickbrew-engine --test ctrader`, T9) and proposed overlapping regression probes
+  (partial-fill close, `MarketRange` close, `not_owned` end to end, Gateway vs engine in-flight close states). The
+  extra evidence passed: proto 47/0, engine lib 39/0, gateway lib 65/0, `tickbrew --bin tickbrew` 7/0 (the crate has
+  no `--lib`), progress_inventory 11/0, engine ctrader 13/0; execution_client 40/0, session 39/0, protocol 82/0,
+  e2e 47/0, cli 47/0. The maintainer updated the system to Rust 1.100.1 (Fedora) during the session: every artifact
+  was rebuilt on it; `cargo fmt --all --check` and the CI clippy command pass. Confirmed doc findings fixed: the
+  positions `state` bullet sat under `<account>/positions/<position_id>`; single-order `watch` was undocumented; the
+  CLI section omitted `close` (generated UUID, followed at its closing order, `refused` exits `6`); S1 still listed the
+  demo-only close as out of scope. Still open for a writer: CLI help says "one order (read only)".
+  T9 run 1 (BTCUSD, 03:55-04:14 UTC, `/var/tmp/tickbrew-phase1/t9/out-20261219T0353/`). Before the run the script was
+  hardened: cleanup after S9 (balance about 1000 USD), S10 triggers at `d`, a wait until both restored S10 orders log
+  `OrderReleased` (the restarted Gateway cannot see or cancel them), engine stopped first and Valkey left up until the
+  account was checked. Account before and after, read with `ctrader-probe` without `--trade`: 0 positions, 0 orders.
+  S7: BTCUSD did not reach the triggers in 180 s, the three Local orders stayed `emulated` and were canceled (S7
+  release was verified in T7). S9: the crossed Local stop was released at once and filled. S8: held orders stayed
+  `emulated` through the data cut and the link cut; a crossed stop submitted during the data cut filled; one submitted
+  during the link cut was denied locally ("the cTrader execution client is not connected"). S10: both orders restored
+  from Valkey were released after the restart (`O-20261219-000011`, `-000012`). S13 FAILED: cTrader closed all four
+  positions (deal offsets in `probe-after.jsonl`), but every TickBrew closing order stayed `submitted` with no fill,
+  and the Gateway still showed position 55733426 `open` 63 s after its close, so the run exited 1. The engine log
+  shows cTrader's closing order arriving as an external order (`Created external order tb-14 (36641599) ...
+  [ACCEPTED]`, then `Reconciling fill for tb-14`) instead of matching the pending close `O-20261219-000005`.
+  Hypothesis, not measured: the adapter matches a pending close by `order.positionId` of the execution event
+  (`execution.rs` `tracked_events`, `is_close_position_order`), the scripted tests set it, and the real event may
+  carry it only in `position.positionId` (what the T3 probe recorded) or differ in another matched field. Next: T10.
