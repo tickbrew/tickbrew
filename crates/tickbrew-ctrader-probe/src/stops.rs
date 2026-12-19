@@ -11,21 +11,25 @@ use crate::conn::{Conn, Got, Ids};
 use crate::flow::{now_ms, valid_digits};
 use crate::{ProbeError, ProbeError::Protocol};
 
-type Answers = Option<Vec<Got>>;
+pub(crate) type Answers = Option<Vec<Got>>;
 
-struct Flow {
-    id: i64,
-    symbol_id: i64,
-    volume: i64,
+pub(crate) struct Flow {
+    pub(crate) id: i64,
+    pub(crate) symbol_id: i64,
+    pub(crate) volume: i64,
     d: u32,
+    /// Name of the JSON event every step prints.
+    event: &'static str,
+    /// Also record each execution's deal and position (`--hedging-volume`).
+    pub(crate) detail: bool,
     /// Orders and positions that could not be confirmed cleaned up.
-    left_open: Vec<Value>,
-    cases: Vec<Value>,
+    pub(crate) left_open: Vec<Value>,
+    pub(crate) cases: Vec<Value>,
     /// Open positions this flow opened: `(positionId, volume)`.
-    open: Vec<(i64, i64)>,
+    pub(crate) open: Vec<(i64, i64)>,
 }
 
-fn label(g: &Got) -> String {
+pub(crate) fn label(g: &Got) -> String {
     match g {
         Got::Exec(e) => {
             let n = ProtoOaExecutionType::try_from(e.execution_type)
@@ -39,14 +43,14 @@ fn label(g: &Got) -> String {
     }
 }
 
-fn labels(a: &Answers) -> String {
+pub(crate) fn labels(a: &Answers) -> String {
     match a {
         None => "unknown".into(),
         Some(v) => v.iter().map(label).collect::<Vec<_>>().join(","),
     }
 }
 
-fn answer_json(g: &Got) -> Value {
+pub(crate) fn answer_json(g: &Got) -> Value {
     match g {
         Got::Exec(e) => json!({"kind":"execution",
             "executionType":ProtoOaExecutionType::try_from(e.execution_type).map_or("UNKNOWN", |x| x.as_str_name()),
@@ -63,7 +67,23 @@ fn answer_json(g: &Got) -> Value {
     }
 }
 
-fn is_exec(a: &Answers, t: ProtoOaExecutionType) -> bool {
+/// `answer_json` plus the execution's deal and position, as cTrader reports them.
+fn detailed_json(g: &Got) -> Value {
+    let mut v = answer_json(g);
+    if let Got::Exec(e) = g {
+        v["deal"] = e.deal.as_ref().map_or(Value::Null, |d| {
+            json!({"dealId":d.deal_id,"orderId":d.order_id,"positionId":d.position_id,
+            "volume":d.volume,"filledVolume":d.filled_volume,"executionPrice":d.execution_price})
+        });
+        v["position"] = e.position.as_ref().map_or(Value::Null, |p| {
+            json!({"positionId":p.position_id,"volume":p.trade_data.volume,
+            "status":ProtoOaPositionStatus::try_from(p.position_status).map_or("UNKNOWN", |x| x.as_str_name())})
+        });
+    }
+    v
+}
+
+pub(crate) fn is_exec(a: &Answers, t: ProtoOaExecutionType) -> bool {
     a.iter()
         .flatten()
         .any(|g| matches!(g, Got::Exec(e) if e.execution_type == t as i32))
@@ -96,7 +116,7 @@ fn resting(a: &Answers) -> Option<i64> {
 
 /// Positions in these answers: `(id, volume, status, from a fill)`. The volume falls back to
 /// the deal's filled volume.
-fn positions(a: &Answers) -> Vec<(i64, i64, i32, bool)> {
+pub(crate) fn positions(a: &Answers) -> Vec<(i64, i64, i32, bool)> {
     a.iter()
         .flatten()
         .filter_map(|g| match g {
@@ -119,13 +139,27 @@ fn positions(a: &Answers) -> Vec<(i64, i64, i32, bool)> {
 }
 
 impl Flow {
+    pub(crate) fn new(id: i64, symbol_id: i64, volume: i64, d: u32, event: &'static str) -> Self {
+        Self {
+            id,
+            symbol_id,
+            volume,
+            d,
+            event,
+            detail: false,
+            left_open: vec![],
+            cases: vec![],
+            open: vec![],
+        }
+    }
+
     fn f(&self, p: Decimal) -> Result<f64, ProbeError> {
         convert::price_to_f64(p, self.d).ok_or_else(|| Protocol("price not representable".into()))
     }
 
     /// Sends one request, prints its step line and returns the answers.
     #[allow(clippy::too_many_arguments)]
-    async fn step<M: prost::Message>(
+    pub(crate) async fn step<M: prost::Message>(
         &self,
         c: &mut Conn<'_>,
         case: &str,
@@ -140,9 +174,10 @@ impl Flow {
         request["name"] = name.into();
         let answer = match &a {
             None => json!("unknown"),
+            Some(v) if self.detail => Value::Array(v.iter().map(detailed_json).collect()),
             Some(v) => Value::Array(v.iter().map(answer_json).collect()),
         };
-        c.emit(json!({"event":"stops_step","case":case,"request":request,"answer":answer}))?;
+        c.emit(json!({"event":self.event,"case":case,"request":request,"answer":answer}))?;
         Ok(a)
     }
 
@@ -198,7 +233,7 @@ impl Flow {
     /// Updates the open positions from the events of any step's answer. A `CREATED` position
     /// (the empty one cTrader reports for a pending order) is ignored; an open or filled one
     /// needs a positive volume, else it is reported as unknown and never closed with 0.
-    fn track(&mut self, a: &Answers) {
+    pub(crate) fn track(&mut self, a: &Answers) {
         for (p, v, status, filled) in positions(a) {
             if status == ProtoOaPositionStatus::PositionStatusClosed as i32 {
                 self.open.retain(|(x, _)| *x != p);
@@ -257,7 +292,7 @@ impl Flow {
     }
 
     /// Closes every position this flow opened that is still open, each once.
-    async fn cleanup(&mut self, c: &mut Conn<'_>, case: &str) -> Result<(), ProbeError> {
+    pub(crate) async fn cleanup(&mut self, c: &mut Conn<'_>, case: &str) -> Result<(), ProbeError> {
         for (pid, vol) in std::mem::take(&mut self.open) {
             let req = ProtoOaClosePositionReq {
                 ctid_trader_account_id: self.id,
@@ -293,7 +328,7 @@ impl Flow {
         Ok(())
     }
 
-    fn case(&mut self, name: &str, steps: &[(&str, String)]) {
+    pub(crate) fn case(&mut self, name: &str, steps: &[(&str, String)]) {
         let mut outcome = String::new();
         for (i, (n, l)) in steps.iter().enumerate() {
             if i == 0 {
@@ -315,15 +350,7 @@ pub(crate) async fn run(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Resul
         .ok_or_else(|| refuse("symbol has no positive minimum volume"))?;
     let pip = Decimal::new(1, u32::try_from(sym.pip_position).unwrap_or(d));
     let (ten, far) = (pip * Decimal::from(10), pip * Decimal::from(50));
-    let mut fl = Flow {
-        id,
-        symbol_id: sym.symbol_id,
-        volume,
-        d,
-        left_open: vec![],
-        cases: vec![],
-        open: vec![],
-    };
+    let mut fl = Flow::new(id, sym.symbol_id, volume, d, "stops_step");
     let quote = |c: &Conn<'_>| {
         c.bid.zip(c.ask).ok_or_else(|| {
             ProbeError::Refused("no bid and ask received; cannot price the stops".into())
