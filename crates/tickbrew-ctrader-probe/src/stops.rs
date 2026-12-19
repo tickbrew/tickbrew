@@ -68,12 +68,15 @@ pub(crate) fn answer_json(g: &Got) -> Value {
 }
 
 /// `answer_json` plus the execution's deal and position, as cTrader reports them.
-fn detailed_json(g: &Got) -> Value {
+fn detailed_json(g: &Got, digits: u32) -> Value {
     let mut v = answer_json(g);
     if let Got::Exec(e) = g {
         v["deal"] = e.deal.as_ref().map_or(Value::Null, |d| {
             json!({"dealId":d.deal_id,"orderId":d.order_id,"positionId":d.position_id,
-            "volume":d.volume,"filledVolume":d.filled_volume,"executionPrice":d.execution_price})
+            "volume":d.volume,"filledVolume":d.filled_volume,
+            "executionPrice":d.execution_price
+                .and_then(|p| convert::price_from_f64(p, digits))
+                .map(|p| p.to_string())})
         });
         v["position"] = e.position.as_ref().map_or(Value::Null, |p| {
             json!({"positionId":p.position_id,"volume":p.trade_data.volume,
@@ -174,7 +177,9 @@ impl Flow {
         request["name"] = name.into();
         let answer = match &a {
             None => json!("unknown"),
-            Some(v) if self.detail => Value::Array(v.iter().map(detailed_json).collect()),
+            Some(v) if self.detail => {
+                Value::Array(v.iter().map(|g| detailed_json(g, self.d)).collect())
+            }
             Some(v) => Value::Array(v.iter().map(answer_json).collect()),
         };
         c.emit(json!({"event":self.event,"case":case,"request":request,"answer":answer}))?;
@@ -291,9 +296,13 @@ impl Flow {
         Ok(labels(&a))
     }
 
-    /// Closes every position this flow opened that is still open, each once.
+    /// Closes every position this flow opened that is still open, each once. A position is
+    /// confirmed closed only by `ORDER_FILLED` with no event reporting it as anything but
+    /// closed. An error answer for one position is recorded and the rest go on; a transport
+    /// error records the current and every remaining position as left open before returning.
     pub(crate) async fn cleanup(&mut self, c: &mut Conn<'_>, case: &str) -> Result<(), ProbeError> {
-        for (pid, vol) in std::mem::take(&mut self.open) {
+        let mut todo = std::mem::take(&mut self.open).into_iter();
+        while let Some((pid, vol)) = todo.next() {
             let req = ProtoOaClosePositionReq {
                 ctid_trader_account_id: self.id,
                 position_id: pid,
@@ -304,7 +313,7 @@ impl Flow {
                 position_id: Some(pid),
                 ..Default::default()
             };
-            let a = self
+            let r = self
                 .step(
                     c,
                     case,
@@ -315,8 +324,34 @@ impl Flow {
                     ids,
                     false,
                 )
-                .await?;
-            if !is_exec(&a, ProtoOaExecutionType::OrderFilled) {
+                .await;
+            let a = match r {
+                Ok(a) => a,
+                Err(ProbeError::Remote { code, description }) => {
+                    eprintln!("ctrader-probe: position {pid} close failed ({code})");
+                    self.left_open.push(
+                        json!({"positionId":pid,"volume":vol,"state":format!("error {code}: {description}")}),
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    self.left_open
+                        .push(json!({"positionId":pid,"volume":vol,"state":"unknown"}));
+                    for (p, v) in todo {
+                        self.left_open
+                            .push(json!({"positionId":p,"volume":v,"state":"not attempted"}));
+                    }
+                    return Err(e);
+                }
+            };
+            let still_open = positions(&a).into_iter().find(|&(p, _, status, _)| {
+                p == pid && status != ProtoOaPositionStatus::PositionStatusClosed as i32
+            });
+            if let Some((_, reported, ..)) = still_open {
+                self.left_open
+                    .push(json!({"positionId":pid,"volume":reported,
+                    "state":format!("position still reported open after close ({})", labels(&a))}));
+            } else if !is_exec(&a, ProtoOaExecutionType::OrderFilled) {
                 eprintln!(
                     "ctrader-probe: position {pid} not confirmed closed ({})",
                     labels(&a)

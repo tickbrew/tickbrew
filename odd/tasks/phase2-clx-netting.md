@@ -160,3 +160,27 @@ strategy applies when the maintainer asks to publish.
   `close`, `cancel`, `modify` (`crates/tickbrew-gateway/src/adapter.rs:733-757`); the engine has no close-all or
   cancel-all wrapper; the simulator is `nautilus-sandbox` per account (`node.rs:1538`). VISION § Future directions
   gains the upstream proposal (L2 note). Next: T1 writer prompt.
+- **L4 (2026-12-19, orchestrator).** T1 launched on `tickbrew-writer` (prompt `/var/tmp/tickbrew-phase2/t1-prompt.md`;
+  scout map of the probe `/var/tmp/tickbrew-phase2/scout-a2.md`, `positionId = 17` on `ProtoOANewOrderReq`
+  confirmed in the proto). T2 research, first pass (Quantower help, "Local SL/TP",
+  https://help.quantower.com/quantower/trading-panels/order-entry/order-placing-strategies/local-sl-tp): Quantower's
+  local SL/TP is an order placing strategy chosen in the order entry panel before the order is placed; local orders
+  are handled only on the platform side; options are stop or limit closing orders, simple SL/TP or up to 3 bracket
+  tiers, closing quantity and trailing; when the platform loses the connection it deletes every local SL/TP of that
+  connection permanently; Quantower recommends not mixing them with the broker's native SL/TP. Server-side brackets
+  (Rithmic, CQG) are a connection capability, not documented on that page. Comparison with S7: TickBrew's emulated
+  stops are NautilusTrader `OrderEmulator` orders that survive a restart through the cache database (phase 1 S5) and
+  are released or kept as phase 1 measured, instead of being deleted on disconnect; the warning "act only while
+  TickBrew and its venue link are up" (VISION) matches Quantower's caveat.
+- **L5 (2026-12-19, orchestrator).** T1 code `77d2ffe` (`tickbrew-writer`; RED: `hedging` tests failed to compile on
+  the missing option, then 1 failure for the unknown-add skip the orchestrator asked for; GREEN 1 + 8 + 22 + 7 + 11;
+  clippy and fmt clean). Neon review (`/var/tmp/tickbrew-phase2/review-t1.md`): 3 blockers (error paths skip cleanup
+  and the summary; an `ORDER_ACCEPTED`-only answer counts as known and lets the flow open more or close twice; an
+  unknown initial reconcile still sends orders), 2 majors (cleanup treats any fill as closed; missing tests), 2
+  minors (unchecked `2 * v`; `executionPrice` as f64). Spot-checked against `conn.rs` (`exchange` returns `Some` after
+  the settle window with only `ORDER_ACCEPTED`; `Remote` errors propagate with `?`). One correction batch sent to the
+  same writer (`/var/tmp/tickbrew-phase2/t1-fix-prompt.md`). Pre-existing (stops flow `?` after opening; `session`
+  continues after an unknown reconcile) recorded, not fixed here.
+- **L6 (2026-12-19, maintainer choice, verbatim).** Demo run of T1, option chosen: "Sí, corre en la demo
+  (Recomendado)" for `ctrader-probe --account 49906084 --symbol BTCUSD --hedging-volume`, launched only once the Neon
+  review leaves no blocker.

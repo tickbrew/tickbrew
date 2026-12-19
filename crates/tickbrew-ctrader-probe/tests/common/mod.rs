@@ -48,6 +48,19 @@ pub struct Hedge {
     pub silent_partial_close: bool,
     /// A market order carrying a `positionId` is never answered (and changes nothing).
     pub silent_add: bool,
+    /// A market order carrying a `positionId` is rejected (`ORDER_REJECTED`).
+    pub reject_add: bool,
+    /// A market order carrying a `positionId` is answered with a `ProtoErrorRes`.
+    pub error_on_add: bool,
+    /// The market order with this 0-based index is answered `ORDER_ACCEPTED` only (position
+    /// `CREATED`, volume 0) and changes nothing.
+    pub accepted_only_order: Option<u32>,
+    /// A partial close is answered `ORDER_ACCEPTED` only and changes nothing.
+    pub accepted_only_partial_close: bool,
+    /// A full close is filled but its position event still reports `POSITION_STATUS_OPEN`.
+    pub close_reports_open: bool,
+    /// Reconcile requests with this 0-based index or later are never answered.
+    pub silent_reconcile_from: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -231,6 +244,8 @@ fn order_events(
 /// Open positions of the hedging model: `(position id, volume)`.
 #[derive(Default)]
 struct Sim {
+    orders: u32,
+    reconciles: u32,
     next: i64,
     positions: Vec<(i64, i64)>,
 }
@@ -247,6 +262,10 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMe
     let id = &m.client_msg_id;
     let t = m.payload_type;
     if t == P::ProtoOaReconcileReq as u32 {
+        sim.reconciles += 1;
+        if h.silent_reconcile_from.is_some_and(|n| sim.reconciles > n) {
+            return Some(vec![]);
+        }
         let r = ProtoOaReconcileRes {
             ctid_trader_account_id: 1,
             position: sim
@@ -263,8 +282,42 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMe
         if r.order_type != ProtoOaOrderType::Market as i32 {
             return None;
         }
+        let index = sim.orders;
+        sim.orders += 1;
+        if h.accepted_only_order == Some(index) {
+            let mut p = position(0, 0, false);
+            p.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                60,
+                r.client_order_id,
+                Some(p),
+                None,
+            )]);
+        }
         if h.silent_add && r.position_id.is_some() {
             return Some(vec![]);
+        }
+        if h.error_on_add && r.position_id.is_some() {
+            let e = ProtoErrorRes {
+                error_code: "BAD_ADD".into(),
+                description: Some("scripted".into()),
+                ..Default::default()
+            };
+            return Some(vec![wrap(
+                ProtoPayloadType::ErrorRes as u32,
+                &e,
+                id.clone(),
+            )]);
+        }
+        if h.reject_add && r.position_id.is_some() {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderRejected,
+                60,
+                r.client_order_id,
+                None,
+                Some("TRADING_BAD_VOLUME"),
+            )]);
         }
         let grown = r
             .position_id
@@ -302,6 +355,24 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMe
         if r.volume < have && h.silent_partial_close {
             return Some(vec![]);
         }
+        if r.volume < have && h.accepted_only_partial_close {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            )]);
+        }
+        if r.volume >= have && h.close_reports_open {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderFilled,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            )]);
+        }
         let left = (have - r.volume).max(0);
         if left == 0 {
             sim.positions.remove(idx);
@@ -325,6 +396,7 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMe
                 position_id: r.position_id,
                 volume: r.volume,
                 filled_volume: r.volume,
+                execution_price: Some(1.10005),
                 symbol_id: 1,
                 ..Default::default()
             }),
