@@ -171,6 +171,22 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
   (`"cfd/BTC%2FUSD"`); a v1 `symbol` field is `400` `invalid`, and so is an instrument the account does not trade.
   `stop_in_market` is optional (§ Stop moved or placed into the market). Field rules per `order_type` are those of
   `docs/protocol-v1.md` § Value rules, checked against the announced instrument (`400` `invalid`).
+  An optional `custody` is `"venue"` (the default) or `"local"` (§ Local custody); another value is `400` `invalid`.
+
+### Local custody
+
+`"custody":"local"` asks the engine to hold the order in NautilusTrader's `OrderEmulator` and send it to the venue
+only when the bid/ask reaches its price or trigger (`docs/client-core-contract.md` § Order custody).
+
+- Only `limit`, `stop` and `stop_limit` orders: a local `market` order is `400` `invalid` ("a market order cannot be
+  held locally").
+- A local submit with `stop_in_market` is `400` `invalid` ("stop_in_market does not apply to local custody"): the
+  emulator decides when a crossed trigger releases (phase 1 verifies it). The order record's `stop_in_market` is
+  `null`, and a modify's `stop_in_market` is ignored while the engine holds the order.
+- Cancel and modify use the same paths and rules as for any order; the engine routes them to the emulator while it
+  holds the order.
+- When the emulator releases the order, NautilusTrader sends it as a market order (from `stop`) or a limit order
+  (from `limit` and `stop_limit`) under the same `client_order_id`; the record keeps the submitted `order_type`.
 
 ### `<account>/orders/<order command_id>`
 - read → `{"order":<order>}`; `404` `not_found` for an order this account does not have.
@@ -219,7 +235,7 @@ data about the other command, and is not forwarded.
  "fills":[{"price":"99.75","quantity":"4","trade_id":"SIM1-0-1-001","position_id":"SYN.SIM1-TICKBREW-001",
            "ts_event":1765000000250000000}],
  "reason":null,"unknown_reason":null,"late":false,"stop_in_market":"reject","reduce_only":false,
- "converted_from":null,"converted_to":null,
+ "converted_from":null,"converted_to":null,"custody":"venue",
  "commands":[<command>...],
  "history":[{"state":"forwarded","ts_gateway":1765000000000000000},
             {"state":"submitted","ts_event":1765000000100000000}]}
@@ -230,6 +246,9 @@ data about the other command, and is not forwarded.
 - `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
   `together` conversion; `converted_from` and `converted_to` link a stop order and the market order it became.
 - `fills` keeps every fill in order; `filled_quantity` and `avg_px` are NautilusTrader's values from the last event.
+- `custody` is `"local"` while the engine holds the order and `"venue"` otherwise; it starts as the submit's value
+  and then follows the `custody` of the engine's last `order_event`. It keeps its last value when the order becomes
+  `unknown`.
 
 `state` values:
 
@@ -238,6 +257,8 @@ data about the other command, and is not forwarded.
 | `forwarded` | Gateway | Written to the engine socket; no engine reply yet. |
 | `received` | engine `command_received` | The engine handed it to NautilusTrader. Not an order state. |
 | `submitted`, `accepted`, `triggered`, `pending_update`, `pending_cancel`, `partially_filled` | engine `order_event` `status` | Authoritative NautilusTrader state; the order is working. |
+| `emulated` | engine `order_event` `status` | Held by the engine's `OrderEmulator` (`custody` `local`); working, not at the venue. |
+| `released` | engine `order_event` `status` | The emulator released it to the venue; working, the venue's answer follows. |
 | `filled`, `canceled`, `expired` | engine `order_event` `status` | Authoritative NautilusTrader state; terminal. |
 | `denied` | engine `order_event` | NautilusTrader risk denied it; `reason` has its text. |
 | `rejected` | engine `order_event` | The venue rejected it; `reason` has its text. |
@@ -248,7 +269,7 @@ data about the other command, and is not forwarded.
 - `triggered` occurs only for `stop_limit` orders; a `stop` order goes from `accepted` to its fills. A stop order
   whose trigger is already in the market when it reaches NautilusTrader ends `rejected` with NautilusTrader's
   `reason`; the Gateway does not check triggers against quotes (`docs/protocol-v1.md` § Stop orders).
-- `deadline_expired`: no `submitted`, `denied`, `rejected` or `refused` within 3 s of `forwarded`.
+- `deadline_expired`: no `submitted`, `emulated`, `denied`, `rejected` or `refused` within 3 s of `forwarded`.
 - `engine_link_lost`: the engine connection closed while the order was not terminal. Working orders become
   `unknown` too.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
