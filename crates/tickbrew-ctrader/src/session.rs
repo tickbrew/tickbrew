@@ -9,7 +9,7 @@
 //! order, close of a position), and the authentication requests the session owns, are refused before anything is
 //! written.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -304,8 +304,30 @@ pub struct Session {
     shared: Arc<Shared>,
     limiter: Arc<Mutex<RateLimiter>>,
     next_id: Arc<AtomicU64>,
+    /// The caller-chosen `clientMsgId`s of [`Session::request_with_id`] requests that are pending, or whose
+    /// outcome is unknown: such an id is never reused, so a request is never resent under it.
+    reserved_ids: Arc<Mutex<HashSet<String>>>,
     account: i64,
     request_timeout: Duration,
+}
+
+/// A caller-chosen `clientMsgId` held by a request. It is released when the request ends, except when its
+/// outcome is unknown (the venue may still act on it), which keeps the id reserved for the session's lifetime.
+struct IdReservation {
+    ids: Arc<Mutex<HashSet<String>>>,
+    id: String,
+    keep: bool,
+}
+
+impl Drop for IdReservation {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+        }
+    }
 }
 
 /// The only payload types the generic request API accepts: read-only requests the data and
@@ -1182,6 +1204,7 @@ impl Session {
             shared: shared.clone(),
             limiter: limiter.clone(),
             next_id: Arc::new(AtomicU64::new(1)),
+            reserved_ids: Arc::new(Mutex::new(HashSet::new())),
             account: cfg.ctid_trader_account_id,
             request_timeout: cfg.request_timeout,
         };
@@ -1241,7 +1264,54 @@ impl Session {
         payload_type: u32,
         msg: &M,
     ) -> Result<ProtoMessage, SessionError> {
-        self.send_request(payload_type, msg, Effect::None).await
+        self.send_request(payload_type, msg, Effect::None, None)
+            .await
+    }
+
+    /// [`Session::request`] with a `clientMsgId` chosen by the caller, for a request whose venue events echo it
+    /// (cTrader copies the `clientMsgId` of a `ProtoOAClosePositionReq` into `order.clientOrderId` of the closing
+    /// order's events, which reach the subscribers before the request resolves). Same allow-list, correlation,
+    /// timeout and never-resend behavior as `request`. An id that is empty, starts with `tb-` (the prefix the
+    /// session names its own requests with) or equals the id of a request still pending is refused before anything
+    /// is written. An id whose request ended with an unknown outcome stays reserved: the same id is never sent
+    /// twice, so nothing is resent under it.
+    pub async fn request_with_id<M: Message>(
+        &self,
+        client_msg_id: &str,
+        payload_type: u32,
+        msg: &M,
+    ) -> Result<ProtoMessage, SessionError> {
+        self.send_request(payload_type, msg, Effect::None, Some(client_msg_id))
+            .await
+    }
+
+    /// Reserves a caller-chosen `clientMsgId`, or refuses it locally.
+    fn reserve_id(&self, id: &str) -> Result<IdReservation, SessionError> {
+        if id.is_empty() {
+            return Err(SessionError::Refused(
+                "the client message id must not be empty".into(),
+            ));
+        }
+        if id.starts_with("tb-") {
+            return Err(SessionError::Refused(format!(
+                "the client message id {id:?} starts with \"tb-\", the prefix the session names its own requests with"
+            )));
+        }
+        if !self
+            .reserved_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_string())
+        {
+            return Err(SessionError::Refused(format!(
+                "the client message id {id:?} belongs to a request that is still pending or whose outcome is unknown"
+            )));
+        }
+        Ok(IdReservation {
+            ids: self.reserved_ids.clone(),
+            id: id.to_string(),
+            keep: false,
+        })
     }
 
     fn require_connected(&self) -> Result<(), SessionError> {
@@ -1257,12 +1327,15 @@ impl Session {
         payload_type: u32,
         msg: &M,
         effect: Effect,
+        client_msg_id: Option<&str>,
     ) -> Result<ProtoMessage, SessionError> {
         if !ALLOWED.iter().any(|&t| t as u32 == payload_type) {
             return Err(SessionError::Refused(format!(
                 "payload type {payload_type} is not available through this session"
             )));
         }
+        // Held until the request ends, so a second request cannot take the id while this one is pending.
+        let mut reservation = client_msg_id.map(|id| self.reserve_id(id)).transpose()?;
         self.require_connected()?;
         let historical = HISTORICAL.iter().any(|&t| t as u32 == payload_type);
         let at = self
@@ -1274,7 +1347,10 @@ impl Session {
         // The connection may have dropped while the limiter held the request back.
         self.require_connected()?;
 
-        let id = format!("tb-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let id = client_msg_id.map_or_else(
+            || format!("tb-{}", self.next_id.fetch_add(1, Ordering::Relaxed)),
+            str::to_string,
+        );
         let (reply, answer) = oneshot::channel();
         let cmd = Cmd {
             id: id.clone(),
@@ -1287,11 +1363,17 @@ impl Session {
             client_msg_id: id.clone(),
             reason,
         };
-        match timeout(self.request_timeout, answer).await {
+        let result = match timeout(self.request_timeout, answer).await {
             Err(_) => Err(unknown(UnknownReason::Timeout)),
             Ok(Err(_)) => Err(unknown(UnknownReason::ConnectionLost)),
             Ok(Ok(r)) => r,
+        };
+        if let (Some(reservation), Err(SessionError::UnknownOutcome { .. })) =
+            (reservation.as_mut(), &result)
+        {
+            reservation.keep = true;
         }
+        result
     }
 
     async fn call<M: Message, R: Message + Default>(
@@ -1343,6 +1425,7 @@ impl Session {
                 P::ProtoOaSubscribeSpotsReq as u32,
                 &req,
                 Effect::Subscribe { ids, single },
+                None,
             )
             .await
         {
@@ -1372,6 +1455,7 @@ impl Session {
                 P::ProtoOaUnsubscribeSpotsReq as u32,
                 &req,
                 Effect::Unsubscribe(ids),
+                None,
             )
             .await?;
         decode(&res, P::ProtoOaUnsubscribeSpotsRes)

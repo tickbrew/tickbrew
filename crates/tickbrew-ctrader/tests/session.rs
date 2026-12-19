@@ -1509,3 +1509,197 @@ async fn a_lost_order_answer_is_unknown_and_never_resent() {
     session.trader().await.unwrap();
     assert_eq!(s.count(P::ProtoOaNewOrderReq as u32), 1);
 }
+
+fn close_req(position_id: i64) -> ProtoOaClosePositionReq {
+    ProtoOaClosePositionReq {
+        ctid_trader_account_id: 1,
+        position_id,
+        volume: 100_000,
+        ..Default::default()
+    }
+}
+
+/// The `clientMsgId` of every close request on the wire, in order.
+fn close_ids_on_the_wire(s: &Server) -> Vec<Option<String>> {
+    s.log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| m.payload_type == P::ProtoOaClosePositionReq as u32)
+        .map(|(_, m)| m.client_msg_id.clone())
+        .collect()
+}
+
+// S2/S13: `request_with_id` writes the caller's `clientMsgId`, goes through the same correlation as `request`
+// (the answer resolves it, an execution answer is published once), and the id can be used again once its request
+// resolved.
+#[tokio::test]
+async fn request_with_id_sends_the_given_client_msg_id() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    s.set_queue(vec![
+        (
+            P::ProtoOaClosePositionReq as u32,
+            execution(ProtoOaExecutionType::OrderAccepted),
+        ),
+        (
+            P::ProtoOaClosePositionReq as u32,
+            execution(ProtoOaExecutionType::OrderAccepted),
+        ),
+    ]);
+    let answer = session
+        .request_with_id(
+            "O-close-1",
+            P::ProtoOaClosePositionReq as u32,
+            &close_req(701),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.payload_type, P::ProtoOaExecutionEvent as u32);
+    assert_eq!(answer.client_msg_id.as_deref(), Some("O-close-1"));
+    assert_eq!(
+        close_ids_on_the_wire(&s),
+        vec![Some("O-close-1".to_string())]
+    );
+    assert_eq!(
+        s.requests::<ProtoOaClosePositionReq>(P::ProtoOaClosePositionReq),
+        vec![close_req(701)]
+    );
+    let published = wait_for(&mut events, |e| match e {
+        SessionEvent::Execution(ev) => Some(ev.execution_type),
+        _ => None,
+    })
+    .await;
+    assert_eq!(published, ProtoOaExecutionType::OrderAccepted as i32);
+    // The id is free again once the request resolved.
+    session
+        .request_with_id(
+            "O-close-1",
+            P::ProtoOaClosePositionReq as u32,
+            &close_req(702),
+        )
+        .await
+        .unwrap();
+    assert_eq!(close_ids_on_the_wire(&s).len(), 2);
+}
+
+// S2/S13: an id the session names its own requests with, an empty id and an id of a request still pending are
+// refused locally; nothing is written.
+#[tokio::test]
+async fn request_with_id_refuses_empty_session_style_and_pending_ids_without_writing() {
+    let s = spawn(Script {
+        silent: vec![P::ProtoOaClosePositionReq as u32],
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let session = Session::connect(
+        SessionConfig {
+            request_timeout: Duration::from_millis(1500),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    for id in ["", "tb-7", "tb-"] {
+        let e = session
+            .request_with_id(id, P::ProtoOaClosePositionReq as u32, &close_req(701))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SessionError::Refused(_)), "{id:?}: {e:?}");
+    }
+    // A later request's answer proves every earlier frame would already be in the log.
+    session.trader().await.unwrap();
+    assert_eq!(s.count(P::ProtoOaClosePositionReq as u32), 0);
+
+    // The first request is still waiting for its answer: the same id is refused, and writes nothing.
+    let first = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .request_with_id("O-dup", P::ProtoOaClosePositionReq as u32, &close_req(701))
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let e = session
+        .request_with_id("O-dup", P::ProtoOaClosePositionReq as u32, &close_req(702))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
+    session.trader().await.unwrap();
+    assert_eq!(close_ids_on_the_wire(&s), vec![Some("O-dup".to_string())]);
+    // The refusal did not disturb the first request: it is reported unknown, with its id.
+    let e = first.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            SessionError::UnknownOutcome { client_msg_id, reason: UnknownReason::Timeout }
+                if client_msg_id == "O-dup"
+        ),
+        "{e:?}"
+    );
+}
+
+// S2: the allow-list applies to `request_with_id` before anything is written, whatever the id.
+#[tokio::test]
+async fn request_with_id_refuses_a_disallowed_payload_type_before_the_wire() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    for t in [
+        P::ProtoOaAmendPositionSltpReq as u32,
+        P::ProtoOaAccountAuthReq as u32,
+        P::ProtoOaApplicationAuthReq as u32,
+    ] {
+        let e = session
+            .request_with_id("O-x", t, &close_req(701))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SessionError::Refused(_)), "{t}: {e:?}");
+    }
+    session.trader().await.unwrap();
+    let seen = s.all_types();
+    assert_eq!(
+        seen.iter()
+            .filter(|&&x| x == P::ProtoOaAmendPositionSltpReq as u32)
+            .count(),
+        0
+    );
+    // The handshake sent each authentication request once; the refused ones added nothing.
+    assert_eq!(s.count(P::ProtoOaAccountAuthReq as u32), 1);
+    assert_eq!(s.count(P::ProtoOaApplicationAuthReq as u32), 1);
+}
+
+// S2: a request with a caller's id whose answer is lost is reported unknown with that id and never resent, also
+// after a reconnect.
+#[tokio::test]
+async fn request_with_id_lost_answer_is_unknown_with_that_id_and_never_resent() {
+    let s = spawn(Script::default()).await;
+    let session = connect(&s).await;
+    s.set_silent(vec![P::ProtoOaClosePositionReq as u32]);
+    let e = session
+        .request_with_id("O-lost", P::ProtoOaClosePositionReq as u32, &close_req(701))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            SessionError::UnknownOutcome { client_msg_id, reason: UnknownReason::Timeout }
+                if client_msg_id == "O-lost"
+        ),
+        "{e:?}"
+    );
+    s.kick();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    session.trader().await.unwrap();
+    assert_eq!(close_ids_on_the_wire(&s), vec![Some("O-lost".to_string())]);
+    // The id of an unknown outcome stays reserved: asking for it again is refused locally, not resent.
+    let e = session
+        .request_with_id("O-lost", P::ProtoOaClosePositionReq as u32, &close_req(701))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
+    assert_eq!(close_ids_on_the_wire(&s).len(), 1);
+}

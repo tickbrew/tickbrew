@@ -106,8 +106,11 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
   every other trading request (amending a position's stop loss or take profit, and so on) is refused by the session
   before it is sent. A reduce-only market order tied to a position (`close_position`) is sent as
   `ProtoOAClosePositionReq` with that position's id and the order's volume; any other order with a position or
-  reduce-only stays `denied`. cTrader's closing order carries no client order id, so the client matches its
-  execution events to the pending close by position id (`closingOrder` true). `submit_order` sends
+  reduce-only stays `denied`. cTrader gives the closing order the `clientMsgId` of the `ProtoOAClosePositionReq` as its
+  client order id (measured on the demo), so the client sends that request with the close order's client order id
+  as `clientMsgId` and matches the closing order's execution events by it. A closing order without a client order id
+  falls back to the pending close of its position (`closingOrder` true); one with any other client order id (a stop
+  loss, take profit or stop-out order) never matches a pending close. `submit_order` sends
   market, limit, stop and stop-limit orders, `modify_order` amends and `cancel_order` cancels; the order events
   follow cTrader's answers only, and a cTrader error is carried verbatim in the event's `reason`
   (`<errorCode>: <description>`). A command the client refuses before anything is sent (not connected, an order type, time in

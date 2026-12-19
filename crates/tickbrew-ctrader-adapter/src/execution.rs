@@ -4,8 +4,10 @@
 //! The only trading requests this client writes are `ProtoOANewOrderReq` (market, limit, stop and
 //! stop-limit when cTrader can represent it), `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`, and
 //! `ProtoOAClosePositionReq` for a reduce-only market order tied to a position; the session's allow-list
-//! refuses every other trading payload type. cTrader's closing order carries no client order id, so its events
-//! are matched to the pending close by position id (`closingOrder` true).
+//! refuses every other trading payload type. The close request takes no client order id, so it is sent with the close
+//! order's client order id as its `clientMsgId`, and cTrader copies that into `order.clientOrderId` of the closing
+//! order's events (measured on the demo): they match the close by client order id like any other order. A closing
+//! order that carries no client order id (`closingOrder` true) is matched to the pending close by position id.
 //!
 //! Event ownership: `OrderSubmitted` is emitted when the request is sent. An execution event cTrader
 //! answers with (or pushes later) for an order this client sent or amended is turned into NautilusTrader
@@ -175,8 +177,10 @@ struct Mapper {
     symbols: HashMap<i64, Sym>,
     /// Orders this client sent or amended, by client order id: their execution events become order events.
     /// Keys are `c:<client order id>` and `v:<venue order id>`: events without a client order id (orders placed
-    /// elsewhere that this client amends or cancels) map by venue order id. `p:<position id>` is a pending close:
-    /// cTrader's closing order has no client order id, so its first event maps by position id.
+    /// elsewhere that this client amends or cancels) map by venue order id. `p:<position id>` is a pending close
+    /// whose closing order is not seen yet: cTrader echoes the close request's `clientMsgId` (the close order's client
+    /// order id, `c:`) in the closing order's events, and a closing order without a client order id maps by position
+    /// id (`p:`) as a fallback.
     tracked: Mutex<HashMap<String, Tracked>>,
 }
 
@@ -551,8 +555,10 @@ impl Mapper {
                 .and_then(|c| map.get(&format!("c:{c}")).cloned());
             let t = match by_client.or_else(|| map.get(&format!("v:{}", o.order_id)).cloned()) {
                 Some(t) => t,
-                // The market order that closes a position carries no client order id; until its venue id is
-                // learned, it maps by its position. Nothing else does.
+                // cTrader's closing order of a `ProtoOAClosePositionReq` carries the request's `clientMsgId`,
+                // which is the close's client order id: `c:` above found it. A closing market order with no
+                // client order id maps, until its venue id is learned, by its position. Nothing else does: an
+                // order with another client order id (a stop-out, SL/TP or other client's order) is not the close.
                 None if is_close_position_order(o) => o
                     .position_id
                     .and_then(|p| map.get(&format!("p:{p}")).cloned())?,
@@ -965,9 +971,12 @@ impl Events {
     }
 }
 
-/// Whether `o` can be the closing order that `ProtoOAClosePositionReq` creates: a market order that closes a position,
-/// with no client order id (absent or empty), and not a server stop-out. A stop loss or take profit order, an order
-/// with a client order id of its own and a stop-out are other orders of the position and never match a pending close.
+/// Whether `o`, which no tracked client order id or venue order id names, can be the closing order of a pending
+/// close by position id (the fallback): a market order that closes a position, with no client order id (absent or
+/// empty), and not a server stop-out. cTrader's own closing order of a `ProtoOAClosePositionReq` carries the
+/// request's `clientMsgId` (the close's client order id) and matches by it before this is asked. A stop loss or take
+/// profit order, an order with a client order id of its own and a stop-out are other orders of the position and
+/// never match a pending close.
 fn is_close_position_order(o: &ProtoOaOrder) -> bool {
     o.closing_order == Some(true)
         && o.client_order_id.as_deref().is_none_or(str::is_empty)
@@ -1122,7 +1131,8 @@ impl Mapper {
 
     /// The `ProtoOAClosePositionReq` for a reduce-only market order tied to a position, or why cTrader cannot take
     /// it as given. The request carries the position and the volume only: cTrader closes against the position's
-    /// side, and takes no client order id, order side or time in force.
+    /// side, and takes no client order id, order side or time in force. The order's client order id travels as the
+    /// message's `clientMsgId` (see `close_one`), so it must fit the 50 characters cTrader keeps for a client order id.
     fn close_position_req(
         &self,
         account: i64,
@@ -1131,6 +1141,12 @@ impl Mapper {
     ) -> Result<ProtoOaClosePositionReq, String> {
         self.symbol_for(init.instrument_id)?;
         let position_id = Self::ctrader_position_id(position_id)?;
+        let client_order_id = init.client_order_id.to_string();
+        if client_order_id.len() > 50 {
+            return Err(format!(
+                "client order id {client_order_id} is longer than the 50 characters cTrader echoes for the closing order"
+            ));
+        }
         Self::check_plain_order(init, true)?;
         if init.time_in_force != TimeInForce::Gtc {
             return Err(format!(
@@ -1433,6 +1449,32 @@ impl CtraderExecutionClient {
         Ok(())
     }
 
+    /// Sends a `ProtoOAClosePositionReq` under `client_msg_id`, the close order's client order id, which cTrader
+    /// echoes as `order.clientOrderId` of the closing order's events; then settles it like `spawn_request`.
+    fn spawn_close_request(
+        &self,
+        events: Events,
+        mapper: Arc<Mapper>,
+        id: Ident,
+        msg: ProtoOaClosePositionReq,
+        client_msg_id: String,
+    ) -> anyhow::Result<()> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| anyhow!("no async runtime to send the request on: {e}"))?;
+        let session = self.config.session.clone();
+        handle.spawn(async move {
+            let result = session
+                .request_with_id(
+                    &client_msg_id,
+                    ProtoOaPayloadType::ProtoOaClosePositionReq as u32,
+                    &msg,
+                )
+                .await;
+            settle(result, Kind::Submit, &events, &mapper, &id);
+        });
+        Ok(())
+    }
+
     fn submit_one(
         &self,
         strategy_id: StrategyId,
@@ -1477,8 +1519,9 @@ impl CtraderExecutionClient {
     }
 
     /// A reduce-only market order tied to a position closes it (`ProtoOAClosePositionReq`); any other order with a
-    /// position is denied. The pending close is registered before the request is sent, because cTrader's closing
-    /// order carries no client order id.
+    /// position is denied. The pending close is registered before the request is sent, because its events can
+    /// arrive before the request's answer resolves. The request is sent with the close order's client order id as its
+    /// `clientMsgId`, which cTrader echoes as `order.clientOrderId` of the closing order's events.
     fn close_one(
         &self,
         events: Events,
@@ -1517,13 +1560,12 @@ impl CtraderExecutionClient {
             mapper.untrack(&init.client_order_id);
             return Err(e);
         }
-        self.spawn_request(
+        self.spawn_close_request(
             events,
             mapper.clone(),
-            Kind::Submit,
             id,
-            ProtoOaPayloadType::ProtoOaClosePositionReq,
             req,
+            init.client_order_id.to_string(),
         )
     }
 
