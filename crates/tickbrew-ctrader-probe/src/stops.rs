@@ -52,7 +52,12 @@ fn answer_json(g: &Got) -> Value {
             "executionType":ProtoOaExecutionType::try_from(e.execution_type).map_or("UNKNOWN", |x| x.as_str_name()),
             "errorCode":e.error_code,"description":null,
             "orderId":e.order.as_ref().map(|o| o.order_id),
-            "positionId":e.position.as_ref().map(|p| p.position_id)}),
+            "positionId":e.position.as_ref().map(|p| p.position_id),
+            "orderType":e.order.as_ref().map(|o| ProtoOaOrderType::try_from(o.order_type).map_or("UNKNOWN", |x| x.as_str_name())),
+            "closingOrder":e.order.as_ref().and_then(|o| o.closing_order),
+            "clientOrderId":e.order.as_ref().and_then(|o| o.client_order_id.clone()),
+            "isStopOut":e.order.as_ref().and_then(|o| o.is_stop_out),
+            "orderPositionId":e.order.as_ref().and_then(|o| o.position_id)}),
         Got::Err(e) => json!({"kind":"order_error","executionType":null,"errorCode":e.error_code,
             "description":e.description,"orderId":e.order_id,"positionId":e.position_id}),
     }
@@ -426,4 +431,64 @@ pub(crate) async fn run(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Resul
     // Anything left open makes the exit nonzero (the count feeds the exit code 4).
     c.unknown = c.unknown.max(fl.left_open.len());
     c.emit(json!({"event":"stops_summary","cases":fl.cases,"left_open":fl.left_open}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(with_order: bool) -> ProtoOaExecutionEvent {
+        let order = ProtoOaOrder {
+            order_id: 501,
+            order_type: ProtoOaOrderType::Market as i32,
+            closing_order: Some(true),
+            client_order_id: None,
+            is_stop_out: Some(false),
+            position_id: Some(701),
+            ..Default::default()
+        };
+        ProtoOaExecutionEvent {
+            execution_type: ProtoOaExecutionType::OrderFilled as i32,
+            order: with_order.then_some(order),
+            position: Some(ProtoOaPosition {
+                position_id: 701,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn execution_answers_record_the_order_fields_the_close_matcher_reads() {
+        let v = answer_json(&Got::Exec(event(true)));
+        assert_eq!(v["kind"], "execution");
+        assert_eq!(
+            v["executionType"],
+            ProtoOaExecutionType::OrderFilled.as_str_name()
+        );
+        assert_eq!(v["orderType"], ProtoOaOrderType::Market.as_str_name());
+        assert_eq!(v["closingOrder"], json!(true));
+        assert_eq!(v["clientOrderId"], Value::Null);
+        assert_eq!(v["isStopOut"], json!(false));
+        assert_eq!(v["orderPositionId"], json!(701));
+        assert_eq!(v["positionId"], json!(701));
+        assert_eq!(v["orderId"], json!(501));
+
+        let v = answer_json(&Got::Exec(event(false)));
+        assert_eq!(
+            v["executionType"],
+            ProtoOaExecutionType::OrderFilled.as_str_name()
+        );
+        for key in [
+            "orderType",
+            "closingOrder",
+            "clientOrderId",
+            "isStopOut",
+            "orderPositionId",
+            "orderId",
+        ] {
+            assert_eq!(v[key], Value::Null, "{key}");
+        }
+        assert_eq!(v["positionId"], json!(701));
+    }
 }
