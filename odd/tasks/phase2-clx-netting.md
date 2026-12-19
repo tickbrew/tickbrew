@@ -56,27 +56,36 @@ per-account position virtualization settings with netting over hedging first, pl
   confirmation unless the user passes an explicit flag; output is structured (JSON lines) like the other commands.
   Help text and docs updated.
 - **S7 — Position virtualization settings, server-side, per account.** Maintainer choice (L2), verbatim: "Servidor,
-  por cuenta (Recomendado)". The engine stores and enforces them per account; the Gateway exposes them at the
-  account path (`read` to read them; an owner-only `exec` to change them); the CLI edits them. Settings and
-  defaults, from VISION (native by default):
-  - position mode: `raw` (default) or `netting` (only on a hedging account);
-  - reduction order: `fifo` (default) or `lifo`;
-  - reversal allowed: off (default);
-  - warnings before execution: on (default);
-  - stops and limits of the virtual position: at the venue or emulated by the engine (default per S9 design);
-  - external positions join the virtual position: per account (default: kept apart).
-  - The setting names and the comparison with Quantower's local and broker brackets (maintainer note, L2) are
-    written into a design contract in `docs/` before code (T2).
+  por cuenta (Recomendado)". Contract: `docs/virtualization-settings.md` (T2), the reference for keys, values,
+  defaults, the `<account>/settings` resource (`read`/`watch`; owner-only `exec {"op":"set"}`, validated as a whole)
+  and persistence across a restart. Keys and defaults (native by default): `position_mode` `raw`; `netting_entries`
+  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings` `on`; `virtual_stops` `emulated`;
+  `external_positions` `apart`. A setting a connector cannot honor is refused with a reason.
+  - Maintainer choices (L8), verbatim: "Setting: sumar o separar (Recomendado)" and "Emulados ahora, broker después
+    (Recomendado)": `virtual_stops = venue` is defined and refused in this feature; enabling
+    `ProtoOAAmendPositionSLTPReq` is a separate reviewed task.
+  - Not in scope (L8 note, recorded in VISION): connector-native cTrader settings (rescue stop at the broker for a
+    lost link; loss limits per instrument for a campaign, session, day or week).
 - **S8 — Netting over hedging: where it lives.** Maintainer choice (L2), verbatim: "Capa TickBrew sobre HEDGING
   (Recomendado)". NautilusTrader keeps the account in HEDGING with the real positions, so its reconciliation of the
   venue's positions is unchanged. The engine derives the virtual position (quantity, average price, the portfolio's
   live value) from the real positions; nothing in it fabricates an order or position state.
-- **S9 — Netting over hedging: execution.** VISION § Product principles, "Reductions", "No hedge from an opposite
-  order" and "Where the virtual position's stops and limits live", as written there. Designed after S3's
-  measurement and T2's contract; this spec is rewritten then with the exact behavior (add to an existing position
-  or a new one, partial closes FIFO or LIFO, reversal only when allowed and only after the close is confirmed).
-- **S10 — Gateway representation of the virtual position.** With `netting` on, the account's positions watch shows
-  the virtual position; the raw positions stay readable at their own path. Detailed with S9.
+- **S9 — Netting over hedging: execution** (contract § "Behavior with `position_mode = netting`"; S3 result: on
+  cTrader a same-side order with `positionId` adds to that position, a partial `ProtoOAClosePositionReq` reduces it).
+  - Same-side entry: `add_to_first` sends the oldest joined real position's id; `one_per_entry` sends none.
+  - Opposite intent up to the virtual quantity: never an opposite order; closes by id in `reduction_order`, fully or
+    partially, until the quantity is covered.
+  - Beyond the virtual quantity: `reversal = off` cuts it down to a close and says so; `reversal = on` closes first
+    and opens the excess only after every close is confirmed; a failed or unknown close stops the reversal, nothing
+    is resent.
+  - Independent stops and limits of the virtual position are `OrderEmulator` orders; a trigger executes as an
+    opposite intent (closes). Unknown outcomes stay visible on the virtual and the real position.
+  - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
+    (the T1 run's two entries filled at the same price and the probe did not record the position price).
+- **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
+  positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
+  positions stay readable at `<account>/raw_positions`. `close` on a virtual position closes its joined real
+  positions. With `raw`, phase 1 behavior is unchanged (tested).
 - **S11 — Phase 1 follow-ups.**
   - (a) The Gateway refuses a second close while one is `partially_filled`.
   - (b) The Valkey restart test reports a skip when `TICKBREW_TEST_VALKEY` is unset instead of passing silently.
@@ -92,7 +101,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
-| T2 | S7, S9 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | pending | |
+| T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | this commit |
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | pending | |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
@@ -196,3 +205,25 @@ strategy applies when the maintainer asks to publish.
   `closingOrder: true`, `MARKET`, `clientOrderId` = request `clientMsgId`); cleanup closed it (`CLOSED`). Recorded in
   `docs/ctrader-adapter-eval.md` § 15. The maintainer's "add/reduce sobre la primera posicion abierta" (L1a) is
   possible on cTrader. Next: T2 (settings contract, rewrite S9/S10).
+- **L8 (2026-12-19, maintainer choices, verbatim).**
+  - Entries of the virtual netting position, option chosen: "Setting: sumar o separar (Recomendado)". Note: "No
+    entendí muy bien tu explicación, pero asumo que lo que me quieres decir es que si cTrader permite añadir y
+    reducir lotaje sobre una misma positionID única sin necesidad de abrir otra, esto no mueve en absoluto el
+    breakeven en caso de reducción como si lo haría FIFO/LIFO y no necesitamos así de hacer el recalculo del
+    breakeven neto sobre el portafolio que ejecuta.  ¿Cierto..?  Si es así, sería la opción menos costosa para el
+    motor de TickBrew, solo cuando tenemos multiples position_ID de las cuales derivar nuestros calculos reales PnL
+    netos sobre el portafolio ejecutor, allí si TickBrew invertiría en sus propios mecanísmos."
+  - Stops of the virtual position, option chosen: "Emulados ahora, broker después (Recomendado)". Note: "Recomiendo
+    que TickBrew tenga una serie de settings globales para este tipo de virtualización y settings, pero que cada
+    integrador tamibén cuente con settings que dependan y/o modifiquen alcances unicamente nativos al adaptador.  En
+    este caso, cTrader tiene sus peculiaridades como esta, y una setting deseable podría ser que el usuario defina que
+    si existe alguna desconexión, en el server viva siempre un stop de rescate para un incidente por perdida de
+    comunicación.  Esto podría ir de la mano con Stops predefinidos para una campaña, sesión, día, semana, etc..
+    donde el usuario predefina para cierto ticker por ejemplo, que en una campaña abierta la perdida no rebase mas
+    allá de x ticks, rango o valor monetario predefinido como threshold."
+  - Orchestrator answer in chat: yes for the position's own average entry price (a partial close realizes PnL and
+    leaves the average unchanged, unlike FIFO/LIFO across positions; the virtual position is the real one, the
+    cheapest path); the campaign breakeven (realized plus unrealized PnL at zero) still moves with each partial and
+    stays the later campaign ledger. T2 closed: `docs/virtualization-settings.md` (keys, resource, behavior, Gateway
+    representation, Quantower comparison); S7, S9, S10 rewritten; VISION gains "Entries" and "Settings in layers"
+    (rescue stop and loss limits as cTrader-native examples). Next: T3 (CLX in the engine).
