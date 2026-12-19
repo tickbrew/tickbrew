@@ -464,3 +464,12 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   falta en base a su proyección en función operativa." Verifier: "Helium high por defecto (Recomendado)":
   `tools/agy/verify.sh` defaults to `gemini-helium-high` and CLAUDE.md rule 7 says so; escalation to Neon is unchanged.
   T7 closes without a maintainer session; the phase summary goes to the maintainer in the chat.
+- **L29 (2026-12-19, orchestrator).** Published as a stacked-to-main chain (L28), one honest slicing pass by work unit
+  over contiguous commit ranges from `7129c0b`; changed lines per PR (additions plus deletions): #45
+  `phase1/01-contracts` to `838fdfc` (240), #46 `02-probe-stops` to `582fa9f` (1141), #47 `03-ctrader-orders` to
+  `0ee04b5` (1769), #48 `04-cache-database` to `1f51fa1` (1123), #49 `05-harness-verifier` to `5d886bd` (214), #50
+  `06-local-custody` to `74d619f` (1259), #51 `07-fault-switches` to `2ca1f83` (1373), #52 `08-demo-runs` to `016cb7d`
+  (229), #53 `09-close-position-core` to `ccbf1d6` (1087), #54 `10-close-position-gateway` to `c6630e6` (1625), #55
+  `11-real-close-match` to the end of this branch (903 plus this entry). Eight slices exceed 400 lines; each is one
+  behavior with its tests and docs, so their bodies recommend `size:exception`. Merge in order; GitHub retargets the
+  next PR to `main` after each merge (the repository merges with merge commits). Phase 1 is complete.
