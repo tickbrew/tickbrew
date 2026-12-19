@@ -1,7 +1,7 @@
 //! cTrader Open API support: generated messages, framing, wire conversions, the campaign
 //! breakeven formula, the credentials loader, the URL allow-list and the demo-guarded async
-//! [`session::Session`]. The session is read-only in this slice: it refuses every payload type
-//! that changes trading state.
+//! [`session::Session`]. The session refuses every payload type that changes trading state except the
+//! three order requests of the minimal, demo-only order path (new, amend and cancel order).
 
 pub mod breakeven;
 pub mod convert;

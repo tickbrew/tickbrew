@@ -9,6 +9,6 @@ pub use client::{
 };
 pub use execution::{
     CtraderExecutionClient, CtraderExecutionClientConfig, CtraderExecutionClientFactory, ExecStats,
-    ResolvedAccount, TRADING_DISABLED, resolve_account, resolve_oms_type,
+    ResolvedAccount, resolve_account, resolve_oms_type,
 };
 pub use instruments::{CatalogEntry, LoadedInstrument, SharedInstruments};

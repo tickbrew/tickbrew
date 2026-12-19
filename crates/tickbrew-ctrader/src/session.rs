@@ -263,9 +263,10 @@ pub struct Session {
 }
 
 /// The only payload types the generic request API accepts: read-only requests the data and
-/// reconciliation clients need. Everything else (trading state, token, logout, margin call
+/// reconciliation clients need, plus the three order requests of the minimal order path (new, amend and cancel
+/// order; the answers are an execution event or an order error). Everything else (other trading state, token, logout, margin call
 /// updates, the authentication requests the session owns) is refused before anything is written.
-const ALLOWED: [P; 20] = [
+const ALLOWED: [P; 23] = [
     P::ProtoOaVersionReq,
     P::ProtoOaSymbolsListReq,
     P::ProtoOaSymbolByIdReq,
@@ -286,6 +287,10 @@ const ALLOWED: [P; 20] = [
     P::ProtoOaGetTrendbarsReq,
     P::ProtoOaGetTickdataReq,
     P::ProtoOaGetPositionUnrealizedPnlReq,
+    // The minimal order path (phase 1, demo only): nothing else that changes trading state.
+    P::ProtoOaNewOrderReq,
+    P::ProtoOaAmendOrderReq,
+    P::ProtoOaCancelOrderReq,
 ];
 
 const HISTORICAL: [P; 9] = [
@@ -724,6 +729,12 @@ async fn serve(
                     let waiting = m.client_msg_id.as_ref().and_then(|id| pending.remove(id));
                     match waiting {
                         Some(p) => {
+                            // An execution event that answers a request is also published, before the answer
+                            // resolves, so the subscribers (the one owner of execution events) see every event
+                            // of an order in the venue's order. An order error answers the request only.
+                            if m.payload_type == P::ProtoOaExecutionEvent as u32 {
+                                dispatch(shared, m.clone());
+                            }
                             let result = as_error(&m).map_or(Ok(m), Err);
                             // ALREADY_SUBSCRIBED is the state a subscription wants: record it so
                             // a reconnect re-subscribes it.
