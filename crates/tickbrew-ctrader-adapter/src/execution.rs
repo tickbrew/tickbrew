@@ -2,8 +2,10 @@
 //!
 //! Account state, orders, positions and fills come from the shared session's read-only requests.
 //! The only trading requests this client writes are `ProtoOANewOrderReq` (market, limit, stop and
-//! stop-limit when cTrader can represent it), `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`; the
-//! session's allow-list refuses every other trading payload type.
+//! stop-limit when cTrader can represent it), `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`, and
+//! `ProtoOAClosePositionReq` for a reduce-only market order tied to a position; the session's allow-list
+//! refuses every other trading payload type. cTrader's closing order carries no client order id, so its events
+//! are matched to the pending close by position id (`closingOrder` true).
 //!
 //! Event ownership: `OrderSubmitted` is emitted when the request is sent. An execution event cTrader
 //! answers with (or pushes later) for an order this client sent or amended is turned into NautilusTrader
@@ -173,7 +175,8 @@ struct Mapper {
     symbols: HashMap<i64, Sym>,
     /// Orders this client sent or amended, by client order id: their execution events become order events.
     /// Keys are `c:<client order id>` and `v:<venue order id>`: events without a client order id (orders placed
-    /// elsewhere that this client amends or cancels) map by venue order id.
+    /// elsewhere that this client amends or cancels) map by venue order id. `p:<position id>` is a pending close:
+    /// cTrader's closing order has no client order id, so its first event maps by position id.
     tracked: Mutex<HashMap<String, Tracked>>,
 }
 
@@ -500,7 +503,31 @@ impl Mapper {
         }
     }
 
-    /// Forgets an order under both of its keys.
+    /// Registers a close of `position_id` before its request is sent. `false` when a close of that position is
+    /// already pending: its events could not be told apart, so nothing is registered.
+    fn track_close(
+        &self,
+        client_order_id: ClientOrderId,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        position_id: i64,
+    ) -> bool {
+        let mut map = self.tracked_map();
+        let key = format!("p:{position_id}");
+        if map.contains_key(&key) {
+            return false;
+        }
+        let t = Tracked {
+            strategy_id,
+            instrument_id,
+            client_order_id,
+        };
+        map.insert(format!("c:{client_order_id}"), t.clone());
+        map.insert(key, t);
+        true
+    }
+
+    /// Forgets an order under all of its keys (client order id, venue order id, pending close position).
     fn untrack(&self, client_order_id: &ClientOrderId) {
         self.tracked_map()
             .retain(|_, t| t.client_order_id != *client_order_id);
@@ -521,7 +548,16 @@ impl Mapper {
                 .client_order_id
                 .as_deref()
                 .and_then(|c| map.get(&format!("c:{c}")).cloned());
-            let t = by_client.or_else(|| map.get(&format!("v:{}", o.order_id)).cloned())?;
+            // A closing order has no client order id and, until its venue id is learned, maps by its position.
+            let closing = if o.closing_order == Some(true) {
+                o.position_id
+                    .and_then(|p| map.get(&format!("p:{p}")).cloned())
+            } else {
+                None
+            };
+            let t = by_client
+                .or_else(|| map.get(&format!("v:{}", o.order_id)).cloned())
+                .or(closing)?;
             // The venue id is learned from the first event: later ones map by it too.
             map.insert(format!("v:{}", o.order_id), t.clone());
             t
@@ -1019,6 +1055,72 @@ impl Mapper {
             .ok_or_else(|| format!("quantity {q} cannot be sent"))
     }
 
+    /// The flags and links no cTrader order of this client can carry. Reduce-only is what a close is, so only the
+    /// close path allows it.
+    fn check_plain_order(init: &OrderInitialized, reduce_only_allowed: bool) -> Result<(), String> {
+        if init.post_only
+            || (init.reduce_only && !reduce_only_allowed)
+            || init.quote_quantity
+            || init.display_qty.is_some()
+        {
+            return Err(if reduce_only_allowed {
+                "post-only, quote-quantity and display-quantity orders are not supported by the cTrader order path".into()
+            } else {
+                "post-only, reduce-only, quote-quantity and display-quantity orders are not supported by the cTrader order path".into()
+            });
+        }
+        if init.contingency_type.is_some()
+            || init.parent_order_id.is_some()
+            || init
+                .linked_order_ids
+                .as_ref()
+                .is_some_and(|l| !l.is_empty())
+        {
+            return Err(
+                "contingent (bracket, OCO, OTO) orders are not supported by the cTrader order path"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The cTrader position id a NautilusTrader position id names: a positive number, as the venue issues them.
+    fn ctrader_position_id(position_id: PositionId) -> Result<i64, String> {
+        let raw = position_id.to_string();
+        raw.chars()
+            .all(|c| c.is_ascii_digit())
+            .then(|| raw.parse::<i64>().ok())
+            .flatten()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("position id {raw} is not a cTrader position id"))
+    }
+
+    /// The `ProtoOAClosePositionReq` for a reduce-only market order tied to a position, or why cTrader cannot take
+    /// it as given. The request carries the position and the volume only: cTrader closes against the position's
+    /// side, and takes no client order id, order side or time in force.
+    fn close_position_req(
+        &self,
+        account: i64,
+        init: &OrderInitialized,
+        position_id: PositionId,
+    ) -> Result<ProtoOaClosePositionReq, String> {
+        self.symbol_for(init.instrument_id)?;
+        let position_id = Self::ctrader_position_id(position_id)?;
+        Self::check_plain_order(init, true)?;
+        if init.time_in_force != TimeInForce::Gtc {
+            return Err(format!(
+                "time in force {:?} is not supported when closing a position",
+                init.time_in_force
+            ));
+        }
+        Ok(ProtoOaClosePositionReq {
+            ctid_trader_account_id: account,
+            position_id,
+            volume: Self::volume_cents(init.quantity)?,
+            ..Default::default()
+        })
+    }
+
     fn symbol_for(&self, instrument_id: InstrumentId) -> Result<&Sym, String> {
         self.symbols
             .values()
@@ -1040,21 +1142,7 @@ impl Mapper {
                 "client order id {client_order_id} is longer than the 50 characters cTrader accepts"
             ));
         }
-        if init.post_only || init.reduce_only || init.quote_quantity || init.display_qty.is_some() {
-            return Err("post-only, reduce-only, quote-quantity and display-quantity orders are not supported by the cTrader order path".into());
-        }
-        if init.contingency_type.is_some()
-            || init.parent_order_id.is_some()
-            || init
-                .linked_order_ids
-                .as_ref()
-                .is_some_and(|l| !l.is_empty())
-        {
-            return Err(
-                "contingent (bracket, OCO, OTO) orders are not supported by the cTrader order path"
-                    .into(),
-            );
-        }
+        Self::check_plain_order(init, false)?;
         let mut req = ProtoOaNewOrderReq {
             ctid_trader_account_id: account,
             symbol_id: sym.symbol_id,
@@ -1341,11 +1429,8 @@ impl CtraderExecutionClient {
         if tokio::runtime::Handle::try_current().is_err() {
             return events.denied(&id, "no async runtime to send the request on");
         }
-        if position_id.is_some() {
-            return events.denied(
-                &id,
-                "closing or reducing a given position is not supported in this slice",
-            );
+        if let Some(position_id) = position_id {
+            return self.close_one(events, mapper, strategy_id, init, id, position_id);
         }
         let req = match mapper.new_order_req(self.config.session.account(), init) {
             Ok(r) => r,
@@ -1362,6 +1447,57 @@ impl CtraderExecutionClient {
             Kind::Submit,
             id,
             ProtoOaPayloadType::ProtoOaNewOrderReq,
+            req,
+        )
+    }
+
+    /// A reduce-only market order tied to a position closes it (`ProtoOAClosePositionReq`); any other order with a
+    /// position is denied. The pending close is registered before the request is sent, because cTrader's closing
+    /// order carries no client order id.
+    fn close_one(
+        &self,
+        events: Events,
+        mapper: &Arc<Mapper>,
+        strategy_id: StrategyId,
+        init: &OrderInitialized,
+        id: Ident,
+        position_id: PositionId,
+    ) -> anyhow::Result<()> {
+        if init.order_type != OrderType::Market || !init.reduce_only {
+            return events.denied(
+                &id,
+                "closing or reducing a given position is supported only for a reduce-only market order",
+            );
+        }
+        let req = match mapper.close_position_req(self.config.session.account(), init, position_id)
+        {
+            Ok(r) => r,
+            Err(reason) => return events.denied(&id, &reason),
+        };
+        if !mapper.track_close(
+            init.client_order_id,
+            strategy_id,
+            init.instrument_id,
+            req.position_id,
+        ) {
+            return events.denied(
+                &id,
+                &format!(
+                    "a close of position {} is already in flight",
+                    req.position_id
+                ),
+            );
+        }
+        if let Err(e) = events.submitted(&id) {
+            mapper.untrack(&init.client_order_id);
+            return Err(e);
+        }
+        self.spawn_request(
+            events,
+            mapper.clone(),
+            Kind::Submit,
+            id,
+            ProtoOaPayloadType::ProtoOaClosePositionReq,
             req,
         )
     }

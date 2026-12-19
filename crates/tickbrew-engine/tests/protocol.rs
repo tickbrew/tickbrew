@@ -3027,7 +3027,8 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
         let id = match &msg {
             GatewayMessage::CancelOrder { command_id, .. }
             | GatewayMessage::ModifyOrder { command_id, .. }
-            | GatewayMessage::SubmitOrder { command_id, .. } => command_id.clone(),
+            | GatewayMessage::SubmitOrder { command_id, .. }
+            | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
             GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -3096,7 +3097,8 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
         let id = match &msg {
             GatewayMessage::CancelOrder { command_id, .. }
             | GatewayMessage::ModifyOrder { command_id, .. }
-            | GatewayMessage::SubmitOrder { command_id, .. } => command_id.clone(),
+            | GatewayMessage::SubmitOrder { command_id, .. }
+            | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
             GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -4763,4 +4765,221 @@ fn a_local_market_order_and_an_unknown_custody_are_invalid_value_and_reach_nothi
         "{msgs:?}"
     );
     assert!(order_events(&msgs).is_empty(), "{msgs:?}");
+}
+
+// ---- close_position (phase1-emulator T8b: S13) ----------------------------------------------------
+
+const CLOSE_ID1: &str = "3c7a0000-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+const CLOSE_ID2: &str = "3c7a0000-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+const CLOSE_ID3: &str = "3c7a0000-5d4a-4e1b-9c7a-1f2e3d4c5b03";
+
+fn close_msg(command_id: &str, position_id: &str) -> GatewayMessage {
+    GatewayMessage::ClosePosition {
+        command_id: command_id.into(),
+        account: "SIM-001".into(),
+        position_id: position_id.into(),
+    }
+}
+
+/// Opens a long position of `qty` with a market buy and returns its `position_id`.
+fn open_long(c: &mut Client, qty: &str) -> String {
+    c.send(&typed(ID1, "buy", qty, "market", None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+            && m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::PositionEvent {
+                        event: PositionEventKind::Opened,
+                        ..
+                    }
+                )
+            })
+    });
+    msgs.iter()
+        .find_map(|m| match m {
+            EngineMessage::PositionEvent {
+                event: PositionEventKind::Opened,
+                position_id,
+                ..
+            } => Some(position_id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no position opened: {msgs:?}"))
+}
+
+#[test]
+fn close_position_sends_a_reduce_only_market_order_that_closes_the_position() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "3");
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: false, .. } if command_id == CLOSE_ID1
+        )),
+        "{msgs:?}"
+    );
+    assert_eq!(
+        statuses(&msgs).last(),
+        Some(&(OrderEventKind::Filled, OrderStatus::Filled)),
+        "{msgs:?}"
+    );
+    for m in order_events(&msgs) {
+        let EngineMessage::OrderEvent { command_id, .. } = m else {
+            unreachable!()
+        };
+        assert_eq!(command_id, CLOSE_ID1, "events carry the close's command_id");
+    }
+    let filled = order_events(&msgs).into_iter().last().unwrap();
+    assert_eq!(
+        fill_of(filled),
+        (Some("100.00"), Some("3")),
+        "sold at the bid: the opposite side, the open quantity"
+    );
+    let closed = msgs
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::PositionEvent {
+                event: PositionEventKind::Closed,
+                position_id: p,
+                quantity,
+                side,
+                ..
+            } => Some((p.clone(), quantity.clone(), *side)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(closed, (position_id, "0".to_string(), PositionSide::Flat));
+}
+
+#[test]
+fn a_repeated_close_command_id_is_a_duplicate_and_sends_no_second_order() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "2");
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    let first = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Filled),
+        Duration::from_secs(1),
+    );
+    assert_eq!(kinds(&first).len(), 2, "{first:?}");
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    let second = c.read_until(Duration::from_secs(2), |_| false);
+    assert!(
+        second.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: true, .. } if command_id == CLOSE_ID1
+        )),
+        "{second:?}"
+    );
+    assert!(order_events(&second).is_empty(), "{second:?}");
+}
+
+#[test]
+fn close_position_refuses_an_unknown_closed_or_in_flight_position_and_a_malformed_command() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // Unknown position id, and an unknown account.
+    c.send(&close_msg(CLOSE_ID3, "NOPE.SIM1-TICKBREW-001"));
+    let unknown = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&unknown),
+        vec![(Some(CLOSE_ID3.to_string()), ErrorCode::UnknownPosition)],
+        "{unknown:?}"
+    );
+    c.send(&GatewayMessage::ClosePosition {
+        command_id: CLOSE_ID3.into(),
+        account: "SIM-009".into(),
+        position_id: "X".into(),
+    });
+    let account = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&account),
+        vec![(Some(CLOSE_ID3.to_string()), ErrorCode::UnknownAccount)],
+        "{account:?}"
+    );
+    // Two closes back to back: exactly one order is sent, the other is `invalid_state` (in flight or already
+    // closed, depending on how fast the first fills).
+    let position_id = open_long(&mut c, "3");
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    c.send(&close_msg(CLOSE_ID2, &position_id));
+    let both = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| kinds(m).contains(&OrderEventKind::Filled),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        error_codes(&both),
+        vec![(Some(CLOSE_ID2.to_string()), ErrorCode::InvalidState)],
+        "{both:?}"
+    );
+    assert_eq!(kinds(&both).len(), 2, "one order only: {both:?}");
+    // The position is closed now: another close is `invalid_state`.
+    c.send(&close_msg(CLOSE_ID3, &position_id));
+    let closed = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&closed),
+        vec![(Some(CLOSE_ID3.to_string()), ErrorCode::InvalidState)],
+        "{closed:?}"
+    );
+    assert!(order_events(&closed).is_empty(), "{closed:?}");
+    // Malformed: no position_id, and a command_id that is not a UUID.
+    c.send_raw(&format!(
+        r#"{{"v":1,"type":"close_position","command_id":"{CLOSE_ID1}","account":"SIM-001"}}"#
+    ));
+    c.send_raw(
+        r#"{"v":1,"type":"close_position","command_id":"nope","account":"SIM-001","position_id":"P"}"#,
+    );
+    let bad = c.read_until(Duration::from_secs(5), |m| error_codes(m).len() >= 2);
+    assert_eq!(
+        error_codes(&bad),
+        vec![
+            (Some(CLOSE_ID1.to_string()), ErrorCode::Malformed),
+            (Some("nope".to_string()), ErrorCode::InvalidValue)
+        ],
+        "{bad:?}"
+    );
+}
+
+#[test]
+fn submit_order_still_carries_no_position_id_to_the_risk_engine() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // The position of an ordinary submit is the engine's own (netting id), not one the client names: a submit
+    // opens one position and a second submit joins it, exactly as before close_position existed.
+    let engine = engine_with_script(&script_text(&[("100.00", 2000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let first = open_long(&mut c, "1");
+    c.send(&typed(ID2, "buy", "1", "market", None, None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    let EngineMessage::OrderEvent { position_id, .. } =
+        order_events(&msgs).into_iter().last().unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(position_id.as_deref(), Some(first.as_str()), "{msgs:?}");
 }

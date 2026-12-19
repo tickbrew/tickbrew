@@ -25,7 +25,7 @@ use tokio::{
 use crate::{
     args::Fault,
     node::{
-        self, AccountDef, CancelSpec, CommandEntry, CommandKind, Commands, ModifySpec,
+        self, AccountDef, CancelSpec, CloseSpec, CommandEntry, CommandKind, Commands, ModifySpec,
         NAUTILUS_VERSION, NodeCommand, OrderRecord, SubmitSpec,
     },
 };
@@ -480,7 +480,8 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             Ok(
                 msg @ (GatewayMessage::SubmitOrder { .. }
                 | GatewayMessage::CancelOrder { .. }
-                | GatewayMessage::ModifyOrder { .. }),
+                | GatewayMessage::ModifyOrder { .. }
+                | GatewayMessage::ClosePosition { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
                     return; // fault: the process is exiting, no further answers
@@ -630,6 +631,7 @@ fn handle_submit(
                 cancel: None,
                 modify: None,
                 converting: false,
+                closes_position: None,
             },
         );
         client_order_id
@@ -687,6 +689,7 @@ fn handle_command(
         GatewayMessage::SubmitOrder { .. } => handle_submit(shared, raw, msg, send),
         GatewayMessage::CancelOrder { .. } => handle_cancel(shared, raw, msg, send),
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
+        GatewayMessage::ClosePosition { .. } => handle_close_position(shared, raw, msg, send),
         GatewayMessage::Ping { .. } => true,
     }
 }
@@ -923,6 +926,120 @@ fn handle_cancel(
     true
 }
 
+/// Handles a decoded `close_position`. Returns `false` when the fault switch fired.
+///
+/// The server decides what it can without NautilusTrader: the account, a repeated `command_id` and a close of
+/// the position already in flight. The position itself lives in NautilusTrader's cache, so the node thread
+/// answers `unknown_position`, `invalid_state` (closed) and `not_owned`, or `command_received` right before it
+/// hands the closing order over.
+fn handle_close_position(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let GatewayMessage::ClosePosition {
+        command_id,
+        account,
+        position_id,
+    } = msg
+    else {
+        return true;
+    };
+    if !admit(shared, raw) {
+        return false;
+    }
+    let error = |code, message: String| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code,
+            message,
+        });
+    };
+    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+        error(
+            ErrorCode::UnknownAccount,
+            format!("account {account} is not configured"),
+        );
+        return true;
+    };
+    let key = node::command_key(&command_id);
+    let client_order_id = {
+        let mut registry = shared.registry();
+        if let Some(existing) = registry.commands.get(&key) {
+            let closes_here = registry
+                .orders
+                .get(&existing.client_order_id)
+                .is_some_and(|o| o.account == account_def.name && o.closes_position.is_some());
+            if existing.kind == CommandKind::Submit && closes_here {
+                send(&EngineMessage::CommandReceived {
+                    command_id: command_id.clone(),
+                    client_order_id: existing.client_order_id.clone(),
+                    duplicate: true,
+                });
+            } else {
+                error(
+                    ErrorCode::InvalidValue,
+                    "command_id is already used by another command".into(),
+                );
+            }
+            return true;
+        }
+        if registry.orders.values().any(|o| {
+            !o.closed
+                && o.account == account_def.name
+                && o.closes_position.as_deref() == Some(position_id.as_str())
+        }) {
+            error(
+                ErrorCode::InvalidState,
+                format!("a close of position {position_id} is already in flight"),
+            );
+            return true;
+        }
+        let client_order_id = registry.next_client_order_id();
+        registry.commands.insert(
+            key.clone(),
+            CommandEntry {
+                kind: CommandKind::Submit,
+                client_order_id: client_order_id.clone(),
+            },
+        );
+        // The symbol is the position's; the node thread fills it in once it has found the position.
+        registry.orders.insert(
+            client_order_id.clone(),
+            OrderRecord {
+                account: account_def.name.clone(),
+                symbol: String::new(),
+                order_type: OrderType::Market,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+                closes_position: Some(position_id.clone()),
+            },
+        );
+        client_order_id
+    };
+    let spec = CloseSpec {
+        command_id: command_id.clone(),
+        client_order_id: client_order_id.clone(),
+        account: account_def,
+        position_id,
+        commands: Arc::clone(&shared.commands),
+    };
+    if shared.node.send(NodeCommand::ClosePosition(spec)).is_err() {
+        let mut registry = shared.registry();
+        registry.commands.remove(&key);
+        registry.orders.remove(&client_order_id);
+        drop(registry);
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
+    true
+}
+
 /// Handles a decoded `modify_order`; see [`handle_cancel`]. A market order cannot be modified
 /// (`invalid_state`); the values must suit the order's type and the instrument (`invalid_value`).
 fn handle_modify(
@@ -1140,6 +1257,7 @@ mod tests {
                     cancel: None,
                     modify: None,
                     converting: false,
+                    closes_position: None,
                 },
             );
         }

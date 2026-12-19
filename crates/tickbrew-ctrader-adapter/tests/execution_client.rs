@@ -1551,6 +1551,252 @@ async fn an_unknown_outcome_reports_nothing_and_is_not_resent() {
     assert_eq!(new_orders(&fx).len(), 1, "the request was resent");
 }
 
+/// A market order of 1000 units, reduce-only or not (1000 units are 100_000 in cTrader's 0.01 of a unit).
+fn reducing_market(side: OrderSide, reduce_only: bool) -> OrderAny {
+    new_factory().market(
+        eurusd(),
+        side,
+        Quantity::from("1000"),
+        None,
+        Some(reduce_only),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn close_cmd(order: &OrderAny, position: &str) -> SubmitOrder {
+    let mut cmd = submit_cmd(order);
+    cmd.position_id = Some(PositionId::from(position));
+    cmd
+}
+
+fn close_requests(fx: &Fx) -> Vec<ProtoOaClosePositionReq> {
+    fx.server.requests(P::ProtoOaClosePositionReq)
+}
+
+/// The closing order as cTrader reports it: no client order id, `closingOrder` true and the position it closes.
+fn closing_order(id: i64, position_id: i64) -> ProtoOaOrder {
+    ProtoOaOrder {
+        order_id: id,
+        trade_data: trade_data(100_000, ProtoOaTradeSide::Sell, 1_700_000_000_000),
+        order_type: ProtoOaOrderType::Market as i32,
+        order_status: ProtoOaOrderStatus::OrderStatusAccepted as i32,
+        closing_order: Some(true),
+        position_id: Some(position_id),
+        utc_last_update_timestamp: Some(1_700_000_100_000),
+        ..Default::default()
+    }
+}
+
+// S13: a reduce-only market order tied to a position is sent as `ProtoOAClosePositionReq` (never as a new order),
+// and the closing order that cTrader reports without a client order id reaches NautilusTrader as accepted then filled
+// for that client order, once; the pending close is forgotten when the order is terminal.
+#[tokio::test]
+async fn a_reduce_only_market_order_with_a_position_closes_it_and_its_events_are_matched_by_position_id()
+ {
+    let mut fx = connected().await;
+    let order = reducing_market(OrderSide::Sell, true);
+    let coid = order.client_order_id();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaClosePositionReq,
+        ProtoOaExecutionType::OrderAccepted,
+        closing_order(501, 701),
+    )]);
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    let OrderEventAny::Submitted(s) = order_event(&mut fx).await else {
+        panic!("expected OrderSubmitted")
+    };
+    assert_eq!(s.client_order_id, coid);
+    let OrderEventAny::Accepted(a) = order_event(&mut fx).await else {
+        panic!("expected OrderAccepted")
+    };
+    assert_eq!(a.client_order_id, coid);
+    assert_eq!(a.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(
+        close_requests(&fx),
+        vec![ProtoOaClosePositionReq {
+            ctid_trader_account_id: 1,
+            position_id: 701,
+            volume: 100_000,
+            ..Default::default()
+        }]
+    );
+    assert!(
+        new_orders(&fx).is_empty(),
+        "a close was sent as a new order"
+    );
+    assert_eq!(fx.server.count(P::ProtoOaAmendPositionSltpReq as u32), 0);
+
+    let mut filled = closing_order(501, 701);
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    let mut closing_deal = deal(8001, ProtoOaDealStatus::Filled);
+    closing_deal.trade_side = ProtoOaTradeSide::Sell as i32;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        None,
+        Some(closing_deal),
+    ));
+    let OrderEventAny::Filled(f) = order_event(&mut fx).await else {
+        panic!("expected OrderFilled")
+    };
+    assert_eq!(f.client_order_id, coid);
+    assert_eq!(f.venue_order_id, VenueOrderId::from("501"));
+    assert_eq!(f.trade_id.to_string(), "8001");
+    assert_eq!(f.order_side, OrderSide::Sell);
+    assert_eq!(f.order_type, OrderType::Market);
+    assert_eq!(f.last_qty.as_decimal(), dec("1000"));
+    assert_eq!(f.position_id, Some(PositionId::from("701")));
+    no_event(&mut fx).await;
+
+    // The order is terminal: another closing order of that position is no longer this client order's.
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(closing_order(502, 701)),
+        None,
+        None,
+    ));
+    let ExecutionEvent::Report(_) = next(&mut fx).await else {
+        panic!("a later closing order was matched to a finished close")
+    };
+    assert_eq!(close_requests(&fx).len(), 1);
+}
+
+// S13: cTrader's refusal of the close is the rejection reason, verbatim, and the pending close is forgotten.
+#[tokio::test]
+async fn a_refused_close_is_rejected_with_the_verbatim_reason() {
+    let mut fx = connected().await;
+    let order = reducing_market(OrderSide::Sell, true);
+    fx.server.set_queue(vec![order_error(
+        P::ProtoOaClosePositionReq,
+        "POSITION_NOT_FOUND",
+        "position 701 was not found",
+    )]);
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert_eq!(r.client_order_id, order.client_order_id());
+    assert_eq!(
+        r.reason.to_string(),
+        "POSITION_NOT_FOUND: position 701 was not found"
+    );
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1);
+    // The close is over: a closing order of that position is not matched to the rejected order.
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(closing_order(503, 701)),
+        None,
+        None,
+    ));
+    let ExecutionEvent::Report(_) = next(&mut fx).await else {
+        panic!("a closing order was matched to a rejected close")
+    };
+}
+
+// S2/S13: a close whose answer is lost reports nothing and is never resent.
+#[tokio::test]
+async fn a_close_with_a_lost_answer_is_unknown_and_not_resent() {
+    let mut fx = fixture_with(Venue_::default(), Duration::from_millis(300)).await;
+    fx.client.connect().await.unwrap();
+    let ExecutionEvent::Account(_) = next(&mut fx).await else {
+        panic!()
+    };
+    fx.server
+        .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
+    let order = reducing_market(OrderSide::Sell, true);
+    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    no_event(&mut fx).await;
+    assert_eq!(close_requests(&fx).len(), 1, "the close was resent");
+    assert!(new_orders(&fx).is_empty());
+}
+
+// S13: only a reduce-only market order tied to a cTrader position closes it; anything else with a position or
+// reduce-only is still denied locally, and nothing reaches the wire.
+#[tokio::test]
+async fn other_orders_with_a_position_or_reduce_only_are_still_denied_locally() {
+    let mut fx = connected().await;
+    let mut limit = submit_cmd(&limit_nt(OrderSide::Sell, "1.20000", None));
+    limit.position_id = Some(PositionId::from("701"));
+    limit.order_init.reduce_only = true;
+    let mut stop = submit_cmd(&stop_nt("1.00000"));
+    stop.position_id = Some(PositionId::from("701"));
+    stop.order_init.reduce_only = true;
+    let cases = [
+        (limit, "given position"),
+        (stop, "given position"),
+        // A position without reduce-only.
+        (
+            close_cmd(&reducing_market(OrderSide::Sell, false), "701"),
+            "given position",
+        ),
+        // Reduce-only without a position.
+        (
+            submit_cmd(&reducing_market(OrderSide::Sell, true)),
+            "reduce-only",
+        ),
+        // A position id that is not a cTrader numeric position id.
+        (
+            close_cmd(&reducing_market(OrderSide::Sell, true), "EURUSD-001"),
+            "not a cTrader position id",
+        ),
+        (
+            close_cmd(&reducing_market(OrderSide::Sell, true), "0"),
+            "not a cTrader position id",
+        ),
+    ];
+    for (cmd, needle) in cases {
+        let coid = cmd.client_order_id;
+        fx.client.submit_order(cmd).unwrap();
+        let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
+            panic!("expected OrderDenied for {coid}")
+        };
+        assert_eq!(d.client_order_id, coid);
+        assert!(d.reason.to_string().contains(needle), "{}", d.reason);
+    }
+    no_event(&mut fx).await;
+    assert!(new_orders(&fx).is_empty());
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+// S13: a plain market order still goes out as a new order and never as a close.
+#[tokio::test]
+async fn a_plain_market_order_is_sent_as_a_new_order_and_never_as_a_close() {
+    let mut fx = connected().await;
+    let order = market_order();
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        venue_order(501, order.client_order_id(), ProtoOaOrderType::Market),
+    )]);
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Accepted(_)
+    ));
+    assert_eq!(new_orders(&fx).len(), 1);
+    assert!(close_requests(&fx).is_empty());
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
 // S3: an order list sends each order as its own request.
 #[tokio::test]
 async fn an_order_list_sends_each_order() {

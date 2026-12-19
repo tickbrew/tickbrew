@@ -25,6 +25,10 @@ pub enum ErrorCode {
     UnknownAccount,
     UnknownSymbol,
     UnknownOrder,
+    /// `close_position`: the account has no position with that id.
+    UnknownPosition,
+    /// `close_position`: the position was not opened by TickBrew's own orders.
+    NotOwned,
     InvalidValue,
     InvalidState,
     Busy,
@@ -471,6 +475,13 @@ pub enum GatewayMessage {
         /// Required; only acts when the modify moves a stop's trigger into the market.
         stop_in_market: StopInMarket,
     },
+    /// Closes the whole open quantity of a position TickBrew opened: a reduce-only market order tied to it.
+    ClosePosition {
+        command_id: String,
+        account: String,
+        /// The `position_id` of the engine's `position_event` records.
+        position_id: String,
+    },
     Ping {
         nonce: u64,
     },
@@ -628,7 +639,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
     };
     if !matches!(
         ty.as_str(),
-        "submit_order" | "cancel_order" | "modify_order" | "ping"
+        "submit_order" | "cancel_order" | "modify_order" | "close_position" | "ping"
     ) {
         return Err(DecodeError {
             command_id,
@@ -669,6 +680,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         GatewayMessage::CancelOrder { .. } | GatewayMessage::ModifyOrder { .. } => {
             validate_cancel_or_modify(&msg)
         }
+        GatewayMessage::ClosePosition { .. } => validate_close_position(&msg),
         GatewayMessage::Ping { .. } => Ok(()),
     }
     .and_then(|()| match bad_stop_in_market {
@@ -742,6 +754,28 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
 
 /// Value rules for `cancel_order` and `modify_order`: UUID command and order ids; a modify carries at least one
 /// of `quantity`, `price` and `trigger_price`, each a positive decimal string.
+/// Value rules for `close_position`: UUID `command_id`, non-empty `account` and `position_id`.
+fn validate_close_position(msg: &GatewayMessage) -> Result<(), String> {
+    let GatewayMessage::ClosePosition {
+        command_id,
+        account,
+        position_id,
+    } = msg
+    else {
+        return Ok(());
+    };
+    if !is_uuid(command_id) {
+        return Err(format!("command_id {command_id:?} is not a UUID"));
+    }
+    if account.is_empty() {
+        return Err("account must not be empty".into());
+    }
+    if position_id.is_empty() {
+        return Err("position_id must not be empty".into());
+    }
+    Ok(())
+}
+
 fn validate_cancel_or_modify(msg: &GatewayMessage) -> Result<(), String> {
     let (command_id, order_command_id, fields) = match msg {
         GatewayMessage::CancelOrder {
@@ -1271,11 +1305,38 @@ mod tests {
     #[test]
     fn unknown_type_keeps_the_command_id() {
         let err = decode_gateway(&format!(
-            r#"{{"v":1,"type":"close_position","command_id":"{ID}"}}"#
+            r#"{{"v":1,"type":"flatten_all","command_id":"{ID}"}}"#
         ))
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::UnknownType);
         assert_eq!(err.command_id.as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn close_position_decodes_and_round_trips() {
+        let line = format!(
+            r#"{{"v":1,"type":"close_position","command_id":"{ID}","account":"CT-1","position_id":"55709243"}}"#
+        );
+        let msg = decode_gateway(&line).unwrap();
+        assert_eq!(
+            msg,
+            GatewayMessage::ClosePosition {
+                command_id: ID.into(),
+                account: "CT-1".into(),
+                position_id: "55709243".into(),
+            }
+        );
+        assert_eq!(encode_gateway(&msg).unwrap(), line);
+        let err = decode_gateway(&format!(
+            r#"{{"v":1,"type":"close_position","command_id":"{ID}","account":"CT-1"}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+        let err = decode_gateway(&format!(
+            r#"{{"v":1,"type":"close_position","command_id":"{ID}","account":"CT-1","position_id":""}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValue);
     }
 
     #[test]
