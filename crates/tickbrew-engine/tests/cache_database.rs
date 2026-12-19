@@ -1,0 +1,286 @@
+//! `cache_database` (`docs/protocol-v1.md` § Cache database): configuration refusal, an unreachable database,
+//! and (against a real Valkey, `TICKBREW_TEST_VALKEY=host:port`) orders surviving an engine restart.
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use tickbrew_proto::{
+    EngineMessage, GatewayMessage, OrderEventKind, StopInMarket, decode_engine, encode_gateway,
+};
+
+const ACCOUNTS: &str = r#""accounts":[{"id":"SIM-001","currency":"USD","starting_balance":"1000000"}],
+ "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}]"#;
+
+fn config(cache: &str) -> String {
+    format!(r#"{{{ACCOUNTS},"cache_database":{cache}}}"#)
+}
+
+/// Kills and reaps the engine when dropped, so a failed assertion leaves no process behind.
+struct Engine(Child);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn(dir: &Path, config: &str) -> Child {
+    let cfg = dir.join("engine.json");
+    std::fs::write(&cfg, config).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(dir.join("engine.sock"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(["--interval-ms", "50"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn engine")
+}
+
+fn wait_exit(child: &mut Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+fn stderr_of(child: &mut Child) -> String {
+    let mut text = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    text
+}
+
+#[test]
+fn a_non_loopback_cache_host_exits_2_before_opening_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = spawn(dir.path(), &config(r#"{"type":"redis","host":"10.1.2.3"}"#));
+    assert_eq!(wait_exit(&mut child, Duration::from_secs(20)), Some(2));
+    let stderr = stderr_of(&mut child);
+    assert!(stderr.contains("10.1.2.3"), "{stderr}");
+    assert!(
+        stderr.contains("only a loopback cache database is supported in this slice"),
+        "{stderr}"
+    );
+    assert!(!dir.path().join("engine.sock").exists());
+}
+
+#[test]
+fn an_unreachable_cache_database_stops_the_engine_naming_host_and_port() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = spawn(
+        dir.path(),
+        &config(&format!(r#"{{"type":"redis","port":{port}}}"#)),
+    );
+    let code = wait_exit(&mut child, Duration::from_secs(60));
+    if code.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let code = code.expect("the engine must give up within a bounded time");
+    let stderr = stderr_of(&mut child);
+    assert!(code != 0, "exit {code}: {stderr}");
+    assert!(stderr.contains(&format!("127.0.0.1:{port}")), "{stderr}");
+}
+
+// ---- restart persistence against a real Valkey ---------------------------------------------------------
+
+/// One RESP command; returns the reply as text (arrays are flattened, one element per line). A Redis error or
+/// an empty reply fails with the server's message.
+fn resp(addr: &str, args: &[&str]) -> Vec<String> {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut cmd = format!("*{}\r\n", args.len());
+    for a in args {
+        cmd.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+    }
+    s.write_all(cmd.as_bytes()).unwrap();
+    let mut r = BufReader::new(s);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    r.read_line(&mut line).unwrap();
+    let head = line.trim_end().to_owned();
+    assert!(!head.is_empty(), "{addr}: empty reply to {args:?}");
+    assert!(!head.starts_with('-'), "{addr}: {head} (to {args:?})");
+    if let Some(count) = head.strip_prefix('*') {
+        for _ in 0..count.parse::<usize>().unwrap() {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let len: usize = line.trim_end()[1..].parse().unwrap();
+            let mut buf = vec![0u8; len + 2];
+            r.read_exact(&mut buf).unwrap();
+            out.push(String::from_utf8_lossy(&buf[..len]).into_owned());
+        }
+    } else {
+        out.push(head);
+    }
+    out
+}
+
+/// Deletes the engine's keys when dropped; declared before the engines so they are killed first.
+struct Keys<'a>(&'a str);
+
+const PATTERN: &str = "trader-TICKBREW-001*";
+
+impl Drop for Keys<'_> {
+    fn drop(&mut self) {
+        for key in resp(self.0, &["KEYS", PATTERN]) {
+            resp(self.0, &["DEL", &key]);
+        }
+    }
+}
+
+fn connect(dir: &Path) -> (UnixStream, BufReader<UnixStream>) {
+    let socket = dir.join("engine.sock");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Ok(s) = UnixStream::connect(&socket) {
+            s.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let r = BufReader::new(s.try_clone().unwrap());
+            return (s, r);
+        }
+        assert!(Instant::now() < deadline, "engine socket never appeared");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn read_until(
+    r: &mut BufReader<UnixStream>,
+    timeout: Duration,
+    mut done: impl FnMut(&[EngineMessage]) -> bool,
+) -> Vec<EngineMessage> {
+    let deadline = Instant::now() + timeout;
+    let mut all = Vec::new();
+    let mut line = String::new();
+    while Instant::now() < deadline && !done(&all) {
+        match r.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line.ends_with('\n') => {
+                all.push(decode_engine(&line).unwrap());
+                line.clear();
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+fn submit(command_id: &str) -> GatewayMessage {
+    GatewayMessage::SubmitOrder {
+        command_id: command_id.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: "1".into(),
+        price: Some("50.00".into()),
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+    }
+}
+
+/// Submits a resting limit order and returns its client order id once it is accepted.
+fn place_resting_order(
+    dir: &Path,
+    command_id: &str,
+) -> (String, UnixStream, BufReader<UnixStream>) {
+    let (mut w, mut r) = connect(dir);
+    read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+    });
+    w.write_all(format!("{}\n", encode_gateway(&submit(command_id)).unwrap()).as_bytes())
+        .unwrap();
+    let msgs = read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|x| {
+            matches!(x, EngineMessage::OrderEvent { event, .. } if *event == OrderEventKind::Accepted)
+        })
+    });
+    assert!(
+        msgs.iter().any(|m| matches!(m, EngineMessage::OrderEvent { event, .. } if *event == OrderEventKind::Accepted)),
+        "the order was never accepted: {msgs:?}"
+    );
+    let id = msgs
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::CommandReceived {
+                client_order_id, ..
+            } => Some(client_order_id.clone()),
+            _ => None,
+        })
+        .expect("command_received");
+    (id, w, r)
+}
+
+/// An open (venue) limit order, not an engine-held one (those are T5 / S10), is in the cache database after a
+/// clean stop, and a restarted engine loads it: a new order gets a fresh id and is accepted.
+#[test]
+fn a_resting_order_survives_a_restart_in_the_cache_database() {
+    let Ok(addr) = std::env::var("TICKBREW_TEST_VALKEY") else {
+        eprintln!("skipped: set TICKBREW_TEST_VALKEY=host:port to run against a Valkey server");
+        return;
+    };
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // The engine's trader id is fixed (`TICKBREW-001`), so the test needs a database without its keys.
+    assert!(
+        resp(&addr, &["KEYS", PATTERN]).is_empty(),
+        "{addr} already holds {PATTERN} keys; use an empty database"
+    );
+    let _keys = Keys(&addr);
+    let text = config(&format!(
+        r#"{{"type":"redis","host":"{host}","port":{port}}}"#
+    ));
+    let dir = tempfile::tempdir().unwrap();
+
+    let first = {
+        let mut engine = Engine(spawn(dir.path(), &text));
+        let (id, _w, _r) = place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01");
+        // A clean stop (SIGINT, as ctrl-c) lets the node save state and the cache adapter flush its writes.
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+        id
+    };
+    let keys = resp(&addr, &["KEYS", PATTERN]);
+    assert!(
+        keys.iter().any(|k| k.contains(&first)),
+        "no key names {first} after the stop: {keys:?}"
+    );
+
+    // The same configuration again: the saved state is loaded, not flushed.
+    let _engine = Engine(spawn(dir.path(), &text));
+    let (second, _w, _r) = place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02");
+    assert_ne!(
+        second, first,
+        "a new order must not take a restored order's id"
+    );
+    let after = resp(&addr, &["KEYS", PATTERN]);
+    assert!(
+        after.iter().any(|k| k.contains(&first)) && after.iter().any(|k| k.contains(&second)),
+        "the restart lost {first} or did not save {second}: {after:?}"
+    );
+}

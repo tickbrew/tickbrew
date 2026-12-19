@@ -1389,15 +1389,146 @@ async fn orders_ctrader_cannot_represent_are_rejected_locally_without_a_request(
         (day, "time in force"),
     ] {
         fx.client.submit_order(submit_cmd(&order)).unwrap();
-        let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
-            panic!("expected OrderRejected")
+        let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
+            panic!("expected OrderDenied")
         };
         assert_eq!(r.client_order_id, order.client_order_id());
         assert!(r.reason.to_string().contains(needle), "{}", r.reason);
     }
+    // A position to close or reduce is refused, never dropped.
+    let mut with_position = submit_cmd(&market_order());
+    with_position.position_id = Some(PositionId::from("701"));
+    fx.client.submit_order(with_position).unwrap();
+    let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
+        panic!("expected OrderDenied")
+    };
+    assert!(
+        r.reason.to_string().contains("given position"),
+        "{}",
+        r.reason
+    );
+    // A real contingency is refused too.
+    let mut oco = market_order().init_event().clone();
+    oco.contingency_type = Some(nautilus_model::enums::ContingencyType::Oco);
+    let mut cmd = submit_cmd(&market_order());
+    cmd.order_init = oco;
+    fx.client.submit_order(cmd).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Denied(_)
+    ));
     no_event(&mut fx).await;
     assert!(new_orders(&fx).is_empty());
     assert_no_trading_on_the_wire(&fx.server);
+}
+
+// A cancel refused by cTrader as an execution event, an execution event without an order and an order
+// known only by its venue id are each reported once.
+#[tokio::test]
+async fn cancel_rejected_events_rejections_without_an_order_and_venue_id_tracking() {
+    let mut fx = connected().await;
+    let coid = ClientOrderId::from("O-ext");
+    let mut cr = ProtoOaExecutionEvent {
+        ctid_trader_account_id: 1,
+        execution_type: ProtoOaExecutionType::OrderCancelRejected as i32,
+        order: Some(venue_order(501, coid, ProtoOaOrderType::Limit)),
+        error_code: Some("CANNOT_CANCEL".into()),
+        ..Default::default()
+    };
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaCancelOrderReq,
+        P::ProtoOaExecutionEvent,
+        &cr,
+    )]);
+    fx.client
+        .cancel_order(cancel_cmd(coid, Some("501")))
+        .unwrap();
+    let OrderEventAny::CancelRejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderCancelRejected")
+    };
+    assert_eq!(r.reason.to_string(), "CANNOT_CANCEL");
+    assert_eq!(r.client_order_id, coid);
+    no_event(&mut fx).await;
+    // An order placed elsewhere (no clientOrderId in the event) maps by its venue order id.
+    let mut external = venue_order(501, coid, ProtoOaOrderType::Limit);
+    external.client_order_id = None;
+    external.limit_price = Some(1.09);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderReplaced,
+        Some(external),
+        None,
+        None,
+    ));
+    let OrderEventAny::Updated(u) = order_event(&mut fx).await else {
+        panic!("expected OrderUpdated")
+    };
+    assert_eq!(
+        (u.client_order_id, u.price),
+        (coid, Some(Price::from("1.09000")))
+    );
+    // ORDER_CANCEL_REJECTED without an order answers the request: reported once, by the request.
+    cr.order = None;
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaCancelOrderReq,
+        P::ProtoOaExecutionEvent,
+        &cr,
+    )]);
+    fx.client
+        .cancel_order(cancel_cmd(coid, Some("501")))
+        .unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::CancelRejected(_)
+    ));
+    no_event(&mut fx).await;
+    // ORDER_REJECTED without an order answering a submit: one Rejected with the error code.
+    let order = market_order();
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaNewOrderReq,
+        P::ProtoOaExecutionEvent,
+        &ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: ProtoOaExecutionType::OrderRejected as i32,
+            error_code: Some("MARKET_CLOSED".into()),
+            ..Default::default()
+        },
+    )]);
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert_eq!(r.reason.to_string(), "MARKET_CLOSED");
+    no_event(&mut fx).await;
+    // A token error keeps cTrader's description.
+    let order = market_order();
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaNewOrderReq,
+        P::ProtoOaErrorRes,
+        &ProtoOaErrorRes {
+            error_code: "CH_ACCESS_TOKEN_INVALID".into(),
+            description: Some("token expired".into()),
+            ..Default::default()
+        },
+    )]);
+    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
+        panic!("expected OrderRejected")
+    };
+    assert!(
+        r.reason
+            .to_string()
+            .contains("CH_ACCESS_TOKEN_INVALID: token expired"),
+        "{}",
+        r.reason
+    );
 }
 
 // S2/S3: an answer that never comes leaves the order in its last reported state and nothing is resent.
@@ -1428,6 +1559,9 @@ async fn an_order_list_sends_each_order() {
     let b = market_order();
     let mut inits = vec![a.init_event().clone(), b.init_event().clone()];
     inits[1].client_order_id = ClientOrderId::from("O-second");
+    for init in &mut inits {
+        init.order_list_id = Some(nautilus_model::identifiers::OrderListId::from("OL-1"));
+    }
     let list = OrderList::new(
         nautilus_model::identifiers::OrderListId::from("OL-1"),
         eurusd(),
@@ -1486,8 +1620,8 @@ async fn an_order_before_the_client_connected_is_rejected_and_sends_nothing() {
     let mut fx = fixture(Venue_::default()).await;
     let order = market_order();
     fx.client.submit_order(submit_cmd(&order)).unwrap();
-    let OrderEventAny::Rejected(r) = order_event(&mut fx).await else {
-        panic!("expected OrderRejected")
+    let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
+        panic!("expected OrderDenied")
     };
     assert!(
         r.reason.to_string().contains("not connected"),

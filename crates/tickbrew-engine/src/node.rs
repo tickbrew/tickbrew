@@ -14,6 +14,7 @@ use std::{
 };
 
 use ahash::AHashMap;
+use anyhow::Context as _;
 use nautilus_common::{
     enums::Environment,
     live::runner::get_data_event_sender,
@@ -215,6 +216,12 @@ impl Registry {
         format!("O-{}-{:06}", utc_date(), self.sequence)
     }
 
+    /// Makes the next id follow `highest`, the highest sequence number of today's ids restored from the cache
+    /// database, so a new order never takes the id of a restored one.
+    pub fn seed_sequence(&mut self, highest: u64) {
+        self.sequence = self.sequence.max(highest);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty() && self.orders.is_empty()
     }
@@ -228,6 +235,14 @@ impl Registry {
             .filter(|rec| rec.account == account)
             .map(|_| entry.client_order_id.clone())
     }
+}
+
+/// The highest `NNNNNN` among today's `O-YYYYMMDD-NNNNNN` ids in `ids` (0 when there is none).
+fn highest_sequence<'a>(ids: impl Iterator<Item = &'a str>) -> u64 {
+    let prefix = format!("O-{}-", utc_date());
+    ids.filter_map(|id| id.strip_prefix(prefix.as_str())?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
 }
 
 /// `YYYYMMDD` of the current UTC day.
@@ -307,6 +322,8 @@ pub enum NodeCommand {
     Submit(SubmitSpec),
     Cancel(CancelSpec),
     Modify(ModifySpec),
+    /// Stop the node cleanly (state saved, cache database closed), then end the thread.
+    Shutdown,
 }
 
 /// Parses a decimal into a NautilusTrader price. Callers normalize it to the instrument's precision first.
@@ -1225,6 +1242,8 @@ pub struct NodeThread {
     pub ready: oneshot::Receiver<Result<(), String>>,
     /// Resolves if the node run loop ends (normally or with an error).
     pub finished: oneshot::Receiver<Result<(), String>>,
+    /// The highest order sequence number restored from the cache database; valid once `ready` resolved `Ok`.
+    pub restored_sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Spawns the node thread.
@@ -1233,6 +1252,8 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (fin_tx, fin_rx) = oneshot::channel();
+    let restored_sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let restored = Arc::clone(&restored_sequence);
     std::thread::Builder::new()
         .name("nautilus-node".into())
         .spawn(move || {
@@ -1247,7 +1268,8 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
                 }
             };
             let local = LocalSet::new();
-            let result = rt.block_on(local.run_until(run_node(config, cmd_rx, out_tx, ready_tx)));
+            let result =
+                rt.block_on(local.run_until(run_node(config, cmd_rx, out_tx, ready_tx, restored)));
             let _ = fin_tx.send(result.map_err(|e| format!("{e:#}")));
         })
         .expect("spawn node thread");
@@ -1256,6 +1278,7 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
         output: out_rx,
         ready: ready_rx,
         finished: fin_rx,
+        restored_sequence,
     }
 }
 
@@ -1325,11 +1348,70 @@ fn answer(ready: &Ready, result: Result<(), String>) {
 /// The `stop_limit` orders whose `triggered` may still have to be reported (see [`flush_triggered`]).
 type Watch = Rc<RefCell<HashSet<ClientOrderId>>>;
 
+/// The upstream Redis cache adapter's configuration for `cache_database`: no username, password or TLS. The
+/// adapter retries a refused connection 100 times by default; a short bound makes an unreachable database fail
+/// startup within a few seconds instead.
+fn redis_cache_config(
+    database: &tickbrew_proto::config::CacheDatabaseConfig,
+) -> nautilus_infrastructure::redis::cache::RedisCacheConfig {
+    nautilus_infrastructure::redis::cache::RedisCacheConfig {
+        host: Some(database.host.clone()),
+        port: Some(database.port),
+        connection_timeout: 2,
+        response_timeout: 5,
+        number_of_retries: 2,
+        max_delay: 1,
+        ..Default::default()
+    }
+}
+
+/// Builds the Redis adapter on NautilusTrader's own multi-threaded runtime. The adapter's startup load blocks
+/// the calling thread until its Redis tasks answer; its connections must therefore not be driven by the node's
+/// single-threaded runtime, which that very block would stall (every load would time out).
+#[derive(Debug)]
+struct OnNautilusRuntime(nautilus_infrastructure::redis::cache::RedisCacheConfig);
+
+impl OnNautilusRuntime {
+    fn address(&self) -> String {
+        format!(
+            "{}:{}",
+            self.0.host.as_deref().unwrap_or("127.0.0.1"),
+            self.0.port.unwrap_or(6379)
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl nautilus_common::cache::database::CacheDatabaseFactory for OnNautilusRuntime {
+    async fn create(
+        &self,
+        trader_id: TraderId,
+        instance_id: UUID4,
+        config: nautilus_common::cache::CacheConfig,
+    ) -> anyhow::Result<Box<dyn nautilus_common::cache::database::CacheDatabaseAdapter>> {
+        use nautilus_infrastructure::redis::cache::{
+            RedisCacheDatabase, RedisCacheDatabaseAdapter,
+        };
+        let settings = self.0.clone();
+        let at = self.address();
+        let context = move || format!("cache database {at} (no fallback to memory)");
+        let database = nautilus_common::live::get_runtime()
+            .spawn(async move {
+                RedisCacheDatabase::new(trader_id, instance_id, config, settings).await
+            })
+            .await
+            .with_context(context.clone())?
+            .with_context(context)?;
+        Ok(Box::new(RedisCacheDatabaseAdapter { database }))
+    }
+}
+
 async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     out: mpsc::UnboundedSender<EngineMessage>,
     ready: oneshot::Sender<Result<(), String>>,
+    restored: Arc<std::sync::atomic::AtomicU64>,
 ) -> anyhow::Result<()> {
     let ready: Ready = Rc::new(RefCell::new(Some(ready)));
     let trader_id = TraderId::from("TICKBREW-001");
@@ -1361,13 +1443,30 @@ async fn run_node(
         ctrader.push(runtime);
         clients.push((data, exec));
     }
+    let cache_database = config.config.cache_database.clone();
     let built = (|| -> anyhow::Result<LiveNode> {
+        if let Some(database) = &cache_database {
+            database.validate().map_err(anyhow::Error::msg)?;
+        }
         let mut builder = LiveNode::builder(trader_id, Environment::Sandbox)?
             .with_name("TICKBREW")
-            .with_load_state(false)
-            .with_save_state(false)
+            .with_load_state(cache_database.is_some())
+            .with_save_state(cache_database.is_some())
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0);
+        if let Some(database) = &cache_database {
+            // Keys are namespaced by the trader id only (`use_instance_id = false`) and the database is never
+            // flushed at start, so a restarted engine finds what the previous one saved.
+            let cache = nautilus_common::cache::CacheConfig::builder()
+                .use_instance_id(false)
+                .flush_on_start(false)
+                .build()?;
+            builder = builder
+                .with_cache_config(cache)
+                .with_cache_database_factory(Box::new(OnNautilusRuntime(redis_cache_config(
+                    database,
+                ))));
+        }
         for (account, def) in accounts.iter().zip(&config.config.accounts) {
             builder = builder.add_simulated_exec_client(
                 Some(account.venue.clone()),
@@ -1583,6 +1682,7 @@ async fn run_node(
         watch,
         fatal.clone(),
         injected,
+        restored,
     ));
     // A panic in the driver would otherwise vanish with its dropped `JoinHandle`.
     let watcher = fatal.clone();
@@ -1619,10 +1719,16 @@ async fn driver(
     watch: Watch,
     fatal: Fatal,
     injected: Injected,
+    restored: Arc<std::sync::atomic::AtomicU64>,
 ) {
     let started = tokio::time::Instant::now();
     while handle.state() != NodeState::Running {
-        if started.elapsed() > Duration::from_secs(30) || handle.state() == NodeState::Stopped {
+        if handle.state() == NodeState::Stopped {
+            // The node ended during startup: `run_node` reports why (a cache database that cannot be reached,
+            // for one); an answer here would hide that reason.
+            return;
+        }
+        if started.elapsed() > Duration::from_secs(30) {
             handle.stop();
             answer(&ready, Err("node did not reach Running".into()));
             return;
@@ -1699,6 +1805,23 @@ async fn driver(
         sent
     };
 
+    // Loading the cache database replaces what the cache held, the instruments added before the node started
+    // among it: a simulated instrument that is missing is added again (and saved with the database).
+    for account in accounts.iter().filter(|a| !a.ctrader) {
+        for def in &config.config.instruments {
+            let id = instrument_id(&def.symbol, &account.venue);
+            if cache.borrow().instrument(&id).is_some() {
+                continue;
+            }
+            let added = build_instrument(def, &account.venue)
+                .and_then(|i| cache.borrow_mut().add_instrument(i));
+            if let Err(e) = added {
+                handle.stop();
+                answer(&ready, Err(format!("instrument {id}: {e:#}")));
+                return;
+            }
+        }
+    }
     // First quotes before any command so the sandbox matching engines exist before orders arrive.
     emit_quotes(&mut config);
     let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>, config: &NodeConfig| {
@@ -1719,6 +1842,18 @@ async fn driver(
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Orders restored from the cache database keep their ids: new ids continue after the highest of today's.
+    if let Ok(cache) = cache.try_borrow() {
+        let ids: Vec<String> = cache
+            .orders(None, None, None, None, None)
+            .iter()
+            .map(|o| o.client_order_id().to_string())
+            .collect();
+        restored.store(
+            highest_sequence(ids.iter().map(String::as_str)),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
     answer(&ready, Ok(()));
 
@@ -1748,6 +1883,10 @@ async fn driver(
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
+                        NodeCommand::Shutdown => {
+                            handle.stop();
+                            return;
+                        }
                     }
                 }
                 None => {
@@ -2728,6 +2867,22 @@ mod tests {
             tickbrew_proto::encode_engine(&msg).unwrap(),
             r#"{"v":1,"type":"quote","symbol":"EURUSD","account":"CT-1","bid":"1.08000","ask":"1.08010","bid_size":"1000","ask_size":"2000","ts_event":1765000000000000000,"ts_init":1765000000000000900}"#
         );
+    }
+
+    #[test]
+    fn restored_ids_move_the_sequence_past_todays_highest() {
+        let today = utc_date();
+        let ids = [
+            format!("O-{today}-000007"),
+            format!("O-{today}-000012"),
+            "O-19990101-000099".to_owned(),
+            "not-an-id".to_owned(),
+        ];
+        assert_eq!(highest_sequence(ids.iter().map(String::as_str)), 12);
+        assert_eq!(highest_sequence(std::iter::empty()), 0);
+        let mut registry = Registry::default();
+        registry.seed_sequence(12);
+        assert_eq!(registry.next_client_order_id(), format!("O-{today}-000013"));
     }
 
     #[test]

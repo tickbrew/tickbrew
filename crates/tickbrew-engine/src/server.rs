@@ -132,6 +132,11 @@ impl Shared {
         }))
     }
 
+    /// Continues the `client_order_id` sequence after the orders restored from the cache database.
+    pub fn seed_sequence(&self, highest: u64) {
+        self.registry().seed_sequence(highest);
+    }
+
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
     /// balances are also kept for a connection that comes later.
     pub fn forward(&self, msg: &EngineMessage) {
