@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 
 use tickbrew_proto::{
-    GatewayMessage, OrderType, Side, StopInMarket,
+    Custody, GatewayMessage, OrderType, Side, StopInMarket,
     config::{AccountConfig, Oms, UserSettings},
     encode_gateway, is_uuid,
 };
@@ -257,7 +257,25 @@ impl Adapter {
         instrument
             .check_order(order_kind, quantity, price, trigger_price)
             .map_err(|e| ApiError::invalid(format!("{symbol}: {e}")))?;
-        let stop_in_market = self.stop_in_market(user, account, body)?;
+        let custody = match body_opt_str(body, "custody")? {
+            None => Custody::Venue,
+            Some(text) => Custody::parse(text)
+                .ok_or_else(|| ApiError::invalid("custody must be \"venue\" or \"local\""))?,
+        };
+        // The choice does not apply to an order the engine holds: it is neither resolved nor recorded.
+        let stop_in_market = if custody == Custody::Local {
+            if order_kind == OrderType::Market {
+                return Err(ApiError::invalid("a market order cannot be held locally"));
+            }
+            if body_opt_str(body, "stop_in_market")?.is_some() {
+                return Err(ApiError::invalid(
+                    "stop_in_market does not apply to local custody",
+                ));
+            }
+            None
+        } else {
+            Some(self.stop_in_market(user, account, body)?)
+        };
         let new = NewOrder {
             command_id: command_id.to_owned(),
             account: account.key.clone(),
@@ -269,6 +287,7 @@ impl Adapter {
             price: price.map(str::to_owned),
             trigger_price: trigger_price.map(str::to_owned),
             stop_in_market,
+            custody,
         };
         // Encode before recording anything: a command that cannot be written must not become `forwarded`.
         let line = encode_gateway(&GatewayMessage::SubmitOrder {
@@ -280,7 +299,8 @@ impl Adapter {
             quantity: new.quantity.clone(),
             price: new.price.clone(),
             trigger_price: new.trigger_price.clone(),
-            stop_in_market: new.stop_in_market,
+            stop_in_market: new.stop_in_market.unwrap_or_default(),
+            custody: new.custody,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
         match self.orders.submit(new.clone()) {
@@ -345,7 +365,11 @@ impl Adapter {
                 instrument
                     .check_modify(kind, quantity, price, trigger_price)
                     .map_err(|e| ApiError::invalid(format!("{}: {e}", order.symbol)))?;
-                stop_in_market = self.stop_in_market(user, account, body)?;
+                // The engine holds a local order: the choice does not apply, so it is not resolved (or
+                // validated) and the engine is always told `reject`.
+                if order.custody == Custody::Venue {
+                    stop_in_market = self.stop_in_market(user, account, body)?;
+                }
                 Some(Requested {
                     quantity: quantity.map(str::to_owned),
                     price: price.map(str::to_owned),

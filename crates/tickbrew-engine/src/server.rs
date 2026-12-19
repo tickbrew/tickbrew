@@ -516,6 +516,7 @@ fn handle_submit(
         price,
         trigger_price,
         stop_in_market,
+        custody,
     } = msg
     else {
         return true;
@@ -644,6 +645,7 @@ fn handle_submit(
         price,
         trigger_price,
         stop_in_market,
+        custody,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Submit(spec)).is_err() {

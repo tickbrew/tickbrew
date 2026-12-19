@@ -2007,11 +2007,16 @@ fn a_stop_that_becomes_unknown_ends_the_conversion_wait_with_exit_5() {
 }
 
 #[test]
-fn exec_help_documents_the_stop_in_market_field_and_the_aborted_conversion() {
+fn exec_help_documents_custody_stop_in_market_and_the_aborted_conversion() {
     let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
     assert_eq!(code(&out), 0);
     let text = String::from_utf8_lossy(&out.stdout);
     for needle in [
+        "limit, stop or stop_limit submit",
+        "\"custody\": \"venue\" (default) or \"local\"",
+        "OrderEmulator",
+        "bid/ask reaches its price or trigger",
+        "\"stop_in_market\" does not apply to local custody",
         "stop_in_market",
         "market_order",
         "<order command_id>.m",
@@ -2019,4 +2024,50 @@ fn exec_help_documents_the_stop_in_market_field_and_the_aborted_conversion() {
     ] {
         assert!(text.contains(needle), "help lacks {needle}: {text}");
     }
+}
+
+/// A local order is held by the engine: a submit followed until it leaves `forwarded`/`received` ends normally
+/// (exit 0) on `emulated`, with the order printed, and so does a cancel of it.
+#[test]
+fn a_local_submit_ends_on_emulated_with_exit_0_and_its_cancel_is_followed() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let addr = Some(server.addr);
+    // The script holds 100.00 / 100.25: a buy limit far below stays held.
+    let body = json!({"op":"submit","command_id":ID_A,"instrument":"cfd/SYN","side":"buy",
+                      "order_type":"limit","quantity":"1","price":"90.00","custody":"local"})
+    .to_string();
+    let out = run(&mut tickbrew(addr, Some(ALICE), &["exec", ORDERS, &body]));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["order"]["state"], "emulated", "{line}");
+    assert_eq!(line["order"]["custody"], "local", "{line}");
+    assert_eq!(line["order"]["stop_in_market"], Value::Null, "{line}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let path = format!("{ORDERS}/{ID_A}");
+    let out = run(&mut tickbrew(
+        addr,
+        Some(ALICE),
+        &["exec", &path, r#"{"op":"cancel"}"#],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let line = stdout_json(&out);
+    assert_eq!(line["command"]["state"], "applied", "{line}");
+    assert_eq!(line["order"]["state"], "canceled", "{line}");
+    assert_eq!(line["order"]["custody"], "local", "{line}");
+}
+
+/// `released` is a working state like `emulated`: the follow ends and the exit code is 0.
+#[test]
+fn a_submit_answered_released_ends_with_exit_0() {
+    let order = |state: &str| json!({"order": {"command_id": ID_A, "state": state, "custody": "venue", "commands": []}});
+    let (addr, _requests) = sequence_server(vec![("202 Accepted", order("released").to_string())]);
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, &limit_json(ID_A)],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert_eq!(stdout_json(&out)["order"]["state"], "released");
+    assert!(out.stderr.is_empty(), "{out:?}");
 }

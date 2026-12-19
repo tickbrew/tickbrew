@@ -13,9 +13,9 @@ use std::{
 };
 
 use tickbrew_proto::{
-    AccountInfo, ConversionRoute, ConversionStage, EngineMessage, ErrorCode, GatewayMessage,
-    InstrumentInfo, OrderEventKind, OrderStatus, PositionEventKind, PositionSide, StopInMarket,
-    decode_engine, encode_gateway,
+    AccountInfo, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode,
+    GatewayMessage, InstrumentInfo, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
+    StopInMarket, decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -220,6 +220,7 @@ fn submit(command_id: &str, account: &str, side: &str, qty: &str, price: &str) -
         price: Some(price.into()),
         trigger_price: None,
         stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
     }
 }
 
@@ -320,6 +321,7 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             price,
             trigger_price,
             reason,
+            custody,
             ts_event,
             ts_init,
         } = m
@@ -339,6 +341,7 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             ("SIM-001", "SYN", client_order_id)
         );
         assert!(reason.is_none());
+        assert_eq!(*custody, Custody::Venue, "a venue order is never local");
         assert!(*ts_event >= last_ts, "ts_event must not decrease");
         assert!(*ts_event > 0 && *ts_init > 0);
         last_ts = *ts_event;
@@ -1060,6 +1063,7 @@ fn submit_for(
         price: Some(price.into()),
         trigger_price: None,
         stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
     }
 }
 
@@ -1683,6 +1687,7 @@ fn typed(
         price: price.map(Into::into),
         trigger_price: trigger_price.map(Into::into),
         stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
     }
 }
 
@@ -2407,6 +2412,7 @@ fn typed_for_fractional() -> GatewayMessage {
         price,
         trigger_price,
         stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
     }
 }
 
@@ -3063,6 +3069,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             price,
             trigger_price,
             stop_in_market,
+            custody,
             ..
         } => GatewayMessage::SubmitOrder {
             command_id,
@@ -3074,6 +3081,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             price,
             trigger_price,
             stop_in_market,
+            custody,
         },
         other => other,
     };
@@ -4342,4 +4350,417 @@ fn account_balance_is_nautilus_account_state_and_is_replayed_to_a_later_connecti
         ],
         "a later connection gets the last reported balance of every account"
     );
+}
+
+// ---- local custody: the OrderEmulator holds the order (phase 1, T5: S6) ----
+
+/// The same submit with local custody.
+fn local(mut msg: GatewayMessage) -> GatewayMessage {
+    if let GatewayMessage::SubmitOrder { custody, .. } = &mut msg {
+        *custody = Custody::Local;
+    }
+    msg
+}
+
+/// `(event, status, custody)` of every order event, in order.
+fn with_custody(msgs: &[EngineMessage]) -> Vec<(OrderEventKind, OrderStatus, Custody)> {
+    order_events(msgs)
+        .into_iter()
+        .map(|m| match m {
+            EngineMessage::OrderEvent {
+                event,
+                status,
+                custody,
+                ..
+            } => (*event, *status, *custody),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// How many order events of `kind` went out.
+fn count_of(msgs: &[EngineMessage], kind: OrderEventKind) -> usize {
+    kinds(msgs).iter().filter(|k| **k == kind).count()
+}
+
+/// A quote after which the script rose: a buy stop at 100.75 is touched by the ask.
+fn local_rising_script() -> String {
+    script_text(&[("100.00", 40), ("100.50", 4000)])
+}
+
+#[test]
+fn a_local_stop_is_emulated_while_the_ask_is_below_the_trigger_then_released_and_filled_once_each()
+{
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&local_rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&local(typed(ID1, "buy", "2", "stop", None, Some("100.75"))));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    assert!(received_for(&msgs, ID1).is_some(), "{msgs:?}");
+    assert_eq!(
+        with_custody(&msgs),
+        vec![
+            (
+                OrderEventKind::Emulated,
+                OrderStatus::Emulated,
+                Custody::Local
+            ),
+            (
+                OrderEventKind::Released,
+                OrderStatus::Released,
+                Custody::Venue
+            ),
+            (
+                OrderEventKind::Submitted,
+                OrderStatus::Submitted,
+                Custody::Venue
+            ),
+            (OrderEventKind::Filled, OrderStatus::Filled, Custody::Venue),
+        ],
+        "a released stop is a market order: the sandbox fills it without `accepted`: {msgs:?}"
+    );
+    // It was held, not at the venue, while the quotes stayed below the trigger.
+    let at = |kind| {
+        msgs.iter()
+            .position(|m| matches!(m, EngineMessage::OrderEvent { event, .. } if *event == kind))
+            .unwrap()
+    };
+    assert!(
+        msgs[at(OrderEventKind::Emulated)..at(OrderEventKind::Released)]
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Quote { .. })),
+        "released only after a later quote"
+    );
+    let evs = order_events(&msgs);
+    assert_eq!(fill_of(evs[3]), (Some("100.75"), Some("2")));
+    // Every event is about the same client order and none repeats.
+    for kind in [
+        OrderEventKind::Emulated,
+        OrderEventKind::Released,
+        OrderEventKind::Submitted,
+        OrderEventKind::Filled,
+    ] {
+        assert_eq!(count_of(&msgs, kind), 1, "{kind:?}");
+    }
+    // Nothing more is said about the order (the position and balance that follow the fill are not order events).
+    let later = c.read_until(Duration::from_secs(1), |_| false);
+    assert!(order_events(&later).is_empty(), "{later:?}");
+}
+
+#[test]
+fn a_local_limit_is_held_then_released_at_market_when_the_ask_touches_its_price() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 40), ("99.50", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&local(typed(ID1, "buy", "3", "limit", Some("99.75"), None)));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    let seen = with_custody(&msgs);
+    assert_eq!(
+        seen[..2],
+        [
+            (
+                OrderEventKind::Emulated,
+                OrderStatus::Emulated,
+                Custody::Local
+            ),
+            (
+                OrderEventKind::Released,
+                OrderStatus::Released,
+                Custody::Venue
+            ),
+        ],
+        "{msgs:?}"
+    );
+    assert_eq!(
+        seen[2..].iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+        vec![OrderEventKind::Submitted, OrderEventKind::Filled],
+        "{msgs:?}"
+    );
+    assert!(seen[2..].iter().all(|(_, _, c)| *c == Custody::Venue));
+    for kind in [OrderEventKind::Emulated, OrderEventKind::Released] {
+        assert_eq!(count_of(&msgs, kind), 1, "{kind:?}");
+    }
+    // 0.69 releases a touched limit at market: it fills at the ask, here 99.75.
+    let filled = *order_events(&msgs).last().unwrap();
+    assert_eq!(fill_of(filled), (Some("99.75"), Some("3")));
+}
+
+#[test]
+fn a_local_stop_limit_is_released_as_a_limit_order_and_follows_the_venue() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&local_rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // The limit (100.00) is below the ask (100.75) the trigger sees: the released limit order rests at the venue.
+    c.send(&local(typed(
+        ID1,
+        "buy",
+        "2",
+        "stop_limit",
+        Some("100.00"),
+        Some("100.75"),
+    )));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    assert_eq!(
+        with_custody(&msgs),
+        vec![
+            (
+                OrderEventKind::Emulated,
+                OrderStatus::Emulated,
+                Custody::Local
+            ),
+            (
+                OrderEventKind::Released,
+                OrderStatus::Released,
+                Custody::Venue
+            ),
+            (
+                OrderEventKind::Submitted,
+                OrderStatus::Submitted,
+                Custody::Venue
+            ),
+            (
+                OrderEventKind::Accepted,
+                OrderStatus::Accepted,
+                Custody::Venue
+            ),
+        ],
+        "{msgs:?}"
+    );
+    // A cancel after the release goes to the venue and is answered like any venue order's.
+    c.send(&cancel_msg(ID2, ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert!(received_for(&msgs, ID2).is_some(), "{msgs:?}");
+    assert_eq!(
+        with_custody(&msgs),
+        vec![(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            Custody::Venue
+        )],
+        "{msgs:?}"
+    );
+    assert_eq!(
+        cause_status_reason(first_event(&msgs, OrderEventKind::Canceled)).0,
+        Some(ID2)
+    );
+}
+
+#[test]
+fn cancel_and_modify_of_a_held_local_order_are_applied_by_the_emulator_and_it_never_reaches_the_venue()
+ {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&local(typed(
+        ID1,
+        "buy",
+        "10",
+        "limit",
+        Some("99.00"),
+        None,
+    )));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Emulated)
+    });
+    assert_eq!(
+        with_custody(&msgs),
+        vec![(
+            OrderEventKind::Emulated,
+            OrderStatus::Emulated,
+            Custody::Local
+        )],
+        "{msgs:?}"
+    );
+    c.send(&modify_msg(ID2, ID1, Some("5"), Some("98.50"), None));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let order = received_for(&msgs, ID2).expect("the modify was received").0;
+    assert!(!order.is_empty());
+    assert_eq!(
+        with_custody(&msgs),
+        vec![(
+            OrderEventKind::Updated,
+            OrderStatus::Emulated,
+            Custody::Local
+        )],
+        "{msgs:?}"
+    );
+    let updated = first_event(&msgs, OrderEventKind::Updated);
+    assert_eq!(cause_status_reason(updated).0, Some(ID2));
+    let EngineMessage::OrderEvent {
+        quantity, price, ..
+    } = updated
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (quantity.as_deref(), price.as_deref()),
+        (Some("5"), Some("98.50"))
+    );
+    c.send(&cancel_msg(ID3, ID1));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert!(received_for(&msgs, ID3).is_some(), "{msgs:?}");
+    assert_eq!(
+        with_custody(&msgs),
+        vec![(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            Custody::Local
+        )],
+        "{msgs:?}"
+    );
+    assert_eq!(
+        cause_status_reason(first_event(&msgs, OrderEventKind::Canceled)).0,
+        Some(ID3)
+    );
+    // Nothing follows: the order never went to the venue.
+    assert_quiet(&mut c, Duration::from_secs(2));
+}
+
+#[test]
+fn a_modified_local_trigger_releases_at_the_new_price_and_a_canceled_one_never_does() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&local_rising_script());
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // Two local buy stops far above the market; the second is canceled, the first is moved into reach.
+    c.send(&local(typed(ID1, "buy", "1", "stop", None, Some("120.00"))));
+    c.send(&local(typed(ID2, "buy", "1", "stop", None, Some("121.00"))));
+    c.read_until(Duration::from_secs(30), |m| {
+        count_of(m, OrderEventKind::Emulated) == 2
+    });
+    c.send(&cancel_msg(ID3, ID2));
+    c.send(&modify_msg(ID4, ID1, None, None, Some("100.75")));
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    let seen = with_custody(&msgs);
+    assert!(
+        seen.contains(&(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            Custody::Local
+        )),
+        "{msgs:?}"
+    );
+    assert!(
+        seen.contains(&(
+            OrderEventKind::Updated,
+            OrderStatus::Emulated,
+            Custody::Local
+        )),
+        "{msgs:?}"
+    );
+    assert_eq!(count_of(&msgs, OrderEventKind::Released), 1, "{msgs:?}");
+    assert_eq!(count_of(&msgs, OrderEventKind::Filled), 1, "{msgs:?}");
+}
+
+#[test]
+fn a_local_stop_already_crossed_when_submitted_is_pinned_to_what_nautilus_trader_does() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    // The ask is 100.25: a buy trigger at 100.25 is already crossed. The choice `market` is not applied to a
+    // local order: nothing is converted.
+    let mut msg = local(typed(ID1, "buy", "1", "stop", None, Some("100.25")));
+    if let GatewayMessage::SubmitOrder { stop_in_market, .. } = &mut msg {
+        *stop_in_market = StopInMarket::Market;
+    }
+    c.send(&msg);
+    let msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Filled)
+    });
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    assert!(conversions(&msgs).is_empty(), "{msgs:?}");
+    // NautilusTrader 0.69 releases it at once, from the quote already in the cache, and never reports `emulated`
+    // for it: the first event is `released` (custody `venue`), then the market order's own events.
+    assert_eq!(
+        with_custody(&msgs),
+        vec![
+            (
+                OrderEventKind::Released,
+                OrderStatus::Released,
+                Custody::Venue
+            ),
+            (
+                OrderEventKind::Submitted,
+                OrderStatus::Submitted,
+                Custody::Venue
+            ),
+            (OrderEventKind::Filled, OrderStatus::Filled, Custody::Venue),
+        ],
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn venue_custody_events_carry_custody_venue_and_never_emulated_or_released() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _order) = resting_limit();
+    c.send(&modify_msg(ID2, ID1, Some("5"), Some("99.50"), None));
+    let mut msgs = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    c.send(&cancel_msg(ID3, ID1));
+    msgs.extend(c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    }));
+    assert_eq!(
+        with_custody(&msgs),
+        vec![
+            (
+                OrderEventKind::Updated,
+                OrderStatus::Accepted,
+                Custody::Venue
+            ),
+            (
+                OrderEventKind::Canceled,
+                OrderStatus::Canceled,
+                Custody::Venue
+            ),
+        ],
+        "{msgs:?}"
+    );
+}
+
+#[test]
+fn a_local_market_order_and_an_unknown_custody_are_invalid_value_and_reach_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&local(typed(ID1, "buy", "1", "market", None, None)));
+    let line = encode_gateway(&local(typed(ID2, "buy", "1", "limit", Some("99.00"), None)))
+        .unwrap()
+        .replace("\"local\"", "\"emulated\"");
+    c.send_raw(&line);
+    let msgs = c.read_until(Duration::from_secs(5), |m| error_codes(m).len() == 2);
+    assert_eq!(
+        error_codes(&msgs),
+        vec![
+            (Some(ID1.to_string()), ErrorCode::InvalidValue),
+            (Some(ID2.to_string()), ErrorCode::InvalidValue)
+        ],
+        "{msgs:?}"
+    );
+    assert!(order_events(&msgs).is_empty(), "{msgs:?}");
 }

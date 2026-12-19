@@ -77,7 +77,10 @@ pub fn help(command: &str) -> String {
              A submit is followed until the order leaves forwarded/received; a cancel or modify, until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
              adapter:/<account>/orders/<order command_id>).\n\n\
-             A stop or stop_limit submit or modify takes an optional \"stop_in_market\": \"reject\" or \"market\", for\n\
+             A limit, stop or stop_limit submit takes an optional \"custody\": \"venue\" (default) or \"local\".\n\
+             With local custody the engine's OrderEmulator holds the order until the bid/ask reaches its price or trigger.\n\
+             \"stop_in_market\" does not apply to local custody.\n\n\
+             A venue stop or stop_limit submit or modify takes an optional \"stop_in_market\": \"reject\" or \"market\", for\n\
              a trigger that is already in the market (default: your settings, then reject). With \"market\" the\n\
              order becomes a market order at <order command_id>.m: the command follows it and prints\n\
              {{\"order\":...,\"market_order\":...}} (plus \"command\" for a modify) with the exit code of the market order.\n\

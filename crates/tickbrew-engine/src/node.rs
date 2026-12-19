@@ -56,9 +56,9 @@ use tickbrew_ctrader_adapter::{
     CtraderExecutionClientFactory, SharedInstruments, resolve_account,
 };
 use tickbrew_proto::{
-    AccountInfo, ConversionRoute, ConversionStage, EngineMessage, ErrorCode, InstrumentInfo,
-    MARKET_ORDER_SUFFIX, OrderEventKind, OrderStatus as WireStatus, OrderType, PositionEventKind,
-    PositionSide as WireSide, Side, StopInMarket,
+    AccountInfo, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode,
+    InstrumentInfo, MARKET_ORDER_SUFFIX, OrderEventKind, OrderStatus as WireStatus, OrderType,
+    PositionEventKind, PositionSide as WireSide, Side, StopInMarket,
     config::{
         AccountConfig, CTRADER_ADAPTER, CTRADER_DEFAULT_URL, CtraderConfig, EngineConfig,
         InstrumentConfig, Oms,
@@ -287,8 +287,11 @@ pub struct SubmitSpec {
     pub price: Option<Price>,
     /// Present exactly for `stop` and `stop_limit`.
     pub trigger_price: Option<Price>,
-    /// What to do if NautilusTrader refuses a stop because its trigger is in the market.
+    /// What to do if NautilusTrader refuses a stop because its trigger is in the market. Not applied to a
+    /// `local` order.
     pub stop_in_market: StopInMarket,
+    /// `local`: the order goes to NautilusTrader's `OrderEmulator` instead of the risk engine.
+    pub custody: Custody,
     /// Idempotency table; the node thread releases the reservation if the order cannot be handed over.
     pub commands: Commands,
 }
@@ -513,6 +516,8 @@ struct OrderMeta {
     order_type: OrderType,
     /// What to do if NautilusTrader refuses this order's submit because its trigger is in the market.
     stop_in_market: StopInMarket,
+    /// The order was submitted with local custody: `stop_in_market` conversions never apply to it.
+    local: bool,
     /// The `stop_in_market` of each modify handed to NautilusTrader, by the modify's `command_id`.
     modify_policy: RefCell<HashMap<String, StopInMarket>>,
     /// Where the order stands in its conversion to a market order (at most one per order).
@@ -607,6 +612,9 @@ fn conversion_job(msg: &EngineMessage, meta: &OrderMeta) -> Option<Job> {
     else {
         return None;
     };
+    if meta.local {
+        return None;
+    }
     let order = ClientOrderId::from(meta.client_order_id.as_str());
     let state = meta.conversion.borrow().clone();
     match state {
@@ -788,7 +796,15 @@ fn now_ns() -> u64 {
 /// The cached order may have moved on since (NautilusTrader applies `OrderTriggered` to it ahead of the events
 /// still on their way), so what an event reports must never be read from the cached order's current state.
 fn order_as_of(history: &[&OrderEventAny], position: usize) -> Result<OrderAny, String> {
-    OrderAny::from_events(history[..=position].iter().map(|e| (*e).clone()).collect())
+    // The emulator replaces a released order with a transformed one whose history is the old events followed by
+    // the transformed order's own `OrderInitialized`: only the first one starts the order.
+    let replay = history[..=position]
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| *i == 0 || !matches!(e, OrderEventAny::Initialized(_)))
+        .map(|(_, e)| (*e).clone())
+        .collect();
+    OrderAny::from_events(replay)
         // These events were all applied to the cached order by NautilusTrader, in this order.
         .map_err(|e| format!("an order's own applied events do not replay: {e}"))
 }
@@ -808,6 +824,8 @@ fn wire_status(status: OrderStatus) -> Result<WireStatus, String> {
         OrderStatus::Expired => WireStatus::Expired,
         OrderStatus::Denied => WireStatus::Denied,
         OrderStatus::Rejected => WireStatus::Rejected,
+        OrderStatus::Emulated => WireStatus::Emulated,
+        OrderStatus::Released => WireStatus::Released,
         other => return Err(format!("order status {other:?} has no protocol name")),
     })
 }
@@ -869,6 +887,7 @@ impl OrderMeta {
             commands: Arc::clone(commands),
             order_type,
             stop_in_market,
+            local: false,
             modify_policy: RefCell::default(),
             conversion: RefCell::default(),
             stop_limit: order_type == OrderType::StopLimit,
@@ -876,6 +895,15 @@ impl OrderMeta {
             closed: Cell::new(false),
             handled: Cell::new(0),
         }
+    }
+
+    /// The order was submitted with local custody: NautilusTrader's `OrderEmulator` holds it, and its stop-limit
+    /// trigger is the emulator's (released as a limit order), never the sandbox's, so it is not watched for
+    /// `triggered`.
+    fn held_locally(mut self) -> Self {
+        self.local = true;
+        self.stop_limit = false;
+        self
     }
 
     /// Updates the shared order record for an event about to be sent and returns the cancel or modify command
@@ -1023,6 +1051,8 @@ fn translate(
             e.ts_event,
             e.ts_init,
         ),
+        OrderEventAny::Emulated(e) => (OrderEventKind::Emulated, None, None, e.ts_event, e.ts_init),
+        OrderEventAny::Released(e) => (OrderEventKind::Released, None, None, e.ts_event, e.ts_init),
         _ => return Ok(None),
     };
     // Every status but a fill's follows from the event; NautilusTrader decides, from the order as of the event,
@@ -1044,6 +1074,8 @@ fn translate(
         OrderEventKind::Rejected => WireStatus::Rejected,
         OrderEventKind::Canceled => WireStatus::Canceled,
         OrderEventKind::Expired => WireStatus::Expired,
+        OrderEventKind::Emulated => WireStatus::Emulated,
+        OrderEventKind::Released => WireStatus::Released,
         // The order's own status as of the event: a rejection restores the status from before the pending one.
         OrderEventKind::PendingUpdate
         | OrderEventKind::PendingCancel
@@ -1094,9 +1126,26 @@ fn translate(
         leaves_qty,
         avg_px,
         reason,
+        custody: custody_as_of(order),
         ts_event: ts_event.as_u64(),
         ts_init: ts_init.as_u64(),
     }))
+}
+
+/// Who holds the order as of the last event of `order`'s history: the emulator from its `emulated` event until
+/// its `released` one, the venue otherwise. The `released` event itself is already the venue's.
+fn custody_as_of(order: &OrderAny) -> Custody {
+    let held = order
+        .events()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            OrderEventAny::Emulated(_) => Some(true),
+            OrderEventAny::Released(_) => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if held { Custody::Local } else { Custody::Venue }
 }
 
 /// An average price as the wire carries it: not a price on the tick grid, so rounded to at most 9 decimal
@@ -2162,6 +2211,7 @@ impl Env<'_> {
             order_type: OrderType::Market,
             price: None,
             trigger_price: None,
+            emulation_trigger: None,
             reduce_only,
             init_id: UUID4::new(),
             ts_init: UnixNanos::from(now_ns()),
@@ -2498,11 +2548,14 @@ fn dispatch_cancel(trader_id: TraderId, account: &AccountDef, order: &OrderAny) 
         None,
     );
     // The risk engine only checks submits and modifies: NautilusTrader's own strategies send a cancel straight
-    // to the execution engine, and the risk engine refuses to handle one.
-    msgbus::send_trading_command(
-        MessagingSwitchboard::exec_engine_execute(),
-        TradingCommand::CancelOrder(cmd),
-    );
+    // to the execution engine, and the risk engine refuses to handle one. An order the emulator holds is
+    // canceled by the emulator, as NautilusTrader's Strategy does (`strategy/mod.rs`, `cancel_order`).
+    let endpoint = if held_by_emulator(order) {
+        MessagingSwitchboard::order_emulator_execute()
+    } else {
+        MessagingSwitchboard::exec_engine_execute()
+    };
+    msgbus::send_trading_command(endpoint, TradingCommand::CancelOrder(cmd));
 }
 
 fn modify(
@@ -2563,10 +2616,19 @@ fn modify(
         None,
         None,
     );
-    msgbus::send_trading_command(
-        MessagingSwitchboard::risk_engine_execute(),
-        TradingCommand::ModifyOrder(cmd),
-    );
+    // An order the emulator holds is modified by the emulator, as NautilusTrader's Strategy does.
+    let endpoint = if held_by_emulator(&order) {
+        MessagingSwitchboard::order_emulator_execute()
+    } else {
+        MessagingSwitchboard::risk_engine_execute()
+    };
+    msgbus::send_trading_command(endpoint, TradingCommand::ModifyOrder(cmd));
+}
+
+/// Whether the order's cancels and modifies go to the `OrderEmulator`: NautilusTrader's Strategy sends them
+/// there for an order with an emulation trigger or that is emulated (`strategy/mod.rs`).
+fn held_by_emulator(order: &OrderAny) -> bool {
+    order.emulation_trigger().is_some() || order.is_emulated()
 }
 
 /// What a new NautilusTrader order is built from.
@@ -2580,6 +2642,7 @@ struct OrderParams {
     order_type: OrderType,
     price: Option<Price>,
     trigger_price: Option<Price>,
+    emulation_trigger: Option<TriggerType>,
     reduce_only: bool,
     init_id: UUID4,
     ts_init: UnixNanos,
@@ -2593,7 +2656,7 @@ enum NewOrderError {
 }
 
 /// Builds the NautilusTrader order of a submit or of a conversion's market order. All orders are GTC with the
-/// default trigger type.
+/// default venue trigger type and the requested emulation trigger.
 fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
     let OrderParams {
         trader_id,
@@ -2605,6 +2668,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
         order_type,
         price,
         trigger_price,
+        emulation_trigger,
         reduce_only,
         init_id,
         ts_init,
@@ -2646,7 +2710,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2674,7 +2738,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2704,7 +2768,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             false,
             false,
             None,
-            None,
+            emulation_trigger,
             None,
             None,
             None,
@@ -2751,6 +2815,7 @@ fn submit(
         order_type: spec.order_type,
         price,
         trigger_price,
+        emulation_trigger: (spec.custody == Custody::Local).then_some(TriggerType::BidAsk),
         reduce_only: false,
         init_id,
         ts_init,
@@ -2770,17 +2835,22 @@ fn submit(
             return;
         }
     };
+    let order_meta = OrderMeta::new(
+        &spec.command_id,
+        &spec.client_order_id,
+        &spec.commands,
+        &spec.account.name,
+        &spec.symbol,
+        spec.order_type,
+        spec.stop_in_market,
+    );
     meta.borrow_mut().insert(
         client_order_id,
-        OrderMeta::new(
-            &spec.command_id,
-            &spec.client_order_id,
-            &spec.commands,
-            &spec.account.name,
-            &spec.symbol,
-            spec.order_type,
-            spec.stop_in_market,
-        ),
+        if spec.custody == Custody::Local {
+            order_meta.held_locally()
+        } else {
+            order_meta
+        },
     );
     if let Err(e) = cache
         .borrow_mut()
@@ -2790,7 +2860,7 @@ fn submit(
         reject(spec, out, e.to_string());
         return;
     }
-    if spec.order_type == OrderType::StopLimit {
+    if spec.order_type == OrderType::StopLimit && spec.custody == Custody::Venue {
         watch.borrow_mut().insert(client_order_id);
     }
     // Everything that can fail has succeeded: `command_received` goes out immediately before the dispatch,
@@ -2803,8 +2873,9 @@ fn submit(
     dispatch_submit(&order, trader_id, client_id);
 }
 
-/// Hands a new order to NautilusTrader's risk engine. The command path of a client's submit and of a
-/// conversion's market order.
+/// Hands a new order to NautilusTrader: to the `OrderEmulator` when the order has an emulation trigger (the
+/// Strategy layer does that in NautilusTrader, and TickBrew has none), otherwise to the risk engine. The command
+/// path of a client's submit and of a conversion's market order.
 fn dispatch_submit(order: &OrderAny, trader_id: TraderId, client_id: ClientId) {
     let cmd = SubmitOrder::from_order(
         order,
@@ -2814,10 +2885,12 @@ fn dispatch_submit(order: &OrderAny, trader_id: TraderId, client_id: ClientId) {
         UUID4::new(),
         UnixNanos::from(now_ns()),
     );
-    msgbus::send_trading_command(
-        MessagingSwitchboard::risk_engine_execute(),
-        TradingCommand::SubmitOrder(cmd),
-    );
+    let endpoint = if order.emulation_trigger().is_some() {
+        MessagingSwitchboard::order_emulator_execute()
+    } else {
+        MessagingSwitchboard::risk_engine_execute()
+    };
+    msgbus::send_trading_command(endpoint, TradingCommand::SubmitOrder(cmd));
 }
 
 /// The wire message of one tick NautilusTrader received for a broker account, in NautilusTrader's own fields.
@@ -2897,6 +2970,38 @@ mod tests {
         assert!(build_instrument(&def, "SIM1").is_ok());
     }
 
+    #[test]
+    fn emulation_trigger_survives_order_event_replay() {
+        for order_type in [OrderType::Limit, OrderType::Stop, OrderType::StopLimit] {
+            for emulation_trigger in [None, Some(TriggerType::BidAsk)] {
+                let order = new_order(&OrderParams {
+                    trader_id: TraderId::from("TICKBREW-001"),
+                    strategy_id: StrategyId::from(STRATEGY_ID),
+                    instrument_id: instrument_id("SYN", "SIM1"),
+                    client_order_id: ClientOrderId::from("O-1"),
+                    side: OrderSide::Buy,
+                    quantity: Quantity::from("1"),
+                    order_type,
+                    price: Some(Price::from("100.00")),
+                    trigger_price: Some(Price::from("99.00")),
+                    emulation_trigger,
+                    reduce_only: false,
+                    init_id: UUID4::new(),
+                    ts_init: UnixNanos::from(1u64),
+                })
+                .unwrap_or_else(|_| panic!("could not build {order_type:?} order"));
+                assert_eq!(order.emulation_trigger(), emulation_trigger);
+                let replayed = OrderAny::from_events(order.events().into_iter().cloned().collect())
+                    .expect("the order's events replay");
+                assert_eq!(
+                    replayed.emulation_trigger(),
+                    emulation_trigger,
+                    "{order_type:?} order lost its emulation trigger on replay"
+                );
+            }
+        }
+    }
+
     fn meta_of(id: &str) -> OrderMeta {
         OrderMeta::new(
             &format!("cmd-{id}"),
@@ -2952,10 +3057,43 @@ mod tests {
             OrderStatus::Expired,
             OrderStatus::Denied,
             OrderStatus::Rejected,
+            OrderStatus::Emulated,
+            OrderStatus::Released,
         ] {
             assert!(wire_status(status).is_ok(), "{status:?}");
         }
         assert!(wire_status(OrderStatus::Initialized).is_err());
+    }
+
+    /// A local order is never converted, whatever its choice says (`stop_in_market` does not apply to it).
+    #[test]
+    fn a_locally_held_order_never_starts_a_conversion() {
+        let reject = order_event(
+            OrderEventKind::Rejected,
+            WireStatus::Rejected,
+            None,
+            Some(SUBMIT_TEXT),
+        );
+        let meta = || {
+            OrderMeta::new(
+                "cmd-O-1",
+                "O-1",
+                &Commands::default(),
+                "SIM-001",
+                "SYN",
+                OrderType::Stop,
+                StopInMarket::Market,
+            )
+        };
+        assert!(
+            conversion_job(&reject, &meta()).is_some(),
+            "the same refusal converts a venue order"
+        );
+        assert!(conversion_job(&reject, &meta().held_locally()).is_none());
+        assert!(
+            !meta().held_locally().stop_limit,
+            "a local stop-limit's trigger is the emulator's: it is not watched for `triggered`"
+        );
     }
 
     const SUBMIT_TEXT: &str = "STOP_MARKET BUY order stop px of 100.25 was in the market: bid=100.00, ask=100.25, but rejected because of configuration";
@@ -3017,6 +3155,7 @@ mod tests {
             price: None,
             trigger_price: None,
             reason: reason.map(str::to_owned),
+            custody: Custody::Venue,
             ts_event: 1,
             ts_init: 1,
         }
