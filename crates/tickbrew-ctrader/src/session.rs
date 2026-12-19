@@ -311,8 +311,9 @@ pub struct Session {
     request_timeout: Duration,
 }
 
-/// A caller-chosen `clientMsgId` held by a request. It is released when the request ends, except when its
-/// outcome is unknown (the venue may still act on it), which keeps the id reserved for the session's lifetime.
+/// A caller-chosen `clientMsgId` held by a request. It is released when the request ends with a known outcome. Once
+/// the request was handed to the connection task `keep` is set, so an outcome that stays unknown (the venue may
+/// still act on it: a timeout, a lost connection, a dropped future) keeps the id reserved for the session's lifetime.
 struct IdReservation {
     ids: Arc<Mutex<HashSet<String>>>,
     id: String,
@@ -1359,6 +1360,12 @@ impl Session {
             effect,
         };
         self.cmd.send(cmd).await.map_err(|_| SessionError::Closed)?;
+        // From here the connection task owns the request and its frame may be on the wire: until an answer shows
+        // the outcome, the id stays reserved, also if this future is dropped (a timeout around the call, `select!`,
+        // an aborted task). Sending on the channel is cancel-safe: a future dropped before this point sent nothing.
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.keep = true;
+        }
         let unknown = |reason| SessionError::UnknownOutcome {
             client_msg_id: id.clone(),
             reason,
@@ -1368,10 +1375,14 @@ impl Session {
             Ok(Err(_)) => Err(unknown(UnknownReason::ConnectionLost)),
             Ok(Ok(r)) => r,
         };
-        if let (Some(reservation), Err(SessionError::UnknownOutcome { .. })) =
-            (reservation.as_mut(), &result)
-        {
-            reservation.keep = true;
+        // The outcome is known when an answer arrived (a result, or an error answer from cTrader) or the request
+        // was never written (`Disconnected`, `Closed`): the id is free again. A timeout, a lost connection or an
+        // answer that cannot be decoded leaves it unknown, and the id reserved.
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.keep = matches!(
+                &result,
+                Err(SessionError::UnknownOutcome { .. } | SessionError::Protocol(_))
+            );
         }
         result
     }

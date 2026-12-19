@@ -2096,6 +2096,9 @@ async fn a_non_gtc_close_or_a_non_canonical_position_id_is_denied_locally() {
     let cases = [
         (ioc, "time in force"),
         (close_cmd_as(&long_id, "701"), "longer than the 50"),
+        // `tb-` is the prefix the session names its own requests with: the session would refuse the id after the
+        // order was already tracked and submitted, so it is denied before either.
+        (close_cmd_as("tb-14", "701"), "starts with \"tb-\""),
         (
             close_cmd_as("O-zeros", "00701"),
             "not a cTrader position id",

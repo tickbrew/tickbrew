@@ -1147,6 +1147,13 @@ impl Mapper {
                 "client order id {client_order_id} is longer than the 50 characters cTrader echoes for the closing order"
             ));
         }
+        // The id is the close request's `clientMsgId`, and the session refuses an empty one and one starting with
+        // `tb-` (the prefix it names its own requests with) before writing: deny here, before the order is tracked.
+        if client_order_id.is_empty() || client_order_id.starts_with("tb-") {
+            return Err(format!(
+                "client order id {client_order_id:?} is empty or starts with \"tb-\", which the session reserves for its own requests"
+            ));
+        }
         Self::check_plain_order(init, true)?;
         if init.time_in_force != TimeInForce::Gtc {
             return Err(format!(

@@ -1703,3 +1703,56 @@ async fn request_with_id_lost_answer_is_unknown_with_that_id_and_never_resent() 
     assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
     assert_eq!(close_ids_on_the_wire(&s).len(), 1);
 }
+
+// S2/S13: dropping a `request_with_id` future after its frame reached the connection leaves the outcome unknown
+// (the venue may still act on it): the id stays reserved, so the same id is refused locally and nothing is resent.
+#[tokio::test]
+async fn a_dropped_request_with_id_keeps_its_id_reserved_and_is_never_resent() {
+    let s = spawn(Script {
+        silent: vec![P::ProtoOaClosePositionReq as u32],
+        ..Script::default()
+    })
+    .await;
+    let session = connect(&s).await;
+    let first = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .request_with_id(
+                    "O-close-drop",
+                    P::ProtoOaClosePositionReq as u32,
+                    &close_req(701),
+                )
+                .await
+        }
+    });
+    // Wait until the frame reached the scripted server, then cancel the caller's future.
+    for _ in 0..100 {
+        if !close_ids_on_the_wire(&s).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        close_ids_on_the_wire(&s),
+        vec![Some("O-close-drop".to_string())]
+    );
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let e = session
+        .request_with_id(
+            "O-close-drop",
+            P::ProtoOaClosePositionReq as u32,
+            &close_req(701),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, SessionError::Refused(_)), "{e:?}");
+    // A later request's answer proves every earlier frame would already be in the log.
+    session.trader().await.unwrap();
+    assert_eq!(
+        close_ids_on_the_wire(&s),
+        vec![Some("O-close-drop".to_string())]
+    );
+}
