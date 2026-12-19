@@ -22,6 +22,8 @@ pub struct Options {
     pub symbol: String,
     pub spot_window: Duration,
     pub trade: bool,
+    /// Demo only: measure cTrader's answers to stops already beyond the market.
+    pub stops_beyond_market: bool,
     /// Per-request timeout before an outcome is reported as unknown.
     pub timeout: Duration,
     pub heartbeat: Duration,
@@ -35,6 +37,7 @@ impl Default for Options {
             symbol: "EURUSD".into(),
             spot_window: Duration::from_secs(60),
             trade: false,
+            stops_beyond_market: false,
             timeout: Duration::from_secs(10),
             heartbeat: Duration::from_secs(10),
         }
@@ -47,7 +50,7 @@ pub struct Summary {
     pub unknown: usize,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -147,9 +150,10 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
             "account {id} is live or not in the token's account list"
         )));
     };
-    if opts.trade && acct.is_live != Some(false) {
+    if (opts.trade || opts.stops_beyond_market) && acct.is_live != Some(false) {
         return Err(ProbeError::Refused(
-            "--trade needs an account the server reports as demo (isLive = false)".into(),
+            "--trade and --stops-beyond-market need an account the server reports as demo (isLive = false)"
+                .into(),
         ));
     }
 
@@ -231,6 +235,9 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     if opts.trade {
         trade(c, id, &sym).await?;
     }
+    if opts.stops_beyond_market {
+        crate::stops::run(c, id, &sym).await?;
+    }
     Ok(())
 }
 
@@ -283,7 +290,7 @@ async fn load_symbol(
 }
 
 /// `digits` must fit `Decimal`'s scale.
-fn valid_digits(d: i32) -> Result<u32, ProbeError> {
+pub(crate) fn valid_digits(d: i32) -> Result<u32, ProbeError> {
     u32::try_from(d)
         .ok()
         .filter(|&u| Decimal::try_new(0, u).is_ok())

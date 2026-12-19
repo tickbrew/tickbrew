@@ -96,7 +96,7 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | --- | --- | --- | --- | --- |
 | T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
 | T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
-| T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | in progress (writer launched) | |
+| T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
 | T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | in progress (writer launched; contract in `docs/protocol-v1.md`, `f59b8b3`) | |
 | T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
 | T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
@@ -140,5 +140,20 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   (`crates/tickbrew-ctrader/src/session.rs:268-289`). Scout output: `/var/tmp/tickbrew-phase1/scout-01.md`.
 - **L6 (progress).** T1 done (`820aa90`). Contract for T2 and T4 written in `docs/protocol-v1.md` (`f59b8b3`). T2, T3, T4
   writers launched together on `tickbrew-writer`.
+- **L7 (T3 demo run 1, 2026-12-16, demo 49906084, EURUSD, volume 100000 = minimum).** Raw output:
+  `/var/tmp/tickbrew-phase1/stops-run1.jsonl`. cTrader's answers:
+  - New BUY STOP 10 pips below the ask (1.06594) and new SELL STOP 10 pips above the bid (1.06793): `ORDER_ACCEPTED`
+    then `ORDER_FILLED` at once. cTrader executes a stop placed beyond the market at market; it does not reject it.
+  - Valid BUY STOP (1.07193) amended to 1.06596 (beyond the market): `ORDER_REPLACED`, then `ORDER_FILLED` at once.
+  - BUY position's stop loss amended to 1.06796 (above the bid): `ORDER_ERROR` `TRADING_BAD_STOPS`, verbatim "New SL
+    for BUY position should be <= current BID price. current BID: 1.06696, SL: 1.06796". The position is unchanged.
+  - Probe defects found: the amended stop's fill arrived in the cancel answer and cleanup closed with volume 0
+    (`TRADING_BAD_VOLUME` "Order closeVolume 0.00 must be positive."), leaving demo position 54839084 open; the probe
+    exited 0 with a non-empty `left_open`. Sent back to the T3 writer.
+- **L8 (T3 close).** Fix `0527c18`: the orchestrator observed RED (3 new tests fail on `c571bdc` sources) and GREEN
+  (11 pass). Demo run 2 (`/var/tmp/tickbrew-phase1/stops-run2.jsonl`): the same four answers as run 1, `left_open`
+  empty, exit 0. Position 54839084 from run 1 is still open on the demo (the probe closes only what it opened in the
+  same run). Answers recorded in `docs/ctrader-adapter-eval.md` § 14; inventory row `adapter,ctrader,stop beyond
+  market answer` is `unverified` (orchestrator check only).
 - **Next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
   the maintainer before T4's integration test and T7.

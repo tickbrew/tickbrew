@@ -39,6 +39,24 @@ pub struct Own<'a> {
     pub order_id: Option<i64>,
 }
 
+/// How the stop-case flow recognizes the events answering one request.
+#[derive(Default, Clone, Copy)]
+pub struct Ids<'a> {
+    pub client_order_id: Option<&'a str>,
+    pub order_id: Option<i64>,
+    pub position_id: Option<i64>,
+}
+
+/// One answer event that belongs to a request.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "probe-only value used outside this file; boxing would ripple to its callers"
+)]
+pub enum Got {
+    Exec(ProtoOaExecutionEvent),
+    Err(ProtoOaOrderErrorEvent),
+}
+
 /// Outcome of waiting for an execution event.
 #[expect(
     clippy::large_enum_variant,
@@ -311,6 +329,63 @@ impl<'a> Conn<'a> {
         }
         self.unknown_outcome(name, &id)?;
         Ok(Exec::Unknown)
+    }
+
+    /// Sends an order-type request and collects every event that answers it (echoed
+    /// `clientMsgId`, or matching `ids`). Returns `None` when nothing arrives before the timeout
+    /// (reported as unknown, never resent). Anything but `ORDER_ACCEPTED` ends the wait unless
+    /// `linger`; the first answer is followed by a short settle window (a quarter of the
+    /// timeout) for follow-up events such as a fill.
+    pub async fn exchange<M: Message>(
+        &mut self,
+        name: &str,
+        ptype: u32,
+        msg: &M,
+        ids: Ids<'_>,
+        linger: bool,
+    ) -> Result<Option<Vec<Got>>, ProbeError> {
+        let id = self.send_request(ptype, msg).await?;
+        let deadline = Instant::now() + self.timeout;
+        let mut settle: Option<Instant> = None;
+        let mut got = Vec::new();
+        while let Some(m) = self.recv(settle.unwrap_or(deadline)).await? {
+            let echoed = m.client_msg_id.as_deref() == Some(id.as_str());
+            let is_mine = |oid: Option<i64>, cid: Option<&str>, pid: Option<i64>| {
+                echoed
+                    || (ids.order_id.is_some() && oid == ids.order_id)
+                    || (ids.client_order_id.is_some() && cid == ids.client_order_id)
+                    || (ids.position_id.is_some() && pid == ids.position_id)
+            };
+            let mine = match self.on_message(&m)? {
+                Seen::Execution(e) => {
+                    let o = e.order.as_ref();
+                    let ok = is_mine(
+                        o.map(|o| o.order_id),
+                        o.and_then(|o| o.client_order_id.as_deref()),
+                        e.position.as_ref().map(|p| p.position_id),
+                    );
+                    let done = e.execution_type != ProtoOaExecutionType::OrderAccepted as i32;
+                    ok.then_some((Got::Exec(e), done))
+                }
+                Seen::OrderError(e) => {
+                    let ok = is_mine(e.order_id, None, e.position_id);
+                    ok.then_some((Got::Err(e), true))
+                }
+                Seen::Other => None,
+            };
+            if let Some((g, terminal)) = mine {
+                got.push(g);
+                if terminal && !linger {
+                    break;
+                }
+                settle.get_or_insert(Instant::now() + self.timeout / 4);
+            }
+        }
+        if got.is_empty() {
+            self.unknown_outcome(name, &id)?;
+            return Ok(None);
+        }
+        Ok(Some(got))
     }
 
     /// Handles incoming events for `window` (spots, executions).
