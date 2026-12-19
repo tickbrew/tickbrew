@@ -383,3 +383,21 @@ with the same answers (`odd/tasks/phase1-emulator.md` S4, L7, L8):
   stop loss through the market is rejected. The crossed-stop policy of phase 2 starts from these two behaviors.
 - A fill can arrive in the answer window of a later request (here, the cancel sent after the amend), so correlating
   one answer per request is not enough; the adapter must track fills from every execution event.
+
+### Phase 1 fault switches (T6)
+
+Build the engine with `cargo build -p tickbrew-engine --features fault-switches`. The feature forwards to
+`tickbrew-ctrader` and is off by default. Start the demo engine with `TICKBREW_FAULT_SWITCHES=1` to arm the
+switches. Without that setting the session installs no signal handler, and the OS retains its usual signal actions.
+
+- `kill -USR1 <engine-pid>` toggles a data cut. The session unsubscribes every currently subscribed spot symbol,
+  keeps the authorized connection open, drops late spots for the cut symbols and skips them during reconnect.
+  Send the signal again to restore their subscriptions. Symbols released by callers in the meantime stay released.
+- `kill -USR2 <engine-pid>` cuts the socket. The usual connection-lost path reports pending requests as unknown
+  and never resends them. The first reconnect waits `TICKBREW_FAULT_LINK_DELAY_SECS` seconds (default 30), then
+  repeats the usual guarded handshake and restores active spot subscriptions, excluding the cut symbols.
+  An invalid delay value falls back to 30 seconds with a stderr warning.
+
+Each switch event writes one stderr line with the fault name, Unix timestamp in integer nanoseconds and affected
+symbol IDs, for example `tickbrew fault=data_cut_on ts=1797595200000000000 symbols=1,2`. The switches send only
+spot subscription requests, and the session's demo guards and trading request allow-list still apply.

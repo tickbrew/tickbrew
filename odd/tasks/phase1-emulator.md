@@ -121,8 +121,8 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier: one for the whole feature after T7 (L12) | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
 | T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
-| T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18, CLAUDE.md rule 6); parallel with T6 (disjoint surfaces: engine `src/`, proto, Gateway, CLI vs `tickbrew-ctrader` and the engine's `Cargo.toml`); contract in `838fdfc`, release wording corrected (L15); Risk: none expected (fields and states only added; item 3 if an existing field changes) | in progress | |
-| T6 | S8 (fault switches) | writer `tickbrew-writer`, parallel with T5 (Writer trigger a); Risk: none for default builds (switch code compiled out by an off-by-default feature) | in progress | |
+| T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck pending) | `3fdd0e8`, `74d619f` |
+| T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon review pending) | `85b6318` |
 | T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
@@ -255,3 +255,19 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   switching the orchestrator to Sonnet rejected ("induce a pausas que requieran mas mi atención"). T6 writer: "Esperar
   a que acabe T5 (Recomendado)" (it is paused on a Bash permission prompt; the maintainer approves it after T5).
   CLAUDE.md rule 6 amended and rule 9 added. `tokscale usage` at 08:00: Claude 5-hour window 35% left.
+- **L17 (2026-12-18).** Maintainer, verbatim: "si crees que puedes hacer uso de sus agentes en lo que esto sucede sin
+  que lo declaremos como colaborador agéntico canónico, está bien" (Codex Plus, subscription cancelled). Codex ran the
+  rest of T6 and the T5 correction batch (`codex exec -s workspace-write`); its sandbox refuses socket binds (EPERM), so
+  the engine protocol, CLI and scripted-server tests ran only in the orchestrator's background checks
+  (`/var/tmp/tickbrew-phase1/checks/`): `cargo fmt --all --check` ok; clippy `-D warnings` ok, also with
+  `fault-switches`; `cargo test --workspace` 552 passed, 0 failed (Valkey on 6390); `cargo test -p tickbrew-ctrader
+  --features fault-switches` 96 passed. Neon review of T5 (`/var/tmp/tickbrew-phase1/review-t5.md`): NO BLOCKERS;
+  major confirmed (the emulation trigger was set after construction, so `OrderInitialized` kept `None` and a rebuild
+  from events lost it, which S10 depends on) and minor (`exec --help`), both fixed in `74d619f` with RED observed.
+  0.69 behaviors pinned by T5 tests: a local stop already crossed with a quote is released at once and never reported
+  `emulated`; orders released as market go `submitted` then `filled` with no `accepted`. Maintainer asked to use the
+  spare Gemini quota for more mechanical work ("investiga cuales y que esfuerzos serían los mas óptimos"): A/B of one
+  lookup question with 8 known facts (`/var/tmp/tickbrew-phase1/ab/summary.txt`): hydrogen-low 33 s 8/8 137 words,
+  hydrogen-medium 55 s 8/8, neon-medium 56 s 8/8, carbon-medium 203 s 8/8 (about 3% of the 5-hour pool), neon-low
+  229 s 8/8. Maintainer choice: "Scout y digest (Recomendado)": scout default `gemini-4-hydrogen-low`, new
+  `tools/agy/digest.sh` (trial on the fault-switch test log matched the orchestrator's count of 96).

@@ -20,6 +20,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 [features]
 # Scripted local server used by this crate's and the adapter's tests.
 test-util = ["dep:tempfile"]
+# Operator-driven data and link cuts for the demo (task T6); armed only with TICKBREW_FAULT_SWITCHES=1.
+fault-switches = []
 
 [dev-dependencies]
 tempfile = "3"

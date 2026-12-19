@@ -229,9 +229,54 @@ struct Shared {
     /// The account-list entry of the configured account, as the venue reported it after the last
     /// handshake (broker name and trader login for the account's name).
     entry: Mutex<Option<ProtoOaCtidTraderAccount>>,
+    #[cfg(feature = "fault-switches")]
+    fault: Arc<crate::fault::Faults>,
 }
 
 impl Shared {
+    fn apply(&self, spots: &mut Spots, effect: Effect) {
+        match effect {
+            Effect::None => {}
+            Effect::Subscribe { ids, .. } => {
+                #[cfg(feature = "fault-switches")]
+                self.fault.uncut(&ids);
+                spots.extend(ids);
+            }
+            Effect::Unsubscribe(ids) => {
+                for id in ids {
+                    spots.remove(&id);
+                }
+            }
+            // Already applied when the command was handled; applying it again at the answer could
+            // remove a symbol subscribed again in between.
+            Effect::Release(_) => {}
+        }
+    }
+
+    async fn fault_notification(&self) {
+        #[cfg(feature = "fault-switches")]
+        self.fault.notified().await;
+        #[cfg(not(feature = "fault-switches"))]
+        std::future::pending::<()>().await;
+    }
+
+    #[cfg(feature = "fault-switches")]
+    fn handshake_faults(&self, spots: &Spots) -> Result<(), SessionError> {
+        while let Some(event) = self.fault.pop() {
+            match event {
+                crate::fault::Event::DataToggle => {
+                    // The handshake will reconcile its subscriptions before reporting connected.
+                    let _ = self.fault.toggle_data_now(spots);
+                }
+                crate::fault::Event::LinkCut => {
+                    self.fault.link_cut_now(spots);
+                    return Err(SessionError::Connect("fault link cut".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit(&self, e: SessionEvent) {
         // The feed sees the connection change at the same point in its sequence as the broadcast does.
         match e {
@@ -385,6 +430,11 @@ fn dispatch(shared: &Shared, m: ProtoMessage) {
     let event = if t == P::ProtoOaSpotEvent as u32 {
         // Spots take their own lossless path and publish no event.
         if let Ok(spot) = ProtoOaSpotEvent::decode(body) {
+            // A data cut drops the spots of its symbols, whenever the venue still sends them.
+            #[cfg(feature = "fault-switches")]
+            if shared.fault.is_cut(spot.symbol_id) {
+                return;
+            }
             shared.feed(&SpotFeed::Spot(spot));
         }
         return;
@@ -480,7 +530,7 @@ async fn establish(
     cfg: &SessionConfig,
     creds: &Credentials,
     shared: &Shared,
-    spots: &Spots,
+    spots: &mut Spots,
 ) -> Result<Socket, SessionError> {
     // A second install fails harmlessly: some provider is already in place.
     #[allow(deprecated)]
@@ -553,9 +603,24 @@ async fn establish(
     )
     .await?;
 
+    // A toggle can arrive while the reconnect is authenticating. Use the current cut at the first subscription.
+    #[cfg(feature = "fault-switches")]
+    {
+        *spots = shared.fault.filter(spots);
+    }
+    subscribe_all_handshake(&mut ws, shared, cfg, spots).await?;
+    Ok(ws)
+}
+
+async fn subscribe_all_handshake(
+    ws: &mut Socket,
+    shared: &Shared,
+    cfg: &SessionConfig,
+    spots: &Spots,
+) -> Result<(), SessionError> {
     if !spots.is_empty() {
         let ids: Vec<i64> = spots.iter().copied().collect();
-        match subscribe_handshake(&mut ws, shared, cfg, &ids).await {
+        match subscribe_handshake(ws, shared, cfg, &ids).await {
             Ok(()) => {}
             // An error that names no symbol says nothing about which of them are subscribed:
             // resolve the batch symbol by symbol, where already subscribed is the wanted state.
@@ -563,7 +628,7 @@ async fn establish(
                 if is_already_subscribed(&code) && ids.len() > 1 =>
             {
                 for id in ids {
-                    match subscribe_handshake(&mut ws, shared, cfg, &[id]).await {
+                    match subscribe_handshake(ws, shared, cfg, &[id]).await {
                         Ok(()) => {}
                         Err(SessionError::Remote { code, .. }) if is_already_subscribed(&code) => {}
                         Err(e) => return Err(e),
@@ -573,7 +638,7 @@ async fn establish(
             Err(e) => return Err(e),
         }
     }
-    Ok(ws)
+    Ok(())
 }
 
 /// Subscribes `ids` during the handshake; an `ALREADY_SUBSCRIBED` answer for a single symbol is the
@@ -666,21 +731,6 @@ fn fail_pending(pending: &mut HashMap<String, Pending>) {
     }
 }
 
-fn apply(spots: &mut Spots, effect: Effect) {
-    match effect {
-        Effect::None => {}
-        Effect::Subscribe { ids, .. } => spots.extend(ids),
-        Effect::Unsubscribe(ids) => {
-            for id in ids {
-                spots.remove(&id);
-            }
-        }
-        // Already applied when the command was handled; applying it again at the answer could
-        // remove a symbol subscribed again in between.
-        Effect::Release(_) => {}
-    }
-}
-
 /// Serves one connection until it is lost or every handle is dropped.
 async fn serve(
     ws: &mut Socket,
@@ -727,9 +777,38 @@ async fn serve(
                     return End::Lost;
                 }
             }
+            () = shared.fault_notification() => {
+                #[cfg(feature = "fault-switches")]
+                while let Some(event) = shared.fault.pop() {
+                    match event {
+                        crate::fault::Event::DataToggle => {
+                            if let Some(wire) = shared.fault.toggle_data_now(spots) {
+                                let m = shared.fault.request(wire);
+                                if send(ws, &m).await.is_err() {
+                                    return End::Lost;
+                                }
+                            }
+                        }
+                        crate::fault::Event::LinkCut => {
+                            shared.fault.link_cut_now(spots);
+                            return End::Lost;
+                        }
+                    }
+                }
+            }
             frame = ws.next() => match frame {
                 Some(Ok(Ws::Binary(b))) => {
                     let Ok(m) = decode_ws(&b) else { return End::Lost };
+                    #[cfg(feature = "fault-switches")]
+                    if shared.fault.is_armed()
+                        && m.client_msg_id.as_deref().is_some_and(|id| id.starts_with("tb-fault-"))
+                        && (m.payload_type == P::ProtoOaSubscribeSpotsRes as u32
+                            || m.payload_type == P::ProtoOaUnsubscribeSpotsRes as u32)
+                    {
+                        // Consume the switch's answer without changing the caller's subscription record.
+                        // Venue errors and spots still go through the normal dispatch path.
+                        continue;
+                    }
                     let waiting = m.client_msg_id.as_ref().and_then(|id| pending.remove(id));
                     match waiting {
                         Some(p) => {
@@ -746,7 +825,7 @@ async fn serve(
                             let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
                                 && matches!(&p.effect, Effect::Subscribe { single: true, .. });
                             if result.is_ok() || already {
-                                apply(spots, p.effect);
+                                shared.apply(spots, p.effect);
                             }
                             let _ = p.reply.send(result);
                         }
@@ -812,14 +891,19 @@ async fn establish_draining(
     spots: &mut Spots,
     rx: &mut mpsc::Receiver<Cmd>,
 ) -> Draining {
-    let snapshot = spots.clone();
-    let mut released: Vec<i64> = Vec::new();
+    let mut snapshot = spots.clone();
     let mut ws = {
-        let fut = establish(cfg, creds, shared, &snapshot);
+        let fut = establish(cfg, creds, shared, &mut snapshot);
         tokio::pin!(fut);
         loop {
             tokio::select! {
                 r = &mut fut => break r,
+                () = shared.fault_notification() => {
+                    #[cfg(feature = "fault-switches")]
+                    if let Err(e) = shared.handshake_faults(spots) {
+                        return Draining::Ready(Err(e));
+                    }
+                }
                 cmd = rx.recv() => match cmd {
                     Some(c) => {
                         let answer = match c.effect {
@@ -827,7 +911,6 @@ async fn establish_draining(
                                 for id in &ids {
                                     spots.remove(id);
                                 }
-                                released.extend(ids);
                                 Ok(ProtoMessage::default())
                             }
                             _ => Err(SessionError::Disconnected),
@@ -846,7 +929,6 @@ async fn establish_draining(
                 for id in &ids {
                     spots.remove(id);
                 }
-                released.extend(ids);
                 Ok(ProtoMessage::default())
             }
             _ => Err(SessionError::Disconnected),
@@ -854,21 +936,61 @@ async fn establish_draining(
         let _ = c.reply.send(answer);
     }
     if let Ok(socket) = ws.as_mut() {
-        // The handshake subscribed the whole snapshot: take back what was released meanwhile.
-        let subscribed: Vec<i64> = released
-            .iter()
-            .copied()
-            .filter(|id| snapshot.contains(id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        if !subscribed.is_empty()
-            && let Err(e) = unsubscribe_handshake(socket, shared, cfg, limiter, subscribed).await
+        #[cfg(not(feature = "fault-switches"))]
         {
+            let removed: Vec<i64> = snapshot.difference(spots).copied().collect();
+            if !removed.is_empty()
+                && let Err(e) = unsubscribe_handshake(socket, shared, cfg, limiter, removed).await
+            {
+                return Draining::Ready(Err(e));
+            }
+        }
+        #[cfg(feature = "fault-switches")]
+        if let Err(e) = reconcile_fault_spots(socket, shared, cfg, limiter, spots, snapshot).await {
             return Draining::Ready(Err(e));
         }
     }
     Draining::Ready(ws)
+}
+
+/// Reconcile releases and toggles that raced the handshake, while still allowing an immediate link cut.
+#[cfg(feature = "fault-switches")]
+async fn reconcile_fault_spots(
+    socket: &mut Socket,
+    shared: &Shared,
+    cfg: &SessionConfig,
+    limiter: &Mutex<RateLimiter>,
+    spots: &Spots,
+    mut subscribed: Spots,
+) -> Result<(), SessionError> {
+    loop {
+        shared.handshake_faults(spots)?;
+        let desired = shared.fault.filter(spots);
+        if subscribed == desired {
+            return Ok(());
+        }
+        let removed: Vec<i64> = subscribed.difference(&desired).copied().collect();
+        let added = desired.difference(&subscribed).copied().collect();
+        {
+            let change = async {
+                if !removed.is_empty() {
+                    unsubscribe_handshake(socket, shared, cfg, limiter, removed).await?;
+                }
+                subscribe_all_handshake(socket, shared, cfg, &added).await
+            };
+            tokio::pin!(change);
+            loop {
+                tokio::select! {
+                    result = &mut change => {
+                        result?;
+                        break;
+                    }
+                    () = shared.fault_notification() => shared.handshake_faults(spots)?,
+                }
+            }
+        }
+        subscribed = desired;
+    }
 }
 
 async fn run(
@@ -897,17 +1019,36 @@ async fn run(
             close(&shared, &mut rx, &mut pending, None);
             return;
         }
+        // The old socket must be gone before the reconnect delay starts, including a synthetic link loss.
+        drop(ws);
         shared.state.send_replace(ConnState::Disconnected);
         fail_pending(&mut pending);
         shared.emit(SessionEvent::Disconnected);
 
         let mut backoff = cfg.backoff_initial;
+        // A link cut makes the first attempt wait its own delay instead of the backoff.
         ws = loop {
-            let wake = Instant::now() + backoff;
+            #[cfg(feature = "fault-switches")]
+            let wait = shared.fault.take_link_delay().unwrap_or(backoff);
+            #[cfg(not(feature = "fault-switches"))]
+            let wait = backoff;
+            let wake = Instant::now() + wait;
             // Requests that arrive while the socket is down are refused, not queued.
             loop {
                 tokio::select! {
                     () = sleep_until(wake) => break,
+                    () = shared.fault_notification() => {
+                        // No socket to write to: a data toggle only changes what the next handshake subscribes.
+                        #[cfg(feature = "fault-switches")]
+                        while let Some(event) = shared.fault.pop() {
+                            match event {
+                                crate::fault::Event::DataToggle => {
+                                    let _ = shared.fault.toggle_data_now(&spots);
+                                }
+                                crate::fault::Event::LinkCut => shared.fault.link_cut_ignored(),
+                            }
+                        }
+                    }
                     cmd = rx.recv() => match cmd {
                         Some(c) => {
                             // The venue holds none of the recorded spots now, only this record
@@ -954,9 +1095,54 @@ impl Session {
     /// Validates the configuration and credentials, connects and runs the startup sequence
     /// once; a failure is returned to the caller. After that the background task owns
     /// reconnection.
-    pub async fn connect(
+    pub async fn connect(cfg: SessionConfig, creds: Credentials) -> Result<Session, SessionError> {
+        #[cfg(feature = "fault-switches")]
+        {
+            Self::connect_configured(cfg, creds, crate::fault::FaultConfig::from_env()).await
+        }
+        #[cfg(not(feature = "fault-switches"))]
+        Self::connect_inner(cfg, creds).await
+    }
+
+    /// [`Session::connect`] with explicit fault-switch settings instead of the process environment (tests).
+    #[cfg(all(feature = "fault-switches", feature = "test-util"))]
+    pub async fn connect_with_faults(
+        cfg: SessionConfig,
+        creds: Credentials,
+        faults: crate::fault::FaultConfig,
+    ) -> Result<Session, SessionError> {
+        Self::connect_configured(cfg, creds, faults).await
+    }
+
+    #[cfg(feature = "fault-switches")]
+    async fn connect_configured(
+        cfg: SessionConfig,
+        creds: Credentials,
+        faults: crate::fault::FaultConfig,
+    ) -> Result<Session, SessionError> {
+        let signals = faults.armed && faults.signals;
+        let fault = Arc::new(crate::fault::Faults::new(
+            faults,
+            cfg.ctid_trader_account_id,
+        ));
+        let session = Self::connect_inner(cfg, creds, fault).await?;
+        if signals {
+            let l = crate::fault::listen(session.shared.fault.clone())?;
+            tokio::spawn(l.run(session.shared.state.subscribe()));
+        }
+        Ok(session)
+    }
+
+    /// The fault switches of this session; triggers do nothing unless armed.
+    #[cfg(all(feature = "fault-switches", feature = "test-util"))]
+    pub fn fault_switches(&self) -> Arc<crate::fault::Faults> {
+        self.shared.fault.clone()
+    }
+
+    async fn connect_inner(
         mut cfg: SessionConfig,
         creds: Credentials,
+        #[cfg(feature = "fault-switches")] fault: Arc<crate::fault::Faults>,
     ) -> Result<Session, SessionError> {
         validate_url(&cfg.url).map_err(SessionError::BadUrl)?;
         if creds.environment != "demo" {
@@ -979,8 +1165,10 @@ impl Session {
             events,
             feeds: Mutex::new(Vec::new()),
             entry: Mutex::new(None),
+            #[cfg(feature = "fault-switches")]
+            fault,
         });
-        let ws = establish(&cfg, &creds, &shared, &Spots::new()).await?;
+        let ws = establish(&cfg, &creds, &shared, &mut Spots::new()).await?;
         shared.state.send_replace(ConnState::Connected);
         shared.emit(SessionEvent::Connected);
         let (cmd, rx) = mpsc::channel(256);
@@ -1269,5 +1457,121 @@ impl Session {
         };
         self.call(P::ProtoOaDealListReq, &req, P::ProtoOaDealListRes)
             .await
+    }
+}
+
+#[cfg(all(test, feature = "fault-switches"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resubscribing_during_a_cut_restores_spots_without_resending() {
+        let (cfg, _) = crate::fault::FaultConfig::parse(Some("1"), None);
+        let (feed_tx, mut feed) = mpsc::unbounded_channel();
+        let shared = Shared {
+            state: watch::channel(ConnState::Connected).0,
+            events: broadcast::channel(1).0,
+            feeds: Mutex::new(vec![feed_tx]),
+            entry: Mutex::new(None),
+            fault: Arc::new(crate::fault::Faults::new(cfg, 1)),
+        };
+        let mut spots = Spots::from([1, 2]);
+        assert!(matches!(
+            shared.fault.toggle_data_now(&spots),
+            Some(crate::fault::Wire::Unsubscribe(ids)) if ids == [1, 2]
+        ));
+        shared.apply(
+            &mut spots,
+            Effect::Subscribe {
+                ids: vec![1],
+                single: true,
+            },
+        );
+        for symbol_id in [1, 2] {
+            dispatch(
+                &shared,
+                wrap(
+                    P::ProtoOaSpotEvent as u32,
+                    &ProtoOaSpotEvent {
+                        ctid_trader_account_id: 1,
+                        symbol_id,
+                        bid: Some(110_001),
+                        ask: Some(110_021),
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            );
+        }
+        let mut delivered = Vec::new();
+        while let Ok(SpotFeed::Spot(spot)) = feed.try_recv() {
+            delivered.push(spot.symbol_id);
+        }
+        let reconnect = shared.fault.filter(&spots);
+        let wire = shared.fault.toggle_data_now(&spots).unwrap();
+        let msg = shared.fault.request(wire);
+        let restored: ProtoOaSubscribeSpotsReq = decode(&msg, P::ProtoOaSubscribeSpotsReq).unwrap();
+        assert_eq!(
+            (delivered, reconnect, restored.symbol_id),
+            (vec![1], Spots::from([1]), vec![2])
+        );
+        assert_eq!(shared.fault.filter(&spots), spots);
+    }
+
+    #[tokio::test]
+    async fn failed_connect_preserves_default_signal_dispositions() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        use tokio::signal::unix::SignalKind;
+
+        const CHILD: &str = "TICKBREW_TEST_REFUSED_CONNECT_SIGNAL";
+        if let Ok(signal) = std::env::var(CHILD) {
+            let creds = toml::from_str(
+                r#"
+environment = "demo"
+client_id = "test"
+client_secret = "test"
+access_token = "test"
+refresh_token = "test"
+"#,
+            )
+            .unwrap();
+            let result = Session::connect(SessionConfig::new("invalid", 1), creds).await;
+            assert!(matches!(result, Err(SessionError::BadUrl(_))));
+            assert!(
+                Command::new("kill")
+                    .arg(signal)
+                    .arg(std::process::id().to_string())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+
+        for (signal, kind) in [
+            ("-USR1", SignalKind::user_defined1()),
+            ("-USR2", SignalKind::user_defined2()),
+        ] {
+            let output = Command::new("sh")
+                .args(["-c", "trap - USR1 USR2; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::failed_connect_preserves_default_signal_dispositions",
+                    "--nocapture",
+                ])
+                .env(CHILD, signal)
+                .env(crate::fault::ENV_ARM, "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.signal(),
+                Some(kind.as_raw_value()),
+                "{signal}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
