@@ -139,9 +139,9 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18); correction batch on Codex (L17); contract in `838fdfc`, release wording corrected (L15); Risk: none (fields and states only added) | done (RED observed by the writer for proto and engine, by Codex for the trigger fix; orchestrator suites green; Neon: NO BLOCKERS, 1 major + 1 minor fixed in `74d619f`, recheck FIXED) | `3fdd0e8`, `74d619f` |
 | T6 | S8 (fault switches) | writer `tickbrew-writer`, stopped at the quota threshold (L16), finished on Codex (L17); Risk: none for default builds (switch code compiled out by an off-by-default feature) | done (RED observed by Codex; orchestrator ran the socket tests outside the Codex sandbox: 96 passed with the feature; Neon: NO BLOCKERS, 1 major + 2 minors fixed by Codex in `2ca1f83` (RED observed by Codex; 99 passed outside the sandbox), recheck 3/3 FIXED) | `85b6318`, `2ca1f83` |
 | T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | demo runs S7-S10 done (L18); contract § Order custody and inventory updated; independent verifier S1-S12 PASS (L19); maintainer session on NAS100 pending | `db9336b`, verifier record (L19) |
-| T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | pending | |
-| T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | pending | |
-| T8c | S13 | writer after T8b; `tickbrew-gateway` positions exec and `closes_position`; Risk: none (operation added) | pending | |
+| T8a | S2, S13 | writer agy `write.sh` (parallel with T8b, which runs on `tickbrew-writer`; CLAUDE.md rule 9); `tickbrew-ctrader` allow-list plus `tickbrew-ctrader-adapter` close path; Risk: item 2 (session allow-list) → Neon review, verifier recheck | done; Neon blockers fixed (recheck 5/5 FIXED, L22); verifier recheck S2/S13 pending | 2131bf7, 5e90582 |
+| T8b | S13 | writer `tickbrew-writer`; `tickbrew-proto` plus `tickbrew-engine` `close_position` with the ownership check; Risk: item 2 (a guard on who may close) | done; Neon blockers fixed in 855f4ae (recheck 7/7 FIXED, L22); verifier recheck S13 pending | ccbf1d6, 855f4ae |
+| T8c | S13 | writer after T8b; `tickbrew-gateway` positions exec and `closes_position`; Risk: none (operation added) | done; review majors fixed in 855f4ae | 8d2ba5c, 4b0c316, 855f4ae |
 | T9 | S7-S10, S13 | orchestrator: automated demo run on BTCUSD with cleanup and state comparison; maintainer watches from the cTrader app | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
@@ -361,3 +361,33 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   para realizar pruebas.." Cause: L3's minimal order path left closing positions out (S1 phase 2 list) while the
   demo runs generated fills; corrected by S13. Session stopped and its scratch removed. Read-only probe: BTCUSD 85
   spots in 6 s, ETHUSD 14. Contract for S13 written in `docs/protocol-v1.md` and `docs/gateway-api-v1.md`.
+- **L22 (2026-12-18, orchestrator).** T8 written: T8a (agy) 2131bf7, T8b (`tickbrew-writer`) ccbf1d6, T8c (Codex)
+  8d2ba5c. Neon review of T8a found 2 blockers, 1 major, 2 minors in the `p:<positionId>` fallback (matched events
+  with a clientOrderId, stayed active after binding, matched SL/TP and stop-out closing orders; leading-zero ids;
+  tests). Fixed by agy in 5e90582 (RED: 5 new tests fail on 2131bf7; GREEN: execution_client 40/0, session 39/0);
+  Neon recheck: 5/5 FIXED, NO BLOCKERS (`/var/tmp/tickbrew-phase1/review-t8a-recheck.md`). Neon review of T8b/T8c
+  found 3 blockers (close command_id reused for another position answered duplicate; submit and close ids confused;
+  a blank position_id panicked the engine) and 2 majors (Gateway idempotency after close; CLI exit 0 on a refused
+  close). Fixed by Codex in 855f4ae; outside the sandbox: proto 47/0, engine lib 39/0, protocol 82/0, gateway 65/0
+  and 2/0, e2e 47/0, cli 47/0, fmt and clippy clean. Neon recheck: 7/7 FIXED, NO BLOCKERS
+  (`/var/tmp/tickbrew-phase1/review-t8bc-recheck.md`). Next: verifier recheck of S2 and S13 with evidence, then T9 on
+  BTCUSD (`/var/tmp/tickbrew-phase1/t9/run.py`), announced to the maintainer first.
+- **L23 (2026-12-18, maintainer, verbatim).** "Queda mas de 10% de cuota, trata de cerrar limpiamente engram, si
+  consideras que puedes hacer las pruebas todavía con mercado abierto hazlo, puedes hacerte valer de codex o gemini
+  como los auxiliares para tareas mecánicas.  La prueba de CLI la puedes realizar tú también, yo como usuario rara
+  vez usaré el CLI, solo documenta lo que hace, como lo hace y si lo hace bien.  Hacemos esto aquí o en chat
+  nuevo..?" Consequence: the feature-close CLI test is run by the orchestrator, which documents what each command
+  does, how, and whether it works; the maintainer does not run it. Forex and index CFDs close at 22:00 UTC Friday;
+  T9 uses BTCUSD, which trades through the weekend.
+- **L24 (2026-12-18, maintainer and orchestrator).** Maintainer, verbatim: "Otra cosa que debes notar, Gemini acaba de
+  sacar su nuevo modelo Helium para tareas mecánicas me parece,  considera ese 12% que nos queda de cuota para
+  evaluarlo y ver si conviene modificar los parámetros de nuestro arnés actuales.." Measured
+  (`/var/tmp/tickbrew-phase1/ab/run2.sh`, `summary2.txt`): on the L17 lookup question (8 known facts)
+  `gemini-helium-low` 16 s 8/8 209 words, `gemini-helium-medium` 22 s 8/8 235 words, control `gemini-4-hydrogen-low`
+  16 s 8/8 126 words. On a review of the pre-fix T8b/T8c range (2131bf7..8d2ba5c, worktree removed afterwards),
+  `gemini-helium-high` took 110 s and about 2% of the 5-hour pool; it found 4 of Neon's 7 findings: the reused close
+  command_id, submit/close id confusion, Gateway idempotency and the CLI exit code. It graded the two blockers as
+  majors and missed the blank position_id engine panic (blocker) and the misplaced doc comment. Decision: no harness
+  change. Scout and digest stay on Hydrogen low (same accuracy and speed, shorter answers that cost fewer Claude
+  tokens to read); review stays on Neon high. Not measured yet: Helium as the boilerplate writer (now Hydrogen
+  medium) and as the verifier (now Hydrogen high); try it on the next fully specified boilerplate unit.

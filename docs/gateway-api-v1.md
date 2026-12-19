@@ -247,7 +247,7 @@ data about the other command, and is not forwarded.
 - `path` is the account's canonical name; `symbol` is the venue's symbol.
 - `quantity`, `price` and `trigger_price` are the current values: an `updated` event replaces them.
 - `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
-  `together` conversion; `converted_from` and `converted_to` link a stop order and the market order it became.
+  `together` conversion or by a position close (`closes_position` set; its `stop_in_market` is `null`); `converted_from` and `converted_to` link a stop order and the market order it became.
 - `fills` keeps every fill in order; `filled_quantity` and `avg_px` are NautilusTrader's values from the last event.
 - `custody` is `"local"` while the engine holds the order and `"venue"` otherwise; it starts as the submit's value
   and then follows the `custody` of the engine's last `order_event`. It keeps its last value when the order becomes

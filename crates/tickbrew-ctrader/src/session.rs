@@ -1,12 +1,13 @@
-//! Reusable async cTrader Open API session (S3), read-only in this slice (S2).
+//! Reusable async cTrader Open API session (S3): reads, plus the minimal demo-only order path (S2, S13).
 //!
 //! One background task owns the WebSocket. Requests are correlated by `clientMsgId`; everything
 //! that is not a response goes to a broadcast channel ([`SessionEvent`]). Startup is application
 //! auth, account list, demo guard, account auth, in that order; the same sequence (guard included)
 //! runs again on every reconnect, followed by a re-subscription of the active spots. A request
 //! whose answer never arrives resolves as [`SessionError::UnknownOutcome`] and is never resent.
-//! Requests that change trading state, and the authentication requests the session owns, are
-//! refused before anything is written.
+//! Requests that change trading state, except the order requests of the minimal order path (new, amend and cancel
+//! order, close of a position), and the authentication requests the session owns, are refused before anything is
+//! written.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};

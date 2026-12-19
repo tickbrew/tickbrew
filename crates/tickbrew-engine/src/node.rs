@@ -167,12 +167,13 @@ pub fn check_currencies(config: &EngineConfig) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandKind {
     Submit,
+    ClosePosition,
     Cancel,
     Modify,
 }
 
-/// One entry of the idempotency table: the kind of the command and the order it applies to (for a submit, the
-/// order it created).
+/// One entry of the idempotency table: the kind of the command and the order it applies to (for a submit or
+/// close, the order it created).
 #[derive(Debug, Clone)]
 pub struct CommandEntry {
     pub kind: CommandKind,
@@ -232,7 +233,7 @@ impl Registry {
     /// The `client_order_id` of the order `order_command_id` created, when `account` owns it.
     pub fn locate(&self, order_command_id: &str, account: &str) -> Option<String> {
         let entry = self.commands.get(&command_key(order_command_id))?;
-        (entry.kind == CommandKind::Submit)
+        matches!(entry.kind, CommandKind::Submit | CommandKind::ClosePosition)
             .then(|| self.orders.get(&entry.client_order_id))
             .flatten()
             .filter(|rec| rec.account == account)
@@ -2444,7 +2445,7 @@ fn refuse(
             let slot = match kind {
                 CommandKind::Cancel => &mut record.cancel,
                 CommandKind::Modify => &mut record.modify,
-                CommandKind::Submit => return,
+                CommandKind::Submit | CommandKind::ClosePosition => return,
             };
             if slot.as_deref() == Some(command_id) {
                 *slot = None;
@@ -2935,7 +2936,15 @@ fn close_position(
     meta: &Meta,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
-    let position_id = PositionId::from(spec.position_id.as_str());
+    let Ok(position_id) = PositionId::new_checked(spec.position_id.as_str()) else {
+        refuse_close(
+            spec,
+            out,
+            ErrorCode::UnknownPosition,
+            format!("invalid position id {:?}", spec.position_id),
+        );
+        return;
+    };
     let nautilus_account = AccountId::from(spec.account.nautilus_account().as_str());
     let found = {
         let cache = cache.borrow();
@@ -3716,6 +3725,54 @@ mod tests {
         assert_eq!(
             close_refusal("EXTERNAL", false, "P-1").unwrap().0,
             ErrorCode::InvalidState
+        );
+    }
+
+    #[test]
+    fn an_unparseable_position_id_is_refused_by_the_node_without_panicking() {
+        let commands = Commands::default();
+        let spec = CloseSpec {
+            command_id: "close".into(),
+            client_order_id: "O-1".into(),
+            account: account_defs(&EngineConfig::dev()).remove(0),
+            position_id: "   ".into(),
+            commands: commands.clone(),
+        };
+        {
+            let mut reserved = registry(&commands);
+            reserved.commands.insert(
+                command_key(&spec.command_id),
+                CommandEntry {
+                    kind: CommandKind::ClosePosition,
+                    client_order_id: spec.client_order_id.clone(),
+                },
+            );
+            reserved.orders.insert(
+                spec.client_order_id.clone(),
+                OrderRecord {
+                    account: spec.account.name.clone(),
+                    symbol: String::new(),
+                    order_type: OrderType::Market,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: Some(spec.position_id.clone()),
+                },
+            );
+        }
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let meta = Meta::default();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        close_position(&spec, &cache, TraderId::from("TICKBREW-001"), &meta, &out);
+        assert!(matches!(rx.try_recv().unwrap(), EngineMessage::Error {
+            command_id: Some(id), code: ErrorCode::UnknownPosition, ..
+        } if id == spec.command_id));
+        assert!(rx.try_recv().is_err());
+        assert!(meta.borrow().is_empty());
+        assert!(
+            registry(&commands).is_empty(),
+            "the reservation is released"
         );
     }
 }

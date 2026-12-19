@@ -149,7 +149,8 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
     TRANSPORT
 }
 
-/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel` or `modify` without `command_id` gets one.
+/// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel`, `modify`
+/// or `close` (on `<account>/positions/<position_id>`) without `command_id` gets one.
 pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         Some(a) if a != "-" => a.to_owned(),
@@ -172,7 +173,7 @@ pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     };
     if matches!(
         object.get("op").and_then(Value::as_str),
-        Some("submit" | "cancel" | "modify")
+        Some("submit" | "cancel" | "modify" | "close")
     ) && !object.contains_key("command_id")
     {
         object.insert("command_id".into(), uuid::Uuid::new_v4().to_string().into());
@@ -195,10 +196,10 @@ fn unknown_line(path: &str, command_id: Option<&str>) -> i32 {
 const CONVERSION_GRACE: Duration = Duration::from_secs(1);
 
 /// The path of the order `command_id` of the same account as `path`
-/// (`adapter/<adapter>/<broker>/<environment>/<number>/orders[/<order>]`: six segments).
+/// (`adapter/<adapter>/<broker>/<environment>/<number>`: five segments).
 fn order_path(path: &str, command_id: &str) -> String {
-    let segments: Vec<&str> = path.trim_start_matches('/').split('/').take(6).collect();
-    format!("{}/{command_id}", segments.join("/"))
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').take(5).collect();
+    format!("{}/orders/{command_id}", segments.join("/"))
 }
 
 /// Reads one order at `path`; `None` unless the Gateway answered `200` with an order.
@@ -278,7 +279,10 @@ async fn follow_market(
             .unwrap_or_else(|| command.clone());
     }
     let printed = out_line(&line.to_string());
-    if matches!(market["state"].as_str(), Some("denied" | "rejected")) {
+    if matches!(
+        market["state"].as_str(),
+        Some("denied" | "rejected" | "refused")
+    ) {
         return DENIED;
     }
     printed.err().unwrap_or(OK)
@@ -335,7 +339,7 @@ fn command_open(command: &Value) -> bool {
     )
 }
 
-/// Sends the request once. A submit is then followed (by reading the order list) until the order leaves
+/// Sends the request once. A submit or close is then followed until the order leaves
 /// `forwarded`/`received`, and a cancel or modify (by reading the order) until its command leaves
 /// `forwarded`/`received`/`pending`, because the Gateway only decides `unknown` after its own deadline.
 pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -> i32 {
@@ -382,20 +386,25 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         ) {
             while in_flight(&reply_json["order"]) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let poll =
-                    http::send(&config.server, token, "GET", &uri(path), None, &connected).await;
-                let order = poll.ok().filter(|r| r.status == 200).and_then(|r| {
-                    let list: Value = serde_json::from_slice(&r.body).ok()?;
-                    list["orders"]
-                        .as_array()?
-                        .iter()
-                        .find(|o| {
-                            o["command_id"]
-                                .as_str()
-                                .is_some_and(|c| c.eq_ignore_ascii_case(id))
-                        })
-                        .cloned()
-                });
+                let order = if body["op"] == "close" {
+                    read_order(config, token, &order_path(path, id), &connected).await
+                } else {
+                    let poll =
+                        http::send(&config.server, token, "GET", &uri(path), None, &connected)
+                            .await;
+                    poll.ok().filter(|r| r.status == 200).and_then(|r| {
+                        let list: Value = serde_json::from_slice(&r.body).ok()?;
+                        list["orders"]
+                            .as_array()?
+                            .iter()
+                            .find(|o| {
+                                o["command_id"]
+                                    .as_str()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(id))
+                            })
+                            .cloned()
+                    })
+                };
                 let Some(order) = order else {
                     eprintln!(
                         "tickbrew exec: the order can no longer be followed; the outcome is unknown"
@@ -532,7 +541,7 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         let printed = out_line(&reply_json.to_string());
         if matches!(
             reply_json["order"]["state"].as_str(),
-            Some("denied" | "rejected")
+            Some("denied" | "rejected" | "refused")
         ) {
             return DENIED;
         }
@@ -549,6 +558,33 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         Err(_) => {
             eprintln!("tickbrew exec: the client deadline expired before the server was reached");
             UNAVAILABLE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exec_body, order_path};
+
+    #[test]
+    fn close_exec_body_generates_a_command_id_only_when_absent() {
+        let first = exec_body(Some(r#"{"op":"close"}"#)).unwrap();
+        let second = exec_body(Some(r#"{"op":"close"}"#)).unwrap();
+        assert!(uuid::Uuid::parse_str(first["command_id"].as_str().unwrap()).is_ok());
+        assert_ne!(first["command_id"], second["command_id"]);
+        let explicit = r#"{"op":"close","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a"}"#;
+        assert_eq!(
+            exec_body(Some(explicit)).unwrap(),
+            serde_json::from_str::<serde_json::Value>(explicit).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_order_path_uses_the_orders_collection_even_for_a_close() {
+        let account = "adapter/sim/TickBrew/sim/SIM-001";
+        let expected = format!("{account}/orders/id");
+        for suffix in ["orders", "orders/other", "positions/P%2F1"] {
+            assert_eq!(order_path(&format!("{account}/{suffix}"), "id"), expected);
         }
     }
 }

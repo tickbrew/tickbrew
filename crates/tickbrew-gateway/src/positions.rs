@@ -81,6 +81,16 @@ impl PositionBook {
             .collect()
     }
 
+    /// The latest cycle of this position id in the account. Netting accounts reuse ids when reopened.
+    pub fn position_of_account(&self, account: &str, position_id: &str) -> Option<Position> {
+        self.lock()
+            .positions
+            .iter()
+            .filter(|p| p.account == account && p.position_id == position_id)
+            .max_by_key(|p| p.ts_opened)
+            .cloned()
+    }
+
     /// Subscribes and snapshots under one lock so no update is lost or duplicated between them.
     pub fn snapshot_and_subscribe(
         &self,
@@ -274,6 +284,14 @@ mod tests {
             .collect();
         assert_eq!(ts, [10, 10, 50, 50]);
         assert!(rx.try_recv().is_err());
+        // A previously unseen older cycle must not become the target of a close.
+        book.apply_engine(&event_at(PositionEventKind::Closed, "P-1", "0", 5));
+        assert_eq!(
+            book.position_of_account("SIM-001", "P-1"),
+            Some(list[1].clone())
+        );
+        assert!(book.position_of_account("SIM-002", "P-1").is_none());
+        assert!(book.position_of_account("SIM-001", "p-1").is_none());
     }
 
     #[test]

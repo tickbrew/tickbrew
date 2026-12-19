@@ -503,8 +503,9 @@ impl Mapper {
         }
     }
 
-    /// Registers a close of `position_id` before its request is sent. `false` when a close of that position is
-    /// already pending: its events could not be told apart, so nothing is registered.
+    /// Registers a close of `position_id` before its request is sent, as pending (`p:`: its closing order is not seen
+    /// yet). `false` when a close of that position is already pending or in flight (`q:`: its closing order is bound):
+    /// its events could not be told apart, so nothing is registered.
     fn track_close(
         &self,
         client_order_id: ClientOrderId,
@@ -514,7 +515,7 @@ impl Mapper {
     ) -> bool {
         let mut map = self.tracked_map();
         let key = format!("p:{position_id}");
-        if map.contains_key(&key) {
+        if map.contains_key(&key) || map.contains_key(&format!("q:{position_id}")) {
             return false;
         }
         let t = Tracked {
@@ -527,7 +528,7 @@ impl Mapper {
         true
     }
 
-    /// Forgets an order under all of its keys (client order id, venue order id, pending close position).
+    /// Forgets an order under all of its keys (client order id, venue order id, pending or in-flight close position).
     fn untrack(&self, client_order_id: &ClientOrderId) {
         self.tracked_map()
             .retain(|_, t| t.client_order_id != *client_order_id);
@@ -548,18 +549,28 @@ impl Mapper {
                 .client_order_id
                 .as_deref()
                 .and_then(|c| map.get(&format!("c:{c}")).cloned());
-            // A closing order has no client order id and, until its venue id is learned, maps by its position.
-            let closing = if o.closing_order == Some(true) {
-                o.position_id
-                    .and_then(|p| map.get(&format!("p:{p}")).cloned())
-            } else {
-                None
+            let t = match by_client.or_else(|| map.get(&format!("v:{}", o.order_id)).cloned()) {
+                Some(t) => t,
+                // The market order that closes a position carries no client order id; until its venue id is
+                // learned, it maps by its position. Nothing else does.
+                None if is_close_position_order(o) => o
+                    .position_id
+                    .and_then(|p| map.get(&format!("p:{p}")).cloned())?,
+                None => return None,
             };
-            let t = by_client
-                .or_else(|| map.get(&format!("v:{}", o.order_id)).cloned())
-                .or(closing)?;
             // The venue id is learned from the first event: later ones map by it too.
             map.insert(format!("v:{}", o.order_id), t.clone());
+            // The close is bound: its pending entry matches no more (a second closing order of the position is
+            // not this close's), but it still blocks a second close of the position until the order is terminal.
+            let pending: Vec<String> = map
+                .iter()
+                .filter(|(k, v)| k.starts_with("p:") && v.client_order_id == t.client_order_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in pending {
+                map.remove(&key);
+                map.insert(format!("q:{}", &key[2..]), t.clone());
+            }
             t
         };
         let Tracked {
@@ -954,6 +965,19 @@ impl Events {
     }
 }
 
+/// Whether `o` can be the closing order that `ProtoOAClosePositionReq` creates: a market order that closes a position,
+/// with no client order id (absent or empty), and not a server stop-out. A stop loss or take profit order, an order
+/// with a client order id of its own and a stop-out are other orders of the position and never match a pending close.
+fn is_close_position_order(o: &ProtoOaOrder) -> bool {
+    o.closing_order == Some(true)
+        && o.client_order_id.as_deref().is_none_or(str::is_empty)
+        && o.is_stop_out != Some(true)
+        && matches!(
+            ProtoOaOrderType::try_from(o.order_type),
+            Ok(ProtoOaOrderType::Market | ProtoOaOrderType::MarketRange)
+        )
+}
+
 /// Ends a request. An execution event answer is the pump's (the session published it before resolving the
 /// request); an error from cTrader is a rejection carrying its code and description verbatim; a lost answer
 /// emits nothing, because nothing was reported.
@@ -1084,14 +1108,15 @@ impl Mapper {
         Ok(())
     }
 
-    /// The cTrader position id a NautilusTrader position id names: a positive number, as the venue issues them.
+    /// The cTrader position id a NautilusTrader position id names: a positive number in its canonical form (no
+    /// leading zeros), as the venue issues them: the fills carry the same text back.
     fn ctrader_position_id(position_id: PositionId) -> Result<i64, String> {
         let raw = position_id.to_string();
         raw.chars()
             .all(|c| c.is_ascii_digit())
             .then(|| raw.parse::<i64>().ok())
             .flatten()
-            .filter(|id| *id > 0)
+            .filter(|id| *id > 0 && id.to_string() == raw)
             .ok_or_else(|| format!("position id {raw} is not a cTrader position id"))
     }
 

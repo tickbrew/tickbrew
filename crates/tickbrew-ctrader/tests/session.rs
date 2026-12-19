@@ -561,7 +561,7 @@ fn trader_req() -> ProtoOaTraderReq {
     }
 }
 
-// Item 1: the generic request API is an allow-list of read-only payload types.
+// Item 1: the generic request API is an allow-list of payload types: the read requests and the order path's.
 #[tokio::test]
 async fn only_read_only_payload_types_are_accepted_by_the_generic_request() {
     let s = spawn(Script::default()).await;
@@ -1412,7 +1412,8 @@ fn execution(kind: ProtoOaExecutionType) -> ProtoMessage {
     )
 }
 
-// S2/S3: the three order requests are allowed; their answers (execution event, order error) resolve the request,
+// S2/S3: the order requests of the minimal order path (new, amend, cancel) are allowed; their answers (execution
+// event, order error) resolve the request,
 // and an execution event answer is also published to the subscribers, once.
 #[tokio::test]
 async fn the_three_order_requests_are_allowed_and_resolve_on_their_answers() {

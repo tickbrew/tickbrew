@@ -469,7 +469,7 @@ impl Stub {
                 let value: Value = serde_json::from_str(&line).unwrap();
                 if matches!(
                     value["type"].as_str(),
-                    Some("submit_order" | "cancel_order" | "modify_order")
+                    Some("submit_order" | "cancel_order" | "modify_order" | "close_position")
                 ) {
                     let _ = ctx.send(value);
                 }
@@ -2797,6 +2797,207 @@ fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) ->
         ts_event: 1_765_000_001_000_000_000,
         ts_init: 1_765_000_001_000_000_000,
     }
+}
+
+#[test]
+fn close_position_through_the_gateway_with_a_real_engine() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    let mut watch = server.ws(POSITIONS, alice);
+    watch.next_of_type("snapshot", Duration::from_secs(10));
+    market(&server, alice, "SIM-001", "SYN", "buy", "4", ID_A);
+    let position = next_position_update(&mut watch, |p| p["state"] == "open");
+    let position_id = position["position_id"].as_str().unwrap();
+    let opening = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "filled");
+    assert_eq!(opening.get("closes_position"), Some(&Value::Null));
+
+    let path = format!("{POSITIONS}/{position_id}");
+    let (status, body) = server.post(&path, alice, &json!({"op":"close","command_id":ID_B}));
+    assert_eq!(status, 202, "{body}");
+    let order = &body["order"];
+    assert_eq!(order["command_id"], ID_B);
+    assert_eq!(order["state"], "forwarded");
+    assert_eq!(order["order_type"], "market");
+    assert_eq!(order["symbol"], "SYN");
+    assert_eq!(order["side"], "sell");
+    assert_eq!(order["quantity"], "4");
+    assert_eq!(order["closes_position"], position_id);
+    assert_eq!(order["reduce_only"], true);
+
+    let filled = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "filled");
+    assert_eq!(filled["closes_position"], position_id);
+    assert_eq!(filled["filled_quantity"], "4");
+    assert_eq!(
+        server.get(&order_url(ID_B), Some(alice)),
+        (200, json!({"order":filled}))
+    );
+    let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
+    assert_eq!(closed["position_id"], position_id);
+    assert_eq!(closed["quantity"], "0");
+    assert_eq!(closed["ts_opened"], position["ts_opened"]);
+
+    assert_eq!(
+        server.post(
+            &path,
+            alice,
+            &json!({"op":"close","command_id":ID_B.to_uppercase()})
+        ),
+        (200, json!({"order":filled}))
+    );
+    let (status, conflict) = server.post(&path, alice, &json!({"op":"close","command_id":ID_A}));
+    assert_eq!(
+        (status, conflict["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("command_id")
+    );
+
+    let (status, body) = server.post(&path, alice, &json!({"op":"close","command_id":ID_C}));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(server.get(&order_url(ID_C), Some(alice)).0, 404);
+    // A subsequent netting cycle reuses the position id and can be closed independently.
+    market(&server, alice, "SIM-001", "SYN", "sell", "3", ID_C);
+    let reopened = next_position_update(&mut watch, |p| p["state"] == "open");
+    assert_eq!(reopened["position_id"], position_id);
+    let (status, body) = server.post(&path, alice, &json!({"op":"close","command_id":ID_D}));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["side"], "buy");
+    assert_eq!(body["order"]["quantity"], "3");
+    server.wait_order(alice, "SIM-001", ID_D, |o| o["state"] == "filled");
+    let closed = next_position_update(&mut watch, |p| p["state"] == "closed");
+    assert_eq!(closed["ts_opened"], reopened["ts_opened"]);
+    // Neither the duplicate nor a refused reuse was forwarded to the engine.
+    assert_eq!(lines_in(&server.command_log()), 4);
+}
+
+#[test]
+fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let path = format!("{POSITIONS}/P%2F1");
+    let close = |id: &str| json!({"op":"close","command_id":id});
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("not_found"))
+    );
+    stub.send(&stub_position(PositionEventKind::Opened, "P/1", "4"));
+    wait_positions(&server, POSITIONS, alice, |l| l.len() == 1);
+    assert_eq!(
+        server
+            .post(
+                "/v1/ns/adapter/sim/TickBrew/sim/SIM-001",
+                alice,
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    let (status, body) = server.post(&path, bob, &close(ID_A));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (403, Some("forbidden"))
+    );
+    let (status, body) = server.post(&path.replace("SIM-001", "SIM-002"), bob, &close(ID_A));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("not_found"))
+    );
+    assert!(stub.commands.try_recv().is_err());
+
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"v":1,"type":"close_position","account":"SIM-001","position_id":"P/1","command_id":ID_A})
+    );
+    let mut watch = server.ws(&order_url(ID_A), alice);
+    assert_eq!(
+        watch.next_of_type("snapshot", Duration::from_secs(5))["order"],
+        body["order"]
+    );
+    let assert_conflict = || {
+        let (status, body) = server.post(&path, alice, &close(ID_B));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (409, Some("conflict"))
+        );
+        assert_eq!(server.get(&order_url(ID_B), Some(alice)).0, 404);
+    };
+    assert_conflict();
+    assert_eq!(
+        server.post(&path, alice, &close(&ID_A.to_uppercase())).0,
+        200
+    );
+    let (status, body) = server.submit(alice, "SIM-001", ID_A, "99.75");
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    stub.send(&EngineMessage::CommandReceived {
+        command_id: ID_A.into(),
+        client_order_id: "O-1".into(),
+        duplicate: false,
+    });
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "received");
+    assert_eq!(
+        watch.next_of_type("order_update", Duration::from_secs(5))["order"]["state"],
+        "received"
+    );
+    assert_conflict();
+    for (kind, status, state) in [
+        (
+            OrderEventKind::Submitted,
+            OrderStatus::Submitted,
+            "submitted",
+        ),
+        (OrderEventKind::Accepted, OrderStatus::Accepted, "accepted"),
+    ] {
+        stub.send(&stub_event(kind, status, ID_A, None));
+        server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == state);
+        assert_eq!(
+            watch.next_of_type("order_update", Duration::from_secs(5))["order"]["state"],
+            state
+        );
+        assert_conflict();
+    }
+    assert!(stub.commands.try_recv().is_err());
+    stub.send(&stub_event(
+        OrderEventKind::Rejected,
+        OrderStatus::Rejected,
+        ID_A,
+        None,
+    ));
+    server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "rejected");
+
+    let started = Instant::now();
+    assert_eq!(server.post(&path, alice, &close(ID_B)).0, 202);
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap()["command_id"],
+        ID_B
+    );
+    let order = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "unknown");
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(order["unknown_reason"], "deadline_expired");
+    assert_eq!(order["closes_position"], "P/1");
+    stub.send(&EngineMessage::Error {
+        command_id: Some(ID_B.into()),
+        code: tickbrew_proto::ErrorCode::NotOwned,
+        message: "external position".into(),
+    });
+    let order = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "refused");
+    assert_eq!(order["reason"], "not_owned: external position");
+    assert_eq!(order["late"], true);
+    assert!(stub.commands.try_recv().is_err());
 }
 
 #[test]

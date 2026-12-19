@@ -532,6 +532,18 @@ fn handle_submit(
             message,
         });
     };
+    let key = node::command_key(&command_id);
+    if repeat_before_target(
+        shared,
+        &key,
+        CommandKind::Submit,
+        &command_id,
+        &account,
+        &command_id,
+        send,
+    ) {
+        return true;
+    }
     let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
         error(
             ErrorCode::UnknownAccount,
@@ -590,27 +602,18 @@ fn handle_submit(
         return true;
     };
 
-    let key = node::command_key(&command_id);
     let client_order_id = {
         let mut registry = shared.registry();
-        if let Some(existing) = registry.commands.get(&key) {
-            // The same `command_id` for the same submit is a duplicate; for anything else it is a mistake.
-            let same_account = registry
-                .orders
-                .get(&existing.client_order_id)
-                .is_some_and(|o| o.account == account_def.name);
-            if existing.kind == CommandKind::Submit && same_account {
-                send(&EngineMessage::CommandReceived {
-                    command_id: command_id.clone(),
-                    client_order_id: existing.client_order_id.clone(),
-                    duplicate: true,
-                });
-            } else {
-                error(
-                    ErrorCode::InvalidValue,
-                    "command_id is already used by another command".into(),
-                );
-            }
+        // Recheck atomically with reservation: a command could have claimed the id during validation.
+        let target = registry.locate(&command_id, &account).unwrap_or_default();
+        if answer_repeat(
+            &registry,
+            &key,
+            CommandKind::Submit,
+            &target,
+            &command_id,
+            send,
+        ) {
             return true;
         }
         let client_order_id = registry.next_client_order_id();
@@ -729,7 +732,7 @@ fn repeat_before_target(
     answer_repeat(&registry, key, kind, &target, command_id, send)
 }
 
-/// Answers an idempotent repeat of a cancel or modify, or refuses a `command_id` used for something else.
+/// Answers an idempotent repeat of an order command, or refuses a `command_id` used for something else.
 /// Returns `true` when `key` was already used (and answered).
 fn answer_repeat(
     registry: &node::Registry,
@@ -956,22 +959,18 @@ fn handle_close_position(
             message,
         });
     };
-    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
-        return true;
-    };
     let key = node::command_key(&command_id);
-    let client_order_id = {
+    let (client_order_id, account_def) = {
         let mut registry = shared.registry();
         if let Some(existing) = registry.commands.get(&key) {
             let closes_here = registry
                 .orders
                 .get(&existing.client_order_id)
-                .is_some_and(|o| o.account == account_def.name && o.closes_position.is_some());
-            if existing.kind == CommandKind::Submit && closes_here {
+                .is_some_and(|o| {
+                    o.account == account
+                        && o.closes_position.as_deref() == Some(position_id.as_str())
+                });
+            if existing.kind == CommandKind::ClosePosition && closes_here {
                 send(&EngineMessage::CommandReceived {
                     command_id: command_id.clone(),
                     client_order_id: existing.client_order_id.clone(),
@@ -985,6 +984,13 @@ fn handle_close_position(
             }
             return true;
         }
+        let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+            error(
+                ErrorCode::UnknownAccount,
+                format!("account {account} is not configured"),
+            );
+            return true;
+        };
         if registry.orders.values().any(|o| {
             !o.closed
                 && o.account == account_def.name
@@ -1000,7 +1006,7 @@ fn handle_close_position(
         registry.commands.insert(
             key.clone(),
             CommandEntry {
-                kind: CommandKind::Submit,
+                kind: CommandKind::ClosePosition,
                 client_order_id: client_order_id.clone(),
             },
         );
@@ -1018,7 +1024,7 @@ fn handle_close_position(
                 closes_position: Some(position_id.clone()),
             },
         );
-        client_order_id
+        (client_order_id, account_def)
     };
     let spec = CloseSpec {
         command_id: command_id.clone(),
@@ -1276,6 +1282,57 @@ mod tests {
             &send
         ));
         replies.into_inner()
+    }
+
+    #[test]
+    fn close_idempotency_checks_the_position_and_preserves_cancel_lookup() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let close = |id: &str, position: &str| GatewayMessage::ClosePosition {
+            command_id: id.into(),
+            account: "SIM-001".into(),
+            position_id: position.into(),
+        };
+        assert!(answers(&shared, &close(ID1, "P-1")).is_empty());
+        let NodeCommand::ClosePosition(spec) = node_rx.try_recv().unwrap() else {
+            panic!("expected close dispatch");
+        };
+        assert!(matches!(answers(&shared, &close(ID1, "P-1")).as_slice(),
+            [EngineMessage::CommandReceived { duplicate: true, client_order_id, .. }] if client_order_id == &spec.client_order_id));
+        let replies = answers(&shared, &close(ID1, "P-2"));
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidValue]);
+        assert!(node_rx.try_recv().is_err(), "reuses never dispatch");
+        let cancel = GatewayMessage::CancelOrder {
+            command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b07".into(),
+            account: "SIM-001".into(),
+            order_command_id: ID1.into(),
+        };
+        assert!(answers(&shared, &cancel).is_empty());
+        assert!(
+            matches!(node_rx.try_recv().unwrap(), NodeCommand::Cancel(cancel) if cancel.client_order_id == spec.client_order_id)
+        );
+    }
+
+    #[test]
+    fn close_and_submit_cannot_reuse_each_others_command_ids() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let close = |id: &str| GatewayMessage::ClosePosition {
+            command_id: id.into(),
+            account: "SIM-001".into(),
+            position_id: "P-1".into(),
+        };
+        assert_eq!(
+            code_of(&answers(&shared, &close(ORDER))),
+            [ErrorCode::InvalidValue]
+        );
+        assert!(node_rx.try_recv().is_err());
+        assert!(answers(&shared, &close(ID1)).is_empty());
+        assert!(matches!(
+            node_rx.try_recv().unwrap(),
+            NodeCommand::ClosePosition(_)
+        ));
+        let replies = answers(&shared, &decode_gateway(&line(ID1)).unwrap());
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidValue]);
+        assert!(node_rx.try_recv().is_err());
     }
 
     fn cancel(command_id: &str) -> tickbrew_proto::GatewayMessage {
