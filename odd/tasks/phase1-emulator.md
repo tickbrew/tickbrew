@@ -420,3 +420,19 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   Hypothesis, not measured: the adapter matches a pending close by `order.positionId` of the execution event
   (`execution.rs` `tracked_events`, `is_close_position_order`), the scripted tests set it, and the real event may
   carry it only in `position.positionId` (what the T3 probe recorded) or differ in another matched field. Next: T10.
+- **L26 (2026-12-19, orchestrator).** T10a `4ffdd28` (agy `write.sh`; the boilerplate writer on
+  `gemini-helium-medium` stopped after 9 s because `boilerplate.sh` allows no commands and the prompt asked for
+  RED/GREEN, so Helium as boilerplate writer is still not measured): the probe's execution answers carry the order
+  fields the close matcher reads (probe tests 1 + 8 + 22 + 11 passed). Measured on demo 49906084 with
+  `ctrader-probe --account 49906084 --symbol BTCUSD --trade --stops-beyond-market` (`/var/tmp/tickbrew-phase1/t10/`;
+  account 0 positions, 0 orders before and after; `left_open` empty): for all 4 closes, the closing order's ORDER_ACCEPTED
+  and ORDER_FILLED carry `clientOrderId` equal to the `clientMsgId` of the `ProtoOAClosePositionReq` (`probe-35`,
+  `probe-37`, `probe-41`, `probe-44`), `closingOrder: true`, `orderType: MARKET`, `isStopOut: null`, and
+  `order.positionId` equal to the position. Root cause of the T9 failure: TickBrew's session names requests `tb-N`, so
+  the closing order arrived with `clientOrderId: "tb-14"` and `is_close_position_order` refuses any closing order with
+  a client order id; the scripted tests built closing orders without one. The positionId hypothesis of L25 was wrong.
+  Fix (T10b, prompt `/var/tmp/tickbrew-phase1/prompts/t10b.md`): the session gains `request_with_id`, and the adapter
+  sends the close with the close order's `client_order_id` as `clientMsgId`, so cTrader echoes it and the existing
+  `c:` lookup matches; the `p:` fallback and the refusal of foreign client order ids stay. Same run, recorded for S4:
+  new buy and sell stops beyond the market were accepted and filled at once; an amended stop beyond the market was
+  replaced and filled; a position stop loss amended beyond the market was refused with `TRADING_BAD_STOPS`.
