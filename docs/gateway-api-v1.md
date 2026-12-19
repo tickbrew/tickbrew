@@ -185,8 +185,10 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   `null`, and a modify's `stop_in_market` is ignored while the engine holds the order.
 - Cancel and modify use the same paths and rules as for any order; the engine routes them to the emulator while it
   holds the order.
-- When the emulator releases the order, NautilusTrader sends it as a market order (from `stop`) or a limit order
-  (from `limit` and `stop_limit`) under the same `client_order_id`; the record keeps the submitted `order_type`.
+- When the emulator releases the order, NautilusTrader sends it as a market order (from `stop`, and from `limit`:
+  0.69 releases a touched local limit at market, `nautilus-execution-0.69.0/src/order_emulator/emulator.rs`
+  `release_order`) or a limit order (from `stop_limit`) under the same `client_order_id`; the record keeps the
+  submitted `order_type`. A local limit therefore behaves as market-if-touched and can fill beyond its price.
 
 ### `<account>/orders/<order command_id>`
 - read → `{"order":<order>}`; `404` `not_found` for an order this account does not have.

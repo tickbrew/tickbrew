@@ -74,6 +74,29 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
   engine do when the instrument's quotes stop while the link is up, and when the link to cTrader drops and comes
   back; whether a held order stays held, triggers on stale or resumed prices, or is lost; how TickBrew can detect
   `local_inactive` (contract § Order custody). The way to cut data or the link on purpose is part of the task.
+  - **Fault switches (T6).** Maintainer design (handoff 2026-12-18, verbatim): "caída de datos = unsubscribe spots;
+    caída de enlace = cerrar el socket y retrasar la reconexión; detrás de una feature de cargo apagada por defecto,
+    disparados por señales".
+  - Cargo feature `fault-switches` of `tickbrew-ctrader`, forwarded by a `fault-switches` feature of
+    `tickbrew-engine`; both off by default. A build without the feature contains no switch code and installs no
+    signal handler. With the feature, the switches are armed only when the process environment has
+    `TICKBREW_FAULT_SWITCHES=1`; otherwise the session behaves exactly as a build without the feature.
+  - `SIGUSR1` toggles a **data cut**. Cut on: the session sends `ProtoOAUnsubscribeSpotsReq` for every symbol whose
+    spots are subscribed, keeps the link and the account authorized, and delivers no spot of those symbols to its
+    callers while the cut lasts (spots cTrader still sends after the unsubscribe are dropped), also after a
+    reconnect (the re-subscription skips cut symbols). Cut off (the next `SIGUSR1`): the session subscribes those
+    symbols again and spots flow as before.
+  - `SIGUSR2` triggers a **link cut**: the session closes its socket at once, as if the connection had dropped, and
+    its first reconnect attempt waits `TICKBREW_FAULT_LINK_DELAY_SECS` seconds (default 30) instead of the normal
+    backoff; then it reconnects with its normal handshake (application and account authorization, re-subscription
+    of the active spots, minus cut symbols). A request whose answer is lost by the cut is reported unknown and never
+    resent (S2).
+  - Each switch writes one line to stderr with the fault, the instant (`ts` in integer nanoseconds) and the affected
+    symbols. The switches send no order request and change none of the demo-only guards (S2).
+  - Tests use the scripted local cTrader server (`test-util`): the data cut sends the unsubscribe for the subscribed
+    symbols, no spot of a cut symbol reaches the caller (also after a reconnect), and the second toggle subscribes
+    them again; the link cut closes the connection and no new connection is opened before the delay; without
+    `TICKBREW_FAULT_SWITCHES=1` a signal changes nothing.
 - **S9 — Already-crossed emulated stop.** On the demo: a Local stop whose trigger is already crossed when submitted
   is released at once if a price exists, or waits for the first quote, as the 0.69 sources say (research map).
 - **S10 — Held orders across an engine restart.** On the demo with Valkey (S5): Local orders held before an engine
@@ -95,12 +118,12 @@ cTrader answers stops beyond the market. Branch: `feat/phase1-emulator` from `ma
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
 | T1 | S11 | orchestrator (VISION.md and inventory are orchestrator artifacts); Risk: none (docs) | done | `820aa90` |
-| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier deferred to the next quota window | `0ee04b5`, `22bb328` |
+| T2 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-18, CLAUDE.md rule 6); parallel with T3, T4; Risk: item 2 (session allow-list guards trading requests) → independent verifier | done pending independent verifier (RED observed by the orchestrator on old sources: 10 + 2 failures, fix 4 failures; GREEN; Neon 2 blockers, 1 major, 4 minors fixed, recheck 7/7 FIXED, NO BLOCKERS); independent verifier: one for the whole feature after T7 (L12) | `0ee04b5`, `22bb328` |
 | T3 | S2, S4 | writer `tickbrew-writer` (probe flow); parallel with T2, T4; demo run by the orchestrator; Risk: item 2 (probe sends market orders on the demo) | done (RED/GREEN; demo runs L7, L8; RED of the fix observed by the orchestrator) | `c571bdc`, `0527c18`, close commit |
-| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier deferred to the next quota window | `8eb5672`, `8dd353d` |
-| T5 | S6 | writer `tickbrew-writer` after T4 (both edit `node.rs`); orchestrator fixes the wire contract first; Risk: item 3 if an existing field changes | pending | |
-| T6 | S8 | design after T2 (session reconnect behavior), then writer for the fault switch | pending | |
-| T7 | S7-S10, S12 | orchestrator demo runs, contract update, inventory; Neon cross review; maintainer test session | pending | |
+| T4 | S5 | writer `tickbrew-writer`; parallel with T2, T3; Risk: items 1 (persisted cache state) and 5 (new dependency `nautilus-infrastructure`, Valkey service) → independent verifier | done pending independent verifier (restart test passes against real Valkey; Neon 2 blockers, 3 majors, 1 minor fixed, recheck 6/6 FIXED, NO BLOCKERS; RED of the id seed observed by the writer); independent verifier: one for the whole feature after T7 (L12) | `8eb5672`, `8dd353d` |
+| T5 | S6 | writer `tickbrew-writer` (agy Claude quota back only about 09:45 on 2026-12-18, CLAUDE.md rule 6); parallel with T6 (disjoint surfaces: engine `src/`, proto, Gateway, CLI vs `tickbrew-ctrader` and the engine's `Cargo.toml`); contract in `838fdfc`, release wording corrected (L15); Risk: none expected (fields and states only added; item 3 if an existing field changes) | in progress | |
+| T6 | S8 (fault switches) | writer `tickbrew-writer`, parallel with T5 (Writer trigger a); Risk: none for default builds (switch code compiled out by an off-by-default feature) | in progress | |
+| T7 | S1-S12 | orchestrator demo runs, contract update, inventory; Neon cross review; one independent verifier (`tools/agy/verify.sh`, Gemini Neon read-only, with evidence run by the orchestrator; L13) for the whole feature, covering the high-risk units T2 and T4 (L12); maintainer test session | pending | |
 
 Route evidence: T2, T3 and T4 are independent units with disjoint edit surfaces (`tickbrew-ctrader` plus
 `tickbrew-ctrader-adapter`; `tickbrew-ctrader-probe`; `tickbrew-engine` plus `tickbrew-proto` config), each several
@@ -184,13 +207,51 @@ authored changed lines (T2 about 600, T3 about 250, T4 about 250, T5 about 400, 
   (`/var/tmp/tickbrew-phase1/review-t4-recheck.md`) 6/6 FIXED, NO BLOCKERS. Follow-up (not a blocker): a simulated
   instrument whose definition changes in the engine config keeps the definition restored from the cache database.
   Thread closed by the maintainer with 7% weekly Claude quota; branch pushed without a PR.
-- **Next (new thread, after the weekly reset):** independent Claude verifiers for T2 (Risk item 2) and T4 (items 1
-  and 5), one each with the whole document and baseline `7129c0b`; then T5 (Local custody via the Gateway, contract in
+- **L12 (2026-12-16, maintainer choice, verbatim):** "Tu recomendación del númeral 2 está bien." for the option
+  "Uno solo al final de la Fase 1. Un verificador sobre toda la feature, después de T7, en lugar de uno por tarea."
+  The independent verifier (Claude Sonnet sub-agent, CLAUDE.md role chain) runs once after T7 with the whole
+  document and baseline `7129c0b`, and covers T2 (Risk item 2) and T4 (items 1 and 5); Neon stays the per-slice
+  cross reviewer.
+- **L13 (2026-12-16, maintainer choice):** "Neon vía agy, con prueba previa (Recomendado)" for the independent
+  verifier. `tools/agy/verify.sh` (`05d176d`, then `fd3eb68` with `--evidence`): plan mode mounts every directory read-only,
+  so cargo cannot run inside it (trials: "Read-only file system" in `target/` and in an added directory); switching it
+  to accept-edits was blocked by Claude Code's auto mode as weakening oversight and was not pursued. Final design:
+  the verifier stays read-only and the orchestrator passes executed outputs with `--evidence`. Trial
+  (`/var/tmp/tickbrew-phase1/verify-trial4.md`): S4 PASS with code, docs and test evidence; worktree unchanged.
+  CLAUDE.md role chain and rule 7 updated.
+- **L14 (2026-12-16, maintainer choice):** "Hydrogen, escala a Neon (Recomendado)" for the verifier's model. A/B on
+  the same S4 trial with the same evidence: `gemini-4-hydrogen-high` 50 s, Gemini 5-hour quota 84% → 83%, weekly 86%
+  → 86%; `gemini-4-neon-high` 72 s, 83% → 82%, weekly 86% → 85%; both PASS with equivalent evidence (agy reports one
+  shared Gemini pool at 1% granularity, no per-model cost). `verify.sh` defaults to Hydrogen; FAIL or unexplained
+  NOT VERIFIED on a high-risk S# is rechecked on Neon.
+- **Next (new thread, after the weekly reset):** T5 (Local custody via the Gateway, contract in
   `838fdfc`, writer after reading `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § submit_order);
   T6 fault switches (design: unsubscribe spots = data loss, drop the socket and delay reconnect = link loss, behind an
-  off-by-default cargo feature, triggered by signals; write its spec first); T7 demo runs S7-S10, contract § Order
+  off-by-default cargo feature, triggered by signals; write its spec first); T7 demo runs S7-S10, then the single independent verifier for the whole feature (`tools/agy/verify.sh` with `--evidence` outputs of the
+  test suites and demo runs), contract § Order
   custody update, inventory, maintainer session. Restart Valkey for tests: `valkey-server --port 6390 --bind
   127.0.0.1 --dir <mktemp -d> --save "" --appendonly no` (background tasks stop at their time limit). Demo position
   54839084 from probe run 1 may still be open.
 - **Old next:** review T2, T3, T4 diffs against their surfaces; Valkey must be installed (`sudo dnf install valkey`) by
   the maintainer before T4's integration test and T7.
+- **L15 (2026-12-18, new thread).** Maintainer handoff, verbatim for T5 and T6: "T5: órdenes Local por el Gateway
+  (contrato en 838fdfc: docs/gateway-api-v1.md § Local custody y docs/protocol-v1.md § submit_order y order_event).
+  El engine envía las órdenes emuladas al OrderEmulator él mismo (en 0.69 solo la capa Strategy lo hace)." and "T6:
+  escribe primero su spec en el documento y luego lanza el escritor de los interruptores de fallas (caída de datos =
+  unsubscribe spots; caída de enlace = cerrar el socket y retrasar la reconexión; detrás de una feature de cargo
+  apagada por defecto, disparados por señales)." Scout (`/var/tmp/tickbrew-phase1/scout-t5.md`, spot-checked in
+  `emulator.rs`): the emulator requires the order in the cache before `SubmitOrder` (`expect`, :602-606); it
+  publishes `Emulated`, `Released`, `Updated` and `Canceled` itself on `events.order.{strategy_id}`; on release it
+  replaces the cached order with the transformed one (`add_order(..., true)`, :1536) and publishes the transformed
+  order's last event again (:1547), so the engine sees an already-reported event a second time. Contract
+  correction: a touched local `limit` is released as a market order (`release_order`, `(Limit, Limit)` →
+  `fill_market_order`, :1330-1336), not a limit order; only `stop_limit` is released as a limit. Fixed in
+  `docs/gateway-api-v1.md` § Local custody and `docs/protocol-v1.md` § order_event. T6 spec written under S8; T5 and T6
+  launched together on `tickbrew-writer` (agy Claude quota returns about 09:45).
+- **L16 (2026-12-18, maintainer feedback, verbatim):** "Ten cuidado con usar en paralelo agentes de alto consumo de
+  cuota, con la tarea que acabas de realizar, estas se comieron casi un 60% de la cuota de 5h en menos de 30 minutos."
+  Choices: rules "1-6 (Recomendado)" and the quota threshold, with "tu puedes trabajar, te comento que en este equipo
+  tengo instalado 'tokscale', a lo mejor puedes usarlo tu mismo para evaluar los tokens que tenemos disponibles";
+  switching the orchestrator to Sonnet rejected ("induce a pausas que requieran mas mi atención"). T6 writer: "Esperar
+  a que acabe T5 (Recomendado)" (it is paused on a Bash permission prompt; the maintainer approves it after T5).
+  CLAUDE.md rule 6 amended and rule 9 added. `tokscale usage` at 08:00: Claude 5-hour window 35% left.
