@@ -91,7 +91,7 @@ per-account position virtualization settings with netting over hedging first, pl
 
 | ID | Specs | Route | Status | Commit |
 | --- | --- | --- | --- | --- |
-| T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | pending | |
+| T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | pending | |
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | pending | |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
@@ -184,3 +184,15 @@ strategy applies when the maintainer asks to publish.
 - **L6 (2026-12-19, maintainer choice, verbatim).** Demo run of T1, option chosen: "Sí, corre en la demo
   (Recomendado)" for `ctrader-probe --account 49906084 --symbol BTCUSD --hedging-volume`, launched only once the Neon
   review leaves no blocker.
+- **L7 (2026-12-19, orchestrator).** T1 correction batch `09e8d99` (RED 8 failures, GREEN hedging 16); Neon recheck
+  (`/var/tmp/tickbrew-phase2/review-t1-recheck.md`): B1-B3, M4, M5 FIXED; one new blocker from the M4 fix: cleanup
+  judged the first event of a position, so cTrader's real two-event close (`ORDER_ACCEPTED` with the position still
+  open, then `ORDER_FILLED` closed) would land in `left_open` in both probe flows. Confirmed in `src/stops.rs`; fixed
+  in `cd90cbe` (last event judged; RED 2 failures; GREEN 1 + 8 + 22 + 18 + 12; clippy, fmt clean; orchestrator read the
+  fix). Demo run (L6 authorization): `ctrader-probe --account 49906084 --symbol BTCUSD --seconds 5 --hedging-volume`
+  (`/var/tmp/tickbrew-phase2/t1-run/`), exit 0, positions and orders before and after both empty, `left_open` empty.
+  S3 result: the same-side market BUY carrying `positionId` 55735306 was classified `added_to_position` (volume 1 to
+  2, no new position); the partial `ProtoOAClosePositionReq(volume 1)` left it at volume 1 (closing order
+  `closingOrder: true`, `MARKET`, `clientOrderId` = request `clientMsgId`); cleanup closed it (`CLOSED`). Recorded in
+  `docs/ctrader-adapter-eval.md` § 15. The maintainer's "add/reduce sobre la primera posicion abierta" (L1a) is
+  possible on cTrader. Next: T2 (settings contract, rewrite S9/S10).

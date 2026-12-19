@@ -401,3 +401,22 @@ switches. Without that setting the session installs no signal handler, and the O
 Each switch event writes one stderr line with the fault name, Unix timestamp in integer nanoseconds and affected
 symbol IDs, for example `tickbrew fault=data_cut_on ts=1797595200000000000 symbols=1,2`. The switches send only
 spot subscription requests, and the session's demo guards and trading request allow-list still apply.
+
+## 15. Volume on a hedged position: cTrader's answers (measured, phase 2)
+
+Measured on demo 49906084 (hedging account, BTCUSD, minimum volume `1` = 0.01 units) on 2026-12-19 with
+`ctrader-probe --account 49906084 --symbol BTCUSD --hedging-volume` (`odd/tasks/phase2-clx-netting.md` S3, T1). The
+account held 0 positions and 0 orders before and after the run; `left_open` was empty; exit status 0.
+
+| Request | cTrader's answer |
+| --- | --- |
+| Market BUY volume 1, no `positionId` | `ORDER_ACCEPTED` (position 55735306 `POSITION_STATUS_CREATED`, volume 0), then `ORDER_FILLED` (position `OPEN`, volume 1) |
+| Market BUY volume 1 with `positionId` 55735306 (same side) | `ORDER_ACCEPTED` (position `OPEN`, volume 1), then `ORDER_FILLED`: the same position 55735306 now has volume 2; the deal (`filledVolume` 1) carries `positionId` 55735306. No new position is opened |
+| `ProtoOAClosePositionReq` position 55735306, volume 1 (partial) | `ORDER_ACCEPTED` (position `OPEN`, volume 2), then `ORDER_FILLED` (position `OPEN`, volume 1). The closing order: `closingOrder: true`, `orderType: MARKET`, `clientOrderId` equal to the request's `clientMsgId`, `positionId` 55735306; its deal `filledVolume` 1 |
+| `ProtoOAClosePositionReq` volume 1 (the rest) | `ORDER_ACCEPTED` (position `OPEN`, volume 1), then `ORDER_FILLED` (position `CLOSED`, volume 0) |
+
+- On a hedging account a same-side market order that names an open position adds its volume to that position. A
+  virtual netting position can therefore grow its first real position instead of opening one `positionId` per
+  entry, the option the maintainer called the cleanest (phase 2 L1a); a partial `ProtoOAClosePositionReq` reduces it.
+- Every answer is two events: `ORDER_ACCEPTED` reports the position as it was before the execution, and only
+  `ORDER_FILLED` reports the result. A close is judged by the last event for its position.
