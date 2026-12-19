@@ -57,9 +57,10 @@ use tickbrew_ctrader_adapter::{
     CtraderExecutionClientFactory, SharedInstruments, resolve_account,
 };
 use tickbrew_proto::{
-    AccountInfo, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode,
-    InstrumentInfo, MARKET_ORDER_SUFFIX, OrderEventKind, OrderStatus as WireStatus, OrderType,
-    PositionEventKind, PositionSide as WireSide, Side, StopInMarket,
+    AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage,
+    Custody, EngineMessage, ErrorCode, InstrumentInfo, MARKET_ORDER_SUFFIX, OrderEventKind,
+    OrderStatus as WireStatus, OrderType, PositionEventKind, PositionSide as WireSide, Side,
+    StopInMarket,
     config::{
         AccountConfig, CTRADER_ADAPTER, CTRADER_DEFAULT_URL, CtraderConfig, EngineConfig,
         InstrumentConfig, Oms,
@@ -168,6 +169,8 @@ pub fn check_currencies(config: &EngineConfig) -> Result<(), String> {
 pub enum CommandKind {
     Submit,
     ClosePosition,
+    /// A `panic_close`; its entry has no order (`client_order_id` is empty).
+    PanicClose,
     Cancel,
     Modify,
 }
@@ -209,6 +212,8 @@ pub struct Registry {
     pub commands: HashMap<String, CommandEntry>,
     /// `client_order_id` -> the order.
     pub orders: HashMap<String, OrderRecord>,
+    /// Lower-case `command_id` of a `panic_close` -> its accounts, sorted: what a repeated command is compared to.
+    pub clx_accounts: HashMap<String, Vec<String>>,
     /// Orders numbered so far (submits and the market orders of conversions share one sequence).
     sequence: u64,
 }
@@ -227,7 +232,7 @@ impl Registry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.orders.is_empty()
+        self.commands.is_empty() && self.orders.is_empty() && self.clx_accounts.is_empty()
     }
 
     /// The `client_order_id` of the order `order_command_id` created, when `account` owns it.
@@ -320,6 +325,14 @@ pub struct CloseSpec {
     pub commands: Commands,
 }
 
+/// A `panic_close` the server reserved and handed to the node thread, with the accounts it listed (all known).
+#[derive(Debug, Clone)]
+pub struct PanicSpec {
+    pub command_id: String,
+    pub accounts: Vec<AccountDef>,
+    pub commands: Commands,
+}
+
 /// A validated modify handed to the node thread. At least one of the values is present.
 #[derive(Debug, Clone)]
 pub struct ModifySpec {
@@ -341,6 +354,7 @@ pub enum NodeCommand {
     Cancel(CancelSpec),
     Modify(ModifySpec),
     ClosePosition(CloseSpec),
+    PanicClose(PanicSpec),
     /// Stop the node cleanly (state saved, cache database closed), then end the thread.
     Shutdown,
 }
@@ -1742,6 +1756,7 @@ async fn run_node(
         Rc::clone(&ready),
         handle.clone(),
         cache,
+        node.kernel().exec_engine().clone(),
         trader_id,
         meta,
         watch,
@@ -1779,6 +1794,7 @@ async fn driver(
     ready: Ready,
     handle: nautilus_live::node::LiveNodeHandle,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
+    exec: Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>,
     trader_id: TraderId,
     meta: Meta,
     watch: Watch,
@@ -1926,8 +1942,24 @@ async fn driver(
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // the first tick completes immediately
+    // Panic closes in progress, looked at every few milliseconds while there is one.
+    let mut clx_runs: Vec<ClxRun> = Vec::new();
+    let mut clx_ticker = tokio::time::interval(Duration::from_millis(10));
+    clx_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let clx_deadline = config.config.clx_deadline();
     loop {
         tokio::select! {
+            _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
+                let env = ClxEnv {
+                    cache: &cache,
+                    exec: Some(&exec),
+                    trader_id,
+                    meta: &meta,
+                    out: &out,
+                    deadline: clx_deadline,
+                };
+                clx_runs.retain_mut(|run| !clx_step(run, &env));
+            }
             _ = ticker.tick() => {
                 let sent = emit_quotes(&mut config);
                 // Only a `stop_limit` order that may still trigger needs a look at what the step did.
@@ -1949,6 +1981,17 @@ async fn driver(
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
                         NodeCommand::ClosePosition(spec) => close_position(&spec, &cache, trader_id, &meta, &out),
+                        NodeCommand::PanicClose(spec) => {
+                            let env = ClxEnv {
+                                cache: &cache,
+                                exec: Some(&exec),
+                                trader_id,
+                                meta: &meta,
+                                out: &out,
+                                deadline: clx_deadline,
+                            };
+                            clx_runs.push(clx_start(&spec, &env));
+                        }
                         NodeCommand::Shutdown => {
                             handle.stop();
                             return;
@@ -2445,7 +2488,9 @@ fn refuse(
             let slot = match kind {
                 CommandKind::Cancel => &mut record.cancel,
                 CommandKind::Modify => &mut record.modify,
-                CommandKind::Submit | CommandKind::ClosePosition => return,
+                CommandKind::Submit | CommandKind::ClosePosition | CommandKind::PanicClose => {
+                    return;
+                }
             };
             if slot.as_deref() == Some(command_id) {
                 *slot = None;
@@ -2893,13 +2938,24 @@ fn submit(
 
 /// Why a position cannot be closed by TickBrew, from the facts of the cached position: `None` when it can.
 fn close_refusal(strategy_id: &str, open: bool, position_id: &str) -> Option<(ErrorCode, String)> {
+    close_refusal_for(strategy_id, open, position_id, false)
+}
+
+/// [`close_refusal`] for a close that may be a panic close's (`clx`): that is an explicit user action on
+/// everything the connector reports, so the position's strategy does not matter, only whether it is open.
+fn close_refusal_for(
+    strategy_id: &str,
+    open: bool,
+    position_id: &str,
+    clx: bool,
+) -> Option<(ErrorCode, String)> {
     if !open {
         return Some((
             ErrorCode::InvalidState,
             format!("position {position_id} is closed"),
         ));
     }
-    if strategy_id != STRATEGY_ID {
+    if !clx && strategy_id != STRATEGY_ID {
         return Some((
             ErrorCode::NotOwned,
             format!("position {position_id} was not opened by TickBrew"),
@@ -2915,16 +2971,19 @@ fn refuse_close(
     code: ErrorCode,
     message: String,
 ) {
-    {
-        let mut registry = registry(&spec.commands);
-        registry.commands.remove(&command_key(&spec.command_id));
-        registry.orders.remove(&spec.client_order_id);
-    }
+    release_close(spec);
     let _ = out.send(EngineMessage::Error {
         command_id: Some(spec.command_id.clone()),
         code,
         message,
     });
+}
+
+/// Releases the reservation of a close that never reached NautilusTrader.
+fn release_close(spec: &CloseSpec) {
+    let mut registry = registry(&spec.commands);
+    registry.commands.remove(&command_key(&spec.command_id));
+    registry.orders.remove(&spec.client_order_id);
 }
 
 /// Closes the whole open quantity of a position TickBrew opened: a reduce-only GTC market order on the opposite
@@ -2936,14 +2995,27 @@ fn close_position(
     meta: &Meta,
     out: &mpsc::UnboundedSender<EngineMessage>,
 ) {
+    if let Err((code, message)) = start_close(spec, cache, trader_id, meta, out, false) {
+        refuse_close(spec, out, code, message);
+    }
+}
+
+/// The close of [`close_position`]. `clx`: a panic close's action, which is not refused for a position TickBrew
+/// did not open and is not announced with `command_received` (the panic close's plan lists it). On `Err`
+/// nothing was sent to NautilusTrader and the caller releases the reservation and tells the client.
+fn start_close(
+    spec: &CloseSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &mpsc::UnboundedSender<EngineMessage>,
+    clx: bool,
+) -> Result<(), (ErrorCode, String)> {
     let Ok(position_id) = PositionId::new_checked(spec.position_id.as_str()) else {
-        refuse_close(
-            spec,
-            out,
+        return Err((
             ErrorCode::UnknownPosition,
             format!("invalid position id {:?}", spec.position_id),
-        );
-        return;
+        ));
     };
     let nautilus_account = AccountId::from(spec.account.nautilus_account().as_str());
     let found = {
@@ -2962,32 +3034,30 @@ fn close_position(
             })
     };
     let Some((strategy_id, open, instrument_id, position_side, quantity)) = found else {
-        refuse_close(
-            spec,
-            out,
+        return Err((
             ErrorCode::UnknownPosition,
             format!(
                 "account {} has no position {}",
                 spec.account.name, spec.position_id
             ),
-        );
-        return;
+        ));
     };
-    if let Some((code, message)) = close_refusal(&strategy_id, open, &spec.position_id) {
-        refuse_close(spec, out, code, message);
-        return;
+    let refusal = if clx {
+        close_refusal_for(&strategy_id, open, &spec.position_id, true)
+    } else {
+        close_refusal(&strategy_id, open, &spec.position_id)
+    };
+    if let Some(refusal) = refusal {
+        return Err(refusal);
     }
     let side = match position_side {
         PositionSide::Long => OrderSide::Sell,
         PositionSide::Short => OrderSide::Buy,
         _ => {
-            refuse_close(
-                spec,
-                out,
+            return Err((
                 ErrorCode::InvalidState,
                 format!("position {} is flat", spec.position_id),
-            );
-            return;
+            ));
         }
     };
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
@@ -3010,18 +3080,12 @@ fn close_position(
     let order = match new_order(&params) {
         Ok(order) => order,
         Err(NewOrderError::MissingPrice(ty)) => {
-            refuse_close(
-                spec,
-                out,
+            return Err((
                 ErrorCode::InvalidValue,
                 format!("{} order lacks a required price", ty.as_str()),
-            );
-            return;
+            ));
         }
-        Err(NewOrderError::Invalid(e)) => {
-            refuse_close(spec, out, ErrorCode::InvalidValue, e.to_string());
-            return;
-        }
+        Err(NewOrderError::Invalid(e)) => return Err((ErrorCode::InvalidValue, e.to_string())),
     };
     let symbol = instrument_id.symbol.to_string();
     if let Some(record) = registry(&spec.commands)
@@ -3048,15 +3112,569 @@ fn close_position(
             .add_order(order.clone(), Some(position_id), Some(client_id), false)
     {
         meta.borrow_mut().remove(&client_order_id);
-        refuse_close(spec, out, ErrorCode::InvalidValue, e.to_string());
-        return;
+        return Err((ErrorCode::InvalidValue, e.to_string()));
     }
-    let _ = out.send(EngineMessage::CommandReceived {
+    if !clx {
+        let _ = out.send(EngineMessage::CommandReceived {
+            command_id: spec.command_id.clone(),
+            client_order_id: spec.client_order_id.clone(),
+            duplicate: false,
+        });
+    }
+    dispatch_submit_for(&order, trader_id, client_id, Some(position_id));
+    Ok(())
+}
+
+// ---- panic close (CLX) ----------------------------------------------------------------------------
+
+/// What a running panic close needs from the node thread.
+struct ClxEnv<'a> {
+    cache: &'a Rc<RefCell<nautilus_common::cache::Cache>>,
+    /// Where NautilusTrader's execution clients are; `None` knows no client's state.
+    exec: Option<&'a Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>>,
+    trader_id: TraderId,
+    meta: &'a Meta,
+    out: &'a mpsc::UnboundedSender<EngineMessage>,
+    /// How long each phase waits for terminal answers.
+    deadline: Duration,
+}
+
+/// What an action waits for in NautilusTrader's cache.
+enum ClxWatch {
+    /// Nothing: the action was settled when it was planned.
+    None,
+    /// A cancel: the order reaches a terminal state, or a `cancel_rejected` event beyond the `rejects` it had.
+    Order { id: ClientOrderId, rejects: usize },
+    /// A close: the position closes, or the closing order (`close`, once there is one) ends without filling.
+    Position {
+        id: PositionId,
+        close: Option<ClientOrderId>,
+    },
+}
+
+struct ClxAct {
+    action: ClxAction,
+    watch: ClxWatch,
+    result: Option<(ClxOutcome, Option<String>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClxPhase {
+    /// The cancels are sent and their answers awaited.
+    Cancel,
+    /// The closes are sent and their answers awaited.
+    Close,
+    Done,
+}
+
+struct ClxAccount {
+    def: AccountDef,
+    phase: ClxPhase,
+    /// When the phase began.
+    since: std::time::Instant,
+    acts: Vec<ClxAct>,
+}
+
+/// A panic close in progress: each account runs its two phases independently of the others.
+struct ClxRun {
+    command_id: String,
+    commands: Commands,
+    accounts: Vec<ClxAccount>,
+    /// Child command ids handed out so far.
+    children: u64,
+}
+
+impl ClxRun {
+    fn next_child(&mut self) -> String {
+        self.children += 1;
+        format!("{}.{}", self.command_id, self.children)
+    }
+}
+
+/// Whether the account's execution client is connected, when NautilusTrader's execution engine knows it.
+fn clx_connected(exec: &ClxEnv, def: &AccountDef) -> Option<bool> {
+    let engine = exec.exec?.try_borrow().ok()?;
+    let client = ClientId::new(def.venue.as_str());
+    engine
+        .client_connection_status()
+        .into_iter()
+        .find_map(|(id, connected)| (id == client).then_some(connected))
+}
+
+/// The close of `position_id` that is already in flight (a single `close_position`), as the closing order and
+/// its `command_id`.
+fn close_in_flight(
+    commands: &Commands,
+    meta: &Meta,
+    account: &str,
+    position_id: &str,
+) -> Option<(ClientOrderId, String)> {
+    let client_order_id = registry(commands)
+        .orders
+        .iter()
+        .find(|(_, o)| {
+            !o.closed && o.account == account && o.closes_position.as_deref() == Some(position_id)
+        })
+        .map(|(id, _)| id.clone())?;
+    let id = ClientOrderId::from(client_order_id.as_str());
+    let command_id = meta.borrow().get(&id).map(|m| m.command_id.clone())?;
+    Some((id, command_id))
+}
+
+/// A new panic close: announces it, plans every action, then sends the cancels.
+fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
+    let _ = env.out.send(EngineMessage::CommandReceived {
         command_id: spec.command_id.clone(),
-        client_order_id: spec.client_order_id.clone(),
+        client_order_id: String::new(),
         duplicate: false,
     });
-    dispatch_submit_for(&order, trader_id, client_id, Some(position_id));
+    let mut run = ClxRun {
+        command_id: spec.command_id.clone(),
+        commands: Arc::clone(&spec.commands),
+        accounts: Vec::new(),
+        children: 0,
+    };
+    let mut plan = Vec::new();
+    for def in &spec.accounts {
+        let mut account = ClxAccount {
+            def: def.clone(),
+            phase: ClxPhase::Cancel,
+            since: std::time::Instant::now(),
+            acts: Vec::new(),
+        };
+        clx_plan_orders(&mut run, &mut account, env);
+        clx_plan_positions(&mut run, &mut account, env);
+        if clx_connected(env, def) == Some(false) {
+            // The engine knows the connector is offline: nothing is sent, everything is reported as not closed.
+            for act in &mut account.acts {
+                act.watch = ClxWatch::None;
+                act.result = Some((
+                    ClxOutcome::NotClosed,
+                    Some("the account's execution client is not connected".into()),
+                ));
+            }
+            account.phase = ClxPhase::Done;
+        }
+        plan.extend(account.acts.iter().map(|a| a.action.clone()));
+        run.accounts.push(account);
+    }
+    let _ = env.out.send(EngineMessage::ClxPlan {
+        command_id: run.command_id.clone(),
+        actions: plan,
+    });
+    let mut accounts = std::mem::take(&mut run.accounts);
+    for account in &mut accounts {
+        if account.phase == ClxPhase::Cancel {
+            clx_send_cancels(&run, account, env);
+        }
+    }
+    run.accounts = accounts;
+    run
+}
+
+/// Adds an action for every working order of the account: open, in flight and held by the `OrderEmulator`,
+/// whoever owns it. A closing order is not a working order: its position is the action.
+fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
+    let venue = Venue::new(account.def.venue.as_str());
+    let found: Vec<(ClientOrderId, String)> = {
+        let cache = env.cache.borrow();
+        let mut found: Vec<(ClientOrderId, String)> = Vec::new();
+        let lists = [
+            cache.orders_open(Some(&venue), None, None, None, None),
+            cache.orders_emulated(Some(&venue), None, None, None, None),
+            cache.orders_inflight(Some(&venue), None, None, None, None),
+        ];
+        for order in lists.iter().flatten() {
+            let id = order.client_order_id();
+            if !order.is_closed() && found.iter().all(|(known, _)| *known != id) {
+                found.push((id, order.instrument_id().symbol.to_string()));
+            }
+        }
+        found
+    };
+    for (id, symbol) in found {
+        if registry(&run.commands)
+            .orders
+            .get(id.as_str())
+            .is_some_and(|o| o.closes_position.is_some())
+        {
+            continue;
+        }
+        let order_command_id = env.meta.borrow().get(&id).map(|m| m.command_id.clone());
+        let rejects = clx_rejects(env, &id);
+        let action = ClxAction {
+            account: account.def.name.clone(),
+            target: ClxTarget::Order,
+            target_id: id.to_string(),
+            symbol,
+            child_command_id: run.next_child(),
+            order_command_id,
+        };
+        account.acts.push(ClxAct {
+            action,
+            watch: ClxWatch::Order { id, rejects },
+            result: None,
+        });
+    }
+}
+
+/// Adds an action for every position the account has open now (any strategy). A position whose single close is in
+/// flight keeps that close's `command_id`.
+fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
+    let nautilus_account = AccountId::from(account.def.nautilus_account().as_str());
+    let found: Vec<(PositionId, String)> = env
+        .cache
+        .borrow()
+        .positions_open(None, None, None, Some(&nautilus_account), None)
+        .iter()
+        .map(|p| (p.id, p.instrument_id.symbol.to_string()))
+        .collect();
+    for (id, symbol) in found {
+        if account
+            .acts
+            .iter()
+            .any(|a| matches!(&a.watch, ClxWatch::Position { id: known, .. } if *known == id))
+        {
+            continue;
+        }
+        let child = close_in_flight(&run.commands, env.meta, &account.def.name, id.as_str())
+            .map_or_else(|| run.next_child(), |(_, command_id)| command_id);
+        account.acts.push(ClxAct {
+            action: ClxAction {
+                account: account.def.name.clone(),
+                target: ClxTarget::Position,
+                target_id: id.to_string(),
+                symbol,
+                child_command_id: child,
+                order_command_id: None,
+            },
+            watch: ClxWatch::Position { id, close: None },
+            result: None,
+        });
+    }
+}
+
+/// How many `cancel_rejected` events the cached order has.
+fn clx_rejects(env: &ClxEnv, id: &ClientOrderId) -> usize {
+    env.cache.borrow().order(id).map_or(0, |o| {
+        o.events()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::CancelRejected(_)))
+            .count()
+    })
+}
+
+/// Sends the cancel of every order action of the account, through the same path as a single cancel. A cancel
+/// already in flight (a client's, or a conversion's own) is awaited, not sent again.
+fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
+    for act in &mut account.acts {
+        let ClxWatch::Order { id, .. } = &act.watch else {
+            continue;
+        };
+        let Some(order) = env.cache.borrow().order(id).map(|o| o.clone()) else {
+            act.result = Some((
+                ClxOutcome::Unknown,
+                Some("the order is not in NautilusTrader's cache".into()),
+            ));
+            continue;
+        };
+        {
+            let mut registry = registry(&run.commands);
+            let in_flight = match registry.orders.get_mut(id.as_str()) {
+                Some(record) if record.cancel.is_some() || record.converting => true,
+                Some(record) => {
+                    record.cancel = Some(act.action.child_command_id.clone());
+                    false
+                }
+                None => false,
+            };
+            if in_flight {
+                continue;
+            }
+            if registry.orders.contains_key(id.as_str()) {
+                registry
+                    .commands
+                    .entry(command_key(&act.action.child_command_id))
+                    .or_insert(CommandEntry {
+                        kind: CommandKind::Cancel,
+                        client_order_id: id.to_string(),
+                    });
+            }
+        }
+        dispatch_cancel(env.trader_id, &account.def, &order);
+    }
+}
+
+/// The outcome of a cancel from the cached order, `None` while it has no terminal answer.
+fn clx_poll_order(
+    env: &ClxEnv,
+    id: &ClientOrderId,
+    rejects: usize,
+) -> Option<(ClxOutcome, Option<String>)> {
+    let cache = env.cache.borrow();
+    let Some(order) = cache.order(id) else {
+        return Some((
+            ClxOutcome::Unknown,
+            Some("the order is not in NautilusTrader's cache".into()),
+        ));
+    };
+    if order.is_closed() {
+        return Some(match order.status() {
+            OrderStatus::Canceled => (ClxOutcome::Canceled, None),
+            OrderStatus::Filled => (ClxOutcome::Filled, None),
+            OrderStatus::Expired => (ClxOutcome::Canceled, Some("the order expired".into())),
+            other => (ClxOutcome::Rejected, Some(ended_reason(&order, other))),
+        });
+    }
+    let events = order.events();
+    let refused: Vec<&OrderEventAny> = events
+        .iter()
+        .copied()
+        .filter(|e| matches!(e, OrderEventAny::CancelRejected(_)))
+        .collect();
+    if refused.len() > rejects
+        && let Some(OrderEventAny::CancelRejected(e)) = refused.last()
+    {
+        return Some((ClxOutcome::Rejected, Some(e.reason.to_string())));
+    }
+    None
+}
+
+/// The reason NautilusTrader gave when an order ended `rejected` or `denied`, verbatim.
+fn ended_reason(order: &OrderAny, status: OrderStatus) -> String {
+    order
+        .events()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            OrderEventAny::Rejected(e) => Some(e.reason.to_string()),
+            OrderEventAny::Denied(e) => Some(e.reason.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| format!("the order ended {status:?}"))
+}
+
+/// The outcome of a close from the cached position and closing order, `None` while it has no terminal answer.
+fn clx_poll_position(
+    env: &ClxEnv,
+    id: &PositionId,
+    close: Option<&ClientOrderId>,
+) -> Option<(ClxOutcome, Option<String>)> {
+    let cache = env.cache.borrow();
+    match cache.position(id) {
+        Some(position) if position.is_closed() => return Some((ClxOutcome::Closed, None)),
+        Some(_) => {}
+        None => {
+            return Some((
+                ClxOutcome::Unknown,
+                Some("the position is not in NautilusTrader's cache".into()),
+            ));
+        }
+    }
+    let order = cache.order(close?)?;
+    match order.status() {
+        status @ (OrderStatus::Rejected
+        | OrderStatus::Denied
+        | OrderStatus::Canceled
+        | OrderStatus::Expired) => Some((ClxOutcome::Rejected, Some(ended_reason(&order, status)))),
+        _ => None,
+    }
+}
+
+/// Starts the closes of an account: reads its open positions fresh, then closes each through the close path of a
+/// single `close_position` (reduce-only market order tied to the position), except the one already in flight.
+fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
+    account.phase = ClxPhase::Close;
+    account.since = std::time::Instant::now();
+    let before = account.acts.len();
+    clx_plan_positions(run, account, env);
+    let added: Vec<ClxAction> = account.acts[before..]
+        .iter()
+        .map(|a| a.action.clone())
+        .collect();
+    if !added.is_empty() {
+        let _ = env.out.send(EngineMessage::ClxPlan {
+            command_id: run.command_id.clone(),
+            actions: added,
+        });
+    }
+    let nautilus_account = AccountId::from(account.def.nautilus_account().as_str());
+    let open: Vec<PositionId> = env
+        .cache
+        .borrow()
+        .positions_open(None, None, None, Some(&nautilus_account), None)
+        .iter()
+        .map(|p| p.id)
+        .collect();
+    let offline = clx_connected(env, &account.def) == Some(false);
+    for act in &mut account.acts {
+        let ClxWatch::Position { id, close } = &mut act.watch else {
+            continue;
+        };
+        if act.result.is_some() {
+            continue;
+        }
+        if !open.contains(id) {
+            act.result = Some((
+                ClxOutcome::Closed,
+                Some("the position was already closed when the closes began".into()),
+            ));
+            continue;
+        }
+        if offline {
+            act.result = Some((
+                ClxOutcome::NotClosed,
+                Some("the account's execution client is not connected".into()),
+            ));
+            continue;
+        }
+        if let Some((close_id, _)) =
+            close_in_flight(&run.commands, env.meta, &account.def.name, id.as_str())
+        {
+            *close = Some(close_id);
+            continue;
+        }
+        match clx_send_close(run, &account.def, id, &act.action.child_command_id, env) {
+            Ok(client_order_id) => *close = Some(client_order_id),
+            Err(reason) => act.result = Some((ClxOutcome::Rejected, Some(reason))),
+        }
+    }
+}
+
+/// Reserves a close of `position_id` under `child` and hands it to the close path of a single close.
+fn clx_send_close(
+    run: &ClxRun,
+    def: &AccountDef,
+    position_id: &PositionId,
+    child: &str,
+    env: &ClxEnv,
+) -> Result<ClientOrderId, String> {
+    let key = command_key(child);
+    let client_order_id = {
+        let mut registry = registry(&run.commands);
+        if registry.commands.contains_key(&key) {
+            return Err(format!(
+                "command_id {child} is already used by another command"
+            ));
+        }
+        let client_order_id = registry.next_client_order_id();
+        registry.commands.insert(
+            key,
+            CommandEntry {
+                kind: CommandKind::ClosePosition,
+                client_order_id: client_order_id.clone(),
+            },
+        );
+        registry.orders.insert(
+            client_order_id.clone(),
+            OrderRecord {
+                account: def.name.clone(),
+                symbol: String::new(),
+                order_type: OrderType::Market,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+                closes_position: Some(position_id.to_string()),
+            },
+        );
+        client_order_id
+    };
+    let spec = CloseSpec {
+        command_id: child.to_owned(),
+        client_order_id: client_order_id.clone(),
+        account: def.clone(),
+        position_id: position_id.to_string(),
+        commands: Arc::clone(&run.commands),
+    };
+    match start_close(&spec, env.cache, env.trader_id, env.meta, env.out, true) {
+        Ok(()) => Ok(ClientOrderId::from(client_order_id.as_str())),
+        Err((_, message)) => {
+            release_close(&spec);
+            Err(message)
+        }
+    }
+}
+
+/// Moves a panic close forward from what the cache holds now. Returns `true` when it is over and its summary was
+/// sent. Nothing is ever resent: an action without a terminal answer by the deadline is `unknown`.
+fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
+    let mut accounts = std::mem::take(&mut run.accounts);
+    for account in &mut accounts {
+        for act in &mut account.acts {
+            if act.result.is_some() {
+                continue;
+            }
+            act.result = match &act.watch {
+                ClxWatch::Order { id, rejects } => clx_poll_order(env, id, *rejects),
+                ClxWatch::Position { id, close } => clx_poll_position(env, id, close.as_ref()),
+                ClxWatch::None => None,
+            };
+        }
+        let pending = account.acts.iter().any(|a| a.result.is_none());
+        let late = account.since.elapsed() >= env.deadline;
+        let phase_acts = |act: &ClxAct, phase: ClxPhase| match act.watch {
+            ClxWatch::Order { .. } => phase == ClxPhase::Cancel,
+            ClxWatch::Position { .. } => phase == ClxPhase::Close,
+            ClxWatch::None => false,
+        };
+        let waiting = account
+            .acts
+            .iter()
+            .any(|a| a.result.is_none() && phase_acts(a, account.phase));
+        match account.phase {
+            ClxPhase::Cancel if !waiting || late => {
+                for act in &mut account.acts {
+                    if act.result.is_none() && phase_acts(act, ClxPhase::Cancel) {
+                        act.result = Some(clx_unknown());
+                    }
+                }
+                clx_begin_close(run, account, env);
+            }
+            ClxPhase::Close if !pending || late => {
+                for act in &mut account.acts {
+                    if act.result.is_none() {
+                        act.result = Some(clx_unknown());
+                    }
+                }
+                account.phase = ClxPhase::Done;
+            }
+            _ => {}
+        }
+    }
+    let done = accounts.iter().all(|a| a.phase == ClxPhase::Done);
+    run.accounts = accounts;
+    if done {
+        let _ = env.out.send(clx_summary(run));
+    }
+    done
+}
+
+fn clx_unknown() -> (ClxOutcome, Option<String>) {
+    (
+        ClxOutcome::Unknown,
+        Some("no terminal answer by the deadline; nothing is resent".into()),
+    )
+}
+
+/// The summary of a finished panic close: every action with its outcome, accounts in the order listed.
+fn clx_summary(run: &ClxRun) -> EngineMessage {
+    EngineMessage::ClxSummary {
+        command_id: run.command_id.clone(),
+        results: run
+            .accounts
+            .iter()
+            .flat_map(|a| &a.acts)
+            .map(|act| {
+                let (outcome, reason) = act.result.clone().unwrap_or_else(clx_unknown);
+                ClxResult {
+                    action: act.action.clone(),
+                    outcome,
+                    reason,
+                }
+            })
+            .collect(),
+    }
 }
 
 /// Hands a new order to NautilusTrader: to the `OrderEmulator` when the order has an emulation trigger (the
@@ -3773,6 +4391,235 @@ mod tests {
         assert!(
             registry(&commands).is_empty(),
             "the reservation is released"
+        );
+    }
+
+    /// The panic close acts on everything the connector reports; a single close still refuses a foreign position.
+    #[test]
+    fn a_panic_close_is_not_refused_for_a_position_tickbrew_did_not_open() {
+        assert_eq!(close_refusal_for("EXTERNAL", true, "P-1", true), None);
+        assert_eq!(close_refusal_for(STRATEGY_ID, true, "P-1", true), None);
+        // An open position is all it needs: a closed one has nothing to close.
+        assert_eq!(
+            close_refusal_for("EXTERNAL", false, "P-1", true).unwrap().0,
+            ErrorCode::InvalidState
+        );
+        // The single close is unchanged.
+        assert_eq!(
+            close_refusal_for("EXTERNAL", true, "P-1", false),
+            close_refusal("EXTERNAL", true, "P-1")
+        );
+        assert_eq!(
+            close_refusal("EXTERNAL", true, "P-1").unwrap().0,
+            ErrorCode::NotOwned
+        );
+    }
+
+    /// A cache holding one open long position of the SIM1 account opened by `strategy` (not TickBrew's).
+    fn cache_with_position(strategy: &str) -> (Rc<RefCell<nautilus_common::cache::Cache>>, String) {
+        let def = EngineConfig::dev().instruments[0].clone();
+        let instrument = build_instrument(&def, "SIM1").unwrap();
+        let fill = nautilus_model::events::OrderFilled::new(
+            TraderId::from("TICKBREW-001"),
+            StrategyId::from(strategy),
+            instrument.id(),
+            ClientOrderId::from("X-1"),
+            nautilus_model::identifiers::VenueOrderId::from("V-1"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-1"),
+            OrderSide::Buy,
+            nautilus_model::enums::OrderType::Market,
+            Quantity::from("2"),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(1u64),
+            UnixNanos::from(1u64),
+            false,
+            Some(PositionId::from("SYN.SIM1-EXT-1")),
+            None,
+            None,
+        );
+        let position = nautilus_model::position::Position::new(&instrument, fill);
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+        (cache, "SYN.SIM1-EXT-1".into())
+    }
+
+    fn close_spec_for(position_id: &str) -> CloseSpec {
+        CloseSpec {
+            command_id: "clx.1".into(),
+            client_order_id: "O-1".into(),
+            account: account_defs(&EngineConfig::dev()).remove(0),
+            position_id: position_id.into(),
+            commands: Commands::default(),
+        }
+    }
+
+    #[test]
+    fn a_position_opened_outside_tickbrew_is_refused_by_a_single_close_and_closed_by_a_panic_close()
+    {
+        let (cache, position_id) = cache_with_position("EXTERNAL");
+        let spec = close_spec_for(&position_id);
+        let meta = Meta::default();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let trader = TraderId::from("TICKBREW-001");
+        // A single close: `not_owned`, nothing created.
+        let refused = start_close(&spec, &cache, trader, &meta, &out, false).unwrap_err();
+        assert_eq!(refused.0, ErrorCode::NotOwned);
+        assert!(meta.borrow().is_empty());
+        assert!(cache.borrow().order(&ClientOrderId::from("O-1")).is_none());
+        // A panic close: the reduce-only market order of the opposite side is created and handed over, with no
+        // `command_received` of its own (the plan lists it).
+        start_close(&spec, &cache, trader, &meta, &out, true).unwrap();
+        let cache = cache.borrow();
+        let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
+        assert_eq!(order.order_side(), OrderSide::Sell);
+        assert_eq!(order.quantity(), Quantity::from("2"));
+        assert!(order.is_reduce_only());
+        assert_eq!(
+            meta.borrow()
+                .get(&ClientOrderId::from("O-1"))
+                .unwrap()
+                .command_id,
+            "clx.1"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_close_in_flight_is_found_by_its_position_and_a_finished_one_is_not() {
+        let commands = Commands::default();
+        let meta = Meta::default();
+        meta.borrow_mut().insert(
+            ClientOrderId::from("O-9"),
+            OrderMeta::new(
+                "close-cmd",
+                "O-9",
+                &commands,
+                "SIM-001",
+                "SYN",
+                OrderType::Market,
+                StopInMarket::Reject,
+            ),
+        );
+        let record = |closed| OrderRecord {
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            order_type: OrderType::Market,
+            closed,
+            cancel: None,
+            modify: None,
+            converting: false,
+            closes_position: Some("P-1".into()),
+        };
+        registry(&commands)
+            .orders
+            .insert("O-9".into(), record(false));
+        assert_eq!(
+            close_in_flight(&commands, &meta, "SIM-001", "P-1"),
+            Some((ClientOrderId::from("O-9"), "close-cmd".to_string()))
+        );
+        assert_eq!(close_in_flight(&commands, &meta, "SIM-002", "P-1"), None);
+        assert_eq!(close_in_flight(&commands, &meta, "SIM-001", "P-2"), None);
+        registry(&commands)
+            .orders
+            .insert("O-9".into(), record(true));
+        assert_eq!(close_in_flight(&commands, &meta, "SIM-001", "P-1"), None);
+    }
+
+    /// The sandbox answers every cancel, so the deadline is covered here: an order that never answers is
+    /// `unknown` in the summary, and the panic close sends nothing more for it.
+    #[test]
+    fn an_action_without_a_terminal_answer_by_the_deadline_is_unknown_and_nothing_is_resent() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let order = new_order(&OrderParams {
+            trader_id: TraderId::from("TICKBREW-001"),
+            strategy_id: StrategyId::from(STRATEGY_ID),
+            instrument_id: instrument_id("SYN", "SIM1"),
+            client_order_id: ClientOrderId::from("O-1"),
+            side: OrderSide::Buy,
+            quantity: Quantity::from("1"),
+            order_type: OrderType::Limit,
+            price: Some(Price::from("99.00")),
+            trigger_price: None,
+            emulation_trigger: None,
+            reduce_only: false,
+            init_id: UUID4::new(),
+            ts_init: UnixNanos::from(1u64),
+        })
+        .unwrap_or_else(|_| panic!("order builds"));
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(ClientId::new("SIM1")), false)
+            .unwrap();
+        let meta = Meta::default();
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let env = ClxEnv {
+            cache: &cache,
+            exec: None,
+            trader_id: TraderId::from("TICKBREW-001"),
+            meta: &meta,
+            out: &out,
+            deadline: Duration::ZERO,
+        };
+        let action = ClxAction {
+            account: "SIM-001".into(),
+            target: ClxTarget::Order,
+            target_id: "O-1".into(),
+            symbol: "SYN".into(),
+            child_command_id: "clx.1".into(),
+            order_command_id: None,
+        };
+        let mut run = ClxRun {
+            command_id: "clx".into(),
+            commands: Commands::default(),
+            accounts: vec![ClxAccount {
+                def: account_defs(&EngineConfig::dev()).remove(0),
+                phase: ClxPhase::Cancel,
+                since: std::time::Instant::now(),
+                acts: vec![ClxAct {
+                    action: action.clone(),
+                    watch: ClxWatch::Order {
+                        id: ClientOrderId::from("O-1"),
+                        rejects: 0,
+                    },
+                    result: None,
+                }],
+            }],
+            children: 1,
+        };
+        // The deadline of the cancel phase passes: the close phase (nothing to close) and the summary follow.
+        let mut steps = 0;
+        while !clx_step(&mut run, &env) {
+            steps += 1;
+            assert!(steps < 5, "the panic close never ended");
+        }
+        let EngineMessage::ClxSummary {
+            command_id,
+            results,
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("the summary comes first");
+        };
+        assert_eq!(command_id, "clx");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].action, action);
+        assert_eq!(results[0].outcome, ClxOutcome::Unknown);
+        assert!(results[0].reason.as_deref().unwrap().contains("deadline"));
+        assert!(rx.try_recv().is_err(), "nothing else is sent");
+        // The order is untouched: no cancel was sent by the steps.
+        assert!(
+            !cache
+                .borrow()
+                .order(&ClientOrderId::from("O-1"))
+                .unwrap()
+                .is_closed()
         );
     }
 }

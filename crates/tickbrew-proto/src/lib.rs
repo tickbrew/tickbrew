@@ -292,6 +292,60 @@ pub struct InstrumentInfo {
     pub accounts: Vec<String>,
 }
 
+/// What an action of a panic close acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClxTarget {
+    /// A working order; `target_id` is its `client_order_id`.
+    Order,
+    /// An open position; `target_id` is its `position_id`.
+    Position,
+}
+
+/// How one action of a panic close ended (`docs/protocol-v1.md` § `clx_summary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClxOutcome {
+    /// The order was canceled.
+    Canceled,
+    /// The position is closed.
+    Closed,
+    /// The venue (or NautilusTrader) refused; `reason` is its text, verbatim.
+    Rejected,
+    /// The order filled instead of canceling.
+    Filled,
+    /// No terminal answer by the deadline. Never resent.
+    Unknown,
+    /// The account's execution client was not connected: nothing was sent.
+    NotClosed,
+}
+
+/// One cancel or close of a panic close.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClxAction {
+    pub account: String,
+    pub target: ClxTarget,
+    /// The `client_order_id` of the order, or the `position_id` of the position.
+    pub target_id: String,
+    pub symbol: String,
+    /// The `command_id` the engine assigned to this action: a cancel's events carry it as `cause_command_id`,
+    /// a close's events as `command_id`.
+    pub child_command_id: String,
+    /// For an order TickBrew submitted, the `command_id` of its `submit_order`; absent for any other order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_command_id: Option<String>,
+}
+
+/// An action of a panic close with its outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClxResult {
+    pub action: ClxAction,
+    pub outcome: ClxOutcome,
+    /// Why, for `rejected`, `unknown`, `not_closed` and a few notes; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Messages sent by the engine to the Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -421,6 +475,18 @@ pub enum EngineMessage {
         /// Why the conversion was aborted; `null` otherwise.
         reason: Option<String>,
     },
+    /// The actions of a `panic_close`, sent right after its `command_received`. A later one adds the positions
+    /// found open after the working orders were canceled; the actions of all of them make up the panic close.
+    ClxPlan {
+        command_id: String,
+        actions: Vec<ClxAction>,
+    },
+    /// The end of a `panic_close`: every action with its outcome, sent when every action is terminal or the
+    /// deadline passed.
+    ClxSummary {
+        command_id: String,
+        results: Vec<ClxResult>,
+    },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
@@ -481,6 +547,12 @@ pub enum GatewayMessage {
         account: String,
         /// The `position_id` of the engine's `position_event` records.
         position_id: String,
+    },
+    /// The panic close (CLX): cancels every working order of each listed account, then closes every open position
+    /// of it, whoever opened them. The Gateway names the accounts the caller may trade.
+    PanicClose {
+        command_id: String,
+        accounts: Vec<String>,
     },
     Ping {
         nonce: u64,
@@ -639,7 +711,12 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
     };
     if !matches!(
         ty.as_str(),
-        "submit_order" | "cancel_order" | "modify_order" | "close_position" | "ping"
+        "submit_order"
+            | "cancel_order"
+            | "modify_order"
+            | "close_position"
+            | "panic_close"
+            | "ping"
     ) {
         return Err(DecodeError {
             command_id,
@@ -681,6 +758,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             validate_cancel_or_modify(&msg)
         }
         GatewayMessage::ClosePosition { .. } => validate_close_position(&msg),
+        GatewayMessage::PanicClose { .. } => validate_panic_close(&msg),
         GatewayMessage::Ping { .. } => Ok(()),
     }
     .and_then(|()| match bad_stop_in_market {
@@ -770,6 +848,33 @@ fn validate_close_position(msg: &GatewayMessage) -> Result<(), String> {
     }
     if position_id.trim().is_empty() {
         return Err("position_id must not be blank".into());
+    }
+    Ok(())
+}
+
+/// Value rules for `panic_close`: UUID `command_id`; at least one account, none blank, none repeated.
+fn validate_panic_close(msg: &GatewayMessage) -> Result<(), String> {
+    let GatewayMessage::PanicClose {
+        command_id,
+        accounts,
+    } = msg
+    else {
+        return Ok(());
+    };
+    if !is_uuid(command_id) {
+        return Err(format!("command_id {command_id:?} is not a UUID"));
+    }
+    if accounts.is_empty() {
+        return Err("accounts must list at least one account".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for account in accounts {
+        if account.trim().is_empty() {
+            return Err("accounts must not contain a blank account".into());
+        }
+        if !seen.insert(account.as_str()) {
+            return Err(format!("account {account:?} is listed twice"));
+        }
     }
     Ok(())
 }
@@ -1352,6 +1457,107 @@ mod tests {
             assert_eq!(err.code, ErrorCode::InvalidValue, "{line}");
             assert_eq!(err.command_id.as_deref(), Some(ID));
             assert!(!err.closes_connection());
+        }
+    }
+
+    fn clx_action(target: ClxTarget, id: &str) -> ClxAction {
+        ClxAction {
+            account: "CT-1".into(),
+            target,
+            target_id: id.into(),
+            symbol: "SYN".into(),
+            child_command_id: format!("{ID}.1"),
+            order_command_id: None,
+        }
+    }
+
+    #[test]
+    fn panic_close_decodes_and_round_trips() {
+        let line = format!(
+            r#"{{"v":1,"type":"panic_close","command_id":"{ID}","accounts":["CT-1","SIM-001"]}}"#
+        );
+        let msg = decode_gateway(&line).unwrap();
+        assert_eq!(
+            msg,
+            GatewayMessage::PanicClose {
+                command_id: ID.into(),
+                accounts: vec!["CT-1".into(), "SIM-001".into()],
+            }
+        );
+        assert_eq!(encode_gateway(&msg).unwrap(), line);
+    }
+
+    #[test]
+    fn panic_close_refuses_an_empty_blank_or_repeated_account_list_and_a_missing_one() {
+        for accounts in [r#"[]"#, r#"[""]"#, r#"["CT-1","  "]"#, r#"["CT-1","CT-1"]"#] {
+            let err = decode_gateway(&format!(
+                r#"{{"v":1,"type":"panic_close","command_id":"{ID}","accounts":{accounts}}}"#
+            ))
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidValue, "{accounts}");
+            assert_eq!(err.command_id.as_deref(), Some(ID));
+            assert!(!err.closes_connection());
+        }
+        let err = decode_gateway(&format!(
+            r#"{{"v":1,"type":"panic_close","command_id":"{ID}"}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+        let err = decode_gateway(
+            r#"{"v":1,"type":"panic_close","command_id":"nope","accounts":["CT-1"]}"#,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidValue);
+    }
+
+    #[test]
+    fn clx_plan_and_summary_round_trip() {
+        let plan = EngineMessage::ClxPlan {
+            command_id: ID.into(),
+            actions: vec![
+                ClxAction {
+                    order_command_id: Some(format!("{ID}-o")),
+                    ..clx_action(ClxTarget::Order, "O-20261219-000001")
+                },
+                clx_action(ClxTarget::Position, "55709243"),
+            ],
+        };
+        let line = encode_engine(&plan).unwrap();
+        assert!(
+            line.starts_with(r#"{"v":1,"type":"clx_plan","command_id":""#),
+            "{line}"
+        );
+        assert!(line.contains(r#""target":"order""#) && line.contains(r#""target":"position""#));
+        assert_eq!(decode_engine(&line).unwrap(), plan);
+        let summary = EngineMessage::ClxSummary {
+            command_id: ID.into(),
+            results: vec![
+                ClxResult {
+                    action: clx_action(ClxTarget::Order, "O-1"),
+                    outcome: ClxOutcome::Rejected,
+                    reason: Some("2: ORDER_NOT_FOUND".into()),
+                },
+                ClxResult {
+                    action: clx_action(ClxTarget::Position, "7"),
+                    outcome: ClxOutcome::NotClosed,
+                    reason: None,
+                },
+            ],
+        };
+        let line = encode_engine(&summary).unwrap();
+        assert!(line.contains(r#""type":"clx_summary""#), "{line}");
+        assert!(
+            line.contains(r#""outcome":"rejected""#) && line.contains(r#""outcome":"not_closed""#)
+        );
+        assert_eq!(decode_engine(&line).unwrap(), summary);
+        for outcome in [
+            ClxOutcome::Canceled,
+            ClxOutcome::Closed,
+            ClxOutcome::Filled,
+            ClxOutcome::Unknown,
+        ] {
+            let json = serde_json::to_string(&outcome).unwrap();
+            assert_eq!(serde_json::from_str::<ClxOutcome>(&json).unwrap(), outcome);
         }
     }
 

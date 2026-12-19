@@ -175,6 +175,7 @@ impl Config {
             instruments: file.instruments,
             ctrader: file.ctrader,
             cache_database: None,
+            clx_deadline_ms: None,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {

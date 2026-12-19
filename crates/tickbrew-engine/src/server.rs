@@ -26,7 +26,7 @@ use crate::{
     args::Fault,
     node::{
         self, AccountDef, CancelSpec, CloseSpec, CommandEntry, CommandKind, Commands, ModifySpec,
-        NAUTILUS_VERSION, NodeCommand, OrderRecord, SubmitSpec,
+        NAUTILUS_VERSION, NodeCommand, OrderRecord, PanicSpec, SubmitSpec,
     },
 };
 
@@ -481,7 +481,8 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 msg @ (GatewayMessage::SubmitOrder { .. }
                 | GatewayMessage::CancelOrder { .. }
                 | GatewayMessage::ModifyOrder { .. }
-                | GatewayMessage::ClosePosition { .. }),
+                | GatewayMessage::ClosePosition { .. }
+                | GatewayMessage::PanicClose { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
                     return; // fault: the process is exiting, no further answers
@@ -693,6 +694,7 @@ fn handle_command(
         GatewayMessage::CancelOrder { .. } => handle_cancel(shared, raw, msg, send),
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
         GatewayMessage::ClosePosition { .. } => handle_close_position(shared, raw, msg, send),
+        GatewayMessage::PanicClose { .. } => handle_panic_close(shared, raw, msg, send),
         GatewayMessage::Ping { .. } => true,
     }
 }
@@ -1037,6 +1039,97 @@ fn handle_close_position(
         let mut registry = shared.registry();
         registry.commands.remove(&key);
         registry.orders.remove(&client_order_id);
+        drop(registry);
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
+    true
+}
+
+/// Handles a decoded `panic_close`. Returns `false` when the fault switch fired.
+///
+/// The server decides what it can without NautilusTrader: every listed account is configured, and a repeated
+/// `command_id` (a duplicate for the same accounts, `invalid_value` for anything else). The node thread finds the
+/// working orders and the open positions in NautilusTrader's cache and runs the two phases; it answers
+/// `command_received` and the plan once it has them.
+fn handle_panic_close(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let GatewayMessage::PanicClose {
+        command_id,
+        accounts,
+    } = msg
+    else {
+        return true;
+    };
+    if !admit(shared, raw) {
+        return false;
+    }
+    let error = |code, message: String| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code,
+            message,
+        });
+    };
+    let key = node::command_key(&command_id);
+    let mut defs = Vec::with_capacity(accounts.len());
+    {
+        let mut registry = shared.registry();
+        if let Some(existing) = registry.commands.get(&key) {
+            let mut listed = accounts.clone();
+            listed.sort();
+            let same = existing.kind == CommandKind::PanicClose
+                && registry.clx_accounts.get(&key) == Some(&listed);
+            if same {
+                send(&EngineMessage::CommandReceived {
+                    command_id: command_id.clone(),
+                    client_order_id: String::new(),
+                    duplicate: true,
+                });
+            } else {
+                error(
+                    ErrorCode::InvalidValue,
+                    "command_id is already used by another command".into(),
+                );
+            }
+            return true;
+        }
+        for account in &accounts {
+            let Some(def) = shared.accounts.iter().find(|a| a.name == *account) else {
+                error(
+                    ErrorCode::UnknownAccount,
+                    format!("account {account} is not configured"),
+                );
+                return true;
+            };
+            defs.push(def.clone());
+        }
+        registry.commands.insert(
+            key.clone(),
+            CommandEntry {
+                kind: CommandKind::PanicClose,
+                client_order_id: String::new(),
+            },
+        );
+        let mut listed = accounts.clone();
+        listed.sort();
+        registry.clx_accounts.insert(key.clone(), listed);
+    }
+    let spec = PanicSpec {
+        command_id: command_id.clone(),
+        accounts: defs,
+        commands: Arc::clone(&shared.commands),
+    };
+    if shared.node.send(NodeCommand::PanicClose(spec)).is_err() {
+        let mut registry = shared.registry();
+        registry.commands.remove(&key);
+        registry.clx_accounts.remove(&key);
         drop(registry);
         error(
             ErrorCode::InvalidValue,
@@ -1511,6 +1604,36 @@ mod tests {
                 "only error, never command_received or a duplicate: {r:?}"
             );
         }
+        assert!(shared.registry().is_empty());
+    }
+
+    #[test]
+    fn a_dead_node_channel_answers_a_panic_close_with_error_and_releases_its_reservation() {
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
+        drop(node_rx);
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let replies = std::cell::RefCell::new(Vec::new());
+        let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
+        let raw = format!(
+            r#"{{"v":1,"type":"panic_close","command_id":"{ID1}","accounts":["SIM-001"]}}"#
+        );
+        for _ in 0..2 {
+            let msg = decode_gateway(&raw).unwrap();
+            assert!(handle_panic_close(&shared, &raw, msg, &send));
+        }
+        let replies = replies.into_inner();
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(
+            replies.iter().all(|r| matches!(
+                r,
+                EngineMessage::Error {
+                    code: ErrorCode::InvalidValue,
+                    ..
+                }
+            )),
+            "only error, never command_received or a duplicate: {replies:?}"
+        );
         assert!(shared.registry().is_empty());
     }
 }

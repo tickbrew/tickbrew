@@ -227,3 +227,11 @@ strategy applies when the maintainer asks to publish.
     stays the later campaign ledger. T2 closed: `docs/virtualization-settings.md` (keys, resource, behavior, Gateway
     representation, Quantower comparison); S7, S9, S10 rewritten; VISION gains "Entries" and "Settings in layers"
     (rescue stop and loss limits as cTrader-native examples). Next: T3 (CLX in the engine).
+- **L9 (2026-12-19, orchestrator).** T3 launched on `tickbrew-writer` (prompt `/var/tmp/tickbrew-phase2/t3-prompt.md`;
+  engine map `/var/tmp/tickbrew-phase2/scout-a3.md`). Spot-checked: `dispatch_cancel` (`node.rs:2555-2577`) routes an
+  emulator-held order's cancel to the `OrderEmulator`; the engine has no link-state tracking (a cTrader connect
+  failure fails startup), so `not_closed` depends on whether NautilusTrader's execution client exposes its
+  connection state. Design given to the writer: `PanicClose { command_id, accounts }` with the Gateway resolving the
+  accounts; per account cancel every open order, wait for terminal cancels or a deadline, then close every open
+  position read fresh (no `not_owned`; no second close of one in flight); a plan message with child command ids at
+  once and a summary with every outcome at the end; never resent.

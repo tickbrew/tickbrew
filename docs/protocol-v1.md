@@ -75,6 +75,9 @@ tokens. Without `--config` the engine uses the development configuration below.
   digits, `.`, `_` and `-` (not empty, not `.` or `..`), so they are safe as path segments; positive decimals that
   NautilusTrader can represent; `start_price` a multiple of `tick_size`. An invalid file makes the engine exit with status 2 and a message on
   stderr before it opens the socket.
+- Optional `clx_deadline_ms` (positive integer, default `10000`): how long the panic close (`panic_close`) waits for
+  the answers of each of its two phases, the cancels and then the closes, before an action without a terminal answer
+  is reported `unknown`. Files without it load unchanged.
 
 ### cTrader account (optional)
 
@@ -213,7 +216,8 @@ NautilusTrader (or recognised a duplicate). **It is not an order state.**
 {"v":1,"type":"command_received","command_id":"0b9c...","client_order_id":"O-20261209-000001","duplicate":false}
 ```
 
-`client_order_id` is the order the command applies to.
+`client_order_id` is the order the command applies to. For `panic_close` it is the empty string: the command has no
+order of its own (its actions are listed in `clx_plan`).
 
 ### `order_event`
 
@@ -356,6 +360,48 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
   `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
   Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
 
+### `clx_plan`
+
+The actions of a `panic_close`, sent right after its `command_received` and before any of their events.
+
+```json
+{"v":1,"type":"clx_plan","command_id":"c1c1...","actions":[
+  {"account":"CT-1","target":"order","target_id":"O-20261219-000002","symbol":"EURUSD",
+   "child_command_id":"c1c1....1","order_command_id":"0b9c..."},
+  {"account":"CT-1","target":"position","target_id":"55709243","symbol":"EURUSD","child_command_id":"c1c1....2"}]}
+```
+
+- `target` is `order` (`target_id` is its `client_order_id`) or `position` (`target_id` is its `position_id`).
+  `order_command_id` is the `command_id` of the `submit_order` that created an order TickBrew submitted; it is absent
+  for an order from elsewhere.
+- `child_command_id` is the `command_id` the engine gave the action, so the order and position events that follow can
+  be correlated: the events of a canceled order carry it as `cause_command_id`, and the closing order's events (and
+  the fill that closes the position) carry it as `command_id`, as for `close_position`. When a single `close_position`
+  of the position is already in flight, the action carries that close's `command_id` and no second close is sent.
+- The plan lists the working orders and the positions open when the command was handled. The positions are read
+  again after the cancels end (a stop may have filled meanwhile): a position that opened since is announced in a
+  further `clx_plan` of the same `command_id`, and the actions of all of them make up the panic close.
+
+### `clx_summary`
+
+The end of a `panic_close`: one result per action of the plans (accounts in the order listed), sent when every action is terminal or
+the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
+get an empty plan and an immediate summary.
+
+```json
+{"v":1,"type":"clx_summary","command_id":"c1c1...","results":[
+  {"action":{"account":"CT-1","target":"order","target_id":"O-20261219-000002","symbol":"EURUSD",
+             "child_command_id":"c1c1....1","order_command_id":"0b9c..."},"outcome":"canceled"},
+  {"action":{"account":"CT-1","target":"position","target_id":"55709243","symbol":"EURUSD",
+             "child_command_id":"c1c1....2"},"outcome":"unknown","reason":"no terminal answer by the deadline; nothing is resent"}]}
+```
+
+`outcome` is `canceled`, `closed`, `rejected` (`reason` is the venue's or NautilusTrader's text, verbatim: the
+`cancel_rejected`, `rejected` or `denied` reason), `filled` (an order that filled instead of canceling), `unknown` (no
+terminal answer by the deadline: it stays unknown and nothing is resent) or `not_closed` (the account's execution
+client was not connected, so nothing was sent). A position that was already closed when the closes began is `closed`
+with a `reason` saying so.
+
 ### `error`
 
 A protocol-level refusal: the command never reached NautilusTrader. Distinct from `denied` (NautilusTrader risk),
@@ -367,7 +413,7 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 
 Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
 `unknown_position`, `not_owned` (`close_position`),
-`invalid_value`, `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
+`invalid_value` (also an empty, blank or repeated `panic_close` account list), `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
 market order), `busy` (second connection).
 
@@ -426,6 +472,32 @@ Otherwise it answers `command_received`, builds a market order (opposite side, t
 reduce-only, GTC) and submits it through the risk engine tied to that position (`SubmitOrder.position_id`). Its
 `order_event` lines carry this `command_id`, as for `submit_order`. On a cTrader account the order is sent as
 `ProtoOAClosePositionReq` (§ cTrader account).
+
+### `panic_close`
+
+```json
+{"v":1,"type":"panic_close","command_id":"c1c1...","accounts":["CT-1","SIM-001"]}
+```
+
+The panic close (CLX, `VISION.md` § Product principles). The Gateway names the accounts the caller may trade;
+`accounts` has at least one account, none blank, none repeated (`invalid_value`), and every account must be
+configured (`unknown_account` refuses the whole command, nothing is sent). A repeated `command_id` for the same
+accounts is acknowledged as a duplicate and does nothing else; for other accounts it is `invalid_value`.
+
+For each account, independently of the others, the engine:
+
+1. cancels every working order of the account in NautilusTrader's cache, whoever owns it (TickBrew's, from elsewhere,
+   or held by the `OrderEmulator`), through the path of `cancel_order`;
+2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes;
+3. reads the account's open positions again and closes each, whoever opened it (the `not_owned` refusal of
+   `close_position` does not apply: this is an explicit user action), through the path of `close_position`
+   (reduce-only market order tied to the position; on a cTrader account `ProtoOAClosePositionReq`).
+
+The answer is `command_received` (`client_order_id` empty), then `clx_plan`, then the `order_event` and
+`position_event` lines of the actions, then `clx_summary`. A position whose single close is already in flight is not
+closed twice. When NautilusTrader's execution engine reports the account's client as not connected, its actions are
+reported `not_closed` and nothing is sent. Nothing is ever resent: an action without a terminal answer by the
+deadline is `unknown` and stays so.
 
 Every command is answered with exactly one `command_received` or `error`. Then NautilusTrader's events follow as
 `order_event` and `position_event` lines.
