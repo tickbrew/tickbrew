@@ -395,3 +395,21 @@ async fn rejected_close_leaves_the_position_open_and_the_exit_nonzero() {
         "any left_open makes the exit nonzero"
     );
 }
+
+#[tokio::test]
+async fn a_clean_two_event_close_leaves_nothing_open() {
+    // cTrader answers a close ORDER_ACCEPTED (position still open) then ORDER_FILLED (closed).
+    let mock = Mock {
+        close_two_events: true,
+        ..Mock::default()
+    };
+    let (_, r, l) = go(mock, |_| {}).await;
+    assert_eq!(r.unwrap().unknown, 0);
+    let sum = events(&l, "stops_summary");
+    assert_eq!(
+        sum[0]["left_open"].as_array().unwrap().len(),
+        0,
+        "{:?}",
+        sum[0]
+    );
+}

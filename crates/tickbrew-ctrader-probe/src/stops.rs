@@ -344,20 +344,26 @@ impl Flow {
                     return Err(e);
                 }
             };
-            let still_open = positions(&a).into_iter().find(|&(p, _, status, _)| {
-                p == pid && status != ProtoOaPositionStatus::PositionStatusClosed as i32
-            });
-            if let Some((_, reported, ..)) = still_open {
-                self.left_open
-                    .push(json!({"positionId":pid,"volume":reported,
-                    "state":format!("position still reported open after close ({})", labels(&a))}));
-            } else if !is_exec(&a, ProtoOaExecutionType::OrderFilled) {
+            // Confirmed closed: an `ORDER_FILLED` arrived and the last event reporting the position
+            // says closed (cTrader first answers `ORDER_ACCEPTED` with the position still open).
+            if !is_exec(&a, ProtoOaExecutionType::OrderFilled) {
                 eprintln!(
                     "ctrader-probe: position {pid} not confirmed closed ({})",
                     labels(&a)
                 );
                 self.left_open
                     .push(json!({"positionId":pid,"state":labels(&a)}));
+            } else if let Some((_, reported, ..)) = positions(&a)
+                .into_iter()
+                .rev()
+                .find(|&(p, ..)| p == pid)
+                .filter(|&(_, _, status, _)| {
+                    status != ProtoOaPositionStatus::PositionStatusClosed as i32
+                })
+            {
+                self.left_open
+                    .push(json!({"positionId":pid,"volume":reported,
+                    "state":format!("position still reported open after close ({})", labels(&a))}));
             }
         }
         Ok(())

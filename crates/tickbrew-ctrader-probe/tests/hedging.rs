@@ -455,3 +455,42 @@ async fn the_deal_price_is_a_decimal_string() {
         .unwrap();
     assert_eq!(partial["answer"][0]["deal"]["executionPrice"], "1.10005");
 }
+
+#[tokio::test]
+async fn real_two_event_closes_leave_nothing_open() {
+    let mock = Mock {
+        close_two_events: true,
+        hedge: Some(Hedge {
+            add_grows: true,
+            ..Hedge::default()
+        }),
+        ..Mock::default()
+    };
+    let (s, r, l) = go(mock, |_| {}).await;
+    assert_eq!(r.unwrap().unknown, 0);
+    assert_eq!(summary(&l)["left_open"], serde_json::json!([]));
+    assert_eq!(
+        s.count(P::ProtoOaClosePositionReq),
+        2,
+        "partial close and one cleanup close"
+    );
+}
+
+#[tokio::test]
+async fn a_two_event_partial_close_keeps_the_remaining_volume_tracked() {
+    let mock = Mock {
+        close_two_events: true,
+        hedge: Some(Hedge {
+            add_grows: true,
+            ..Hedge::default()
+        }),
+        ..Mock::default()
+    };
+    let (s, _, _) = go(mock, |_| {}).await;
+    let closes: Vec<_> = sent(&s).into_iter().filter(|x| x.0 == CLOSE).collect();
+    assert_eq!(
+        closes,
+        vec![(CLOSE, Some(V), Some(1001)), (CLOSE, Some(V), Some(1001))],
+        "the partial close, then the cleanup close of the remaining v, once"
+    );
+}

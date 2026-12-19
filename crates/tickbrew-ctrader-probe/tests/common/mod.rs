@@ -87,6 +87,9 @@ pub struct Mock {
     pub cancel_fills: Option<i64>,
     /// Answer a close with an order error instead of a fill.
     pub close_error: bool,
+    /// Answer a close as cTrader does: `ORDER_ACCEPTED` (position still open at its current
+    /// volume), then `ORDER_FILLED` (closed, or open with the remaining volume).
+    pub close_two_events: bool,
     pub sl: SlAnswer,
     pub hedge: Option<Hedge>,
     pub bid: u64,
@@ -108,6 +111,7 @@ impl Default for Mock {
             stop_new: StopNew::Accept,
             cancel_fills: None,
             close_error: false,
+            close_two_events: false,
             sl: SlAnswer::Replaced,
             hedge: None,
             bid: 110_000,
@@ -258,7 +262,7 @@ fn open_position(sim: &mut Sim, volume: i64) -> i64 {
 }
 
 /// Answers `ReconcileReq`, market `NewOrderReq` and `ClosePositionReq` from the hedging model.
-fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMessage>> {
+fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<Vec<ProtoMessage>> {
     let id = &m.client_msg_id;
     let t = m.payload_type;
     if t == P::ProtoOaReconcileReq as u32 {
@@ -402,7 +406,18 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, sim: &mut Sim) -> Option<Vec<ProtoMe
             }),
             ..Default::default()
         };
-        return Some(vec![wrap(P::ProtoOaExecutionEvent as u32, &e, id.clone())]);
+        let filled = wrap(P::ProtoOaExecutionEvent as u32, &e, id.clone());
+        if two {
+            let accepted = exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            );
+            return Some(vec![accepted, filled]);
+        }
+        return Some(vec![filled]);
     }
     None
 }
@@ -435,7 +450,7 @@ fn script(m: &ProtoMessage, cfg: &Mock, sim: &mut Sim) -> Vec<ProtoMessage> {
         )];
     }
     if let Some(h) = cfg.hedge
-        && let Some(v) = hedge_script(m, h, sim)
+        && let Some(v) = hedge_script(m, h, cfg.close_two_events, sim)
     {
         return v;
     }
@@ -704,13 +719,24 @@ fn script(m: &ProtoMessage, cfg: &Mock, sim: &mut Sim) -> Vec<ProtoMessage> {
         if cfg.close_error {
             return vec![order_error(None, Some(r.position_id), id)];
         }
-        vec![exec_pos(
+        let filled = exec_pos(
             ProtoOaExecutionType::OrderFilled,
             62,
             None,
             Some(position(r.position_id, r.volume, true)),
             None,
-        )]
+        );
+        if cfg.close_two_events {
+            let accepted = exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, r.volume, false)),
+                None,
+            );
+            return vec![accepted, filled];
+        }
+        vec![filled]
     } else if is(P::ProtoOaCancelOrderReq) {
         let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
         if let Some(v) = cfg.cancel_fills {
