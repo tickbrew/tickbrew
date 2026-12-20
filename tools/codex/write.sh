@@ -45,7 +45,7 @@ fi
 
 preamble="$rules
 
-Running under codex exec in a sandbox: writes are confined to this worktree$( [[ -n "${CARGO_TARGET_DIR:-}" ]] && echo " and CARGO_TARGET_DIR" ).
+Running under codex exec in a sandbox: writes are confined to this worktree${CARGO_TARGET_DIR:+ and CARGO_TARGET_DIR}.
 Local sockets are allowed so tests can bind 127.0.0.1 and Unix sockets. Network use is limited to the local machine:
 never connect to any outside host (no curl, wget, pip, npm install, cargo fetch or update, no git fetch or push).
 Build offline: every cargo command takes --offline (all crates are already in the local registry).

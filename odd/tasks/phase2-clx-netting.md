@@ -104,10 +104,10 @@ per-account position virtualization settings with netting over hedging first, pl
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
-| T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
+| T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (a), (e), (f) pending | `114a62c` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) CLI probes done (L19, Codex `gpt-6.1-sol`, Risk: none); (a), (e), (f) Gateway probes pending | `114a62c`, `411bb23` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -355,3 +355,33 @@ strategy applies when the maintainer asks to publish.
   `PendingCancel` entered between plan and send keeps the client's child id; the piped-yes test tolerates
   `BrokenPipe`; serve passes the fault-switch variables to the engine child. Maintainer choice for T5 (verbatim):
   "Sí, con posición externa (Recomendado)".
+- **L19 (2026-12-20, orchestrator).** T8 (f) CLI unit (Codex `gpt-6.1-sol`, about 4 min, 1.03 M tokens, Codex 5h
+  +4%; prompt and report `/var/tmp/tickbrew-phase2/codex/t8f-cli*`): tests only in `crates/tickbrew/tests/cli.rs`
+  (+212 -10), inside its surfaces: PTY confirmation (`yes`, ` YES `, `no`, blank, EOF) through Python's `pty`; the
+  piped-yes test tolerates only `BrokenPipe`; `clx_preserves_outcomes_when_stdout_fails` uses a preclosed pipe and
+  `/dev/full` instead of a 128 KiB body, with a full-read control; `serve` passes `TICKBREW_FAULT_SWITCHES` and
+  `TICKBREW_FAULT_LINK_DELAY_SECS` to the engine child (`/proc` environment, Linux, feature-gated). No RED: the
+  probes passed on the base (no production defect). Orchestrator at `411bb23`: `cargo test --workspace` 685 passed,
+  0 failed; `cli --features fault-switches` 56 passed; workspace clippy `-D warnings` clean
+  (`/var/tmp/tickbrew-phase2/t8f-suite.log`). Neon (`/var/tmp/tickbrew-phase2/review-t8f-cli.md`): NO BLOCKERS; major, confirmed (`serve.rs` does not touch the
+  child's environment): the serve test is gated on `fault-switches`, so CI never runs it; minors: the PTY test does not
+  wait for the position to open, `python3` `unwrap`, `/proc` children loop can hit `NotFound`; pre-existing:
+  `/dev/full` without a Linux gate, the final `clx_done` write failure is not exercised. Correction batch on Codex
+  `gpt-6.1-sol` (`t8f-cli-fix-prompt.md`). `tools/codex/write.sh` fixed: without `CARGO_TARGET_DIR` the preamble's
+  `$( [[ -n ... ]] && echo ...)` returned 1 under `set -e` and the script exited 1 silently; now `${VAR:+...}`.
+- **L20 (2026-12-20, orchestrator).** T5 with the maintainer's choice "Sí, con posición externa (Recomendado)",
+  confirmed again in this thread ("Sí, procede (Recomendado)"). Logs `/var/tmp/tickbrew-phase2/t5/sim-run.log` and
+  `demo-run.log`; config outside the repository (mode 600, credentials path only). Simulator (SIM-001 hedging, SYN):
+  3 market positions (2 long, 1 short), 1 venue limit, 1 local-custody limit; `tickbrew clx <account>` with stdin not a
+  terminal exit 7, nothing sent; `clx --yes` exit 0, 2 `canceled` then 3 `closed`, `complete: true`; after: 3
+  positions `closed` flat, both limits `canceled`, 3 closing market orders `filled`; `clx --yes --all` on the empty
+  account exit 0, `counts: {}`, `complete: true`. Demo 49906084 (login 10161651, BTCUSD, 2026-12-20 15:39-15:42
+  UTC): before, no open position and no order; the maintainer opened one external position from the cTrader app
+  (55737103, short 0.01; asked for a buy, opened a sell, which does not change the test); through the Gateway one
+  market buy 0.01 (55737104, filled) and one buy limit at 70% of the bid (guarded: abort without a bid or out of range;
+  `accepted`); `clx --yes` exit 0: the limit `canceled`, then 55737103 and 55737104 `closed`, `complete: true`;
+  after, no open position and no working order, equal to the state before. Engine log: 30 errors "deal ... was left
+  out of the reconciliation: symbol 1 is not a configured instrument" for historical deals of earlier runs (the config
+  loads only BTCUSD), no other error or warning. Observation: an `exec` submit returned exit 0 with the order still
+  `submitted` (the contract follows it only until it leaves `forwarded`/`received`), and it was `filled` or `accepted`
+  seconds later. Session stopped; no TickBrew process left.
