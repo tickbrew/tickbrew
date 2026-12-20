@@ -73,11 +73,13 @@ pub fn help(command: &str) -> String {
              stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
              POST panic_close once with a new UUID v4; nothing is ever resent.\n\
              Output: JSON lines, flushed per line: each Gateway result unchanged, then clx_done with command_id,\n\
-             accounts, complete, counts by outcome and reason when present. On exit 5 an unknown line precedes the results and summary.\n\n\
-             {options}\n  0 every result canceled, closed or filled, and complete: true\n\
-               5 unknown outcome (any unknown result, complete: false, or reply lost after sending); wins over 6\n\
-               6 rejected or not_closed result, with no unknown outcome\n\
-               7 not confirmed; nothing was sent (pass --yes)",
+             accounts, complete, counts by outcome and reason when present. Exit 0 requires every result canceled,\n\
+             closed or filled, and complete: true.\n\n\
+             {options}\n  5 unknown outcome (any unknown result, complete: false, or reply lost after sending); wins over 6\n  \
+             6 rejected or not_closed result, with no unknown outcome\n  \
+             7 not confirmed; nothing was sent (pass --yes)\n\n\
+             On exit 5 the line {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} precedes the results and summary.\n\
+             A lost reply prints only that unknown line. Nothing is ever resent automatically.",
             options = clx_common_options()
         ),
         "read" => format!(
@@ -116,7 +118,7 @@ pub fn help(command: &str) -> String {
 fn clx_common_options() -> String {
     let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
     format!(
-        "{options}\n  --all                every account you may trade\n  --yes                skip confirmation\n  \
+        "{options}\n  --all                 every account you may trade\n  --yes                 skip confirmation\n  \
         --timeout <secs>      client deadline (default {CLX_TIMEOUT_SECS:.0} s)\n\n\
         Default: Gateway 21 s (2 x 10 s phases + 1 s) plus 9 s client allowance.\n\
         For a longer Gateway configuration, set --timeout above 2 x clx_deadline_ms / 1000 + 1.\n\n{rest}"
@@ -423,6 +425,9 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
         None => return Err("missing <path>".into()),
         Some(p) => normalize_path(p)?,
     };
+    if command == "clx" && path.contains('?') {
+        return Err("clx takes no query (?...) in its path".into());
+    }
     if command == "clx" && !parsed.all {
         let segments: Vec<_> = path.split('/').collect();
         if segments.len() != 5 || segments[0] != "adapter" || segments.iter().any(|s| s.is_empty())
@@ -433,7 +438,7 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
             );
         }
     }
-    if matches!(command, "exec" | "clx") && path.contains('?') {
+    if command == "exec" && path.contains('?') {
         return Err(
             "exec takes no query (?...) in its path; put the parameters in the JSON body".into(),
         );

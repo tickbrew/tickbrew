@@ -457,7 +457,7 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   `clx_deadline_ms`, set the client timeout above `2 * clx_deadline_ms / 1000 + 1` seconds.
 - `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`) or
   the HTTP form (`adapter/sim/TickBrew/sim/SIM-001/orders`, with or without a leading `/`); both are sent as the
-  HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` does not. A path with
+  HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` and `clx` do not. A path with
   whitespace, a control character or `#`, or an empty path is a usage error (exit 2). Only a lowercase scheme
   followed by `:/`, `:?` or nothing (`adapter:`) is rewritten; any other text with a colon is sent as given. The follow-up reads of an `exec` use the order's path under the same account.
 - Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
@@ -471,15 +471,17 @@ Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection los
 `2` usage error; `3` refused (HTTP 400/401/403/404/409; the contract error JSON is printed on stderr as one line and
 nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
-failure before the request was written); `5` unknown outcome of `exec` (the request was sent and the reply was
-lost, the client deadline expired, or the order or command is `unknown`); `6` the order was denied (engine risk) or
+failure before the request was written); `5` unknown outcome of `exec` or `clx` (the request was sent and the reply was
+lost, the client deadline expired, the order or command is `unknown`, or CLX has an `unknown` result or
+`complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
-an outcome printed with its reason.
+an outcome printed with its reason; also a CLX `rejected` or `not_closed` result when no outcome is unknown.
+`7` CLX not confirmed; nothing was sent (pass `--yes`).
 
 `2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid
 token, all detected before any connection is opened. A `watch` handshake failure after the TCP connection exists,
 including a missing `tickbrew.v1` subprotocol in the 101 reply, is exit `1`. A 503 is `engine_unavailable` (4) only
-with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec`).
+with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec` and `clx`).
 
 On exit `5` the CLI prints `{"state":"unknown","command_id":"<id>","path":"<path>"}` on stdout (`command_id`
 omitted when the body has none). It never resends: query the order, or retry by hand with the same `command_id`

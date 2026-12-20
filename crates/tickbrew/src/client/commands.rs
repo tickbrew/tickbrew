@@ -676,8 +676,8 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
             let count = counts.entry(outcome).or_insert(json!(0));
             *count = json!(count.as_u64().unwrap() + 1);
         }
-        if let Err(code) = out_line(&result.to_string()) {
-            return code;
+        if let Err(write_code) = out_line(&result.to_string()) {
+            return if code == OK { write_code } else { code };
         }
     }
     let mut done = json!({"type":"clx_done","command_id":id,"accounts":reply["accounts"],
@@ -685,8 +685,8 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
     if let Some(reason) = reply.get("reason") {
         done["reason"] = reason.clone();
     }
-    if let Err(code) = out_line(&done.to_string()) {
-        return code;
+    if let Err(write_code) = out_line(&done.to_string()) {
+        return if code == OK { write_code } else { code };
     }
     code
 }
