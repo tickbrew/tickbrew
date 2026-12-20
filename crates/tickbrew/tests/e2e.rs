@@ -4775,13 +4775,18 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
         ID_B,
         None,
     ));
-    let snapshot = serde_json::from_value(json!({
+    let snapshot_value = json!({
         "v":1,"type":"order_snapshot","command_id":ID_A,"account":"SIM-001","symbol":"SYN",
         "client_order_id":"O-restored","venue_order_id":"V-restored","side":"buy","order_type":"limit",
         "quantity":"10","price":"99.75","trigger_price":null,"status":"partially_filled",
         "filled_qty":"2","avg_px":"99.75","custody":"venue","stop_in_market":null,
         "reduce_only":false,"closes_position":null,"ts_event":42,"ts_init":43
-    })).unwrap();
+    });
+    let mut unconfigured = snapshot_value.clone();
+    unconfigured["account"] = json!("SIM-999");
+    unconfigured["command_id"] = json!(ID_D);
+    stub.send(&serde_json::from_value(unconfigured).unwrap());
+    let snapshot = serde_json::from_value(snapshot_value).unwrap();
     stub.send(&snapshot);
     server.wait_order("dev-alice", "SIM-001", ID_A, |o| {
         o["state"] == "partially_filled"
@@ -4792,21 +4797,51 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
     assert_eq!(list["orders"][0]["command_id"], ID_A);
     assert_eq!(list["orders"][0]["state"], "partially_filled");
     assert_eq!(list["orders"][0]["filled_quantity"], "2");
-    assert!(matches!(
-        server.get(&order_url(ID_A), Some("dev-bob")).0,
-        403 | 404
-    ));
-    assert!(matches!(
-        server
-            .post(
-                &order_url(ID_A),
-                "dev-bob",
-                &json!({"op":"cancel","command_id":ID_C})
-            )
-            .0,
-        403 | 404
-    ));
+    assert_eq!(
+        list["orders"][0]["path"],
+        "adapter:/sim/TickBrew/sim/SIM-001"
+    );
+    assert_eq!(
+        server.get(&orders_path("SIM-002"), Some("dev-bob")),
+        (200, json!({"orders":[]}))
+    );
+    let (status, body) = server.get(&order_url(ID_D), Some("dev-alice"));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("not_found"))
+    );
+    // The valid snapshot follows the unconfigured snapshot on the same socket, so it is a processing barrier.
+    for path in [
+        order_url(ID_A),
+        format!("{}/{}", orders_path("SIM-002"), ID_A),
+    ] {
+        let expected = if path == order_url(ID_A) {
+            (403, Some("forbidden"))
+        } else {
+            (404, Some("not_found"))
+        };
+        let (status, body) = server.get(&path, Some("dev-bob"));
+        assert_eq!((status, body["error"]["code"].as_str()), expected);
+        for body in [
+            json!({"op":"cancel","command_id":ID_C}),
+            json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
+        ] {
+            let (status, reply) = server.post(&path, "dev-bob", &body);
+            assert_eq!((status, reply["error"]["code"].as_str()), expected);
+        }
+    }
     assert!(stub.commands.try_recv().is_err());
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        "dev-alice",
+        &json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "modify_order");
+    assert_eq!(sent["command_id"], ID_B);
+    assert_eq!(sent["order_command_id"], ID_A);
+    assert_eq!(sent["price"], "99.50");
     let (status, body) = server.post(
         &order_url(ID_A),
         "dev-alice",
