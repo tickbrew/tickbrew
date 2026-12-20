@@ -238,11 +238,10 @@ fn place_resting_order(
 /// An open (venue) limit order, not an engine-held one (those are T5 / S10), is in the cache database after a
 /// clean stop, and a restarted engine loads it: a new order gets a fresh id and is accepted.
 #[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
 fn a_resting_order_survives_a_restart_in_the_cache_database() {
-    let Ok(addr) = std::env::var("TICKBREW_TEST_VALKEY") else {
-        eprintln!("skipped: set TICKBREW_TEST_VALKEY=host:port to run against a Valkey server");
-        return;
-    };
+    let addr = std::env::var("TICKBREW_TEST_VALKEY")
+        .expect("set TICKBREW_TEST_VALKEY=host:port to run against a Valkey server");
     let (host, port) = addr.rsplit_once(':').expect("host:port");
     let host = host.trim_start_matches('[').trim_end_matches(']');
     // The engine's trader id is fixed (`TICKBREW-001`), so the test needs a database without its keys.
