@@ -314,6 +314,51 @@ impl Handshake {
                     ) => {
                         reader_link.clx().apply_engine(&msg);
                     }
+                    Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
+                        if let EngineMessage::OrderSnapshot {
+                            account,
+                            command_id,
+                            symbol,
+                            side,
+                            order_type,
+                            quantity,
+                            price,
+                            trigger_price,
+                            stop_in_market,
+                            custody,
+                            closes_position,
+                            ..
+                        } = &msg
+                        {
+                            let reported = directory.by_wire(account).map(|account| {
+                                let kind = account
+                                    .instruments
+                                    .iter()
+                                    .find(|i| i.symbol == *symbol)
+                                    .map(|i| i.kind.clone())
+                                    .unwrap_or_default();
+                                NewOrder {
+                                    command_id: command_id.clone(),
+                                    account: account.key,
+                                    symbol: symbol.clone(),
+                                    kind,
+                                    side: match side {
+                                        tickbrew_proto::Side::Buy => "buy",
+                                        tickbrew_proto::Side::Sell => "sell",
+                                    }
+                                    .into(),
+                                    order_type: order_type.as_str().into(),
+                                    quantity: quantity.clone(),
+                                    price: price.clone(),
+                                    trigger_price: trigger_price.clone(),
+                                    stop_in_market: *stop_in_market,
+                                    custody: *custody,
+                                    closes_position: closes_position.clone(),
+                                }
+                            });
+                            orders.apply_engine_with_close(&msg, reported);
+                        }
+                    }
                     Ok(msg @ EngineMessage::OrderEvent { .. }) => {
                         if let EngineMessage::OrderEvent {
                             account,

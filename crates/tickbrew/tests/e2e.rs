@@ -4764,3 +4764,57 @@ fn panic_close_evicted_id_conflicts_with_every_order_command() {
         Err(mpsc::RecvTimeoutError::Timeout)
     );
 }
+
+#[test]
+fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    stub.send(&stub_event(
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        ID_B,
+        None,
+    ));
+    let snapshot = serde_json::from_value(json!({
+        "v":1,"type":"order_snapshot","command_id":ID_A,"account":"SIM-001","symbol":"SYN",
+        "client_order_id":"O-restored","venue_order_id":"V-restored","side":"buy","order_type":"limit",
+        "quantity":"10","price":"99.75","trigger_price":null,"status":"partially_filled",
+        "filled_qty":"2","avg_px":"99.75","custody":"venue","stop_in_market":null,
+        "reduce_only":false,"closes_position":null,"ts_event":42,"ts_init":43
+    })).unwrap();
+    stub.send(&snapshot);
+    server.wait_order("dev-alice", "SIM-001", ID_A, |o| {
+        o["state"] == "partially_filled"
+    });
+    let (status, list) = server.get(&orders_path("SIM-001"), Some("dev-alice"));
+    assert_eq!(status, 200);
+    assert_eq!(list["orders"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["orders"][0]["command_id"], ID_A);
+    assert_eq!(list["orders"][0]["state"], "partially_filled");
+    assert_eq!(list["orders"][0]["filled_quantity"], "2");
+    assert!(matches!(
+        server.get(&order_url(ID_A), Some("dev-bob")).0,
+        403 | 404
+    ));
+    assert!(matches!(
+        server
+            .post(
+                &order_url(ID_A),
+                "dev-bob",
+                &json!({"op":"cancel","command_id":ID_C})
+            )
+            .0,
+        403 | 404
+    ));
+    assert!(stub.commands.try_recv().is_err());
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        "dev-alice",
+        &json!({"op":"cancel","command_id":ID_C}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "cancel_order");
+    assert_eq!(sent["command_id"], ID_C);
+    assert_eq!(sent["order_command_id"], ID_A);
+}
