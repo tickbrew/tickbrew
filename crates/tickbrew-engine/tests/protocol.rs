@@ -5630,8 +5630,7 @@ fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position
         "exactly one closing order: {msgs:?}"
     );
     assert_eq!(count_of(&msgs, OrderEventKind::Filled), 1, "{msgs:?}");
-    // The sandbox fills the single close before the panic close looks (the race itself is covered by the unit
-    // tests of `node.rs`), so the position is closed by the single close and the panic close reports it so.
+    // The position is closed once, by the single close.
     assert_eq!(
         msgs.iter()
             .filter(|m| matches!(
@@ -5645,16 +5644,19 @@ fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position
         1,
         "{msgs:?}"
     );
-    // Whatever the panic close planned for the position, it is the single close's command id or nothing.
-    for action in clx_actions(&msgs, CLX_ID1) {
-        assert_eq!(action.target, ClxTarget::Position, "{action:?}");
-        assert_eq!(action.child_command_id, CLOSE_ID1, "{action:?}");
-    }
-    let summaries = clx_summaries(&msgs, CLX_ID1);
-    assert!(
-        summaries[0].iter().all(|r| r.outcome == ClxOutcome::Closed),
-        "{summaries:?}"
-    );
+    // The single close is still in flight when the panic close looks (both commands were sent back to back), so
+    // the panic close adopts it: one action for the position under the single close's command id, no close of its
+    // own (one closing order above), and the position reported closed.
+    let actions = clx_actions(&msgs, CLX_ID1);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0].target, ClxTarget::Position, "{actions:?}");
+    assert_eq!(actions[0].child_command_id, CLOSE_ID1, "{actions:?}");
+    let results: Vec<ClxResult> = clx_summaries(&msgs, CLX_ID1)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].outcome, ClxOutcome::Closed, "{results:?}");
 }
 
 #[test]

@@ -332,8 +332,10 @@ One per conversion step, after the event that caused it:
 - `stage` `market_submitted`: `cancel_first` only; the stop was canceled and the market order for `quantity` is
   submitted. Comes before its first `order_event`.
 - `stage` `aborted`: no market order was sent. `reason` says why (`stop_filled`, `cancel_rejected` with
-  NautilusTrader's text, the stop's terminal status, or `panic_close`: a panic close is acting on the account, so
-  the conversion submits nothing, whatever its route).
+  NautilusTrader's text, the stop's terminal status, or `panic_close`: a panic close began on the account, so the
+  conversion submits nothing, whatever its route). It is sent when the panic close starts for every conversion of
+  the account in progress (queued or waiting for its stop's cancel), also on an offline account, and the
+  conversion never submits a market order afterwards, even if its step was already queued.
 - `cause_command_id` is the converted command: the `submit_order` (equal to `order_command_id`) or the
   `modify_order`.
 
@@ -390,7 +392,10 @@ The actions of a `panic_close`, sent right after its `command_received` and befo
   - A close in flight of a client that ends without closing the position (rejected, canceled, or filled with the
     position still open) keeps its own action and result (`rejected`, with the reason); the engine then closes the
     position under a new action with a new `child_command_id`, announced in a further `clx_plan` before its close is
-    sent. That close is a new decision on the confirmed state, not a resend.
+    sent. That close is a new decision on the confirmed state, not a resend. It is not sent once the account's close
+    phase has passed its deadline: the close that ended keeps its result. When a close of the position is open at
+    the moment the engine reserves its own (a client's `close_position` just accepted, or the follow-up of another
+    panic close), the action adopts it: it is announced again with that close's `command_id` and nothing is sent.
 - The plan lists the working orders and the positions open when the command was handled. A working order is every
   order of the account's venue that has not ended, including one not acknowledged yet (it is canceled when the venue
   acknowledges it, or reported `unknown` at the deadline with a reason saying that no cancel was sent). The positions
@@ -511,8 +516,9 @@ For each account, independently of the others, the engine:
 1. cancels every working order of the account in NautilusTrader's cache, whoever owns it (TickBrew's, from elsewhere,
    or held by the `OrderEmulator`), through the path of `cancel_order`;
 2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes (an
-   order the venue has not acknowledged yet is canceled once it is, and a pending `stop_in_market` conversion of the
-   account submits no market order meanwhile: its `conversion` line says `aborted` with the reason `panic_close`);
+   order the venue has not acknowledged yet is canceled once it is, and every `stop_in_market` conversion of the
+   account in progress when the command starts is aborted at once and submits no market order, now or later: its
+   `conversion` line says `aborted` with the reason `panic_close`);
 3. reads the account's open positions again and closes each, whoever opened it (the `not_owned` refusal of
    `close_position` does not apply: this is an explicit user action), through the path of `close_position`
    (reduce-only market order tied to the position; on a cTrader account `ProtoOAClosePositionReq`).

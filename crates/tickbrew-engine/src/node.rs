@@ -570,13 +570,18 @@ enum Conversion {
     /// Not converted.
     #[default]
     None,
-    /// A conversion job is queued; the order's events are not looked at for another one.
-    Queued,
+    /// A conversion job is queued; the order's events are not looked at for another one. `cause` and `submit`
+    /// are the job's, so a panic close can say what it aborted.
+    Queued { cause: String, submit: bool },
     /// `cancel_first`: the engine's cancel is in flight and the stop's terminal event is awaited. `cause` is the
     /// converted modify.
     Waiting { cause: String },
     /// The conversion has no further step to wait for.
     Done,
+    /// A panic close (CLX) began on the account while the conversion was in progress and ended it (its
+    /// `conversion` line said `aborted`, reason `panic_close`): whatever step is still queued for it submits no
+    /// market order.
+    PanicAborted,
 }
 
 /// A step of a conversion. It is queued from the order-event callback and run by the driver, because the
@@ -650,7 +655,7 @@ fn conversion_job(msg: &EngineMessage, meta: &OrderMeta) -> Option<Job> {
     let order = ClientOrderId::from(meta.client_order_id.as_str());
     let state = meta.conversion.borrow().clone();
     match state {
-        Conversion::Done | Conversion::Queued => None,
+        Conversion::Done | Conversion::Queued { .. } | Conversion::PanicAborted => None,
         Conversion::Waiting { cause } => {
             let job = match event {
                 OrderEventKind::Canceled => Job::Canceled {
@@ -718,7 +723,10 @@ fn conversion_job(msg: &EngineMessage, meta: &OrderMeta) -> Option<Job> {
                 }
                 record.converting = true;
             }
-            *meta.conversion.borrow_mut() = Conversion::Queued;
+            *meta.conversion.borrow_mut() = Conversion::Queued {
+                cause: cause.clone(),
+                submit,
+            };
             Some(Job::Start {
                 order,
                 cause,
@@ -1962,7 +1970,12 @@ async fn driver(
                     deadline: clx_deadline,
                     external_cancels: &external_cancels,
                 };
+                // Steps queued while the accounts were under a panic close run before it can end.
+                let under_clx = clx_active_accounts(&clx_runs);
                 clx_runs.retain_mut(|run| !clx_step(run, &env));
+                if let Err(e) = run_queued_jobs(&mut jobs_rx, &cache, trader_id, &meta, &accounts, &out, &under_clx) {
+                    fatal.raise(e);
+                }
             }
             _ = ticker.tick() => {
                 let sent = emit_quotes(&mut config);
@@ -1996,6 +2009,11 @@ async fn driver(
                                 external_cancels: &external_cancels,
                             };
                             clx_runs.push(clx_start(&spec, &env));
+                            // A step queued before the command was handled must not act on its accounts.
+                            let under_clx = clx_active_accounts(&clx_runs);
+                            if let Err(e) = run_queued_jobs(&mut jobs_rx, &cache, trader_id, &meta, &accounts, &out, &under_clx) {
+                                fatal.raise(e);
+                            }
                         }
                         NodeCommand::Shutdown => {
                             handle.stop();
@@ -2020,6 +2038,31 @@ async fn driver(
             return;
         }
     }
+}
+
+/// Runs the conversion steps already queued, with `panic_accounts` as the accounts under a panic close: a step
+/// of one of them submits no market order.
+fn run_queued_jobs(
+    jobs_rx: &mut mpsc::UnboundedReceiver<Job>,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    accounts: &[AccountDef],
+    out: &mpsc::UnboundedSender<EngineMessage>,
+    panic_accounts: &[String],
+) -> Result<(), String> {
+    let env = Env {
+        cache,
+        trader_id,
+        meta,
+        accounts,
+        out,
+        panic_accounts,
+    };
+    while let Ok(job) = jobs_rx.try_recv() {
+        convert(job, &env)?;
+    }
+    Ok(())
 }
 
 /// Waits, up to `limit`, until NautilusTrader's cache holds every quote of `sent`: the data engine has handed
@@ -2325,6 +2368,9 @@ fn convert(job: Job, env: &Env) -> Result<(), String> {
             cause,
             submit,
         } => {
+            if is_panic_aborted(env, &order) {
+                return Ok(());
+            }
             let stop = env.stop(&order)?;
             let stopped = env.cached(&order)?;
             if env.panic_accounts.contains(&stop.account.name) {
@@ -2410,6 +2456,9 @@ fn convert(job: Job, env: &Env) -> Result<(), String> {
             cause,
             leaves,
         } => {
+            if is_panic_aborted(env, &order) {
+                return Ok(());
+            }
             let stop = env.stop(&order)?;
             let stopped = env.cached(&order)?;
             if env.panic_accounts.contains(&stop.account.name) {
@@ -2436,6 +2485,9 @@ fn convert(job: Job, env: &Env) -> Result<(), String> {
             cause,
             reason,
         } => {
+            if is_panic_aborted(env, &order) {
+                return Ok(());
+            }
             let stop = env.stop(&order)?;
             let _ = env.out.send(env.line(
                 &stop,
@@ -2475,7 +2527,24 @@ fn abort_for_panic_close(
         Some("panic_close".into()),
     ));
     mark_done(env, order);
+    // The stop stays open for the panic close's cancel and for clients: no conversion step is left for it.
+    if let Some(record) = registry(&stop.commands).orders.get_mut(order.as_str()) {
+        record.converting = false;
+    }
     Ok(())
+}
+
+/// Whether a panic close already ended the conversion of `order` (its `conversion` line said `aborted`): a step
+/// still queued for it does nothing, whatever the panic close's state now.
+fn is_panic_aborted(env: &Env, order: &ClientOrderId) -> bool {
+    env.meta
+        .try_borrow()
+        .ok()
+        .and_then(|meta| {
+            meta.get(order)
+                .map(|m| *m.conversion.borrow() == Conversion::PanicAborted)
+        })
+        .unwrap_or(false)
 }
 
 /// Why a conversion found its stop already closed.
@@ -3303,6 +3372,11 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
         children: 0,
     };
     let mut plan = Vec::new();
+    // Before anything is planned or sent, offline accounts included: no conversion of these accounts is left
+    // to place a market order while, or after, the panic close acts.
+    for def in &spec.accounts {
+        clx_abort_conversions(&def.name, None, env);
+    }
     for def in &spec.accounts {
         let mut account = ClxAccount {
             def: def.clone(),
@@ -3335,6 +3409,59 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
     }
     run.accounts = accounts;
     run
+}
+
+/// Ends the conversions in progress (`stop_in_market = market`) of `account`, or only that of `only`, because a
+/// panic close is acting on it (`docs/protocol-v1.md` § `panic_close`, step 2): each `conversion` line says
+/// `aborted` with the reason `panic_close`, and the conversion is `PanicAborted`, so no step still queued for it
+/// places a market order. A conversion whose own cancel is in flight (`Waiting`) keeps that cancel and stays
+/// `converting` until its answer; one still queued sent none, so its order is no longer `converting` and the
+/// panic close's cancel can take it over. Returns whether it ended one.
+fn clx_abort_conversions(account: &str, only: Option<&ClientOrderId>, env: &ClxEnv) -> bool {
+    let mut lines = Vec::new();
+    {
+        let meta = env.meta.borrow();
+        for (id, m) in meta.iter() {
+            if m.account != account || only.is_some_and(|o| o != id) {
+                continue;
+            }
+            let (cause, route, queued) = match &*m.conversion.borrow() {
+                Conversion::Queued { cause, submit } => (
+                    cause.clone(),
+                    if *submit {
+                        ConversionRoute::Direct
+                    } else {
+                        ConversionRoute::CancelFirst
+                    },
+                    true,
+                ),
+                Conversion::Waiting { cause } => {
+                    (cause.clone(), ConversionRoute::CancelFirst, false)
+                }
+                _ => continue,
+            };
+            if queued && let Some(record) = registry(&m.commands).orders.get_mut(id.as_str()) {
+                record.converting = false;
+            }
+            *m.conversion.borrow_mut() = Conversion::PanicAborted;
+            lines.push(EngineMessage::Conversion {
+                stage: ConversionStage::Aborted,
+                account: m.account.clone(),
+                order_command_id: m.command_id.clone(),
+                cause_command_id: cause,
+                market_command_id: format!("{}{MARKET_ORDER_SUFFIX}", m.command_id),
+                route,
+                quantity: None,
+                reduce_only: None,
+                reason: Some("panic_close".into()),
+            });
+        }
+    }
+    let ended = !lines.is_empty();
+    for line in lines {
+        let _ = env.out.send(line);
+    }
+    ended
 }
 
 /// Adds an action for every working order of the account: every order of the venue that has not ended (open, in
@@ -3445,7 +3572,7 @@ fn conversion_cancel_in_flight(env: &ClxEnv, id: &ClientOrderId) -> bool {
     env.meta.borrow().get(id).is_none_or(|m| {
         !matches!(
             *m.conversion.borrow(),
-            Conversion::Queued | Conversion::None
+            Conversion::Queued { .. } | Conversion::None
         )
     })
 }
@@ -3464,6 +3591,7 @@ enum CancelStep {
 fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let mut retargeted = Vec::new();
     let mut to_send: Vec<OrderAny> = Vec::new();
+    let mut taken_over = Vec::new();
     for act in &mut account.acts {
         if act.result.is_some() {
             continue;
@@ -3498,6 +3626,12 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
                 } else if record.converting && conversion_cancel_in_flight(env, id) {
                     CancelStep::Await(None)
                 } else {
+                    if record.converting {
+                        // A conversion still queued: the panic close takes the stop over, so it is no longer
+                        // `converting` (its events then answer this cancel's `child_command_id`).
+                        record.converting = false;
+                        taken_over.push(*id);
+                    }
                     record.cancel = Some(act.action.child_command_id.clone());
                     registry
                         .commands
@@ -3528,6 +3662,9 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
             }
             CancelStep::Await(_) => {}
         }
+    }
+    for id in &taken_over {
+        clx_abort_conversions(&account.def.name, Some(id), env);
     }
     if !retargeted.is_empty() {
         clx_announce(&run.command_id, retargeted, env);
@@ -3688,27 +3825,57 @@ fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     if !announce.is_empty() {
         clx_announce(&run.command_id, announce, env);
     }
+    let mut readopted = Vec::new();
     for index in to_send {
-        clx_close_act(run, account, index, env);
+        readopted.extend(clx_close_act(run, account, index, env));
+    }
+    if !readopted.is_empty() {
+        clx_announce(&run.command_id, readopted, env);
     }
 }
 
-/// Sends the close of the position action `index` under its `child_command_id`.
-fn clx_close_act(run: &ClxRun, account: &mut ClxAccount, index: usize, env: &ClxEnv) {
+/// Sends the close of the position action `index` under its `child_command_id`. When a close of the position
+/// is already open (found under the lock that reserves this one), nothing is sent: the action adopts it, and is
+/// returned to be announced again with that close's `command_id`.
+fn clx_close_act(
+    run: &ClxRun,
+    account: &mut ClxAccount,
+    index: usize,
+    env: &ClxEnv,
+) -> Option<ClxAction> {
     let def = account.def.clone();
     let act = &mut account.acts[index];
     let ClxWatch::Position { id, close } = &mut act.watch else {
-        return;
+        return None;
     };
     match clx_send_close(run, &def, id, &act.action.child_command_id, env) {
-        Ok(client_order_id) => *close = Some(client_order_id),
-        Err(reason) => act.result = Some((ClxOutcome::Rejected, Some(reason))),
+        Ok(CloseSent::Sent(client_order_id)) => {
+            *close = Some(client_order_id);
+            None
+        }
+        Ok(CloseSent::Adopted(client_order_id, command_id)) => {
+            *close = Some(client_order_id);
+            act.adopted = true;
+            (act.action.child_command_id != command_id).then(|| {
+                act.action.child_command_id = command_id;
+                act.action.clone()
+            })
+        }
+        Err(reason) => {
+            act.result = Some((ClxOutcome::Rejected, Some(reason)));
+            None
+        }
     }
 }
 
 /// A position whose close in flight (a client's) ended without closing it gets a close of its own: a new action
 /// under a new `child_command_id`, announced before it is sent. The ended close keeps its own result.
 fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
+    if account.since.elapsed() >= env.deadline {
+        // Past the deadline a close sent now would be `unknown` on this very tick: the close that ended keeps
+        // its own result (`rejected`) and nothing is sent.
+        return;
+    }
     let mut spawned = Vec::new();
     for act in &mut account.acts {
         let ClxWatch::Position { id, .. } = &act.watch else {
@@ -3744,11 +3911,24 @@ fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         .map(|a| a.action.clone())
         .collect();
     clx_announce(&run.command_id, announce, env);
+    let mut readopted = Vec::new();
     for index in first..account.acts.len() {
         if account.acts[index].result.is_none() {
-            clx_close_act(run, account, index, env);
+            readopted.extend(clx_close_act(run, account, index, env));
         }
     }
+    if !readopted.is_empty() {
+        clx_announce(&run.command_id, readopted, env);
+    }
+}
+
+/// What `clx_send_close` did.
+enum CloseSent {
+    /// A close of the panic close's own was started: its closing order.
+    Sent(ClientOrderId),
+    /// A close of the position was already open (a client's, or another panic close's): its closing order and
+    /// its `command_id`. Nothing was sent.
+    Adopted(ClientOrderId, String),
 }
 
 /// Reserves a close of `position_id` under `child` and hands it to the close path of a single close.
@@ -3758,10 +3938,25 @@ fn clx_send_close(
     position_id: &PositionId,
     child: &str,
     env: &ClxEnv,
-) -> Result<ClientOrderId, String> {
+) -> Result<CloseSent, String> {
     let key = command_key(child);
     let client_order_id = {
         let mut registry = registry(&run.commands);
+        // The check for a close of the position that is open and the reservation of this one are one step
+        // under one lock: a client's `close_position` reserved a moment ago, or a close of another panic
+        // close, is adopted and no second close is sent.
+        if let Some((open_id, open_command)) = registry
+            .orders
+            .iter()
+            .find(|(_, o)| {
+                !o.closed
+                    && o.account == def.name
+                    && o.closes_position.as_deref() == Some(position_id.as_str())
+            })
+            .map(|(id, o)| (ClientOrderId::from(id.as_str()), o.command_id.clone()))
+        {
+            return Ok(CloseSent::Adopted(open_id, open_command));
+        }
         if registry.commands.contains_key(&key) {
             return Err(format!(
                 "command_id {child} is already used by another command"
@@ -3799,7 +3994,9 @@ fn clx_send_close(
         commands: Arc::clone(&run.commands),
     };
     match start_close(&spec, env.cache, env.trader_id, env.meta, env.out, true) {
-        Ok(()) => Ok(ClientOrderId::from(client_order_id.as_str())),
+        Ok(()) => Ok(CloseSent::Sent(ClientOrderId::from(
+            client_order_id.as_str(),
+        ))),
         Err((_, message)) => {
             release_close(&spec);
             Err(message)
@@ -4989,6 +5186,8 @@ mod tests {
         rx: mpsc::UnboundedReceiver<EngineMessage>,
         external: RefCell<HashMap<ClientOrderId, usize>>,
         commands: Commands,
+        /// NautilusTrader's execution engine, when a test registers a client in it.
+        exec: Option<Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>>,
     }
 
     impl Clx {
@@ -5001,13 +5200,14 @@ mod tests {
                 rx,
                 external: RefCell::new(HashMap::new()),
                 commands: Commands::default(),
+                exec: None,
             }
         }
 
         fn env(&self, deadline: Duration) -> ClxEnv<'_> {
             ClxEnv {
                 cache: &self.cache,
-                exec: None,
+                exec: self.exec.as_ref(),
                 trader_id: TraderId::from("TICKBREW-001"),
                 meta: &self.meta,
                 out: &self.out,
@@ -5436,5 +5636,662 @@ mod tests {
         };
         convert(job(), &env).unwrap();
         assert_eq!(cache.borrow().orders(None, None, None, None, None).len(), 2);
+    }
+
+    fn open_close_record(position_id: &str, command_id: &str) -> OrderRecord {
+        OrderRecord {
+            account: "SIM-001".into(),
+            symbol: String::new(),
+            order_type: OrderType::Market,
+            closed: false,
+            cancel: None,
+            modify: None,
+            converting: false,
+            closes_position: Some(position_id.into()),
+            command_id: command_id.into(),
+        }
+    }
+
+    /// Registers a stop of the account with the node (`meta`) and the server (`registry`) in `state`.
+    fn track_stop(clx: &Clx, id: &str, command_id: &str, state: Conversion, converting: bool) {
+        let meta = OrderMeta::new(
+            command_id,
+            id,
+            &clx.commands,
+            "SIM-001",
+            "SYN",
+            OrderType::Stop,
+            StopInMarket::Market,
+        );
+        *meta.conversion.borrow_mut() = state;
+        clx.meta.borrow_mut().insert(ClientOrderId::from(id), meta);
+        registry(&clx.commands).orders.insert(
+            id.into(),
+            OrderRecord {
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                order_type: OrderType::Stop,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting,
+                closes_position: None,
+                command_id: command_id.into(),
+            },
+        );
+    }
+
+    /// The `conversion` lines sent so far, as `(stage, cause_command_id, route, reason)`.
+    fn conversion_lines(
+        clx: &mut Clx,
+    ) -> Vec<(ConversionStage, String, ConversionRoute, Option<String>)> {
+        let mut lines = Vec::new();
+        while let Ok(msg) = clx.rx.try_recv() {
+            if let EngineMessage::Conversion {
+                stage,
+                cause_command_id,
+                route,
+                reason,
+                ..
+            } = msg
+            {
+                lines.push((stage, cause_command_id, route, reason));
+            }
+        }
+        lines
+    }
+
+    fn conversion_of(clx: &Clx, id: &str) -> Conversion {
+        clx.meta.borrow()[&ClientOrderId::from(id)]
+            .conversion
+            .borrow()
+            .clone()
+    }
+
+    /// Runs `job` as the node thread does once the panic close is over (`panic_accounts` empty).
+    fn convert_after_the_panic_close(clx: &Clx, job: Job) {
+        let accounts = vec![dev_account()];
+        let env = Env {
+            cache: &clx.cache,
+            trader_id: TraderId::from("TICKBREW-001"),
+            meta: &clx.meta,
+            accounts: &accounts,
+            out: &clx.out,
+            panic_accounts: &[],
+        };
+        convert(job, &env).unwrap();
+    }
+
+    /// Two working stops of `SIM-001`: `O-1` converting `cancel_first` (the engine's cancel is in flight) and
+    /// `O-2` whose conversion job is still queued.
+    fn clx_with_two_converting_stops() -> Clx {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        for id in ["O-1", "O-2"] {
+            add_limit(&cache, id, STRATEGY_ID);
+            accepted(&cache, id);
+        }
+        let clx = Clx::new(cache);
+        track_stop(
+            &clx,
+            "O-1",
+            "stop-1",
+            Conversion::Waiting {
+                cause: "modify-1".into(),
+            },
+            true,
+        );
+        track_stop(
+            &clx,
+            "O-2",
+            "stop-2",
+            Conversion::Queued {
+                cause: "modify-2".into(),
+                submit: false,
+            },
+            true,
+        );
+        clx
+    }
+
+    #[test]
+    fn a_panic_close_aborts_every_conversion_in_progress_and_no_queued_step_places_a_market_order()
+    {
+        let cancels = capture_cancels();
+        let mut clx = clx_with_two_converting_stops();
+        let _run = clx.start("clx", LONG);
+        let mut lines = conversion_lines(&mut clx);
+        lines.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            lines,
+            vec![
+                (
+                    ConversionStage::Aborted,
+                    "modify-1".to_string(),
+                    ConversionRoute::CancelFirst,
+                    Some("panic_close".to_string())
+                ),
+                (
+                    ConversionStage::Aborted,
+                    "modify-2".to_string(),
+                    ConversionRoute::CancelFirst,
+                    Some("panic_close".to_string())
+                ),
+            ]
+        );
+        assert_eq!(conversion_of(&clx, "O-1"), Conversion::PanicAborted);
+        assert_eq!(conversion_of(&clx, "O-2"), Conversion::PanicAborted);
+        // The engine's own cancel of O-1 is in flight and is awaited; O-2 had sent none, so the panic close
+        // cancels it.
+        assert_eq!(
+            *cancels.borrow(),
+            vec![("O-2".to_string(), STRATEGY_ID.to_string())]
+        );
+        // The steps still queued, during the panic close and after it, place nothing and say nothing more.
+        for job in [
+            Job::Canceled {
+                order: ClientOrderId::from("O-1"),
+                cause: "modify-1".into(),
+                leaves: Some("1".into()),
+            },
+            Job::Start {
+                order: ClientOrderId::from("O-2"),
+                cause: "modify-2".into(),
+                submit: false,
+            },
+            Job::Start {
+                order: ClientOrderId::from("O-1"),
+                cause: "modify-1".into(),
+                submit: true,
+            },
+        ] {
+            convert_after_the_panic_close(&clx, job);
+        }
+        assert_eq!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .len(),
+            2,
+            "no market order was placed"
+        );
+        assert!(conversion_lines(&mut clx).is_empty());
+    }
+
+    #[test]
+    fn an_offline_account_aborts_its_conversions_at_once_too() {
+        let _cancels = capture_cancels();
+        let mut clx = clx_with_two_converting_stops();
+        let clock: Rc<RefCell<dyn nautilus_common::clock::Clock>> =
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let mut engine = nautilus_execution::engine::ExecutionEngine::new(
+            Rc::clone(&clock),
+            Rc::clone(&clx.cache),
+            None,
+        );
+        engine
+            .register_client(Box::new(
+                nautilus_execution::engine::stubs::StubExecutionClient::new(
+                    ClientId::new("SIM1"),
+                    AccountId::from("SIM1-001"),
+                    Venue::new("SIM1"),
+                    OmsType::Hedging,
+                    Some(clock),
+                ),
+            ))
+            .unwrap();
+        clx.exec = Some(Rc::new(RefCell::new(engine)));
+        let mut run = clx.start("clx", LONG);
+        // Offline: the run is over at once and nothing was sent, yet the conversions were aborted.
+        assert_eq!(conversion_lines(&mut clx).len(), 2);
+        assert_eq!(conversion_of(&clx, "O-1"), Conversion::PanicAborted);
+        assert_eq!(conversion_of(&clx, "O-2"), Conversion::PanicAborted);
+        assert!(clx_active_accounts(std::slice::from_ref(&run)).is_empty());
+        convert_after_the_panic_close(
+            &clx,
+            Job::Canceled {
+                order: ClientOrderId::from("O-1"),
+                cause: "modify-1".into(),
+                leaves: Some("1".into()),
+            },
+        );
+        assert_eq!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .len(),
+            2
+        );
+        // The summary reports both orders as not canceled (not_closed), with the reason.
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        let mut results = Vec::new();
+        while let Ok(msg) = clx.rx.try_recv() {
+            if let EngineMessage::ClxSummary { results: r, .. } = msg {
+                results.extend(r);
+            }
+        }
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.outcome == ClxOutcome::NotClosed));
+        assert!(
+            results
+                .iter()
+                .all(|r| r.reason.as_deref().unwrap().contains("not connected"))
+        );
+    }
+
+    #[test]
+    fn a_not_connected_client_reports_its_positions_and_orders_as_not_closed_and_sends_nothing() {
+        let cancels = capture_cancels();
+        let (cache, _position_id) = cache_with_position("EXTERNAL");
+        add_limit(&cache, "O-1", STRATEGY_ID);
+        accepted(&cache, "O-1");
+        let mut clx = Clx::new(cache);
+        let clock: Rc<RefCell<dyn nautilus_common::clock::Clock>> =
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let mut engine = nautilus_execution::engine::ExecutionEngine::new(
+            Rc::clone(&clock),
+            Rc::clone(&clx.cache),
+            None,
+        );
+        engine
+            .register_client(Box::new(
+                nautilus_execution::engine::stubs::StubExecutionClient::new(
+                    ClientId::new("SIM1"),
+                    AccountId::from("SIM1-001"),
+                    Venue::new("SIM1"),
+                    OmsType::Hedging,
+                    Some(clock),
+                ),
+            ))
+            .unwrap();
+        clx.exec = Some(Rc::new(RefCell::new(engine)));
+        let mut run = clx.start("clx", LONG);
+        assert_eq!(clx.plans().len(), 2, "both are planned");
+        assert!(clx_step(&mut run, &clx.env(LONG)), "over at once");
+        let mut results = Vec::new();
+        while let Ok(msg) = clx.rx.try_recv() {
+            if let EngineMessage::ClxSummary { results: r, .. } = msg {
+                results.extend(r);
+            }
+        }
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.outcome == ClxOutcome::NotClosed));
+        assert!(
+            results
+                .iter()
+                .all(|r| r.reason.as_deref().unwrap().contains("not connected"))
+        );
+        assert!(cancels.borrow().is_empty(), "no cancel was sent");
+        assert!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .len()
+                == 1,
+            "no close was sent"
+        );
+    }
+
+    #[test]
+    fn the_cancel_a_panic_close_takes_over_from_a_queued_conversion_keeps_its_command_id_and_can_be_refused()
+     {
+        let _cancels = capture_cancels();
+        let clx = clx_with_two_converting_stops();
+        let mut clx = clx;
+        let _run = clx.start("clx", LONG);
+        let child = clx
+            .plans()
+            .into_iter()
+            .find(|a| a.target_id == "O-2")
+            .unwrap()
+            .child_command_id;
+        // The stop is no longer `converting`; the panic close's cancel is the one in flight.
+        {
+            let registry = registry(&clx.commands);
+            let record = &registry.orders["O-2"];
+            assert!(!record.converting);
+            assert_eq!(record.cancel.as_deref(), Some(child.as_str()));
+        }
+        let meta = clx.meta.borrow();
+        let o2 = &meta[&ClientOrderId::from("O-2")];
+        // Its events answer the panic close's child command.
+        assert_eq!(
+            o2.settle(OrderEventKind::PendingCancel, false).as_deref(),
+            Some(child.as_str())
+        );
+        // The venue refuses the cancel (the order stays open): the order is free for a client's cancel.
+        assert_eq!(
+            o2.settle(OrderEventKind::CancelRejected, false).as_deref(),
+            Some(child.as_str())
+        );
+        let registry = registry(&clx.commands);
+        assert_eq!(registry.orders["O-2"].cancel, None);
+        assert!(!registry.orders["O-2"].converting);
+    }
+
+    #[test]
+    fn a_conversion_step_of_an_account_under_a_panic_close_frees_the_order_it_aborts() {
+        let _cancels = capture_cancels();
+        let clx = clx_with_two_converting_stops();
+        let accounts = vec![dev_account()];
+        let under_clx = vec!["SIM-001".to_string()];
+        let env = Env {
+            cache: &clx.cache,
+            trader_id: TraderId::from("TICKBREW-001"),
+            meta: &clx.meta,
+            accounts: &accounts,
+            out: &clx.out,
+            panic_accounts: &under_clx,
+        };
+        // A conversion that began after the panic close did (no abort at its start): both kinds of start.
+        for (id, submit) in [("O-1", false), ("O-2", true)] {
+            set_queued(&clx, id, submit);
+            convert(
+                Job::Start {
+                    order: ClientOrderId::from(id),
+                    cause: "cause".into(),
+                    submit,
+                },
+                &env,
+            )
+            .unwrap();
+            assert!(
+                !registry(&clx.commands).orders[id].converting,
+                "{id} can be canceled or modified again"
+            );
+            assert_eq!(conversion_of(&clx, id), Conversion::Done);
+        }
+        assert_eq!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .len(),
+            2
+        );
+    }
+
+    fn set_queued(clx: &Clx, id: &str, submit: bool) {
+        *clx.meta.borrow()[&ClientOrderId::from(id)]
+            .conversion
+            .borrow_mut() = Conversion::Queued {
+            cause: "cause".into(),
+            submit,
+        };
+        registry(&clx.commands)
+            .orders
+            .get_mut(id)
+            .unwrap()
+            .converting = true;
+    }
+
+    #[test]
+    fn a_close_reserved_between_the_check_and_the_send_is_adopted_and_no_second_close_is_sent() {
+        let _cancels = capture_cancels();
+        let (cache, position_id) = cache_with_position("EXTERNAL");
+        let clx = Clx::new(cache);
+        // The client's close is reserved by the server after the panic close looked: `clx_send_close` is the
+        // one place that checks and reserves, under one lock.
+        registry(&clx.commands).orders.insert(
+            "O-client".into(),
+            open_close_record(&position_id, "client-close"),
+        );
+        let run = ClxRun {
+            command_id: "clx".into(),
+            commands: Arc::clone(&clx.commands),
+            accounts: Vec::new(),
+            children: 0,
+        };
+        let sent = clx_send_close(
+            &run,
+            &dev_account(),
+            &PositionId::from(position_id.as_str()),
+            "clx.1",
+            &clx.env(LONG),
+        )
+        .unwrap();
+        let CloseSent::Adopted(id, command) = sent else {
+            panic!("the open close of the client was adopted");
+        };
+        assert_eq!(id.as_str(), "O-client");
+        assert_eq!(command, "client-close");
+        assert!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
+        assert_eq!(registry(&clx.commands).orders.len(), 1);
+    }
+
+    #[test]
+    fn two_panic_closes_that_adopted_one_rejected_client_close_send_exactly_one_close() {
+        let _cancels = capture_cancels();
+        let (cache, position_id) = cache_with_position("EXTERNAL");
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "O-close".into(),
+            open_close_record(&position_id, "client-close"),
+        );
+        let mut run1 = clx.start("clx1", LONG);
+        let mut run2 = clx.start("clx2", LONG);
+        assert_eq!(clx.plans().len(), 2);
+        assert!(!clx_step(&mut run1, &clx.env(LONG)));
+        assert!(!clx_step(&mut run2, &clx.env(LONG)));
+        // The client's close is refused before NautilusTrader had it.
+        registry(&clx.commands).orders.remove("O-close");
+        assert!(!clx_step(&mut run1, &clx.env(LONG)));
+        assert!(!clx_step(&mut run2, &clx.env(LONG)));
+        let closes = clx
+            .cache
+            .borrow()
+            .orders(None, None, None, None, None)
+            .len();
+        assert_eq!(closes, 1, "one close of the position, not one per run");
+        let open: Vec<_> = registry(&clx.commands)
+            .orders
+            .values()
+            .filter(|o| !o.closed && o.closes_position.is_some())
+            .map(|o| o.command_id.clone())
+            .collect();
+        assert_eq!(open, vec!["clx1.1".to_string()]);
+        // The second run says so: its action carries the first run's command id (the last announcement wins).
+        let plans = clx.plans();
+        let last_of_run2 = plans
+            .iter()
+            .rev()
+            .find(|a| a.target == ClxTarget::Position && a.child_command_id != "client-close")
+            .unwrap();
+        assert!(
+            ["clx1.1", "clx2.1"].contains(&last_of_run2.child_command_id.as_str()),
+            "{last_of_run2:?}"
+        );
+        let second = run2.accounts[0]
+            .acts
+            .iter()
+            .find(|a| a.action.child_command_id == "clx1.1")
+            .expect("the second run adopted the close of the first");
+        assert!(second.adopted);
+    }
+
+    #[test]
+    fn no_follow_up_close_is_sent_once_the_phase_deadline_has_passed() {
+        let _cancels = capture_cancels();
+        let (cache, position_id) = cache_with_position("EXTERNAL");
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "O-close".into(),
+            open_close_record(&position_id, "client-close"),
+        );
+        let mut run = clx.start("clx", LONG);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        registry(&clx.commands).orders.remove("O-close");
+        // The close phase is already late: the follow-up would be marked unknown on the same tick.
+        assert!(clx_step(&mut run, &clx.env(Duration::ZERO)));
+        assert!(
+            clx.cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .is_empty()
+        );
+        let mut results = Vec::new();
+        while let Ok(msg) = clx.rx.try_recv() {
+            if let EngineMessage::ClxSummary { results: r, .. } = msg {
+                results.extend(r);
+            }
+        }
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].outcome, ClxOutcome::Rejected);
+        assert_eq!(results[0].action.child_command_id, "client-close");
+    }
+
+    #[test]
+    fn a_netting_position_that_closes_and_reopens_while_the_orders_are_canceled_is_closed() {
+        let _cancels = capture_cancels();
+        let (cache, position_id) = cache_with_position("EXTERNAL");
+        add_limit(&cache, "O-1", STRATEGY_ID);
+        accepted(&cache, "O-1");
+        let mut clx = Clx::new(cache);
+        let mut run = clx.start("clx", LONG);
+        assert_eq!(clx.plans().len(), 2);
+        let id = PositionId::from(position_id.as_str());
+        let fill = |side: OrderSide, trade: &str, order: &str, ts: u64| {
+            let position = clx.cache.borrow().position(&id).unwrap().clone();
+            nautilus_model::events::OrderFilled::new(
+                TraderId::from("TICKBREW-001"),
+                StrategyId::from("EXTERNAL"),
+                position.instrument_id,
+                ClientOrderId::from(order),
+                nautilus_model::identifiers::VenueOrderId::from(order),
+                AccountId::from("SIM1-001"),
+                nautilus_model::identifiers::TradeId::from(trade),
+                side,
+                nautilus_model::enums::OrderType::Market,
+                Quantity::from("2"),
+                Price::from("100.00"),
+                currency("USD").unwrap(),
+                nautilus_model::enums::LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+                false,
+                Some(id),
+                None,
+                None,
+            )
+        };
+        // The position closes, then opens again under the same id (a netting account reuses it).
+        let closing = fill(OrderSide::Sell, "T-2", "X-2", 5);
+        {
+            let mut cache = clx.cache.borrow_mut();
+            let mut position = cache.position(&id).unwrap().clone();
+            position.apply(&closing);
+            cache.update_position(&position).unwrap();
+        }
+        assert!(clx.cache.borrow().position(&id).unwrap().is_closed());
+        {
+            let mut cache = clx.cache.borrow_mut();
+            let instrument = cache
+                .instrument(&instrument_id("SYN", "SIM1"))
+                .unwrap()
+                .clone();
+            let reopened = nautilus_model::position::Position::new(
+                &instrument,
+                nautilus_model::events::OrderFilled::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from("EXTERNAL"),
+                    instrument.id(),
+                    ClientOrderId::from("X-3"),
+                    nautilus_model::identifiers::VenueOrderId::from("V-3"),
+                    AccountId::from("SIM1-001"),
+                    nautilus_model::identifiers::TradeId::from("T-3"),
+                    OrderSide::Buy,
+                    nautilus_model::enums::OrderType::Market,
+                    Quantity::from("3"),
+                    Price::from("101.00"),
+                    currency("USD").unwrap(),
+                    nautilus_model::enums::LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(6u64),
+                    UnixNanos::from(6u64),
+                    false,
+                    Some(id),
+                    None,
+                    None,
+                ),
+            );
+            cache.add_position(&reopened, OmsType::Netting).unwrap();
+        }
+        assert!(clx.cache.borrow().position(&id).unwrap().is_open());
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    ClientOrderId::from("O-1"),
+                    UUID4::new(),
+                    UnixNanos::from(7u64),
+                    UnixNanos::from(7u64),
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .unwrap();
+        let mut steps = 0;
+        while run.accounts[0].phase == ClxPhase::Cancel {
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            steps += 1;
+            assert!(steps < 5);
+        }
+        // The position that is open now was closed: a reduce-only market order tied to it, quantity 3.
+        let orders: Vec<_> = clx
+            .cache
+            .borrow()
+            .orders(None, None, None, None, None)
+            .iter()
+            .filter(|o| o.client_order_id().as_str() != "O-1")
+            .map(|o| (o.order_side(), o.quantity().to_string(), o.is_reduce_only()))
+            .collect();
+        assert_eq!(orders, vec![(OrderSide::Sell, "3".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_conversion_queued_while_the_panic_close_waits_for_the_venue_is_ended_when_it_takes_the_stop_over()
+     {
+        let cancels = capture_cancels();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        add_limit(&cache, "O-1", STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let mut run = clx.start("clx", LONG);
+        // The venue has not acknowledged the stop: no cancel yet. A conversion is queued for it meanwhile.
+        track_stop(
+            &clx,
+            "O-1",
+            "stop-1",
+            Conversion::Queued {
+                cause: "modify-1".into(),
+                submit: true,
+            },
+            true,
+        );
+        assert!(cancels.borrow().is_empty());
+        accepted(&clx.cache, "O-1");
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(cancels.borrow().len(), 1);
+        assert_eq!(conversion_of(&clx, "O-1"), Conversion::PanicAborted);
+        assert_eq!(
+            conversion_lines(&mut clx),
+            vec![(
+                ConversionStage::Aborted,
+                "modify-1".to_string(),
+                ConversionRoute::Direct,
+                Some("panic_close".to_string())
+            )]
+        );
+        let registry = registry(&clx.commands);
+        assert!(!registry.orders["O-1"].converting);
+        assert!(registry.orders["O-1"].cancel.is_some());
     }
 }
