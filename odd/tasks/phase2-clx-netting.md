@@ -107,7 +107,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) running (Risk: item 2); (e) needs a protocol design | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done (L23, Risk: item 2 → verifier); (e) contract done, engine unit e1 in correction, Gateway unit e2 pending (Risk: item 1 escalated → verifier) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -412,3 +412,21 @@ strategy applies when the maintainer asks to publish.
   whose `command_id` it does not know (`orders.rs` `apply_engine_with_close`), so restored orders are invisible:
   it needs a protocol design (orchestrator) before a writer. T8 (a) launched on Codex `gpt-6.1-sol`
   (`t8a-prompt.md`): a close is in flight while another closing order is neither terminal nor `unknown`.
+- **L23 (2026-12-20, orchestrator).** T8 (a) `ceb0660` (Codex `gpt-6.1-sol`, 0.77 M tokens; RED unit "a close in
+  PartiallyFilled must reserve the position", e2e `(202, None)` against `(409, Some("conflict"))`): a close is in
+  flight while another closing order of the same account and position is neither terminal nor `unknown`
+  (`State::is_working`); `unknown` allows a manual retry; `docs/gateway-api-v1.md` updated. Orchestrator: workspace
+  692 passed, 0 failed; clippy clean (`t8a-suite.log`). Neon (`review-t8a.md`): no defect in the guard. Risk: item 2
+  → the feature's independent verifier. T8 (e): contract `a2728c7` (`docs/protocol-v1.md` § Restored orders and
+  § `order_snapshot`, `docs/gateway-api-v1.md` restored orders): the engine tags each order it creates with
+  NautilusTrader tags (NautilusTrader 0.69's Redis cache saves `OrderInitialized` with its tags and restores the
+  order from it), rebuilds its order table at startup from them, and announces open orders with `order_snapshot`
+  after `hello`; the Gateway creates unknown ones. Neon on the contract: blocker (an order held by the
+  `OrderEmulator` has no NautilusTrader account id) and 7 majors and minors (close by `command_id` does not exist,
+  snapshot nullability, `initialized` status, released order type, Gateway conflict and update rules, `ts_init`,
+  stale lines), all applied in `e0481b8` (`tickbrew.account` tag, `initialized` excluded, submitted order type).
+  Engine unit e1 (Codex `gpt-6.1-sol`, 4.31 M tokens, about 25 min, +746 -41) ran on `a2728c7` and reported the same
+  two gaps independently; correction batch on `e0481b8` running (`t8e1-fix-prompt.md`). The writer's sandbox cannot
+  create the cTrader fixtures in `/var/tmp` (12 `ctrader.rs` tests); the orchestrator runs that suite. Risk for T8
+  (e): item 1 escalated (adds content NautilusTrader persists; a new engine message) → the feature's independent
+  verifier.
