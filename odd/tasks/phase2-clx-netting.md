@@ -102,12 +102,12 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | recheck (L12): 6/9 FIXED; 3, 5, 8 and one new blocker in a second correction batch | `0b68201`, `9f7e122` |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | partial (L15): second batch `f0e15ed`, recheck 2: 2/4 FIXED; last blocker (step queued before CLX on an offline account) in T3c on Codex `gpt-6.1-sol` | `0b68201`, `9f7e122`, `f0e15ed` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | pending | |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (a), (e), (f) pending | `114a62c` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -301,3 +301,15 @@ strategy applies when the maintainer asks to publish.
   by default (`TICKBREW_CODEX_NETWORK=0` turns it off); the preamble forbids outside hosts, reading
   `~/.config/tickbrew` or credentials, broker connections and the cTrader probe. The global Codex configuration is
   unchanged.
+- **L15 (2026-12-19, orchestrator).** T3 second batch `f0e15ed` (`tickbrew-writer`; RED 7 tests; engine lib 62,
+  protocol 89 passed, clippy clean). Orchestrator: `cargo test --workspace` 648 passed, 0 failed; workspace clippy clean.
+  Neon recheck 2 (`/var/tmp/tickbrew-phase2/review-t3-recheck2.md`): `converting` flag and duplicate closes FIXED;
+  conversion abort PARTIAL: a `Job::Canceled` queued before the panic close on an offline account still places a
+  market order (`clx_abort_conversions` skips `Conversion::Done`; the drain after `clx_start` uses only active runs);
+  confirmed at `node.rs:2011-2016`, `3322-3326`, `3441`. Tests: `Job::Canceled` during CLX untested. The two
+  correction batches are spent, so T3 is partial; the confirmed cause goes to one bounded unit T3c (new route: Codex
+  `gpt-6.1-sol`, prompt `/var/tmp/tickbrew-phase2/codex/t3c-prompt.md`). T8 (b)-(d): the `gpt-6.2-sol` diff applied and
+  committed `114a62c`; outside the sandbox `tickbrew-gateway` 67 + 2, `tickbrew` 8 + 47 + 47 + 21 + 11 passed,
+  `cache_database` reports the Valkey test `ignored` and `--ignored` without the variable fails with its message,
+  `cargo build -p tickbrew --features fault-switches` ok, clippy clean (workspace and with the feature). Risk: none
+  (optional config field and an off-by-default feature).
