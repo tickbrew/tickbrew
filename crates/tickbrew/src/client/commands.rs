@@ -1,4 +1,4 @@
-//! `read`, `watch` and `exec`.
+//! `read`, `watch`, `exec` and `clx`.
 
 use std::{
     cell::Cell,
@@ -585,6 +585,132 @@ mod tests {
         let expected = format!("{account}/orders/id");
         for suffix in ["orders", "orders/other", "positions/P%2F1"] {
             assert_eq!(order_path(&format!("{account}/{suffix}"), "id"), expected);
+        }
+    }
+}
+
+/// Unknown takes precedence over a known failure, including a missing final summary.
+fn clx_exit_code(reply: &Value) -> i32 {
+    let Some(results) = reply["results"].as_array() else {
+        return UNKNOWN;
+    };
+    if reply["complete"] != true
+        || results.iter().any(|r| {
+            !matches!(
+                r["outcome"].as_str(),
+                Some("canceled" | "closed" | "filled" | "rejected" | "not_closed")
+            )
+        })
+    {
+        UNKNOWN
+    } else if results
+        .iter()
+        .any(|r| matches!(r["outcome"].as_str(), Some("rejected" | "not_closed")))
+    {
+        DENIED
+    } else {
+        OK
+    }
+}
+
+pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
+    let id = uuid::Uuid::new_v4().to_string();
+    let connected = Cell::new(false);
+    let request_uri = uri(path);
+    let request = http::send(
+        &config.server,
+        config.token.as_deref(),
+        "POST",
+        &request_uri,
+        Some(
+            json!({"op":"panic_close","command_id":id})
+                .to_string()
+                .into_bytes(),
+        ),
+        &connected,
+    );
+    let reply = match tokio::time::timeout(timeout, request).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(Fault::NotSent(m))) => {
+            eprintln!("tickbrew clx: {m}; nothing was sent");
+            return UNAVAILABLE;
+        }
+        Err(_) if !connected.get() => {
+            eprintln!("tickbrew clx: deadline expired before connecting; nothing was sent");
+            return UNAVAILABLE;
+        }
+        fault => {
+            let message = match fault {
+                Ok(Err(Fault::Lost(m))) => m,
+                _ => "client deadline expired".into(),
+            };
+            eprintln!("tickbrew clx: {message}; the outcome is unknown and nothing was resent");
+            return unknown_line(path, Some(&id));
+        }
+    };
+    if let Some(code) = refusal(reply.status, &reply.body) {
+        return code;
+    }
+    let parsed = serde_json::from_slice::<Value>(&reply.body).ok();
+    let Some(reply) = parsed.filter(|v| {
+        (200..300).contains(&reply.status)
+            && v["command_id"].as_str() == Some(&id)
+            && v["accounts"]
+                .as_array()
+                .is_some_and(|a| a.iter().all(Value::is_string))
+            && v["complete"].is_boolean()
+            && v["results"].is_array()
+    }) else {
+        eprintln!("tickbrew clx: unexpected reply; the outcome is unknown and nothing was resent");
+        return unknown_line(path, Some(&id));
+    };
+    let code = clx_exit_code(&reply);
+    if code == UNKNOWN {
+        eprintln!("tickbrew clx: the outcome is unknown; nothing was resent");
+        // Keep clx_done as the final line when a Gateway summary is available.
+        let _ = unknown_line(path, Some(&id));
+    }
+    let mut counts = serde_json::Map::new();
+    for result in reply["results"].as_array().unwrap() {
+        if let Some(outcome) = result["outcome"].as_str() {
+            let count = counts.entry(outcome).or_insert(json!(0));
+            *count = json!(count.as_u64().unwrap() + 1);
+        }
+        if let Err(code) = out_line(&result.to_string()) {
+            return code;
+        }
+    }
+    let mut done = json!({"type":"clx_done","command_id":id,"accounts":reply["accounts"],
+        "complete":reply["complete"],"counts":counts});
+    if let Some(reason) = reply.get("reason") {
+        done["reason"] = reason.clone();
+    }
+    if let Err(code) = out_line(&done.to_string()) {
+        return code;
+    }
+    code
+}
+
+#[cfg(test)]
+mod clx_tests {
+    use super::*;
+
+    #[test]
+    fn clx_exit_mapping_unknown_wins_over_rejection() {
+        for (complete, outcomes, expected) in [
+            (true, vec!["canceled", "closed", "filled"], OK),
+            (true, vec![], OK),
+            (true, vec!["rejected"], DENIED),
+            (true, vec!["not_closed"], DENIED),
+            (true, vec!["rejected", "unknown"], UNKNOWN),
+            (false, vec!["rejected"], UNKNOWN),
+            (false, vec![], UNKNOWN),
+        ] {
+            let results: Vec<Value> = outcomes.iter().map(|o| json!({"outcome":o})).collect();
+            assert_eq!(
+                clx_exit_code(&json!({"complete":complete,"results":results})),
+                expected
+            );
         }
     }
 }

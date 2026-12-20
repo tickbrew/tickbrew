@@ -1,13 +1,13 @@
-//! The command line client: `read`, `watch` and `exec` over the Gateway's plain HTTP/WebSocket API
+//! The command line client: `read`, `watch`, `exec` and `clx` over the Gateway's plain HTTP/WebSocket API
 //! (`docs/gateway-api-v1.md`). Exit codes: 0 success, 1 transport failure, 2 usage, 3 refused, 4 known not
-//! forwarded, 5 unknown outcome of `exec` (never resent), 6 order denied, rejected or refused.
+//! forwarded, 5 unknown outcome (never resent), 6 order denied, rejected or refused, 7 CLX not confirmed.
 
 mod commands;
 mod http;
 
 use std::{
     ffi::{OsStr, OsString},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, IsTerminal, Write},
     path::PathBuf,
     time::Duration,
 };
@@ -23,9 +23,13 @@ pub const UNKNOWN: i32 = 5;
 /// The followed order ended `denied` (engine risk), `rejected` (venue) or `refused` (engine).
 pub const DENIED: i32 = 6;
 
+pub const NOT_CONFIRMED: i32 = 7;
+
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7600";
 /// The Gateway gives an order 3 s to leave `forwarded`; the client waits longer so it sees `unknown` itself.
 const DEFAULT_TIMEOUT_SECS: f64 = 10.0;
+// Two default 10 s engine phases + 1 s Gateway allowance + 9 s client allowance.
+const CLX_TIMEOUT_SECS: f64 = 30.0;
 
 const COMMON_OPTIONS: &str = "options:
   --server <url>        Gateway URL (default $TICKBREW_SERVER, else http://127.0.0.1:7600; plain http:// only)
@@ -62,6 +66,20 @@ const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired
 
 pub fn help(command: &str) -> String {
     match command {
+        "clx" => format!(
+            "usage: tickbrew clx [options] <account path> | --all\n\n\
+             Cancel every working order, then close every position of the account, or every account you may trade.\n\
+             Exactly one account path or --all is required. Unless --yes is passed, confirmation requires terminal\n\
+             stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
+             POST panic_close once with a new UUID v4; nothing is ever resent.\n\
+             Output: JSON lines, flushed per line: each Gateway result unchanged, then clx_done with command_id,\n\
+             accounts, complete, counts by outcome and reason when present. On exit 5 an unknown line precedes the results and summary.\n\n\
+             {options}\n  0 every result canceled, closed or filled, and complete: true\n\
+               5 unknown outcome (any unknown result, complete: false, or reply lost after sending); wins over 6\n\
+               6 rejected or not_closed result, with no unknown outcome\n\
+               7 not confirmed; nothing was sent (pass --yes)",
+            options = clx_common_options()
+        ),
         "read" => format!(
             "usage: tickbrew read [options] <path>\n\nPrint the JSON snapshot of a namespace path as one line.\n\
              <path> is the canonical name (adapter:/..., search:?..., users:/me) or its HTTP path form; the HTTP form may\n\
@@ -95,6 +113,16 @@ pub fn help(command: &str) -> String {
     }
 }
 
+fn clx_common_options() -> String {
+    let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
+    format!(
+        "{options}\n  --all                every account you may trade\n  --yes                skip confirmation\n  \
+        --timeout <secs>      client deadline (default {CLX_TIMEOUT_SECS:.0} s)\n\n\
+        Default: Gateway 21 s (2 x 10 s phases + 1 s) plus 9 s client allowance.\n\
+        For a longer Gateway configuration, set --timeout above 2 x clx_deadline_ms / 1000 + 1.\n\n{rest}"
+    )
+}
+
 /// `COMMON_OPTIONS` for `exec`: the option list is extended with `--timeout` before the token note and exit codes.
 fn exec_common_options() -> String {
     let (options, rest) = COMMON_OPTIONS
@@ -119,6 +147,8 @@ struct Parsed {
     token_file: Option<PathBuf>,
     timeout: Option<String>,
     help: bool,
+    all: bool,
+    yes: bool,
     positional: Vec<String>,
 }
 
@@ -161,6 +191,8 @@ fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
         token_file: None,
         timeout: None,
         help: false,
+        all: false,
+        yes: false,
         positional: Vec::new(),
     };
     let mut args = args.into_iter();
@@ -195,7 +227,11 @@ fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
             }
             "--server" => parsed.server = Some(text(&mut args)?),
             "--token-file" => parsed.token_file = Some(value(&mut args)?.into()),
-            "--timeout" if command == "exec" => parsed.timeout = Some(text(&mut args)?),
+            "--all" if command == "clx" && inline.is_none() => parsed.all = true,
+            "--yes" if command == "clx" && inline.is_none() => parsed.yes = true,
+            "--timeout" if matches!(command, "exec" | "clx") => {
+                parsed.timeout = Some(text(&mut args)?)
+            }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
         }
     }
@@ -368,6 +404,7 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
         },
     };
     let timeout = match &parsed.timeout {
+        None if command == "clx" => CLX_TIMEOUT_SECS,
         None => DEFAULT_TIMEOUT_SECS,
         Some(t) => t
             .parse::<f64>()
@@ -378,11 +415,25 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
             })?,
     };
     let max = if command == "exec" { 2 } else { 1 };
+    if command == "clx" && (parsed.all != parsed.positional.is_empty()) {
+        return Err("exactly one of <account path> or --all is required".into());
+    }
     let path = match parsed.positional.first() {
+        None if command == "clx" && parsed.all => "adapter".to_owned(),
         None => return Err("missing <path>".into()),
         Some(p) => normalize_path(p)?,
     };
-    if command == "exec" && path.contains('?') {
+    if command == "clx" && !parsed.all {
+        let segments: Vec<_> = path.split('/').collect();
+        if segments.len() != 5 || segments[0] != "adapter" || segments.iter().any(|s| s.is_empty())
+        {
+            return Err(
+                "expected an adapter account path; use --all for every account you may trade"
+                    .into(),
+            );
+        }
+    }
+    if matches!(command, "exec" | "clx") && path.contains('?') {
         return Err(
             "exec takes no query (?...) in its path; put the parameters in the JSON body".into(),
         );
@@ -414,6 +465,28 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         Ok(s) => s,
         Err(m) => return usage_error(command, &m),
     };
+    if command == "clx" && !parsed.yes {
+        let scope = if parsed.all {
+            "every account you may trade"
+        } else {
+            &parsed.positional[0]
+        };
+        let mut answer = String::new();
+        let confirmed = if std::io::stdin().is_terminal() {
+            eprint!(
+                "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
+            );
+            let _ = std::io::stderr().flush();
+            std::io::stdin().read_line(&mut answer).is_ok()
+                && answer.trim().eq_ignore_ascii_case("yes")
+        } else {
+            false
+        };
+        if !confirmed {
+            eprintln!("tickbrew clx: not confirmed; nothing was sent; pass --yes to confirm");
+            return NOT_CONFIRMED;
+        }
+    }
     let body = if command == "exec" {
         match commands::exec_body(parsed.positional.get(1).map(String::as_str)) {
             Ok(b) => Some(b),
@@ -434,6 +507,7 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
     };
     runtime.block_on(async {
         match (command, body) {
+            ("clx", _) => commands::clx(&config, &path, timeout).await,
             ("read", _) => commands::read(&config, &path).await,
             ("watch", _) => commands::watch(&config, &path).await,
             (_, Some(body)) => commands::exec(&config, &path, body, timeout).await,

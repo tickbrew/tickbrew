@@ -413,7 +413,7 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 
 ## CLI
 
-`tickbrew read|watch|exec` are thin clients of this API (plain `http://` only; TLS is not supported in v1; an
+`tickbrew read|watch|exec|clx` are thin clients of this API (plain `http://` only; TLS is not supported in v1; an
 `https://` URL is a usage error).
 
 - `tickbrew read <path>`: `GET /v1/ns/<path>`; prints the JSON snapshot as one line.
@@ -432,6 +432,24 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   engine's `conversion` arrive as separate updates, after a `rejected` stop submit, or a `rejected` modify of a
   `stop`/`stop_limit`, resolved `"market"`, the CLI waits up to 1 s for the conversion before printing the refusal
   (exit `6`). A read failure during that wait is exit `5`; a stop that becomes `unknown` ends the wait with exit `5`.
+- `tickbrew clx [options] <account path>` or `tickbrew clx [options] --all`: cancel every working order,
+  then close every position of one account or every account the caller may trade. Exactly one account path or
+  `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
+  Without `--yes`, confirmation requires terminal stdin: stderr describes the scope and actions, and only a line
+  containing `yes` (trimmed, case-insensitive) proceeds. Other answers or nonterminal stdin exit 7 with a message
+  to pass `--yes`; nothing is sent. `--yes` stands in for disabling warnings until that setting exists.
+  Sends one POST to the account path or `adapter:/`, with
+  `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
+  Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by
+  `{"type":"clx_done","command_id":"…","accounts":[…],"complete":true,"counts":{"canceled":1,"closed":1}}`
+  (counts include only outcomes present; `complete` can be false; `reason` is included when the Gateway sent it).
+  Exit 0 requires `complete: true` and all results `canceled`, `closed` or `filled` (empty results succeed).
+  Any `unknown` result or `complete: false` exits 5, taking precedence over exit 6 for `rejected` or `not_closed`.
+  On exit 5 an `{"state":"unknown","command_id":"…","path":"…"}` line precedes the results and final summary; a lost reply
+  prints only that unknown line. Refusal and transport codes follow `exec` (1/3/4/5).
+  `--timeout <secs>` defaults to 30 seconds: the Gateway's default 21-second wait
+  (two 10-second engine phases plus 1 second) plus a 9-second client allowance. If the server configures a longer
+  `clx_deadline_ms`, set the client timeout above `2 * clx_deadline_ms / 1000 + 1` seconds.
 - `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`) or
   the HTTP form (`adapter/sim/TickBrew/sim/SIM-001/orders`, with or without a leading `/`); both are sent as the
   HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` does not. A path with
