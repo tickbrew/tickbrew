@@ -3634,7 +3634,12 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         }
         *sent = true;
         let step = if order.status() == OrderStatus::PendingCancel {
-            CancelStep::Await(None)
+            CancelStep::Await(
+                registry(&run.commands)
+                    .orders
+                    .get(id.as_str())
+                    .and_then(|record| record.cancel.clone()),
+            )
         } else {
             let mut registry = registry(&run.commands);
             if let Some(record) = registry.orders.get_mut(id.as_str()) {
@@ -5382,6 +5387,194 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].child_command_id, "client-cancel");
         assert!(cancels.borrow().is_empty());
+    }
+
+    fn pending_cancel_between_plan_and_send(client_cancel: Option<&str>) {
+        let cancels = capture_cancels();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        add_limit(&cache, "O-1", STRATEGY_ID);
+        accepted(&cache, "O-1");
+        let mut clx = Clx::new(cache);
+        let id = ClientOrderId::from("O-1");
+        registry(&clx.commands).orders.insert(
+            id.to_string(),
+            OrderRecord {
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                order_type: OrderType::Limit,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+                closes_position: None,
+                command_id: "client-submit".into(),
+            },
+        );
+        clx.meta.borrow_mut().insert(
+            id,
+            OrderMeta::new(
+                "client-submit",
+                id.as_str(),
+                &clx.commands,
+                "SIM-001",
+                "SYN",
+                OrderType::Limit,
+                StopInMarket::Reject,
+            ),
+        );
+        let mut run = ClxRun {
+            command_id: "clx".into(),
+            commands: Arc::clone(&clx.commands),
+            accounts: Vec::new(),
+            children: 0,
+        };
+        let mut account = ClxAccount {
+            def: dev_account(),
+            phase: ClxPhase::Cancel,
+            since: std::time::Instant::now(),
+            acts: Vec::new(),
+        };
+        clx_plan_orders(&mut run, &mut account, &clx.env(LONG));
+        let mut action = ClxAction {
+            account: "SIM-001".into(),
+            target: ClxTarget::Order,
+            target_id: id.to_string(),
+            symbol: "SYN".into(),
+            child_command_id: "clx.1".into(),
+            order_command_id: Some("client-submit".into()),
+        };
+        assert_eq!(account.acts.len(), 1);
+        assert_eq!(account.acts[0].action, action);
+        assert!(!account.acts[0].adopted);
+        clx_announce(
+            &run.command_id,
+            vec![account.acts[0].action.clone()],
+            &clx.env(LONG),
+        );
+        assert_eq!(
+            clx.rx.try_recv().unwrap(),
+            EngineMessage::ClxPlan {
+                command_id: "clx".into(),
+                actions: vec![action.clone()]
+            }
+        );
+        run.accounts.push(account);
+
+        // A cancel reaches NautilusTrader after the plan, before the panic close sends its cancel.
+        if let Some(command_id) = client_cancel {
+            let mut registry = registry(&clx.commands);
+            registry.orders.get_mut(id.as_str()).unwrap().cancel = Some(command_id.into());
+            registry.commands.insert(
+                command_key(command_id),
+                CommandEntry {
+                    kind: CommandKind::Cancel,
+                    client_order_id: id.to_string(),
+                },
+            );
+        }
+        let (strategy, instrument) = event_parts(&clx.cache, id.as_str());
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(
+                nautilus_model::events::OrderPendingCancel::new(
+                    TraderId::from("TICKBREW-001"),
+                    strategy,
+                    instrument,
+                    id,
+                    Some(AccountId::from("SIM1-001")),
+                    UUID4::new(),
+                    UnixNanos::from(4u64),
+                    UnixNanos::from(4u64),
+                    false,
+                    Some(nautilus_model::identifiers::VenueOrderId::from("V-O-1")),
+                ),
+            ))
+            .unwrap();
+        assert_eq!(
+            clx.cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::PendingCancel
+        );
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert!(
+            cancels.borrow().is_empty(),
+            "the in-flight cancel is never sent again"
+        );
+        let act = &run.accounts[0].acts[0];
+        assert_eq!(
+            act.action.child_command_id,
+            client_cancel.unwrap_or("clx.1"),
+            "the planned action must carry the in-flight client's cancel id when known"
+        );
+        assert_eq!(act.adopted, client_cancel.is_some());
+        assert!(act.result.is_none());
+        if let Some(command_id) = client_cancel {
+            action.child_command_id = command_id.into();
+            assert_eq!(
+                clx.rx.try_recv().unwrap(),
+                EngineMessage::ClxPlan {
+                    command_id: "clx".into(),
+                    actions: vec![action.clone()]
+                }
+            );
+        }
+        assert!(clx.rx.try_recv().is_err());
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert!(cancels.borrow().is_empty());
+        assert!(clx.rx.try_recv().is_err());
+        {
+            let registry = registry(&clx.commands);
+            assert_eq!(
+                registry.orders[id.as_str()].cancel.as_deref(),
+                client_cancel
+            );
+            assert!(!registry.commands.contains_key(&command_key("clx.1")));
+        }
+
+        // Only the authoritative terminal event settles the action.
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    TraderId::from("TICKBREW-001"),
+                    strategy,
+                    instrument,
+                    id,
+                    UUID4::new(),
+                    UnixNanos::from(5u64),
+                    UnixNanos::from(5u64),
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .unwrap();
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(
+            clx.rx.try_recv().unwrap(),
+            EngineMessage::ClxSummary {
+                command_id: "clx".into(),
+                results: vec![ClxResult {
+                    action,
+                    outcome: ClxOutcome::Canceled,
+                    reason: None
+                }],
+                last: true,
+            }
+        );
+        assert!(clx.rx.try_recv().is_err());
+        assert!(cancels.borrow().is_empty());
+    }
+
+    #[test]
+    fn pending_cancel_with_a_client_id_between_plan_and_send_is_adopted() {
+        pending_cancel_between_plan_and_send(Some("client-cancel"));
+    }
+
+    #[test]
+    fn pending_cancel_without_a_client_id_between_plan_and_send_keeps_its_child_id() {
+        pending_cancel_between_plan_and_send(None);
     }
 
     #[test]
