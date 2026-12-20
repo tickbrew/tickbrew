@@ -184,7 +184,8 @@ pub enum ConversionRoute {
 pub const MARKET_ORDER_SUFFIX: &str = ".m";
 
 /// Order types of `submit_order` (`docs/protocol-v1.md` section Value rules).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrderType {
     Market,
     Limit,
@@ -459,6 +460,28 @@ pub enum EngineMessage {
         client_order_id: String,
         duplicate: bool,
     },
+    /// Current authoritative state of a reported open order, replayed on connection.
+    OrderSnapshot {
+        command_id: String,
+        account: String,
+        symbol: String,
+        client_order_id: String,
+        venue_order_id: Option<String>,
+        side: Side,
+        order_type: OrderType,
+        quantity: String,
+        price: Option<String>,
+        trigger_price: Option<String>,
+        status: OrderStatus,
+        filled_qty: String,
+        avg_px: Option<String>,
+        custody: Custody,
+        stop_in_market: Option<StopInMarket>,
+        reduce_only: bool,
+        closes_position: Option<String>,
+        ts_event: u64,
+        ts_init: u64,
+    },
     OrderEvent {
         event: OrderEventKind,
         status: OrderStatus,
@@ -627,7 +650,8 @@ pub enum GatewayMessage {
 }
 
 /// Order side on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     Buy,
     Sell,

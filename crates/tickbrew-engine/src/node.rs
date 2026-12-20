@@ -352,6 +352,8 @@ pub struct ModifySpec {
 /// Commands accepted by the node thread.
 #[derive(Debug)]
 pub enum NodeCommand {
+    /// Bind restored metadata to the server registry before processing client commands.
+    AttachRegistry(Commands),
     Submit(SubmitSpec),
     Cancel(CancelSpec),
     Modify(ModifySpec),
@@ -837,7 +839,7 @@ fn sandbox_config(
     })
 }
 
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -1333,11 +1335,61 @@ fn balance_message(
     }))
 }
 
+/// An event and its authoritative snapshot travel as one item, so reconnect cannot split them.
+#[derive(Debug)]
+pub struct NodeReport {
+    pub message: EngineMessage,
+    pub snapshot: Option<EngineMessage>,
+}
+
+pub trait ReportView {
+    fn parts(&self) -> (&EngineMessage, Option<&EngineMessage>);
+}
+impl ReportView for EngineMessage {
+    fn parts(&self) -> (&EngineMessage, Option<&EngineMessage>) {
+        (self, None)
+    }
+}
+impl ReportView for NodeReport {
+    fn parts(&self) -> (&EngineMessage, Option<&EngineMessage>) {
+        (&self.message, self.snapshot.as_ref())
+    }
+}
+
+#[derive(Clone)]
+pub enum Output {
+    Node(mpsc::UnboundedSender<NodeReport>),
+    #[cfg(test)]
+    Test(mpsc::UnboundedSender<EngineMessage>),
+}
+impl Output {
+    fn send(&self, message: EngineMessage) -> Result<(), ()> {
+        self.deliver(message, None)
+    }
+    fn deliver(&self, message: EngineMessage, snapshot: Option<EngineMessage>) -> Result<(), ()> {
+        match self {
+            Self::Node(tx) => tx.send(NodeReport { message, snapshot }).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Test(tx) => tx.send(message).map_err(|_| ()),
+        }
+    }
+    fn report(
+        &self,
+        message: EngineMessage,
+        order: &OrderAny,
+        meta: &OrderMeta,
+    ) -> Result<(), String> {
+        let snapshot = order_snapshot(order, meta)?;
+        let _ = self.deliver(message, Some(snapshot));
+        Ok(())
+    }
+}
+
 /// Handle to the node thread.
 pub struct NodeThread {
     pub commands: mpsc::UnboundedSender<NodeCommand>,
     /// Quotes and translated order events, in emission order.
-    pub output: mpsc::UnboundedReceiver<EngineMessage>,
+    pub output: mpsc::UnboundedReceiver<NodeReport>,
     /// Resolves when the node is running and the first quote is out, or with the startup error.
     pub ready: oneshot::Receiver<Result<(), String>>,
     /// Resolves if the node run loop ends (normally or with an error).
@@ -1368,8 +1420,13 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
                 }
             };
             let local = LocalSet::new();
-            let result =
-                rt.block_on(local.run_until(run_node(config, cmd_rx, out_tx, ready_tx, restored)));
+            let result = rt.block_on(local.run_until(run_node(
+                config,
+                cmd_rx,
+                Output::Node(out_tx),
+                ready_tx,
+                restored,
+            )));
             let _ = fin_tx.send(result.map_err(|e| format!("{e:#}")));
         })
         .expect("spawn node thread");
@@ -1509,7 +1566,7 @@ impl nautilus_common::cache::database::CacheDatabaseFactory for OnNautilusRuntim
 async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
-    out: mpsc::UnboundedSender<EngineMessage>,
+    out: Output,
     ready: oneshot::Sender<Result<(), String>>,
     restored: Arc<std::sync::atomic::AtomicU64>,
 ) -> anyhow::Result<()> {
@@ -1674,12 +1731,23 @@ async fn run_node(
                 let Some(position) = history.iter().position(|e| *e == event) else {
                     return;
                 };
-                m.handled.set(m.handled.get().max(position + 1));
+                if position < m.handled.get() {
+                    return;
+                }
+                m.handled.set(position + 1);
                 // A `triggered` NautilusTrader applied but never published goes out before the event that
                 // follows it in the order's history.
                 match triggered_before(&history, position, m) {
                     Ok(Some(msg)) => {
-                        let _ = out.send(msg);
+                        let at = history[..position]
+                            .iter()
+                            .position(|e| matches!(e, OrderEventAny::Triggered(_)))
+                            .expect("triggered_before found a trigger");
+                        match order_as_of(&history, at).and_then(|order| out.report(msg, &order, m))
+                        {
+                            Ok(()) => {}
+                            Err(e) => return fatal.raise(e),
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => return fatal.raise(e),
@@ -1691,7 +1759,11 @@ async fn run_node(
                     Ok(Some(msg)) => {
                         // The event goes out unchanged; the conversion it may bring about follows it.
                         let job = conversion_job(&msg, m);
-                        let _ = out.send(msg);
+                        if let Err(e) = order_as_of(&history, position)
+                            .and_then(|order| out.report(msg, &order, m))
+                        {
+                            return fatal.raise(e);
+                        }
                         if let Some(job) = job {
                             let _ = jobs_tx.send(job);
                         }
@@ -1811,7 +1883,7 @@ async fn driver(
     ctrader: Vec<CtraderRuntime>,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
-    out: mpsc::UnboundedSender<EngineMessage>,
+    out: Output,
     ready: Ready,
     handle: nautilus_live::node::LiveNodeHandle,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
@@ -1957,6 +2029,25 @@ async fn driver(
             std::sync::atomic::Ordering::SeqCst,
         );
     }
+    let restored_commands = Commands::default();
+    match rebuild_orders(
+        &cache.borrow(),
+        &accounts,
+        &restored_commands,
+        &meta,
+        &watch,
+    ) {
+        Ok(snapshots) => {
+            for snapshot in snapshots {
+                let _ = out.send(snapshot);
+            }
+        }
+        Err(e) => {
+            handle.stop();
+            answer(&ready, Err(e));
+            return;
+        }
+    }
     answer(&ready, Ok(()));
 
     let stopping = || fatal.raised() || handle.state() == NodeState::Stopped;
@@ -2005,6 +2096,23 @@ async fn driver(
                         panic!("injected fault: driver panic");
                     }
                     match command {
+                        NodeCommand::AttachRegistry(commands) => {
+                            for m in meta.borrow_mut().values_mut() {
+                                if Arc::ptr_eq(&m.commands, &commands) { continue; }
+                                let old = registry(&m.commands);
+                                let mut target = registry(&commands);
+                                if let Some(record) = old.orders.get(&m.client_order_id) {
+                                    let current = target.orders.entry(m.client_order_id.clone()).or_insert_with(|| record.clone());
+                                    current.closed |= record.closed;
+                                    current.converting |= record.converting;
+                                }
+                                if let Some(entry) = old.commands.get(&command_key(&m.command_id)) {
+                                    target.commands.entry(command_key(&m.command_id)).or_insert_with(|| entry.clone());
+                                }
+                                drop(target); drop(old);
+                                m.commands = Arc::clone(&commands);
+                            }
+                        }
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
@@ -2061,7 +2169,7 @@ fn run_queued_jobs(
     trader_id: TraderId,
     meta: &Meta,
     accounts: &[AccountDef],
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
     panic_accounts: &[String],
 ) -> Result<(), String> {
     let env = Env {
@@ -2143,7 +2251,7 @@ fn flush_triggered(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     meta: &Meta,
     watch: &Watch,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) -> Result<(), String> {
     let (Ok(cache), Ok(meta), Ok(watch)) =
         (cache.try_borrow(), meta.try_borrow(), watch.try_borrow())
@@ -2171,7 +2279,7 @@ fn flush_triggered(
         if m.handled.get() >= at
             && let Some(msg) = report(&history, at, m)?
         {
-            let _ = out.send(msg);
+            out.report(msg, &order_as_of(&history, at)?, m)?;
         }
     }
     Ok(())
@@ -2183,7 +2291,7 @@ struct Env<'a> {
     trader_id: TraderId,
     meta: &'a Meta,
     accounts: &'a [AccountDef],
-    out: &'a mpsc::UnboundedSender<EngineMessage>,
+    out: &'a Output,
     /// The accounts a panic close (CLX) is acting on now: a conversion of one of them submits no market order.
     panic_accounts: &'a [String],
 }
@@ -2328,6 +2436,10 @@ impl Env<'_> {
         let id = ClientOrderId::from(client_order_id.as_str());
         let client_id = ClientId::new(stop.account.venue.as_str());
         let order = new_order(&OrderParams {
+            account: &stop.account.name,
+            command_id: &market_command_id,
+            closes_position: None,
+            stop_in_market: StopInMarket::Reject,
             trader_id: self.trader_id,
             strategy_id: StrategyId::from(STRATEGY_ID),
             instrument_id: instrument_id(&stop.symbol, &stop.account.venue),
@@ -2582,7 +2694,7 @@ fn mark_done(env: &Env, order: &ClientOrderId) {
 }
 
 /// Answers a submit that never reached NautilusTrader with `error` and releases its reservation.
-pub fn reject(spec: &SubmitSpec, out: &mpsc::UnboundedSender<EngineMessage>, message: String) {
+pub fn reject(spec: &SubmitSpec, out: &Output, message: String) {
     {
         let mut registry = registry(&spec.commands);
         registry.commands.remove(&command_key(&spec.command_id));
@@ -2602,7 +2714,7 @@ fn refuse(
     command_id: &str,
     client_order_id: &str,
     kind: CommandKind,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
     code: ErrorCode,
     message: String,
 ) {
@@ -2642,7 +2754,7 @@ fn refuse_if_converting(
     command_id: &str,
     client_order_id: &str,
     kind: CommandKind,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) -> bool {
     let converting = registry(commands)
         .orders
@@ -2685,7 +2797,7 @@ fn cancel(
     spec: &CancelSpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) {
     if refuse_if_converting(
         &spec.commands,
@@ -2751,7 +2863,7 @@ fn modify(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
     meta: &Meta,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) {
     if refuse_if_converting(
         &spec.commands,
@@ -2819,8 +2931,218 @@ fn held_by_emulator(order: &OrderAny) -> bool {
     order.emulation_trigger().is_some() || order.is_emulated()
 }
 
+const ACCOUNT_TAG: &str = "tickbrew.account=";
+const COMMAND_TAG: &str = "tickbrew.command=";
+const CLOSES_TAG: &str = "tickbrew.closes=";
+const POLICY_TAG: &str = "tickbrew.stop_in_market=";
+
+struct OrderTags {
+    account: Option<String>,
+    command_id: String,
+    closes_position: Option<String>,
+    stop_in_market: StopInMarket,
+}
+
+fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
+    let tags = order.tags()?;
+    let value = |prefix| {
+        tags.iter()
+            .find_map(|t| t.as_str().strip_prefix(prefix))
+            .filter(|s| !s.is_empty())
+    };
+    Some(OrderTags {
+        account: value(ACCOUNT_TAG).map(str::to_owned),
+        command_id: value(COMMAND_TAG)?.into(),
+        closes_position: value(CLOSES_TAG).map(str::to_owned),
+        stop_in_market: if value(POLICY_TAG) == Some("market") {
+            StopInMarket::Market
+        } else {
+            StopInMarket::Reject
+        },
+    })
+}
+
+fn restored_order_type(order: &OrderAny) -> Result<OrderType, String> {
+    match order.init_event().order_type {
+        nautilus_model::enums::OrderType::Market => Ok(OrderType::Market),
+        nautilus_model::enums::OrderType::Limit => Ok(OrderType::Limit),
+        nautilus_model::enums::OrderType::StopMarket => Ok(OrderType::Stop),
+        nautilus_model::enums::OrderType::StopLimit => Ok(OrderType::StopLimit),
+        _ => Err(format!(
+            "unsupported restored order type: {}",
+            order.client_order_id()
+        )),
+    }
+}
+
+fn order_snapshot(order: &OrderAny, meta: &OrderMeta) -> Result<EngineMessage, String> {
+    let ty = restored_order_type(order)?;
+    let init = order.init_event();
+    let (mut quantity, mut price, mut trigger_price) =
+        (init.quantity, init.price, init.trigger_price);
+    // Release replaces the order's operational type and prices. The submitted intent ends at that boundary.
+    for event in order.events().into_iter().skip(1) {
+        match event {
+            OrderEventAny::Released(_) => break,
+            OrderEventAny::Updated(update) => {
+                quantity = update.quantity;
+                if update.price.is_some() {
+                    price = update.price;
+                }
+                if update.trigger_price.is_some() {
+                    trigger_price = update.trigger_price;
+                }
+            }
+            _ => {}
+        }
+    }
+    let closes_position = parse_order_tags(order).and_then(|t| t.closes_position);
+    let custody = custody_as_of(order);
+    let last = order.last_event().clone().into_boxed();
+    Ok(EngineMessage::OrderSnapshot {
+        command_id: meta.command_id.clone(),
+        account: meta.account.clone(),
+        symbol: meta.symbol.clone(),
+        client_order_id: order.client_order_id().to_string(),
+        venue_order_id: order.venue_order_id().map(|v| v.to_string()),
+        side: match order.order_side() {
+            OrderSide::Buy => Side::Buy,
+            OrderSide::Sell => Side::Sell,
+        },
+        order_type: ty,
+        quantity: quantity.to_string(),
+        price: matches!(ty, OrderType::Limit | OrderType::StopLimit)
+            .then_some(price)
+            .flatten()
+            .map(|v| v.to_string()),
+        trigger_price: matches!(ty, OrderType::Stop | OrderType::StopLimit)
+            .then_some(trigger_price)
+            .flatten()
+            .map(|v| v.to_string()),
+        status: wire_status(order.status())?,
+        filled_qty: if order.filled_qty().is_zero() {
+            "0".into()
+        } else {
+            order.filled_qty().to_string()
+        },
+        avg_px: if order.filled_qty().is_zero() {
+            None
+        } else {
+            order.avg_px().map(average)
+        },
+        custody,
+        stop_in_market: (custody == Custody::Venue
+            && closes_position.is_none()
+            && matches!(ty, OrderType::Stop | OrderType::StopLimit))
+        .then_some(meta.stop_in_market),
+        reduce_only: order.is_reduce_only() || closes_position.is_some(),
+        closes_position,
+        ts_event: last.ts_event().as_u64(),
+        ts_init: last.ts_init().as_u64(),
+    })
+}
+
+fn rebuild_orders(
+    cache: &nautilus_common::cache::Cache,
+    accounts: &[AccountDef],
+    commands: &Commands,
+    meta: &Meta,
+    watch: &Watch,
+) -> Result<Vec<EngineMessage>, String> {
+    let mut snapshots = Vec::new();
+    for order in cache.orders(None, None, None, None, None) {
+        if order.is_closed() {
+            continue;
+        }
+        let Some(tags) = parse_order_tags(&order) else {
+            eprintln!(
+                "restored untagged open order {} is not reported",
+                order.client_order_id()
+            );
+            continue;
+        };
+        let Some(account) = accounts
+            .iter()
+            .find(|a| tags.account.as_deref() == Some(a.name.as_str()))
+        else {
+            eprintln!(
+                "restored order {} has no configured tickbrew.account and is not reported",
+                order.client_order_id()
+            );
+            continue;
+        };
+        if order.status() == OrderStatus::Initialized {
+            eprintln!(
+                "restored initialized order {} is not reported",
+                order.client_order_id()
+            );
+            continue;
+        }
+        let id = order.client_order_id();
+        let symbol = order.instrument_id().symbol.to_string();
+        let ty = restored_order_type(&order)?;
+        let mut m = OrderMeta::new(
+            &tags.command_id,
+            id.as_str(),
+            commands,
+            &account.name,
+            &symbol,
+            ty,
+            tags.stop_in_market,
+        );
+        if held_by_emulator(&order) {
+            m = m.held_locally();
+        }
+        m.handled.set(order.events().len());
+        m.triggered_sent.set(
+            order
+                .events()
+                .iter()
+                .any(|e| matches!(e, OrderEventAny::Triggered(_))),
+        );
+        if m.stop_limit && !m.local && !m.triggered_sent.get() {
+            watch.borrow_mut().insert(id);
+        }
+        snapshots.push(order_snapshot(&order, &m)?);
+        {
+            let mut r = registry(commands);
+            r.commands.insert(
+                command_key(&tags.command_id),
+                CommandEntry {
+                    kind: if tags.closes_position.is_some() {
+                        CommandKind::ClosePosition
+                    } else {
+                        CommandKind::Submit
+                    },
+                    client_order_id: id.to_string(),
+                },
+            );
+            r.orders.insert(
+                id.to_string(),
+                OrderRecord {
+                    account: account.name.clone(),
+                    symbol,
+                    order_type: ty,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: tags.closes_position,
+                    command_id: tags.command_id,
+                },
+            );
+        }
+        meta.borrow_mut().insert(id, m);
+    }
+    Ok(snapshots)
+}
+
 /// What a new NautilusTrader order is built from.
-struct OrderParams {
+struct OrderParams<'a> {
+    account: &'a str,
+    command_id: &'a str,
+    closes_position: Option<&'a str>,
+    stop_in_market: StopInMarket,
     trader_id: TraderId,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
@@ -2845,8 +3167,12 @@ enum NewOrderError {
 
 /// Builds the NautilusTrader order of a submit or of a conversion's market order. All orders are GTC with the
 /// default venue trigger type and the requested emulation trigger.
-fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
+fn new_order(p: &OrderParams<'_>) -> Result<OrderAny, NewOrderError> {
     let OrderParams {
+        account,
+        command_id,
+        closes_position,
+        stop_in_market,
         trader_id,
         strategy_id,
         instrument_id,
@@ -2861,6 +3187,17 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
         init_id,
         ts_init,
     } = *p;
+    let mut tags = vec![ustr::Ustr::from(
+        format!("{COMMAND_TAG}{command_id}").as_str(),
+    )];
+    tags.push(ustr::Ustr::from(format!("{ACCOUNT_TAG}{account}").as_str()));
+    if let Some(position) = closes_position {
+        tags.push(ustr::Ustr::from(format!("{CLOSES_TAG}{position}").as_str()));
+    }
+    if stop_in_market == StopInMarket::Market {
+        tags.push(ustr::Ustr::from(format!("{POLICY_TAG}market").as_str()));
+    }
+    let tags = Some(tags);
     let built = match (order_type, price, trigger_price) {
         (OrderType::Market, _, _) => MarketOrder::new_checked(
             trader_id,
@@ -2881,7 +3218,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             None,
             None,
             None,
-            None,
+            tags,
         )
         .map(OrderAny::Market),
         (OrderType::Limit, Some(price), _) => LimitOrder::new_checked(
@@ -2907,7 +3244,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             None,
             None,
             None,
-            None,
+            tags,
             init_id,
             ts_init,
         )
@@ -2935,7 +3272,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             None,
             None,
             None,
-            None,
+            tags,
             init_id,
             ts_init,
         )
@@ -2965,7 +3302,7 @@ fn new_order(p: &OrderParams) -> Result<OrderAny, NewOrderError> {
             None,
             None,
             None,
-            None,
+            tags,
             init_id,
             ts_init,
         )
@@ -2981,7 +3318,7 @@ fn submit(
     trader_id: TraderId,
     meta: &Meta,
     watch: &Watch,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) {
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let client_id = ClientId::new(spec.account.venue.as_str());
@@ -2994,6 +3331,10 @@ fn submit(
     let strategy_id = StrategyId::from(STRATEGY_ID);
     let (quantity, init_id, ts_init) = (spec.quantity, UUID4::new(), UnixNanos::from(now_ns()));
     let params = OrderParams {
+        account: &spec.account.name,
+        command_id: &spec.command_id,
+        closes_position: None,
+        stop_in_market: spec.stop_in_market,
         trader_id,
         strategy_id,
         instrument_id,
@@ -3090,12 +3431,7 @@ fn close_refusal_for(
 }
 
 /// Answers a `close_position` that never reached NautilusTrader with `error` and releases its reservation.
-fn refuse_close(
-    spec: &CloseSpec,
-    out: &mpsc::UnboundedSender<EngineMessage>,
-    code: ErrorCode,
-    message: String,
-) {
+fn refuse_close(spec: &CloseSpec, out: &Output, code: ErrorCode, message: String) {
     release_close(spec);
     let _ = out.send(EngineMessage::Error {
         command_id: Some(spec.command_id.clone()),
@@ -3118,7 +3454,7 @@ fn close_position(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
     meta: &Meta,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
 ) {
     if let Err((code, message)) = start_close(spec, cache, trader_id, meta, out, false) {
         refuse_close(spec, out, code, message);
@@ -3133,7 +3469,7 @@ fn start_close(
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
     meta: &Meta,
-    out: &mpsc::UnboundedSender<EngineMessage>,
+    out: &Output,
     clx: bool,
 ) -> Result<(), (ErrorCode, String)> {
     let Ok(position_id) = PositionId::new_checked(spec.position_id.as_str()) else {
@@ -3188,6 +3524,10 @@ fn start_close(
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let client_id = ClientId::new(spec.account.venue.as_str());
     let params = OrderParams {
+        account: &spec.account.name,
+        command_id: &spec.command_id,
+        closes_position: Some(&spec.position_id),
+        stop_in_market: StopInMarket::Reject,
         trader_id,
         strategy_id: StrategyId::from(STRATEGY_ID),
         instrument_id,
@@ -3259,7 +3599,7 @@ struct ClxEnv<'a> {
     exec: Option<&'a Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>>,
     trader_id: TraderId,
     meta: &'a Meta,
-    out: &'a mpsc::UnboundedSender<EngineMessage>,
+    out: &'a Output,
     /// How long each phase waits for terminal answers.
     deadline: Duration,
     /// The cancels a panic close sent for orders the registry does not know (opened outside TickBrew), with the
@@ -4181,6 +4521,353 @@ fn quote_message(account: Option<String>, quote: &QuoteTick) -> EngineMessage {
 mod tests {
     use super::*;
 
+    #[test]
+    fn restored_order_tags_cover_submit_close_and_market_policy() {
+        for (closes, policy) in [
+            (None, StopInMarket::Reject),
+            (Some("P-1"), StopInMarket::Reject),
+            (None, StopInMarket::Market),
+        ] {
+            let mut p = test_order_params("O-1");
+            p.command_id = "Original-CMD";
+            p.closes_position = closes;
+            if closes.is_some() {
+                p.order_type = OrderType::Market;
+                p.reduce_only = true;
+            }
+            if policy == StopInMarket::Market {
+                p.order_type = OrderType::Stop;
+                p.trigger_price = Some(Price::from("110.00"));
+            }
+            p.stop_in_market = policy;
+            let order = new_order(&p).unwrap_or_else(|_| panic!("build order"));
+            let replayed =
+                OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+            let tags = parse_order_tags(&replayed).unwrap();
+            assert_eq!(tags.command_id, "Original-CMD");
+            assert_eq!(tags.account.as_deref(), Some("SIM-001"));
+            assert!(
+                order
+                    .tags()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.as_str() == "tickbrew.account=SIM-001")
+            );
+            assert_eq!(tags.closes_position.as_deref(), closes);
+            assert_eq!(tags.stop_in_market, policy);
+            assert!(
+                order
+                    .tags()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.as_str() == "tickbrew.command=Original-CMD")
+            );
+        }
+        let mut order = new_order(&test_order_params("O-2")).unwrap_or_else(|_| panic!("build"));
+        if let OrderAny::Limit(ref mut o) = order {
+            o.tags = None;
+        }
+        assert!(parse_order_tags(&order).is_none());
+    }
+
+    fn test_order_params(id: &str) -> OrderParams<'_> {
+        OrderParams {
+            account: "SIM-001",
+            command_id: "cmd",
+            closes_position: None,
+            stop_in_market: StopInMarket::Reject,
+            trader_id: TraderId::from("TICKBREW-001"),
+            strategy_id: StrategyId::from(STRATEGY_ID),
+            instrument_id: instrument_id("SYN", "SIM1"),
+            client_order_id: ClientOrderId::from(id),
+            side: OrderSide::Buy,
+            quantity: Quantity::from("1"),
+            order_type: OrderType::Limit,
+            price: Some(Price::from("50.00")),
+            trigger_price: None,
+            emulation_trigger: None,
+            reduce_only: false,
+            init_id: UUID4::new(),
+            ts_init: UnixNanos::from(1u64),
+        }
+    }
+
+    #[test]
+    fn rebuilding_restored_orders_skips_untagged_and_closed_and_handles_history() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        for id in [
+            "tagged",
+            "untagged",
+            "closed",
+            "missing-account",
+            "unknown-account",
+            "initialized",
+        ] {
+            let mut order = new_order(&test_order_params(id)).unwrap_or_else(|_| panic!("build"));
+            if id == "untagged"
+                && let OrderAny::Limit(ref mut o) = order
+            {
+                o.tags = None;
+            }
+            if let OrderAny::Limit(ref mut o) = order {
+                if id == "missing-account" {
+                    o.tags
+                        .as_mut()
+                        .unwrap()
+                        .retain(|t| !t.as_str().starts_with("tickbrew.account="));
+                } else if id == "unknown-account" {
+                    o.tags
+                        .as_mut()
+                        .unwrap()
+                        .retain(|t| !t.as_str().starts_with("tickbrew.account="));
+                    o.tags
+                        .as_mut()
+                        .unwrap()
+                        .push(ustr::Ustr::from("tickbrew.account=UNKNOWN"));
+                }
+            }
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            if id != "initialized" {
+                accepted(&cache, id);
+            }
+            if id == "closed" {
+                cache
+                    .borrow_mut()
+                    .update_order(&OrderEventAny::Canceled(
+                        nautilus_model::events::OrderCanceled::new(
+                            TraderId::from("TICKBREW-001"),
+                            StrategyId::from(STRATEGY_ID),
+                            instrument_id("SYN", "SIM1"),
+                            ClientOrderId::from(id),
+                            UUID4::new(),
+                            UnixNanos::from(4u64),
+                            UnixNanos::from(4u64),
+                            false,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ))
+                    .unwrap();
+            }
+        }
+        let commands = Commands::default();
+        let meta = Meta::default();
+        let watch = Watch::default();
+        let messages = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &commands,
+            &meta,
+            &watch,
+        )
+        .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(meta.borrow().len(), 1);
+        assert_eq!(
+            meta.borrow()[&ClientOrderId::from("tagged")].handled.get(),
+            cache
+                .borrow()
+                .order(&ClientOrderId::from("tagged"))
+                .unwrap()
+                .events()
+                .len()
+        );
+        let r = registry(&commands);
+        assert_eq!(r.orders.len(), 1);
+        assert_eq!(r.locate("CMD", "SIM-001").as_deref(), Some("tagged"));
+    }
+
+    #[test]
+    fn restored_snapshots_preserve_unfilled_stop_fields_and_event_times() {
+        for local in [false, true] {
+            let mut p = test_order_params("stop");
+            p.order_type = OrderType::Stop;
+            p.quantity = Quantity::from("1.00");
+            p.price = None;
+            p.trigger_price = Some(Price::from("110.00"));
+            p.emulation_trigger = local.then_some(TriggerType::BidAsk);
+            let mut order = new_order(&p).unwrap_or_else(|_| panic!("build"));
+            let event = nautilus_model::events::OrderEmulated::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                UUID4::new(),
+                UnixNanos::from(7u64),
+                UnixNanos::from(9u64),
+            );
+            if local {
+                order.apply(OrderEventAny::Emulated(event)).unwrap();
+                assert!(order.account_id().is_none());
+            } else {
+                order
+                    .apply(OrderEventAny::Submitted(
+                        nautilus_model::events::OrderSubmitted::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            AccountId::from("SIM1-001"),
+                            UUID4::new(),
+                            UnixNanos::from(7u64),
+                            UnixNanos::from(9u64),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            let cache = nautilus_common::cache::Cache::default();
+            let mut cache = cache;
+            cache.add_order(order, None, None, false).unwrap();
+            let messages = rebuild_orders(
+                &cache,
+                &account_defs(&EngineConfig::dev()),
+                &Commands::default(),
+                &Meta::default(),
+                &Watch::default(),
+            )
+            .unwrap();
+            assert_eq!(messages.len(), 1);
+            let json = serde_json::to_value(&messages[0]).unwrap();
+            assert_eq!(json["order_type"], "stop");
+            assert_eq!(json["filled_qty"], "0");
+            assert!(json["avg_px"].is_null());
+            assert!(json["price"].is_null());
+            assert_eq!(json["trigger_price"], "110.00");
+            assert_eq!(
+                json["stop_in_market"],
+                if local {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!("reject")
+                }
+            );
+            assert_eq!(json["ts_event"], 7);
+            assert_eq!(json["ts_init"], 9);
+        }
+    }
+
+    #[test]
+    fn released_local_stop_limit_snapshots_the_last_modify_before_release() {
+        let mut p = test_order_params("released");
+        p.order_type = OrderType::StopLimit;
+        p.trigger_price = Some(Price::from("110.00"));
+        p.price = Some(Price::from("111.00"));
+        p.emulation_trigger = Some(TriggerType::BidAsk);
+        let mut held = new_order(&p).unwrap_or_else(|_| panic!("build"));
+        held.apply(OrderEventAny::Emulated(
+            nautilus_model::events::OrderEmulated::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                UUID4::new(),
+                UnixNanos::from(2u64),
+                UnixNanos::from(3u64),
+            ),
+        ))
+        .unwrap();
+        held.apply(OrderEventAny::Updated(
+            nautilus_model::events::OrderUpdated::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                Quantity::from("2"),
+                UUID4::new(),
+                UnixNanos::from(4u64),
+                UnixNanos::from(5u64),
+                false,
+                None,
+                None,
+                Some(Price::from("112.00")),
+                Some(Price::from("111.00")),
+                None,
+                false,
+            ),
+        ))
+        .unwrap();
+        held.apply(OrderEventAny::Released(
+            nautilus_model::events::OrderReleased::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                Price::from("113.00"),
+                UUID4::new(),
+                UnixNanos::from(6u64),
+                UnixNanos::from(7u64),
+            ),
+        ))
+        .unwrap();
+        // Match the emulator's replacement: a new limit with the original history prepended.
+        p.order_type = OrderType::Limit;
+        p.trigger_price = None;
+        p.price = Some(Price::from("113.00"));
+        p.emulation_trigger = None;
+        let mut released = new_order(&p).unwrap_or_else(|_| panic!("build"));
+        if let OrderAny::Limit(ref mut o) = released {
+            o.prepend_events(held.events().into_iter().cloned());
+        }
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        cache
+            .borrow_mut()
+            .add_order(released, None, None, false)
+            .unwrap();
+        accepted(&cache, "released");
+        let snapshots = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &Commands::default(),
+            &Meta::default(),
+            &Watch::default(),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&snapshots[0]).unwrap();
+        assert_eq!(json["order_type"], "stop_limit");
+        assert_eq!(json["quantity"], "2");
+        assert_eq!(json["price"], "112.00");
+        assert_eq!(json["trigger_price"], "111.00");
+        assert_eq!(json["custody"], "venue");
+    }
+
+    #[test]
+    fn rebuilt_close_keeps_the_position_reservation_and_snapshot_contract() {
+        let mut p = test_order_params("close-restored");
+        p.order_type = OrderType::Market;
+        p.closes_position = Some("P-1");
+        p.reduce_only = true;
+        let order = new_order(&p).unwrap_or_else(|_| panic!("build"));
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        accepted(&cache, "close-restored");
+        let commands = Commands::default();
+        let snapshots = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &commands,
+            &Meta::default(),
+            &Watch::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            close_in_flight(&commands, "SIM-001", "P-1"),
+            Some((ClientOrderId::from("close-restored"), "cmd".into()))
+        );
+        let json = serde_json::to_value(&snapshots[0]).unwrap();
+        assert_eq!(json["reduce_only"], true);
+        assert_eq!(json["closes_position"], "P-1");
+        assert!(json["stop_in_market"].is_null());
+        assert!(json["price"].is_null());
+        assert!(json["trigger_price"].is_null());
+    }
+
     fn tick(bid_size: &str, ask_size: &str) -> QuoteTick {
         QuoteTick::new(
             instrument_id("EURUSD", "CTRADER"),
@@ -4242,6 +4929,10 @@ mod tests {
         for order_type in [OrderType::Limit, OrderType::Stop, OrderType::StopLimit] {
             for emulation_trigger in [None, Some(TriggerType::BidAsk)] {
                 let order = new_order(&OrderParams {
+                    account: "SIM-001",
+                    command_id: "test",
+                    closes_position: None,
+                    stop_in_market: StopInMarket::Reject,
                     trader_id: TraderId::from("TICKBREW-001"),
                     strategy_id: StrategyId::from(STRATEGY_ID),
                     instrument_id: instrument_id("SYN", "SIM1"),
@@ -4649,6 +5340,7 @@ mod tests {
                 );
             }
             let (out, mut rx) = mpsc::unbounded_channel();
+            let out = Output::Test(out);
             assert!(refuse_if_converting(&commands, "q", "O-1", kind, &out));
             match rx.try_recv().unwrap() {
                 EngineMessage::Error {
@@ -4837,6 +5529,7 @@ mod tests {
         let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
         let meta = Meta::default();
         let (out, mut rx) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
         close_position(&spec, &cache, TraderId::from("TICKBREW-001"), &meta, &out);
         assert!(matches!(rx.try_recv().unwrap(), EngineMessage::Error {
             command_id: Some(id), code: ErrorCode::UnknownPosition, ..
@@ -4923,6 +5616,7 @@ mod tests {
         let spec = close_spec_for(&position_id);
         let meta = Meta::default();
         let (out, mut rx) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
         let trader = TraderId::from("TICKBREW-001");
         // A single close: `not_owned`, nothing created.
         let refused = start_close(&spec, &cache, trader, &meta, &out, false).unwrap_err();
@@ -4983,6 +5677,10 @@ mod tests {
     fn an_action_without_a_terminal_answer_by_the_deadline_is_unknown_and_nothing_is_resent() {
         let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
         let order = new_order(&OrderParams {
+            account: "SIM-001",
+            command_id: "test",
+            closes_position: None,
+            stop_in_market: StopInMarket::Reject,
             trader_id: TraderId::from("TICKBREW-001"),
             strategy_id: StrategyId::from(STRATEGY_ID),
             instrument_id: instrument_id("SYN", "SIM1"),
@@ -5004,6 +5702,7 @@ mod tests {
             .unwrap();
         let meta = Meta::default();
         let (out, mut rx) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
         let external = RefCell::new(HashMap::new());
         let env = ClxEnv {
             cache: &cache,
@@ -5081,6 +5780,10 @@ mod tests {
     /// A resting limit buy of `strategy` in `cache`, still `Initialized`.
     fn add_limit(cache: &Rc<RefCell<nautilus_common::cache::Cache>>, id: &str, strategy: &str) {
         let order = new_order(&OrderParams {
+            account: "SIM-001",
+            command_id: "test",
+            closes_position: None,
+            stop_in_market: StopInMarket::Reject,
             trader_id: TraderId::from("TICKBREW-001"),
             strategy_id: StrategyId::from(strategy),
             instrument_id: instrument_id("SYN", "SIM1"),
@@ -5204,7 +5907,7 @@ mod tests {
     struct Clx {
         cache: Rc<RefCell<nautilus_common::cache::Cache>>,
         meta: Meta,
-        out: mpsc::UnboundedSender<EngineMessage>,
+        out: Output,
         rx: mpsc::UnboundedReceiver<EngineMessage>,
         external: RefCell<HashMap<ClientOrderId, usize>>,
         commands: Commands,
@@ -5215,6 +5918,7 @@ mod tests {
     impl Clx {
         fn new(cache: Rc<RefCell<nautilus_common::cache::Cache>>) -> Self {
             let (out, rx) = mpsc::unbounded_channel();
+            let out = Output::Test(out);
             Self {
                 cache,
                 meta: Meta::default(),
@@ -5798,6 +6502,7 @@ mod tests {
         add_limit(&cache, "O-1", STRATEGY_ID);
         let accounts = vec![dev_account()];
         let (out, mut rx) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
         let commands = Commands::default();
         let meta = Meta::default();
         meta.borrow_mut().insert(

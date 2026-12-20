@@ -57,10 +57,30 @@ struct Retained {
     /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
+    orders: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
     fn keep(&mut self, msg: &EngineMessage) {
+        if let EngineMessage::OrderSnapshot {
+            client_order_id,
+            status,
+            ..
+        } = msg
+        {
+            self.orders.retain(|(id, _)| id != client_order_id);
+            if !matches!(
+                status,
+                tickbrew_proto::OrderStatus::Filled
+                    | tickbrew_proto::OrderStatus::Canceled
+                    | tickbrew_proto::OrderStatus::Denied
+                    | tickbrew_proto::OrderStatus::Rejected
+                    | tickbrew_proto::OrderStatus::Expired
+            ) {
+                self.orders.push((client_order_id.clone(), msg.clone()));
+            }
+            return;
+        }
         let (list, id) = match msg {
             EngineMessage::AccountUpdate { account, .. } => {
                 (&mut self.updates, account.account.clone())
@@ -97,6 +117,7 @@ impl Retained {
             .chain(&self.balances)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.orders.iter().map(|(_, m)| m))
     }
 }
 
@@ -117,11 +138,12 @@ impl Shared {
                     .map(Mutex::new)
             })
             .transpose()?;
+        let commands = Commands::default();
         Ok(Arc::new(Self {
             accounts: node::account_defs(&config),
             config,
             node,
-            commands: Commands::default(),
+            commands,
             command_log,
             fault,
             fault_fired: AtomicBool::new(false),
@@ -139,11 +161,54 @@ impl Shared {
 
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
     /// balances are also kept for a connection that comes later.
-    pub fn forward(&self, msg: &EngineMessage) {
+    pub fn forward(&self, report: &impl node::ReportView) {
+        let (msg, snapshot) = report.parts();
         let client = self.client.lock().unwrap();
         {
             let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
             retained.keep(msg);
+            if let Some(snapshot) = snapshot {
+                retained.keep(snapshot);
+            }
+            // Startup snapshots reserve command ids before the accept loop begins.
+            if let EngineMessage::OrderSnapshot {
+                command_id,
+                account,
+                symbol,
+                client_order_id,
+                order_type,
+                closes_position,
+                ..
+            } = msg
+            {
+                let _ = self
+                    .node
+                    .send(NodeCommand::AttachRegistry(Arc::clone(&self.commands)));
+                let mut r = self.registry();
+                r.commands
+                    .entry(node::command_key(command_id))
+                    .or_insert_with(|| CommandEntry {
+                        kind: if closes_position.is_some() {
+                            CommandKind::ClosePosition
+                        } else {
+                            CommandKind::Submit
+                        },
+                        client_order_id: client_order_id.clone(),
+                    });
+                r.orders
+                    .entry(client_order_id.clone())
+                    .or_insert_with(|| OrderRecord {
+                        account: account.clone(),
+                        symbol: symbol.clone(),
+                        order_type: *order_type,
+                        closed: false,
+                        cancel: None,
+                        modify: None,
+                        converting: false,
+                        closes_position: closes_position.clone(),
+                        command_id: command_id.clone(),
+                    });
+            }
             // Simulated accounts replay nothing: their positions come from orders the connected Gateway saw.
             if let EngineMessage::PositionEvent { account, .. } = msg
                 && self
@@ -154,7 +219,8 @@ impl Shared {
                 retained.keep_position(msg);
             }
         }
-        if let Some(tx) = client.as_ref()
+        if !matches!(msg, EngineMessage::OrderSnapshot { .. })
+            && let Some(tx) = client.as_ref()
             && let Ok(line) = encode_engine(msg)
         {
             let _ = tx.send(line);
@@ -428,7 +494,11 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
         let mut client = shared.client.lock().unwrap();
         let retained = shared.retained.lock().unwrap_or_else(|e| e.into_inner());
         for msg in retained.replay() {
-            if let Ok(line) = encode_engine(msg) {
+            let mut msg = msg.clone();
+            if let EngineMessage::OrderSnapshot { ts_init, .. } = &mut msg {
+                *ts_init = node::now_ns();
+            }
+            if let Ok(line) = encode_engine(&msg) {
                 let _ = tx.send(line);
             }
         }
@@ -1381,6 +1451,33 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_close_refuses_a_second_close_of_its_position() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"restored-close","account":"SIM-001","symbol":"SYN","client_order_id":"O-restored","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"submitted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":true,"closes_position":"P-1","ts_event":1,"ts_init":2}"#).unwrap();
+        shared.forward(&snapshot);
+        assert!(matches!(
+            node_rx.try_recv().unwrap(),
+            NodeCommand::AttachRegistry(_)
+        ));
+        let replies = answers(
+            &shared,
+            &GatewayMessage::ClosePosition {
+                command_id: ID1.into(),
+                account: "SIM-001".into(),
+                position_id: "P-1".into(),
+            },
+        );
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidState]);
+        assert!(
+            matches!(&replies[0], EngineMessage::Error { command_id: Some(id), message, .. } if id == ID1 && message.contains("P-1"))
+        );
+        assert!(
+            node_rx.try_recv().is_err(),
+            "no second close was dispatched"
+        );
+    }
+
+    #[test]
     fn close_idempotency_checks_the_position_and_preserves_cancel_lookup() {
         let (shared, mut node_rx) = shared_with_open_order();
         let close = |id: &str, position: &str| GatewayMessage::ClosePosition {
@@ -1704,6 +1801,105 @@ mod replay_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn open_order_snapshots_follow_retained_messages_and_closed_orders_disappear() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"50.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":2}"#).unwrap();
+        shared.forward(&snapshot);
+        let mut other = snapshot.clone();
+        if let EngineMessage::OrderSnapshot {
+            command_id,
+            client_order_id,
+            ..
+        } = &mut other
+        {
+            *command_id = "cmd2".into();
+            *client_order_id = "O-2".into();
+        }
+        shared.forward(&other);
+        shared.forward(&update("10161651"));
+        for _ in 0..2 {
+            let lines = first_lines(&shared, 4).await;
+            assert!(matches!(lines[0], EngineMessage::Hello { .. }));
+            assert_eq!(lines[1], update("10161651"));
+            assert!(
+                matches!(&lines[3], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
+            );
+            assert!(
+                matches!(&lines[2], EngineMessage::OrderSnapshot { command_id, price, .. } if command_id == "cmd" && price.as_deref() == Some("50.00"))
+            );
+        }
+        let mut closed = snapshot;
+        if let EngineMessage::OrderSnapshot { status, .. } = &mut closed {
+            *status = tickbrew_proto::OrderStatus::Canceled;
+        }
+        shared.forward(&closed);
+        let lines = first_lines(&shared, 3).await;
+        assert!(
+            matches!(&lines[2], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                first_lines(&shared, 4)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_order_report_delivers_one_live_event_and_replays_only_its_latest_state() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"51.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":2,"ts_init":2}"#).unwrap();
+        let event = decode_engine(r#"{"v":1,"type":"order_event","event":"updated","status":"accepted","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","quantity":"1","price":"51.00","ts_event":2,"ts_init":2}"#).unwrap();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let owner = Arc::clone(&shared);
+        let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            decode_engine(&line).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        shared.forward(&node::NodeReport {
+            message: event.clone(),
+            snapshot: Some(snapshot),
+        });
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(decode_engine(&line).unwrap(), event);
+        line.clear();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                reader.read_line(&mut line)
+            )
+            .await
+            .is_err(),
+            "no live snapshot or duplicate event"
+        );
+        task.abort();
+        let lines = first_lines(&shared, 2).await;
+        assert!(
+            matches!(&lines[1], EngineMessage::OrderSnapshot { price, ts_event: 2, .. } if price.as_deref() == Some("51.00"))
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                first_lines(&shared, 3)
+            )
+            .await
+            .is_err(),
+            "the historical event is not replayed"
+        );
+    }
+
     fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
         EngineMessage::PositionEvent {
             event: tickbrew_proto::PositionEventKind::Opened,

@@ -5675,3 +5675,15 @@ fn the_panic_close_deadline_is_an_engine_setting() {
     let msgs = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID3));
     assert_eq!(clx_summaries(&msgs, CLX_ID3), vec![Vec::<ClxResult>::new()]);
 }
+
+#[test]
+fn order_snapshot_round_trips_with_decimal_strings() {
+    let json = r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"10","price":"99.75","trigger_price":null,"status":"partially_filled","filled_qty":"4","avg_px":"99.75","custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":2}"#;
+    let msg = decode_engine(json).expect("order_snapshot decodes");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&tickbrew_proto::encode_engine(&msg).unwrap())
+            .unwrap(),
+        serde_json::from_str::<serde_json::Value>(json).unwrap()
+    );
+    assert!(matches!(msg, EngineMessage::OrderSnapshot { .. }));
+}

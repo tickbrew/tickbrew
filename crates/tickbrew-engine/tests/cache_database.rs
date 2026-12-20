@@ -274,6 +274,75 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
 
     // The same configuration again: the saved state is loaded, not flushed.
     let _engine = Engine(spawn(dir.path(), &text));
+    let (mut w, mut r) = connect(dir.path());
+    let original = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+    let snapshots = read_until(&mut r, Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|x| matches!(x, EngineMessage::OrderSnapshot { .. }))
+    });
+    assert!(matches!(
+        snapshots.first(),
+        Some(EngineMessage::Hello { .. })
+    ));
+    assert!(snapshots.iter().any(|x| matches!(x, EngineMessage::OrderSnapshot { command_id, client_order_id, quantity, price, .. } if command_id == original && client_order_id == &first && quantity == "1" && price.as_deref() == Some("50.00"))), "missing original snapshot: {snapshots:?}");
+    assert!(
+        !snapshots
+            .iter()
+            .any(|m| matches!(m, EngineMessage::OrderEvent { .. })),
+        "history was replayed: {snapshots:?}"
+    );
+    w.write_all(
+        format!(
+            "{}\n",
+            encode_gateway(&submit(&original.to_ascii_uppercase())).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let repeated = read_until(&mut r, Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::CommandReceived {
+                    duplicate: true,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(repeated.iter().any(|x| matches!(x, EngineMessage::CommandReceived { duplicate: true, client_order_id, .. } if client_order_id == &first)), "restored command id was not reserved: {repeated:?}");
+    let cancel = GatewayMessage::CancelOrder {
+        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03".into(),
+        account: "SIM-001".into(),
+        order_command_id: original.to_ascii_uppercase(),
+    };
+    w.write_all(format!("{}\n", encode_gateway(&cancel).unwrap()).as_bytes())
+        .unwrap();
+    let canceled = read_until(&mut r, Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Canceled,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        matches!(
+            canceled
+                .iter()
+                .find(|m| !matches!(m, EngineMessage::Quote { .. })),
+            Some(EngineMessage::CommandReceived {
+                duplicate: false,
+                ..
+            })
+        ),
+        "{canceled:?}"
+    );
+    assert!(canceled.iter().any(|x| matches!(x, EngineMessage::OrderEvent { event: OrderEventKind::Canceled, command_id, client_order_id, .. } if command_id == original && client_order_id == &first)), "{canceled:?}");
+    drop((w, r));
     let (second, _w, _r) = place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02");
     assert_ne!(
         second, first,
