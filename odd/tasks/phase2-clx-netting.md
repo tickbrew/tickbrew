@@ -107,7 +107,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done (L23, Risk: item 2 → verifier); (e) done pending recheck and verifier (L24; Risk: item 1 escalated → verifier) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done (L23, Risk: item 2 → verifier); (e) done, reviews clean, verifier pending (L24; Risk: item 1 escalated → verifier) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -450,6 +450,8 @@ strategy applies when the maintainer asks to publish.
   clippy clean. Flaky pre-existing test, follow-up for a writer: `ctrader.rs`
   `an_order_for_the_ctrader_account_reaches_the_venue_and_its_refusal_comes_back` failed once ("left: submitted,
   right: rejected"): it waits for the first state after `received` and then expects `rejected`; 5/5 passes with
-  the fixes and 5/5 on `8862d17`; it should wait for a terminal state. Neon recheck of both fixes running
-  (`review-t8e-recheck.md`). Next: the feature's independent verifier for T8 (a) and (e) (Risk items 2 and 1) with
+  the fixes and 5/5 on `8862d17`; it should wait for a terminal state. Neon recheck (`review-t8e-recheck.md`):
+  registry FIXED, `ts_init` FIXED, released `stop_limit` FIXED, tests PARTIAL (`cause_command_id` of a cancel of a
+  restored order is asserted only in the ignored Valkey test, which the orchestrator ran: 1/0; follow-up minor: an
+  always-run test), Gateway fixes NO BLOCKERS. Next: the feature's independent verifier for T8 (a) and (e) (Risk items 2 and 1) with
   executed evidence, then T6, T7, T9. Claude session quota at 34%: handoff (rule 9).
