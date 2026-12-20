@@ -287,3 +287,17 @@ strategy applies when the maintainer asks to publish.
   `gpt-6.1-sol` (effort high), each in its own worktree (`../tickbrew-codex62`, `../tickbrew-codex61`, sharing a
   reflink copy of the target directory), in parallel with the Sonnet T3 correction (rule 9: one writer off the Pro
   quota). Criteria: surfaces respected, honest RED/GREEN, orchestrator checks, Neon findings, report quality, time.
+- **L14 (2026-12-19, maintainer, verbatim).** "Para darle libertad de sockets y accesos a codex, ¿se pueden modificar
+  sus permisos..?  Si es así y tu puedes cambiarlos, te concedo el permiso para hacerlo" Trial results so far (metrics
+  `/var/tmp/tickbrew-phase2/codex/metrics.md`): both Codex runs of T8 (b)-(d) stayed in their surfaces and showed RED;
+  `gpt-6.2-sol` 5.6 min, 3.81 M tokens (65 k uncached input, 12.8 k output), Codex 5-hour quota +7%; `gpt-6.1-sol`
+  4.75 min, 1.88 M tokens (64 k, 10.5 k), +5%; Sonnet's T3 second batch (a larger unit) 17.8 min, 4.97 M tokens
+  (155 k uncached input and cache writes, 43.8 k output). The 6.2 diff is accepted (it also updated the `serve` help
+  text; 6.1 wrote broader tests but missed it). Both found that the workspace-write sandbox refuses local TCP and Unix
+  socket binds, so the cli, e2e and part of the gateway suites could not run. Probe: with
+  `sandbox_workspace_write.network_access=true` both binds work and writes stay confined to the worktree, but outbound
+  HTTPS also works (codex 0.166 cannot limit it to loopback; its `[permissions]` profiles, including a read deny list,
+  are not documented for this version and a guessed schema was refused). `tools/codex/write.sh` now runs with network
+  by default (`TICKBREW_CODEX_NETWORK=0` turns it off); the preamble forbids outside hosts, reading
+  `~/.config/tickbrew` or credentials, broker connections and the cTrader probe. The global Codex configuration is
+  unchanged.
