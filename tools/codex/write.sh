@@ -8,7 +8,7 @@
 #
 # Usage: tools/codex/write.sh PROMPT_FILE
 #   Run it from the worktree the writer must edit (its repository root is the workspace).
-#   TICKBREW_CODEX_MODEL   model slug (default gpt-6.2-sol)
+#   TICKBREW_CODEX_MODEL   model slug (default gpt-6.1-sol; L21 of odd/tasks/phase2-clx-netting.md)
 #   TICKBREW_CODEX_EFFORT  reasoning effort (default high)
 #   CARGO_TARGET_DIR       target directory to build in; made writable inside the sandbox (default: the worktree's)
 #   TICKBREW_CODEX_NETWORK 1 (default) sandbox with network and socket binds; 0 without
@@ -30,7 +30,7 @@ if ! grep -q -- '^## Allowed edit surfaces' "$prompt_file"; then
 fi
 command -v codex >/dev/null || { echo "error: codex is not installed" >&2; exit 2; }
 
-model="${TICKBREW_CODEX_MODEL:-gpt-6.2-sol}"
+model="${TICKBREW_CODEX_MODEL:-gpt-6.1-sol}"
 effort="${TICKBREW_CODEX_EFFORT:-high}"
 repo_root="$(git rev-parse --show-toplevel)"
 # The writer rules, without the sub-agent front matter (everything after the second '---' line).

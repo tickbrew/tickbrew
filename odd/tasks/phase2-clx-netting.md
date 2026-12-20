@@ -385,3 +385,14 @@ strategy applies when the maintainer asks to publish.
   loads only BTCUSD), no other error or warning. Observation: an `exec` submit returned exit 0 with the order still
   `submitted` (the contract follows it only until it leaves `forwarded`/`received`), and it was `filled` or `accepted`
   seconds later. Session stopped; no TickBrew process left.
+- **L21 (2026-12-20, maintainer choice and note, verbatim).** Question: which Codex model is the auxiliary writer's
+  default. Choice: "6.1 por defecto (Recomendado)". Note: "Usa 6.1, no hay razón de seguir evaluando 6.2 dado que
+  Codex no nos servirá mas al acabar su ciclo de suscripción mensual.  Cuando este termine, lo recomendable será mas
+  bien evaluar como podemos usar Gemini (agy) para intercalar trabajos de escritura/revisión.  A mi entender
+  tendriamos que desarrollar un modelo en el que cuando a Claude le toque ser el escritor, Gemini sea el revisor y
+  cuando Gemini escriba (tendremos que evaluar que modelo y esfuerzo nos conviene en su propio entorno agy) sea Claude
+  el revisor., pero este flujo de trabajo lo evaluaremos hasta que ya no tengamos a Codex de soporte." Orchestrator:
+  `tools/codex/write.sh` defaults to `gpt-6.1-sol`; `CLAUDE.md` role chain updated (6.2 only when a 6.1 unit fails).
+  Figures (`/var/tmp/tickbrew-phase2/codex/metrics.md`): per changed line the two models are equal on large units;
+  6.1's floor per run is about 0.8-1 M tokens against 3-5 M for 6.2, which dominates small units. The writer/reviewer
+  alternation (Claude writes and Gemini reviews; Gemini writes and Claude reviews) is deferred until Codex ends.
