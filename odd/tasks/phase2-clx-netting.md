@@ -102,7 +102,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | partial (L15): second batch `f0e15ed`, recheck 2: 2/4 FIXED; last blocker (step queued before CLX on an offline account) in T3c on Codex `gpt-6.1-sol` | `0b68201`, `9f7e122`, `f0e15ed` |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done (L16): Neon NO BLOCKERS after T3c; independent verifier pending with T4 | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
@@ -313,3 +313,14 @@ strategy applies when the maintainer asks to publish.
   `cache_database` reports the Valkey test `ignored` and `--ignored` without the variable fails with its message,
   `cargo build -p tickbrew --features fault-switches` ok, clippy clean (workspace and with the feature). Risk: none
   (optional config field and an off-by-default feature).
+- **L16 (2026-12-19, orchestrator).** T3c `588e37d` (Codex `gpt-6.1-sol` with network, 6.3 min; RED 4 tests:
+  offline, online and finished-before-drain queued cancel steps, and a replayed step after the abort; engine lib 66
+  and `protocol panic_close` 7 passed inside its sandbox): a canceled stop's queued market step is a visible
+  `Conversion::MarketQueued` that `clx_abort_conversions` aborts; the drain after `clx_start` covers every account of
+  the command; the abort stays `PanicAborted`. Orchestrator: `cargo test --workspace` 654 passed, 0 failed; workspace
+  clippy clean. Neon recheck (`/var/tmp/tickbrew-phase2/review-t3c.md`): blocker and test gap FIXED, NO BLOCKERS. T3
+  closed (code); left as recorded: the minor `PendingCancel` edge of finding 7 and the pre-existing
+  `Shared::forward` issue. Inventory: engine panic close `unverified` (the verifier runs after T4). Maintainer
+  (verbatim): "Excelente, si noto bastante que la cuota de Claude bajó en velocidad de consumo; nos va a ayudar mucho
+  este ajuste y podemos avanzar mas con TickBrew.  En tokscale - Agentes se ve claramente que el mayor consumo
+  agéntico se lo ha llevado Tickbrew Writer..   Continúa..." Next: T4a (Gateway) on Codex.
