@@ -102,8 +102,8 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done (L16): Neon NO BLOCKERS after T3c; independent verifier pending with T4 | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
-| T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done (L17): T4a Gateway and T4b CLI on Codex, Neon rechecks NO BLOCKERS; independent verifier pending | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
+| T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
@@ -343,3 +343,15 @@ strategy applies when the maintainer asks to publish.
   kernels; the piped-yes test can race the child's exit 7 on `write_all`. Orchestrator: `cargo test --workspace` 684
   passed, 0 failed at `7f84ee7`; workspace clippy clean. Inventory: Gateway panic close exec and CLI `clx` added as
   `unverified`. Next: one independent verifier for T3 and T4 (Risk item 2) with executed evidence.
+- **L18 (2026-12-19, orchestrator).** Independent verifier (`tools/agy/verify.sh`, Gemini Helium high, base `91c3360`,
+  evidence `/var/tmp/tickbrew-phase2/verify-t3t4/`: engine lib 66, `protocol panic_close` 7, proto `clx` 4, gateway
+  76 + 2, e2e `panic_close` 13, cli `clx` 7, `clx --help`, workspace summary 684 passed): S2, S4, S5, S6 and S11 (c)
+  PASS, no FAIL (`/var/tmp/tickbrew-phase2/verify-t3t4.md`); S11 (b) and (d) NOT VERIFIED for missing evidence, then
+  PASS on a second pass with the commands it named (`cache_database` plain and `--ignored` without the variable,
+  `cargo build -p tickbrew --features fault-switches`, the feature tree, the serve unit test;
+  `verify-t3t4-s11.md`). Inventory: engine panic close, Gateway panic close exec and CLI `clx` `verified`. Probes for
+  writers (later units): PTY confirmation (`yes`, ` YES `, `no`, blank, EOF); anonymous and invalid-token `adapter:/`
+  CLX is 401 with nothing sent; an evicted CLX id reused by `submit`/`cancel`/`modify`/`close` is 409; a
+  `PendingCancel` entered between plan and send keeps the client's child id; the piped-yes test tolerates
+  `BrokenPipe`; serve passes the fault-switch variables to the engine child. Maintainer choice for T5 (verbatim):
+  "Sí, con posición externa (Recomendado)".
