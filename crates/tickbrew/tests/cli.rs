@@ -2230,7 +2230,10 @@ fn clx_closes_positions_cancels_orders_and_requires_confirmation() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    // A nonterminal is refused before stdin is read, so the child may already have exited.
+    if let Err(error) = child.stdin.take().unwrap().write_all(b"yes\n") {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
     let out = child.wait_with_output().unwrap();
     assert_eq!(code(&out), 7, "{out:?}");
     assert!(out.stdout.is_empty());
@@ -2281,6 +2284,192 @@ fn clx_closes_positions_cancels_orders_and_requires_confirmation() {
             .iter()
             .any(|p| p["state"] == "open")
     );
+}
+
+/// Only stdin is a terminal: stdout and stderr remain separate pipes for exact assertions.
+#[test]
+fn clx_terminal_confirmation_accepts_only_trimmed_case_insensitive_yes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    for (answer, confirmed) in [
+        ("no\n", false),
+        ("\n", false),
+        ("\x04", false),
+        ("yes\n", true),
+        (" YES \n", true),
+    ] {
+        let out = run(&mut tickbrew(
+            Some(server.addr),
+            Some(ALICE),
+            &["exec", ORDERS, &market_json("buy", "1")],
+        ));
+        assert_eq!(code(&out), 0, "{out:?}");
+        let before = lines_in(&server.command_log());
+        // Python's standard library provides openpty without adding a Cargo dependency.
+        // Canonical-mode Ctrl-D on an empty line produces EOF while the master stays open.
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    assert os.isatty(slave)
+    os.write(master, sys.argv[2].encode())
+    result = subprocess.run([sys.argv[1], "clx", sys.argv[3]], stdin=slave,
+                            capture_output=True, timeout=30)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+finally:
+    os.close(slave)
+    os.close(master)
+sys.exit(result.returncode)
+"#,
+                env!("CARGO_BIN_EXE_tickbrew"),
+                answer,
+                CLX_ACCOUNT,
+            ])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", ALICE)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            code(&out),
+            if confirmed { 0 } else { 7 },
+            "{answer:?}: {out:?}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Type yes to confirm:"), "{err}");
+        assert!(err.contains(CLX_ACCOUNT), "{err}");
+        assert!(!err.contains("panicked"), "{err}");
+        if confirmed {
+            let lines = clx_lines(&out);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0]["outcome"], "closed");
+            assert_eq!(lines[0]["account"], CLX_ACCOUNT);
+            assert_eq!(lines[1]["type"], "clx_done");
+            assert_eq!(lines[1]["complete"], true);
+            assert_eq!(lines[1]["counts"], json!({"closed":1}));
+            assert!(!err.contains("not confirmed"), "{err}");
+        } else {
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(
+                err.contains("nothing was sent") && err.contains("--yes"),
+                "{err}"
+            );
+            assert_eq!(lines_in(&server.command_log()), before);
+        }
+        let log = std::fs::read_to_string(server.command_log()).unwrap();
+        let sent: Vec<Value> = log
+            .lines()
+            .skip(before)
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(
+            sent.iter().filter(|v| v["type"] == "panic_close").count(),
+            usize::from(confirmed),
+            "{sent:?}"
+        );
+        let positions = run(&mut tickbrew(
+            Some(server.addr),
+            Some(ALICE),
+            &["read", POSITIONS],
+        ));
+        assert_eq!(code(&positions), 0, "{positions:?}");
+        assert!(positions.stderr.is_empty(), "{positions:?}");
+        assert_eq!(
+            stdout_json(&positions)["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["state"] == "open"),
+            !confirmed
+        );
+        if !confirmed {
+            let out = run(&mut tickbrew(
+                Some(server.addr),
+                Some(ALICE),
+                &["clx", "--yes", CLX_ACCOUNT],
+            ));
+            assert_eq!(code(&out), 0, "{out:?}");
+        }
+    }
+}
+
+/// Inspect the actual engine process launched by serve; no broker session is needed.
+#[cfg(all(feature = "fault-switches", target_os = "linux"))]
+#[test]
+fn serve_passes_fault_switch_environment_to_the_engine_child() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let child = tickbrew(None, None, &["serve", "--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(dir.path().join("rt"))
+        .arg("--engine-log")
+        .arg(dir.path().join("engine.log"))
+        .env("TICKBREW_FAULT_SWITCHES", "1")
+        .env("TICKBREW_FAULT_LINK_DELAY_SECS", "17")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Server's Drop terminates and reaps serve, which also reaps its engine.
+    let mut server = Server {
+        child,
+        addr: closed_port(),
+        dir,
+    };
+    let stdout = server.child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(180))
+        .expect("serve readiness");
+    server.addr = line
+        .strip_prefix("tickbrew: listening on http://")
+        .expect("listening line")
+        .parse()
+        .unwrap();
+    let mut children = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{}/task", server.pid())).unwrap() {
+        let text = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+        children.extend(text.split_whitespace().map(str::to_owned));
+    }
+    assert_eq!(children.len(), 1, "one engine child: {children:?}");
+    let child = &children[0];
+    let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap();
+    assert_eq!(
+        cmdline.split(|b| *b == 0).nth(1),
+        Some(b"engine".as_slice())
+    );
+    let environment = std::fs::read(format!("/proc/{child}/environ")).unwrap();
+    for expected in [
+        b"TICKBREW_FAULT_SWITCHES=1".as_slice(),
+        b"TICKBREW_FAULT_LINK_DELAY_SECS=17".as_slice(),
+    ] {
+        assert!(
+            environment
+                .split(|b| *b == 0)
+                .any(|entry| entry == expected),
+            "missing {}",
+            String::from_utf8_lossy(expected)
+        );
+    }
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["read", POSITIONS],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(stdout_json(&out)["positions"].is_array());
+    server.terminate();
+    reader.join().unwrap();
 }
 
 #[test]
@@ -2558,7 +2747,7 @@ fn clx_preserves_outcomes_when_stdout_fails() {
         (true, "not_closed", 6),
         (true, "closed", 0),
     ] {
-        for mode in ["closed", "one_line", "full"] {
+        for mode in ["closed", "read_all", "full"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let worker = std::thread::spawn(move || {
@@ -2582,8 +2771,8 @@ fn clx_preserves_outcomes_when_stdout_fails() {
                 reader.read_exact(&mut body).unwrap();
                 let sent: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(sent["op"], "panic_close");
-                // Enough output to force a write after the one-line reader has closed.
-                let result = json!({"outcome":outcome,"reason":"x".repeat(128 * 1024)});
+                // Failure cases use a preclosed pipe or /dev/full, independent of output size.
+                let result = json!({"outcome":outcome,"reason":"fixture reason"});
                 let body = json!({"command_id":sent["command_id"], "accounts":[CLX_ACCOUNT],
                     "complete":complete,"results":if outcome.is_empty() { vec![] } else { vec![result.clone(),result] }}).to_string();
                 write!(
@@ -2607,16 +2796,29 @@ fn clx_preserves_outcomes_when_stdout_fails() {
                 _ => Stdio::piped(),
             });
             let mut child = cmd.spawn().unwrap();
-            if mode == "one_line" {
-                let mut reader = BufReader::new(child.stdout.take().unwrap());
-                let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
-                let first: Value = serde_json::from_str(&first).unwrap();
+            if mode == "read_all" {
+                // Control case preserves the first-line assertion without racing a later write.
+                let reader = BufReader::new(child.stdout.take().unwrap());
+                let lines: Vec<Value> = reader
+                    .lines()
+                    .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+                    .collect();
+                let first = &lines[0];
                 assert_eq!(
                     first[if expected == 5 { "state" } else { "outcome" }],
                     if expected == 5 { "unknown" } else { outcome }
                 );
-                drop(reader);
+                assert_eq!(lines.last().unwrap()["type"], "clx_done");
+                assert_eq!(lines.last().unwrap()["complete"], complete);
+                let start = usize::from(expected == 5);
+                let results = &lines[start..lines.len() - 1];
+                assert_eq!(results.len(), if outcome.is_empty() { 0 } else { 2 });
+                for result in results {
+                    assert_eq!(
+                        result,
+                        &json!({"outcome":outcome,"reason":"fixture reason"})
+                    );
+                }
             }
             let out = child.wait_with_output().unwrap();
             let listener = worker.join().unwrap();
