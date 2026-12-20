@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod adapter;
+mod clx;
 pub mod config;
 pub mod directory;
 pub mod error;
@@ -177,6 +178,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         market,
         link,
         config.order_deadline,
+        config.clx_deadline(),
     )));
     gateway.register(Arc::new(search::Search::new(directory, access)));
     gateway.register(Arc::new(users::Users));

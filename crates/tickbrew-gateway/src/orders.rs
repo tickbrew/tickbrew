@@ -2,7 +2,10 @@
 //! `forwarded`, `refused`, `superseded` and `unknown` comes from an engine message. Nothing is ever resent.
 //! A cancel or modify is a `<command>` of its order (`docs/gateway-api-v1.md`) with a state of its own.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -235,6 +238,39 @@ pub struct NewOrder {
     pub closes_position: Option<String>,
 }
 
+impl NewOrder {
+    fn into_order(self, initial: HistoryEntry) -> Order {
+        Order {
+            command_id: self.command_id,
+            account: self.account,
+            symbol: self.symbol,
+            kind: self.kind,
+            side: self.side,
+            order_type: self.order_type,
+            quantity: self.quantity,
+            price: self.price,
+            trigger_price: self.trigger_price,
+            state: initial.state,
+            client_order_id: None,
+            venue_order_id: None,
+            filled_quantity: None,
+            avg_px: None,
+            fills: Vec::new(),
+            reason: None,
+            unknown_reason: None,
+            late: false,
+            stop_in_market: self.stop_in_market,
+            reduce_only: self.closes_position.is_some(),
+            closes_position: self.closes_position,
+            converted_from: None,
+            converted_to: None,
+            custody: self.custody,
+            commands: Vec::new(),
+            history: vec![initial],
+        }
+    }
+}
+
 pub fn now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -277,6 +313,8 @@ struct Inner {
     by_command: HashMap<String, usize>,
     /// Lower-case `command_id` of a cancel or modify -> (its order, its place in the order's `commands`).
     by_sub_command: HashMap<String, (usize, usize)>,
+    // CLX command ids share the order command namespace, independently of the bounded reply cache.
+    clx_ids: HashSet<String>,
     link_up: bool,
 }
 
@@ -472,7 +510,7 @@ impl Inner {
         account: &str,
         closes_position: Option<&str>,
     ) -> Option<Submitted> {
-        if self.by_sub_command.contains_key(key) {
+        if self.by_sub_command.contains_key(key) || self.clx_ids.contains(key) {
             return Some(Submitted::Conflict);
         }
         let order = &self.orders[*self.by_command.get(key)?];
@@ -493,6 +531,7 @@ impl OrderBook {
                 orders: Vec::new(),
                 by_command: HashMap::new(),
                 by_sub_command: HashMap::new(),
+                clx_ids: HashSet::new(),
                 link_up: false,
             }),
             hub,
@@ -518,6 +557,21 @@ impl OrderBook {
 
     pub fn link_is_up(&self) -> bool {
         self.lock().link_up
+    }
+
+    /// Reserve a CLX id atomically against all order commands. Return whether this is a new reservation.
+    /// A previously reserved CLX may be forwarded after its cached reply is evicted.
+    pub(crate) fn reserve_clx(&self, id: &str) -> Option<bool> {
+        let mut inner = self.lock();
+        let id = key(id);
+        if inner.by_command.contains_key(&id) || inner.by_sub_command.contains_key(&id) {
+            return None;
+        }
+        Some(inner.clx_ids.insert(id))
+    }
+
+    pub(crate) fn release_clx(&self, id: &str) {
+        self.lock().clx_ids.remove(&key(id));
     }
 
     /// Resolves a previously used command id before a caller checks the target's current state. `submit`
@@ -557,38 +611,11 @@ impl OrderBook {
         if !inner.link_up {
             return Submitted::LinkDown;
         }
-        let order = Order {
-            command_id: new.command_id,
-            account: new.account,
-            symbol: new.symbol,
-            kind: new.kind,
-            side: new.side,
-            order_type: new.order_type,
-            quantity: new.quantity,
-            price: new.price,
-            trigger_price: new.trigger_price,
+        let order = new.into_order(HistoryEntry {
             state: State::Forwarded,
-            client_order_id: None,
-            venue_order_id: None,
-            filled_quantity: None,
-            avg_px: None,
-            fills: Vec::new(),
-            reason: None,
-            unknown_reason: None,
-            late: false,
-            stop_in_market: new.stop_in_market,
-            reduce_only: new.closes_position.is_some(),
-            closes_position: new.closes_position,
-            converted_from: None,
-            converted_to: None,
-            custody: new.custody,
-            commands: Vec::new(),
-            history: vec![HistoryEntry {
-                state: State::Forwarded,
-                ts_gateway: Some(now_ns()),
-                ts_event: None,
-            }],
-        };
+            ts_gateway: Some(now_ns()),
+            ts_event: None,
+        });
         let idx = inner.orders.len();
         inner.by_command.insert(key, idx);
         inner.orders.push(order.clone());
@@ -644,7 +671,7 @@ impl OrderBook {
             return Dispatched::NotFound;
         }
         let id_key = key(command_id);
-        if inner.by_command.contains_key(&id_key) {
+        if inner.by_command.contains_key(&id_key) || inner.clx_ids.contains(&id_key) {
             return Dispatched::Conflict;
         }
         if let Some((o, c)) = inner.by_sub_command.get(&id_key).copied() {
@@ -805,6 +832,16 @@ impl OrderBook {
     /// `conversion`, `error`). Returns the `command_id` of every market order the message created: each one
     /// needs the same deadline as a submit, counted from its creation (see [`OrderBook::deadline_expired`]).
     pub fn apply_engine(&self, msg: &EngineMessage) -> Vec<String> {
+        self.apply_engine_with_close(msg, None)
+    }
+
+    /// An engine-created CLX closing order is first recorded on an actual order event. Its plan
+    /// supplies the target and the close contract supplies the order type and reduce-only property.
+    pub(crate) fn apply_engine_with_close(
+        &self,
+        msg: &EngineMessage,
+        close: Option<NewOrder>,
+    ) -> Vec<String> {
         let mut inner = self.lock();
         let changed = match msg {
             EngineMessage::CommandReceived {
@@ -812,6 +849,9 @@ impl OrderBook {
                 client_order_id,
                 ..
             } => {
+                if client_order_id.is_empty() {
+                    return Vec::new();
+                }
                 if let Some(&idx) = inner.by_command.get(&key(command_id)) {
                     inner.orders[idx].client_order_id = Some(client_order_id.clone());
                     // Not an order state: it never resolves `unknown` and never moves a later state backwards.
@@ -840,6 +880,7 @@ impl OrderBook {
                 trade_id,
                 position_id,
                 filled_qty,
+                leaves_qty,
                 avg_px,
                 quantity,
                 price,
@@ -849,14 +890,40 @@ impl OrderBook {
                 ts_event,
                 ..
             } => {
-                let Some(&idx) = inner.by_command.get(&key(command_id)) else {
+                let state = State::from(*status);
+                let idx = if let Some(&idx) = inner.by_command.get(&key(command_id)) {
+                    if inner.resolve(idx, state, Some(*ts_event)).is_none() {
+                        return Vec::new();
+                    }
+                    idx
+                } else if let Some(close) = close {
+                    let idx = inner.orders.len();
+                    let order = close.into_order(HistoryEntry {
+                        state,
+                        ts_gateway: None,
+                        ts_event: Some(*ts_event),
+                    });
+                    inner.by_command.insert(key(command_id), idx);
+                    inner.orders.push(order);
+                    idx
+                } else {
                     return Vec::new();
                 };
-                let state = State::from(*status);
-                if inner.resolve(idx, state, Some(*ts_event)).is_none() {
-                    return Vec::new();
-                }
                 let order = &mut inner.orders[idx];
+                // At creation the engine may only report quantities remaining and filled. Use an exact
+                // reported value when it is the whole quantity; otherwise leave it unspecified.
+                if order.quantity.is_empty() {
+                    if let Some(quantity) = quantity {
+                        order.quantity = quantity.clone();
+                    } else if state == State::Filled {
+                        order.quantity = filled_qty.clone().unwrap_or_default();
+                    } else if filled_qty
+                        .as_deref()
+                        .is_some_and(|q| !q.is_empty() && q.chars().all(|c| c == '0' || c == '.'))
+                    {
+                        order.quantity = leaves_qty.clone().unwrap_or_default();
+                    }
+                }
                 order.client_order_id = Some(client_order_id.clone());
                 order.custody = *custody;
                 if venue_order_id.is_some() {

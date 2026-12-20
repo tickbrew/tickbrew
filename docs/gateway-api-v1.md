@@ -54,8 +54,10 @@ what the engine reported.
   `docs/protocol-v1.md` § Cache database: only type `redis`, a loopback host and a nonzero port are supported.
   The defaults are host `127.0.0.1` and port `6379`. Omitting the object keeps the cache in memory only.
   Invalid values and unknown fields are configuration errors at startup.
-- A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader` and
-  `cache_database`; never users or tokens) to
+- Optional top-level `clx_deadline_ms` (positive integer, default 10000) sets the engine's wait per panic-close
+  phase. The Gateway uses the same value to compute its reply deadline (§ Panic close).
+- A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
+  `cache_database` and `clx_deadline_ms`; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
@@ -130,7 +132,9 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
 ### Listing levels
 - read `adapter:/`, `adapter:/sim`, `adapter:/sim/TickBrew`, `adapter:/sim/TickBrew/sim` →
   `{"path":"adapter:/sim","children":[{"name":"TickBrew","path":"adapter:/sim/TickBrew"}]}`, children sorted by name
-  and limited to those leading to an account the caller can read. An unknown level lists `[]`. `exec` is `404`.
+  and limited to those leading to an account the caller can read. An unknown level lists `[]`.
+- exec `{"op":"panic_close","command_id":"<uuid>"}` at `adapter:/` closes all accounts the caller may trade
+  (§ Panic close). Every other listing-level exec is `404`.
 
 ### Account `adapter:/<adapter>/<broker>/<environment>/<account>`
 - read → `{"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim",
@@ -138,6 +142,8 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
   (`account` is the number the broker shows; `grants` only for the owner).
 - exec `{"op":"grant","user":"bob","rights":["read"]}` → `200 {"path":...,"grants":[...]}` (owner only).
 - exec `{"op":"revoke","user":"bob"}` → `200 {"path":...,"grants":[...]}` (owner only).
+- exec `{"op":"panic_close","command_id":"<uuid>"}` → `200` with the actions and their outcomes (§ Panic close).
+  Requires `execute` on the account.
 
 ### `<account>/balance`
 - read → `{"path":<account name>,"currency":"USD","balance":"1000000.00","ts_event":…}` from NautilusTrader's
@@ -351,6 +357,45 @@ data about the other command, and is not forwarded.
   is closed or another close of it is `forwarded`, `received`, `submitted` or `accepted`. An engine `error`
   (`not_owned`, `unknown_position`, `invalid_state`) leaves the order `refused` with that code in its `reason`, as
   for a submit.
+
+### Panic close (CLX)
+
+`exec` at an account path or at `adapter:/` with
+`{"op":"panic_close","command_id":"<uuid>"}` cancels the working orders, then closes the open positions of the
+selected accounts, including orders and positions opened elsewhere. The account path requires `execute`;
+the root selects every account on which the authenticated caller holds `execute`, in directory order.
+With no eligible account, the root returns `200` with empty `accounts` and `results` and sends no engine command.
+A malformed UUID is `400 invalid`. On an order or position path the operation is `400 invalid`.
+
+The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` § `panic_close`). Reply `200`:
+
+```json
+{"command_id":"<uuid>","accounts":["adapter:/sim/TickBrew/sim/SIM-001"],"complete":true,"results":[
+  {"account":"adapter:/sim/TickBrew/sim/SIM-001","target":"order","target_id":"O-1","symbol":"SYN",
+   "child_command_id":"<uuid>.1","order_command_id":"<order uuid>","outcome":"canceled"},
+  {"account":"adapter:/sim/TickBrew/sim/SIM-001","target":"position","target_id":"P-1","symbol":"SYN",
+   "child_command_id":"<uuid>.2","outcome":"unknown","reason":"no terminal answer by the deadline"}]}
+```
+
+- `accounts` and result `account` are canonical account paths. Results follow the order of the engine's summary
+  lines. `target` is `order` (its client order id) or `position` (its position id).
+- `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown` or `not_closed`. `complete: true`
+  means the final summary arrived. Some actions can still be unknown or refused. `reason` and `order_command_id`
+  in an engine result are present only when the engine sent them, with their values unchanged.
+- The reply deadline is twice the engine's `clx_deadline_ms` (cancel and close phases) plus 1000 ms, normally
+  21000 ms. If it expires or the link is lost after the command was queued, the reply is `200` with
+  `complete: false`, a top-level `reason`, the received results and each still-unanswered planned action as
+  `unknown`. A re-announced plan replaces the earlier announcement of that target. The action's reason says
+  nothing was resent. A protocol-level engine refusal also returns `complete: false` with the engine's code
+  and message in `reason`. If the line could not be queued, the reply is `503 engine_unavailable`.
+- Command ids are case-insensitive and shared with order commands. An in-flight id or a conflicting reuse
+  returns `409 conflict`. The last 64 finished replies are replayed for the same caller and account selection.
+  If a reply was evicted, the engine's duplicate acknowledgement ends the request with `complete: false`
+  and a reason. The Gateway never resends any action automatically.
+- The CLX acknowledgement, plan and summary are not order events. Order and position watches continue to
+  receive the engine's events. A CLX-created closing order appears on its first order event under its
+  `child_command_id`, with the position id from the plan, type `market` and `reduce_only: true`.
+  Side and quantity are empty strings when the Gateway has no corresponding reported value.
 
 ### `search:`
 - read `search:?q=syn&kind=instrument&adapter=sim&environment=sim&instrument_kind=cfd&limit=20` →

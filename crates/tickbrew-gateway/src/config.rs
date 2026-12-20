@@ -53,6 +53,8 @@ struct ConfigFile {
     ctrader: Vec<CtraderConfig>,
     #[serde(default)]
     cache_database: Option<CacheDatabaseConfig>,
+    #[serde(default)]
+    clx_deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +180,7 @@ impl Config {
             instruments: file.instruments,
             ctrader: file.ctrader,
             cache_database: file.cache_database,
-            clx_deadline_ms: None,
+            clx_deadline_ms: file.clx_deadline_ms,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {
@@ -198,6 +200,14 @@ impl Config {
             .collect();
         self.engine = engine;
         Ok(())
+    }
+
+    /// The engine has two independent phases. Allow one more second for transport and dispatch.
+    pub fn clx_deadline(&self) -> Duration {
+        self.engine
+            .clx_deadline()
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(1))
     }
 
     /// The engine's part of the configuration as JSON: accounts without owners and instruments; never users
