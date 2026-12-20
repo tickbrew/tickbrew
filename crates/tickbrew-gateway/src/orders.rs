@@ -41,6 +41,11 @@ pub enum State {
 }
 
 impl State {
+    /// A working close reserves its position; an unknown outcome allows a manual retry.
+    fn is_working(self) -> bool {
+        !self.is_terminal() && self != Self::Unknown
+    }
+
     /// No further engine event is expected for the order.
     pub fn is_terminal(self) -> bool {
         matches!(
@@ -599,10 +604,7 @@ impl OrderBook {
             && inner.orders.iter().any(|order| {
                 order.account == new.account
                     && order.closes_position.as_ref() == Some(position_id)
-                    && matches!(
-                        order.state,
-                        State::Forwarded | State::Received | State::Submitted | State::Accepted
-                    )
+                    && order.state.is_working()
             })
         {
             return Submitted::CloseInFlight;
@@ -1192,6 +1194,46 @@ mod tests {
         };
         let plain = serde_json::to_value(&*plain).unwrap();
         assert_eq!(plain.get("closes_position"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn closing_orders_keep_the_reservation_until_filled_but_allow_unknown_retries() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let close = |id: &str| NewOrder {
+            closes_position: Some("P-1".into()),
+            order_type: "market".into(),
+            price: None,
+            stop_in_market: None,
+            ..new_order(id)
+        };
+        assert!(matches!(book.submit(close("aa")), Submitted::New(_)));
+        for (kind, status) in [
+            (
+                OrderEventKind::PartiallyFilled,
+                OrderStatus::PartiallyFilled,
+            ),
+            (OrderEventKind::PendingCancel, OrderStatus::PendingCancel),
+        ] {
+            book.apply_engine(&event(kind, status, "aa"));
+            assert!(
+                matches!(book.submit(close("bb")), Submitted::CloseInFlight),
+                "a close in {status:?} must reserve the position"
+            );
+            assert!(matches!(book.submit(close("aa")), Submitted::Duplicate(_)));
+            assert!(book.order_of_account("SIM-001", "bb").is_none());
+        }
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "aa"));
+        assert!(matches!(book.submit(close("bb")), Submitted::New(_)));
+        book.deadline_expired("bb");
+        let unknown = book.order_of_account("SIM-001", "bb").unwrap();
+        assert_eq!(unknown.state, State::Unknown);
+        assert_eq!(unknown.unknown_reason, Some(UnknownReason::DeadlineExpired));
+        assert!(matches!(book.submit(close("cc")), Submitted::New(_)));
+        assert_eq!(
+            serde_json::to_value(book.order_of_account("SIM-001", "bb").unwrap()).unwrap(),
+            serde_json::to_value(unknown).unwrap()
+        );
     }
 
     fn event(kind: OrderEventKind, status: OrderStatus, id: &str) -> EngineMessage {

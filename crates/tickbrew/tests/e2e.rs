@@ -3008,6 +3008,56 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
 }
 
 #[test]
+fn close_position_partially_filled_blocks_a_second_command_but_allows_the_same_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    let path = format!("{POSITIONS}/P%2F1");
+    let close = |id: &str| json!({"op":"close","command_id":id});
+    stub.send(&stub_position(PositionEventKind::Opened, "P/1", "4"));
+    wait_positions(&server, POSITIONS, alice, |l| l.len() == 1);
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"v":1,"type":"close_position","account":"SIM-001","position_id":"P/1","command_id":ID_A})
+    );
+    let mut watch = server.ws(&order_url(ID_A), alice);
+    assert_eq!(
+        watch.next_of_type("snapshot", Duration::from_secs(5))["order"],
+        body["order"]
+    );
+    stub.send(&stub_event(
+        OrderEventKind::PartiallyFilled,
+        OrderStatus::PartiallyFilled,
+        ID_A,
+        None,
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "partially_filled");
+    assert_eq!(
+        watch.next_of_type("order_update", Duration::from_secs(5))["order"],
+        order
+    );
+    let (status, body) = server.post(&path, alice, &close(ID_B));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(
+        body["error"]["message"],
+        "another close of this position is in flight"
+    );
+    assert_eq!(server.get(&order_url(ID_B), Some(alice)).0, 404);
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["order"], order);
+    assert!(matches!(
+        stub.commands.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
 fn the_latest_event_of_a_cycle_wins_in_opening_order_and_link_loss_makes_open_positions_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut stub, _listener) = stub_server(dir.path());

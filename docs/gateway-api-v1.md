@@ -354,7 +354,9 @@ data about the other command, and is not forwarded.
   other orders). From then on it follows its engine events like a submit, with the same 3 s `deadline_expired`
   rule, and can be read and watched at its path.
 - `404` `not_found` for a position the account does not have. `409` `conflict`, not forwarded, when the position
-  is closed or another close of it is `forwarded`, `received`, `submitted` or `accepted`. An engine `error`
+  is closed or another close of the same position in the same account is in any state other than terminal
+  (`filled`, `canceled`, `expired`, `denied`, `rejected`, `refused`) or `unknown`. An `unknown` close remains visible
+  and allows a manual retry; nothing is resent automatically. An engine `error`
   (`not_owned`, `unknown_position`, `invalid_state`) leaves the order `refused` with that code in its `reason`, as
   for a submit.
 
