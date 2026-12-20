@@ -107,7 +107,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) CLI probes done (L19, Codex `gpt-6.1-sol`, Risk: none); (a), (e), (f) Gateway probes pending | `114a62c`, `411bb23` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) running (Risk: item 2); (e) needs a protocol design | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -396,3 +396,19 @@ strategy applies when the maintainer asks to publish.
   Figures (`/var/tmp/tickbrew-phase2/codex/metrics.md`): per changed line the two models are equal on large units;
   6.1's floor per run is about 0.8-1 M tokens against 3-5 M for 6.2, which dominates small units. The writer/reviewer
   alternation (Claude writes and Gemini reviews; Gemini writes and Claude reviews) is deferred until Codex ends.
+- **L22 (2026-12-20, orchestrator).** T8 (f) closed. CLI correction batch `bd94a6c` (Codex `gpt-6.1-sol`, 0.95 M
+  tokens): the serve environment test runs without `fault-switches` (RED: 0 tests listed without the feature), the
+  PTY test waits for the open position, `python3` `expect`, `children_of`. Gateway and engine unit `9f7a8f0` (Codex
+  `gpt-6.2-sol`, 4.99 M tokens, launched before L21): e2e `panic_close_requires_authentication_at_root_and_account`
+  (401 at `adapter:/` and the account path, no token and invalid token, nothing sent) and
+  `panic_close_evicted_id_conflicts_with_every_order_command` (65 CLX runs evict the id; `submit`, `cancel`,
+  `modify`, `close` in other letter cases are 409, nothing sent) passed on the base; engine fix, RED "left: clx.1,
+  right: client-cancel": in `clx_send_cancels` the `PendingCancel` branch now adopts the registry's recorded client
+  cancel id (announced, `adopted`), and without one keeps its own child id. Risk: none (reporting of an adopted id;
+  no send path changes). Orchestrator at `9f7a8f0`: workspace 690 passed, 0 failed; cli `fault-switches` 56 passed;
+  clippy `-D warnings` clean (`t8f-gw-suite.log`). Neon `review-t8f-gw.md`: NO BLOCKERS, no findings; recheck
+  `review-t8f-cli-recheck.md`: 4/4 FIXED, NO BLOCKERS. T8 (e) mapped (`scout-t8ae.md`): on reconnect the engine
+  replays account updates, balances and positions after `hello` but no orders, and the Gateway drops order events
+  whose `command_id` it does not know (`orders.rs` `apply_engine_with_close`), so restored orders are invisible:
+  it needs a protocol design (orchestrator) before a writer. T8 (a) launched on Codex `gpt-6.1-sol`
+  (`t8a-prompt.md`): a close is in flight while another closing order is neither terminal nor `unknown`.
