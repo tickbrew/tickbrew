@@ -146,17 +146,23 @@ it stops and loads it when it starts, so held orders survive a restart.
 #### Restored orders
 
 - Every order the engine creates (submit, close, conversion market order) carries NautilusTrader order tags that
-  NautilusTrader saves with the order (`OrderInitialized.tags`): `tickbrew.command=<command_id>` always,
-  `tickbrew.closes=<position_id>` for a close, and `tickbrew.stop_in_market=market` when the order's policy is
-  `market`. Tags never reach a venue. They are the only TickBrew data kept with an order; nothing else is persisted.
+  NautilusTrader saves with the order (`OrderInitialized.tags`): always `tickbrew.command=<command_id>` and
+  `tickbrew.account=<account id>` (the wire account id: an order held by the `OrderEmulator` has no NautilusTrader
+  account id yet); `tickbrew.closes=<position_id>` for a close; `tickbrew.stop_in_market=market` when the order's
+  policy is `market`. Tags never reach a venue. They are the only TickBrew data kept with an order; nothing else is
+  persisted.
 - At startup, after NautilusTrader loads its state, the engine rebuilds its order table for every restored order that
-  is not closed and carries `tickbrew.command`: the account (from the order's account), symbol, order type, custody
-  (`local` when the order is held by NautilusTrader's `OrderEmulator`), `stop_in_market` and `closes_position` come
-  from the order and its tags. From then on its events are reported as `order_event` with that `command_id`, like
-  any other order; events loaded from the database are not reported again. A cancel, modify or close may address it
-  by that `command_id`, and `panic_close` treats it like any other working order.
-- A restored order that is not closed and has no `tickbrew.command` tag (created before this slice) is logged once
-  at startup with its `client_order_id` and is not reported; `panic_close` still cancels it.
+  carries `tickbrew.command`, is not closed and has left `initialized` (it has an `order_event` status): account from
+  `tickbrew.account`; symbol from the order; order type is the submitted type (the order's first
+  `OrderInitialized`, also after the `OrderEmulator` released it as another type); custody `local` when the order
+  was held by the `OrderEmulator`; `stop_in_market` and `closes_position` from the tags. From then on its events are
+  reported as `order_event` with that `command_id`, like any other order; events loaded from the database are not
+  reported again. Its `command_id` stays reserved (a new command reusing it is a duplicate or a conflict, as for a
+  live order); a cancel or modify may address it by that `command_id`; a restored close keeps its position's close
+  reservation; `panic_close` treats it like any other working order.
+- Logged once at startup with its `client_order_id`, and not reported: a restored order that is not closed and has
+  no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
+  that is still `initialized`. `panic_close` still cancels the ones on configured accounts.
 - Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
 
 ## Engine → Gateway
@@ -335,22 +341,29 @@ becomes a market order:
 ### `order_snapshot`
 
 After `hello` (and the retained `account_update`, `account_balance` and `position_event` messages), on every
-connection, one `order_snapshot` per order the engine reports that is not closed: its state when the connection is
-established. Events reported after the snapshot follow it on the wire; none is lost or sent twice between them. An
-engine that restored nothing and has no working order sends none.
+connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
+(not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
+the wire; none is lost or sent twice between them. An engine with no such order sends none.
 
 ```json
 {"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
- "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1","side":"buy","order_type":"limit",
- "quantity":"10","price":"99.75","trigger_price":null,"status":"partially_filled","filled_qty":"4",
- "avg_px":"99.75","custody":"venue","stop_in_market":"reject","reduce_only":false,"closes_position":null,
+ "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1","side":"buy","order_type":"stop",
+ "quantity":"10","price":null,"trigger_price":"101.25","status":"accepted","filled_qty":"0",
+ "avg_px":null,"custody":"venue","stop_in_market":"reject","reduce_only":false,"closes_position":null,
  "ts_event":1765000001000000000,"ts_init":1765000001000100000}
 ```
 
-- `status` uses the `order_event` status values; `ts_event` is the order's last event, `ts_init` when the snapshot
-  was built. `price` and `trigger_price` are `null` when the order type has none; `venue_order_id` is `null` before
-  the venue acknowledged it; `closes_position` is the position a close targets.
-- The snapshot carries no list of earlier fills: `filled_qty` and `avg_px` summarize them.
+- `status` uses the `order_event` status values. `ts_event` and `ts_init` are those of the order's last event (§ Value
+  rules: the engine adds no clock of its own).
+- `order_type` is the submitted type (as in the rebuilt order table). `quantity`, `price` and `trigger_price` are
+  the values of the last submit or modify, before any release by the `OrderEmulator`; `price` or `trigger_price` is
+  `null` when the submitted type has none.
+- `filled_qty` is `"0"` before the first fill; `avg_px` is `null` before the first fill. The snapshot carries no list
+  of earlier fills.
+- `venue_order_id` is `null` before the venue acknowledged the order. `closes_position` is the position a close
+  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` with `venue` custody
+  that is not a close, else `null`. `reduce_only` is `true` for a close and for a `together` conversion's market
+  order.
 
 ### `conversion`
 
@@ -599,7 +612,8 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
 - Without `cache_database`, restarting the engine loses orders and positions. With it, orders held by the engine and
   orders TickBrew created survive a restart (§ Restored orders) and are announced with `order_snapshot`; nothing is
   resent.
-- Idempotency holds for the lifetime of one engine process.
+- Idempotency holds for the lifetime of one engine process; with `cache_database`, the `command_id` of a restored
+  order that is not closed stays reserved across restarts (§ Restored orders); other ids do not.
 - A command gets exactly one of `command_received` or `error`. `command_received` for a submit is sent only after
   NautilusTrader accepted the order into its cache, so it precedes that order's first `order_event`.
 - A duplicate is answered by the connection handler and may arrive before the original's `command_received`.

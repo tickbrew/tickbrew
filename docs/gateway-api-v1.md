@@ -292,13 +292,16 @@ data about the other command, and is not forwarded.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
 - Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
-  (`docs/protocol-v1.md` § `order_snapshot`). For a `command_id` the Gateway does not know, it creates the order at
+  (`docs/protocol-v1.md` § `order_snapshot`). Logged and ignored: a snapshot whose `account` is not an account of
+  this Gateway's configuration, or whose `command_id` is already used by a cancel or modify command, by a panic
+  close, or by an order of another account. For a `command_id` the Gateway does not know, it creates the order at
   its account's path, owned like any order of that account, with the snapshot's fields, `fills` empty,
-  `filled_quantity` and `avg_px` from the snapshot, no `commands`, and one history entry with the snapshot's state;
-  from then on it follows its `order_event` lines, and it can be canceled, modified and closed by that `command_id`.
-  For a `command_id` the Gateway knows on the same account, the snapshot is an authoritative event (it takes that
-  state; `late` becomes `true` after `unknown`). A snapshot for another account, or whose `command_id` is reserved
-  by a panic close, is logged and ignored. A whole `serve` restart therefore shows the orders the engine restored.
+  `filled_quantity` and `avg_px` from the snapshot, no `commands`, `late` `false`, and one history entry with the
+  snapshot's state and `ts_event`; from then on it follows its `order_event` lines, it can be canceled or modified by
+  that `command_id`, and a restored close reserves its position like any working close. For a `command_id` the
+  Gateway knows on the same account: a terminal order ignores the snapshot; otherwise every field the snapshot
+  carries replaces the record's, a history entry is added only when the state changes, and `late` becomes `true`
+  when the order was `unknown`. A whole `serve` restart therefore shows the working orders the engine restored.
 
 ### `<command>`
 
@@ -500,5 +503,5 @@ omitted when the body has none). It never resends: query the order, or retry by 
 
 ## Non-goals in v1
 
-TLS, real identities, persistence, Gateway restart recovery, CORS, `execute` grants on accounts, chart gestures
+TLS, real identities, persistence (beyond the orders an engine restores, § `<order>`), Gateway restart recovery of anything else, CORS, `execute` grants on accounts, chart gestures
 for cancel and modify. Namespace v2 non-goals: `docs/namespace-v2.md` § Non-goals in v2.
