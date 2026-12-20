@@ -271,3 +271,19 @@ strategy applies when the maintainer asks to publish.
   a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix2-prompt.md`). T4 split by crate (rule 9): T4a Gateway
   plus `docs/gateway-api-v1.md` (prompt `/var/tmp/tickbrew-phase2/t4a-prompt.md`, scout map
   `/var/tmp/tickbrew-phase2/scout-t4.md`), then T4b CLI.
+- **L13 (2026-12-19, maintainer proposal and choice, verbatim).** Proposal: "¿Crees que sea buena idea usar a Codex
+  como escritor auxiliar en lo que se acaba su suscripción de este mes, o cambiaría mucho el estilo, sintáxis y
+  capacidad del producto final si no lo hacemos con Sonnet como está definido por contrato..?  Te lo pregunto porque
+  te dejaría demasiada cuota libre para orquestación y lograr mas avance, Códex no quedaría tan ocioso en un mes que
+  ya se pagó y puede ser conejillo de índias para ver si cuando no lo tengamos, podamos delegarle mas tarea a algún
+  modelo de Gemini.  El simil mas natural de Sonnet para execución o escritura para nuestro proyecto en Códex me
+  parece sería GPT-6.2 Sol en esfuerzo "high".  Analiza mi propuesta y si es viable podemos trabjar temporalmente
+  iterando entre ejecutores mientras Codex finaliza su mensualidad de pago." Option chosen: "Probar con T8 (b)-(d)
+  (Recomendado)". Note: "Analiza también GPT-6.1 Sol esfuerzo high en tu test, este lo llegamos a usar antes y tenía
+  muy buen rendimiento de su propia cuota.." Orchestrator: `tools/codex/write.sh` (same prompt contract as
+  `tools/agy/write.sh`; `codex exec` in the workspace-write sandbox, writes confined to the worktree and the target
+  directory, no network, cargo `--offline`; probe: `cargo test -p tickbrew-proto --offline` passed inside it in 22 s).
+  A/B trial: T8 (b)-(d) (prompt `/var/tmp/tickbrew-phase2/codex/t8bcd-prompt.md`) written by `gpt-6.2-sol` and
+  `gpt-6.1-sol` (effort high), each in its own worktree (`../tickbrew-codex62`, `../tickbrew-codex61`, sharing a
+  reflink copy of the target directory), in parallel with the Sonnet T3 correction (rule 9: one writer off the Pro
+  quota). Criteria: surfaces respected, honest RED/GREEN, orchestrator checks, Neon findings, report quality, time.

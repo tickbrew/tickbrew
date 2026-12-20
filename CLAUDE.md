@@ -19,6 +19,7 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | Digest | `tools/agy/digest.sh FILE... -- QUESTION` (Gemini Hydrogen low through the scout, read-only) | Nothing; returns a short table of counts and values from long outputs |
 | Code writer (primary) | `tools/agy/write.sh` (Claude Sonnet via agy, accept-edits, command allow-list) | Source code and tests inside its allowed edit surfaces |
 | Code writer (fallback) | `tickbrew-writer` sub-agent (Claude Sonnet in Claude Code) | Same, when the agy writer fails or its quota is spent |
+| Code writer (auxiliary, temporary) | `tools/codex/write.sh` (OpenAI `gpt-6.2-sol` or `gpt-6.1-sol`, effort high, `codex exec` workspace-write sandbox, offline) while the Codex subscription lasts | Same surfaces and prompt as `tickbrew-writer`; trial in progress (L13 of `odd/tasks/phase2-clx-netting.md`) |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
 | Reviewer / cross auditor | `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) | Nothing; returns findings on a diff |
 | Independent verifier | `tools/agy/verify.sh` (Gemini Helium high, escalating to Neon; plan mode, read-only), once per feature that has units naming a high-risk item; fallback: Claude Code sub-agent (Claude Sonnet) | Nothing; returns a verdict per `S#` and probes |
@@ -51,6 +52,11 @@ Rules:
    otherwise launch on `tickbrew-writer` directly. agy's `--sandbox` does not confine writes: check every
    diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
    (same model family, little independent signal; L22).
+   Codex (temporary, L13 of `odd/tasks/phase2-clx-netting.md`): `tools/codex/write.sh <prompt-file>` runs the same
+   prompt from the worktree it must edit; its sandbox confines writes to that worktree and `CARGO_TARGET_DIR`, has no
+   network (cargo `--offline`) and does not confine reads. A Codex unit may run in parallel with one Claude writer
+   when their edit surfaces are disjoint; use a separate worktree when the other writer's files could break its
+   build. Check every diff against the declared surfaces, as for agy.
 7. **Verification runs on Gemini with executed evidence.** Helium high by default (L28 of
    `odd/tasks/phase1-emulator.md`); the `S#` it marks FAIL, or a
    high-risk `S#` it leaves NOT VERIFIED without a clear cause, is verified again on Neon
