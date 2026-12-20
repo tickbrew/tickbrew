@@ -207,7 +207,7 @@ fn submit(command_id: &str) -> GatewayMessage {
 fn place_resting_order(
     dir: &Path,
     command_id: &str,
-) -> (String, UnixStream, BufReader<UnixStream>) {
+) -> (String, (u64, u64), UnixStream, BufReader<UnixStream>) {
     let (mut w, mut r) = connect(dir);
     read_until(&mut r, Duration::from_secs(30), |m| {
         m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
@@ -232,7 +232,19 @@ fn place_resting_order(
             _ => None,
         })
         .expect("command_received");
-    (id, w, r)
+    let times = msgs
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::OrderEvent {
+                event: OrderEventKind::Accepted,
+                ts_event,
+                ts_init,
+                ..
+            } => Some((*ts_event, *ts_init)),
+            _ => None,
+        })
+        .unwrap();
+    (id, times, w, r)
 }
 
 /// An open (venue) limit order, not an engine-held one (those are T5 / S10), is in the cache database after a
@@ -255,16 +267,17 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
     ));
     let dir = tempfile::tempdir().unwrap();
 
-    let first = {
+    let (first, times) = {
         let mut engine = Engine(spawn(dir.path(), &text));
-        let (id, _w, _r) = place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01");
+        let (id, times, _w, _r) =
+            place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01");
         // A clean stop (SIGINT, as ctrl-c) lets the node save state and the cache adapter flush its writes.
         Command::new("kill")
             .args(["-INT", &engine.0.id().to_string()])
             .status()
             .unwrap();
         assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
-        id
+        (id, times)
     };
     let keys = resp(&addr, &["KEYS", PATTERN]);
     assert!(
@@ -284,7 +297,7 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         snapshots.first(),
         Some(EngineMessage::Hello { .. })
     ));
-    assert!(snapshots.iter().any(|x| matches!(x, EngineMessage::OrderSnapshot { command_id, client_order_id, quantity, price, .. } if command_id == original && client_order_id == &first && quantity == "1" && price.as_deref() == Some("50.00"))), "missing original snapshot: {snapshots:?}");
+    assert!(snapshots.iter().any(|x| matches!(x, EngineMessage::OrderSnapshot { command_id, client_order_id, quantity, price, ts_event, ts_init, .. } if (*ts_event, *ts_init) == times && command_id == original && client_order_id == &first && quantity == "1" && price.as_deref() == Some("50.00"))), "missing original snapshot: {snapshots:?}");
     assert!(
         !snapshots
             .iter()
@@ -311,6 +324,29 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         })
     });
     assert!(repeated.iter().any(|x| matches!(x, EngineMessage::CommandReceived { duplicate: true, client_order_id, .. } if client_order_id == &first)), "restored command id was not reserved: {repeated:?}");
+    let modify = GatewayMessage::ModifyOrder {
+        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04".into(),
+        account: "SIM-001".into(),
+        order_command_id: original.into(),
+        quantity: Some("2".into()),
+        price: Some("50.25".into()),
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+    };
+    w.write_all(format!("{}\n", encode_gateway(&modify).unwrap()).as_bytes())
+        .unwrap();
+    let modified = read_until(&mut r, Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Updated,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(modified.iter().any(|x| matches!(x, EngineMessage::OrderEvent { event: OrderEventKind::Updated, command_id, cause_command_id, quantity, price, .. } if command_id == original && cause_command_id.as_deref() == Some("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04") && quantity.as_deref() == Some("2") && price.as_deref() == Some("50.25"))), "{modified:?}");
     let cancel = GatewayMessage::CancelOrder {
         command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03".into(),
         account: "SIM-001".into(),
@@ -341,12 +377,15 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         ),
         "{canceled:?}"
     );
-    assert!(canceled.iter().any(|x| matches!(x, EngineMessage::OrderEvent { event: OrderEventKind::Canceled, command_id, client_order_id, .. } if command_id == original && client_order_id == &first)), "{canceled:?}");
+    assert!(canceled.iter().any(|x| matches!(x, EngineMessage::OrderEvent { event: OrderEventKind::Canceled, command_id, client_order_id, cause_command_id, .. } if cause_command_id.as_deref() == Some("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03") && command_id == original && client_order_id == &first)), "{canceled:?}");
     drop((w, r));
-    let (second, _w, _r) = place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02");
-    assert_ne!(
-        second, first,
-        "a new order must not take a restored order's id"
+    let (second, _, _w, _r) =
+        place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02");
+    let suffix = |id: &str| id.rsplit('-').next().unwrap().parse::<u64>().unwrap();
+    assert_eq!(
+        suffix(&second),
+        suffix(&first) + 1,
+        "the shared sequence continues after restoration"
     );
     let after = resp(&addr, &["KEYS", PATTERN]);
     assert!(

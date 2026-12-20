@@ -352,8 +352,6 @@ pub struct ModifySpec {
 /// Commands accepted by the node thread.
 #[derive(Debug)]
 pub enum NodeCommand {
-    /// Bind restored metadata to the server registry before processing client commands.
-    AttachRegistry(Commands),
     Submit(SubmitSpec),
     Cancel(CancelSpec),
     Modify(ModifySpec),
@@ -839,7 +837,7 @@ fn sandbox_config(
     })
 }
 
-pub(crate) fn now_ns() -> u64 {
+fn now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -1394,18 +1392,14 @@ pub struct NodeThread {
     pub ready: oneshot::Receiver<Result<(), String>>,
     /// Resolves if the node run loop ends (normally or with an error).
     pub finished: oneshot::Receiver<Result<(), String>>,
-    /// The highest order sequence number restored from the cache database; valid once `ready` resolved `Ok`.
-    pub restored_sequence: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Spawns the node thread.
-pub fn spawn(config: NodeConfig) -> NodeThread {
+pub fn spawn(config: NodeConfig, commands: Commands) -> NodeThread {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (fin_tx, fin_rx) = oneshot::channel();
-    let restored_sequence = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let restored = Arc::clone(&restored_sequence);
     std::thread::Builder::new()
         .name("nautilus-node".into())
         .spawn(move || {
@@ -1425,7 +1419,7 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
                 cmd_rx,
                 Output::Node(out_tx),
                 ready_tx,
-                restored,
+                commands,
             )));
             let _ = fin_tx.send(result.map_err(|e| format!("{e:#}")));
         })
@@ -1435,7 +1429,6 @@ pub fn spawn(config: NodeConfig) -> NodeThread {
         output: out_rx,
         ready: ready_rx,
         finished: fin_rx,
-        restored_sequence,
     }
 }
 
@@ -1563,12 +1556,100 @@ impl nautilus_common::cache::database::CacheDatabaseFactory for OnNautilusRuntim
     }
 }
 
+fn subscribe_order_reports(
+    meta: Meta,
+    cache: Rc<RefCell<nautilus_common::cache::Cache>>,
+    out: Output,
+    fatal: Fatal,
+    injected: Injected,
+    jobs_tx: mpsc::UnboundedSender<Job>,
+) {
+    msgbus::subscribe_order_events(
+        "events.order.*".into(),
+        TypedHandler::from_with_id("tickbrew-order-events", move |event: &OrderEventAny| {
+            if fatal.raised() {
+                return;
+            }
+            let Ok(meta) = meta.try_borrow() else {
+                fatal.raise("the order table is borrowed while an order event is published".into());
+                return;
+            };
+            let Some(m) = meta.get(&event.client_order_id()) else {
+                return;
+            };
+            if injected == Injected::OrderInvariant {
+                fatal.raise("injected fault: order-event invariant".into());
+                return;
+            }
+            // NautilusTrader applies an event to the cached order before it publishes it, and the cache
+            // is never borrowed while it publishes: if either does not hold, the node stops instead of a
+            // status being guessed.
+            let Ok(cache) = cache.try_borrow() else {
+                fatal.raise("the order cache is borrowed while an order event is published".into());
+                return;
+            };
+            let Some(order) = cache.order(&event.client_order_id()) else {
+                fatal.raise(format!(
+                    "order {} has an event but is not in the cache",
+                    event.client_order_id()
+                ));
+                return;
+            };
+            let history = order.events();
+            // An event NautilusTrader did not apply to the order (a declined fill) is not the order's.
+            let Some(position) = history.iter().position(|e| *e == event) else {
+                return;
+            };
+            if position < m.handled.get() {
+                return;
+            }
+            m.handled.set(position + 1);
+            // A `triggered` NautilusTrader applied but never published goes out before the event that
+            // follows it in the order's history.
+            match triggered_before(&history, position, m) {
+                Ok(Some(msg)) => {
+                    let at = history[..position]
+                        .iter()
+                        .position(|e| matches!(e, OrderEventAny::Triggered(_)))
+                        .expect("triggered_before found a trigger");
+                    match order_as_of(&history, at).and_then(|order| out.report(msg, &order, m)) {
+                        Ok(()) => {}
+                        Err(e) => return fatal.raise(e),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => return fatal.raise(e),
+            }
+            if matches!(event, OrderEventAny::Triggered(_)) && m.triggered_sent.get() {
+                return;
+            }
+            match report(&history, position, m) {
+                Ok(Some(msg)) => {
+                    // The event goes out unchanged; the conversion it may bring about follows it.
+                    let job = conversion_job(&msg, m);
+                    if let Err(e) =
+                        order_as_of(&history, position).and_then(|order| out.report(msg, &order, m))
+                    {
+                        return fatal.raise(e);
+                    }
+                    if let Some(job) = job {
+                        let _ = jobs_tx.send(job);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => fatal.raise(e),
+            }
+        }),
+        None,
+    );
+}
+
 async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     out: Output,
     ready: oneshot::Sender<Result<(), String>>,
-    restored: Arc<std::sync::atomic::AtomicU64>,
+    commands: Commands,
 ) -> anyhow::Result<()> {
     let ready: Ready = Rc::new(RefCell::new(Some(ready)));
     let trader_id = TraderId::from("TICKBREW-001");
@@ -1686,95 +1767,14 @@ async fn run_node(
     let watch: Watch = Rc::default();
     // Conversion steps queued by the order-event callback, run by the driver.
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel::<Job>();
-    {
-        let meta = Rc::clone(&meta);
-        let out = out.clone();
-        let cache = node.kernel().cache();
-        let fatal = fatal.clone();
-        msgbus::subscribe_order_events(
-            "events.order.*".into(),
-            TypedHandler::from_with_id("tickbrew-order-events", move |event: &OrderEventAny| {
-                if fatal.raised() {
-                    return;
-                }
-                let Ok(meta) = meta.try_borrow() else {
-                    fatal.raise(
-                        "the order table is borrowed while an order event is published".into(),
-                    );
-                    return;
-                };
-                let Some(m) = meta.get(&event.client_order_id()) else {
-                    return;
-                };
-                if injected == Injected::OrderInvariant {
-                    fatal.raise("injected fault: order-event invariant".into());
-                    return;
-                }
-                // NautilusTrader applies an event to the cached order before it publishes it, and the cache
-                // is never borrowed while it publishes: if either does not hold, the node stops instead of a
-                // status being guessed.
-                let Ok(cache) = cache.try_borrow() else {
-                    fatal.raise(
-                        "the order cache is borrowed while an order event is published".into(),
-                    );
-                    return;
-                };
-                let Some(order) = cache.order(&event.client_order_id()) else {
-                    fatal.raise(format!(
-                        "order {} has an event but is not in the cache",
-                        event.client_order_id()
-                    ));
-                    return;
-                };
-                let history = order.events();
-                // An event NautilusTrader did not apply to the order (a declined fill) is not the order's.
-                let Some(position) = history.iter().position(|e| *e == event) else {
-                    return;
-                };
-                if position < m.handled.get() {
-                    return;
-                }
-                m.handled.set(position + 1);
-                // A `triggered` NautilusTrader applied but never published goes out before the event that
-                // follows it in the order's history.
-                match triggered_before(&history, position, m) {
-                    Ok(Some(msg)) => {
-                        let at = history[..position]
-                            .iter()
-                            .position(|e| matches!(e, OrderEventAny::Triggered(_)))
-                            .expect("triggered_before found a trigger");
-                        match order_as_of(&history, at).and_then(|order| out.report(msg, &order, m))
-                        {
-                            Ok(()) => {}
-                            Err(e) => return fatal.raise(e),
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => return fatal.raise(e),
-                }
-                if matches!(event, OrderEventAny::Triggered(_)) && m.triggered_sent.get() {
-                    return;
-                }
-                match report(&history, position, m) {
-                    Ok(Some(msg)) => {
-                        // The event goes out unchanged; the conversion it may bring about follows it.
-                        let job = conversion_job(&msg, m);
-                        if let Err(e) = order_as_of(&history, position)
-                            .and_then(|order| out.report(msg, &order, m))
-                        {
-                            return fatal.raise(e);
-                        }
-                        if let Some(job) = job {
-                            let _ = jobs_tx.send(job);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => fatal.raise(e),
-                }
-            }),
-            None,
-        );
-    }
+    subscribe_order_reports(
+        Rc::clone(&meta),
+        node.kernel().cache(),
+        out.clone(),
+        fatal.clone(),
+        injected,
+        jobs_tx,
+    );
 
     {
         let out = out.clone();
@@ -1855,7 +1855,7 @@ async fn run_node(
         watch,
         fatal.clone(),
         injected,
-        restored,
+        commands,
     ));
     // A panic in the driver would otherwise vanish with its dropped `JoinHandle`.
     let watcher = fatal.clone();
@@ -1893,7 +1893,7 @@ async fn driver(
     watch: Watch,
     fatal: Fatal,
     injected: Injected,
-    restored: Arc<std::sync::atomic::AtomicU64>,
+    commands: Commands,
 ) {
     let started = tokio::time::Instant::now();
     while handle.state() != NodeState::Running {
@@ -2024,19 +2024,9 @@ async fn driver(
             .iter()
             .map(|o| o.client_order_id().to_string())
             .collect();
-        restored.store(
-            highest_sequence(ids.iter().map(String::as_str)),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        registry(&commands).seed_sequence(highest_sequence(ids.iter().map(String::as_str)));
     }
-    let restored_commands = Commands::default();
-    match rebuild_orders(
-        &cache.borrow(),
-        &accounts,
-        &restored_commands,
-        &meta,
-        &watch,
-    ) {
+    match rebuild_orders(&cache.borrow(), &accounts, &commands, &meta, &watch) {
         Ok(snapshots) => {
             for snapshot in snapshots {
                 let _ = out.send(snapshot);
@@ -2096,23 +2086,6 @@ async fn driver(
                         panic!("injected fault: driver panic");
                     }
                     match command {
-                        NodeCommand::AttachRegistry(commands) => {
-                            for m in meta.borrow_mut().values_mut() {
-                                if Arc::ptr_eq(&m.commands, &commands) { continue; }
-                                let old = registry(&m.commands);
-                                let mut target = registry(&commands);
-                                if let Some(record) = old.orders.get(&m.client_order_id) {
-                                    let current = target.orders.entry(m.client_order_id.clone()).or_insert_with(|| record.clone());
-                                    current.closed |= record.closed;
-                                    current.converting |= record.converting;
-                                }
-                                if let Some(entry) = old.commands.get(&command_key(&m.command_id)) {
-                                    target.commands.entry(command_key(&m.command_id)).or_insert_with(|| entry.clone());
-                                }
-                                drop(target); drop(old);
-                                m.commands = Arc::clone(&commands);
-                            }
-                        }
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
@@ -3090,7 +3063,12 @@ fn rebuild_orders(
             ty,
             tags.stop_in_market,
         );
-        if held_by_emulator(&order) {
+        if held_by_emulator(&order)
+            || order
+                .events()
+                .iter()
+                .any(|e| matches!(e, OrderEventAny::Emulated(_) | OrderEventAny::Released(_)))
+        {
             m = m.held_locally();
         }
         m.handled.set(order.events().len());
@@ -4681,6 +4659,296 @@ mod tests {
         assert_eq!(r.locate("CMD", "SIM-001").as_deref(), Some("tagged"));
     }
 
+    #[tokio::test]
+    async fn restored_conversion_registers_market_before_server_commands_without_attach() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let commands = Commands::default();
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&commands),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let id = format!("O-{}-000041", utc_date());
+        let mut params = test_order_params(&id);
+        params.command_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build"));
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        accepted(&cache, &id);
+        registry(&commands).seed_sequence(highest_sequence(std::iter::once(id.as_str())));
+        let meta = Meta::default();
+        let accounts = account_defs(&EngineConfig::dev());
+        rebuild_orders(
+            &cache.borrow(),
+            &accounts,
+            &commands,
+            &meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        let (out, mut reports) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
+        let env = Env {
+            cache: &cache,
+            trader_id: params.trader_id,
+            meta: &meta,
+            accounts: &accounts,
+            out: &out,
+            panic_accounts: &[],
+        };
+        convert(
+            Job::Start {
+                order: ClientOrderId::from(id.as_str()),
+                cause: params.command_id.into(),
+                submit: true,
+            },
+            &env,
+        )
+        .unwrap();
+        assert!(matches!(
+            reports.try_recv().unwrap(),
+            EngineMessage::Conversion {
+                stage: ConversionStage::Started,
+                ..
+            }
+        ));
+        assert!(reports.try_recv().is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.sock");
+        let listener = crate::server::bind(&path).unwrap();
+        let task = tokio::spawn(crate::server::accept_loop(listener, shared));
+        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let mut line = String::new();
+        read.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            tickbrew_proto::decode_engine(&line).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        let cancel = tickbrew_proto::GatewayMessage::CancelOrder {
+            command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03".into(),
+            account: "SIM-001".into(),
+            order_command_id: format!("{}.m", params.command_id),
+        };
+        let submit = tickbrew_proto::GatewayMessage::SubmitOrder {
+            command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02".into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        for (msg, suffix) in [(cancel, "-000042"), (submit, "-000043")] {
+            write
+                .write_all(
+                    format!("{}\n", tickbrew_proto::encode_gateway(&msg).unwrap()).as_bytes(),
+                )
+                .await
+                .unwrap();
+            let command = tokio::time::timeout(Duration::from_secs(5), node_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match command {
+                NodeCommand::Cancel(spec) => {
+                    assert_eq!(suffix, "-000042");
+                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert!(Arc::ptr_eq(&spec.commands, &commands));
+                }
+                NodeCommand::Submit(spec) => {
+                    assert_eq!(suffix, "-000043");
+                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert!(Arc::ptr_eq(&spec.commands, &commands));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(node_rx.try_recv().is_err(), "no attach or duplicate submit");
+        line.clear();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), read.read_line(&mut line))
+                .await
+                .is_err(),
+            "acknowledgements wait for the node"
+        );
+        drop(write);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn restored_history_is_suppressed_when_published_again() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let order = new_order(&test_order_params("history")).unwrap_or_else(|_| panic!("build"));
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        accepted(&cache, "history");
+        let meta = Meta::default();
+        rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &Commands::default(),
+            &meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        let node = nautilus_live::node::LiveNode::builder(
+            TraderId::from("TICKBREW-001"),
+            Environment::Sandbox,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let fatal = Fatal {
+            message: Rc::default(),
+            handle: node.handle(),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (jobs, mut jobs_rx) = mpsc::unbounded_channel();
+        subscribe_order_reports(
+            meta,
+            Rc::clone(&cache),
+            Output::Test(tx),
+            fatal.clone(),
+            Injected::None,
+            jobs,
+        );
+        let history: Vec<_> = cache
+            .borrow()
+            .order(&ClientOrderId::from("history"))
+            .unwrap()
+            .events()
+            .into_iter()
+            .cloned()
+            .collect();
+        for event in history {
+            msgbus::publish_order_event("events.order.test".into(), &event);
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "historical events must produce no reports"
+        );
+        assert!(
+            jobs_rx.try_recv().is_err(),
+            "historical events must queue no conversions"
+        );
+        let update = OrderEventAny::Updated(nautilus_model::events::OrderUpdated::new(
+            TraderId::from("TICKBREW-001"),
+            StrategyId::from(STRATEGY_ID),
+            instrument_id("SYN", "SIM1"),
+            ClientOrderId::from("history"),
+            Quantity::from("2"),
+            UUID4::new(),
+            UnixNanos::from(11u64),
+            UnixNanos::from(13u64),
+            false,
+            None,
+            None,
+            Some(Price::from("51.00")),
+            None,
+            None,
+            false,
+        ));
+        cache.borrow_mut().update_order(&update).unwrap();
+        msgbus::publish_order_event("events.order.test".into(), &update);
+        assert!(matches!(rx.try_recv().unwrap(), EngineMessage::OrderEvent {
+            event: OrderEventKind::Updated, quantity, price, ts_event: 11, ts_init: 13, ..
+        } if quantity.as_deref() == Some("2") && price.as_deref() == Some("51.00")));
+        assert!(rx.try_recv().is_err());
+        assert!(jobs_rx.try_recv().is_err());
+        assert!(!fatal.raised());
+    }
+
+    #[test]
+    fn restored_partial_fill_and_together_market_snapshots_preserve_values() {
+        for market in [false, true] {
+            let mut p = test_order_params("partial");
+            p.quantity = Quantity::from("3");
+            p.command_id = if market { "cmd.m" } else { "cmd" };
+            p.reduce_only = market;
+            if market {
+                p.order_type = OrderType::Market;
+                p.price = None;
+            }
+            let order = new_order(&p).unwrap_or_else(|_| panic!("build"));
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            accepted(&cache, "partial");
+            let fill = nautilus_model::events::OrderFilled::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                nautilus_model::identifiers::VenueOrderId::from("V-partial"),
+                AccountId::from("SIM1-001"),
+                nautilus_model::identifiers::TradeId::from("T-1"),
+                p.side,
+                if market {
+                    nautilus_model::enums::OrderType::Market
+                } else {
+                    nautilus_model::enums::OrderType::Limit
+                },
+                Quantity::from("1"),
+                Price::from("50.2500"),
+                currency("USD").unwrap(),
+                nautilus_model::enums::LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::from(7u64),
+                UnixNanos::from(9u64),
+                false,
+                None,
+                None,
+                None,
+            );
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Filled(fill))
+                .unwrap();
+            let snapshots = rebuild_orders(
+                &cache.borrow(),
+                &account_defs(&EngineConfig::dev()),
+                &Commands::default(),
+                &Meta::default(),
+                &Watch::default(),
+            )
+            .unwrap();
+            assert_eq!(snapshots.len(), 1);
+            let json = serde_json::to_value(&snapshots[0]).unwrap();
+            assert_eq!(json["status"], "partially_filled");
+            assert_eq!(json["filled_qty"], "1");
+            assert_eq!(json["avg_px"], "50.25");
+            assert_eq!(json["venue_order_id"], "V-partial");
+            assert_eq!(json["ts_event"], 7);
+            assert_eq!(json["ts_init"], 9);
+            assert_eq!(json["reduce_only"], market);
+            assert!(json["closes_position"].is_null());
+            assert!(json["stop_in_market"].is_null());
+            if market {
+                assert_eq!(json["order_type"], "market");
+                assert_eq!(json["command_id"], "cmd.m");
+            }
+        }
+    }
+
     #[test]
     fn restored_snapshots_preserve_unfilled_stop_fields_and_event_times() {
         for local in [false, true] {
@@ -4818,14 +5086,19 @@ mod tests {
             .add_order(released, None, None, false)
             .unwrap();
         accepted(&cache, "released");
+        let watch = Watch::default();
         let snapshots = rebuild_orders(
             &cache.borrow(),
             &account_defs(&EngineConfig::dev()),
             &Commands::default(),
             &Meta::default(),
-            &Watch::default(),
+            &watch,
         )
         .unwrap();
+        assert!(
+            watch.borrow().is_empty(),
+            "released local limits must not await a venue trigger"
+        );
         let json = serde_json::to_value(&snapshots[0]).unwrap();
         assert_eq!(json["order_type"], "stop_limit");
         assert_eq!(json["quantity"], "2");
@@ -5963,6 +6236,54 @@ mod tests {
             }
             actions
         }
+    }
+
+    #[test]
+    fn panic_close_cancels_restored_reported_and_untagged_orders() {
+        let seen = capture_cancels();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        for id in ["reported", "untagged"] {
+            let mut order = new_order(&test_order_params(id)).unwrap_or_else(|_| panic!("build"));
+            if id == "untagged"
+                && let OrderAny::Limit(ref mut o) = order
+            {
+                o.tags = None;
+            }
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            accepted(&cache, id);
+        }
+        let mut clx = Clx::new(cache);
+        let snapshots = rebuild_orders(
+            &clx.cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &clx.commands,
+            &clx.meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        assert_eq!(snapshots.len(), 1);
+        let _run = clx.start("clx-restored", Duration::from_secs(60));
+        let plans = clx.plans();
+        assert_eq!(plans.len(), 2);
+        for id in ["reported", "untagged"] {
+            let action = plans.iter().find(|a| a.target_id == id).unwrap();
+            assert_eq!(
+                action.order_command_id.as_deref(),
+                if id == "reported" { Some("cmd") } else { None }
+            );
+        }
+        let mut actual = seen.borrow().clone();
+        actual.sort();
+        assert_eq!(
+            actual,
+            vec![
+                ("reported".into(), STRATEGY_ID.into()),
+                ("untagged".into(), STRATEGY_ID.into())
+            ]
+        );
     }
 
     const LONG: Duration = Duration::from_secs(60);

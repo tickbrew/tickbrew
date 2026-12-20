@@ -122,12 +122,16 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     // waits in the backlog for a `hello` the node is not ready to send.
     server::check_free(&args.socket)
         .with_context(|| format!("binding {}", args.socket.display()))?;
-    let mut node = node::spawn(node::NodeConfig {
-        config: config.clone(),
-        ctrader,
-        sources,
-        interval: Duration::from_millis(args.interval_ms),
-    });
+    let commands = node::Commands::default();
+    let mut node = node::spawn(
+        node::NodeConfig {
+            config: config.clone(),
+            ctrader,
+            sources,
+            interval: Duration::from_millis(args.interval_ms),
+        },
+        std::sync::Arc::clone(&commands),
+    );
     match (&mut node.ready).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => anyhow::bail!("node failed to start: {e}"),
@@ -139,15 +143,12 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     let shared = server::Shared::new(
         config,
         node.commands.clone(),
+        commands,
         args.command_log.as_deref(),
         args.fault,
         exit_tx.clone(),
     )
     .context("opening the command log")?;
-    shared.seed_sequence(
-        node.restored_sequence
-            .load(std::sync::atomic::Ordering::SeqCst),
-    );
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
