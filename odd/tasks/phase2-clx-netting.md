@@ -102,7 +102,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | code done (L10); Neon 5 blockers, 3 majors, 1 minor: correction batch running | `0b68201` |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | recheck (L12): 6/9 FIXED; 3, 5, 8 and one new blocker in a second correction batch | `0b68201`, `9f7e122` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
@@ -251,3 +251,23 @@ strategy applies when the maintainer asks to publish.
   (`MAX_LINE_BYTES` at `crates/tickbrew-proto/src/lib.rs:16`; `dispatch_cancel` strategy id). Claude quota at 26% of
   the 5-hour window; the maintainer asked to continue ("Con 26% de la cuota creo que todavía puedes seguir."): one
   correction batch on a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix-prompt.md`).
+- **L11 (2026-12-19, orchestrator).** T3 correction batch `9f7e122` (fresh `tickbrew-writer`, prompt
+  `/var/tmp/tickbrew-phase2/t3-fix-prompt.md`): the writer confirmed and fixed all 9 Neon findings of L10; it reported
+  `tickbrew-proto` 53, engine lib 52, `cache_database` 3, `ctrader` 13 and `protocol` 89 passed, clippy clean.
+  Partial: finding 3 (a `Job::Canceled` already queued may still run one loop after the CLX ends); finding 8
+  (`not_closed` and the connected-path CLX are not tested: the sandbox cannot hold a close in flight). Pre-existing,
+  not fixed here: `Shared::forward` ignores an `encode_engine` error. The thread closed at 1% of the Claude window
+  (CLAUDE.md rule 9) before the orchestrator's own checks; the next thread runs `cargo test --workspace` and clippy at
+  `9f7e122`, then a Neon recheck limited to findings 1-9.
+- **L12 (2026-12-19, orchestrator).** Checks at `9f7e122`: `cargo test --workspace` 638 passed, 0 failed; workspace
+  clippy (`-D warnings`) clean. Neon recheck of findings 1-9 (`/var/tmp/tickbrew-phase2/review-t3-recheck.md`): 1, 2,
+  4, 6, 7, 9 FIXED; 3 and 5 still failing (blockers: a `Conversion::Waiting`/`Queued` stop is not aborted when CLX
+  starts and can place a market order after it ends; the `close_in_flight` check and the CLX close reservation take
+  the registry lock separately, and `clx_follow_up` never checks, so duplicate closes remain); 8 partial (the
+  in-flight close socket test is still vacuous; `not_closed`, reopen during cancel, `Job::Start { submit: false }`
+  and `Job::Canceled` untested). New blocker from the finding 3 fix, confirmed in `node.rs`: `abort_for_panic_close`
+  only marks the conversion done and leaves `record.converting = true`, so `settle` drops the CLX cancel's cause and a
+  rejected CLX cancel leaves `record.cancel` stuck. Second and last correction batch for 3, 5, 8 and the new blocker on
+  a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix2-prompt.md`). T4 split by crate (rule 9): T4a Gateway
+  plus `docs/gateway-api-v1.md` (prompt `/var/tmp/tickbrew-phase2/t4a-prompt.md`, scout map
+  `/var/tmp/tickbrew-phase2/scout-t4.md`), then T4b CLI.
