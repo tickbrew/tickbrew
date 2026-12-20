@@ -559,15 +559,14 @@ impl OrderBook {
         self.lock().link_up
     }
 
-    /// Reserve a CLX id atomically against all order commands. Return whether this is a new reservation.
-    /// A previously reserved CLX may be forwarded after its cached reply is evicted.
-    pub(crate) fn reserve_clx(&self, id: &str) -> Option<bool> {
+    /// Reserve a previously unused CLX id atomically against all order commands and other CLX ids.
+    pub(crate) fn reserve_clx(&self, id: &str) -> bool {
         let mut inner = self.lock();
         let id = key(id);
         if inner.by_command.contains_key(&id) || inner.by_sub_command.contains_key(&id) {
-            return None;
+            return false;
         }
-        Some(inner.clx_ids.insert(id))
+        inner.clx_ids.insert(id)
     }
 
     pub(crate) fn release_clx(&self, id: &str) {

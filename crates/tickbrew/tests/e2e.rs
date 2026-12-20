@@ -4163,10 +4163,25 @@ fn panic_close_messages_do_not_change_orders_but_child_events_do() {
         clx_summary(
             &mut stub,
             ID_B,
-            vec![clx_result(position, ClxOutcome::Closed, None)],
+            vec![clx_result(
+                position,
+                ClxOutcome::Unknown,
+                Some("no terminal answer by the deadline"),
+            )],
             true,
         );
-        assert_eq!(request.join().unwrap().0, 200);
+        let reply = request.join().unwrap();
+        assert_eq!(
+            reply,
+            (
+                200,
+                json!({
+                    "command_id":ID_B,"accounts":[CLX_PATH],"complete":true,
+                    "results":[{"account":CLX_PATH,"target":"position","target_id":"P-1","symbol":"SYN",
+                        "child_command_id":"close.1","outcome":"unknown","reason":"no terminal answer by the deadline"}]
+                })
+            )
+        );
         assert_eq!(server.get(ORDERS, Some("dev-alice")), before);
         assert!(matches!(
             watch.next(Duration::from_millis(100)),
@@ -4190,10 +4205,39 @@ fn panic_close_messages_do_not_change_orders_but_child_events_do() {
         assert_eq!(update["order"]["state"], "accepted");
         assert_eq!(update["order"]["client_order_id"], "O-2");
         assert_eq!(update["order"]["path"], CLX_PATH);
+        assert_eq!(update["order"]["closes_position"], "P-1");
+        assert_eq!(update["order"]["reduce_only"], true);
         let (_, body) = server.get(ORDERS, Some("dev-alice"));
         assert_eq!(
             body["orders"],
             json!([before.1["orders"][0], update["order"]])
+        );
+        if let EngineMessage::OrderEvent {
+            event,
+            status,
+            ts_event,
+            ..
+        } = &mut event
+        {
+            *event = OrderEventKind::Canceled;
+            *status = OrderStatus::Canceled;
+            *ts_event += 1;
+        }
+        stub.send(&event);
+        let terminal = watch.next_of_type("order_update", Duration::from_secs(5));
+        assert_eq!(terminal["order"]["command_id"], "close.1");
+        assert_eq!(terminal["order"]["state"], "canceled");
+        assert_eq!(terminal["order"]["closes_position"], "P-1");
+        assert_eq!(
+            server.get(ORDERS, Some("dev-alice")),
+            (
+                200,
+                json!({"orders":[before.1["orders"][0], terminal["order"]]})
+            )
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)),
+            reply
         );
     });
     assert!(stub.commands.try_recv().is_err());
@@ -4377,7 +4421,7 @@ fn panic_close_grant_and_revoke_stay_owner_only() {
 #[test]
 fn panic_close_evicted_reply_and_engine_error_finish_without_a_summary() {
     let dir = tempfile::tempdir().unwrap();
-    let (server, mut stub, _listener) = stub_server(dir.path());
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), true, None);
     for n in 0..65 {
         let id = uuid(n);
         std::thread::scope(|scope| {
@@ -4395,28 +4439,91 @@ fn panic_close_evicted_reply_and_engine_error_finish_without_a_summary() {
                 )
             );
         });
+        if n == 0 {
+            for empty in 100..165 {
+                let empty_id = uuid(empty);
+                assert_eq!(
+                    server.post(CLX_ROOT, "dev-eve", &panic_body(&empty_id)),
+                    (
+                        200,
+                        json!({
+                            "command_id":empty_id,"accounts":[],"complete":true,"results":[]
+                        })
+                    )
+                );
+            }
+            assert_eq!(
+                server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&id)),
+                (
+                    200,
+                    json!({
+                        "command_id":id,"accounts":[CLX_PATH],"complete":true,"results":[]
+                    })
+                )
+            );
+            assert!(stub.commands.try_recv().is_err());
+        }
     }
     let evicted = uuid(0);
+    let conflict = (
+        409,
+        json!({"error":{"code":"conflict","message":"command_id is already in use for another command"}}),
+    );
+    for id in [&evicted, &uuid(64)] {
+        for token in ["dev-alice", "dev-eve"] {
+            assert_eq!(server.post(CLX_ROOT, token, &panic_body(id)), conflict);
+        }
+    }
+    assert_eq!(
+        server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&uuid(100))),
+        conflict
+    );
+    assert_eq!(
+        server.post(CLX_ROOT, "dev-eve", &panic_body(&uuid(100))),
+        (
+            200,
+            json!({
+                "command_id":uuid(100),"accounts":[],"complete":true,"results":[]
+            })
+        )
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&evicted)),
+            (
+                200,
+                json!({
+                    "command_id":evicted,"accounts":[CLX_PATH],"complete":false,"results":[],
+                    "reason":"the reply is no longer kept; nothing was resent"
+                })
+            )
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&uuid(64))),
+            (
+                200,
+                json!({
+                    "command_id":uuid(64),"accounts":[CLX_PATH],"complete":true,"results":[]
+                })
+            )
+        );
+        assert!(stub.commands.try_recv().is_err());
+    }
+    // A new Gateway reservation can still encounter an id already known to the engine.
     std::thread::scope(|scope| {
-        let (tx, rx) = mpsc::channel();
-        let server = &server;
-        let id = &evicted;
-        scope.spawn(move || {
-            tx.send(server.post(CLX_ACCOUNT, "dev-alice", &panic_body(id)))
-                .unwrap()
-        });
-        expect_clx(&stub, &evicted, &["SIM-001"]);
-        clx_ack(&mut stub, &evicted, true);
-        let (status, reply) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C)));
+        expect_clx(&stub, ID_C, &["SIM-001"]);
+        clx_ack(&mut stub, ID_C, true);
+        let (status, reply) = request.join().unwrap();
         assert_eq!(status, 200);
         let reason = reply["reason"].as_str().unwrap();
         assert!(reason.contains("duplicate"));
         assert_eq!(
             reply,
-            json!({"command_id":evicted,"accounts":[CLX_PATH],"complete":false,"results":[],"reason":reason})
+            json!({"command_id":ID_C,"accounts":[CLX_PATH],"complete":false,"results":[],"reason":reason})
         );
         assert_eq!(
-            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&evicted)),
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C)),
             (status, reply)
         );
     });

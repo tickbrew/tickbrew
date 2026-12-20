@@ -75,6 +75,13 @@ impl EngineLink {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_for_test(&self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.attach(tx);
+        rx
+    }
+
     pub(crate) fn clx(&self) -> &ClxBook {
         &self.clx
     }

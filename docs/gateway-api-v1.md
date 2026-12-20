@@ -380,18 +380,23 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 - `accounts` and result `account` are canonical account paths. Results follow the order of the engine's summary
   lines. `target` is `order` (its client order id) or `position` (its position id).
 - `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown` or `not_closed`. `complete: true`
-  means the final summary arrived. Some actions can still be unknown or refused. `reason` and `order_command_id`
-  in an engine result are present only when the engine sent them, with their values unchanged.
+  means the final summary arrived or there were no eligible accounts. Some actions can still be unknown or
+  refused. `reason` and `order_command_id` in an engine result are present only when the engine sent them,
+  with their values unchanged.
 - The reply deadline is twice the engine's `clx_deadline_ms` (cancel and close phases) plus 1000 ms, normally
   21000 ms. If it expires or the link is lost after the command was queued, the reply is `200` with
   `complete: false`, a top-level `reason`, the received results and each still-unanswered planned action as
   `unknown`. A re-announced plan replaces the earlier announcement of that target. The action's reason says
   nothing was resent. A protocol-level engine refusal also returns `complete: false` with the engine's code
   and message in `reason`. If the line could not be queued, the reply is `503 engine_unavailable`.
-- Command ids are case-insensitive and shared with order commands. An in-flight id or a conflicting reuse
-  returns `409 conflict`. The last 64 finished replies are replayed for the same caller and account selection.
-  If a reply was evicted, the engine's duplicate acknowledgement ends the request with `complete: false`
-  and a reason. The Gateway never resends any action automatically.
+- Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command
+  registry, every reserved CLX id keeps its original caller and account selection. An in-flight id or a conflicting
+  reuse (including a different caller or account selection) returns `409 conflict` without sending a command or
+  changing a stored reply. The last 64 finished replies are replayed for the same caller and account selection.
+  If a reply was evicted, a repeat returns `200` with the original `command_id` and `accounts`, `complete: false`,
+  empty `results` and the reason `the reply is no longer kept; nothing was resent` without contacting the engine.
+  Empty-account root calls reserve the id and scope and always return the deterministic empty reply for that scope,
+  without occupying a slot in the reply cache. The Gateway never resends any action automatically.
 - The CLX acknowledgement, plan and summary are not order events. Order and position watches continue to
   receive the engine's events. A CLX-created closing order appears on its first order event under its
   `child_command_id`, with the position id from the plan, type `market` and `reduce_only: true`.
