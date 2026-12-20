@@ -291,6 +291,14 @@ data about the other command, and is not forwarded.
   `unknown` too.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
+- Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
+  (`docs/protocol-v1.md` § `order_snapshot`). For a `command_id` the Gateway does not know, it creates the order at
+  its account's path, owned like any order of that account, with the snapshot's fields, `fills` empty,
+  `filled_quantity` and `avg_px` from the snapshot, no `commands`, and one history entry with the snapshot's state;
+  from then on it follows its `order_event` lines, and it can be canceled, modified and closed by that `command_id`.
+  For a `command_id` the Gateway knows on the same account, the snapshot is an authoritative event (it takes that
+  state; `late` becomes `true` after `unknown`). A snapshot for another account, or whose `command_id` is reserved
+  by a panic close, is logged and ignored. A whole `serve` restart therefore shows the orders the engine restored.
 
 ### `<command>`
 
