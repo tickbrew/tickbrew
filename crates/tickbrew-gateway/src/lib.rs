@@ -19,6 +19,7 @@ pub mod names;
 pub mod orders;
 pub mod positions;
 pub mod search;
+mod settings;
 pub mod users;
 
 use std::sync::Arc;

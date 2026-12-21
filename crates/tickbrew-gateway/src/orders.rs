@@ -320,6 +320,7 @@ struct Inner {
     by_sub_command: HashMap<String, (usize, usize)>,
     // CLX command ids share the order command namespace, independently of the bounded reply cache.
     clx_ids: HashSet<String>,
+    settings_ids: HashSet<String>,
     link_up: bool,
 }
 
@@ -522,7 +523,10 @@ impl Inner {
         account: &str,
         closes_position: Option<&str>,
     ) -> Option<Submitted> {
-        if self.by_sub_command.contains_key(key) || self.clx_ids.contains(key) {
+        if self.by_sub_command.contains_key(key)
+            || self.clx_ids.contains(key)
+            || self.settings_ids.contains(key)
+        {
             return Some(Submitted::Conflict);
         }
         let order = &self.orders[*self.by_command.get(key)?];
@@ -544,6 +548,7 @@ impl OrderBook {
                 by_command: HashMap::new(),
                 by_sub_command: HashMap::new(),
                 clx_ids: HashSet::new(),
+                settings_ids: HashSet::new(),
                 link_up: false,
             }),
             hub,
@@ -575,10 +580,26 @@ impl OrderBook {
     pub(crate) fn reserve_clx(&self, id: &str) -> bool {
         let mut inner = self.lock();
         let id = key(id);
-        if inner.by_command.contains_key(&id) || inner.by_sub_command.contains_key(&id) {
+        if inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.settings_ids.contains(&id)
+        {
             return false;
         }
         inner.clx_ids.insert(id)
+    }
+
+    /// Settings ids remain reserved for the command registry's lifetime, including unknown outcomes.
+    pub(crate) fn reserve_settings(&self, id: &str) -> bool {
+        let mut inner = self.lock();
+        let id = key(id);
+        if inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.clx_ids.contains(&id)
+        {
+            return false;
+        }
+        inner.settings_ids.insert(id)
     }
 
     pub(crate) fn release_clx(&self, id: &str) {
@@ -677,7 +698,10 @@ impl OrderBook {
             return Dispatched::NotFound;
         }
         let id_key = key(command_id);
-        if inner.by_command.contains_key(&id_key) || inner.clx_ids.contains(&id_key) {
+        if inner.by_command.contains_key(&id_key)
+            || inner.clx_ids.contains(&id_key)
+            || inner.settings_ids.contains(&id_key)
+        {
             return Dispatched::Conflict;
         }
         if let Some((o, c)) = inner.by_sub_command.get(&id_key).copied() {
@@ -875,7 +899,10 @@ impl OrderBook {
                     return Vec::new();
                 };
                 let id = key(command_id);
-                if inner.by_sub_command.contains_key(&id) || inner.clx_ids.contains(&id) {
+                if inner.by_sub_command.contains_key(&id)
+                    || inner.clx_ids.contains(&id)
+                    || inner.settings_ids.contains(&id)
+                {
                     eprintln!("ignored order_snapshot {command_id}: command id is reserved");
                     return Vec::new();
                 }
@@ -1709,6 +1736,57 @@ mod tests {
 
     fn the_command(book: &OrderBook, i: usize) -> Command {
         book.orders_of("SIM-001")[0].commands[i].clone()
+    }
+
+    #[test]
+    fn settings_id_cannot_be_used_for_cancel() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(book.reserve_settings("SET"));
+        let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
+        assert!(matches!(cancel(&book, "set"), Dispatched::Conflict));
+        assert_eq!(
+            serde_json::to_value(book.orders_of("SIM-001")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn settings_id_cannot_be_used_for_modify() {
+        let book = OrderBook::new(Hub::default());
+        working(&book);
+        assert!(book.reserve_settings("SET"));
+        let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
+        assert!(matches!(modify(&book, "set"), Dispatched::Conflict));
+        assert_eq!(
+            serde_json::to_value(book.orders_of("SIM-001")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn settings_id_cannot_be_used_for_close() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        assert!(book.reserve_settings("SET"));
+        assert!(matches!(
+            book.submit(NewOrder {
+                closes_position: Some("P-1".into()),
+                ..new_order("set")
+            }),
+            Submitted::Conflict
+        ));
+        assert!(book.orders_of("SIM-001").is_empty());
+    }
+
+    #[test]
+    fn settings_id_snapshot_is_ignored_without_publishing() {
+        let book = OrderBook::new(Hub::default());
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        assert!(book.reserve_settings("SET"));
+        restore(&book, &restored_snapshot("set"), Some("SIM-001"));
+        assert!(book.orders_of("SIM-001").is_empty());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

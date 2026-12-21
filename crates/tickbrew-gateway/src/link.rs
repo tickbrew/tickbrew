@@ -63,6 +63,7 @@ pub struct EngineInfo {
 pub struct EngineLink {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     clx: Arc<ClxBook>,
+    settings: Arc<crate::settings::SettingsBook>,
 }
 
 impl EngineLink {
@@ -86,8 +87,13 @@ impl EngineLink {
         &self.clx
     }
 
+    pub(crate) fn settings(&self) -> &crate::settings::SettingsBook {
+        &self.settings
+    }
+
     fn link_lost(&self) {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.settings.link_lost();
         self.clx.link_lost();
     }
 
@@ -259,6 +265,9 @@ impl Handshake {
                         _ => break,
                     };
                 if line.trim().is_empty() {
+                    continue;
+                }
+                if reader_link.settings().apply_line(&line, &directory) {
                     continue;
                 }
                 match decode_engine(&line) {
