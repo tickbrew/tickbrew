@@ -633,3 +633,29 @@ strategy applies when the maintainer asks to publish.
   the engine, so every leg is a NautilusTrader order and a local stop or limit is evaluated against the virtual
   position when it triggers (contract `docs/netting-execution.md`). No `account-settings.json` exists on this machine,
   so renaming `warnings` breaks no persisted state.
+- **L34 (2026-12-21, orchestrator and maintainer choice, verbatim).** The Fable 5.2 read-only pass over the T7
+  contract failed before reading anything: the API answered that Fable 5.2 requires usage credits (HTTP 429), which
+  the Pro plan does not include. Question: what to do with the second reading? Choice: "Solo Neon, sin Fable
+  (Recomendado)". The T7 contract is reviewed by Neon only, as T6's was.
+- **L35 (2026-12-21, orchestrator).** Neon on the T7 contract `c4bf657` (`/var/tmp/tickbrew-phase2/review-t7-contract.md`):
+  5 blockers, 6 majors, 4 minors, 2 pre-existing. Spot checks confirmed B2.3 (`node.rs` 865-882 `wire_status` has no
+  name for `Initialized`; the order report path at 1614-1622 raises a fatal error) and M1 (`crates/tickbrew-engine/src/
+  lib.rs` 129-162: the node connects cTrader and is ready before the socket is bound). All accepted; contract
+  rewritten: (B1) one intent at a time per account and instrument, overlapping user commands refused `invalid_state`,
+  triggered held orders queued, the reversal re-checks a flat position before its entry, close legs registered with
+  `closes_position` for CLX adoption; (B2) every close is a spawned or node-built reduce-only leg, market intents and
+  virtual close/keep have no primary (the node builds the legs as `start_close` does), the algorithm only plans
+  released held orders, cut and stopped excess end with `deny_order` (no `reduce_primary_order`, no update in
+  `Initialized`), the primary as last close only when `E = 0` and bounded by the member's open quantity; (B3) two-phase
+  `set` with the node (check, save, apply and emit, then reply); (B4) membership fixed at opening or at the switch,
+  `position_event.virtual_id`, `virtual_position` retained and replayed, closed cycles keep their ids; (B5)
+  `netting_status` line (`unknown`, `not_sent`, `stopped`), `unknown` wins over `incomplete`, retry after `unknown`,
+  lost link marks legs unknown; (M1) cTrader OMS checked at connect, exit 2 for a persisted mismatch; (M2) record
+  `state` values, `netting` omitted on `raw`, balanced mixed close allowed; (M3) CLI `keep` and exit codes by
+  `netting.status`, `stop_in_market: null` on held orders; (M4) idempotency keys, member close refused, cancel/modify
+  after release refused, `set` `invalid_state` → `409`; (M5) closed/mixed fields, unknown when flat on the record only,
+  restart order (`rebuild_orders` before quotes, also fixing pre-existing item 2), restored raw-account netting order
+  stops startup; (M6) adapter cache, OMS, account, instrument and open checks; (m1) `docs/virtualization-settings.md`
+  stops paragraph; (m2) `netting_plan` chunked, 200 members per cycle; (m3) timestamps; (m4) T7c/T7d guard split.
+  Pre-existing item 1 (`Shared::forward` drops an oversized line) stays as recorded in L11. T7a launched on Codex
+  `gpt-6.1-sol` in `../tickbrew-codex61` from `c4bf657` (its scope did not change).

@@ -103,9 +103,10 @@ Implementation contract: `docs/netting-execution.md` (pending orders, mixed posi
   reply says so. `reversal = on`: close everything first; only after every close is confirmed, open the excess as a
   new position. A close that fails or whose outcome is unknown stops the reversal: the excess is not sent, the state
   stays visible and nothing is resent.
-- **Stops and limits.** Independent stops and limits of the virtual position are orders with their own ids, held by
-  the `OrderEmulator` (`virtual_stops = emulated`); when one triggers it is executed as an opposite intent (closes, as
-  above). Brackets tied to a position id stay a later feature.
+- **Stops and limits.** Every limit and stop order of a `netting` account is held by the `OrderEmulator`
+  (`virtual_stops = emulated`) with its own id; when one triggers it is evaluated against the virtual position of that
+  moment, as any intent (close, add or reverse); a limit then executes at market; `stop_limit` is refused (L32,
+  `docs/netting-execution.md` § Pending orders). Brackets tied to a position id stay a later feature.
 - **Unknown outcomes.** Any close or entry with an unknown outcome is shown as unknown on the virtual position and
   on the real position concerned; nothing is resent automatically.
 
