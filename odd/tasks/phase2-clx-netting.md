@@ -54,13 +54,20 @@ per-account position virtualization settings with netting over hedging first, pl
 - **S6 — CLX in the CLI.** A command for one account and for all accounts. VISION, verbatim: "It asks for
   confirmation unless the user turned warnings off." Until the warnings setting exists (S8) the CLI asks for
   confirmation unless the user passes an explicit flag; output is structured (JSON lines) like the other commands.
-  Help text and docs updated.
+  Help text and docs updated. Since L32 the CLI skips the question only when the account's `warnings_confirm` is
+  `off` (it was `warnings` in T6).
 - **S7 — Position virtualization settings, server-side, per account.** Maintainer choice (L2), verbatim: "Servidor,
   por cuenta (Recomendado)". Contract: `docs/virtualization-settings.md` (T2), the reference for keys, values,
   defaults, the `<account>/settings` resource (`read`/`watch`; owner-only `exec {"op":"set"}`, validated as a whole)
   and persistence across a restart. Keys and defaults (native by default): `position_mode` `raw`; `netting_entries`
-  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings` `on`; `virtual_stops` `emulated`;
-  `external_positions` `apart`. A setting a connector cannot honor is refused with a reason.
+  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings_popup` `on`; `warnings_confirm` `on`;
+  `virtual_stops` `emulated`; `external_positions` `apart`. A setting a connector cannot honor is refused with a
+  reason.
+  - Warnings (L32, maintainer note verbatim there): `warnings` (T6) splits into `warnings_popup` (clients show
+    warnings as pop-ups) and `warnings_confirm` (clients stop and ask for confirmation before an execution and before
+    CLX), both `on` by default. Not in this feature, recorded in VISION: the master warnings log that records every
+    warning whatever these settings say, the pop-ups themselves (egui client), and presetting them in the
+    installation interview.
   - Maintainer choices (L8), verbatim: "Setting: sumar o separar (Recomendado)" and "Emulados ahora, broker después
     (Recomendado)": `virtual_stops = venue` is defined and refused in this feature; enabling
     `ProtoOAAmendPositionSLTPReq` is a separate reviewed task.
@@ -80,12 +87,24 @@ per-account position virtualization settings with netting over hedging first, pl
     is resent.
   - Independent stops and limits of the virtual position are `OrderEmulator` orders; a trigger executes as an
     opposite intent (closes). Unknown outcomes stay visible on the virtual and the real position.
+  - Maintainer choice (L32), verbatim: "Todas locales, evaluadas al disparo (Recomendado)": with `netting` every
+    limit and stop order is held by the `OrderEmulator` and, when it triggers, becomes an intent evaluated against
+    the virtual position of that moment (close, add or reverse); a limit then executes at market; `stop_limit` is
+    refused with a reason.
+  - Maintainer choice (L32), verbatim: "Rechazar hasta cerrar un lado (Recomendado)", with the note there and
+    "Soporte de servidor ahora (Recomendado)": when the joined real positions of an instrument are on both sides, the
+    virtual position is `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL); a new order
+    of that instrument is refused with `mixed_position`; `keep` with a side closes every joined position of the other
+    side; closing the virtual position and CLX still work. The pop-up is the egui client's (later).
   - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
-    (the T1 run's two entries filled at the same price and the probe did not record the position price).
+    (the T1 run's two entries filled at the same price and the probe did not record the position price), and an add
+    at another price yields the volume-weighted average that NautilusTrader computes from the fills.
+  - Implementation contract: `docs/netting-execution.md` (L33).
 - **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
   positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
   positions stay readable at `<account>/raw_positions`. `close` on a virtual position closes its joined real
-  positions. With `raw`, phase 1 behavior is unchanged (tested).
+  positions. With `raw`, phase 1 behavior is unchanged (tested). A virtual position carries its live unrealized PnL
+  (S8) and, when `mixed`, the per-side breakdown and the `keep` operation (S9, L32).
 - **S11 — Phase 1 follow-ups.**
   - (a) The Gateway refuses a second close while one is `partially_filled`.
   - (b) The Valkey restart test reports a skip when `TICKBREW_TEST_VALKEY` is unset instead of passing silently.
@@ -106,7 +125,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
-| T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
+| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), reviews pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
@@ -573,3 +592,44 @@ strategy applies when the maintainer asks to publish.
   `verified`. T6 closed. Next: handoff, then T7 in a new thread starting with its design contract; the maintainer
   asked whether a more capable model should orchestrate T7 (recommendation: stay on Opus 5.5 at high or xhigh
   effort in a fresh thread, optional single Fable 5.2 read-only pass over the T7 design contract next to Neon).
+- **L32 (2026-12-21, maintainer choices and notes, verbatim).** New thread from handoff #85.
+  - Model for T7: "Opus 5.5 + Fable 5.2 revisa (Recomendado)" (Opus 5.5 orchestrates; one read-only Fable 5.2 pass
+    over the T7 design contract next to Neon).
+  - Question: with `position_mode = netting` on a hedging account, where do pending orders (limit, stop, stop-limit)
+    live? Choice: "Todas locales, evaluadas al disparo (Recomendado)". Note: "Con tu recomendación está bien,
+    matizando algo que no platicamos:  TickBrew debería poder configurar su estilo de warnings en sus settings: Todos
+    los warnings son parte del log maestro, de usuario, de ejecución o como los lleve el diseño, pero con una setting
+    estos se muestren en pop-ups, con otra frenen la ejecución pidiendo confirmación del usuario.  De esta manera
+    quedan también los warnings 100% configurables por el usuario, si solo los quiere informativos pero que no le
+    frenen la ejecución o si no quiere ver nada pues deshabilita ambos y todo solo se consulta viendo los logs del
+    sistema.  Los defaults siempre apuntan a prendidos y algunos de estos settings podrían ser pre-configurados en la
+    entrevista de instalación de TickBrew."
+  - Question: an account switched to netting with TickBrew positions of one instrument on both sides; what does a
+    new order of that instrument do? Choice: "Rechazar hasta cerrar un lado (Recomendado)". Note: "De acuerdo con tu
+    recomendación pero mas que rechazar sin preguntar,  TickBrew podría avisar con pop-up que existe posición abierta
+    mixta, que en el modo de virtualización netting el usuario deberá en ese mismo acto definir el lado de la misma
+    mostrando en vivo el PnL de cada lado para hacer su elección mas clara (botón o como se diseñe) o cerrarla por
+    completo (CLX)."
+  - Follow-up question on the warnings note: choice "Settings ahora, log y pop-ups después (Recomendado)": in this
+    feature `warnings` splits into `warnings_popup` and `warnings_confirm` (`on`/`off`, default `on`) and the CLI asks
+    for confirmation by `warnings_confirm`; the master warnings log, the pop-ups (egui client) and the installation
+    interview are recorded for later phases.
+  - Follow-up question on the mixed-position note: choice "Soporte de servidor ahora (Recomendado)": the virtual
+    position is marked `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL), a new order
+    is refused with `mixed_position`, an operation `keep` with the chosen side closes the other side; closing all and
+    CLX still work. The pop-up with buttons waits for the egui client.
+- **L33 (2026-12-21, orchestrator).** T7 design evidence. Scout maps `/var/tmp/tickbrew-phase2/scout-t7.md`,
+  `scout-t7b.md` (engine ownership, submit, conversion, CLX machine, wire), `scout-t7c.md` (NautilusTrader 0.69).
+  Spot checks: `crates/tickbrew-ctrader-adapter/src/execution.rs` 1485-1575 (`submit_one` routes any `position_id` to
+  `close_one`, which requires a reduce-only market order and already sends its quantity as the close volume);
+  `nautilus-trading-0.69.0/src/algorithm/mod.rs` 460 (`spawn_market` with `reduce_only`), 688 (`reduce_primary_order`
+  publishes `OrderUpdated`), 1039 (`submit_order(order, position_id, client_id)`); `nautilus-live` `LiveNode::
+  add_exec_algorithm` (`node/mod.rs` 3133). Scout claims, not yet spot-checked: the `OrderEmulator` keeps
+  `reduce_only`, `exec_algorithm_id` and the command's `position_id` on release, turns a released LIMIT into a
+  MARKET (`emulator.rs` 1329-1335) and routes a released order with `exec_algorithm_id` to `"{id}.execute"` instead
+  of the risk engine (1594-1598); the sandbox adds a same-side non-reduce-only fill to the order's cached position id
+  on a hedging account; `Position::apply` leaves `avg_px_open` unchanged on a reducing fill. No unrealized PnL exists
+  on the wire today. Architecture decision: netting execution is a NautilusTrader `ExecutionAlgorithm` registered by
+  the engine, so every leg is a NautilusTrader order and a local stop or limit is evaluated against the virtual
+  position when it triggers (contract `docs/netting-execution.md`). No `account-settings.json` exists on this machine,
+  so renaming `warnings` breaks no persisted state.
