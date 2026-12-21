@@ -23,11 +23,12 @@ use nautilus_model::enums::{
 };
 use nautilus_model::events::OrderEventAny;
 use nautilus_model::identifiers::{
-    AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue,
-    VenueOrderId,
+    AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
+    Venue, VenueOrderId,
 };
 use nautilus_model::orders::{Order, OrderAny, OrderList};
-use nautilus_model::types::{Price, Quantity};
+use nautilus_model::position::Position;
+use nautilus_model::types::{Currency, Price, Quantity};
 use rust_decimal::Decimal;
 use tickbrew_ctrader::framing::wrap;
 use tickbrew_ctrader::pb::*;
@@ -50,6 +51,58 @@ struct Fx {
     cache_rc: Rc<RefCell<Cache>>,
     config: CtraderExecutionClientConfig,
     _dir: tempfile::TempDir,
+}
+
+impl Fx {
+    fn cache_order(&self, order: OrderAny) {
+        self.cache_rc
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+    }
+
+    fn submit(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        if self
+            .cache
+            .borrow()
+            .order(&cmd.order_init.client_order_id)
+            .is_none()
+        {
+            self.cache_order(OrderAny::try_from(cmd.order_init.clone()).unwrap());
+        }
+        self.client.submit_order(cmd)
+    }
+}
+
+async fn cached_position(fx: &Fx, id: &str, side: OrderSide) -> Position {
+    let instrument = &fx.config.instruments.get().await.unwrap()[0].instrument;
+    let order = reducing_market(side, false);
+    let events =
+        OrderEventFactory::new(trader_id(), fx.config.account_id, AccountType::Margin, None);
+    let OrderEventAny::Filled(fill) = events.generate_order_filled(
+        &order,
+        VenueOrderId::from("opening"),
+        Some(PositionId::from(id)),
+        TradeId::from("opening"),
+        Quantity::from("1000"),
+        Price::from("1.10000"),
+        Currency::USD(),
+        None,
+        LiquiditySide::Taker,
+        ts(),
+        ts(),
+    ) else {
+        panic!("expected fill")
+    };
+    Position::new(instrument, fill)
+}
+
+async fn seed_position(fx: &Fx) {
+    let position = cached_position(fx, "701", OrderSide::Buy).await;
+    fx.cache_rc
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
 }
 
 fn reply<M: prost::Message>(req: P, res: P, m: &M) -> (u32, ProtoMessage) {
@@ -850,7 +903,9 @@ fn market_order() -> OrderAny {
 
 fn new_factory() -> OrderFactory {
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    OrderFactory::new(trader_id(), strategy_id(), None, None, clock, false, true)
+    // Each helper creates a factory at the same virtual time with a fresh counter. UUIDs keep
+    // distinct orders from sharing an id and reusing the first order's cached quantity and type.
+    OrderFactory::new(trader_id(), strategy_id(), None, None, clock, true, true)
 }
 
 fn limit_nt(side: OrderSide, price: &str, tif: Option<TimeInForce>) -> OrderAny {
@@ -1008,6 +1063,7 @@ async fn connected() -> Fx {
     let ExecutionEvent::Account(_) = next(&mut fx).await else {
         panic!("expected the account state first")
     };
+    seed_position(&fx).await;
     fx
 }
 
@@ -1048,7 +1104,7 @@ async fn market_limit_and_stop_orders_are_sent_and_reported_submitted_then_accep
         )]);
         let mut cmd = submit_cmd(order);
         cmd.order_init = init;
-        fx.client.submit_order(cmd).unwrap();
+        fx.submit(cmd).unwrap();
         let OrderEventAny::Submitted(sub) = order_event(&mut fx).await else {
             panic!("expected OrderSubmitted")
         };
@@ -1141,7 +1197,7 @@ async fn a_refusal_from_ctrader_is_the_rejection_reason_verbatim() {
             },
         ),
     ]);
-    fx.client.submit_order(submit_cmd(&a)).unwrap();
+    fx.submit(submit_cmd(&a)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1156,7 +1212,7 @@ async fn a_refusal_from_ctrader_is_the_rejection_reason_verbatim() {
     );
     let mut cmd = submit_cmd(&b);
     cmd.order_init = b_init;
-    fx.client.submit_order(cmd).unwrap();
+    fx.submit(cmd).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1182,7 +1238,7 @@ async fn a_market_fill_is_reported_once_with_the_deal_of_ctrader() {
         ProtoOaExecutionType::OrderAccepted,
         venue_order(501, coid, ProtoOaOrderType::Market),
     )]);
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1389,7 +1445,7 @@ async fn orders_ctrader_cannot_represent_are_rejected_locally_without_a_request(
         (stop_limit_nt(), "slippageInPoints"),
         (day, "time in force"),
     ] {
-        fx.client.submit_order(submit_cmd(&order)).unwrap();
+        fx.submit(submit_cmd(&order)).unwrap();
         let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
             panic!("expected OrderDenied")
         };
@@ -1398,22 +1454,18 @@ async fn orders_ctrader_cannot_represent_are_rejected_locally_without_a_request(
     }
     // A position to close or reduce is refused, never dropped.
     let mut with_position = submit_cmd(&market_order());
-    with_position.position_id = Some(PositionId::from("701"));
-    fx.client.submit_order(with_position).unwrap();
+    with_position.position_id = Some(PositionId::from("999"));
+    fx.submit(with_position).unwrap();
     let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
         panic!("expected OrderDenied")
     };
-    assert!(
-        r.reason.to_string().contains("given position"),
-        "{}",
-        r.reason
-    );
+    assert!(r.reason.to_string().contains("not found"), "{}", r.reason);
     // A real contingency is refused too.
     let mut oco = market_order().init_event().clone();
     oco.contingency_type = Some(nautilus_model::enums::ContingencyType::Oco);
     let mut cmd = submit_cmd(&market_order());
     cmd.order_init = oco;
-    fx.client.submit_order(cmd).unwrap();
+    fx.submit(cmd).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Denied(_)
@@ -1494,7 +1546,7 @@ async fn cancel_rejected_events_rejections_without_an_order_and_venue_id_trackin
             ..Default::default()
         },
     )]);
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1515,7 +1567,7 @@ async fn cancel_rejected_events_rejections_without_an_order_and_venue_id_trackin
             ..Default::default()
         },
     )]);
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1542,7 +1594,7 @@ async fn an_unknown_outcome_reports_nothing_and_is_not_resent() {
     };
     fx.server.set_silent(vec![P::ProtoOaNewOrderReq as u32]);
     let order = market_order();
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1630,7 +1682,7 @@ async fn a_closing_order_without_a_client_order_id_is_matched_to_the_pending_clo
         ProtoOaExecutionType::OrderAccepted,
         closing_order(501, 701),
     )]);
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     let OrderEventAny::Submitted(s) = order_event(&mut fx).await else {
         panic!("expected OrderSubmitted")
     };
@@ -1739,7 +1791,7 @@ async fn pending_close(fx: &mut Fx) -> ClientOrderId {
         .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
     let order = reducing_market(OrderSide::Sell, true);
     let coid = order.client_order_id();
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     let OrderEventAny::Submitted(s) = order_event(fx).await else {
         panic!("expected OrderSubmitted")
     };
@@ -1776,7 +1828,7 @@ async fn a_closing_order_echoing_the_close_request_client_msg_id_is_matched_to_t
         ProtoOaExecutionType::OrderAccepted,
         closing_order_of(coid, 501, 701),
     )]);
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     let OrderEventAny::Submitted(s) = order_event(&mut fx).await else {
         panic!("expected OrderSubmitted")
     };
@@ -1818,7 +1870,7 @@ async fn the_closing_order_is_matched_by_the_client_msg_id_the_close_request_car
         .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
     let order = reducing_market(OrderSide::Sell, true);
     let coid = order.client_order_id();
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -1911,7 +1963,7 @@ async fn a_second_closing_order_of_the_position_does_not_touch_a_close_in_flight
         ProtoOaExecutionType::OrderAccepted,
         closing_order_of(coid, 501, 701),
     )]);
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -2024,7 +2076,7 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
     let mut fx = connected().await;
     let first = pending_close(&mut fx).await;
     let second = close_cmd_as("O-close-2", "701");
-    fx.client.submit_order(second).unwrap();
+    fx.submit(second).unwrap();
     let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
         panic!("expected OrderDenied for a close while another is pending")
     };
@@ -2035,9 +2087,7 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
 
     // In flight: the first close's closing order is bound.
     assert_close_accepted_as(&mut fx, first, 501).await;
-    fx.client
-        .submit_order(close_cmd_as("O-close-3", "701"))
-        .unwrap();
+    fx.submit(close_cmd_as("O-close-3", "701")).unwrap();
     let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
         panic!("expected OrderDenied for a close while another is in flight")
     };
@@ -2059,9 +2109,7 @@ async fn a_second_concurrent_close_of_a_position_is_denied_locally() {
         ProtoOaExecutionType::OrderAccepted,
         closing_order_of(ClientOrderId::from("O-close-4"), 504, 701),
     )]);
-    fx.client
-        .submit_order(close_cmd_as("O-close-4", "701"))
-        .unwrap();
+    fx.submit(close_cmd_as("O-close-4", "701")).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -2106,7 +2154,7 @@ async fn a_non_gtc_close_or_a_non_canonical_position_id_is_denied_locally() {
     ];
     for (cmd, needle) in cases {
         let coid = cmd.client_order_id;
-        fx.client.submit_order(cmd).unwrap();
+        fx.submit(cmd).unwrap();
         let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
             panic!("expected OrderDenied for {coid}")
         };
@@ -2129,7 +2177,7 @@ async fn a_refused_close_is_rejected_with_the_verbatim_reason() {
         "POSITION_NOT_FOUND",
         "position 701 was not found",
     )]);
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -2164,10 +2212,11 @@ async fn a_close_with_a_lost_answer_is_unknown_and_not_resent() {
     let ExecutionEvent::Account(_) = next(&mut fx).await else {
         panic!()
     };
+    seed_position(&fx).await;
     fx.server
         .set_silent(vec![P::ProtoOaClosePositionReq as u32]);
     let order = reducing_market(OrderSide::Sell, true);
-    fx.client.submit_order(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -2178,8 +2227,7 @@ async fn a_close_with_a_lost_answer_is_unknown_and_not_resent() {
     assert!(new_orders(&fx).is_empty());
 }
 
-// S13: only a reduce-only market order tied to a cTrader position closes it; anything else with a position or
-// reduce-only is still denied locally, and nothing reaches the wire.
+// S9: non-market orders tied to positions and reduce-only orders without positions are denied locally.
 #[tokio::test]
 async fn other_orders_with_a_position_or_reduce_only_are_still_denied_locally() {
     let mut fx = connected().await;
@@ -2192,11 +2240,6 @@ async fn other_orders_with_a_position_or_reduce_only_are_still_denied_locally() 
     let cases = [
         (limit, "given position"),
         (stop, "given position"),
-        // A position without reduce-only.
-        (
-            close_cmd(&reducing_market(OrderSide::Sell, false), "701"),
-            "given position",
-        ),
         // Reduce-only without a position.
         (
             submit_cmd(&reducing_market(OrderSide::Sell, true)),
@@ -2214,7 +2257,7 @@ async fn other_orders_with_a_position_or_reduce_only_are_still_denied_locally() 
     ];
     for (cmd, needle) in cases {
         let coid = cmd.client_order_id;
-        fx.client.submit_order(cmd).unwrap();
+        fx.submit(cmd).unwrap();
         let OrderEventAny::Denied(d) = order_event(&mut fx).await else {
             panic!("expected OrderDenied for {coid}")
         };
@@ -2236,7 +2279,7 @@ async fn a_plain_market_order_is_sent_as_a_new_order_and_never_as_a_close() {
         ProtoOaExecutionType::OrderAccepted,
         venue_order(501, order.client_order_id(), ProtoOaOrderType::Market),
     )]);
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
@@ -2280,6 +2323,9 @@ async fn an_order_list_sends_each_order() {
             venue_order(702, inits[1].client_order_id, ProtoOaOrderType::Market),
         ),
     ]);
+    for init in &inits {
+        fx.cache_order(OrderAny::try_from(init.clone()).unwrap());
+    }
     fx.client
         .submit_order_list(SubmitOrderList::new(
             trader_id(),
@@ -2318,7 +2364,7 @@ async fn an_order_list_sends_each_order() {
 async fn an_order_before_the_client_connected_is_rejected_and_sends_nothing() {
     let mut fx = fixture(Venue_::default()).await;
     let order = market_order();
-    fx.client.submit_order(submit_cmd(&order)).unwrap();
+    fx.submit(submit_cmd(&order)).unwrap();
     let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
         panic!("expected OrderDenied")
     };
@@ -2811,4 +2857,318 @@ async fn cancel_all_orders_ignores_the_orders_of_other_accounts() {
         cancels.iter().map(|c| c.order_id).collect::<Vec<_>>(),
         vec![600]
     );
+}
+
+// S9/S2: tied orders use the cached position, and every refusal emits only a denial.
+async fn assert_tied_denied(fx: &mut Fx, cmd: SubmitOrder, reason: &str) {
+    let coid = cmd.client_order_id;
+    fx.submit(cmd).unwrap();
+    let OrderEventAny::Denied(event) = order_event(fx).await else {
+        panic!("expected denial");
+    };
+    assert_eq!(event.client_order_id, coid);
+    assert!(
+        event.reason.to_string().contains(reason),
+        "{}",
+        event.reason
+    );
+    no_event(fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, close: bool) {
+    let mut fx = connected().await;
+    fx.server.set_silent(vec![
+        P::ProtoOaClosePositionReq as u32,
+        P::ProtoOaNewOrderReq as u32,
+    ]);
+    let mut init = reducing_market(side, reduce_only).init_event().clone();
+    init.quantity = Quantity::from(quantity);
+    let order = OrderAny::try_from(init).unwrap();
+    fx.submit(close_cmd(&order, "701")).unwrap();
+    let OrderEventAny::Submitted(event) = order_event(&mut fx).await else {
+        panic!("expected submitted")
+    };
+    assert_eq!(event.client_order_id, order.client_order_id());
+    no_event(&mut fx).await;
+    if close {
+        assert_eq!(
+            close_requests(&fx),
+            vec![ProtoOaClosePositionReq {
+                ctid_trader_account_id: 1,
+                position_id: 701,
+                volume: (order.quantity().as_decimal() * Decimal::from(100))
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+                ..Default::default()
+            }]
+        );
+        assert_eq!(
+            close_msg_ids(&fx),
+            vec![Some(order.client_order_id().to_string())]
+        );
+        assert!(new_orders(&fx).is_empty());
+    } else {
+        let requests = new_orders(&fx);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].position_id, Some(701));
+        assert_eq!(requests[0].order_type, ProtoOaOrderType::Market as i32);
+        assert_eq!(requests[0].trade_side, ProtoOaTradeSide::Buy as i32);
+        assert_eq!(requests[0].volume, 25_000);
+        assert_eq!(
+            requests[0].client_order_id,
+            Some(order.client_order_id().to_string())
+        );
+        assert!(close_requests(&fx).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tied_opposite_non_reduce_only_partially_closes() {
+    assert_tied_sent(OrderSide::Sell, false, "250", true).await;
+}
+
+#[tokio::test]
+async fn tied_opposite_reduce_only_partially_closes() {
+    assert_tied_sent(OrderSide::Sell, true, "250", true).await;
+}
+
+#[tokio::test]
+async fn tied_same_side_adds_to_position() {
+    assert_tied_sent(OrderSide::Buy, false, "250", false).await;
+}
+
+#[tokio::test]
+async fn tied_same_side_reduce_only_is_denied() {
+    let mut fx = connected().await;
+    assert_tied_denied(
+        &mut fx,
+        close_cmd(&reducing_market(OrderSide::Buy, true), "701"),
+        "same side",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tied_excess_close_is_denied() {
+    let mut fx = connected().await;
+    let mut cmd = close_cmd(&reducing_market(OrderSide::Sell, false), "701");
+    cmd.order_init.quantity = Quantity::from("1001");
+    assert_tied_denied(&mut fx, cmd, "open quantity").await;
+}
+
+#[tokio::test]
+async fn tied_missing_position_is_denied() {
+    let mut fx = connected().await;
+    assert_tied_denied(
+        &mut fx,
+        close_cmd(&reducing_market(OrderSide::Sell, false), "999"),
+        "not found",
+    )
+    .await;
+}
+
+async fn invalid_cached_position(kind: &str, reason: &str) {
+    let mut fx = connected().await;
+    let mut position = cached_position(&fx, "702", OrderSide::Buy).await;
+    match kind {
+        "closed" => {
+            let order = reducing_market(OrderSide::Sell, true);
+            let events = OrderEventFactory::new(
+                trader_id(),
+                fx.config.account_id,
+                AccountType::Margin,
+                None,
+            );
+            let OrderEventAny::Filled(fill) = events.generate_order_filled(
+                &order,
+                VenueOrderId::from("closing"),
+                Some(position.id),
+                TradeId::from("closing"),
+                position.quantity,
+                Price::from("1.10000"),
+                Currency::USD(),
+                None,
+                LiquiditySide::Taker,
+                ts(),
+                ts(),
+            ) else {
+                panic!()
+            };
+            position.apply(&fill);
+            assert!(position.is_closed());
+        }
+        "account" => position.account_id = AccountId::from("OTHER-1"),
+        "instrument" => position.instrument_id = InstrumentId::from("OTHER.CTRADER-DEMO"),
+        _ => panic!(),
+    }
+    fx.cache_rc
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
+    assert_tied_denied(
+        &mut fx,
+        close_cmd(&reducing_market(OrderSide::Sell, false), "702"),
+        reason,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tied_closed_position_is_denied() {
+    invalid_cached_position("closed", "closed").await;
+}
+#[tokio::test]
+async fn tied_other_account_is_denied() {
+    invalid_cached_position("account", "account").await;
+}
+#[tokio::test]
+async fn tied_other_instrument_is_denied() {
+    invalid_cached_position("instrument", "instrument").await;
+}
+
+#[tokio::test]
+async fn tied_netting_oms_is_denied() {
+    let mut fx = fixture(Venue_ {
+        account_type: Some(ProtoOaAccountType::Netted),
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    assert!(matches!(next(&mut fx).await, ExecutionEvent::Account(_)));
+    seed_position(&fx).await;
+    assert_tied_denied(
+        &mut fx,
+        close_cmd(&reducing_market(OrderSide::Sell, false), "701"),
+        "hedging",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tied_busy_cache_is_denied() {
+    let mut fx = connected().await;
+    let cmd = close_cmd(&reducing_market(OrderSide::Sell, false), "701");
+    fx.cache_order(OrderAny::try_from(cmd.order_init.clone()).unwrap());
+    let cache_rc = fx.cache_rc.clone();
+    let borrow = cache_rc.borrow_mut();
+    fx.client.submit_order(cmd.clone()).unwrap();
+    drop(borrow);
+    let OrderEventAny::Denied(event) = order_event(&mut fx).await else {
+        panic!("expected denial")
+    };
+    assert_eq!(event.client_order_id, cmd.client_order_id);
+    assert!(event.reason.to_string().contains("cache"));
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+async fn cached_reduced_quantity(tied: Option<OrderSide>) {
+    let mut fx = connected().await;
+    let side = tied.unwrap_or(OrderSide::Buy);
+    let mut order = reducing_market(side, false);
+    let cmd = if tied.is_some() {
+        close_cmd(&order, "701")
+    } else {
+        submit_cmd(&order)
+    };
+    let events =
+        OrderEventFactory::new(trader_id(), fx.config.account_id, AccountType::Margin, None);
+    order
+        .apply(events.generate_order_updated(
+            &order,
+            VenueOrderId::from("501"),
+            Quantity::from("250"),
+            None,
+            None,
+            None,
+            ts(),
+            ts(),
+        ))
+        .unwrap();
+    assert_eq!(order.init_event().quantity, Quantity::from("1000"));
+    fx.cache_order(order);
+    fx.server.set_silent(vec![
+        P::ProtoOaClosePositionReq as u32,
+        P::ProtoOaNewOrderReq as u32,
+    ]);
+    fx.client.submit_order(cmd.clone()).unwrap();
+    let OrderEventAny::Submitted(event) = order_event(&mut fx).await else {
+        panic!("expected submitted")
+    };
+    assert_eq!(event.client_order_id, cmd.client_order_id);
+    no_event(&mut fx).await;
+    if tied == Some(OrderSide::Sell) {
+        assert_eq!(close_requests(&fx).len(), 1);
+        assert_eq!(close_requests(&fx)[0].volume, 25_000);
+        assert!(new_orders(&fx).is_empty());
+    } else {
+        assert_eq!(new_orders(&fx).len(), 1);
+        assert_eq!(new_orders(&fx)[0].volume, 25_000);
+        assert_eq!(new_orders(&fx)[0].position_id, tied.map(|_| 701));
+        assert!(close_requests(&fx).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cached_quantity_is_used_without_position() {
+    cached_reduced_quantity(None).await;
+}
+#[tokio::test]
+async fn cached_quantity_is_used_for_close() {
+    cached_reduced_quantity(Some(OrderSide::Sell)).await;
+}
+#[tokio::test]
+async fn cached_quantity_is_used_for_add() {
+    cached_reduced_quantity(Some(OrderSide::Buy)).await;
+}
+
+async fn cached_market_type(tied: bool) {
+    let mut fx = connected().await;
+    let mut init = limit_nt(OrderSide::Buy, "1.10000", None)
+        .init_event()
+        .clone();
+    let cmd = if tied {
+        close_cmd(&OrderAny::try_from(init.clone()).unwrap(), "701")
+    } else {
+        submit_cmd(&OrderAny::try_from(init.clone()).unwrap())
+    };
+    init.order_type = OrderType::Market;
+    fx.cache_order(OrderAny::try_from(init).unwrap());
+    fx.server.set_silent(vec![P::ProtoOaNewOrderReq as u32]);
+    fx.client.submit_order(cmd.clone()).unwrap();
+    let OrderEventAny::Submitted(event) = order_event(&mut fx).await else {
+        panic!("expected submitted")
+    };
+    assert_eq!(event.client_order_id, cmd.client_order_id);
+    no_event(&mut fx).await;
+    let requests = new_orders(&fx);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].order_type, ProtoOaOrderType::Market as i32);
+    assert_eq!(requests[0].limit_price, None);
+    assert_eq!(requests[0].position_id, tied.then_some(701));
+    assert!(close_requests(&fx).is_empty());
+}
+#[tokio::test]
+async fn cached_market_type_overrides_limit_init() {
+    cached_market_type(false).await;
+}
+#[tokio::test]
+async fn cached_market_type_overrides_tied_limit_init() {
+    cached_market_type(true).await;
+}
+
+#[tokio::test]
+async fn uncached_order_is_denied() {
+    let mut fx = connected().await;
+    let cmd = submit_cmd(&market_order());
+    fx.client.submit_order(cmd.clone()).unwrap();
+    let OrderEventAny::Denied(event) = order_event(&mut fx).await else {
+        panic!("expected denial")
+    };
+    assert_eq!(event.client_order_id, cmd.client_order_id);
+    assert!(event.reason.to_string().contains("cache"));
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
 }
