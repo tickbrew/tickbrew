@@ -105,7 +105,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a pending | `0d1e08c` |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done, Neon review running (L28); T6b running | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7` |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
@@ -510,3 +510,19 @@ strategy applies when the maintainer asks to publish.
   Neon recheck (`review-t6-contract-recheck.md`): all 12 FIXED, NO BLOCKERS; its two new minors applied (the first
   invalid key in sorted key order, since `serde_json` maps are sorted here; the directory fsync before the answer).
   Pre-existing note for T6b: the Gateway's `order_snapshot` reserved-id check must include settings ids.
+- **L28 (2026-12-20, orchestrator).** T6a `93f78a7` (Codex `gpt-6.1-sol`, two runs, 82 k + 76 k "tokens used"): the
+  first run stopped correctly on its surfaces (the new replay line and enum variant broke five existing replay tests
+  and two exhaustive matches, which the prompt said must stay unchanged); orchestrator decision: existing tests may
+  change only by an arm for the new variant and by exact assertions on the `account_settings` replay lines in their
+  fixed place. Changed existing tests (all reported): `restored_conversion_registers_market_before_server_commands_without_attach`,
+  `restored_modify_and_cancel_events_keep_their_cause_command_ids`,
+  `open_order_snapshots_follow_retained_messages_and_closed_orders_disappear`,
+  `an_order_report_delivers_one_live_event_and_replays_only_its_latest_state`,
+  `the_positions_a_venue_reconciled_before_any_connection_are_replayed_and_simulated_ones_are_not` (replay), and
+  `a_command_id_cannot_be_reused_for_another_type_or_target`,
+  `a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal` (match arms). Orchestrator read of
+  `settings.rs`: non-blocking `flock` retried on `EINTR`, lock `0600` never removed, leftover tmp unlinked then
+  `create_new`, rename as commit point, directory fsync before the answer, validation keys/values before support
+  checks in sorted order, load in `setup` before NautilusTrader. Orchestrator at `93f78a7`: workspace 729 passed, 0
+  failed; clippy `-D warnings` and fmt clean (`t6a-suite.log`). Risk: none. Neon review running; T6b launched on
+  Codex `gpt-6.1-sol` (`t6b-prompt.md`).
