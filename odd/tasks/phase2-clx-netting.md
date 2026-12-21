@@ -105,7 +105,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set`, `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25); T6a pending | |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a pending | `0d1e08c` |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
@@ -491,3 +491,19 @@ strategy applies when the maintainer asks to publish.
   does not; a same-state snapshot adds no history and keeps `late`; a terminal snapshot for an unknown id; an
   ignored e2e restart through `tickbrew serve` with `cache_database`. Inventory: `gateway,orders,restored orders after
   engine restart` and `gateway,positions,second close refused while one is working` added as `verified`.
+- **L27 (2026-12-20, orchestrator).** Neon on the T6 contract `0d1e08c` (`/var/tmp/tickbrew-phase2/review-t6-contract.md`):
+  4 blockers, 4 majors, 4 minors; the load-bearing claims checked in the code (`link.rs` hands every engine `error`
+  to CLX, then to orders, by `command_id` alone; tests start `serve` with `--runtime-dir` only; `exec` exits 0 on a
+  `202` without `order` or `command`). All applied: (B1) a set's `command_id` joins the Gateway's shared
+  case-insensitive registry and stays reserved, any reuse is `409`; (B2) the save uses `create_new` for `<path>.tmp`,
+  `sync_all`, and the rename as the commit point (a directory fsync failure after it is a warning, never "nothing
+  changed"); (B3) `--state-dir` follows XDG (empty or relative `XDG_STATE_HOME` ignored, neither variable is an error),
+  gets the runtime directory's checks, is a usage error with `--no-spawn-engine`, and every serve test harness passes
+  its own (T6b); (B4) CLI: a set's `202 unknown` exits 5, `500 settings_not_saved` exits 3, `exec` generates a missing
+  set `command_id` (T6c); (M1) startup locks and loads before NautilusTrader and the socket, applies `set`'s support
+  checks to configured accounts, keeps unconfigured ones verbatim, only "not found" means defaults, exit 2; (M2)
+  read is `404` until announced, settings keyed by wire id, watch emits on every announcement; (M3) the lock is
+  non-blocking, `0600`, close-on-exec, never removed; (M4) every other engine error on a set is `400`, an oversized
+  line is `400`; minors: request and reply in `docs/virtualization-settings.md`, one replay order (`account_update`,
+  `account_balance`, `position_event`, `account_settings`, `order_snapshot`), the guarantees line, UUID and validation
+  order and command log, `path` instead of `account`, all-default accounts omitted and no other top-level field.

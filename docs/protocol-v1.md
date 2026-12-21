@@ -340,7 +340,8 @@ becomes a market order:
 
 ### `order_snapshot`
 
-After `hello` (and the retained `account_update`, `account_balance` and `position_event` messages), on every
+After `hello` (and the retained `account_update`, `account_balance`, `position_event` and `account_settings`
+messages), on every
 connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
 (not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
 the wire; none is lost or sent twice between them. An engine with no such order sends none.
@@ -368,8 +369,9 @@ the wire; none is lost or sent twice between them. An engine with no such order 
 ### `account_settings`
 
 The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
-connection, one line per configured account, after that account's `account_update` and before any `order_snapshot`,
-with `command_id` `null`. Then, after each successful `set_account_settings`, one line for its account with that
+connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
+retained `account_update`, every `account_balance`, every retained `position_event`, every `account_settings`, then
+every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
 command's `command_id`: it is the answer to the command.
 
 ```json
@@ -607,10 +609,14 @@ Every command is answered with exactly one `command_received` or `error` (`set_a
 ```
 
 Changes some of an account's settings (`docs/virtualization-settings.md`). The Gateway sends it only for the
-account's owner. `settings` is a non-empty object of string values; keys absent from it keep their current value.
-The engine validates the whole command before changing anything: an unknown account is `unknown_account`; an empty
-`settings`, an unknown key or a value outside the key's values is `invalid_value`, with a message naming the key;
-a valid value the account's connector or this version cannot honor is `unsupported_setting`, with the reason. On
+account's owner. `command_id` is a UUID as for every command; `settings` is a non-empty object of string values;
+keys absent from it keep their current value. A malformed `command_id`, an empty or non-object `settings` or a
+non-string value is refused at decoding (`malformed` or `invalid_value`, as for the other commands' field rules). The
+engine then validates the whole command before changing anything, in this order, answering with the first failure:
+an unknown account is `unknown_account`; an unknown key or a value outside the key's values is `invalid_value`, with
+a message naming the first such key in the command's key order; a valid value the account's connector or this
+version cannot honor is `unsupported_setting`, with the key and the reason. Like every command it is written to the
+`--command-log` before it is handled, and `--fault exit-after-receive` fires on it as on any first command. On
 success the engine saves the file (§ Storage of that document), applies the settings and answers with
 `account_settings` carrying the `command_id`; if saving fails the answer is `settings_not_saved` and nothing changed.
 A change applies to commands received after it; working orders and open positions are not touched. A set is
@@ -651,7 +657,8 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
   resent.
 - Idempotency holds for the lifetime of one engine process; with `cache_database`, the `command_id` of a restored
   order that is not closed stays reserved across restarts (§ Restored orders); other ids do not.
-- A command gets exactly one of `command_received` or `error`. `command_received` for a submit is sent only after
+- A command gets exactly one of `command_received` or `error` (`set_account_settings`: `account_settings` or
+  `error`). `command_received` for a submit is sent only after
   NautilusTrader accepted the order into its cache, so it precedes that order's first `order_event`.
 - A duplicate is answered by the connection handler and may arrive before the original's `command_received`.
 - At most one cancel and one modify are in flight per order; that is what makes `cause_command_id` unambiguous.
