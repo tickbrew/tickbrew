@@ -9,6 +9,7 @@ compile_error!("tickbrew-engine v1 requires a Unix target (Unix domain sockets)"
 pub mod args;
 pub mod node;
 pub mod server;
+pub mod settings;
 pub mod synth;
 
 use std::time::Duration;
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 /// Everything the engine derives from its command line before it opens the socket.
 struct Setup {
     config: EngineConfig,
+    settings: settings::SettingsStore,
     sources: Vec<QuoteSource>,
     ctrader: Vec<node::CtraderStart>,
 }
@@ -42,6 +44,10 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     config
         .validate()
         .map_err(|e| format!("invalid configuration: {e}"))?;
+    let settings = settings::SettingsStore::load(
+        args.settings_file.as_deref(),
+        node::account_defs(&config).into_iter().map(|a| a.name),
+    )?;
     node::check_currencies(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     node::check_nautilus(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     // The credentials files are read here, by the engine alone: a file that is not a demo file, is open to
@@ -98,6 +104,7 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         sources.push(source);
     }
     Ok(Ok(Setup {
+        settings,
         config,
         sources,
         ctrader,
@@ -107,6 +114,7 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
     let Setup {
+        settings,
         config,
         sources,
         ctrader,
@@ -149,6 +157,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         exit_tx.clone(),
     )
     .context("opening the command log")?;
+    shared.install_settings(settings);
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 

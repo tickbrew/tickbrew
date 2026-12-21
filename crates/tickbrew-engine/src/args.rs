@@ -19,6 +19,7 @@ pub struct Args {
     pub config: Option<PathBuf>,
     /// `--script <symbol>=<file>`, repeatable: a scripted series instead of the random walk for that symbol.
     pub scripts: Vec<(String, PathBuf)>,
+    pub settings_file: Option<PathBuf>,
     pub command_log: Option<PathBuf>,
     pub fault: Option<Fault>,
     /// Exit (status 0) when standard input reaches EOF: the supervisor holds the write end of the pipe, so
@@ -28,7 +29,7 @@ pub struct Args {
 
 pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]\n\
                          \x20                      [--script <symbol>=<file>]... [--command-log <file>]\n\
-                         \x20                      [--fault exit-after-receive] [--exit-on-stdin-eof]";
+                         \x20                      [--fault exit-after-receive] [--exit-on-stdin-eof] [--settings-file <file>]";
 
 impl Args {
     /// Parses arguments (without the program name).
@@ -41,6 +42,7 @@ impl Args {
             interval_ms: 250,
             config: None,
             scripts: Vec::new(),
+            settings_file: None,
             command_log: None,
             fault: None,
             exit_on_stdin_eof: false,
@@ -95,6 +97,9 @@ impl Args {
                             ));
                         }
                     }
+                }
+                "--settings-file" => {
+                    out.settings_file = Some(PathBuf::from(value("--settings-file")?))
                 }
                 "--command-log" => out.command_log = Some(PathBuf::from(value("--command-log")?)),
                 "--fault" => match text(value("--fault")?, "--fault")?.as_str() {
@@ -201,5 +206,23 @@ mod tests {
                 .unwrap()
                 .exit_on_stdin_eof
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    #[test]
+    fn settings_file_flag_and_missing_value() {
+        let args =
+            Args::parse(["--socket", "s", "--settings-file", "settings.json"].map(OsString::from))
+                .unwrap();
+        assert_eq!(args.settings_file, Some(PathBuf::from("settings.json")));
+        assert!(
+            Args::parse(["--socket", "s", "--settings-file"].map(OsString::from))
+                .unwrap_err()
+                .contains("--settings-file")
+        );
+        assert!(USAGE.contains("--settings-file <file>"));
     }
 }

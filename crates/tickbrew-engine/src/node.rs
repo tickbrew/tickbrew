@@ -4738,6 +4738,22 @@ mod tests {
             tickbrew_proto::decode_engine(&line).unwrap(),
             EngineMessage::Hello { .. }
         ));
+        for account in ["SIM-001", "SIM-002"] {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tickbrew_proto::decode_engine(&line).unwrap(),
+                EngineMessage::AccountSettings {
+                    account: account.into(),
+                    command_id: None,
+                    persisted: false,
+                    settings: tickbrew_proto::AccountSettings::default(),
+                }
+            );
+        }
         let cancel = tickbrew_proto::GatewayMessage::CancelOrder {
             command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03".into(),
             account: "SIM-001".into(),
@@ -4928,6 +4944,22 @@ mod tests {
             tickbrew_proto::decode_engine(&line).unwrap(),
             EngineMessage::Hello { .. }
         ));
+        for account in ["SIM-001", "SIM-002"] {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tickbrew_proto::decode_engine(&line).unwrap(),
+                EngineMessage::AccountSettings {
+                    account: account.into(),
+                    command_id: None,
+                    persisted: false,
+                    settings: tickbrew_proto::AccountSettings::default(),
+                }
+            );
+        }
         for (message, cause, kind, status, times) in [
             (
                 GatewayMessage::ModifyOrder {
