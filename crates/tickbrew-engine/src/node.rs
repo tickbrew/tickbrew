@@ -4499,6 +4499,9 @@ fn quote_message(account: Option<String>, quote: &QuoteTick) -> EngineMessage {
 mod tests {
     use super::*;
 
+    // NautilusTrader permits only one LiveNode in a process, including these report fixtures.
+    static REPORT_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn restored_order_tags_cover_submit_close_and_market_policy() {
         for (closes, policy) in [
@@ -4790,8 +4793,224 @@ mod tests {
         let _ = task.await;
     }
 
+    // S11(e, f): restored tags retain the original identity while server commands supply each cause.
+    #[tokio::test]
+    async fn restored_modify_and_cancel_events_keep_their_cause_command_ids() {
+        let _node_guard = REPORT_NODE.lock().await;
+        use tickbrew_proto::GatewayMessage;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let original = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        let modify_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+        let cancel_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03";
+        let id = "O-restored";
+        let commands = Commands::default();
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&commands),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let mut params = test_order_params(id);
+        params.command_id = original;
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build"));
+        let order = OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        accepted(&cache, id);
+        let meta = Meta::default();
+        let snapshots = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &commands,
+            &meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        assert!(matches!(&snapshots[..], [EngineMessage::OrderSnapshot {
+            command_id, client_order_id, status: WireStatus::Accepted, ..
+        }] if command_id == original && client_order_id == id));
+
+        let node = nautilus_live::node::LiveNode::builder(
+            TraderId::from("TICKBREW-001"),
+            Environment::Sandbox,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let fatal = Fatal {
+            message: Rc::default(),
+            handle: node.handle(),
+        };
+        let (tx, mut reports) = mpsc::unbounded_channel();
+        let out = Output::Test(tx);
+        let (jobs, mut jobs_rx) = mpsc::unbounded_channel();
+        subscribe_order_reports(
+            Rc::clone(&meta),
+            Rc::clone(&cache),
+            out.clone(),
+            fatal.clone(),
+            Injected::None,
+            jobs,
+        );
+        // Stand in for the venue at NautilusTrader's dispatch boundary, returning its authoritative events.
+        for endpoint in [
+            MessagingSwitchboard::risk_engine_execute(),
+            MessagingSwitchboard::exec_engine_execute(),
+        ] {
+            let cache = Rc::clone(&cache);
+            msgbus::register_trading_command_endpoint(
+                endpoint,
+                nautilus_common::msgbus::TypedIntoHandler::from(move |cmd: TradingCommand| {
+                    let event = match cmd {
+                        TradingCommand::ModifyOrder(c) => {
+                            OrderEventAny::Updated(nautilus_model::events::OrderUpdated::new(
+                                c.trader_id,
+                                c.strategy_id,
+                                c.instrument_id,
+                                c.client_order_id,
+                                c.quantity.unwrap(),
+                                UUID4::new(),
+                                UnixNanos::from(11u64),
+                                UnixNanos::from(13u64),
+                                false,
+                                None,
+                                None,
+                                c.price,
+                                None,
+                                None,
+                                false,
+                            ))
+                        }
+                        TradingCommand::CancelOrder(c) => {
+                            OrderEventAny::Canceled(nautilus_model::events::OrderCanceled::new(
+                                c.trader_id,
+                                c.strategy_id,
+                                c.instrument_id,
+                                c.client_order_id,
+                                UUID4::new(),
+                                UnixNanos::from(17u64),
+                                UnixNanos::from(19u64),
+                                false,
+                                None,
+                                None,
+                                None,
+                            ))
+                        }
+                        other => panic!("unexpected venue command: {other:?}"),
+                    };
+                    cache.borrow_mut().update_order(&event).unwrap();
+                    msgbus::publish_order_event("events.order.test".into(), &event);
+                }),
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restored.sock");
+        let listener = crate::server::bind(&path).unwrap();
+        let task = tokio::spawn(crate::server::accept_loop(listener, shared));
+        let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            tickbrew_proto::decode_engine(&line).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        for (message, cause, kind, status, times) in [
+            (
+                GatewayMessage::ModifyOrder {
+                    command_id: modify_id.into(),
+                    account: "SIM-001".into(),
+                    order_command_id: original.into(),
+                    quantity: Some("2".into()),
+                    price: Some("51.00".into()),
+                    trigger_price: None,
+                    stop_in_market: StopInMarket::Reject,
+                },
+                modify_id,
+                OrderEventKind::Updated,
+                WireStatus::Accepted,
+                (11, 13),
+            ),
+            (
+                GatewayMessage::CancelOrder {
+                    command_id: cancel_id.into(),
+                    account: "SIM-001".into(),
+                    order_command_id: original.to_ascii_uppercase(),
+                },
+                cancel_id,
+                OrderEventKind::Canceled,
+                WireStatus::Canceled,
+                (17, 19),
+            ),
+        ] {
+            write
+                .write_all(
+                    format!("{}\n", tickbrew_proto::encode_gateway(&message).unwrap()).as_bytes(),
+                )
+                .await
+                .unwrap();
+            line.clear();
+            let command = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    command = node_rx.recv() => command.unwrap(),
+                    _ = read.read_line(&mut line) => panic!("server refused restored command: {line}"),
+                }
+            }).await.unwrap();
+            match command {
+                NodeCommand::Modify(spec) => modify(&spec, &cache, params.trader_id, &meta, &out),
+                NodeCommand::Cancel(spec) => cancel(&spec, &cache, params.trader_id, &out),
+                other => panic!("unexpected node command: {other:?}"),
+            }
+            assert!(
+                matches!(reports.try_recv().unwrap(), EngineMessage::CommandReceived {
+                command_id, client_order_id, duplicate: false,
+            } if command_id == cause && client_order_id == id)
+            );
+            let event = reports.try_recv().unwrap();
+            assert!(
+                matches!(&event, EngineMessage::OrderEvent {
+                event, status: actual_status, command_id, client_order_id, cause_command_id,
+                account, symbol, ts_event, ts_init, ..
+            } if *event == kind && *actual_status == status && command_id == original
+                && client_order_id == id && cause_command_id.as_deref() == Some(cause)
+                && account == "SIM-001" && symbol == "SYN" && (*ts_event, *ts_init) == times),
+                "{event:?}"
+            );
+            if kind == OrderEventKind::Updated {
+                assert!(
+                    matches!(event, EngineMessage::OrderEvent { quantity, price, .. }
+                    if quantity.as_deref() == Some("2") && price.as_deref() == Some("51.00"))
+                );
+            }
+            assert!(
+                reports.try_recv().is_err(),
+                "no extra reports or replayed history"
+            );
+            assert!(node_rx.try_recv().is_err(), "no duplicate dispatch");
+            assert!(jobs_rx.try_recv().is_err(), "no conversion queued");
+            assert!(!fatal.raised());
+        }
+        drop(write);
+        task.abort();
+        let _ = task.await;
+    }
+
     #[test]
     fn restored_history_is_suppressed_when_published_again() {
+        let _node_guard = REPORT_NODE.blocking_lock();
         let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
         let order = new_order(&test_order_params("history")).unwrap_or_else(|_| panic!("build"));
         cache
