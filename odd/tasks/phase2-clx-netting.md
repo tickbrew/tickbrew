@@ -668,3 +668,20 @@ strategy applies when the maintainer asks to publish.
   `cargo fmt --all --check` clean. Writer scratch removed. Inventory: "clx confirmation follows warnings_confirm
   setting" back to `unverified` (behavior changed, orchestrator checks only). Risk: none. No Neon review for this
   mechanical rename (CLAUDE.md rule 5 covers new behavior); the T7 feature verifier covers S6 and S7 again.
+- **L37 (2026-12-21, orchestrator).** Neon recheck of the five contract blockers (`review-t7-contract-recheck.md`,
+  commit `2b89084`): B2 and B4 FIXED; B1 PARTIAL (an intent ending `unknown` freed the instrument and a queued held
+  order then ran against an uncertain position), B3 PARTIAL (the `account_settings` reply, written by the connection
+  task, could overtake the node's `virtual_position` lines through the forwarder); one new blocker introduced by the
+  revision: a primary reduced by `spawn_market` keeps its first quantity (and possibly its pre-release type) in
+  `OrderInitialized`, which the cTrader adapter reads (`execution.rs` 1999-2000 passes `cmd.order_init`; spot check
+  confirmed); majors: `link_lost` would flip finished records to `unknown`, and a no-primary market submit's
+  `command_received` was unspecified; minor: `filled_quantity` name and the 200-member bound during a `set`. Second
+  correction batch (the same B1 and B3 still failing earns it; the new blocker is a contract defect fixed in the same
+  batch): unresolved-unknown rule (queued orders denied, triggered orders denied and market intents refused until the
+  leg's outcome arrives or the cycle closes; explicit close, keep and CLX allowed); the `account_settings` reply goes
+  through the node's ordered output after its lines, Gateway stores a `raw` account's `virtual_position` lines silently,
+  replay order puts `virtual_position` between `position_event` and `account_settings`; the adapter takes quantity and
+  type from the cached order for every order (T7b fix unit; T7e pre-flight proof added); `link_lost` wording; empty
+  `client_order_id` `command_received` for every no-primary intent and the Gateway CLX book claiming only its own ids;
+  `filled_quantity`; the bound checked in phase (1). No further contract recheck (correction bounds); the T7c-T7f Neon
+  reviews and the feature verifier check the implementation against it.

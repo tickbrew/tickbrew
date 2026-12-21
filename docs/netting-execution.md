@@ -1,6 +1,7 @@
 # Netting over hedging: implementation contract (phase 2, T7)
 
-Status: design contract for `odd/tasks/phase2-clx-netting.md` S6-S10 (T7), revised after the Neon review (L35).
+Status: design contract for `odd/tasks/phase2-clx-netting.md` S6-S10 (T7), revised after the Neon review and its
+recheck (L35, L37).
 Behavior source: `docs/virtualization-settings.md` § "Behavior with `position_mode = netting`"; maintainer choices L2,
 L8 and L32 of that feature document; the cTrader measurement in `docs/ctrader-adapter-eval.md` § 15. This document
 fixes how the engine, the cTrader adapter, the Gateway and the CLI implement it. The units that build each part fold
@@ -44,9 +45,12 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   and a one-shot reply channel and waits; the node, after every command queued before it, checks the guard and
   answers allowed or refused; (2) if allowed, the server saves the file as today (refusing with `settings_not_saved`
   on failure, and then telling the node to drop the candidate); (3) the server sends the node the committed
-  settings; the node applies them, emits the resulting `virtual_position` lines and answers; (4) only then the server
-  writes the `account_settings` reply. Until (4) the server reads no further line from that connection. A
-  `submit_order` received after the reply is planned with the new settings (tested).
+  settings; the node applies them and emits the resulting `virtual_position` lines; (4) the `account_settings` reply
+  is written through the same ordered output as the node's lines (the queue the forwarder drains), after those lines,
+  never directly to the socket, so a Gateway always receives the `virtual_position` lines first. Until (4) is queued
+  the server reads no further line from that connection. A `submit_order` received after the reply is planned with
+  the new settings (tested). The 200-member bound (§ Virtual position) is checked in (1); a member that opens during
+  (2) is accepted in (3) even above it (the bound then refuses only new entries).
 - `set` refusals map in the Gateway: `invalid_state` → `409` `conflict`; the others as today.
 
 ## Architecture
@@ -67,7 +71,9 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
 - The planner, the intent table and the per-account settings live on the node thread and are shared by the node and
   the algorithm only there.
 - Before T7e lands, its writer proves in tests that: the emulator keeps `exec_algorithm_id` and the command's
-  `position_id` on release and routes to the algorithm; `spawn_market` (with `reduce_only`) and `deny_order` are valid
+  `position_id` on release and routes to the algorithm; a primary reduced by `spawn_market` and then submitted (tied to
+  a member, and tied to none) reaches the venue with its reduced quantity and as a market order, on the sandbox and
+  through the cTrader adapter (§ cTrader adapter); `spawn_market` (with `reduce_only`) and `deny_order` are valid
   on a primary in `Released` state, and the node reports the resulting `updated` and `denied` events without a fatal
   error and without attributing them to a client modify; the sandbox adds a same-side fill to the order's position id
   and reduces the position with an opposite reduce-only fill tied to it, on a hedging account; a reducing fill leaves
@@ -103,8 +109,9 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
 - Bound: a cycle holds at most 200 members. An entry that would open a 201st is refused with `invalid_state`; a
   switch to `netting` with more than 200 open members in one instrument is refused with `unsupported_setting`.
 - The engine retains the latest `virtual_position` of every cycle like `position_event` lines and replays them to a
-  Gateway after `account_settings` and `position_event` and before `order_snapshot` (`docs/protocol-v1.md` § `hello`
-  replay order).
+  Gateway after every `position_event` and before every `account_settings` (`docs/protocol-v1.md` § `account_settings`,
+  replay order: `account_update`, `account_balance`, `position_event`, `virtual_position`, `account_settings`,
+  `order_snapshot`).
 
 ## Intents
 
@@ -115,9 +122,14 @@ position, or a `keep_side`, on a `netting` account.
   `unknown`, and a reversal's entry leg was sent or stopped. While one is in progress, a new market `submit_order`, a
   virtual `close_position` or a `keep_side` on that instrument is refused with `invalid_state` ("an intent on
   <symbol> is in progress"), and a held order that triggers waits in a queue (in trigger order) until the instrument is
-  free, then is planned against the virtual position of that moment. A queued order whose wait passes the CLX
-  deadline because the intent ahead is `unknown` is denied (`deny_order`, reason `intent_unknown:` and the command id
-  ahead). CLX on the account denies every queued order.
+  free, then is planned against the virtual position of that moment. CLX on the account denies every queued order.
+- Unresolved unknown. An instrument has an unresolved unknown while a leg of one of its intents is `unknown` (its
+  outcome has not arrived). When an intent ends with an `unknown` leg, every order queued behind it is denied
+  (`deny_order`, reason `intent_unknown:` and that command id). While the unknown is unresolved, a held order that
+  triggers is denied the same way and a market `submit_order` is refused with `invalid_state` ("unknown outcome on
+  <symbol>: close the virtual position, keep a side or wait for the outcome"); the explicit user actions stay
+  allowed: a virtual `close_position`, a `keep_side` and CLX. The unknown is resolved when the leg's outcome arrives
+  or when the cycle closes.
 - A `close_position` naming a member of a virtual position (a real id) is refused with `invalid_state` ("position
   <id> belongs to <virtual_id>; close or reduce the virtual position"). `cancel_order` and `modify_order` of an order
   already released into an intent are refused with `invalid_state`.
@@ -176,6 +188,11 @@ the primary:
 
 ## cTrader adapter
 
+Quantity and type: `submit_one` takes an order's quantity and order type from the cached order
+(`cache.order(&client_order_id)`), not from `OrderInitialized`, for every order, tied to a position or not: a primary
+reduced by `spawn_market` keeps its first quantity in `OrderInitialized`, and an order the emulator released as a
+market order may keep its first type there. An order missing from the cache is denied, never sent.
+
 `submit_one` with a `position_id`, market orders only (any other order type is denied with a reason, as today). It
 borrows the execution client's cache and denies, never sends, when the borrow fails, the account's OMS is not
 hedging, or the position is not found, is closed, or belongs to another account or instrument. Then:
@@ -216,7 +233,8 @@ Gateway → engine:
 ```
 
 - `close_position` accepts a `virtual_id` as `position_id`. New error codes: `mixed_position`, `unsupported_order`.
-- `command_received` for a close or keep has an empty `client_order_id` (no primary).
+- `command_received` for an intent with no primary (a market `submit_order` on a `netting` account, a virtual
+  `close_position`, a `keep_side`) has an empty `client_order_id`.
 
 ## Gateway
 
@@ -233,16 +251,21 @@ Gateway → engine:
   `not_found` on a `raw` account or an unknown virtual id. `keep` on a real position is `400` `invalid`. `close` of a
   member is refused by the engine (`invalid_state`).
 - An intent's record at `<account>/orders/<command_id>` gains, once its plan arrives, `"netting":{"plan":<netting_plan
-  without v, type, last>,"legs":[{"client_order_id","kind","side","position_id","quantity","status","filled_qty",
+  without v, type, last>,"legs":[{"client_order_id","kind","side","position_id","quantity","status","filled_quantity",
   "avg_px","reason"}],"status":<s>}` (omitted before and on `raw`). Leg events update their leg; `netting_status`
   updates legs and the plan. `<s>` is `working` until every leg is terminal, `unknown` or `not_sent`; then `unknown` if
   any leg is `unknown` (it wins), else `incomplete` if a close or entry leg ended other than `filled` or the plan was
   stopped, else `filled`. A `cut` leg never counts.
 - From the plan on, the record's top-level `state` is `<s>` (new `state` values, only on records with `netting`); its
-  `side` is the plan's (`null` for a two-sided close), `quantity` the plan's, `filled_qty` the sum of filled close and
-  entry legs. Before the plan a held order's record follows its own events as today. A close or keep record goes
-  `forwarded` → `received` on its `command_received` → `<s>`.
-- A lost engine link marks every non-terminal leg `unknown` and the record `unknown`, whatever the top-level state.
+  `side` is the plan's (`null` for a two-sided close), `quantity` the plan's, `filled_quantity` the sum of filled close
+  and entry legs. Before the plan a held order's record follows its own events as today. A record of an intent with no
+  primary (market `submit_order` on `netting`, virtual `close`, `keep`) goes `forwarded` → `received` on its
+  `command_received` (empty `client_order_id`, which the Gateway's CLX book must not claim: it claims only its own
+  command ids) → `<s>`.
+- A lost engine link marks every non-terminal leg `unknown`, and the record `unknown` when it had such a leg or was not
+  yet terminal; a finished record whose legs are all terminal or `not_sent` is unchanged.
+- `virtual_position` lines of a `raw` account are stored without notifying `<account>/positions` watchers; the
+  `account_settings` line that switches the account to `netting` then sends one snapshot.
 - Refusals arrive as an `error` and leave the record `refused` with that code, as today.
 
 ## CLI
