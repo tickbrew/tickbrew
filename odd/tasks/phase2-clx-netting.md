@@ -685,3 +685,14 @@ strategy applies when the maintainer asks to publish.
   `client_order_id` `command_received` for every no-primary intent and the Gateway CLX book claiming only its own ids;
   `filled_quantity`; the bound checked in phase (1). No further contract recheck (correction bounds); the T7c-T7f Neon
   reviews and the feature verifier check the implementation against it.
+- **L38 (2026-12-21, orchestrator).** T7b on Codex `gpt-6.1-sol`. First run (from `50ba966`): stopped before writing,
+  the cTrader session fixtures create their scratch under `/var/tmp`, read-only in the sandbox. `tools/codex/write.sh`
+  gained `TICKBREW_CODEX_WRITABLE` (extra writable roots; `145f4e9`); the prompt gained L37's cached quantity and type
+  rule. Second run with `/var/tmp` writable: tests written (16 new, fixtures now cache their orders), then stopped
+  again: the credentials loader (`crates/tickbrew-ctrader/src/credentials.rs` 100-125) fails closed when probing
+  `<dir>/.git` fails other than "not found", and the sandbox masks `.git` under its writable roots, so no credential
+  test can run inside it (the loader is a security guard and stays unchanged). Orchestrator RED outside the sandbox:
+  `execution_client` 42 passed, 17 failed (the 16 new tests and
+  `orders_ctrader_cannot_represent_are_rejected_locally_without_a_request`, which now expects the new denial). Third
+  run: implementation only (`--no-run`, clippy, fmt in the sandbox; the orchestrator runs the tests). CLAUDE.md rule 6
+  records the limit.
