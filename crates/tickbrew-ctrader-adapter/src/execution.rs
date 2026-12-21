@@ -1505,13 +1505,13 @@ impl CtraderExecutionClient {
             return events.denied(&id, "no async runtime to send the request on");
         }
         let mut init = init.clone();
-        let tied_position = {
-            let cache = match self.cache.try_borrow() {
-                Ok(cache) => cache,
-                Err(e) => return events.denied(&id, &format!("the cache is busy: {e}")),
-            };
+        let tied_position = (|| -> Result<Option<(i64, bool)>, String> {
+            let cache = self
+                .cache
+                .try_borrow()
+                .map_err(|e| format!("the cache is busy: {e}"))?;
             let Some(order) = cache.order(&init.client_order_id) else {
-                return events.denied(&id, "the order is not in the cache");
+                return Err("the order is not in the cache".into());
             };
             // Splitting a primary can reduce its quantity, and emulator release can change its type,
             // while OrderInitialized still carries the original values.
@@ -1519,47 +1519,46 @@ impl CtraderExecutionClient {
             init.order_type = order.order_type();
             if let Some(position_id) = position_id {
                 if init.order_type != OrderType::Market {
-                    return events.denied(
-                        &id,
-                        "an order tied to a given position must be a market order",
-                    );
+                    return Err("an order tied to a given position must be a market order".into());
                 }
                 if self.config.oms_type != OmsType::Hedging {
-                    return events.denied(&id, "orders tied to a position require a hedging OMS");
+                    return Err("orders tied to a position require a hedging OMS".into());
                 }
-                let venue_position_id = match Mapper::ctrader_position_id(position_id) {
-                    Ok(value) => value,
-                    Err(reason) => return events.denied(&id, &reason),
-                };
+                let venue_position_id = Mapper::ctrader_position_id(position_id)?;
                 let Some(position) = cache.position(&position_id) else {
-                    return events.denied(&id, "the position was not found in the cache");
+                    return Err("the position was not found in the cache".into());
                 };
                 if position.is_closed() {
-                    return events.denied(&id, "the position is closed");
+                    return Err("the position is closed".into());
                 }
                 if position.account_id != self.config.account_id {
-                    return events.denied(&id, "the position belongs to another account");
+                    return Err("the position belongs to another account".into());
                 }
                 if position.instrument_id != init.instrument_id {
-                    return events.denied(&id, "the position belongs to another instrument");
+                    return Err("the position belongs to another instrument".into());
                 }
                 let opposite = match (position.side, init.order_side) {
                     (PositionSide::Long, OrderSide::Sell)
                     | (PositionSide::Short, OrderSide::Buy) => true,
                     (PositionSide::Long, OrderSide::Buy)
                     | (PositionSide::Short, OrderSide::Sell) => false,
-                    _ => return events.denied(&id, "the position has no open side"),
+                    _ => return Err("the position has no open side".into()),
                 };
                 if opposite && init.quantity > position.quantity {
-                    return events.denied(&id, "the order exceeds the position's open quantity");
+                    return Err("the order exceeds the position's open quantity".into());
                 }
                 if !opposite && init.reduce_only {
-                    return events.denied(&id, "a reduce-only order cannot add to the same side");
+                    return Err("a reduce-only order cannot add to the same side".into());
                 }
-                Some((venue_position_id, opposite))
+                Ok(Some((venue_position_id, opposite)))
             } else {
-                None
+                Ok(None)
             }
+        })();
+        // Validation must release the cache before a denial reaches the execution engine.
+        let tied_position = match tied_position {
+            Ok(position) => position,
+            Err(reason) => return events.denied(&id, &reason),
         };
         if let (Some(position_id), Some((_, true))) = (position_id, tied_position) {
             return self.close_one(events, mapper, strategy_id, &init, id, position_id);

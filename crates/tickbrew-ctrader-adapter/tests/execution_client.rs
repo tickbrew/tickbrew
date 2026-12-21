@@ -885,9 +885,7 @@ async fn an_execution_event_that_maps_to_nothing_is_dropped_and_counted_never_gu
 }
 
 fn market_order() -> OrderAny {
-    let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    let mut factory = OrderFactory::new(trader_id(), strategy_id(), None, None, clock, false, true);
-    factory.market(
+    new_factory().market(
         eurusd(),
         OrderSide::Buy,
         Quantity::from("1000"),
@@ -1461,15 +1459,16 @@ async fn orders_ctrader_cannot_represent_are_rejected_locally_without_a_request(
     };
     assert!(r.reason.to_string().contains("not found"), "{}", r.reason);
     // A real contingency is refused too.
-    let mut oco = market_order().init_event().clone();
-    oco.contingency_type = Some(nautilus_model::enums::ContingencyType::Oco);
-    let mut cmd = submit_cmd(&market_order());
-    cmd.order_init = oco;
+    let order = market_order();
+    fx.cache_order(order.clone());
+    let mut cmd = submit_cmd(&order);
+    cmd.order_init.contingency_type = Some(nautilus_model::enums::ContingencyType::Oco);
     fx.submit(cmd).unwrap();
-    assert!(matches!(
-        order_event(&mut fx).await,
-        OrderEventAny::Denied(_)
-    ));
+    let OrderEventAny::Denied(r) = order_event(&mut fx).await else {
+        panic!("expected OrderDenied")
+    };
+    assert_eq!(r.client_order_id, order.client_order_id());
+    assert!(r.reason.to_string().contains("contingent"), "{}", r.reason);
     no_event(&mut fx).await;
     assert!(new_orders(&fx).is_empty());
     assert_no_trading_on_the_wire(&fx.server);
@@ -2876,8 +2875,19 @@ async fn assert_tied_denied(fx: &mut Fx, cmd: SubmitOrder, reason: &str) {
     assert_no_trading_on_the_wire(&fx.server);
 }
 
-async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, close: bool) {
+async fn assert_tied_sent(
+    position_side: OrderSide,
+    side: OrderSide,
+    reduce_only: bool,
+    quantity: &str,
+    close: bool,
+) {
     let mut fx = connected().await;
+    let position = cached_position(&fx, "702", position_side).await;
+    fx.cache_rc
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
     fx.server.set_silent(vec![
         P::ProtoOaClosePositionReq as u32,
         P::ProtoOaNewOrderReq as u32,
@@ -2885,7 +2895,7 @@ async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, cl
     let mut init = reducing_market(side, reduce_only).init_event().clone();
     init.quantity = Quantity::from(quantity);
     let order = OrderAny::try_from(init).unwrap();
-    fx.submit(close_cmd(&order, "701")).unwrap();
+    fx.submit(close_cmd(&order, "702")).unwrap();
     let OrderEventAny::Submitted(event) = order_event(&mut fx).await else {
         panic!("expected submitted")
     };
@@ -2896,7 +2906,7 @@ async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, cl
             close_requests(&fx),
             vec![ProtoOaClosePositionReq {
                 ctid_trader_account_id: 1,
-                position_id: 701,
+                position_id: 702,
                 volume: (order.quantity().as_decimal() * Decimal::from(100))
                     .to_string()
                     .parse()
@@ -2912,9 +2922,15 @@ async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, cl
     } else {
         let requests = new_orders(&fx);
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].position_id, Some(701));
+        assert_eq!(requests[0].position_id, Some(702));
         assert_eq!(requests[0].order_type, ProtoOaOrderType::Market as i32);
-        assert_eq!(requests[0].trade_side, ProtoOaTradeSide::Buy as i32);
+        assert_eq!(
+            requests[0].trade_side,
+            match side {
+                OrderSide::Buy => ProtoOaTradeSide::Buy as i32,
+                OrderSide::Sell => ProtoOaTradeSide::Sell as i32,
+            }
+        );
         assert_eq!(requests[0].volume, 25_000);
         assert_eq!(
             requests[0].client_order_id,
@@ -2926,17 +2942,17 @@ async fn assert_tied_sent(side: OrderSide, reduce_only: bool, quantity: &str, cl
 
 #[tokio::test]
 async fn tied_opposite_non_reduce_only_partially_closes() {
-    assert_tied_sent(OrderSide::Sell, false, "250", true).await;
+    assert_tied_sent(OrderSide::Buy, OrderSide::Sell, false, "250", true).await;
 }
 
 #[tokio::test]
 async fn tied_opposite_reduce_only_partially_closes() {
-    assert_tied_sent(OrderSide::Sell, true, "250", true).await;
+    assert_tied_sent(OrderSide::Buy, OrderSide::Sell, true, "250", true).await;
 }
 
 #[tokio::test]
 async fn tied_same_side_adds_to_position() {
-    assert_tied_sent(OrderSide::Buy, false, "250", false).await;
+    assert_tied_sent(OrderSide::Buy, OrderSide::Buy, false, "250", false).await;
 }
 
 #[tokio::test]
@@ -2951,11 +2967,66 @@ async fn tied_same_side_reduce_only_is_denied() {
 }
 
 #[tokio::test]
-async fn tied_excess_close_is_denied() {
+async fn tied_short_opposite_non_reduce_only_partially_closes() {
+    assert_tied_sent(OrderSide::Sell, OrderSide::Buy, false, "250", true).await;
+}
+
+#[tokio::test]
+async fn tied_short_opposite_reduce_only_partially_closes() {
+    assert_tied_sent(OrderSide::Sell, OrderSide::Buy, true, "250", true).await;
+}
+
+#[tokio::test]
+async fn tied_short_same_side_adds_to_position() {
+    assert_tied_sent(OrderSide::Sell, OrderSide::Sell, false, "250", false).await;
+}
+
+#[tokio::test]
+async fn tied_short_same_side_reduce_only_is_denied() {
     let mut fx = connected().await;
-    let mut cmd = close_cmd(&reducing_market(OrderSide::Sell, false), "701");
+    let position = cached_position(&fx, "702", OrderSide::Sell).await;
+    fx.cache_rc
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
+    assert_tied_denied(
+        &mut fx,
+        close_cmd(&reducing_market(OrderSide::Sell, true), "702"),
+        "same side",
+    )
+    .await;
+}
+
+async fn excess_close_is_denied(position_side: OrderSide, side: OrderSide, reduce_only: bool) {
+    let mut fx = connected().await;
+    let position = cached_position(&fx, "702", position_side).await;
+    fx.cache_rc
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Hedging)
+        .unwrap();
+    let mut cmd = close_cmd(&reducing_market(side, reduce_only), "702");
     cmd.order_init.quantity = Quantity::from("1001");
     assert_tied_denied(&mut fx, cmd, "open quantity").await;
+}
+
+#[tokio::test]
+async fn tied_excess_close_is_denied() {
+    excess_close_is_denied(OrderSide::Buy, OrderSide::Sell, false).await;
+}
+
+#[tokio::test]
+async fn tied_excess_reduce_only_close_is_denied() {
+    excess_close_is_denied(OrderSide::Buy, OrderSide::Sell, true).await;
+}
+
+#[tokio::test]
+async fn tied_short_excess_close_is_denied() {
+    excess_close_is_denied(OrderSide::Sell, OrderSide::Buy, false).await;
+}
+
+#[tokio::test]
+async fn tied_short_excess_reduce_only_close_is_denied() {
+    excess_close_is_denied(OrderSide::Sell, OrderSide::Buy, true).await;
 }
 
 #[tokio::test]
@@ -3124,39 +3195,64 @@ async fn cached_quantity_is_used_for_add() {
     cached_reduced_quantity(Some(OrderSide::Buy)).await;
 }
 
-async fn cached_market_type(tied: bool) {
+async fn cached_market_type(tied: Option<OrderSide>) {
     let mut fx = connected().await;
-    let mut init = limit_nt(OrderSide::Buy, "1.10000", None)
+    let mut init = limit_nt(tied.unwrap_or(OrderSide::Buy), "1.10000", None)
         .init_event()
         .clone();
-    let cmd = if tied {
+    let cmd = if tied.is_some() {
         close_cmd(&OrderAny::try_from(init.clone()).unwrap(), "701")
     } else {
         submit_cmd(&OrderAny::try_from(init.clone()).unwrap())
     };
     init.order_type = OrderType::Market;
     fx.cache_order(OrderAny::try_from(init).unwrap());
-    fx.server.set_silent(vec![P::ProtoOaNewOrderReq as u32]);
+    fx.server.set_silent(vec![
+        P::ProtoOaNewOrderReq as u32,
+        P::ProtoOaClosePositionReq as u32,
+    ]);
     fx.client.submit_order(cmd.clone()).unwrap();
     let OrderEventAny::Submitted(event) = order_event(&mut fx).await else {
         panic!("expected submitted")
     };
     assert_eq!(event.client_order_id, cmd.client_order_id);
     no_event(&mut fx).await;
+    if tied == Some(OrderSide::Sell) {
+        assert_eq!(
+            close_requests(&fx),
+            vec![ProtoOaClosePositionReq {
+                ctid_trader_account_id: 1,
+                position_id: 701,
+                volume: 100_000,
+                ..Default::default()
+            }]
+        );
+        assert_eq!(
+            close_msg_ids(&fx),
+            vec![Some(cmd.client_order_id.to_string())]
+        );
+        assert!(new_orders(&fx).is_empty());
+        return;
+    }
     let requests = new_orders(&fx);
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].order_type, ProtoOaOrderType::Market as i32);
     assert_eq!(requests[0].limit_price, None);
-    assert_eq!(requests[0].position_id, tied.then_some(701));
+    assert_eq!(requests[0].position_id, tied.map(|_| 701));
     assert!(close_requests(&fx).is_empty());
 }
 #[tokio::test]
 async fn cached_market_type_overrides_limit_init() {
-    cached_market_type(false).await;
+    cached_market_type(None).await;
 }
 #[tokio::test]
 async fn cached_market_type_overrides_tied_limit_init() {
-    cached_market_type(true).await;
+    cached_market_type(Some(OrderSide::Buy)).await;
+}
+
+#[tokio::test]
+async fn cached_market_type_overrides_opposite_tied_limit_init() {
+    cached_market_type(Some(OrderSide::Sell)).await;
 }
 
 #[tokio::test]
@@ -3171,4 +3267,11 @@ async fn uncached_order_is_denied() {
     assert!(event.reason.to_string().contains("cache"));
     no_event(&mut fx).await;
     assert_no_trading_on_the_wire(&fx.server);
+}
+
+#[test]
+fn market_order_helpers_generate_distinct_client_order_ids() {
+    let first = market_order();
+    let second = market_order();
+    assert_ne!(first.client_order_id(), second.client_order_id());
 }
