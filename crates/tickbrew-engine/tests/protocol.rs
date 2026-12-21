@@ -5725,7 +5725,7 @@ fn settings_command_log_and_fault_switch() {
         ],
     );
     let mut client = engine.client();
-    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings_confirm":"off"}}).to_string());
     assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(70));
     let lines = std::fs::read_to_string(log).unwrap();
     let lines: Vec<_> = lines.lines().collect();
@@ -5767,7 +5767,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
             matches!(m, EngineMessage::AccountSettings {command_id:None,persisted:false,settings,..} if *settings == tickbrew_proto::AccountSettings::default())
         );
     }
-    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings_confirm":"off"}}).to_string());
     client.send(&GatewayMessage::Ping { nonce: 82 });
     let answers = client.read_until(Duration::from_secs(10), |m| {
         m.contains(&EngineMessage::Pong { nonce: 82 })
@@ -5787,7 +5787,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
         .collect();
     assert_eq!(replies.len(), 1);
     assert!(
-        matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,..} if id == ID1 && settings.warnings == tickbrew_proto::settings::Warnings::Off)
+        matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,..} if id == ID1 && settings.warnings_confirm == tickbrew_proto::settings::Warnings::Off)
     );
     drop(client);
     std::thread::sleep(Duration::from_millis(250));
@@ -5797,7 +5797,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
         m.contains(&EngineMessage::Pong { nonce: 83 })
     });
     assert!(matches!(replay.first(), Some(EngineMessage::Hello { .. })));
-    assert!(replay.iter().any(|m| matches!(m, EngineMessage::AccountSettings {account,command_id:None,settings,..} if account == "SIM-001" && settings.warnings == tickbrew_proto::settings::Warnings::Off)));
+    assert!(replay.iter().any(|m| matches!(m, EngineMessage::AccountSettings {account,command_id:None,settings,..} if account == "SIM-001" && settings.warnings_confirm == tickbrew_proto::settings::Warnings::Off)));
     let lines = std::fs::read_to_string(log).unwrap();
     assert_eq!(lines.lines().count(), 1);
 }
@@ -5810,7 +5810,7 @@ fn settings_near_limit_errors_answer_once_and_fit() {
     for (account, key, value, code) in [
         (
             "SIM-001".to_owned(),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "\"".repeat(32600),
             ErrorCode::InvalidValue,
         ),
@@ -5822,13 +5822,13 @@ fn settings_near_limit_errors_answer_once_and_fit() {
         ),
         (
             "\"".repeat(32600),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "off".to_owned(),
             ErrorCode::UnknownAccount,
         ),
         (
             "SIM-001".to_owned(),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "🦀".repeat(16300),
             ErrorCode::InvalidValue,
         ),

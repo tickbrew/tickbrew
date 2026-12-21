@@ -72,7 +72,7 @@ pub fn help(command: &str) -> String {
              Cancel every working order, then close every position of the account, or every account you may trade.\n\
              Exactly one account path or --all is required. --yes skips both the settings read and confirmation.\n\
              For one account without --yes, read <account path>/settings first (at most 2 seconds):\n\
-             warnings off skips confirmation. If the read fails, ask as usual. --all asks unless --yes.\n\
+             warnings_confirm off skips confirmation; warnings_popup has no effect in the CLI. If the read fails, ask as usual. --all asks unless --yes.\n\
              Otherwise, unless --yes is passed, confirmation requires terminal\n\
              stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
              POST panic_close once with a new UUID v4; nothing is ever resent.\n\
@@ -496,7 +496,7 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
     runtime.block_on(async {
         if command == "clx"
             && !parsed.yes
-            && (parsed.all || !commands::warnings_off(&config, &path, timeout.min(Duration::from_secs(2))).await)
+            && (parsed.all || !commands::warnings_confirm_off(&config, &path, timeout.min(Duration::from_secs(2))).await)
         {
             let scope = if parsed.all {
                 "every account you may trade"

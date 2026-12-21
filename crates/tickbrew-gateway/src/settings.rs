@@ -208,12 +208,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_warnings_is_refused_as_unknown() {
+        let directory = directory();
+        let account = directory.by_wire("SIM-001").unwrap();
+        let link = EngineLink::detached();
+        let mut commands = link.attach_for_test();
+        let orders = OrderBook::new(Hub::default());
+        let body = json!({"command_id":ID,"settings":{"warnings":"off"}});
+        let mut request = Box::pin(link.settings().execute(
+            &link,
+            &orders,
+            &account,
+            &body,
+            Duration::from_secs(2),
+        ));
+        let line = tokio::select! {
+            biased;
+            _ = &mut request => panic!("request should await engine"),
+            line = commands.recv() => line.unwrap(),
+        };
+        let tickbrew_proto::GatewayMessage::SetAccountSettings { settings, .. } =
+            tickbrew_proto::decode_gateway(&line).unwrap()
+        else {
+            panic!("{line}")
+        };
+        let (code, message) = tickbrew_proto::AccountSettings::default()
+            .patched(&settings)
+            .unwrap_err();
+        assert_eq!(code, tickbrew_proto::ErrorCode::InvalidValue);
+        assert_eq!(message, "warnings: unknown setting");
+        assert!(link.settings().apply_value(
+            &json!({"v":1,"type":"error","command_id":ID,"code":"invalid_value","message":message}),
+            &directory
+        ));
+        let error = request.await.err().unwrap();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "invalid");
+        assert_eq!(error.message, "warnings: unknown setting");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn unqueued_set_releases_id_and_retry_is_forwarded() {
         let directory = directory();
         let account = directory.by_wire("SIM-001").unwrap();
         let link = EngineLink::detached();
         let orders = OrderBook::new(Hub::default());
-        let body = json!({"command_id":ID,"settings":{"warnings":"off"}});
+        let body = json!({"command_id":ID,"settings":{"warnings_confirm":"off"}});
         let error = link
             .settings()
             .execute(&link, &orders, &account, &body, Duration::ZERO)
@@ -233,7 +274,7 @@ mod tests {
         assert_eq!(reply.body["state"], "unknown");
         assert_eq!(
             serde_json::from_str::<Value>(&commands.try_recv().unwrap()).unwrap(),
-            json!({"v":1,"type":"set_account_settings","command_id":ID,"account":"SIM-001","settings":{"warnings":"off"}})
+            json!({"v":1,"type":"set_account_settings","command_id":ID,"account":"SIM-001","settings":{"warnings_confirm":"off"}})
         );
         assert!(commands.try_recv().is_err());
         assert_eq!(
@@ -254,7 +295,7 @@ mod tests {
         let link = EngineLink::detached();
         let mut commands = link.attach_for_test();
         let orders = OrderBook::new(Hub::default());
-        let body = json!({"command_id":ID,"settings":{"warnings":"off"}});
+        let body = json!({"command_id":ID,"settings":{"warnings_confirm":"off"}});
         let mut request = Box::pin(link.settings().execute(
             &link,
             &orders,

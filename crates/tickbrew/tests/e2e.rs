@@ -4964,14 +4964,14 @@ fn settings_invalid_requests_are_never_forwarded() {
     let dir = tempfile::tempdir().unwrap();
     let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
     for body in [
-        json!({"op":"set","settings":{"warnings":"off"}}),
-        json!({"op":"set","command_id":"bad","settings":{"warnings":"off"}}),
+        json!({"op":"set","settings":{"warnings_confirm":"off"}}),
+        json!({"op":"set","command_id":"bad","settings":{"warnings_confirm":"off"}}),
         json!({"op":"set","command_id":ID_A}),
         json!({"op":"set","command_id":ID_A,"settings":{}}),
         json!({"op":"set","command_id":ID_A,"settings":[]}),
-        json!({"op":"set","command_id":ID_A,"settings":{"warnings":false}}),
-        json!({"op":"other","command_id":ID_A,"settings":{"warnings":"off"}}),
-        json!({"op":"set","command_id":ID_A,"settings":{"warnings":"x".repeat(tickbrew_proto::MAX_LINE_BYTES)}}),
+        json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":false}}),
+        json!({"op":"other","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
+        json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"x".repeat(tickbrew_proto::MAX_LINE_BYTES)}}),
     ] {
         assert_eq!(server.post(SETTINGS, "dev-alice", &body).0, 400);
         assert!(stub.commands.try_recv().is_err());
@@ -4987,19 +4987,19 @@ fn settings_set_answers_and_reserves_ids_case_insensitively() {
             server.post(
                 SETTINGS,
                 "dev-alice",
-                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"on"}}),
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"on"}}),
             )
         });
         assert_eq!(
             stub.commands.recv_timeout(Duration::from_secs(2)).unwrap(),
-            json!({"v":1,"type":"set_account_settings","account":"SIM-001","command_id":ID_A,"settings":{"warnings":"on"}})
+            json!({"v":1,"type":"set_account_settings","account":"SIM-001","command_id":ID_A,"settings":{"warnings_confirm":"on"}})
         );
         settings_announcement(&mut stub, Some(ID_A));
         let (status, body) = request.join().unwrap();
         assert_eq!(status, 200);
         assert_eq!(body["command_id"], ID_A);
         assert_eq!(
-            body["settings"]["warnings"],
+            body["settings"]["warnings_confirm"],
             json!({"value":"on","default":true})
         );
     });
@@ -5009,7 +5009,7 @@ fn settings_set_answers_and_reserves_ids_case_insensitively() {
                 .post(
                     SETTINGS,
                     "dev-alice",
-                    &json!({"op":"set","command_id":id,"settings":{"warnings":"off"}})
+                    &json!({"op":"set","command_id":id,"settings":{"warnings_confirm":"off"}})
                 )
                 .0,
             409
@@ -5040,7 +5040,7 @@ fn settings_engine_errors_preserve_messages_and_status() {
                 server.post(
                     SETTINGS,
                     "dev-alice",
-                    &json!({"op":"set","command_id":id,"settings":{"warnings":"off"}}),
+                    &json!({"op":"set","command_id":id,"settings":{"warnings_confirm":"off"}}),
                 )
             });
             let command = stub.commands.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -5066,7 +5066,7 @@ fn settings_timeout_is_unknown_and_never_resent() {
     let (status, body) = server.post(
         SETTINGS,
         "dev-alice",
-        &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+        &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
     );
     assert_eq!(status, 202);
     assert!(start.elapsed() >= Duration::from_millis(5000));
@@ -5096,12 +5096,12 @@ fn settings_read_grantee_and_rename_keep_wire_values_including_future_keys() {
         200
     );
     let mut watch = server.ws(SETTINGS, "dev-bob");
-    let settings = json!({"warnings":"off","future_setting":"future_value"});
+    let settings = json!({"warnings_confirm":"off","future_setting":"future_value"});
     writeln!(stub.writer, "{}", json!({"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":settings})).unwrap();
     let message = watch.next_of_type("settings", Duration::from_secs(2));
     assert_eq!(
         message["settings"],
-        json!({"warnings":{"value":"off","default":false},"future_setting":{"value":"future_value","default":null}})
+        json!({"warnings_confirm":{"value":"off","default":false},"future_setting":{"value":"future_value","default":null}})
     );
     assert_eq!(server.get(SETTINGS, Some("dev-bob")).0, 200);
     let mut account = EngineConfig::dev().account_infos().remove(0);
@@ -5137,7 +5137,7 @@ fn settings_registry_rejects_order_ids_and_pending_sets_on_other_accounts() {
             .post(
                 SETTINGS,
                 "dev-alice",
-                &json!({"op":"set","command_id":ID_B,"settings":{"warnings":"off"}})
+                &json!({"op":"set","command_id":ID_B,"settings":{"warnings_confirm":"off"}})
             )
             .0,
         409
@@ -5147,14 +5147,14 @@ fn settings_registry_rejects_order_ids_and_pending_sets_on_other_accounts() {
             server.post(
                 SETTINGS,
                 "dev-alice",
-                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
             )
         });
         assert_eq!(
             stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
             ID_A
         );
-        assert_eq!(server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-002/settings", "dev-alice", &json!({"op":"set","command_id":ID_A.to_uppercase(),"settings":{"warnings":"off"}})).0, 409);
+        assert_eq!(server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-002/settings", "dev-alice", &json!({"op":"set","command_id":ID_A.to_uppercase(),"settings":{"warnings_confirm":"off"}})).0, 409);
         stub.send(&EngineMessage::Error {
             command_id: Some(ID_A.into()),
             code: tickbrew_proto::ErrorCode::InvalidValue,
@@ -5178,7 +5178,7 @@ fn settings_link_loss_is_unknown_then_new_sets_are_unavailable() {
             server.post(
                 SETTINGS,
                 "dev-alice",
-                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
             )
         });
         assert_eq!(
@@ -5196,7 +5196,7 @@ fn settings_link_loss_is_unknown_then_new_sets_are_unavailable() {
     let (status, body) = server.post(
         SETTINGS,
         "dev-alice",
-        &json!({"op":"set","command_id":ID_B,"settings":{"warnings":"off"}}),
+        &json!({"op":"set","command_id":ID_B,"settings":{"warnings_confirm":"off"}}),
     );
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], "engine_unavailable");
@@ -5214,12 +5214,12 @@ fn serve_settings_survive_restart_and_state_lock_names_the_file() {
     let (status, body) = first.post(
         SETTINGS,
         "dev-alice",
-        &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+        &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
     );
     assert_eq!(status, 200);
     assert_eq!(body["persisted"], true);
     assert_eq!(
-        body["settings"]["warnings"],
+        body["settings"]["warnings_confirm"],
         json!({"value":"off","default":false})
     );
     assert!(state.path().join("account-settings.json").exists());
@@ -5257,7 +5257,7 @@ fn settings_error_does_not_complete_another_pending_clx() {
             server.post(
                 SETTINGS,
                 "dev-alice",
-                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
             )
         });
         assert_eq!(

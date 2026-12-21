@@ -377,7 +377,7 @@ command's `command_id`: it is the answer to the command.
 ```json
 {"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
  "settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off",
- "warnings":"on","virtual_stops":"emulated","external_positions":"apart"}}
+ "warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}
 ```
 
 - `settings` always holds every key with its current value, defaults included, so a key added later reaches an older
@@ -605,7 +605,7 @@ Every command is answered with exactly one `command_received` or `error` (`set_a
 ### `set_account_settings`
 
 ```json
-{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings":"off"}}
+{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings_confirm":"off"}}
 ```
 
 Changes some of an account's settings (`docs/virtualization-settings.md`). The Gateway sends it only for the

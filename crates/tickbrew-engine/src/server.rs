@@ -2233,20 +2233,20 @@ mod settings_tests {
             let value = serde_json::to_value(m).unwrap();
             assert_eq!(value["persisted"], false);
             assert!(value["command_id"].is_null());
-            assert_eq!(value["settings"].as_object().unwrap().len(), 7);
-            assert_eq!(value["settings"]["warnings"], "on");
+            assert_eq!(value["settings"].as_object().unwrap().len(), 8);
+            assert_eq!(value["settings"]["warnings_confirm"], "on");
         }
-        let replies = set(&s, "SIM-001", &[("warnings", "off")]);
+        let replies = set(&s, "SIM-001", &[("warnings_confirm", "off")]);
         assert_eq!(replies.len(), 1);
         let value = serde_json::to_value(&replies[0]).unwrap();
         assert_eq!(value["type"], "account_settings");
         assert_eq!(value["command_id"], ID);
-        assert_eq!(value["settings"]["warnings"], "off");
-        assert_eq!(value["settings"].as_object().unwrap().len(), 7);
+        assert_eq!(value["settings"]["warnings_confirm"], "off");
+        assert_eq!(value["settings"].as_object().unwrap().len(), 8);
         let replay = retained(&s);
         let value = serde_json::to_value(&replay[0]).unwrap();
         assert!(value["command_id"].is_null());
-        assert_eq!(value["settings"]["warnings"], "off");
+        assert_eq!(value["settings"]["warnings_confirm"], "off");
     }
     #[test]
     fn invalid_settings_are_atomic_and_ordered() {
@@ -2260,15 +2260,15 @@ mod settings_tests {
             ),
             (
                 "SIM-001",
-                vec![("unknown", "off"), ("warnings", "off")],
+                vec![("unknown", "off"), ("warnings_confirm", "off")],
                 ErrorCode::InvalidValue,
                 "unknown",
             ),
             (
                 "SIM-001",
-                vec![("warnings", "bad")],
+                vec![("warnings_confirm", "bad")],
                 ErrorCode::InvalidValue,
-                "warnings",
+                "warnings_confirm",
             ),
             (
                 "SIM-001",
@@ -2284,15 +2284,15 @@ mod settings_tests {
             ),
             (
                 "SIM-001",
-                vec![("warnings", "bad"), ("external_positions", "bad")],
+                vec![("warnings_confirm", "bad"), ("external_positions", "bad")],
                 ErrorCode::InvalidValue,
                 "external_positions",
             ),
             (
                 "SIM-001",
-                vec![("position_mode", "netting"), ("warnings", "bad")],
+                vec![("position_mode", "netting"), ("warnings_confirm", "bad")],
                 ErrorCode::InvalidValue,
-                "warnings",
+                "warnings_confirm",
             ),
         ] {
             let before = retained(&s);
@@ -2341,7 +2341,7 @@ mod settings_save_tests {
         shared.install_settings(store);
         let before: Vec<_> = shared.retained.lock().unwrap().replay().cloned().collect();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let raw = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings":"off"}}"#;
+        let raw = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
         let replies = std::cell::RefCell::new(Vec::new());
         let handled = handle_command(&shared, raw, decode_gateway(raw).unwrap(), &|m| {
             replies.borrow_mut().push(m.clone())

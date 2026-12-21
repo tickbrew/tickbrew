@@ -2340,11 +2340,12 @@ mod account_settings_tests {
     use super::*;
     #[test]
     fn settings_messages_and_codes_round_trip() {
-        let line = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings":"off"}}"#;
+        let line = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
         let msg = decode_gateway(line).unwrap();
         assert_eq!(decode_gateway(&encode_gateway(&msg).unwrap()).unwrap(), msg);
-        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings":"on","virtual_stops":"emulated","external_positions":"apart"}}"#;
+        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}"#;
         let msg = decode_engine(line).unwrap();
+        assert_eq!(encode_engine(&msg).unwrap(), line);
         assert_eq!(decode_engine(&encode_engine(&msg).unwrap()).unwrap(), msg);
         for code in ["unsupported_setting", "settings_not_saved"] {
             let line = format!(r#"{{"v":1,"type":"error","code":"{code}","message":"reason"}}"#);
@@ -2354,13 +2355,13 @@ mod account_settings_tests {
     }
     #[test]
     fn settings_decode_rejects_bad_shapes_and_ids() {
-        for settings in [r#"{}"#, r#"{"warnings":false}"#, "[]", "null"] {
+        for settings in [r#"{}"#, r#"{"warnings_confirm":false}"#, "[]", "null"] {
             let line = format!(
                 r#"{{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{settings}}}"#
             );
             assert!(decode_gateway(&line).is_err());
         }
-        assert!(decode_gateway(r#"{"v":1,"type":"set_account_settings","command_id":"bad","account":"SIM-001","settings":{"warnings":"off"}}"#).is_err());
+        assert!(decode_gateway(r#"{"v":1,"type":"set_account_settings","command_id":"bad","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#).is_err());
     }
 }
 

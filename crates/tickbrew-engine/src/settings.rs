@@ -207,8 +207,34 @@ mod tests {
         SettingsStore::load(Some(path), ["SIM-001".to_owned()])
     }
     fn patch() -> BTreeMap<String, String> {
-        BTreeMap::from([("warnings".into(), "off".into())])
+        BTreeMap::from([("warnings_confirm".into(), "off".into())])
     }
+    #[test]
+    fn legacy_warnings_is_unknown_in_patch_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut store = load(&path).unwrap();
+        assert_eq!(
+            store.set(
+                "SIM-001",
+                &BTreeMap::from([("warnings".into(), "off".into())])
+            ),
+            Err((ErrorCode::InvalidValue, "warnings: unknown setting".into()))
+        );
+        assert_eq!(store.get("SIM-001"), Some(AccountSettings::default()));
+        assert!(!path.exists());
+        drop(store);
+        std::fs::write(
+            &path,
+            r#"{"v":1,"accounts":{"SIM-001":{"warnings":"off"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load(&path).unwrap_err(),
+            format!("{}: SIM-001: warnings: unknown setting", path.display())
+        );
+    }
+
     #[test]
     fn missing_restart_sparse_private_and_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -221,6 +247,12 @@ mod tests {
                 .contains(&path.display().to_string())
         );
         store.set("SIM-001", &patch()).unwrap();
+        store
+            .set(
+                "SIM-001",
+                &BTreeMap::from([("warnings_popup".into(), "off".into())]),
+            )
+            .unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -237,18 +269,27 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"v":1,"accounts":{"SIM-001":{"warnings":"off"}}})
+            serde_json::json!({"v":1,"accounts":{"SIM-001":{"warnings_popup":"off","warnings_confirm":"off"}}})
         );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.find("warnings_confirm").unwrap() < text.find("warnings_popup").unwrap());
         drop(store);
         let mut store = load(&path).unwrap();
         assert_eq!(
-            store.get("SIM-001").unwrap().warnings,
+            store.get("SIM-001").unwrap().warnings_popup,
+            tickbrew_proto::settings::Warnings::Off
+        );
+        assert_eq!(
+            store.get("SIM-001").unwrap().warnings_confirm,
             tickbrew_proto::settings::Warnings::Off
         );
         store
             .set(
                 "SIM-001",
-                &BTreeMap::from([("warnings".into(), "on".into())]),
+                &BTreeMap::from([
+                    ("warnings_popup".into(), "on".into()),
+                    ("warnings_confirm".into(), "on".into()),
+                ]),
             )
             .unwrap();
         assert_eq!(
@@ -265,7 +306,7 @@ mod tests {
             "{",
             r#"{"v":2,"accounts":{}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"bad":"on"}}}"#,
-            r#"{"v":1,"accounts":{"SIM-001":{"warnings":"bad"}}}"#,
+            r#"{"v":1,"accounts":{"SIM-001":{"warnings_confirm":"bad"}}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"virtual_stops":"venue"}}}"#,
             r#"{"v":1,"accounts":{},"extra":1}"#,
@@ -284,7 +325,7 @@ mod tests {
     fn preserves_unconfigured_and_unlinks_stale_tmp_without_following() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let foreign = serde_json::json!({"future":"value","warnings":"anything"});
+        let foreign = serde_json::json!({"future":"value","warnings_confirm":"anything"});
         std::fs::write(
             &path,
             serde_json::json!({"v":1,"accounts":{"other":foreign}}).to_string(),
@@ -319,7 +360,7 @@ mod save_failure_tests {
         let error = store
             .set(
                 "SIM-001",
-                &BTreeMap::from([("warnings".into(), "off".into())]),
+                &BTreeMap::from([("warnings_confirm".into(), "off".into())]),
             )
             .unwrap_err();
         assert_eq!(error.0, ErrorCode::SettingsNotSaved);
@@ -335,7 +376,7 @@ mod save_failure_tests {
         let mut store = SettingsStore::load(Some(&path), ["Z".to_owned(), "A".to_owned()]).unwrap();
         let flags = rustix::io::fcntl_getfd(store._lock.as_ref().unwrap()).unwrap();
         assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
-        let patch = BTreeMap::from([("warnings".into(), "off".into())]);
+        let patch = BTreeMap::from([("warnings_confirm".into(), "off".into())]);
         store.set("Z", &patch).unwrap();
         store.set("A", &patch).unwrap();
         let text = std::fs::read_to_string(path).unwrap();

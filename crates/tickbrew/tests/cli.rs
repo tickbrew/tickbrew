@@ -2983,7 +2983,7 @@ fn settings_stub_raw(
 #[test]
 fn settings_exec_generates_uuid_v4_and_preserves_supplied_id() {
     for id in [None, Some("7F1E0000-0000-4000-8000-000000000001")] {
-        let mut body = json!({"op":"set","settings":{"warnings":"off"}});
+        let mut body = json!({"op":"set","settings":{"warnings_confirm":"off"}});
         if let Some(id) = id {
             body["command_id"] = id.into();
         }
@@ -2996,7 +2996,7 @@ fn settings_exec_generates_uuid_v4_and_preserves_supplied_id() {
             |_, sent| {
                 (
                     "200 OK",
-                    json!({"command_id":sent["command_id"],"persisted":true,"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT}),
+                    json!({"command_id":sent["command_id"],"persisted":true,"settings":{"warnings_confirm":{"value":"off","default":false}},"path":CLX_ACCOUNT}),
                 )
             },
         );
@@ -3019,7 +3019,7 @@ fn settings_exec_generates_uuid_v4_and_preserves_supplied_id() {
         assert_eq!(*sent, body);
         assert_eq!(
             stdout_json(&out),
-            json!({"command_id":actual,"persisted":true,"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT})
+            json!({"command_id":actual,"persisted":true,"settings":{"warnings_confirm":{"value":"off","default":false}},"path":CLX_ACCOUNT})
         );
     }
 }
@@ -3051,12 +3051,12 @@ fn settings_exec_maps_replies_and_keeps_other_500_unknown() {
         ),
         (
             "200 OK",
-            json!({"command_id":id,"path":CLX_ACCOUNT,"persisted":true,"settings":{"warnings":{"value":"off","default":false}}}),
+            json!({"command_id":id,"path":CLX_ACCOUNT,"persisted":true,"settings":{"warnings_confirm":{"value":"off","default":false}}}),
             0,
         ),
     ] {
         let response_copy = response.clone();
-        let body = json!({"op":"set","command_id":id,"settings":{"warnings":"off"}});
+        let body = json!({"op":"set","command_id":id,"settings":{"warnings_confirm":"off"}});
         let (out, requests) = settings_stub(&["exec", &path, &body.to_string()], move |_, _| {
             (status, response_copy.clone())
         });
@@ -3094,11 +3094,11 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
     for (status, settings) in [
         (
             "200 OK",
-            json!({"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT,"persisted":true}),
+            json!({"settings":{"warnings_confirm":{"value":"off","default":false},"warnings_popup":{"value":"on","default":true}},"path":CLX_ACCOUNT,"persisted":true}),
         ),
         (
             "200 OK",
-            json!({"settings":{"warnings":{"value":"on","default":true}}}),
+            json!({"settings":{"warnings_confirm":{"value":"on","default":true},"warnings_popup":{"value":"off","default":false}}}),
         ),
         ("403 Forbidden", json!({"error":{"code":"forbidden"}})),
         ("404 Not Found", json!({"error":{"code":"not_found"}})),
@@ -3130,7 +3130,7 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
                 let proceeds = yes
                     || (!all
                         && status == "200 OK"
-                        && settings["settings"]["warnings"]["value"] == "off");
+                        && settings["settings"]["warnings_confirm"]["value"] == "off");
                 assert_eq!(
                     code(&out),
                     if proceeds { 0 } else { 7 },
@@ -3226,7 +3226,7 @@ fn settings_help_describes_ids_confirmation_and_exit_codes() {
             "clx",
             vec![
                 "/settings",
-                "warnings",
+                "warnings_confirm",
                 "off",
                 "read fails",
                 "--all asks unless --yes",
@@ -3292,7 +3292,7 @@ fn settings_stalled_read_bounds_confirmation_delay() {
 }
 
 #[test]
-fn settings_warnings_off_allows_clx_against_real_server() {
+fn settings_warnings_confirm_off_allows_clx_against_real_server() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::real(None);
     let out = run(&mut tickbrew(
@@ -3301,7 +3301,7 @@ fn settings_warnings_off_allows_clx_against_real_server() {
         &[
             "exec",
             &format!("{CLX_ACCOUNT}/settings"),
-            r#"{"op":"set","settings":{"warnings":"off"}}"#,
+            r#"{"op":"set","settings":{"warnings_confirm":"off"}}"#,
         ],
     ));
     assert_eq!(code(&out), 0, "{out:?}");
@@ -3310,7 +3310,7 @@ fn settings_warnings_off_allows_clx_against_real_server() {
     assert_eq!(reply["path"], "adapter:/sim/TickBrew/sim/SIM-001");
     assert_eq!(reply["persisted"], true);
     assert_eq!(
-        reply["settings"]["warnings"],
+        reply["settings"]["warnings_confirm"],
         json!({"value":"off","default":false})
     );
     let out = run(&mut tickbrew(
@@ -3341,7 +3341,7 @@ fn settings_unrecognized_accepted_exec_reply_is_unknown() {
     for (path, body) in [
         (
             format!("{CLX_ACCOUNT}/settings"),
-            json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+            json!({"op":"set","command_id":ID_A,"settings":{"warnings_confirm":"off"}}),
         ),
         (
             ORDERS.to_owned(),
