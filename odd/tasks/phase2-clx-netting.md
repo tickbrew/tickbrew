@@ -105,7 +105,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set`, `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25); T6a pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done (L23, Risk: item 2 → verifier); (e) done, reviews clean, verifier pending (L24; Risk: item 1 escalated → verifier) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
@@ -455,3 +455,25 @@ strategy applies when the maintainer asks to publish.
   restored order is asserted only in the ignored Valkey test, which the orchestrator ran: 1/0; follow-up minor: an
   always-run test), Gateway fixes NO BLOCKERS. Next: the feature's independent verifier for T8 (a) and (e) (Risk items 2 and 1) with
   executed evidence, then T6, T7, T9. Claude session quota at 34%: handoff (rule 9).
+- **L25 (2026-12-20, orchestrator).** New thread from handoff #85. Codex worktrees reset to `a79159d` after checking
+  their diffs were landed (only the L24-rejected `tests/protocol.rs` hunk differed; patches kept in
+  `/var/tmp/tickbrew-phase2/codex/`). Evidence for the feature verifier of T8 (a) and (e) generated at `a79159d`
+  (`/var/tmp/tickbrew-phase2/t8v/`): Gateway 84 + 2 passed, e2e `close_` 18/0, e2e `restored` 1/0, engine `restored`
+  9/0, Valkey restart 1/0. Follow-ups of L24 on Codex `gpt-6.1-sol` (tests only, Risk: none; inside `#[cfg(test)]` and
+  `tests/ctrader.rs`): the cTrader refusal test now waits for a terminal state (`filled`, `canceled`, `expired`,
+  `denied`, `rejected`, `refused`, `unknown`); new always-run
+  `restored_modify_and_cancel_events_keep_their_cause_command_ids` (through the Unix server and the node's event
+  conversion, no Valkey; RED shown as a negative control); two restored fixtures serialized (one `LiveNode` per
+  process). T6 design: the scout found that `tickbrew serve` writes `engine-config.json` again at every start in the
+  runtime directory, so "persisted with its account configuration" (T2 contract) would not survive a reboot. Decision
+  (technical, inside S7): the engine keeps the settings in its own file, `--settings-file` (`serve --state-dir`,
+  default `$XDG_STATE_HOME/tickbrew`), written atomically under an exclusive lock; an unreadable file stops the engine
+  (never a silent reset to defaults); without the flag settings are in memory and say `persisted: false`. Wire:
+  `account_settings` (retained, replayed after `hello`, the answer to a set) and `set_account_settings` (validated as a
+  whole; new codes `unsupported_setting`, `settings_not_saved`); Gateway `<account>/settings` read/watch with `read`,
+  `exec set` owner only before the body is parsed, 5000 ms answer deadline, `202 unknown` on a lost answer, never
+  resent. In this version `position_mode = netting` (until T7) and `virtual_stops = venue` are `unsupported_setting`.
+  The CLI's `clx` skips its confirmation only for one account whose `warnings` is `off` (a failed read asks);
+  `clx --all` asks unless `--yes`. Contracts: `docs/virtualization-settings.md` § Storage and § Values accepted in this
+  version, `docs/protocol-v1.md` § `account_settings`, § `set_account_settings`, § Engine command line,
+  `docs/gateway-api-v1.md` § `<account>/settings`, § Process and topology.

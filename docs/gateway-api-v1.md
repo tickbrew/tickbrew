@@ -15,6 +15,9 @@ what the engine reported.
   stdout/stderr into a log file, and connects to the socket. `--engine-arg <arg>` (repeatable) passes extra engine
   arguments (for example `--script`, `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine`
   connects to an engine started elsewhere.
+- `--state-dir <dir>` (default `$XDG_STATE_HOME/tickbrew`, else `$HOME/.local/state/tickbrew`, created with mode
+  `0700`): state that survives a reboot. A spawned engine gets `--settings-file <state-dir>/account-settings.json`
+  (`docs/virtualization-settings.md` § Storage). Not used with `--no-spawn-engine`.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
 - A `tickbrew serve` that spawns the engine holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` for its whole life. A second spawning `serve` on the same runtime directory exits
@@ -120,8 +123,9 @@ parameters follow the path.
 Also `GET /v1/whoami` → `{"user":"alice"}` (the same as reading `users:/me`).
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
-`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `engine_unavailable` (503: not
-forwarded, known not to have reached the engine).
+`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `settings_not_saved` (500:
+the engine could not save account settings; nothing changed), `engine_unavailable` (503: not forwarded, known not to
+have reached the engine).
 
 ## Namespace
 
@@ -370,6 +374,39 @@ data about the other command, and is not forwarded.
   and allows a manual retry; nothing is resent automatically. An engine `error`
   (`not_owned`, `unknown_position`, `invalid_state`) leaves the order `refused` with that code in its `reason`, as
   for a submit.
+
+### `<account>/settings`
+
+The account's position virtualization settings (`docs/virtualization-settings.md`), as the engine announces them
+(`docs/protocol-v1.md` § `account_settings`).
+
+- read → `200`:
+
+  ```json
+  {"account":"adapter:/sim/TickBrew/sim/SIM-001","persisted":true,"settings":{
+    "position_mode":{"value":"raw","default":true},"warnings":{"value":"off","default":false},...}}
+  ```
+
+  Every key the engine announced, with its value and whether it is the key's default (the defaults table of
+  `docs/virtualization-settings.md`; a key the Gateway does not know is listed with `"default":null`). `persisted`
+  is the engine's flag unchanged. Right: `read` on the account.
+- watch → first `{"type":"settings",...}` with the read body, then the full body again, with `"type":"settings"`,
+  after every change the engine announces. Right: `read`.
+- exec `{"op":"set","command_id":"<uuid>","settings":{"<key>":"<value>",...}}`: owner only. The owner check runs
+  before the body is parsed: anyone else, a grantee with `read` included, gets `403` `forbidden`. A malformed UUID,
+  a missing or empty `settings`, or a value that is not a string is `400` `invalid`, not forwarded; keys and values
+  are validated by the engine, so one invalid key refuses the whole set and nothing changes. Another `op` is `400`
+  `invalid`.
+  - The Gateway sends one `set_account_settings` and waits up to 5000 ms for its answer. `account_settings` with the
+    `command_id` → `200` with the read body plus `"command_id"`. Engine `invalid_value` or `unsupported_setting` →
+    `400` `invalid` with the engine's message unchanged; `settings_not_saved` → `500` `settings_not_saved`;
+    `unknown_account` → `404` `not_found`.
+  - No answer by the deadline, or the link lost after the line was queued → `202`
+    `{"command_id":"<uuid>","state":"unknown","reason":"no answer from the engine; nothing was resent"}`: read the
+    settings to see whether it applied. Not queued → `503` `engine_unavailable`.
+  - A `command_id` already in flight on this resource is `409` `conflict`, not forwarded. Set command ids are not
+    kept after the reply: a set is idempotent by value, and the Gateway never resends one.
+- `<account>/settings` has no children; deeper paths are `404` `not_found`.
 
 ### Panic close (CLX)
 

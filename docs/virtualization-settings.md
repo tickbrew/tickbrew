@@ -25,7 +25,38 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
 - `exec {"op":"set","settings":{...}}`: owner only (like `grant`), partial update, validated as a whole: if one key is
   invalid, nothing changes and the reply names the key and the reason. The reply is the full new settings.
 - A change applies to intents received after it; working orders and open positions are not touched by a change.
-- Persisted by the engine with its account configuration, so they survive a restart.
+- Persisted by the engine in its own settings file, so they survive a restart (§ Storage). The engine's account
+  configuration is not the place: `tickbrew serve` writes `engine-config.json` again at every start, in the runtime
+  directory, which does not survive a reboot.
+- Not the Gateway's per-user `settings` (`docs/gateway-api-v1.md` § Configuration, for example `stop_in_market`): those
+  are one user's preferences, read from the Gateway configuration; these are the account's, set by its owner and
+  enforced by the engine for everyone who trades it.
+
+## Storage
+
+- File: given to the engine with `--settings-file <path>` (`docs/protocol-v1.md` § Engine command line).
+  `tickbrew serve` passes `<state-dir>/account-settings.json`, where `--state-dir <dir>` defaults to
+  `$XDG_STATE_HOME/tickbrew`, else `$HOME/.local/state/tickbrew`; it creates the directory with mode `0700` when it is
+  missing.
+- Format (JSON, mode `0600`): `{"v":1,"accounts":{"<account wire id>":{"<key>":"<value>",...}}}`. Only keys set to a
+  value other than their default are written; a key that is absent has its default. An account in the file that is
+  not configured is kept in the file and ignored, with one log line at startup.
+- At startup the engine takes an exclusive lock on `<path>.lock` (a second engine on the same file refuses to start
+  and names the file) and reads the file. A missing file means every account has its defaults. A file that cannot be
+  parsed, has another `v`, or holds an unknown key or an invalid value stops the engine with a message naming the file
+  and the problem: settings are never silently reset to their defaults, since that would change how orders execute.
+- A `set` writes the whole file to `<path>.tmp` (mode `0600`), flushes it to disk, renames it over `<path>` and
+  flushes the directory, then applies the new settings in memory and answers. If any step fails, the settings in
+  memory are unchanged and the set is refused (`settings_not_saved`).
+- Without `--settings-file` (tests, a manually started engine) settings are kept in memory only and every
+  `account_settings` line says `"persisted": false`; they are lost at restart.
+
+## Values accepted in this version
+
+`set` refuses with `unsupported_setting` and a reason, never ignores: `position_mode = netting` until the netting
+execution (T7 of `odd/tasks/phase2-clx-netting.md`) exists for the account's connector, and `virtual_stops = venue`
+(S7). Every other value of the table below is accepted and stored; the netting keys take effect only with
+`position_mode = netting`.
 
 ## TickBrew settings (every connector)
 

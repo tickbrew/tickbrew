@@ -365,6 +365,23 @@ the wire; none is lost or sent twice between them. An engine with no such order 
   that is not a close, else `null`. `reduce_only` is `true` for a close and for a `together` conversion's market
   order.
 
+### `account_settings`
+
+The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
+connection, one line per configured account, after that account's `account_update` and before any `order_snapshot`,
+with `command_id` `null`. Then, after each successful `set_account_settings`, one line for its account with that
+command's `command_id`: it is the answer to the command.
+
+```json
+{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
+ "settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off",
+ "warnings":"on","virtual_stops":"emulated","external_positions":"apart"}}
+```
+
+- `settings` always holds every key with its current value, defaults included, so a key added later reaches an older
+  reader as an extra key.
+- `persisted` is `false` when the engine runs without `--settings-file`: the settings are lost at restart.
+
 ### `conversion`
 
 One per conversion step, after the event that caused it:
@@ -491,7 +508,9 @@ Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `u
 `unknown_position`, `not_owned` (`close_position`),
 `invalid_value` (also an empty, blank or repeated `panic_close` account list), `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
-market order), `busy` (second connection).
+market order), `busy` (second connection), `unsupported_setting` (`set_account_settings`: a valid value the
+account's connector or this version cannot honor; the message names the key and the reason), `settings_not_saved`
+(`set_account_settings`: the settings file could not be written; nothing changed).
 
 ### `pong`
 
@@ -578,8 +597,24 @@ closed twice, and a cancel in flight (a client's, or an earlier panic close's) i
 reported `not_closed` and nothing is sent. Nothing is ever resent: an action without a terminal answer by the
 deadline is `unknown` and stays so.
 
-Every command is answered with exactly one `command_received` or `error`. Then NautilusTrader's events follow as
-`order_event` and `position_event` lines.
+Every command is answered with exactly one `command_received` or `error` (`set_account_settings`: exactly one
+`account_settings` or `error`). Then NautilusTrader's events follow as `order_event` and `position_event` lines.
+
+### `set_account_settings`
+
+```json
+{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings":"off"}}
+```
+
+Changes some of an account's settings (`docs/virtualization-settings.md`). The Gateway sends it only for the
+account's owner. `settings` is a non-empty object of string values; keys absent from it keep their current value.
+The engine validates the whole command before changing anything: an unknown account is `unknown_account`; an empty
+`settings`, an unknown key or a value outside the key's values is `invalid_value`, with a message naming the key;
+a valid value the account's connector or this version cannot honor is `unsupported_setting`, with the reason. On
+success the engine saves the file (§ Storage of that document), applies the settings and answers with
+`account_settings` carrying the `command_id`; if saving fails the answer is `settings_not_saved` and nothing changed.
+A change applies to commands received after it; working orders and open positions are not touched. A set is
+idempotent by value: the engine does not track its command ids.
 
 ### `ping`
 
@@ -590,10 +625,12 @@ Every command is answered with exactly one `command_received` or `error`. Then N
 ```text
 tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]
                 [--script <symbol>=<file>]... [--command-log <file>] [--fault exit-after-receive]
-                [--exit-on-stdin-eof]
+                [--exit-on-stdin-eof] [--settings-file <file>]
 ```
 
 - `--config <file>`: accounts and instruments (see above).
+- `--settings-file <file>`: where the accounts' position virtualization settings are kept across restarts
+  (`docs/virtualization-settings.md` § Storage). Without it they are kept in memory only.
 - `--seed`: seed of the synthetic random walks (default 42). Instrument number `i` (from 0, in configuration order)
   uses seed `seed + i`. Same seed and configuration, same series.
 - `--interval-ms`: generator step (default 250).
