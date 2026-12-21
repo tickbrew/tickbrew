@@ -12,6 +12,7 @@
 #   TICKBREW_CODEX_EFFORT  reasoning effort (default high)
 #   CARGO_TARGET_DIR       target directory to build in; made writable inside the sandbox (default: the worktree's)
 #   TICKBREW_CODEX_NETWORK 1 (default) sandbox with network and socket binds; 0 without
+#   TICKBREW_CODEX_WRITABLE extra directories made writable inside the sandbox, colon separated
 #
 # PROMPT_FILE must contain an "## Allowed edit surfaces" section. The writer rules come from
 # .claude/agents/tickbrew-writer.md. The sandbox does not confine reads: the preamble forbids git history and secret
@@ -38,14 +39,28 @@ rules="$(awk 'f>=2{print} /^---$/{f++}' "$repo_root/.claude/agents/tickbrew-writ
 
 network="${TICKBREW_CODEX_NETWORK:-1}"
 writable=(-c "sandbox_workspace_write.network_access=$( [[ "$network" == 0 ]] && echo false || echo true )")
+roots=()
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   mkdir -p -- "$CARGO_TARGET_DIR"
-  writable+=(-c "sandbox_workspace_write.writable_roots=[\"$(realpath -- "$CARGO_TARGET_DIR")\"]")
+  roots+=("$(realpath -- "$CARGO_TARGET_DIR")")
+fi
+# Extra writable directories, colon separated (for example /var/tmp for the cTrader session fixtures, which create
+# their scratch there: crates/tickbrew-ctrader/src/testing.rs `scratch`).
+if [[ -n "${TICKBREW_CODEX_WRITABLE:-}" ]]; then
+  IFS=: read -r -a extra <<<"$TICKBREW_CODEX_WRITABLE"
+  for d in "${extra[@]}"; do
+    [[ -d "$d" ]] || { echo "error: TICKBREW_CODEX_WRITABLE entry $d is not a directory" >&2; exit 2; }
+    roots+=("$(realpath -- "$d")")
+  done
+fi
+if (( ${#roots[@]} )); then
+  list="$(printf '"%s",' "${roots[@]}")"
+  writable+=(-c "sandbox_workspace_write.writable_roots=[${list%,}]")
 fi
 
 preamble="$rules
 
-Running under codex exec in a sandbox: writes are confined to this worktree${CARGO_TARGET_DIR:+ and CARGO_TARGET_DIR}.
+Running under codex exec in a sandbox: writes are confined to this worktree${CARGO_TARGET_DIR:+ and CARGO_TARGET_DIR}${TICKBREW_CODEX_WRITABLE:+ and $TICKBREW_CODEX_WRITABLE (test scratch only)}.
 Local sockets are allowed so tests can bind 127.0.0.1 and Unix sockets. Network use is limited to the local machine:
 never connect to any outside host (no curl, wget, pip, npm install, cargo fetch or update, no git fetch or push).
 Build offline: every cargo command takes --offline (all crates are already in the local registry).
