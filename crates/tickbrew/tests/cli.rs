@@ -2894,3 +2894,332 @@ fn clx_engine_link_loss_keeps_exit_5_with_closed_stdout() {
     assert_eq!(commands.len(), 1, "{commands:?}");
     assert_eq!(commands[0]["type"], "panic_close");
 }
+
+/// A local Gateway stub that records every request, including unexpected retries.
+fn settings_stub(
+    args: &[&str],
+    reply: impl Fn(&str, &Value) -> (&'static str, Value) + Send + 'static,
+) -> (Output, Vec<(String, Value)>) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let stopped = done.clone();
+    let worker = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        loop {
+            let (mut stream, _) = match listener.accept() {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopped.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(e) => panic!("accept: {e}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let mut length = 0;
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse::<usize>().unwrap();
+                }
+                headers += &line;
+            }
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer dev-alice")
+            );
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes).unwrap();
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            };
+            let (status, response) = reply(first.trim(), &body);
+            requests.push((first.trim().to_owned(), body));
+            let response = response.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    let out = run(&mut tickbrew(Some(addr), Some(ALICE), args));
+    done.store(true, Ordering::SeqCst);
+    (out, worker.join().unwrap())
+}
+
+#[test]
+fn settings_exec_generates_uuid_v4_and_preserves_supplied_id() {
+    for id in [None, Some("7F1E0000-0000-4000-8000-000000000001")] {
+        let mut body = json!({"op":"set","settings":{"warnings":"off"}});
+        if let Some(id) = id {
+            body["command_id"] = id.into();
+        }
+        let (out, requests) = settings_stub(
+            &[
+                "exec",
+                &format!("{CLX_ACCOUNT}/settings"),
+                &body.to_string(),
+            ],
+            |_, sent| {
+                (
+                    "200 OK",
+                    json!({"command_id":sent["command_id"],"persisted":true,"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT}),
+                )
+            },
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].0,
+            "POST /v1/ns/adapter/sim/TickBrew/sim/SIM-001/settings HTTP/1.1"
+        );
+        let sent = &requests[0].1;
+        let actual = sent["command_id"].as_str().expect("generated command_id");
+        let uuid = uuid::Uuid::parse_str(actual).unwrap();
+        assert_eq!(uuid.get_version_num(), 4);
+        assert_eq!(uuid.get_variant(), uuid::Variant::RFC4122);
+        if let Some(id) = id {
+            assert_eq!(actual, id);
+        }
+        body["command_id"] = actual.into();
+        assert_eq!(*sent, body);
+        assert_eq!(
+            stdout_json(&out),
+            json!({"command_id":actual,"persisted":true,"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT})
+        );
+    }
+}
+
+#[test]
+fn settings_exec_maps_replies_and_keeps_other_500_unknown() {
+    let id = "7f1e0000-0000-4000-8000-000000000001";
+    let path = format!("{CLX_ACCOUNT}/settings");
+    for (status, response, expected) in [
+        (
+            "202 Accepted",
+            json!({"command_id":id,"state":"unknown","path":CLX_ACCOUNT,"reason":"no answer from the engine; nothing was resent"}),
+            5,
+        ),
+        (
+            "500 Internal Server Error",
+            json!({"error":{"code":"settings_not_saved","message":"cannot save settings"}}),
+            3,
+        ),
+        (
+            "500 Internal Server Error",
+            json!({"error":{"code":"other","message":"unexpected failure"}}),
+            5,
+        ),
+        (
+            "400 Bad Request",
+            json!({"error":{"code":"invalid","message":"unknown setting"}}),
+            3,
+        ),
+        (
+            "200 OK",
+            json!({"command_id":id,"path":CLX_ACCOUNT,"persisted":true,"settings":{"warnings":{"value":"off","default":false}}}),
+            0,
+        ),
+    ] {
+        let response_copy = response.clone();
+        let body = json!({"op":"set","command_id":id,"settings":{"warnings":"off"}});
+        let (out, requests) = settings_stub(&["exec", &path, &body.to_string()], move |_, _| {
+            (status, response_copy.clone())
+        });
+        assert_eq!(code(&out), expected, "{status}: {out:?}");
+        assert_eq!(
+            requests,
+            vec![(
+                "POST /v1/ns/adapter/sim/TickBrew/sim/SIM-001/settings HTTP/1.1".into(),
+                body
+            )]
+        );
+        match expected {
+            0 => {
+                assert_eq!(stdout_json(&out), response);
+                assert!(out.stderr.is_empty());
+            }
+            3 => {
+                assert!(out.stdout.is_empty());
+                assert_eq!(stderr_json(&out), response);
+            }
+            5 => {
+                assert_eq!(
+                    stdout_json(&out),
+                    json!({"state":"unknown","command_id":id,"path":"adapter/sim/TickBrew/sim/SIM-001/settings"})
+                );
+                assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was resent"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn settings_clx_confirmation_follows_warnings_and_read_failures() {
+    for (status, settings) in [
+        (
+            "200 OK",
+            json!({"settings":{"warnings":{"value":"off","default":false}},"path":CLX_ACCOUNT,"persisted":true}),
+        ),
+        (
+            "200 OK",
+            json!({"settings":{"warnings":{"value":"on","default":true}}}),
+        ),
+        ("403 Forbidden", json!({"error":{"code":"forbidden"}})),
+        ("404 Not Found", json!({"error":{"code":"not_found"}})),
+        ("200 OK", json!({"settings":{}})),
+    ] {
+        for all in [false, true] {
+            for yes in [false, true] {
+                let mut args = vec!["clx", if all { "--all" } else { CLX_ACCOUNT }];
+                if yes {
+                    args.push("--yes");
+                }
+                let settings_copy = settings.clone();
+                let (out, requests) = settings_stub(&args, move |method, sent| {
+                    if method.starts_with("GET ") {
+                        return (status, settings_copy.clone());
+                    }
+                    (
+                        "200 OK",
+                        json!({"command_id":sent["command_id"],"accounts":[CLX_ACCOUNT],"complete":true,"results":[]}),
+                    )
+                });
+                let proceeds = yes
+                    || (!all
+                        && status == "200 OK"
+                        && settings["settings"]["warnings"]["value"] == "off");
+                assert_eq!(
+                    code(&out),
+                    if proceeds { 0 } else { 7 },
+                    "{status}, {settings}, all={all}, yes={yes}: {out:?}"
+                );
+                let gets: Vec<_> = requests
+                    .iter()
+                    .filter(|(r, _)| r.starts_with("GET "))
+                    .collect();
+                if !all && !yes {
+                    assert_eq!(gets.len(), 1);
+                    assert_eq!(
+                        gets[0].0,
+                        "GET /v1/ns/adapter/sim/TickBrew/sim/SIM-001/settings HTTP/1.1"
+                    );
+                    assert_eq!(gets[0].1, Value::Null);
+                    assert!(requests[0].0.starts_with("GET "));
+                }
+                let posts: Vec<_> = requests
+                    .iter()
+                    .filter(|(r, _)| r.starts_with("POST "))
+                    .collect();
+                assert_eq!(posts.len(), usize::from(proceeds));
+                if proceeds {
+                    assert_eq!(
+                        posts[0].0,
+                        format!(
+                            "POST /v1/ns/{} HTTP/1.1",
+                            if all {
+                                "adapter"
+                            } else {
+                                "adapter/sim/TickBrew/sim/SIM-001"
+                            }
+                        )
+                    );
+                    let id = posts[0].1["command_id"].as_str().unwrap();
+                    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+                    assert_eq!(posts[0].1, json!({"op":"panic_close","command_id":id}));
+                    assert_eq!(
+                        stdout_json(&out),
+                        json!({"type":"clx_done","command_id":id,"accounts":[CLX_ACCOUNT],"complete":true,"counts":{}})
+                    );
+                    assert!(out.stderr.is_empty(), "{out:?}");
+                } else {
+                    assert!(out.stdout.is_empty());
+                    assert_eq!(
+                        String::from_utf8_lossy(&out.stderr),
+                        "tickbrew clx: not confirmed; nothing was sent; pass --yes to confirm\n"
+                    );
+                }
+            }
+        }
+    }
+    for yes in [false, true] {
+        let addr = closed_port();
+        let mut args = vec!["clx", CLX_ACCOUNT];
+        if yes {
+            args.push("--yes");
+        }
+        let out = run(&mut tickbrew(Some(addr), Some(ALICE), &args));
+        assert_eq!(code(&out), if yes { 4 } else { 7 }, "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(if yes {
+            "nothing was sent"
+        } else {
+            "not confirmed; nothing was sent; pass --yes"
+        }));
+    }
+}
+
+#[test]
+fn settings_help_describes_ids_confirmation_and_exit_codes() {
+    for (command, needles) in [
+        (
+            "exec",
+            vec![
+                "settings set",
+                "UUID v4",
+                "500 settings_not_saved",
+                "settings set answered 202",
+                "state",
+                "unknown",
+            ],
+        ),
+        (
+            "clx",
+            vec![
+                "/settings",
+                "warnings",
+                "off",
+                "read fails",
+                "--all asks unless --yes",
+            ],
+        ),
+    ] {
+        let out = run(&mut tickbrew(None, None, &[command, "--help"]));
+        assert_eq!(code(&out), 0);
+        assert!(out.stderr.is_empty());
+        let text = String::from_utf8_lossy(&out.stdout);
+        for needle in needles {
+            assert!(
+                text.contains(needle),
+                "{command} help lacks {needle}: {text}"
+            );
+        }
+    }
+}

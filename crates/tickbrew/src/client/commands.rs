@@ -150,7 +150,7 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
 }
 
 /// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel`, `modify`
-/// or `close` (on `<account>/positions/<position_id>`) without `command_id` gets one.
+/// or `close` (on `<account>/positions/<position_id>`), or settings `set` without `command_id` gets one.
 pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         Some(a) if a != "-" => a.to_owned(),
@@ -173,7 +173,7 @@ pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     };
     if matches!(
         object.get("op").and_then(Value::as_str),
-        Some("submit" | "cancel" | "modify" | "close")
+        Some("submit" | "cancel" | "modify" | "close" | "set")
     ) && !object.contains_key("command_id")
     {
         object.insert("command_id".into(), uuid::Uuid::new_v4().to_string().into());
@@ -379,6 +379,10 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
             );
             return unknown_line(path, command_id.as_deref());
         };
+        if reply.status == 202 && reply_json["state"] == "unknown" {
+            eprintln!("tickbrew exec: the outcome is unknown; nothing was resent");
+            return unknown_line(path, command_id.as_deref());
+        }
         if let (Some(id), true, false) = (
             &command_id,
             reply_json["order"].is_object(),
@@ -610,6 +614,25 @@ fn clx_exit_code(reply: &Value) -> i32 {
         DENIED
     } else {
         OK
+    }
+}
+
+/// Only an explicit warnings=off snapshot skips confirmation; every read failure keeps it enabled.
+pub async fn warnings_off(config: &Config, path: &str, timeout: Duration) -> bool {
+    let connected = Cell::new(false);
+    let settings_uri = uri(&format!("{path}/settings"));
+    let request = http::send(
+        &config.server,
+        config.token.as_deref(),
+        "GET",
+        &settings_uri,
+        None,
+        &connected,
+    );
+    match tokio::time::timeout(timeout, request).await {
+        Ok(Ok(reply)) if reply.status == 200 => serde_json::from_slice::<Value>(&reply.body)
+            .is_ok_and(|v| v["settings"]["warnings"]["value"] == "off"),
+        _ => false,
     }
 }
 
