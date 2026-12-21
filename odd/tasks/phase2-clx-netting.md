@@ -507,3 +507,6 @@ strategy applies when the maintainer asks to publish.
   line is `400`; minors: request and reply in `docs/virtualization-settings.md`, one replay order (`account_update`,
   `account_balance`, `position_event`, `account_settings`, `order_snapshot`), the guarantees line, UUID and validation
   order and command log, `path` instead of `account`, all-default accounts omitted and no other top-level field.
+  Neon recheck (`review-t6-contract-recheck.md`): all 12 FIXED, NO BLOCKERS; its two new minors applied (the first
+  invalid key in sorted key order, since `serde_json` maps are sorted here; the directory fsync before the answer).
+  Pre-existing note for T6b: the Gateway's `order_snapshot` reserved-id check must include settings ids.

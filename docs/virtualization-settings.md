@@ -59,8 +59,8 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
   symlink), create `<path>.tmp` new (`create_new`, mode `0600`), write the content, `sync_all` it, then rename it over
   `<path>`. Any failure up to and including the rename removes `<path>.tmp` when it exists, leaves the file and the
   settings in memory unchanged, and refuses the set (`settings_not_saved`). The rename is the commit point: after it
-  the engine applies the new settings in memory and answers with them; it then fsyncs the directory, and a failure
-  there is logged as a warning, never reported as "nothing changed".
+  the engine fsyncs the directory (a failure there is logged as a warning, never reported as "nothing changed"), then
+  applies the new settings in memory and answers with them.
 - Without `--settings-file` (tests, a manually started engine) settings are kept in memory only and every
   `account_settings` line says `"persisted": false`; they are lost at restart.
 

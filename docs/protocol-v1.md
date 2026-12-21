@@ -614,7 +614,7 @@ keys absent from it keep their current value. A malformed `command_id`, an empty
 non-string value is refused at decoding (`malformed` or `invalid_value`, as for the other commands' field rules). The
 engine then validates the whole command before changing anything, in this order, answering with the first failure:
 an unknown account is `unknown_account`; an unknown key or a value outside the key's values is `invalid_value`, with
-a message naming the first such key in the command's key order; a valid value the account's connector or this
+a message naming the first such key in sorted key order; a valid value the account's connector or this
 version cannot honor is `unsupported_setting`, with the key and the reason. Like every command it is written to the
 `--command-log` before it is handled, and `--fault exit-after-receive` fires on it as on any first command. On
 success the engine saves the file (§ Storage of that document), applies the settings and answers with
