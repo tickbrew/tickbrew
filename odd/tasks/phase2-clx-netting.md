@@ -105,7 +105,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, Neon fixes running (L29); T6c done, Neon review running (L29) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7` |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier for T6 pending (L30) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
@@ -542,3 +542,19 @@ strategy applies when the maintainer asks to publish.
   `202 unknown`, exit 3 on `500 settings_not_saved`, `clx` reads one account's settings and skips the question only
   on `warnings` `off` (any other answer or failure asks; `--all` asks unless `--yes`); crate `tickbrew` 178/0, clippy
   and fmt clean. Neon on T6c running.
+- **L30 (2026-12-20, orchestrator).** T6b review batch `e7a1e83` (Codex `gpt-6.1-sol`, 73 k): an unqueued set releases
+  its id (queued ones keep it); each engine line is decoded once (one `Value`, settings first, then the typed
+  message for CLX and orders, same silent drop of undecodable lines as before); the module classifies body
+  rejections (`Module` method) instead of `ends_with("/settings")`; a drop guard removes an abandoned pending set;
+  serve names the settings file only when the engine failed on it, and the lock test reads the engine log;
+  `private_dir` strips trailing slashes before the symlink check. Workspace 758 passed, 0 failed; clippy and fmt
+  clean. Neon recheck (`review-t6b-recheck.md`): 6/6 FIXED, no new defect. T6c Neon (`review-t6c.md`): NO BLOCKERS;
+  major: the `clx` settings read used the whole CLX timeout (30 s or more on a stalled Gateway); minors: help
+  (resource list, set shape, `--yes` skips the read), tests (`--all`/`--yes` send no read, a non-JSON `200`, an
+  end-to-end `warnings off` run on the real server); pre-existing: an unreadable `202` exited 0. Fixed `e6b98f9`
+  (Codex, 64 k; read capped at 2 s: 30.0 s → 2.0 s measured; unreadable `202` exits 5); crate `tickbrew` 183/0,
+  clippy and fmt clean. T7 scout (`scout-t7.md`): the cTrader adapter sends any order carrying a `position_id` as
+  `ProtoOAClosePositionReq` (`execution.rs` `submit_one`) and never sets `ProtoOANewOrderReq.positionId`; the close
+  path has no quantity (`CloseSpec`, `start_close` closes the whole position); `node.rs` cannot reach the server's
+  settings. T7's design contract must cover an adapter rule (a `position_id` on a reduce-only order closes, on a
+  same-side order adds), partial closes by id, and passing settings to the node.
