@@ -48,6 +48,12 @@ impl SettingsStore {
         let Some(path) = path else {
             return Ok(store);
         };
+        if path.file_name().is_none() {
+            return Err(format!(
+                "{}: settings file path must have a file name",
+                path.display()
+            ));
+        }
         let load = || -> Result<(File, Option<Document>), String> {
             let lock = OpenOptions::new()
                 .read(true)
@@ -124,7 +130,10 @@ impl SettingsStore {
         let current = self.get(account).ok_or_else(|| {
             (
                 ErrorCode::UnknownAccount,
-                format!("unknown account {account:?}"),
+                format!(
+                    "unknown account {:?}",
+                    tickbrew_proto::settings::diagnostic_fragment(account)
+                ),
             )
         })?;
         let next = current.patched(patch)?;

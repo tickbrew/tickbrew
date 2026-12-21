@@ -39,6 +39,14 @@ pub struct AccountSettings {
     pub external_positions: ExternalPositions,
 }
 
+/// Bound an untrusted fragment before debug formatting or JSON escaping expands it.
+pub fn diagnostic_fragment(value: &str) -> String {
+    match value.char_indices().nth(64) {
+        Some((end, _)) => format!("{}…", &value[..end]),
+        None => value.to_owned(),
+    }
+}
+
 impl AccountSettings {
     /// Validate every key/value before checking support; a rejected patch changes nothing.
     pub fn patched(self, patch: &BTreeMap<String, String>) -> Result<Self, (ErrorCode, String)> {
@@ -49,7 +57,11 @@ impl AccountSettings {
                     next.$field = value.parse().map_err(|_| {
                         (
                             ErrorCode::InvalidValue,
-                            format!("{key}: invalid value {value:?}"),
+                            format!(
+                                "{}: invalid value {:?}",
+                                diagnostic_fragment(key),
+                                diagnostic_fragment(value)
+                            ),
                         )
                     })?;
                 };
@@ -76,7 +88,12 @@ impl AccountSettings {
                 "external_positions" => {
                     parse!(external_positions);
                 }
-                _ => return Err((ErrorCode::InvalidValue, format!("{key}: unknown setting"))),
+                _ => {
+                    return Err((
+                        ErrorCode::InvalidValue,
+                        format!("{}: unknown setting", diagnostic_fragment(key)),
+                    ));
+                }
             }
         }
         if next.position_mode == PositionMode::Netting {
@@ -105,5 +122,25 @@ impl AccountSettings {
         all.into_iter()
             .filter(|(k, v)| defaults.get(k) != Some(v))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_error_fragments_are_bounded_at_character_boundaries() {
+        for (key, value) in [
+            ("warnings".to_owned(), "🦀".repeat(100)),
+            ("🦀".repeat(100), "off".to_owned()),
+        ] {
+            let (_, message) = AccountSettings::default()
+                .patched(&BTreeMap::from([(key.clone(), value)]))
+                .unwrap_err();
+            assert!(message.starts_with(&key.chars().take(64).collect::<String>()));
+            assert!(message.contains('…'));
+            assert!(message.chars().count() < 160);
+        }
     }
 }

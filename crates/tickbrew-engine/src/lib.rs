@@ -44,10 +44,6 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     config
         .validate()
         .map_err(|e| format!("invalid configuration: {e}"))?;
-    let settings = settings::SettingsStore::load(
-        args.settings_file.as_deref(),
-        node::account_defs(&config).into_iter().map(|a| a.name),
-    )?;
     node::check_currencies(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     node::check_nautilus(&config).map_err(|e| format!("invalid configuration: {e}"))?;
     // The credentials files are read here, by the engine alone: a file that is not a demo file, is open to
@@ -74,6 +70,10 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
             return Err(format!("--script: unknown symbol {symbol:?}"));
         }
     }
+    let settings = settings::SettingsStore::load(
+        args.settings_file.as_deref(),
+        node::account_defs(&config).into_iter().map(|a| a.name),
+    )?;
     let mut sources = Vec::new();
     for (i, instrument) in config.instruments.iter().enumerate() {
         let grid = Grid::new(instrument)?;
@@ -183,7 +183,10 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             forward_shared.forward(&msg);
         }
     });
-    let acceptor = tokio::spawn(server::accept_loop(listener, shared));
+    let acceptor = tokio::spawn(server::accept_loop(
+        listener,
+        std::sync::Arc::clone(&shared),
+    ));
 
     // A stop the operator asked for (ctrl-c, stdin EOF) lets the node stop itself: state saved, cache database
     // closed. A failure or an injected fault does not wait.
@@ -211,6 +214,8 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         let _ = node.commands.send(node::NodeCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(10), &mut node.finished).await;
     }
+    // Keep the settings file lock through the node's graceful shutdown wait.
+    drop(shared);
     result
 }
 
