@@ -379,7 +379,10 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
             );
             return unknown_line(path, command_id.as_deref());
         };
-        if reply.status == 202 && reply_json["state"] == "unknown" {
+        if reply.status == 202
+            && (reply_json["state"] == "unknown"
+                || (!reply_json["order"].is_object() && !reply_json["command"].is_object()))
+        {
             eprintln!("tickbrew exec: the outcome is unknown; nothing was resent");
             return unknown_line(path, command_id.as_deref());
         }

@@ -2572,7 +2572,7 @@ fn clx_usage_and_help() {
             line.find(if option == "--all" {
                 "every account"
             } else {
-                "skip confirmation"
+                "skip both the settings read and confirmation"
             }),
             Some(24),
             "{line}"
@@ -2900,6 +2900,16 @@ fn settings_stub(
     args: &[&str],
     reply: impl Fn(&str, &Value) -> (&'static str, Value) + Send + 'static,
 ) -> (Output, Vec<(String, Value)>) {
+    settings_stub_raw(args, move |method, body| {
+        let (status, response) = reply(method, body);
+        (status, response.to_string())
+    })
+}
+
+fn settings_stub_raw(
+    args: &[&str],
+    reply: impl Fn(&str, &Value) -> (&'static str, String) + Send + 'static,
+) -> (Output, Vec<(String, Value)>) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -2956,7 +2966,6 @@ fn settings_stub(
             };
             let (status, response) = reply(first.trim(), &body);
             requests.push((first.trim().to_owned(), body));
-            let response = response.to_string();
             write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
@@ -3094,6 +3103,7 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
         ("403 Forbidden", json!({"error":{"code":"forbidden"}})),
         ("404 Not Found", json!({"error":{"code":"not_found"}})),
         ("200 OK", json!({"settings":{}})),
+        ("200 OK", json!("not JSON")),
     ] {
         for all in [false, true] {
             for yes in [false, true] {
@@ -3102,13 +3112,19 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
                     args.push("--yes");
                 }
                 let settings_copy = settings.clone();
-                let (out, requests) = settings_stub(&args, move |method, sent| {
+                let (out, requests) = settings_stub_raw(&args, move |method, sent| {
                     if method.starts_with("GET ") {
-                        return (status, settings_copy.clone());
+                        return (
+                            status,
+                            settings_copy
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| settings_copy.to_string()),
+                        );
                     }
                     (
                         "200 OK",
-                        json!({"command_id":sent["command_id"],"accounts":[CLX_ACCOUNT],"complete":true,"results":[]}),
+                        json!({"command_id":sent["command_id"],"accounts":[CLX_ACCOUNT],"complete":true,"results":[]}).to_string(),
                     )
                 });
                 let proceeds = yes
@@ -3132,6 +3148,8 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
                     );
                     assert_eq!(gets[0].1, Value::Null);
                     assert!(requests[0].0.starts_with("GET "));
+                } else {
+                    assert!(gets.is_empty(), "{gets:?}");
                 }
                 let posts: Vec<_> = requests
                     .iter()
@@ -3189,10 +3207,14 @@ fn settings_clx_confirmation_follows_warnings_and_read_failures() {
 #[test]
 fn settings_help_describes_ids_confirmation_and_exit_codes() {
     for (command, needles) in [
+        ("read", vec!["adapter:/<account>/settings"]),
+        ("watch", vec!["adapter:/<account>/settings"]),
         (
             "exec",
             vec![
                 "settings set",
+                "adapter:/<account>/settings",
+                r#"{"op":"set","settings":{...}}"#,
                 "UUID v4",
                 "500 settings_not_saved",
                 "settings set answered 202",
@@ -3208,6 +3230,7 @@ fn settings_help_describes_ids_confirmation_and_exit_codes() {
                 "off",
                 "read fails",
                 "--all asks unless --yes",
+                "--yes skips both the settings read and confirmation",
             ],
         ),
     ] {
@@ -3221,5 +3244,126 @@ fn settings_help_describes_ids_confirmation_and_exit_codes() {
                 "{command} help lacks {needle}: {text}"
             );
         }
+    }
+}
+
+#[test]
+fn settings_stalled_read_bounds_confirmation_delay() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(40)))
+            .unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        (listener, request)
+    });
+    let start = Instant::now();
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["clx", CLX_ACCOUNT],
+    ));
+    let elapsed = start.elapsed();
+    let (listener, request) = worker.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no CLX or retry was sent"
+    );
+    assert!(
+        request.starts_with("GET /v1/ns/adapter/sim/TickBrew/sim/SIM-001/settings HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("panic_close"), "{request}");
+    assert_eq!(code(&out), 7, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "tickbrew clx: not confirmed; nothing was sent; pass --yes to confirm\n"
+    );
+    eprintln!("stalled settings read: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "confirmation took {elapsed:?}"
+    );
+}
+
+#[test]
+fn settings_warnings_off_allows_clx_against_real_server() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &[
+            "exec",
+            &format!("{CLX_ACCOUNT}/settings"),
+            r#"{"op":"set","settings":{"warnings":"off"}}"#,
+        ],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty());
+    let reply = stdout_json(&out);
+    assert_eq!(reply["path"], "adapter:/sim/TickBrew/sim/SIM-001");
+    assert_eq!(reply["persisted"], true);
+    assert_eq!(
+        reply["settings"]["warnings"],
+        json!({"value":"off","default":false})
+    );
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", CLX_ACCOUNT],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty());
+    let summary = stdout_json(&out);
+    let log = std::fs::read_to_string(server.command_log()).unwrap();
+    let commands: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands[0]["type"], "set_account_settings");
+    assert_eq!(commands[0]["command_id"], reply["command_id"]);
+    assert_eq!(commands[1]["type"], "panic_close");
+    assert_eq!(
+        summary,
+        json!({"type":"clx_done","command_id":commands[1]["command_id"],"accounts":["adapter:/sim/TickBrew/sim/SIM-001"],"complete":true,"counts":{}})
+    );
+}
+
+#[test]
+fn settings_unrecognized_accepted_exec_reply_is_unknown() {
+    for (path, body) in [
+        (
+            format!("{CLX_ACCOUNT}/settings"),
+            json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+        ),
+        (
+            ORDERS.to_owned(),
+            json!({"op":"submit","command_id":ID_A,"instrument":"cfd/SYN","side":"buy","order_type":"market","quantity":"1"}),
+        ),
+    ] {
+        let (out, requests) = settings_stub(&["exec", &path, &body.to_string()], |_, _| {
+            ("202 Accepted", json!({"accepted":true}))
+        });
+        let wire_path = path.replace("adapter:/", "adapter/");
+        assert_eq!(
+            requests,
+            vec![(format!("POST /v1/ns/{wire_path} HTTP/1.1"), body)]
+        );
+        assert_eq!(code(&out), 5, "{out:?}");
+        assert_eq!(
+            stdout_json(&out),
+            json!({"state":"unknown","command_id":ID_A,"path":wire_path})
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "tickbrew exec: the outcome is unknown; nothing was resent\n"
+        );
     }
 }

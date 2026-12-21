@@ -49,6 +49,7 @@ exit codes:
 const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/...`):
   adapter:/                                     the adapters you can read (read only), each level lists its children
   adapter:/<account>                            one account (read only)
+  adapter:/<account>/settings                   account settings (watch: every change; owner-only set)
   adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (watch: snapshot, then order_update)
@@ -69,7 +70,8 @@ pub fn help(command: &str) -> String {
         "clx" => format!(
             "usage: tickbrew clx [options] <account path> | --all\n\n\
              Cancel every working order, then close every position of the account, or every account you may trade.\n\
-             Exactly one account path or --all is required. For one account, read <account path>/settings first:\n\
+             Exactly one account path or --all is required. --yes skips both the settings read and confirmation.\n\
+             For one account without --yes, read <account path>/settings first (at most 2 seconds):\n\
              warnings off skips confirmation. If the read fails, ask as usual. --all asks unless --yes.\n\
              Otherwise, unless --yes is passed, confirmation requires terminal\n\
              stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
@@ -97,6 +99,7 @@ pub fn help(command: &str) -> String {
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\
              when the argument is - or absent. A submit, cancel, modify, close or settings set without command_id gets a fresh UUID v4.\n\
+             A settings set uses adapter:/<account>/settings with {{\"op\":\"set\",\"settings\":{{...}}}}.\n\
              A submit or close is followed until the order leaves forwarded/received. A close ({{\"op\":\"close\",...}})\n\
              operates on adapter:/<account>/positions/<position_id> and follows the closing order at its order path.\n\
              A cancel or modify is followed until its command\n\
@@ -120,7 +123,7 @@ pub fn help(command: &str) -> String {
 fn clx_common_options() -> String {
     let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
     format!(
-        "{options}\n  --all                 every account you may trade\n  --yes                 skip confirmation regardless of account warnings\n  \
+        "{options}\n  --all                 every account you may trade\n  --yes                 skip both the settings read and confirmation\n  \
         --timeout <secs>      client deadline (default {CLX_TIMEOUT_SECS:.0} s)\n\n\
         Default: Gateway 21 s (2 x 10 s phases + 1 s) plus 9 s client allowance.\n\
         For a longer Gateway configuration, set --timeout above 2 x clx_deadline_ms / 1000 + 1.\n\n{rest}"
@@ -493,7 +496,7 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
     runtime.block_on(async {
         if command == "clx"
             && !parsed.yes
-            && (parsed.all || !commands::warnings_off(&config, &path, timeout).await)
+            && (parsed.all || !commands::warnings_off(&config, &path, timeout.min(Duration::from_secs(2))).await)
         {
             let scope = if parsed.all {
                 "every account you may trade"
