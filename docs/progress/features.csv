@@ -11,7 +11,7 @@ adapter,ctrader,read-only execution client,verified,odd/tasks/ctrader-adapter.md
 adapter,ctrader,reusable session,unverified,odd/tasks/ctrader-adapter.md#S3,crates/tickbrew-ctrader/src/session.rs,
 adapter,ctrader,stop beyond market answer,verified,odd/tasks/phase1-emulator.md#S4,crates/tickbrew-ctrader-probe/src/stops.rs;docs/ctrader-adapter-eval.md,
 cli,commands,account settings set and read,verified,odd/tasks/phase2-clx-netting.md#S7,crates/tickbrew/src/client/commands.rs;crates/tickbrew/src/client/mod.rs,
-cli,commands,clx confirmation follows warnings setting,verified,odd/tasks/phase2-clx-netting.md#S6,crates/tickbrew/src/client/mod.rs,
+cli,commands,clx confirmation follows warnings_confirm setting,unverified,odd/tasks/phase2-clx-netting.md#S6,crates/tickbrew/src/client/mod.rs;crates/tickbrew/src/client/commands.rs,
 cli,commands,clx panic close command,verified,odd/tasks/phase2-clx-netting.md#S6,crates/tickbrew/src/client/commands.rs;crates/tickbrew/src/client/mod.rs,
 cli,commands,read watch exec,verified,odd/tasks/gateway-v1.md#S9,crates/tickbrew/src/client/commands.rs,
 cli,serve,persistent state directory,verified,odd/tasks/phase2-clx-netting.md#S7,crates/tickbrew/src/serve.rs,
