@@ -107,7 +107,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set`, `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25); T6a pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done (L23, Risk: item 2 → verifier); (e) done, reviews clean, verifier pending (L24; Risk: item 1 escalated → verifier) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -477,3 +477,17 @@ strategy applies when the maintainer asks to publish.
   `clx --all` asks unless `--yes`. Contracts: `docs/virtualization-settings.md` § Storage and § Values accepted in this
   version, `docs/protocol-v1.md` § `account_settings`, § `set_account_settings`, § Engine command line,
   `docs/gateway-api-v1.md` § `<account>/settings`, § Process and topology.
+- **L26 (2026-12-20, orchestrator).** Feature verifier for T8 (a) and (e) (`tools/agy/verify.sh`, Gemini Helium high,
+  base `688d573`, `/var/tmp/tickbrew-phase2/verify-t8ae.md`) with executed evidence (`/var/tmp/tickbrew-phase2/t8v/`:
+  Gateway 84 + 2, e2e `close_` 18, e2e `restored` 1, engine lib 82 and `restored` 10 at `fa3369a`, `snapshot` 5,
+  `pending_cancel` 2, Valkey restart 1, cTrader 13 and the refusal test 5/5 at `fa3369a`, workspace 714 passed 0
+  failed at `a79159d`): S2 PASS, S11 (a) PASS, S11 (e) PASS; other `S#` out of this run's scope. Minors, not fixed:
+  (1) confirmed in `node.rs` `order_snapshot`: a released local `stop` or `stop_limit` (custody `venue` after release)
+  is snapshotted with `stop_in_market: "reject"` while the Gateway's record of a local order says `null`
+  (`docs/gateway-api-v1.md` § Local custody), so a reconnect changes that field; (2) a modify after release is not in
+  the snapshot's `quantity`/`price` (the contract says "before any release"); (3) the Gateway accepts a terminal
+  snapshot for an unknown `command_id` (unreachable from a conforming engine). Regression probes for a later tests
+  unit: every working state reserves the position (`Submitted::CloseInFlight`) and every terminal state and `unknown`
+  does not; a same-state snapshot adds no history and keeps `late`; a terminal snapshot for an unknown id; an
+  ignored e2e restart through `tickbrew serve` with `cache_database`. Inventory: `gateway,orders,restored orders after
+  engine restart` and `gateway,positions,second close refused while one is working` added as `verified`.
