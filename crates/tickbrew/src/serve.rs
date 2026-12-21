@@ -127,6 +127,14 @@ pub fn main(args: Vec<OsString>) -> i32 {
 
 /// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
 fn private_dir(path: &Path) -> anyhow::Result<()> {
+    // lstat follows a symlink with a trailing slash. Preserve non-UTF-8 paths and root.
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]));
     match std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -413,8 +421,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
                 () = tokio::time::sleep(Duration::from_millis(200)) => {
                     if let Some(child) = child.as_mut()
                         && let Some(status) = child.child.try_wait()? {
-                            bail!("the engine exited during startup ({status}); see {} (settings file {})",
-                                log.display(), settings_file.as_ref().expect("spawned engine has settings file").display());
+                            bail!("the engine exited during startup ({status}); see {}", log.display());
                     }
                 }
             }

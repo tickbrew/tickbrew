@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tickbrew_proto::{GatewayMessage, MAX_LINE_BYTES, encode_gateway, is_uuid};
+use tickbrew_proto::{GatewayMessage, encode_gateway, is_uuid};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -19,6 +19,24 @@ type Answer = Result<Value, ApiError>;
 #[derive(Default)]
 pub(crate) struct SettingsBook {
     pending: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+}
+
+struct PendingSet<'a> {
+    book: &'a SettingsBook,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for PendingSet<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.book
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+    }
 }
 
 impl SettingsBook {
@@ -54,9 +72,6 @@ impl SettingsBook {
             settings,
         })
         .map_err(|e| ApiError::invalid(e.to_string()))?;
-        if line.len() > MAX_LINE_BYTES {
-            return Err(ApiError::invalid("command exceeds the engine line limit"));
-        }
         if !orders.reserve_settings(id) {
             return Err(ApiError::conflict(
                 "command_id is already in use for another command",
@@ -64,22 +79,27 @@ impl SettingsBook {
         }
         let key = id.to_ascii_lowercase();
         let (tx, rx) = oneshot::channel();
+        let mut pending_guard;
         {
             // Serialize queueing against link loss, so a queued command cannot miss its notification.
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.insert(key.clone(), tx);
+            pending_guard = PendingSet {
+                book: self,
+                key,
+                armed: true,
+            };
             if !link.send_line(line) {
-                pending.remove(&key);
+                // Remove under the lock before releasing the id, so a retry cannot lose its sender.
+                pending.remove(&pending_guard.key);
+                pending_guard.armed = false;
+                orders.release_settings(id);
                 return Err(ApiError::engine_unavailable(
                     "the engine link is down; the command was not forwarded",
                 ));
             }
         }
         let answer = tokio::time::timeout(deadline, rx).await;
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
         match answer {
             Ok(Ok(answer)) => Ok(ExecReply {
                 status: StatusCode::OK,
@@ -102,12 +122,8 @@ impl SettingsBook {
             .clear();
     }
 
-    /// Inspect the wire object before typed decoding, preserving future setting keys and error codes.
-    /// The link's line reader already enforces the protocol size limit.
-    pub(crate) fn apply_line(&self, line: &str, directory: &Directory) -> bool {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
+    /// Inspect the already decoded wire object before CLX/orders, preserving future keys and codes.
+    pub(crate) fn apply_value(&self, value: &Value, directory: &Directory) -> bool {
         if value["v"] != 1 {
             return false;
         }
@@ -167,5 +183,106 @@ impl SettingsBook {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{access::AccessControl, module::Hub};
+    use std::sync::Arc;
+    use tickbrew_proto::config::EngineConfig;
+
+    const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a";
+
+    fn directory() -> Directory {
+        let directory = Directory::new(
+            Hub::default(),
+            Arc::new(AccessControl::new(HashMap::new())),
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        );
+        for account in EngineConfig::dev().account_infos() {
+            directory.announce(&account, &[]);
+        }
+        directory
+    }
+
+    #[tokio::test]
+    async fn unqueued_set_releases_id_and_retry_is_forwarded() {
+        let directory = directory();
+        let account = directory.by_wire("SIM-001").unwrap();
+        let link = EngineLink::detached();
+        let orders = OrderBook::new(Hub::default());
+        let body = json!({"command_id":ID,"settings":{"warnings":"off"}});
+        let error = link
+            .settings()
+            .execute(&link, &orders, &account, &body, Duration::ZERO)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "engine_unavailable");
+        let mut commands = link.attach_for_test();
+        let result = link
+            .settings()
+            .execute(&link, &orders, &account, &body, Duration::ZERO)
+            .await;
+        assert!(result.is_ok(), "retry must be forwarded");
+        let reply = result.unwrap();
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        assert_eq!(reply.body["state"], "unknown");
+        assert_eq!(
+            serde_json::from_str::<Value>(&commands.try_recv().unwrap()).unwrap(),
+            json!({"v":1,"type":"set_account_settings","command_id":ID,"account":"SIM-001","settings":{"warnings":"off"}})
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            link.settings()
+                .execute(&link, &orders, &account, &body, Duration::ZERO)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn dropped_set_stops_consuming_errors_but_keeps_queued_id_reserved() {
+        let directory = directory();
+        let account = directory.by_wire("SIM-001").unwrap();
+        let link = EngineLink::detached();
+        let mut commands = link.attach_for_test();
+        let orders = OrderBook::new(Hub::default());
+        let body = json!({"command_id":ID,"settings":{"warnings":"off"}});
+        let mut request = Box::pin(link.settings().execute(
+            &link,
+            &orders,
+            &account,
+            &body,
+            Duration::from_secs(60),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("request should await engine"),
+            line = commands.recv() => assert!(line.is_some()),
+        }
+        drop(request);
+        let error =
+            json!({"v":1,"type":"error","command_id":ID,"code":"future_code","message":"late"});
+        assert!(
+            !link.settings().apply_value(&error, &directory),
+            "dropped request must no longer consume errors"
+        );
+        assert_eq!(
+            link.settings()
+                .execute(&link, &orders, &account, &body, Duration::ZERO)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+        assert!(commands.try_recv().is_err());
     }
 }

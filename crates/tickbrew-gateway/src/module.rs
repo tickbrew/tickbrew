@@ -85,6 +85,11 @@ pub trait Module: Send + Sync {
     /// subtrees so a caller without it gets 403 regardless of the body and cannot tell unknown ids apart.
     fn exec_precheck(&self, sub: &str) -> Option<Requirement>;
 
+    /// Whether a rejected exec body is an invalid command for this resource.
+    fn exec_body_rejection_is_invalid(&self, _sub: &str) -> bool {
+        false
+    }
+
     /// `query` is the raw query string of the request (without the `?`), empty when there is none.
     async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError>;
 

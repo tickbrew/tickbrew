@@ -602,6 +602,10 @@ impl OrderBook {
         inner.settings_ids.insert(id)
     }
 
+    pub(crate) fn release_settings(&self, id: &str) {
+        self.lock().settings_ids.remove(&key(id));
+    }
+
     pub(crate) fn release_clx(&self, id: &str) {
         self.lock().clx_ids.remove(&key(id));
     }

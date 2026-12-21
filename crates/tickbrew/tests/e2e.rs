@@ -1418,6 +1418,7 @@ fn serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error() {
         "{stderr}"
     );
     assert!(dir.path().join("rt").join("engine.log").exists());
+    assert!(!stderr.contains("settings file"), "{stderr}");
 }
 
 /// `--runtime-dir . --engine-socket serve` run from the runtime dir: relative paths still see the shared lock.
@@ -5231,10 +5232,12 @@ fn serve_settings_survive_restart_and_state_lock_names_the_file() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+    let log = std::fs::read_to_string(other.path().join("rt/engine.log")).unwrap();
     assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains(state.path().join("account-settings.json").to_str().unwrap())
+        log.contains(state.path().join("account-settings.json").to_str().unwrap()),
+        "{log}"
     );
+    assert!(log.contains("locking:"), "{log}");
     first.terminate();
     let second = Server::start(&args);
     let mut watch = second.ws(SETTINGS, "dev-alice");
@@ -5282,4 +5285,68 @@ fn settings_error_does_not_complete_another_pending_clx() {
         );
     });
     assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn settings_body_limit_only_classifies_the_account_settings_resource() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    let body = "x".repeat(70_000);
+    for path in [
+        "/v1/ns/adapter/settings",
+        "/v1/ns/users/settings",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders/settings",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/positions/settings",
+    ] {
+        assert_eq!(
+            http(server.addr, "POST", path, Some("dev-alice"), Some(&body)).0,
+            413,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        http(
+            server.addr,
+            "POST",
+            SETTINGS,
+            Some("dev-alice"),
+            Some(&body)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        http(server.addr, "POST", SETTINGS, Some("dev-bob"), Some(&body)).0,
+        403
+    );
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn serve_refuses_trailing_slash_symlinks_for_private_directories() {
+    for flag in ["--runtime-dir", "--state-dir"] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--runtime-dir"])
+            .arg(dir.path().join("rt"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg(flag)
+            .arg(format!("{}/", link.display()))
+            .arg("--engine-socket")
+            .arg(dir.path().join("missing/engine.sock"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("not a directory owned by the current user"),
+            "{flag}: {stderr}"
+        );
+        assert!(!dir.path().join("rt/engine.log").exists());
+    }
 }

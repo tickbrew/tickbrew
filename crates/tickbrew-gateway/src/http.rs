@@ -181,7 +181,7 @@ async fn ns_post(
     }
     let body = match body {
         Ok(body) => body,
-        Err(error) if sub.ends_with("/settings") => {
+        Err(error) if module.exec_body_rejection_is_invalid(&sub) => {
             return Err(ApiError::invalid(error.to_string()));
         }
         Err(error) => return Ok(error.into_response()),

@@ -645,6 +645,10 @@ impl Module for Adapter {
         }
     }
 
+    fn exec_body_rejection_is_invalid(&self, sub: &str) -> bool {
+        matches!(Self::split(sub), Ok(Target::Account(_, Below::Settings)))
+    }
+
     fn exec_precheck(&self, sub: &str) -> Option<Requirement> {
         // Every path of an account, known or not; a listing level is not an account.
         match Self::split(sub) {
