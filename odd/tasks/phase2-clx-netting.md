@@ -836,3 +836,8 @@ strategy applies when the maintainer asks to publish.
   reproduced yet; T7e1 reopened. One batch with T7d2's findings: `t7engine-fix-prompt.md`, on Codex after its reset.
   Decision in the contract: a held order that triggers while a CLX is active is denied; a market submit sent meanwhile is
   an explicit user action and runs, as on a `raw` account; queued orders go before commands that arrived later.
+- **L57 (2026-12-22, orchestrator).** Neon recheck of T7f1 (`recheck-t7f1.md`): blocker 1 FIXED; blocker 2 fixed for
+  snapshots, NOT FIXED for closes a panic close adopts from a command the Gateway does not know: only a fill names its
+  position, so with several candidates the Gateway drops the event or loses the reservation (the engine still refuses a
+  second close). This is the limit accepted in L55, now closed at its root instead of by more inference: `order_event`
+  gains an optional `closes_position`. Part C of `t7engine-fix-prompt.md`; it is this blocker's second and last batch.

@@ -279,6 +279,8 @@ Gateway → engine:
 {"v":1,"type":"keep_side","command_id":"9b1e...","account":"CT-1","virtual_id":"virtual-EURUSD","side":"long"}
 ```
 
+- `order_event` gains the optional `closes_position`: the position a closing order closes, on every event of that order
+  (omitted otherwise), so nobody infers it from the order of the lines.
 - `close_position` accepts a `virtual_id` as `position_id`. New error codes: `mixed_position`, `unsupported_order`.
 - `command_received` for an intent with no primary (a market `submit_order` on a `netting` account, a virtual
   `close_position`, a `keep_side`) has an empty `client_order_id`.
