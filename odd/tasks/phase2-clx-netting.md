@@ -830,3 +830,9 @@ strategy applies when the maintainer asks to publish.
   desarrollo, recuerda que la prioridad primaria es la calidad de TickBrew eficientando el uso de tokens con nuestros
   agentes disponibles y sus proveedores." So the engine batch (T7e1 findings with T7d2's) waits for the Codex reset
   (about 12:25) instead of starting on the 12% left of its window.
+- **L56 (2026-12-22, orchestrator).** Neon on T7e1 (`review-t7e1.md`): three blockers (a held order that triggers during
+  a panic close can open a position; a failed submit leaves the primary released and an unknown nobody can resolve; a
+  guard's denial is repeated and reported with a false reason), three majors, three minors, confirmed by reading, none
+  reproduced yet; T7e1 reopened. One batch with T7d2's findings: `t7engine-fix-prompt.md`, on Codex after its reset.
+  Decision in the contract: a held order that triggers while a CLX is active is denied; a market submit sent meanwhile is
+  an explicit user action and runs, as on a `raw` account; queued orders go before commands that arrived later.

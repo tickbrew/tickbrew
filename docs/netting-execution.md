@@ -136,7 +136,10 @@ position, or a `keep_side`, on a `netting` account.
   `unknown`, and a reversal's entry leg was sent or stopped. While one is in progress, a new market `submit_order`, a
   virtual `close_position` or a `keep_side` on that instrument is refused with `invalid_state` ("an intent on
   <symbol> is in progress"), and a held order that triggers waits in a queue (in trigger order) until the instrument is
-  free, then is planned against the virtual position of that moment. CLX on the account denies every queued order.
+  free, then is planned against the virtual position of that moment. CLX on the account denies every queued order,
+  and every held order that triggers while the CLX is active (`stopped: panic close`); a market `submit_order` sent
+  meanwhile is an explicit user action and runs as on a `raw` account. When the instrument becomes free, the queued
+  orders are planned before any command that arrived later.
 - Unresolved unknown. An instrument has an unresolved unknown while a leg of one of its intents is `unknown` (its
   outcome has not arrived). When an intent ends with an `unknown` leg, every order queued behind it is denied
   (`deny_order`, reason `intent_unknown:` and that command id). While the unknown is unresolved, a held order that
