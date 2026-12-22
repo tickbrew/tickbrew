@@ -2525,9 +2525,12 @@ async fn driver(
                     if injected == Injected::DriverPanic {
                         panic!("injected fault: driver panic");
                     }
-                    refresh_intents(&mut intents, &virtuals, &cache, trader_id, &meta, &out,
-            clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
-            &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents);
+                    if !prepare_command_intents(&command, stopping(), &mut intents, &virtuals, &cache, trader_id, &meta, &out,
+                        clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
+                        &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents) {
+                        handle.stop();
+                        return;
+                    }
                     match command {
                         NodeCommand::PrepareSettings { account, candidate, reply } => {
                             prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), &commands, account, candidate, reply);
@@ -2569,11 +2572,6 @@ async fn driver(
                             } else { close_position(&spec, &cache, trader_id, &meta, &out); }
                         },
                         NodeCommand::PanicClose(spec) => {
-                            for intent in &mut intents {
-                                if spec.accounts.iter().any(|a| a.name == intent.account.name) {
-                                    intent.stop("panic close", &out, clock.borrow().timestamp_ns().as_u64());
-                                }
-                            }
                             let env = ClxEnv {
                                 cache: &cache,
                                 exec: Some(&exec),
@@ -2628,6 +2626,52 @@ async fn driver(
             &unresolved_intents,
         );
     }
+}
+
+/// Advances intents before dispatching a queued command; false ends the driver.
+#[allow(clippy::too_many_arguments)]
+fn prepare_command_intents(
+    command: &NodeCommand,
+    stopping: bool,
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clx_deadline: Duration,
+    clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
+    commands: &Commands,
+    unresolved: &Cell<bool>,
+) -> bool {
+    if stopping || matches!(command, NodeCommand::Shutdown) {
+        for intent in intents {
+            intent.stop("engine stopping", out, clock());
+        }
+        return false;
+    }
+    if let NodeCommand::PanicClose(spec) = command {
+        for intent in intents.iter_mut() {
+            if spec.accounts.iter().any(|a| a.name == intent.account.name) {
+                intent.stop("panic close", out, clock());
+            }
+        }
+    }
+    refresh_intents(
+        intents,
+        virtuals,
+        cache,
+        trader_id,
+        meta,
+        out,
+        clx_deadline,
+        clock,
+        monotonic,
+        commands,
+        unresolved,
+    );
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10353,6 +10397,118 @@ mod tests {
         }
         assert!(virtuals.borrow().open_cycle("SIM-001", "SYN").is_none());
     }
+    fn queued_command_after_reversal_close(kind: &str) {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "reversal"),
+            tickbrew_proto::AccountSettings {
+                reversal: tickbrew_proto::settings::Reversal::On,
+                ..Default::default()
+            },
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        let entry_id = intents[0].legs[1].order.client_order_id();
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        feed_closed_intent_member(&clx, &virtuals);
+        assert!(
+            clx.cache
+                .borrow()
+                .positions_open(None, None, None, None, None)
+                .is_empty()
+        );
+        while clx.rx.try_recv().is_ok() {}
+        let mut account = dev_account();
+        if kind == "other" {
+            account.name = "OTHER".into();
+        }
+        let command = match kind {
+            "shutdown" => NodeCommand::Shutdown,
+            "stopping" => NodeCommand::Submit(intent_test_spec(&clx, "next")),
+            _ => NodeCommand::PanicClose(PanicSpec {
+                command_id: "panic".into(),
+                accounts: vec![account],
+                commands: Arc::clone(&clx.commands),
+            }),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(command).unwrap();
+        let proceed = prepare_command_intents(
+            &rx.try_recv().unwrap(),
+            kind == "stopping",
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 40,
+            &|| 40,
+            &clx.commands,
+            &Cell::new(true),
+        );
+        if kind == "other" {
+            assert!(proceed);
+            assert_eq!(
+                sent.borrow().len(),
+                2,
+                "the unaffected account must progress"
+            );
+            assert!(clx.cache.borrow().order(&entry_id).is_some());
+            assert!(clx.rx.try_recv().is_err());
+        } else {
+            assert_eq!(
+                sent.borrow().len(),
+                1,
+                "queued {kind} must never send the entry"
+            );
+            assert!(clx.cache.borrow().order(&entry_id).is_none());
+            assert_eq!(proceed, kind == "panic");
+            assert!(
+                matches!(clx.rx.try_recv().unwrap(), EngineMessage::NettingStatus {
+                command_id, account, legs, stopped: Some(reason), ts_event: 40,
+            } if command_id == "reversal" && account == "SIM-001" && legs.len() == 1
+                && legs[0].client_order_id == entry_id.as_str()
+                && legs[0].status == tickbrew_proto::NettingLegStatus::NotSent
+                && reason == if kind == "panic" { "panic close" } else { "engine stopping" })
+            );
+            assert!(clx.rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn netting_queued_panic_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("panic");
+    }
+
+    #[test]
+    fn netting_queued_shutdown_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("shutdown");
+    }
+
+    #[test]
+    fn netting_queued_command_on_stopping_node_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("stopping");
+    }
+
+    #[test]
+    fn netting_queued_panic_allows_other_account_reversal() {
+        queued_command_after_reversal_close("other");
+    }
+
     #[test]
     fn netting_panic_stops_reversal_and_adopts_close_without_sending_entry() {
         let sent = capture_trading_commands();
