@@ -821,3 +821,12 @@ strategy applies when the maintainer asks to publish.
   without a plan overwrite one record), four majors, four minors; the first blocker confirmed by reading, the writer
   confirms the others before changing code. T7f1 reopened; its batch (`t7f1-fix-prompt.md`) runs on `tickbrew-writer`.
   The contract gained the rule for child orders without a plan and the mode lookup by the engine's account id.
+- **L55 (2026-12-22, orchestrator).** T7f1 review batch `b65765a` (`tickbrew-writer`): the nine code findings reproduced
+  (RED observed, 13 failing tests; two later tests without one), diff inside its declared surfaces and read; workspace
+  935 passed, 0 failed, 1 ignored, clippy and fmt clean. The restored-snapshot fixture now uses one `client_order_id`
+  for its single order, because two ids mean two child orders under the new rule. Known limit: with several closes
+  adopted from a command the Gateway does not know, an event that names no position is dropped while more than one
+  close is possible. Neon rechecks only the two blockers. Maintainer, verbatim: "no tengo prisa alguna por acelerar el
+  desarrollo, recuerda que la prioridad primaria es la calidad de TickBrew eficientando el uso de tokens con nuestros
+  agentes disponibles y sus proveedores." So the engine batch (T7e1 findings with T7d2's) waits for the Codex reset
+  (about 12:25) instead of starting on the 12% left of its window.
