@@ -36,6 +36,7 @@ pub enum ErrorCode {
     Busy,
     UnsupportedSetting,
     SettingsNotSaved,
+    MixedPosition,
 }
 
 /// The NautilusTrader order events the engine translates.
@@ -351,6 +352,58 @@ pub struct ClxResult {
     pub reason: Option<String>,
 }
 
+/// One real order of a netting plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NettingLegKind {
+    Close,
+    Entry,
+    Cut,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NettingLeg {
+    pub client_order_id: String,
+    pub kind: NettingLegKind,
+    pub side: Side,
+    pub position_id: Option<String>,
+    pub quantity: String,
+    pub after_closes: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NettingLegStatus {
+    Unknown,
+    NotSent,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NettingStatusLeg {
+    pub client_order_id: String,
+    pub status: NettingLegStatus,
+}
+
+/// Chunk a plan using the same frame budget as panic-close plans.
+pub fn netting_plan_lines(mut plan: EngineMessage) -> Vec<EngineMessage> {
+    let EngineMessage::NettingPlan { legs, .. } = &mut plan else {
+        return vec![plan];
+    };
+    let items = std::mem::take(legs);
+    let empty_len = encode(&plan).map_or(0, |s| s.len());
+    let groups = chunk_items(items, empty_len);
+    let count = groups.len();
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(i, items)| {
+            let mut line = plan.clone();
+            if let EngineMessage::NettingPlan { legs, last, .. } = &mut line {
+                *legs = items;
+                *last = i + 1 == count;
+            }
+            line
+        })
+        .collect()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -616,6 +669,27 @@ pub enum EngineMessage {
     },
     /// The actions of a `panic_close`, sent right after its `command_received`. A later one adds the positions
     /// found open after the working orders were canceled; the actions of all of them make up the panic close.
+    NettingPlan {
+        command_id: String,
+        account: String,
+        symbol: String,
+        virtual_id: String,
+        origin: String,
+        side: Option<Side>,
+        quantity: String,
+        legs: Vec<NettingLeg>,
+        cut: Option<String>,
+        last: bool,
+        ts_event: u64,
+    },
+    NettingStatus {
+        command_id: String,
+        account: String,
+        legs: Vec<NettingStatusLeg>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stopped: Option<String>,
+        ts_event: u64,
+    },
     ClxPlan {
         command_id: String,
         actions: Vec<ClxAction>,
@@ -2463,5 +2537,72 @@ mod virtual_wire_tests {
                 value
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod netting_tests {
+    use super::*;
+    #[test]
+    fn netting_plan_chunks_round_trip_and_only_the_final_chunk_is_last() {
+        let legs: Vec<_> = (0..200)
+            .map(|n| NettingLeg {
+                client_order_id: format!("O-{n}"),
+                kind: NettingLegKind::Close,
+                side: Side::Sell,
+                position_id: Some("p".repeat(500)),
+                quantity: "0.01".into(),
+                after_closes: false,
+            })
+            .collect();
+        let messages = netting_plan_lines(EngineMessage::NettingPlan {
+            command_id: "command".into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            virtual_id: "virtual-SYN".into(),
+            origin: "submit".into(),
+            side: Some(Side::Sell),
+            quantity: "2".into(),
+            legs: legs.clone(),
+            cut: None,
+            last: true,
+            ts_event: 42,
+        });
+        assert!(messages.len() > 1);
+        let mut restored = vec![];
+        for (n, message) in messages.iter().enumerate() {
+            let line = encode(message).unwrap();
+            assert!(line.len() <= MAX_LINE_BYTES);
+            let decoded = decode_engine(&line).unwrap();
+            assert_eq!(&decoded, message);
+            if let EngineMessage::NettingPlan { legs, last, .. } = decoded {
+                assert_eq!(last, n + 1 == messages.len());
+                restored.extend(legs);
+            }
+        }
+        assert_eq!(restored, legs);
+    }
+    #[test]
+    fn netting_status_omits_absent_stop_and_uses_wire_names() {
+        let message = EngineMessage::NettingStatus {
+            command_id: "command".into(),
+            account: "SIM-001".into(),
+            legs: vec![NettingStatusLeg {
+                client_order_id: "O-1".into(),
+                status: NettingLegStatus::Unknown,
+            }],
+            stopped: None,
+            ts_event: 42,
+        };
+        let line = encode(&message).unwrap();
+        assert!(!line.contains("stopped"));
+        assert!(line.contains("\"status\":\"unknown\""));
+        assert_eq!(decode_engine(&line).unwrap(), message);
+        let error = EngineMessage::Error {
+            command_id: None,
+            code: ErrorCode::MixedPosition,
+            message: "mixed".into(),
+        };
+        assert!(encode(&error).unwrap().contains("mixed_position"));
     }
 }

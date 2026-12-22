@@ -467,6 +467,34 @@ Startup classifies all restored open positions before readiness, without applyin
 Applying `netting` emits virtual records before its settings reply. Returning to `raw` emits
 no virtual line and discards retained virtual records that are not closed.
 
+### `netting_plan` and `netting_status`
+
+A market `submit_order` on a `netting` account is planned on the node thread against its joined real positions.
+Flat or same-side entries add to the oldest member with `add_to_first`, or open a member with `one_per_entry`.
+Opposite intents close members by id, reduce-only, in FIFO or LIFO order. Excess is reported as `cut` with reversal
+off. With reversal on it is an entry sent only after every close filled and the virtual position is flat.
+Pending orders retain their existing behavior in this unit.
+
+An intent emits `command_received` with an empty `client_order_id`, then `netting_plan`, then order events. A repeat
+acknowledges the intent with that same empty id and sends no leg again. Cancel and modify of an intent are refused
+with `invalid_state`. Raw accounts retain their existing submit behavior and order ids.
+
+```json
+{"v":1,"type":"netting_plan","command_id":"3c7a...","account":"SIM-001","symbol":"SYN","virtual_id":"virtual-SYN","origin":"submit","side":"sell","quantity":"3","legs":[{"client_order_id":"O-...-1","kind":"close","side":"sell","position_id":"P-1","quantity":"2","after_closes":false},{"client_order_id":"O-...-2","kind":"entry","side":"sell","position_id":null,"quantity":"1","after_closes":true}],"cut":null,"last":true,"ts_event":1765000001000000000}
+{"v":1,"type":"netting_status","command_id":"3c7a...","account":"SIM-001","legs":[{"client_order_id":"O-...-2","status":"not_sent"}],"stopped":"close O-...-1 rejected","ts_event":1765000001500000000}
+```
+
+Plans split into frames bounded by `MAX_LINE_BYTES`, with `last: true` only on the final frame. Each leg has its own
+order id; all order events carry the intent's command id. `cut` is the unsent decimal excess or null.
+`netting_status` reports `unknown` after a leg's submission deadline, or `not_sent` for an unsent stopped leg;
+`stopped` is omitted unless the plan stopped. Planning, deadline and stop timestamps use the node clock.
+An unresolved unknown marks an open virtual position's `unknown` field and blocks market intents. A late outcome
+clears that flag and never resumes a stopped entry. Nothing is resent. Only one intent may progress per account
+and instrument; changing to raw while intents progress is refused, naming the counts of open algorithm orders and intents.
+A new member beyond the 200-member cycle bound is refused; adding to an existing member remains allowed.
+`mixed_position` refuses a market intent before any order exists, names both side quantities and asks the user to
+keep a side or close the position. The Gateway currently ignores the plan and status lines.
+
 ### `clx_plan`
 
 The actions of a `panic_close`, sent right after its `command_received` and before any of their events.
@@ -542,7 +570,7 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 {"v":1,"type":"error","command_id":"0b9c...","code":"unknown_account","message":"account SIM-009 is not configured"}
 ```
 
-Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
+Codes: `mixed_position` (a market intent on joined positions on both sides), `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
 `unknown_position`, `not_owned` (`close_position`),
 `invalid_value` (also an empty, blank or repeated `panic_close` account list), `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a

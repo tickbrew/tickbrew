@@ -54,6 +54,7 @@ impl Member {
     }
 }
 struct Cycle {
+    unknown: bool,
     members: Vec<Member>,
     opened: u64,
     last_average: Option<String>,
@@ -164,7 +165,7 @@ impl Cycle {
             unrealized_pnl: unrealized,
             currency: self.members[0].currency.clone(),
             position_ids: self.members.iter().map(|m| m.id.clone()).collect(),
-            unknown: false,
+            unknown: self.unknown && open,
             ts_opened: self.opened,
             ts_closed: if open {
                 None
@@ -201,6 +202,70 @@ pub struct Tracker {
     classified: BTreeMap<(String, String, String, u64), bool>,
 }
 impl Tracker {
+    /// Current open members and total cycle size for market-intent planning.
+    pub fn open_members(
+        &self,
+        account: &str,
+        symbol: &str,
+    ) -> (Vec<crate::netting::Member>, usize) {
+        let Some(cycle) = self.cycles.get(&(account.into(), symbol.into())) else {
+            return (vec![], 0);
+        };
+        if !cycle.open() {
+            return (vec![], 0);
+        }
+        (
+            cycle
+                .members
+                .iter()
+                .filter(|m| m.open())
+                .map(|m| crate::netting::Member {
+                    id: m.id.clone(),
+                    ts_opened: m.opened,
+                    side: m.side,
+                    quantity: m.quantity,
+                })
+                .collect(),
+            cycle.members.len(),
+        )
+    }
+
+    /// Identity of the currently open cycle, even when its open members changed.
+    pub fn open_cycle(&self, account: &str, symbol: &str) -> Option<u64> {
+        self.cycles
+            .get(&(account.into(), symbol.into()))
+            .filter(|c| c.open())
+            .map(|c| c.opened)
+    }
+
+    /// Publish an outcome deadline change using the node clock.
+    pub fn set_unknown(
+        &mut self,
+        account: &str,
+        symbol: &str,
+        unknown: bool,
+        ts: u64,
+    ) -> Option<EngineMessage> {
+        let cycle = self.cycles.get_mut(&(account.into(), symbol.into()))?;
+        let unknown = unknown && cycle.open();
+        if cycle.unknown == unknown {
+            return None;
+        }
+        cycle.unknown = unknown;
+        let mut line = cycle.pending.take().or_else(|| cycle.emitted.clone())?;
+        if let EngineMessage::VirtualPosition {
+            unknown: value,
+            ts_event,
+            ..
+        } = &mut line
+        {
+            *value = unknown;
+            *ts_event = ts;
+        }
+        cycle.emitted = Some(line.clone());
+        Some(line)
+    }
+
     /// Label original startup events after the complete restored cache has been classified.
     pub fn annotate(&self, message: &mut EngineMessage) {
         if let EngineMessage::PositionEvent {
@@ -346,6 +411,7 @@ impl Tracker {
             self.cycles.insert(
                 key.clone(),
                 Cycle {
+                    unknown: false,
                     members: vec![],
                     opened: member.opened,
                     last_average: None,
@@ -395,6 +461,7 @@ impl Tracker {
         cycle.pending = None;
         // Position changes bypass throttling; PnL-only emissions retain their own window.
         if !cycle.open() {
+            cycle.unknown = false;
             cycle.deadline = None;
         }
         let mut lines = vec![message];

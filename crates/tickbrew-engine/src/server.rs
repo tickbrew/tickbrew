@@ -926,6 +926,23 @@ fn repeat_before_target(
     send: &dyn Fn(&EngineMessage),
 ) -> bool {
     let registry = shared.registry();
+    if let Some(owner) = registry
+        .netting_commands
+        .get(&node::command_key(order_command_id))
+    {
+        if owner == account && kind != CommandKind::Submit && !registry.commands.contains_key(key) {
+            send(&EngineMessage::Error {
+                command_id: Some(command_id.to_owned()),
+                code: ErrorCode::InvalidState,
+                message: "cancel_order and modify_order cannot change a released netting intent"
+                    .into(),
+            });
+            return true;
+        }
+        if owner != account && registry.commands.contains_key(key) {
+            return answer_repeat(&registry, key, kind, "different account", command_id, send);
+        }
+    }
     // An order that is not this account's (or not known) never matches the recorded target.
     let target = registry
         .locate(order_command_id, account)
