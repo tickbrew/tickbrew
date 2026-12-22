@@ -719,3 +719,15 @@ strategy applies when the maintainer asks to publish.
   the last PnL change of a 500 ms window is emitted; `virtual_position` retained for simulated accounts too. T7c split
   (rule 9): T7c1 settings, OMS, guard and exit status; T7c2 virtual position and wire. Codex `gpt-6.1-sol`, one after
   the other (same files).
+- **L41 (2026-12-21, orchestrator).** T7c1 `5147b82` (Codex `gpt-6.1-sol`, one run; RED observed for the proto and
+  acceptance rules only, the guard, ordering and closed-channel tests were written after the code). Diff inside the 8
+  declared surfaces; the orchestrator's run outside the sandbox: workspace 796 passed, 0 failed, 1 ignored, clippy
+  `-D warnings` and fmt clean. Suites now run in parallel processes (`/var/tmp/tickbrew-phase2/bin/suite.sh`; the
+  `protocol` tests are serialized only inside one process and share no state). Neon on `5147b82` (`review-t7c1.md`),
+  T7c1 reopened: blocker, confirmed: the node acknowledges the committed settings when it queues the reply, before the
+  forwarder delivered it, so a direct answer can overtake it, a half-closed client loses it and a fast reconnect
+  replays the old settings; major: tests that pass without the behavior (one stub hid the blocker); minors: a stopping
+  node may allow a candidate, exit 2 does not wait for the node to close. Pre-existing, confirmed by reading and not
+  reproduced: `is_pure_exit` reads the cTrader placeholder OMS (`Netting`), so a hedging cTrader account can take the
+  conversion route `together`, against `docs/protocol-v1.md`; fixed in the same batch. The batch
+  (`t7c1-fix-prompt.md`) runs after T7c2, which edits the same files.
