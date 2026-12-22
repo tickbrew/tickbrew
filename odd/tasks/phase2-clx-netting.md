@@ -813,3 +813,11 @@ strategy applies when the maintainer asks to publish.
   left `unknown` could hide a real position after an engine restart with `external_positions = apart` (needs a Gateway
   that reconnects to the engine, which it does not do today; settle it before adding that); after a Gateway restart the
   snapshots of several legs with one `command_id` overwrite one record (to check with T7e2).
+- **L54 (2026-12-22, orchestrator).** T7e1 `248268f` (Codex `gpt-6.1-sol`; RED observed for the protocol tests, the queue
+  and node regression tests were added after the code): diff inside its declared surfaces and read; workspace on top of
+  T7f1 920 passed, 0 failed, 1 ignored, clippy and fmt clean; Neon review running. Seen on reading, not reproduced:
+  `drive_releases` plans a released order without looking at an active panic close of its account. Neon on T7f1
+  (`review-t7f1.md`): two blockers (`invalid_state` of a settings `set` answered `400`; child orders of one command
+  without a plan overwrite one record), four majors, four minors; the first blocker confirmed by reading, the writer
+  confirms the others before changing code. T7f1 reopened; its batch (`t7f1-fix-prompt.md`) runs on `tickbrew-writer`.
+  The contract gained the rule for child orders without a plan and the mode lookup by the engine's account id.
