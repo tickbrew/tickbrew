@@ -51,6 +51,11 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   the server reads no further line from that connection. A `submit_order` received after the reply is planned with
   the new settings (tested). The 200-member bound (§ Virtual position) is checked in (1); a member that opens during
   (2) is accepted in (3) even above it (the bound then refuses only new entries).
+- Refusal order of a `set`: `unknown_account`, `invalid_value`, `unsupported_setting` of a value no account supports,
+  then the node's: `unsupported_setting` (native netting OMS, 200-member bound), `invalid_state` (the `raw` guard).
+  The node knows each account's OMS (configured, or resolved at connect). The reply passes through the forwarder with
+  its `command_id`; the retained copy has `command_id: null`. If the node thread is gone the engine is stopping: no
+  answer is invented and the connection ends.
 - `set` refusals map in the Gateway: `invalid_state` → `409` `conflict`; the others as today.
 
 ## Architecture
@@ -85,11 +90,18 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   opens on a `netting` account (or the moment the account switches to `netting`, for positions already open), its
   strategy is TickBrew's, or it is external and `external_positions = join`. Membership never changes afterwards. An
   external position with `apart` is listed as a real position.
+- Engine start counts as a switch: membership is not persisted, so the positions already open (restored or reconciled)
+  of a persisted `netting` account are classified with the settings of that moment, never refused by the bound, and
+  their `virtual_position` lines precede readiness. A `set` that keeps `netting` changes no membership.
+- `netting` → `raw` drops the account's cycles without a line: the `account_settings` line with `raw` tells every
+  receiver (the engine's retained lines and the Gateway) to discard that account's `virtual_position` records that
+  are not `closed`. A later switch starts new cycles from the positions open then.
 - A cycle starts when a member opens while none is open and ends when the last open member closes. `ts_opened` is
   fixed at the cycle's start (the first member's); `ts_closed` is the last close's.
 - Values: `quantity` = the absolute value of the members' signed open sum, `side` `long`, `short` or `flat`;
   `avg_px_open` = volume-weighted average of the open members' `avg_px_open` (NautilusTrader's, from fills; with one
-  member, its value); `realized_pnl` = the sum over the cycle's members; `unrealized_pnl` = the sum of NautilusTrader's
+  member, its value); `realized_pnl` = the sum over the cycle's members of the value in each one's last
+  `position_event` (so it always agrees with the lines a client saw); `unrealized_pnl` = the sum of NautilusTrader's
   `Position::unrealized_pnl` per open member, a long valued at the latest bid and a short at the latest ask of the
   account's quotes, `null` until a quote exists; `currency` = the members' settlement currency; `position_ids` = every
   member of the cycle, open or closed.
@@ -102,13 +114,15 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   from flat) is shown only on its intent's record.
 - `virtual_id`: `virtual-<symbol>` (the wire symbol), opaque to clients; no real position id starts with `virtual-`.
 - Emission, for `netting` accounts only: a `virtual_position` line after every change of the values above and, for
-  the PnL, at most once every 500 ms per open cycle while it changes. `ts_event` is the triggering event's (the
+  the PnL, at most once every 500 ms per open cycle while it changes; the last change inside a window is emitted when
+  the window ends, never lost. `ts_event` is the triggering event's (the
   position event's or the quote's); a line caused by a settings change uses the node clock (NautilusTrader's
   `timestamp_ns`), the only line that does. `position_event` gains `virtual_id` for a member (omitted otherwise), so
   the Gateway knows a position's membership from its own event.
 - Bound: a cycle holds at most 200 members. An entry that would open a 201st is refused with `invalid_state`; a
   switch to `netting` with more than 200 open members in one instrument is refused with `unsupported_setting`.
-- The engine retains the latest `virtual_position` of every cycle like `position_event` lines and replays them to a
+- The engine retains the latest `virtual_position` of every cycle, keyed like `position_event` lines (account,
+  `virtual_id`, `ts_opened`) but for every account, simulated ones included, and replays them to a
   Gateway after every `position_event` and before every `account_settings` (`docs/protocol-v1.md` § `account_settings`,
   replay order: `account_update`, `account_balance`, `position_event`, `virtual_position`, `account_settings`,
   `order_snapshot`).
@@ -282,6 +296,7 @@ Gateway → engine:
 | T7a | proto, engine, gateway, tickbrew | `warnings` → `warnings_popup`, `warnings_confirm` | none (unpublished format, no file exists) |
 | T7b | ctrader-adapter | § cTrader adapter | item 1 (orders at a venue) |
 | T7c | proto, engine | two-phase `set` with the node; netting acceptance (cTrader OMS at connect); the `raw` guard for open `TICKBREW-NETTING` orders (T7c defines the id constant; T7d adds the intents check); membership, `virtual_position`, `position_event.virtual_id`, retention and replay | items 4 (settings vs node ordering) |
+| | | T7c lands as two commits: T7c1 (settings, OMS, guard, exit status) and T7c2 (virtual position and wire; `virtual_id` also touches the Gateway's constructors, with no change of its bodies) | |
 | T7d | proto, engine | planner, intent table and its refusals, market intents, `netting_plan`, `netting_status`, close and keep of a virtual position, CLX adoption and stop, `mixed_position` | items 1 and 4 |
 | T7e | engine | held orders, the algorithm, queue, release planning, `stop_limit` refusal, restart order and `rebuild_orders` | items 1 and 4 |
 | T7f | gateway, tickbrew | § Gateway, § CLI, docs | item 2 (new `exec` operation) |
