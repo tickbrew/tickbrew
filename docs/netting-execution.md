@@ -313,6 +313,11 @@ Gateway → engine:
 - `virtual_position` lines of a `raw` account are stored without notifying `<account>/positions` watchers; the
   `account_settings` line that switches the account to `netting` then sends one snapshot.
 - Refusals arrive as an `error` and leave the record `refused` with that code, as today.
+- Several child orders of one `command_id` without a plan (the plan is not replayed after a Gateway or engine restart):
+  from the second distinct `client_order_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`
+  with one leg per child order (`close` when its snapshot names `closes_position`, else `entry`). `<s>` follows the
+  rule above, and every open child keeps its position's close reservation.
+- `position_mode` is looked up by the engine's account id, so a later change of the canonical name keeps it.
 
 ## CLI
 
