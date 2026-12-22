@@ -153,6 +153,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         Ok(Ok(())) => {}
         Ok(Err(node::ReadyError::Configuration(message))) => {
             eprintln!("tickbrew-engine: {message}");
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut node.finished).await;
             return Ok(2);
         }
         Ok(Err(node::ReadyError::Startup(e))) => anyhow::bail!("node failed to start: {e}"),
@@ -189,11 +190,11 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     // What the node announced before it was ready (the cTrader account) is known to the server before the first
     // connection can send a command, whatever order the tasks run in.
     while let Ok(msg) = output.try_recv() {
-        shared.forward(&msg);
+        shared.forward_report(msg);
     }
     let forwarder = tokio::spawn(async move {
         while let Some(msg) = output.recv().await {
-            forward_shared.forward(&msg);
+            forward_shared.forward_report(msg);
         }
     });
     let acceptor = tokio::spawn(server::accept_loop(

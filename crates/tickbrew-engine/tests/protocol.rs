@@ -6013,11 +6013,13 @@ fn settings_netting_acceptance_refusal_order_and_restart() {
         drop(client);
         engine.child.kill().unwrap();
         engine.child.wait().unwrap();
-        std::fs::write(
-            &settings,
-            r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
-        )
-        .unwrap();
+        if expected.is_some() {
+            std::fs::write(
+                &settings,
+                r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+            )
+            .unwrap();
+        }
         let _ = std::fs::remove_file(&engine.socket);
         engine.child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
             .args([

@@ -216,6 +216,13 @@ impl Shared {
 
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
     /// balances are also kept for a connection that comes later.
+    pub(crate) fn forward_report(&self, mut report: node::NodeReport) {
+        self.forward(&report);
+        if let Some(reply) = report.acknowledgement.take() {
+            let _ = reply.send(());
+        }
+    }
+
     pub fn forward(&self, report: &impl node::ReportView) {
         let (msg, snapshot) = report.parts();
         let client = self.client.lock().unwrap();
@@ -2154,6 +2161,7 @@ mod replay_tests {
         shared.forward(&node::NodeReport {
             message: event.clone(),
             snapshot: Some(snapshot),
+            acknowledgement: None,
         });
         line.clear();
         reader.read_line(&mut line).await.unwrap();
@@ -2388,6 +2396,12 @@ mod settings_tests {
         )
         .unwrap();
         let forward = Arc::clone(&shared);
+        let (output, mut reports) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                forward.forward_report(report);
+            }
+        });
         let state = Arc::new(Mutex::new(shared.settings.lock().unwrap().snapshot()));
         let node_state = state.clone();
         tokio::spawn(async move {
@@ -2409,13 +2423,15 @@ mod settings_tests {
                         let _ = reply.send(result);
                     }
                     NodeCommand::FinishSettings { committed, reply } => {
-                        if let Some((account, candidate)) = pending.take()
-                            && let Some(message) = committed
-                        {
-                            node_state.lock().unwrap().insert(account, candidate);
-                            forward.forward(&message);
-                        }
-                        let _ = reply.send(());
+                        node::finish_settings(
+                            &mut pending,
+                            committed,
+                            reply,
+                            &node::Output::Node(output.clone()),
+                            |account, candidate| {
+                                node_state.lock().unwrap().insert(account, candidate);
+                            },
+                        );
                     }
                     other => panic!("unexpected command: {other:?}"),
                 }
@@ -2612,6 +2628,232 @@ mod settings_order_tests {
     }
 
     #[tokio::test]
+    async fn settings_dropped_forwarder_ends_connection() {
+        let (node, mut commands) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let owner = shared.clone();
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        for _ in 0..=shared.accounts.len() {
+            assert!(line(&mut read).await.is_some());
+        }
+        write
+            .write_all(format!("{SET}\n").as_bytes())
+            .await
+            .unwrap();
+        let Some(NodeCommand::PrepareSettings {
+            account,
+            candidate,
+            reply,
+        }) = commands.recv().await
+        else {
+            panic!("prepare")
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(NodeCommand::FinishSettings { committed, reply }) = commands.recv().await else {
+            panic!("finish")
+        };
+        let (output, reports) = mpsc::unbounded_channel();
+        node::finish_settings(
+            &mut Some((account, candidate)),
+            committed,
+            reply,
+            &node::Output::Node(output),
+            |_, _| {},
+        );
+        drop(reports);
+        assert_eq!(line(&mut read).await, None);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_save_failure_sends_drop_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (node, mut commands) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        shared.install_settings(
+            crate::settings::SettingsStore::load(
+                Some(&path),
+                shared.accounts.iter().map(|a| a.name.clone()),
+            )
+            .unwrap(),
+        );
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+        let owner = shared.clone();
+        let task = tokio::spawn(async move {
+            let replies = Mutex::new(Vec::new());
+            assert!(
+                handle_settings(&owner, SET, decode_gateway(SET).unwrap(), &|m| replies
+                    .lock()
+                    .unwrap()
+                    .push(m.clone()))
+                .await
+            );
+            replies.into_inner().unwrap()
+        });
+        let Some(NodeCommand::PrepareSettings { reply, .. }) = commands.recv().await else {
+            panic!("prepare")
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(NodeCommand::FinishSettings { committed, reply }) = commands.recv().await else {
+            panic!("drop command")
+        };
+        assert!(
+            committed.is_none(),
+            "save failure must send the drop command"
+        );
+        reply.send(()).unwrap();
+        let replies = task.await.unwrap();
+        assert!(matches!(
+            replies.as_slice(),
+            [EngineMessage::Error {
+                code: ErrorCode::SettingsNotSaved,
+                ..
+            }]
+        ));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn settings_real_forwarder_orders_ping_half_close_and_reconnect() {
+        for (half_close, disconnect) in [(false, false), (true, false), (false, true)] {
+            let (node, mut commands) = mpsc::unbounded_channel();
+            let (exit, _) = mpsc::unbounded_channel();
+            let shared = Shared::new(
+                EngineConfig::dev(),
+                node,
+                Commands::default(),
+                None,
+                None,
+                exit,
+            )
+            .unwrap();
+            let owner = shared.clone();
+            let (peer, socket) = UnixStream::pair().unwrap();
+            let connection = tokio::spawn(async move { handle_connection(socket, &owner).await });
+            let (read, mut write) = peer.into_split();
+            let mut read = BufReader::new(read);
+            for _ in 0..=shared.accounts.len() {
+                assert!(line(&mut read).await.is_some());
+            }
+            write
+                .write_all(
+                    format!("{SET}\n{{\"v\":1,\"type\":\"ping\",\"nonce\":88}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            if half_close {
+                write.shutdown().await.unwrap();
+            }
+            let Some(NodeCommand::PrepareSettings {
+                account,
+                candidate,
+                reply,
+            }) = commands.recv().await
+            else {
+                panic!("prepare")
+            };
+            reply.send(Ok(())).unwrap();
+            let Some(NodeCommand::FinishSettings {
+                committed: Some(message),
+                reply,
+            }) = commands.recv().await
+            else {
+                panic!("commit")
+            };
+            let (output, mut reports) = mpsc::unbounded_channel();
+            let mut pending = Some((account, candidate));
+            node::finish_settings(
+                &mut pending,
+                Some(message.clone()),
+                reply,
+                &node::Output::Node(output),
+                |_, _| {},
+            );
+            // Hold the real output queue: a direct pong or EOF must not overtake the queued report.
+            tokio::task::yield_now().await;
+            let mut premature = String::new();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), read.read_line(&mut premature))
+                    .await
+                    .is_err(),
+                "overtook settings: {premature:?}"
+            );
+            if disconnect {
+                drop(read);
+                drop(write);
+                shared.forward_report(reports.recv().await.unwrap());
+            } else {
+                shared.forward_report(reports.recv().await.unwrap());
+                assert_eq!(line(&mut read).await, Some(message));
+                assert_eq!(
+                    line(&mut read).await,
+                    Some(EngineMessage::Pong { nonce: 88 })
+                );
+                write.shutdown().await.unwrap();
+                assert_eq!(line(&mut read).await, None);
+            }
+            tokio::time::timeout(Duration::from_secs(3), connection)
+                .await
+                .unwrap()
+                .unwrap();
+            let owner = shared.clone();
+            let (peer, socket) = UnixStream::pair().unwrap();
+            let connection = tokio::spawn(async move { handle_connection(socket, &owner).await });
+            let (read, mut write) = peer.into_split();
+            let mut read = BufReader::new(read);
+            assert!(matches!(
+                line(&mut read).await,
+                Some(EngineMessage::Hello { .. })
+            ));
+            for _ in &shared.accounts {
+                let m = line(&mut read).await.unwrap();
+                assert!(matches!(
+                    m,
+                    EngineMessage::AccountSettings {
+                        command_id: None,
+                        ..
+                    }
+                ));
+                if let EngineMessage::AccountSettings {
+                    account, settings, ..
+                } = m
+                    && account == "SIM-001"
+                {
+                    assert_eq!(settings, candidate);
+                }
+            }
+            write.shutdown().await.unwrap();
+            assert_eq!(line(&mut read).await, None);
+            connection.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn settings_burst_waits_for_commit_and_node_output_precedes_reply() {
         let (node, mut commands) = mpsc::unbounded_channel();
         let (exit, _) = mpsc::unbounded_channel();
@@ -2672,10 +2914,16 @@ mod settings_order_tests {
         let forward = shared.clone();
         let forwarder = tokio::spawn(async move {
             while let Some(message) = reports.recv().await {
-                forward.forward(&message);
+                forward.forward_report(message);
             }
         });
-        output.send(EngineMessage::Pong { nonce: 441 }).unwrap();
+        output
+            .send(node::NodeReport {
+                message: EngineMessage::Pong { nonce: 441 },
+                snapshot: None,
+                acknowledgement: None,
+            })
+            .unwrap();
         reply.send(Ok(())).unwrap();
         let Some(NodeCommand::FinishSettings {
             committed: Some(message),
@@ -2697,8 +2945,13 @@ mod settings_order_tests {
             panic!("{message:?}")
         };
         assert_eq!(*applied, candidate);
-        output.send(message.clone()).unwrap();
-        reply.send(()).unwrap();
+        node::finish_settings(
+            &mut Some(("SIM-001".into(), candidate)),
+            Some(message.clone()),
+            reply,
+            &node::Output::Node(output.clone()),
+            |_, _| {},
+        );
         assert!(matches!(
             commands.recv().await,
             Some(NodeCommand::Submit(_))
