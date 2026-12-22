@@ -221,13 +221,17 @@ pub struct Plan {
 pub struct Leg {
     pub client_order_id: String,
     pub kind: NettingLegKind,
-    pub side: Side,
+    /// `None` only for a child order without a plan whose lines never named it.
+    pub side: Option<Side>,
     pub position_id: Option<String>,
     pub quantity: String,
     pub status: Option<State>,
     pub filled_quantity: Option<String>,
     pub avg_px: Option<String>,
     pub reason: Option<String>,
+    /// Why the leg is `unknown`, so that the record can say it again.
+    #[serde(skip)]
+    unknown_reason: Option<UnknownReason>,
 }
 
 impl Leg {
@@ -239,7 +243,8 @@ impl Leg {
 /// The netting part of an intent's record.
 #[derive(Debug, Clone, Serialize)]
 pub struct Netting {
-    pub plan: Plan,
+    /// `None` when the record has several child orders and the Gateway was never given their plan.
+    pub plan: Option<Plan>,
     pub legs: Vec<Leg>,
     pub status: State,
 }
@@ -261,7 +266,7 @@ impl Netting {
             State::Working
         } else if self.counted().any(|l| l.status == Some(State::Unknown)) {
             State::Unknown
-        } else if self.plan.stopped.is_some()
+        } else if self.plan.as_ref().is_some_and(|p| p.stopped.is_some())
             || self.counted().any(|l| l.status != Some(State::Filled))
         {
             State::Incomplete
@@ -358,6 +363,78 @@ pub struct Order {
     pub netting: Option<Netting>,
     #[serde(skip)]
     virtual_target: Option<VirtualTarget>,
+}
+
+impl Order {
+    /// What the record says about its only child order, as a leg.
+    fn own_leg(&self, client_order_id: &str) -> Leg {
+        Leg {
+            client_order_id: client_order_id.to_owned(),
+            kind: if self.closes_position.is_some() {
+                NettingLegKind::Close
+            } else {
+                NettingLegKind::Entry
+            },
+            side: self.side.as_deref().and_then(parse_side),
+            position_id: self.closes_position.clone(),
+            quantity: self.quantity.clone(),
+            status: (!matches!(self.state, State::Forwarded | State::Received))
+                .then_some(self.state),
+            filled_quantity: self.filled_quantity.clone(),
+            avg_px: self.avg_px.clone(),
+            reason: self.reason.clone(),
+            unknown_reason: self.unknown_reason.filter(|_| self.state == State::Unknown),
+        }
+    }
+
+    /// Whether a close of the real position `position_id` must wait for this record.
+    fn reserves(&self, position_id: &str) -> bool {
+        match &self.netting {
+            Some(netting) => {
+                self.state != State::Refused
+                    && netting.legs.iter().any(|leg| {
+                        leg.kind == NettingLegKind::Close
+                            && leg.position_id.as_deref() == Some(position_id)
+                            && !leg.is_settled()
+                    })
+            }
+            None => self.closes_position.as_deref() == Some(position_id) && self.state.is_working(),
+        }
+    }
+}
+
+fn parse_side(side: &str) -> Option<Side> {
+    match side {
+        "buy" => Some(Side::Buy),
+        "sell" => Some(Side::Sell),
+        _ => None,
+    }
+}
+
+fn side_name(side: Side) -> &'static str {
+    match side {
+        Side::Buy => "buy",
+        Side::Sell => "sell",
+    }
+}
+
+/// An order event may only report the quantities filled and remaining: one of them is the order's quantity
+/// when it is the whole of it, otherwise it is left unspecified.
+fn reported_quantity(
+    quantity: Option<&String>,
+    state: State,
+    filled_qty: Option<&String>,
+    leaves_qty: Option<&String>,
+) -> String {
+    if let Some(quantity) = quantity {
+        quantity.clone()
+    } else if state == State::Filled {
+        filled_qty.cloned().unwrap_or_default()
+    } else if filled_qty.is_some_and(|q| !q.is_empty() && q.chars().all(|c| c == '0' || c == '.')) {
+        leaves_qty.cloned().unwrap_or_default()
+    } else {
+        String::new()
+    }
 }
 
 /// The validated parameters of a submit or a close.
@@ -461,6 +538,8 @@ struct Inner {
     settings_ids: HashSet<String>,
     /// Legs of the `netting_plan` lines received so far of a plan still incomplete.
     plan_legs: HashMap<String, Vec<NettingLeg>>,
+    /// Lines that wait for the last line of their command's `netting_plan`.
+    early: HashMap<String, Vec<(EngineMessage, Option<NewOrder>)>>,
     link_up: bool,
 }
 
@@ -666,9 +745,9 @@ impl Inner {
         event: OrderEventKind,
         reason: Option<&String>,
         ts_event: u64,
-    ) {
+    ) -> bool {
         let Some(at) = cause.and_then(|cause| self.command_at(cause)) else {
-            return;
+            return false;
         };
         let (to, why) = match event {
             OrderEventKind::PendingCancel | OrderEventKind::PendingUpdate => {
@@ -678,12 +757,13 @@ impl Inner {
             OrderEventKind::CancelRejected | OrderEventKind::ModifyRejected => {
                 (CommandState::Rejected, reason.cloned())
             }
-            _ => return,
+            _ => return false,
         };
-        self.move_command(at, to, why, None, Some(ts_event));
+        self.move_command(at, to, why, None, Some(ts_event))
     }
 
-    fn has_plan(&self, command_id: &str) -> bool {
+    /// Whether the record follows its child orders one by one.
+    fn has_legs(&self, command_id: &str) -> bool {
         self.by_command
             .get(&key(command_id))
             .is_some_and(|&idx| self.orders[idx].netting.is_some())
@@ -709,6 +789,13 @@ impl Inner {
         };
         let id = key(command_id);
         let &idx = self.by_command.get(&id)?;
+        // A record takes one plan, and never after it ended.
+        let order = &self.orders[idx];
+        if order.netting.as_ref().is_some_and(|n| n.plan.is_some()) || order.state.is_terminal() {
+            self.plan_legs.remove(&id);
+            self.early.remove(&id);
+            return None;
+        }
         self.plan_legs
             .entry(id.clone())
             .or_default()
@@ -718,30 +805,41 @@ impl Inner {
         }
         let legs = self.plan_legs.remove(&id).unwrap_or_default();
         let order = &mut self.orders[idx];
-        order.side = side.map(|side| {
-            match side {
-                Side::Buy => "buy",
-                Side::Sell => "sell",
-            }
-            .to_owned()
-        });
+        // What was already reported about these orders, a held primary's own events included.
+        let known: Vec<Leg> = match order.netting.take() {
+            Some(netting) => netting.legs,
+            None => order
+                .client_order_id
+                .as_deref()
+                .map(|id| order.own_leg(id))
+                .filter(|leg| leg.status.is_some_and(|s| s != State::Unknown))
+                .into_iter()
+                .collect(),
+        };
+        order.side = side.map(|side| side_name(side).to_owned());
         order.quantity = quantity.clone();
         order.netting = Some(Netting {
             legs: legs
                 .iter()
-                .map(|leg| Leg {
-                    client_order_id: leg.client_order_id.clone(),
-                    kind: leg.kind,
-                    side: leg.side,
-                    position_id: leg.position_id.clone(),
-                    quantity: leg.quantity.clone(),
-                    status: None,
-                    filled_quantity: None,
-                    avg_px: None,
-                    reason: None,
+                .map(|leg| {
+                    let before = known
+                        .iter()
+                        .find(|k| k.client_order_id == leg.client_order_id);
+                    Leg {
+                        client_order_id: leg.client_order_id.clone(),
+                        kind: leg.kind,
+                        side: Some(leg.side),
+                        position_id: leg.position_id.clone(),
+                        quantity: leg.quantity.clone(),
+                        status: before.and_then(|k| k.status),
+                        filled_quantity: before.and_then(|k| k.filled_quantity.clone()),
+                        avg_px: before.and_then(|k| k.avg_px.clone()),
+                        reason: before.and_then(|k| k.reason.clone()),
+                        unknown_reason: before.and_then(|k| k.unknown_reason),
+                    }
                 })
                 .collect(),
-            plan: Plan {
+            plan: Some(Plan {
                 command_id: command_id.clone(),
                 account: account.clone(),
                 symbol: symbol.clone(),
@@ -753,10 +851,10 @@ impl Inner {
                 cut: cut.clone(),
                 ts_event: *ts_event,
                 stopped: None,
-            },
+            }),
             status: State::Working,
         });
-        self.settle(idx, Some(*ts_event), UnknownReason::DeadlineExpired);
+        self.settle(idx, Some(*ts_event));
         Some(self.orders[idx].clone())
     }
 
@@ -778,6 +876,7 @@ impl Inner {
             return None;
         }
         leg.status = Some(status);
+        leg.unknown_reason = None;
         if let Some(filled) = filled_quantity {
             leg.filled_quantity = Some(filled.to_owned());
         }
@@ -787,18 +886,130 @@ impl Inner {
         if let Some(reason) = reason {
             leg.reason = Some(reason.to_owned());
         }
-        self.settle(idx, Some(ts_event), UnknownReason::DeadlineExpired);
+        self.settle(idx, Some(ts_event));
         Some(self.orders[idx].clone())
     }
 
-    /// Gives a record with a plan the state its legs add up to. `unknown_reason` applies if that is `unknown`.
-    fn settle(&mut self, idx: usize, ts_event: Option<u64>, unknown_reason: UnknownReason) {
+    /// The first line of a second child order turns a record into one with a leg per child, without a plan.
+    /// Later lines add their own leg, and may name the position it closes.
+    fn adopt_child(&mut self, msg: &EngineMessage, reported: Option<&NewOrder>) {
+        let (command_id, client_order_id) = match msg {
+            EngineMessage::OrderSnapshot {
+                command_id,
+                client_order_id,
+                ..
+            }
+            | EngineMessage::OrderEvent {
+                command_id,
+                client_order_id,
+                ..
+            } => (command_id, client_order_id),
+            _ => return,
+        };
+        let Some(&idx) = self.by_command.get(&key(command_id)) else {
+            return;
+        };
+        let order = &mut self.orders[idx];
+        let snapshot = matches!(msg, EngineMessage::OrderSnapshot { .. });
+        // A snapshot of an unconfigured or another account is refused by the arm that applies it.
+        if client_order_id.is_empty()
+            || (snapshot && reported.is_none_or(|r| r.account != order.account))
+        {
+            return;
+        }
+        if order.netting.is_none() {
+            let Some(first) = order.client_order_id.as_deref() else {
+                return;
+            };
+            if first == client_order_id {
+                return;
+            }
+            let first = order.own_leg(first);
+            order.netting = Some(Netting {
+                plan: None,
+                legs: vec![first],
+                status: order.state,
+            });
+            // The price was the first child's; each leg has its own.
+            order.avg_px = None;
+        }
+        let Some(netting) = order.netting.as_mut().filter(|n| n.plan.is_none()) else {
+            return;
+        };
+        let (side, quantity) = match msg {
+            EngineMessage::OrderSnapshot { side, quantity, .. } => (Some(*side), quantity.clone()),
+            EngineMessage::OrderEvent {
+                status,
+                quantity,
+                filled_qty,
+                leaves_qty,
+                ..
+            } => (
+                reported.and_then(|r| parse_side(&r.side)),
+                reported_quantity(
+                    quantity.as_ref(),
+                    State::from(*status),
+                    filled_qty.as_ref(),
+                    leaves_qty.as_ref(),
+                ),
+            ),
+            _ => return,
+        };
+        let position_id = reported.and_then(|r| r.closes_position.clone());
+        let kind = if position_id.is_some() {
+            NettingLegKind::Close
+        } else {
+            NettingLegKind::Entry
+        };
+        match netting.leg(client_order_id) {
+            Some(leg) => {
+                if leg.position_id.is_none() && position_id.is_some() {
+                    leg.position_id = position_id;
+                    leg.kind = kind;
+                }
+            }
+            None => netting.legs.push(Leg {
+                client_order_id: client_order_id.clone(),
+                kind,
+                side,
+                position_id,
+                quantity,
+                status: None,
+                filled_quantity: None,
+                avg_px: None,
+                reason: None,
+                unknown_reason: None,
+            }),
+        }
+    }
+
+    /// Gives a record with legs the state they add up to.
+    fn settle(&mut self, idx: usize, ts_event: Option<u64>) {
         let order = &mut self.orders[idx];
         let Some(netting) = order.netting.as_mut() else {
             return;
         };
         netting.status = netting.outcome();
         let state = netting.status;
+        // Without a plan, the side and quantity of the record are what its children add up to.
+        if netting.plan.is_none() {
+            let side = netting.legs.first().and_then(|l| l.side);
+            order.side = side
+                .filter(|side| netting.legs.iter().all(|l| l.side == Some(*side)))
+                .map(|side| side_name(side).to_owned());
+            order.quantity = if netting.legs.iter().all(|l| !l.quantity.is_empty()) {
+                netting
+                    .legs
+                    .iter()
+                    .fold("0".to_owned(), |sum, l| add_decimals(&sum, &l.quantity))
+            } else {
+                String::new()
+            };
+        }
+        let lost = netting.counted().any(|l| {
+            l.status == Some(State::Unknown)
+                && l.unknown_reason == Some(UnknownReason::EngineLinkLost)
+        });
         order.filled_quantity = Some(
             netting
                 .counted()
@@ -810,7 +1021,11 @@ impl Inner {
                 order.late = true;
             }
             if state == State::Unknown {
-                order.unknown_reason = Some(unknown_reason);
+                order.unknown_reason = Some(if lost {
+                    UnknownReason::EngineLinkLost
+                } else {
+                    UnknownReason::DeadlineExpired
+                });
             }
             order.state = state;
             order.history.push(HistoryEntry {
@@ -837,6 +1052,7 @@ impl Inner {
         for leg in &mut netting.legs {
             if !leg.is_settled() {
                 leg.status = Some(State::Unknown);
+                leg.unknown_reason = Some(UnknownReason::EngineLinkLost);
                 changed = true;
             }
         }
@@ -887,6 +1103,7 @@ impl OrderBook {
                 clx_ids: HashSet::new(),
                 settings_ids: HashSet::new(),
                 plan_legs: HashMap::new(),
+                early: HashMap::new(),
                 link_up: false,
             }),
             hub,
@@ -998,11 +1215,10 @@ impl OrderBook {
             return existing;
         }
         if let Some(position_id) = &new.closes_position
-            && inner.orders.iter().any(|order| {
-                order.account == new.account
-                    && order.closes_position.as_ref() == Some(position_id)
-                    && order.state.is_working()
-            })
+            && inner
+                .orders
+                .iter()
+                .any(|order| order.account == new.account && order.reserves(position_id))
         {
             return Submitted::CloseInFlight;
         }
@@ -1222,7 +1438,14 @@ impl OrderBook {
     pub fn link_lost(&self) {
         let mut inner = self.lock();
         inner.link_up = false;
-        inner.plan_legs.clear();
+        // A plan that will never complete: its records take the lines that waited for it.
+        let collecting: Vec<String> = inner.plan_legs.drain().map(|(id, _)| id).collect();
+        for id in collecting {
+            for (line, reported) in inner.early.remove(&id).unwrap_or_default() {
+                self.apply_line(&mut inner, &line, reported);
+            }
+        }
+        inner.early.clear();
         for idx in 0..inner.orders.len() {
             let mut changed = if inner.orders[idx].netting.is_some() {
                 inner.lose_legs(idx)
@@ -1263,9 +1486,59 @@ impl OrderBook {
         msg: &EngineMessage,
         reported_order: Option<NewOrder>,
     ) -> Vec<String> {
-        let mut inner = self.lock();
+        self.apply_line(&mut self.lock(), msg, reported_order)
+    }
+
+    /// The child order `client_order_id` of `command_id` is known, with the position it closes.
+    pub(crate) fn knows_close(&self, command_id: &str, client_order_id: &str) -> bool {
+        let inner = self.lock();
+        let Some(&idx) = inner.by_command.get(&key(command_id)) else {
+            return false;
+        };
+        let order = &inner.orders[idx];
+        match &order.netting {
+            Some(netting) => netting
+                .legs
+                .iter()
+                .any(|l| l.client_order_id == client_order_id && l.position_id.is_some()),
+            None => {
+                order.client_order_id.as_deref() == Some(client_order_id)
+                    && order.closes_position.is_some()
+            }
+        }
+    }
+
+    fn apply_line(
+        &self,
+        inner: &mut Inner,
+        msg: &EngineMessage,
+        reported_order: Option<NewOrder>,
+    ) -> Vec<String> {
+        if let EngineMessage::OrderSnapshot { command_id, .. }
+        | EngineMessage::OrderEvent { command_id, .. } = msg
+        {
+            let id = key(command_id);
+            if inner.plan_legs.contains_key(&id) {
+                inner
+                    .early
+                    .entry(id)
+                    .or_default()
+                    .push((msg.clone(), reported_order));
+                return Vec::new();
+            }
+        }
+        inner.adopt_child(msg, reported_order.as_ref());
         let changed = match msg {
-            EngineMessage::NettingPlan { .. } => inner.apply_plan(msg),
+            EngineMessage::NettingPlan { command_id, .. } => {
+                if let Some(order) = inner.apply_plan(msg) {
+                    self.publish(&order);
+                    for (line, reported) in inner.early.remove(&key(command_id)).unwrap_or_default()
+                    {
+                        self.apply_line(inner, &line, reported);
+                    }
+                }
+                None
+            }
             EngineMessage::NettingStatus {
                 command_id,
                 legs,
@@ -1276,6 +1549,17 @@ impl OrderBook {
                 let Some(&idx) = inner.by_command.get(&key(command_id)) else {
                     return Vec::new();
                 };
+                let order = &inner.orders[idx];
+                // Its plan is still to come: the line applies to the legs the plan names.
+                if order.netting.as_ref().is_none_or(|n| n.plan.is_none())
+                    && !order.state.is_terminal()
+                {
+                    inner
+                        .early
+                        .entry(key(command_id))
+                        .or_default()
+                        .push((msg.clone(), None));
+                }
                 let Some(netting) = inner.orders[idx].netting.as_mut() else {
                     return Vec::new();
                 };
@@ -1284,16 +1568,23 @@ impl OrderBook {
                         continue;
                     };
                     if !leg.status.is_some_and(State::has_ended) {
+                        if reported.status == NettingLegStatus::Unknown
+                            && leg.status != Some(State::Unknown)
+                        {
+                            leg.unknown_reason = Some(UnknownReason::DeadlineExpired);
+                        }
                         leg.status = Some(match reported.status {
                             NettingLegStatus::Unknown => State::Unknown,
                             NettingLegStatus::NotSent => State::NotSent,
                         });
                     }
                 }
-                if stopped.is_some() {
-                    netting.plan.stopped = stopped.clone();
+                if let Some(plan) = netting.plan.as_mut()
+                    && stopped.is_some()
+                {
+                    plan.stopped = stopped.clone();
                 }
-                inner.settle(idx, Some(*ts_event), UnknownReason::DeadlineExpired);
+                inner.settle(idx, Some(*ts_event));
                 Some(inner.orders[idx].clone())
             }
             EngineMessage::OrderSnapshot {
@@ -1302,17 +1593,43 @@ impl OrderBook {
                 status,
                 filled_qty,
                 avg_px,
+                venue_order_id,
+                custody,
                 ts_event,
                 ..
-            } if inner.has_plan(command_id) => inner.apply_leg(
-                command_id,
-                client_order_id,
-                State::from(*status),
-                Some(filled_qty),
-                avg_px.as_deref(),
-                None,
-                *ts_event,
-            ),
+            } if inner.has_legs(command_id) => {
+                let Some(seed) = reported_order else {
+                    eprintln!("ignored order_snapshot {command_id}: account is not configured");
+                    return Vec::new();
+                };
+                let order = &mut inner.orders[inner.by_command[&key(command_id)]];
+                if order.account != seed.account {
+                    eprintln!(
+                        "ignored order_snapshot {command_id}: order belongs to another account"
+                    );
+                    return Vec::new();
+                }
+                let open_leg = order
+                    .netting
+                    .as_mut()
+                    .and_then(|netting| netting.leg(client_order_id))
+                    .is_some_and(|leg| !leg.status.is_some_and(State::has_ended));
+                if open_leg && order.client_order_id.as_ref() == Some(client_order_id) {
+                    order.custody = *custody;
+                    if venue_order_id.is_some() {
+                        order.venue_order_id = venue_order_id.clone();
+                    }
+                }
+                inner.apply_leg(
+                    command_id,
+                    client_order_id,
+                    State::from(*status),
+                    Some(filled_qty),
+                    avg_px.as_deref(),
+                    None,
+                    *ts_event,
+                )
+            }
             EngineMessage::OrderEvent {
                 event,
                 status,
@@ -1330,15 +1647,28 @@ impl OrderBook {
                 custody,
                 ts_event,
                 ..
-            } if inner.has_plan(command_id) => {
+            } if inner.has_legs(command_id) => {
                 let idx = inner.by_command[&key(command_id)];
                 let order = &mut inner.orders[idx];
-                let open_leg = order
+                let Some(ended) = order
                     .netting
                     .as_mut()
                     .and_then(|netting| netting.leg(client_order_id))
-                    .is_some_and(|leg| !leg.status.is_some_and(State::has_ended));
-                if !open_leg {
+                    .map(|leg| leg.status.is_some_and(State::has_ended))
+                else {
+                    return Vec::new();
+                };
+                // The leg moves no more, but the event still answers its cancel or modify.
+                if ended {
+                    if inner.answer_command(
+                        cause_command_id.as_deref(),
+                        *event,
+                        reason.as_ref(),
+                        *ts_event,
+                    ) {
+                        let order = inner.orders[idx].clone();
+                        self.publish(&order);
+                    }
                     return Vec::new();
                 }
                 // A held order is the primary of its intent: its record still says where it is held.
@@ -1539,16 +1869,12 @@ impl OrderBook {
                 // At creation the engine may only report quantities remaining and filled. Use an exact
                 // reported value when it is the whole quantity; otherwise leave it unspecified.
                 if order.quantity.is_empty() {
-                    if let Some(quantity) = quantity {
-                        order.quantity = quantity.clone();
-                    } else if state == State::Filled {
-                        order.quantity = filled_qty.clone().unwrap_or_default();
-                    } else if filled_qty
-                        .as_deref()
-                        .is_some_and(|q| !q.is_empty() && q.chars().all(|c| c == '0' || c == '.'))
-                    {
-                        order.quantity = leaves_qty.clone().unwrap_or_default();
-                    }
+                    order.quantity = reported_quantity(
+                        quantity.as_ref(),
+                        state,
+                        filled_qty.as_ref(),
+                        leaves_qty.as_ref(),
+                    );
                 }
                 order.client_order_id = Some(client_order_id.clone());
                 order.custody = *custody;
@@ -1735,7 +2061,7 @@ mod tests {
     fn restored_snapshot(id: &str) -> EngineMessage {
         serde_json::from_value(json!({
             "v":1,"type":"order_snapshot","command_id":id,"account":"SIM-001",
-            "symbol":"RESTORED","client_order_id":"O-restored","venue_order_id":"V-restored",
+            "symbol":"RESTORED","client_order_id":"O-1","venue_order_id":"V-restored",
             "side":"sell","order_type":"stop_limit","quantity":"10","price":"102",
             "trigger_price":"101","status":"partially_filled","filled_qty":"2","avg_px":"100",
             "custody":"local","stop_in_market":null,"reduce_only":true,"closes_position":"P-1",
@@ -1769,7 +2095,7 @@ mod tests {
             json!({
                 "command_id":"AA","path":"SIM-001","symbol":"RESTORED","side":"sell",
                 "order_type":"stop_limit","quantity":"10","price":"102","trigger_price":"101",
-                "state":"partially_filled","client_order_id":"O-restored","venue_order_id":"V-restored",
+                "state":"partially_filled","client_order_id":"O-1","venue_order_id":"V-restored",
                 "filled_quantity":"2","avg_px":"100","fills":[],"reason":null,"unknown_reason":null,
                 "late":false,"stop_in_market":null,"reduce_only":true,"closes_position":"P-1",
                 "converted_from":null,"converted_to":null,"custody":"local","commands":[],
@@ -1933,7 +2259,7 @@ mod tests {
         assert_eq!(order.quantity, "10");
         assert_eq!(order.price.as_deref(), Some("102"));
         assert_eq!(order.trigger_price.as_deref(), Some("101"));
-        assert_eq!(order.client_order_id.as_deref(), Some("O-restored"));
+        assert_eq!(order.client_order_id.as_deref(), Some("O-1"));
         assert_eq!(order.venue_order_id.as_deref(), Some("V-restored"));
         assert_eq!(order.filled_quantity.as_deref(), Some("2"));
         assert_eq!(order.avg_px.as_deref(), Some("100"));
@@ -2004,6 +2330,28 @@ mod tests {
         );
         assert!(book.orders_of("OTHER").is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_snapshot_of_another_account_leaves_a_planned_record_alone() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        book.submit(new_order("aa"));
+        let plan = serde_json::from_value(json!({
+            "v":1,"type":"netting_plan","command_id":"aa","account":"SIM-001","symbol":"SYN",
+            "virtual_id":"virtual-SYN","origin":"submit","side":"sell","quantity":"1",
+            "legs":[{"client_order_id":"O-1","kind":"close","side":"sell","position_id":"P-1",
+                "quantity":"1","after_closes":false}],
+            "cut":null,"last":true,"ts_event":1
+        }))
+        .unwrap();
+        book.apply_engine(&plan);
+        let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
+        restore(&book, &restored_snapshot("aa"), Some("OTHER"));
+        assert_eq!(
+            serde_json::to_value(book.orders_of("SIM-001")).unwrap(),
+            before
+        );
     }
 
     #[test]

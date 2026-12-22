@@ -187,6 +187,13 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
     })
 }
 
+/// Tells the position book which engine account goes by which canonical name, as the directory accepted it.
+fn name_account(directory: &Directory, positions: &PositionBook, wire_id: &str) {
+    if let Some(account) = directory.by_wire(wire_id) {
+        positions.name_account(&account.key, &account.wire_id);
+    }
+}
+
 impl Handshake {
     /// Announces the accounts of `hello` in `directory`, starts the link tasks and attaches them to `link`.
     /// Engine `account_update` and `account_balance` messages feed `directory`; `quote`, `command_received`,
@@ -211,6 +218,9 @@ impl Handshake {
             info,
         } = self;
         directory.announce_hello(&info.accounts, &info.instruments);
+        for account in &info.accounts {
+            name_account(&directory, &positions, &account.account);
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         link.attach(tx.clone());
         orders.set_link_up();
@@ -287,7 +297,10 @@ impl Handshake {
                     Ok(EngineMessage::AccountUpdate {
                         account,
                         instruments,
-                    }) => directory.announce(&account, &instruments),
+                    }) => {
+                        directory.announce(&account, &instruments);
+                        name_account(&directory, &positions, &account.account);
+                    }
                     Ok(EngineMessage::AccountBalance {
                         account,
                         currency,
@@ -402,13 +415,21 @@ impl Handshake {
                             command_id,
                             symbol,
                             position_id,
+                            client_order_id,
                             custody,
                             ..
                         } = &msg
                         {
-                            let close = reader_link
-                                .clx()
-                                .closing_position(account, command_id, position_id.as_deref())
+                            // A line of an order already known must not take another child's close.
+                            let close = (!orders.knows_close(command_id, client_order_id))
+                                .then(|| {
+                                    reader_link.clx().closing_position(
+                                        account,
+                                        command_id,
+                                        position_id.as_deref(),
+                                    )
+                                })
+                                .flatten()
                                 .and_then(|position_id| {
                                     let account = directory.by_wire(account)?;
                                     let side = positions

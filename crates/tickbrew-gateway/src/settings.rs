@@ -151,7 +151,7 @@ impl SettingsBook {
                     directory.by_wire(account),
                     settings.get("position_mode").and_then(Value::as_str),
                 ) {
-                    positions.set_netting(&account.key, mode == "netting");
+                    positions.set_netting(&account.key, &account.wire_id, mode == "netting");
                 }
                 let Some(mut body) = directory.set_settings(account, persisted, &value["settings"])
                 else {
@@ -171,6 +171,7 @@ impl SettingsBook {
                 };
                 let error = match code {
                     "unknown_account" => ApiError::not_found(message),
+                    "invalid_state" => ApiError::conflict(message),
                     "settings_not_saved" => ApiError {
                         status: StatusCode::INTERNAL_SERVER_ERROR,
                         code: "settings_not_saved",

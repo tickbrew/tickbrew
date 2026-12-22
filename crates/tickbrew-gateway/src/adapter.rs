@@ -486,9 +486,8 @@ impl Adapter {
         }
         // What the Gateway can say before the plan: nothing it would have to compute.
         let (closing, quantity) = match keep {
-            None if record.state == VirtualRecordState::Mixed => {
-                (PositionSide::Flat, String::new())
-            }
+            // Two sides, whether the record is `mixed` or became `unknown` while it was.
+            None if record.sides.is_some() => (PositionSide::Flat, String::new()),
             None => (record.side, record.quantity),
             Some(PositionSide::Long) => (
                 PositionSide::Short,
@@ -1421,6 +1420,17 @@ mod netting_tests {
             .expect("engine lines applied");
         }
 
+        /// Ends the intent `command_id` with an engine refusal, so that another may follow.
+        async fn engine_refuses(&mut self, command_id: &str) {
+            let line = json!({"v":1,"type":"error","command_id":command_id,
+                "code":"invalid_state","message":"no"});
+            self.to_gateway
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
         async fn lose_link(&mut self) {
             self.to_gateway.shutdown().await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -2219,5 +2229,483 @@ mod netting_tests {
         f.engine(&[event]).await;
         assert_eq!(f.order(&child).await["closes_position"], "P2");
         assert_eq!(f.order(&child).await["side"], "sell");
+    }
+
+    #[tokio::test]
+    async fn a_set_refused_with_invalid_state_is_a_conflict() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        let adapter = f.adapter.clone();
+        let command = id(1);
+        let body = json!({"op":"set","command_id":command,"settings":{"position_mode":"raw"}});
+        let request = tokio::spawn(async move {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            adapter
+                .exec(&caller, &format!("{BASE}/settings"), body)
+                .await
+                .map(|reply| reply.status.as_u16())
+                .map_err(|e| (e.status.as_u16(), e.code.to_owned()))
+        });
+        f.sent().await;
+        f.engine(&[
+            json!({"v":1,"type":"error","command_id":command,"code":"invalid_state",
+            "message":"position_mode: an intent is in progress"}),
+        ])
+        .await;
+        assert_eq!(request.await.unwrap(), Err((409, "conflict".to_owned())));
+    }
+
+    fn snapshot(command_id: &str, leg: &str, position: &str, status: &str) -> Value {
+        let filled = if status == "filled" { "1" } else { "0" };
+        json!({"v":1,"type":"order_snapshot","command_id":command_id,"account":"SIM-001",
+            "symbol":"SYN","client_order_id":leg,"venue_order_id":"V1","side":"sell",
+            "order_type":"market","quantity":"1","price":null,"trigger_price":null,
+            "status":status,"filled_qty":filled,"avg_px":null,"custody":"venue",
+            "stop_in_market":null,"reduce_only":true,"closes_position":position,"ts_event":200,
+            "ts_init":200})
+    }
+
+    fn close(command_id: &str) -> Value {
+        json!({"op":"close","command_id":command_id})
+    }
+
+    fn leg_states(order: &Value) -> Vec<(String, Value, Value)> {
+        order["netting"]["legs"]
+            .as_array()
+            .expect("legs")
+            .iter()
+            .map(|l| {
+                (
+                    l["client_order_id"].as_str().unwrap().to_owned(),
+                    l["position_id"].clone(),
+                    l["status"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn state_of(id: &str, position: &str, status: &str) -> (String, Value, Value) {
+        (id.to_owned(), json!(position), json!(status))
+    }
+
+    #[tokio::test]
+    async fn several_child_orders_without_a_plan_keep_every_leg_and_reservation() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            position("opened", "P1", "1", 10, None),
+            position("opened", "P2", "1", 11, None),
+            snapshot(&id(1), "O-1", "P1", "accepted"),
+        ])
+        .await;
+        let single = f.order(&id(1)).await;
+        assert!(single.get("netting").is_none());
+        assert_eq!(single["state"], "accepted");
+
+        f.engine(&[snapshot(&id(1), "O-2", "P2", "accepted")]).await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["netting"]["plan"], Value::Null);
+        assert_eq!(order["state"], "working");
+        assert_eq!(order["netting"]["status"], "working");
+        assert_eq!(order["quantity"], "2");
+        assert_eq!(order["netting"]["legs"][0]["kind"], "close");
+
+        f.engine(&[leg_event(&id(1), "O-1", "filled", "1", 201)])
+            .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "working");
+        assert_eq!(
+            leg_states(&order),
+            [
+                state_of("O-1", "P1", "filled"),
+                state_of("O-2", "P2", "accepted")
+            ]
+        );
+        assert_eq!(
+            f.exec("positions/P2", close(&id(2))).await,
+            Err((409, "conflict".to_owned()))
+        );
+        f.nothing_sent().await;
+        assert_eq!(f.exec("positions/P1", close(&id(3))).await.unwrap().0, 202);
+        f.sent().await;
+
+        f.engine(&[leg_event(&id(1), "O-2", "filled", "1", 202)])
+            .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "filled");
+        assert_eq!(order["filled_quantity"], "2");
+    }
+
+    #[tokio::test]
+    async fn a_child_order_after_a_finished_one_reopens_the_record() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            snapshot(&id(1), "O-1", "P1", "filled"),
+            snapshot(&id(1), "O-2", "P2", "accepted"),
+        ])
+        .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "working");
+        assert_eq!(
+            leg_states(&order),
+            [
+                state_of("O-1", "P1", "filled"),
+                state_of("O-2", "P2", "accepted")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn adopted_closes_of_an_unknown_command_keep_one_leg_each() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            position("opened", "P1", "1", 10, None),
+            position("opened", "P2", "1", 11, None),
+        ])
+        .await;
+        let adapter = f.adapter.clone();
+        let command = id(1);
+        let request = tokio::spawn(async move {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            adapter
+                .exec(
+                    &caller,
+                    BASE,
+                    json!({"op":"panic_close","command_id":command}),
+                )
+                .await
+                .map(|reply| reply.body)
+        });
+        f.sent().await;
+        let child = id(2);
+        let action = |target: &str| {
+            json!({"account":"SIM-001","target":"position","target_id":target,"symbol":"SYN",
+                "child_command_id":child})
+        };
+        f.engine(&[
+            json!({"v":1,"type":"clx_plan","command_id":id(1),"actions":[action("P1"), action("P2")]}),
+            json!({"v":1,"type":"clx_summary","command_id":id(1),"last":true,"results":[
+                {"action":action("P1"),"outcome":"unknown"},
+                {"action":action("P2"),"outcome":"unknown"}]}),
+        ])
+        .await;
+        request.await.unwrap().ok().unwrap();
+        let mut first = leg_event(&child, "C-1", "partially_filled", "0.5", 300);
+        first["position_id"] = json!("P1");
+        // Neither later event names a position: only the second child's may take the remaining close.
+        f.engine(&[
+            first,
+            leg_event(&child, "C-1", "partially_filled", "0.5", 301),
+            leg_event(&child, "C-2", "accepted", "0", 302),
+        ])
+        .await;
+        let order = f.order(&child).await;
+        assert_eq!(order["state"], "working");
+        assert_eq!(
+            leg_states(&order),
+            [
+                state_of("C-1", "P1", "partially_filled"),
+                state_of("C-2", "P2", "accepted")
+            ]
+        );
+        assert_eq!(
+            f.exec("positions/P2", close(&id(3))).await,
+            Err((409, "conflict".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_of_a_planned_record_is_checked_and_updates_the_primary() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        f.exec("orders", submit(&id(1), "1")).await.unwrap();
+        f.sent().await;
+        let mut held = leg_event(&id(1), "H1", "emulated", "0", 90);
+        held["custody"] = json!("local");
+        f.engine(&[
+            held,
+            plan(
+                &id(1),
+                Some("sell"),
+                "1",
+                &[leg("H1", "close", Some("P1"), "1")],
+                true,
+            ),
+        ])
+        .await;
+        let before = f.order(&id(1)).await;
+        let mut foreign = snapshot(&id(1), "H1", "P1", "filled");
+        foreign["account"] = json!("SIM-999");
+        f.engine(&[foreign]).await;
+        assert_eq!(f.order(&id(1)).await, before);
+
+        f.engine(&[snapshot(&id(1), "H1", "P1", "accepted")]).await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["custody"], "venue");
+        assert_eq!(order["venue_order_id"], "V1");
+        assert_eq!(order["netting"]["legs"][0]["status"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_plan_changes_nothing() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        f.exec("orders", submit(&id(1), "1")).await.unwrap();
+        f.sent().await;
+        let legs = [leg("L1", "close", Some("P1"), "1")];
+        let line = plan(&id(1), Some("sell"), "1", &legs, true);
+        f.engine(&[
+            received(&id(1)),
+            line.clone(),
+            leg_event(&id(1), "L1", "accepted", "0", 200),
+        ])
+        .await;
+        let working = f.order(&id(1)).await;
+        f.engine(std::slice::from_ref(&line)).await;
+        assert_eq!(f.order(&id(1)).await, working);
+        f.engine(&[leg_event(&id(1), "L1", "filled", "1", 201)])
+            .await;
+        let filled = f.order(&id(1)).await;
+        f.engine(&[plan(&id(1), Some("sell"), "1", &legs, false), line.clone()])
+            .await;
+        assert_eq!(f.order(&id(1)).await, filled);
+    }
+
+    #[tokio::test]
+    async fn lines_before_the_last_plan_line_are_applied_when_the_plan_completes() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        f.exec("orders", submit(&id(1), "3")).await.unwrap();
+        f.sent().await;
+        let first = [leg("L1", "close", Some("P1"), "1")];
+        let rest = [
+            leg("L2", "close", Some("P2"), "1"),
+            leg("L3", "entry", None, "1"),
+        ];
+        f.engine(&[
+            received(&id(1)),
+            netting_status(&id(1), "L3", "not_sent", Some("close L2 unknown")),
+            plan(&id(1), Some("sell"), "3", &first, false),
+            leg_event(&id(1), "L1", "filled", "1", 200),
+            netting_status(&id(1), "L2", "unknown", None),
+        ])
+        .await;
+        assert_eq!(f.order(&id(1)).await["state"], "received");
+        f.engine(&[plan(&id(1), Some("sell"), "3", &rest, true)])
+            .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "unknown");
+        assert_eq!(order["netting"]["legs"][0]["status"], "filled");
+        assert_eq!(order["netting"]["legs"][1]["status"], "unknown");
+        assert_eq!(order["netting"]["legs"][2]["status"], "not_sent");
+        assert_eq!(order["netting"]["plan"]["stopped"], "close L2 unknown");
+        assert_eq!(order["filled_quantity"], "1");
+    }
+
+    #[tokio::test]
+    async fn lines_waiting_for_a_plan_are_applied_when_the_link_is_lost() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        f.exec("orders", submit(&id(1), "2")).await.unwrap();
+        f.sent().await;
+        f.engine(&[
+            received(&id(1)),
+            plan(
+                &id(1),
+                Some("sell"),
+                "2",
+                &[leg("L1", "close", Some("P1"), "2")],
+                false,
+            ),
+            leg_event(&id(1), "L1", "filled", "2", 200),
+        ])
+        .await;
+        f.lose_link().await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "filled");
+        assert_eq!(order["filled_quantity"], "2");
+    }
+
+    #[tokio::test]
+    async fn a_newer_closed_cycle_removes_the_stale_unclosed_one() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            settings("netting"),
+            virtual_position("open", "1", &["P1"], 10),
+        ])
+        .await;
+        f.lose_link().await;
+        f.reconnect().await;
+        let mut watch = f.watch("positions").await;
+        f.engine(&[virtual_position("closed", "0", &["P2"], 20)])
+            .await;
+        let list = f.read("positions").await;
+        assert_eq!(list["positions"].as_array().unwrap().len(), 1);
+        assert_eq!(list["positions"][0]["ts_opened"], 20);
+        assert_eq!(watch.rx.try_recv().unwrap()["positions"], list["positions"]);
+    }
+
+    #[tokio::test]
+    async fn members_named_only_by_a_replaced_cycle_stay_hidden() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            position("opened", "P1", "1", 10, None),
+            settings("netting"),
+            virtual_position("open", "1", &["P1"], 10),
+        ])
+        .await;
+        f.engine(&[virtual_position("open", "1", &["P4"], 20)])
+            .await;
+        assert_eq!(ids(&f.read("positions").await), listed(&[(VID, true)]));
+        f.engine(&[settings("raw"), settings("netting")]).await;
+        assert_eq!(ids(&f.read("positions").await), listed(&[("P1", false)]));
+    }
+
+    #[tokio::test]
+    async fn netting_survives_an_account_rename() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        let renamed = json!({"v":1,"type":"account_update","account":{"account":"SIM-001",
+            "adapter":"sim","broker":"TickBrew","environment":"sim","number":"NEW","oms":"hedging",
+            "currency":"USD"},"instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.01",
+            "price_precision":2,"size_increment":"1","size_precision":0,"quote_currency":"USD",
+            "lot_size":null,"description":null,"attributes":{},"accounts":["SIM-001"]}]});
+        let marker = json!({"v":1,"type":"account_balance","account":"SIM-001","currency":"USD",
+            "balance":"1","ts_event":999});
+        let text = format!(
+            "{renamed}\n{}\n{}\n{marker}\n",
+            position("opened", "P1", "1", 10, Some(VID)),
+            virtual_position("open", "1", &["P1"], 10),
+        );
+        f.to_gateway.write_all(text.as_bytes()).await.unwrap();
+        let account = "adapter:/sim/TickBrew/sim/NEW";
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f
+                .directory
+                .balance(account)
+                .is_none_or(|b| b["ts_event"] != 999)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("engine lines applied");
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        let base = "/sim/TickBrew/sim/NEW";
+        let list = f
+            .adapter
+            .read(&caller, &format!("{base}/positions"), "")
+            .await
+            .unwrap();
+        assert_eq!(ids(&list), listed(&[(VID, true)]));
+        for (n, body) in [
+            (1, close(&id(1))),
+            (2, json!({"op":"keep","command_id":id(2),"side":"long"})),
+        ] {
+            let reply = f
+                .adapter
+                .exec(&caller, &format!("{base}/positions/{VID}"), body)
+                .await
+                .map(|r| r.status.as_u16())
+                .map_err(|e| e.message);
+            assert_eq!(reply, Ok(202), "command {n}");
+            f.sent().await;
+            f.engine_refuses(&id(n)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_leg_lost_with_the_link_keeps_its_reason() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        f.exec("orders", submit(&id(1), "2")).await.unwrap();
+        f.sent().await;
+        f.engine(&[
+            received(&id(1)),
+            plan(
+                &id(1),
+                Some("sell"),
+                "2",
+                &[
+                    leg("L1", "close", Some("P1"), "1"),
+                    leg("L2", "close", Some("P2"), "1"),
+                ],
+                true,
+            ),
+        ])
+        .await;
+        f.lose_link().await;
+        f.reconnect().await;
+        f.engine(&[leg_event(&id(1), "L1", "accepted", "0", 200)])
+            .await;
+        assert_eq!(f.order(&id(1)).await["state"], "working");
+        f.engine(&[leg_event(&id(1), "L1", "filled", "1", 201)])
+            .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "unknown");
+        assert_eq!(order["unknown_reason"], "engine_link_lost");
+    }
+
+    #[tokio::test]
+    async fn closing_an_unknown_two_sided_record_names_no_side() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting"), mixed()]).await;
+        f.lose_link().await;
+        f.reconnect().await;
+        let (status, reply) = f
+            .exec(&format!("positions/{VID}"), close(&id(1)))
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(reply["order"]["side"], Value::Null);
+        assert_eq!(reply["order"]["quantity"], "");
+    }
+
+    #[tokio::test]
+    async fn an_event_of_an_ended_leg_still_answers_its_command() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        let body = json!({"op":"submit","command_id":id(1),"instrument":"cfd/SYN","side":"sell",
+            "order_type":"limit","quantity":"2","price":"101.00","custody":"local"});
+        f.exec("orders", body).await.unwrap();
+        f.sent().await;
+        f.engine(&[leg_event(&id(1), "H1", "emulated", "0", 200)])
+            .await;
+        f.exec(
+            &format!("orders/{}", id(1)),
+            json!({"op":"cancel","command_id":id(2)}),
+        )
+        .await
+        .unwrap();
+        f.sent().await;
+        f.engine(&[
+            plan(
+                &id(1),
+                Some("sell"),
+                "2",
+                &[
+                    leg("L1", "close", Some("P1"), "2"),
+                    leg("H1", "cut", None, "1"),
+                ],
+                true,
+            ),
+            leg_event(&id(1), "H1", "denied", "0", 201),
+        ])
+        .await;
+        let mut refusal = leg_event(&id(1), "H1", "denied", "0", 202);
+        refusal["event"] = json!("cancel_rejected");
+        refusal["cause_command_id"] = json!(id(2));
+        refusal["reason"] = json!("already denied");
+        let mut watch = f.watch(&format!("orders/{}", id(1))).await;
+        f.engine(&[refusal]).await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["commands"][0]["state"], "rejected");
+        assert_eq!(order["commands"][0]["reason"], "already denied");
+        assert_eq!(watch.rx.try_recv().unwrap()["order"], order);
     }
 }

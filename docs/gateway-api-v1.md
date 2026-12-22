@@ -270,10 +270,11 @@ data about the other command, and is not forwarded.
 
 - `path` is the account's canonical name; `symbol` is the venue's symbol.
 - `side` is `null` only on a `close` of both sides of a mixed virtual position, and `netting` is present only on a
-  netting intent once its plan arrived (§ Netting intents).
+  netting intent once its plan arrived, or on a record with several child orders and no plan (§ Netting intents).
 - `quantity`, `price` and `trigger_price` are the current values: an `updated` event replaces them.
 - `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
-  `together` conversion or by a position close (`closes_position` set; its `stop_in_market` is `null`); `converted_from` and `converted_to` link a stop order and the market order it became.
+  `together` conversion, by a position close (`closes_position` set; its `stop_in_market` is `null`) or by a `keep`
+  (its `closes_position` is `null`); `converted_from` and `converted_to` link a stop order and the market order it became.
 - `fills` keeps every fill in order; `filled_quantity` and `avg_px` are NautilusTrader's values from the last event.
 - `custody` is `"local"` while the engine holds the order and `"venue"` otherwise; it starts as the submit's value
   and then follows the `custody` of the engine's last `order_event`. It keeps its last value when the order becomes
@@ -341,7 +342,7 @@ record follows its own events.
   "status":"filled"}
 ```
 
-- `netting` is omitted before the plan and on `raw` accounts. `plan` is the engine's `netting_plan` with its values
+- `netting` is omitted before the plan and on `raw` accounts, except as below. `plan` is the engine's `netting_plan` with its values
   unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped.
 - A leg's `status` is `null` until the engine reports it, then its order's status, `unknown` (no outcome by the CLX
   deadline, or the link was lost) or `not_sent` (a stopped entry leg). An ended leg never changes again; a later
@@ -352,7 +353,20 @@ record follows its own events.
 - From the plan on, the record's `state` equals `netting.status`, `side` is the plan's (`null` for a close of both
   sides), `quantity` the plan's, and `filled_quantity` the sum of the filled quantities of the `close` and `entry`
   legs. `fills` holds the fills of every leg.
-- A record left `unknown` that a later event resolves gets `late: true`.
+- A record takes one plan: another `netting_plan` for it, or a plan for a record that already ended, changes
+  nothing. Order events and `netting_status` lines that arrive before a plan's last line are applied when the plan
+  completes; if the link is lost first, the events apply to the record as they came.
+- Several child orders without a plan (the engine does not replay plans, so after a Gateway or engine restart, or
+  for closes a panic close adopted from a command the Gateway does not know): from the second distinct
+  `client_order_id` of one `command_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`
+  with one leg per child order, `close` when the engine names the position it closes, else `entry`. `state` and
+  `filled_quantity` follow the rules above, even if the first child had already ended. `side` is the legs' common
+  side, else `null`; `quantity` is their sum, or `""` while a leg's quantity is not known; `avg_px` is `null` (each
+  leg has its own). A leg's `side` is `null` when no line named it.
+- While a `close` leg of a record is open (not ended, `unknown` or `not_sent`), a `close` of that real position is
+  `409` `conflict`.
+- A record left `unknown` that a later event resolves gets `late: true`. Its `unknown_reason` is `engine_link_lost`
+  while any `unknown` `close` or `entry` leg was lost with the link, else `deadline_expired`.
 - A lost engine link marks every leg that has not ended `unknown` (`not_sent` legs stay), and the record `unknown`
   when a `close` or `entry` leg was such a leg or the record had not finished. A finished record whose legs had all
   ended keeps its state.
@@ -437,7 +451,13 @@ opening order. A real record gains `"virtual":false`. A virtual record is the en
   `ts_opened`. An open cycle replaces any other unclosed one of its id that the engine no longer reports.
 - A `position_mode` change sends `positions` watchers a new `snapshot`, and so does any change that takes a record
   off the list. Changes of member positions are seen at `raw_positions` only.
-- Switching to `raw` discards the virtual records that are not `closed`.
+- A `closed` cycle also takes off the list the older unclosed ones of its id.
+- A real position that a virtual record lists is a member from then on, even after a newer cycle replaces that
+  record.
+- Switching to `raw` discards the virtual records that are not `closed` and forgets which positions were members.
+- The mode follows the engine's account across a rename: under the new name `positions`, `close` and `keep` behave as
+  `netting` with the records the engine reports from then on. Records filed under the old name are not moved, as for
+  real positions.
 
 ### `<account>/positions/<virtual id>`
 Right: `execute`. Both reply `202 {"order":<order>}`, an intent (§ Netting intents) with the 3 s `deadline_expired`
@@ -501,7 +521,8 @@ follows the account across an `account_update` rename; it never computes or defa
     to repeat one, use a new `command_id`.
   - The Gateway sends one `set_account_settings` and waits up to 5000 ms for its answer. `account_settings` with the
     `command_id` → `200` with the read body plus `"command_id"`. Engine `unknown_account` → `404` `not_found`;
-    `settings_not_saved` → `500` `settings_not_saved` (nothing changed); any other engine `error` for the command
+    `settings_not_saved` → `500` `settings_not_saved` (nothing changed); `invalid_state` (an intent or netting order
+    in progress forbids the change) → `409` `conflict`; any other engine `error` for the command
     (`invalid_value`, `unsupported_setting`, or a code this version does not expect) → `400` `invalid` with the
     engine's message unchanged.
   - No answer by the deadline, or the link lost after the line was queued → `202`
