@@ -47,10 +47,14 @@ fn same_target(a: &ClxAction, b: &ClxAction) -> bool {
     a.account == b.account && a.target == b.target && a.target_id == b.target_id
 }
 
-fn closing_key(action: &ClxAction) -> (String, String) {
+/// Account, child command id and position: the close legs of one netting intent share the child id.
+type ClosingKey = (String, String, String);
+
+fn closing_key(action: &ClxAction) -> ClosingKey {
     (
         action.account.clone(),
         action.child_command_id.to_ascii_lowercase(),
+        action.target_id.clone(),
     )
 }
 
@@ -133,12 +137,6 @@ struct Finished {
     body: Value,
 }
 
-struct ClosingOrder {
-    // Several panic closes may adopt the same closing order.
-    parents: HashSet<String>,
-    position: String,
-}
-
 #[derive(Default)]
 struct Inner {
     pending: HashMap<String, Pending>,
@@ -148,7 +146,8 @@ struct Inner {
     finished: VecDeque<Finished>,
     // Plan metadata for closing orders that have yet to emit their first event. Unanswered
     // actions may still emit events after the HTTP reply has ended.
-    closing_orders: HashMap<(String, String), ClosingOrder>,
+    // Several panic closes may adopt the same closing order: each key holds its panic closes.
+    closing_orders: HashMap<ClosingKey, HashSet<String>>,
 }
 
 impl Inner {
@@ -168,31 +167,27 @@ impl Inner {
                 }
             } else if late {
                 // The engine can announce a replacement after the Gateway's reply deadline.
-                self.closing_orders.retain(|old_key, old| {
+                self.closing_orders.retain(|old_key, parents| {
                     if old_key.0 == action.account
-                        && old.position == action.target_id
+                        && old_key.2 == action.target_id
                         && *old_key != key
                     {
-                        old.parents.remove(id);
+                        parents.remove(id);
                     }
-                    !old.parents.is_empty()
+                    !parents.is_empty()
                 });
             }
             self.closing_orders
                 .entry(key)
-                .or_insert_with(|| ClosingOrder {
-                    parents: HashSet::new(),
-                    position: action.target_id.clone(),
-                })
-                .parents
+                .or_default()
                 .insert(id.to_owned());
         }
     }
 
-    fn remove_closing_plan(&mut self, id: &str, key: &(String, String)) {
-        if let Some(order) = self.closing_orders.get_mut(key) {
-            order.parents.remove(id);
-            if order.parents.is_empty() {
+    fn remove_closing_plan(&mut self, id: &str, key: &ClosingKey) {
+        if let Some(parents) = self.closing_orders.get_mut(key) {
+            parents.remove(id);
+            if parents.is_empty() {
                 self.closing_orders.remove(key);
             }
         }
@@ -363,7 +358,11 @@ impl ClxBook {
                 command_id,
                 client_order_id,
                 duplicate,
-            } if client_order_id.is_empty() => {
+            } if client_order_id.is_empty()
+                && inner
+                    .reserved
+                    .contains_key(&command_id.to_ascii_lowercase()) =>
+            {
                 let id = command_id.to_ascii_lowercase();
                 if *duplicate {
                     inner.finish(
@@ -426,11 +425,25 @@ impl ClxBook {
         }
     }
 
-    pub fn closing_position(&self, account: &str, child: &str) -> Option<String> {
-        self.lock()
-            .closing_orders
-            .remove(&(account.to_owned(), child.to_ascii_lowercase()))
-            .map(|close| close.position)
+    /// The position a panic close's child order closes. Only a fill names its `position`; without one the
+    /// child id must name a single close.
+    pub fn closing_position(
+        &self,
+        account: &str,
+        child: &str,
+        position: Option<&str>,
+    ) -> Option<String> {
+        let child = child.to_ascii_lowercase();
+        let mut inner = self.lock();
+        let mut found = inner.closing_orders.keys().filter(|key| {
+            key.0 == account && key.1 == child && position.is_none_or(|p| key.2 == p)
+        });
+        let (Some(key), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let key = key.clone();
+        inner.closing_orders.remove(&key);
+        Some(key.2)
     }
 }
 
@@ -774,7 +787,7 @@ mod tests {
             .lock()
             .closing_orders
             .keys()
-            .map(|(_, child)| child.clone())
+            .map(|(_, child, _)| child.clone())
             .collect();
         children.sort();
         children
@@ -851,7 +864,7 @@ mod tests {
             fixture
                 .link
                 .clx()
-                .closing_position(ACCOUNT, "unknown")
+                .closing_position(ACCOUNT, "unknown", None)
                 .as_deref(),
             Some("P-3")
         );
@@ -901,7 +914,7 @@ mod tests {
                     fixture
                         .link
                         .clx()
-                        .closing_position(ACCOUNT, "unanswered")
+                        .closing_position(ACCOUNT, "unanswered", None)
                         .as_deref(),
                     Some("P-2")
                 );
@@ -959,7 +972,7 @@ mod tests {
             fixture
                 .link
                 .clx()
-                .closing_position(ACCOUNT, "first.1")
+                .closing_position(ACCOUNT, "first.1", None)
                 .as_deref(),
             Some("P-1")
         );

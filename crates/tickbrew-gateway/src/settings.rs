@@ -12,6 +12,7 @@ use crate::{
     link::EngineLink,
     module::ExecReply,
     orders::OrderBook,
+    positions::PositionBook,
 };
 
 type Answer = Result<Value, ApiError>;
@@ -123,7 +124,12 @@ impl SettingsBook {
     }
 
     /// Inspect the already decoded wire object before CLX/orders, preserving future keys and codes.
-    pub(crate) fn apply_value(&self, value: &Value, directory: &Directory) -> bool {
+    pub(crate) fn apply_value(
+        &self,
+        value: &Value,
+        directory: &Directory,
+        positions: &PositionBook,
+    ) -> bool {
         if value["v"] != 1 {
             return false;
         }
@@ -139,6 +145,13 @@ impl SettingsBook {
                 };
                 if !settings.values().all(Value::is_string) {
                     return true;
+                }
+                // Before the reply, so a read after it sees the account's new positions list.
+                if let (Some(account), Some(mode)) = (
+                    directory.by_wire(account),
+                    settings.get("position_mode").and_then(Value::as_str),
+                ) {
+                    positions.set_netting(&account.key, mode == "netting");
                 }
                 let Some(mut body) = directory.set_settings(account, persisted, &value["settings"])
                 else {
@@ -239,7 +252,8 @@ mod tests {
         assert_eq!(message, "warnings: unknown setting");
         assert!(link.settings().apply_value(
             &json!({"v":1,"type":"error","command_id":ID,"code":"invalid_value","message":message}),
-            &directory
+            &directory,
+            &PositionBook::new(Hub::default())
         ));
         let error = request.await.err().unwrap();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
@@ -312,7 +326,9 @@ mod tests {
         let error =
             json!({"v":1,"type":"error","command_id":ID,"code":"future_code","message":"late"});
         assert!(
-            !link.settings().apply_value(&error, &directory),
+            !link
+                .settings()
+                .apply_value(&error, &directory, &PositionBook::new(Hub::default())),
             "dropped request must no longer consume errors"
         );
         assert_eq!(

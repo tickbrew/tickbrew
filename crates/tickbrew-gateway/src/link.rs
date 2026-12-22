@@ -275,7 +275,10 @@ impl Handshake {
                 if !value.is_object() || value["v"].as_u64() != Some(1) {
                     continue;
                 }
-                if reader_link.settings().apply_value(&value, &directory) {
+                if reader_link
+                    .settings()
+                    .apply_value(&value, &directory, &positions)
+                {
                     continue;
                 }
                 value.as_object_mut().expect("checked object").remove("v");
@@ -329,7 +332,19 @@ impl Handshake {
                             });
                         }
                     }
-                    Ok(EngineMessage::NettingPlan { .. } | EngineMessage::NettingStatus { .. }) => {
+                    Ok(mut msg @ EngineMessage::VirtualPosition { .. }) => {
+                        if let EngineMessage::VirtualPosition { account, .. } = &mut msg
+                            && let Some(known) = directory.by_wire(account)
+                        {
+                            *account = known.key;
+                            positions.apply_virtual(&msg);
+                        }
+                    }
+                    Ok(
+                        msg @ (EngineMessage::NettingPlan { .. }
+                        | EngineMessage::NettingStatus { .. }),
+                    ) => {
+                        orders.apply_engine(&msg);
                     }
                     Ok(
                         msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. }),
@@ -386,13 +401,14 @@ impl Handshake {
                             account,
                             command_id,
                             symbol,
+                            position_id,
                             custody,
                             ..
                         } = &msg
                         {
                             let close = reader_link
                                 .clx()
-                                .closing_position(account, command_id)
+                                .closing_position(account, command_id, position_id.as_deref())
                                 .and_then(|position_id| {
                                     let account = directory.by_wire(account)?;
                                     let side = positions

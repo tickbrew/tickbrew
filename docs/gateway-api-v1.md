@@ -248,7 +248,7 @@ into the market describes. The Gateway never checks a trigger against quotes.
 
 ### Command ids
 
-A `command_id` names one command: a submit, a cancel or a modify. A repeated `command_id` (case-insensitive) for the
+A `command_id` names one command: a submit, a cancel, a modify, or a close or keep of a position. A repeated `command_id` (case-insensitive) for the
 **same operation on the same target** returns the existing order (and command) with `200` and is not forwarded
 again. A `command_id` already used for anything else, on any account, is refused with `409` `conflict`, carries no
 data about the other command, and is not forwarded.
@@ -269,6 +269,8 @@ data about the other command, and is not forwarded.
 ```
 
 - `path` is the account's canonical name; `symbol` is the venue's symbol.
+- `side` is `null` only on a `close` of both sides of a mixed virtual position, and `netting` is present only on a
+  netting intent once its plan arrived (§ Netting intents).
 - `quantity`, `price` and `trigger_price` are the current values: an `updated` event replaces them.
 - `stop_in_market` is the value resolved for the submit; `reduce_only` is `true` only for a market order created by a
   `together` conversion or by a position close (`closes_position` set; its `stop_in_market` is `null`); `converted_from` and `converted_to` link a stop order and the market order it became.
@@ -291,6 +293,7 @@ data about the other command, and is not forwarded.
 | `rejected` | engine `order_event` | The venue rejected it; `reason` has its text. |
 | `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message. |
 | `unknown` | Gateway | Outcome cannot be established; `unknown_reason` is `engine_link_lost` or `deadline_expired`. |
+| `working`, `incomplete` | Gateway, from the legs | Only on records with `netting` (§ Netting intents). |
 
 - The Gateway copies the engine's `status`; it computes no order transitions of its own.
 - `triggered` occurs only for `stop_limit` orders; a `stop` order goes from `accepted` to its fills. A stop order
@@ -298,7 +301,7 @@ data about the other command, and is not forwarded.
   `reason`; the Gateway does not check triggers against quotes (`docs/protocol-v1.md` § Stop orders).
 - `deadline_expired`: no `submitted`, `emulated`, `denied`, `rejected` or `refused` within 3 s of `forwarded`.
 - `engine_link_lost`: the engine connection closed while the order was not terminal. Working orders become
-  `unknown` too.
+  `unknown` too. Netting intents follow § Netting intents.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
 - Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
@@ -312,6 +315,49 @@ data about the other command, and is not forwarded.
   Gateway knows on the same account: a terminal order ignores the snapshot; otherwise every field the snapshot
   carries replaces the record's, a history entry is added only when the state changes, and `late` becomes `true`
   when the order was `unknown`. A whole `serve` restart therefore shows the working orders the engine restored.
+
+### Netting intents
+
+On an account with `position_mode = netting` a market submit, a `close` of a virtual position and a `keep` are
+intents: the engine plans them into real orders, the legs (`docs/protocol-v1.md` § `netting_plan` and
+`netting_status`). A held `limit` or `stop` order becomes an intent when it triggers; until its plan arrives its
+record follows its own events.
+
+- A market submit, `close` and `keep` name no order of their own: the record goes `forwarded` → `received`
+  (`client_order_id` stays `null`) → the state of its plan.
+- A `close` or `keep` record starts with `order_type` `market`, `reduce_only` `true`, the closing `side` and the
+  quantity to close, as far as the virtual record reports them: a `close` of a `mixed` position has `side` `null` and
+  `quantity` `""` until the plan. `closes_position` is the virtual id on a `close` and `null` on a `keep`.
+- Once the plan arrived (all its lines) the record gains:
+
+```json
+"netting":{"plan":{"command_id":"…","account":"SIM-001","symbol":"SYN","virtual_id":"virtual-SYN",
+    "origin":"submit","side":"sell","quantity":"3",
+    "legs":[{"client_order_id":"O-1","kind":"close","side":"sell","position_id":"P-1","quantity":"2",
+             "after_closes":false}],
+    "cut":null,"ts_event":1765000001000000000},
+  "legs":[{"client_order_id":"O-1","kind":"close","side":"sell","position_id":"P-1","quantity":"2",
+           "status":"filled","filled_quantity":"2","avg_px":"99.75","reason":null}],
+  "status":"filled"}
+```
+
+- `netting` is omitted before the plan and on `raw` accounts. `plan` is the engine's `netting_plan` with its values
+  unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped.
+- A leg's `status` is `null` until the engine reports it, then its order's status, `unknown` (no outcome by the CLX
+  deadline, or the link was lost) or `not_sent` (a stopped entry leg). An ended leg never changes again; a later
+  event of an `unknown` leg updates it.
+- `status` is `working` until every leg is `filled`, `canceled`, `expired`, `denied`, `rejected`, `unknown` or
+  `not_sent`; then `unknown` if any leg is `unknown` (it wins), else `incomplete` if a `close` or `entry` leg is not
+  `filled` or the plan stopped, else `filled`. A `cut` leg never counts.
+- From the plan on, the record's `state` equals `netting.status`, `side` is the plan's (`null` for a close of both
+  sides), `quantity` the plan's, and `filled_quantity` the sum of the filled quantities of the `close` and `entry`
+  legs. `fills` holds the fills of every leg.
+- A record left `unknown` that a later event resolves gets `late: true`.
+- A lost engine link marks every leg that has not ended `unknown` (`not_sent` legs stay), and the record `unknown`
+  when a `close` or `entry` leg was such a leg or the record had not finished. A finished record whose legs had all
+  ended keeps its state.
+- A refusal by the engine leaves the record `refused` with its code, as for any submit (`mixed_position`,
+  `invalid_state`, `unsupported_order`, ...). `cancel` and `modify` of an intent's command are refused by the engine.
 
 ### `<command>`
 
@@ -344,6 +390,8 @@ data about the other command, and is not forwarded.
 - watch → first `{"type":"snapshot","positions":[...]}`, then `{"type":"position_update","position":<position>}` on
   every change.
 - Right: `read` on the account, like orders.
+- This section describes an account with `position_mode = raw` (the default). With `netting` the list changes as
+  § Virtual positions says.
 
 `<position>`:
 
@@ -365,6 +413,45 @@ data about the other command, and is not forwarded.
   `P-20261211-171346-001-001-1`). Treat it as opaque.
 - `state` is `open` or `closed` from the engine, or `unknown` (Gateway) when the engine link was lost while the
   position was open. A later engine event restores the engine's state.
+
+### `<account>/raw_positions`
+- read and watch, as `<account>/positions` on a `raw` account: the real positions in that form, in both
+  `position_mode` values. Right: `read`.
+
+### Virtual positions
+
+With `position_mode = netting` (the account's `account_settings`), `<account>/positions` lists every virtual record
+plus every real position that belongs to none (its events carry no `virtual_id` and no virtual record lists it), in
+opening order. A real record gains `"virtual":false`. A virtual record is the engine's `virtual_position`
+(`docs/protocol-v1.md`) with `virtual_id` as `position_id` and the account's `path`:
+
+```json
+{"virtual":true,"position_id":"virtual-SYN","path":"adapter:/sim/TickBrew/sim/SIM-001","symbol":"SYN",
+ "state":"open","side":"long","quantity":"4","avg_px_open":"99.75","realized_pnl":"0.00",
+ "unrealized_pnl":"0.45","currency":"USD","position_ids":["P-1","P-2"],"unknown":false,
+ "ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000900000000}
+```
+
+- `state` is `open`, `mixed` (then `sides` has `long` and `short`) or `closed` from the engine, or `unknown`
+  (Gateway) when the engine link was lost before the cycle closed. Records are keyed by `position_id` and
+  `ts_opened`. An open cycle replaces any other unclosed one of its id that the engine no longer reports.
+- A `position_mode` change sends `positions` watchers a new `snapshot`, and so does any change that takes a record
+  off the list. Changes of member positions are seen at `raw_positions` only.
+- Switching to `raw` discards the virtual records that are not `closed`.
+
+### `<account>/positions/<virtual id>`
+Right: `execute`. Both reply `202 {"order":<order>}`, an intent (§ Netting intents) with the 3 s `deadline_expired`
+rule.
+- exec `{"op":"close","command_id":"<uuid>"}` closes every open member.
+- exec `{"op":"keep","command_id":"<uuid>","side":"long"}` (or `"short"`) keeps that side of a `mixed` position and
+  closes the other.
+- `404` `not_found` on a `raw` account or for an unknown virtual id. `400` `invalid` for another `side`, and for a
+  `keep` on a real position. `409` `conflict`, not forwarded, when the position is closed, or while another `close`
+  or `keep` of the same virtual position is in a state other than terminal or `unknown` (a retry after `unknown` is
+  allowed). A repeated `command_id` of the same operation (and side) returns the existing order with `200`. The
+  engine refuses the rest (`keep` of a position that is not `mixed`: `invalid_state`), which leaves the order
+  `refused`.
+- `close` of a member's own `position_id` is forwarded and refused by the engine (`invalid_state`).
 
 ### `<account>/positions/<position_id>`
 - exec `{"op":"close","command_id":"<uuid>"}` → `202 {"order":<order>}`. Right: `execute` on the account, like a

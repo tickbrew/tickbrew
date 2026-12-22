@@ -21,8 +21,8 @@ use crate::{
     market::Market,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     names::{adapter_name, decode_segment, encode_segment},
-    orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted},
-    positions::{PositionBook, PositionState},
+    orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted, VirtualTarget},
+    positions::{PositionBook, PositionState, VirtualRecordState},
 };
 
 /// A configured account and its owner: who owns the account the engine announces under the id `id`.
@@ -55,6 +55,9 @@ impl Account {
     }
 }
 
+/// Every `virtual_id` starts with it, and no real position id does.
+const VIRTUAL_PREFIX: &str = "virtual-";
+
 /// How many segments name an account: `<adapter>/<broker>/<environment>/<account>`.
 const ACCOUNT_DEPTH: usize = 4;
 
@@ -75,6 +78,7 @@ enum Below {
     Order(String),
     Positions,
     Position(String),
+    RawPositions,
     Instruments,
     Instrument(String, String),
     Quotes(String, String),
@@ -146,6 +150,7 @@ impl Adapter {
             [g, id] if g == "orders" => Below::Order(id.clone()),
             [g] if g == "positions" => Below::Positions,
             [g, id] if g == "positions" => Below::Position(id.clone()),
+            [g] if g == "raw_positions" => Below::RawPositions,
             [g] if g == "instruments" => Below::Instruments,
             [g, kind, symbol] if g == "instruments" => {
                 Below::Instrument(kind.clone(), symbol.clone())
@@ -401,6 +406,127 @@ impl Adapter {
         self.forward_order(self.orders.submit(new), line)
     }
 
+    fn keep(
+        &self,
+        account: &DirAccount,
+        position_id: &str,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
+        if !is_uuid(body_str(body, "command_id")?) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let side = match body_str(body, "side")? {
+            "long" => PositionSide::Long,
+            "short" => PositionSide::Short,
+            _ => return Err(ApiError::invalid("side must be \"long\" or \"short\"")),
+        };
+        if position_id.starts_with(VIRTUAL_PREFIX) {
+            return self.virtual_command(account, position_id, body, Some(side));
+        }
+        match self
+            .positions
+            .position_of_account(&account.key, position_id)
+        {
+            Some(_) => Err(ApiError::invalid(
+                "keep applies to a virtual position, not to a real one",
+            )),
+            None => Err(ApiError::not_found(format!(
+                "unknown position {position_id}"
+            ))),
+        }
+    }
+
+    /// `close` of a virtual position (`keep` is `None`) or `keep` of one of its sides.
+    fn virtual_command(
+        &self,
+        account: &DirAccount,
+        virtual_id: &str,
+        body: &Value,
+        keep: Option<PositionSide>,
+    ) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let message = match keep {
+            None => GatewayMessage::ClosePosition {
+                command_id: command_id.to_owned(),
+                account: account.wire_id.clone(),
+                position_id: virtual_id.to_owned(),
+            },
+            Some(side) => GatewayMessage::KeepSide {
+                command_id: command_id.to_owned(),
+                account: account.wire_id.clone(),
+                virtual_id: virtual_id.to_owned(),
+                side,
+            },
+        };
+        let line = encode_gateway(&message).map_err(|e| {
+            ApiError::invalid(format!("the command is too large for the engine: {e}"))
+        })?;
+        let target = VirtualTarget {
+            virtual_id: virtual_id.to_owned(),
+            keep,
+        };
+        // A retry resolves whatever became of the virtual position since.
+        if let Some(existing) =
+            self.orders
+                .existing_virtual_submission(command_id, &account.key, &target)
+        {
+            return self.forward_order(existing, line);
+        }
+        let record = self
+            .positions
+            .is_netting(&account.key)
+            .then(|| self.positions.virtual_of_account(&account.key, virtual_id))
+            .flatten()
+            .ok_or_else(|| ApiError::not_found(format!("unknown position {virtual_id}")))?;
+        if record.state == VirtualRecordState::Closed {
+            return Err(ApiError::conflict("the position is closed"));
+        }
+        // What the Gateway can say before the plan: nothing it would have to compute.
+        let (closing, quantity) = match keep {
+            None if record.state == VirtualRecordState::Mixed => {
+                (PositionSide::Flat, String::new())
+            }
+            None => (record.side, record.quantity),
+            Some(PositionSide::Long) => (
+                PositionSide::Short,
+                record.sides.map(|s| s.short.quantity).unwrap_or_default(),
+            ),
+            Some(_) => (
+                PositionSide::Long,
+                record.sides.map(|s| s.long.quantity).unwrap_or_default(),
+            ),
+        };
+        let kind = account
+            .instruments
+            .iter()
+            .find(|i| i.symbol == record.symbol)
+            .map(|i| i.kind.clone())
+            .unwrap_or_default();
+        let new = NewOrder {
+            command_id: command_id.to_owned(),
+            account: account.key.clone(),
+            symbol: record.symbol,
+            kind,
+            side: match closing {
+                PositionSide::Long => "sell",
+                PositionSide::Short => "buy",
+                PositionSide::Flat => "",
+            }
+            .to_owned(),
+            order_type: "market".to_owned(),
+            quantity,
+            price: None,
+            trigger_price: None,
+            stop_in_market: None,
+            custody: Custody::Venue,
+            closes_position: target.closes_position(),
+        };
+        self.forward_order(self.orders.submit_virtual(new, target), line)
+    }
+
     /// A submit and a position close share forwarding, the reply and the order deadline.
     fn forward_order(&self, submitted: Submitted, line: String) -> Result<ExecReply, ApiError> {
         match submitted {
@@ -623,6 +749,7 @@ impl Module for Adapter {
                 Below::Orders
                 | Below::Order(_)
                 | Below::Positions
+                | Below::RawPositions
                 | Below::Balance
                 | Below::Settings
                 | Below::Quotes(..),
@@ -635,11 +762,11 @@ impl Module for Adapter {
             (Op::Exec, Below::Settings) => Ok(Requirement::Owner),
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
                 Some("grant" | "revoke") => Ok(Requirement::Owner),
-                Some("submit" | "cancel" | "modify" | "close" | "panic_close") => {
+                Some("submit" | "cancel" | "modify" | "close" | "keep" | "panic_close") => {
                     Ok(Requirement::Right(Right::Execute))
                 }
                 _ => Err(ApiError::invalid(
-                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\", \"modify\", \"close\" or \"panic_close\"",
+                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\", \"modify\", \"close\", \"keep\" or \"panic_close\"",
                 )),
             },
         }
@@ -692,7 +819,10 @@ impl Module for Adapter {
                 .balance(&account.key)
                 .ok_or_else(|| ApiError::not_found("no balance reported yet")),
             Below::Orders => Ok(json!({"orders": self.orders.orders_of(&account.key)})),
-            Below::Positions => Ok(json!({"positions": self.positions.positions_of(&account.key)})),
+            Below::Positions => Ok(json!({"positions": self.positions.list_of(&account.key)})),
+            Below::RawPositions => {
+                Ok(json!({"positions": self.positions.positions_of(&account.key)}))
+            }
             Below::Position(_) => Err(ApiError::not_found("not readable")),
             Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
                 Some(order) => Ok(json!({"order": order})),
@@ -741,6 +871,14 @@ impl Module for Adapter {
         match below {
             Below::Positions => {
                 let (positions, rx) = self.positions.snapshot_and_subscribe(&account.key);
+                Ok(WatchSource {
+                    initial: vec![json!({"type": "snapshot", "positions": positions})],
+                    rx,
+                    conflate_ms: None,
+                })
+            }
+            Below::RawPositions => {
+                let (positions, rx) = self.positions.snapshot_and_subscribe_raw(&account.key);
                 Ok(WatchSource {
                     initial: vec![json!({"type": "snapshot", "positions": positions})],
                     rx,
@@ -833,7 +971,15 @@ impl Module for Adapter {
             (Some("revoke"), Below::Account) => self.revoke(&account, &body),
             (Some("submit"), Below::Orders) => self.submit(&caller.user, &account, &body),
             (Some("close"), Below::Position(position_id)) => {
-                self.close_position(&account, &position_id, &body)
+                // No real position id starts with `virtual-`.
+                if position_id.starts_with(VIRTUAL_PREFIX) {
+                    self.virtual_command(&account, &position_id, &body, None)
+                } else {
+                    self.close_position(&account, &position_id, &body)
+                }
+            }
+            (Some("keep"), Below::Position(position_id)) => {
+                self.keep(&account, &position_id, &body)
             }
             (Some(op @ ("cancel" | "modify")), Below::Order(order_id)) => {
                 let op = if op == "cancel" {
@@ -1130,5 +1276,948 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod netting_tests {
+    use super::*;
+    use crate::{
+        link::{LinkTiming, handshake},
+        module::Hub,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+        net::{
+            TcpListener, TcpStream, UnixListener,
+            unix::{OwnedReadHalf, OwnedWriteHalf},
+        },
+    };
+
+    const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+    const BASE: &str = "/sim/TickBrew/sim/SIM-001";
+    const VID: &str = "virtual-SYN";
+
+    struct Fixture {
+        adapter: Arc<Adapter>,
+        access: Arc<AccessControl>,
+        directory: Arc<Directory>,
+        orders: Arc<OrderBook>,
+        positions: Arc<PositionBook>,
+        market: Arc<Market>,
+        link: EngineLink,
+        dir: tempfile::TempDir,
+        to_gateway: OwnedWriteHalf,
+        from_gateway: Lines<BufReader<OwnedReadHalf>>,
+        seq: u64,
+    }
+
+    async fn engine_link(
+        dir: &tempfile::TempDir,
+        n: u64,
+        orders: &Arc<OrderBook>,
+        positions: &Arc<PositionBook>,
+        market: &Arc<Market>,
+        directory: &Arc<Directory>,
+        link: &EngineLink,
+    ) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
+        let socket = dir.path().join(format!("engine-{n}"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let timing = LinkTiming {
+            connect_timeout: Duration::from_secs(5),
+            ping_interval: Duration::from_secs(3600),
+            idle_timeout: Duration::from_secs(3600),
+        };
+        let engine = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let hello = json!({"v":1,"type":"hello","engine":"test","version":"0","nautilus":"0.69",
+                "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew",
+                    "environment":"sim","number":"SIM-001","oms":"hedging","currency":"USD"}],
+                "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.01","price_precision":2,
+                    "size_increment":"1","size_precision":0,"quote_currency":"USD","lot_size":null,
+                    "description":null,"attributes":{},"accounts":["SIM-001"]}]});
+            w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+            (BufReader::new(r).lines(), w)
+        };
+        let (engine, shake) = tokio::join!(engine, handshake(&socket, timing));
+        shake.unwrap().run(
+            timing,
+            Duration::from_secs(60),
+            orders.clone(),
+            positions.clone(),
+            market.clone(),
+            directory.clone(),
+            link,
+        );
+        engine
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let hub = Hub::default();
+            let access = Arc::new(AccessControl::new(HashMap::new()));
+            let directory = Arc::new(Directory::new(
+                hub.clone(),
+                access.clone(),
+                HashMap::from([("SIM-001".into(), "alice".into())]),
+            ));
+            let orders = Arc::new(OrderBook::new(hub.clone()));
+            let positions = Arc::new(PositionBook::new(hub.clone()));
+            let market = Arc::new(Market::new(hub));
+            let link = EngineLink::detached();
+            let dir = tempfile::tempdir().unwrap();
+            let (from_gateway, to_gateway) =
+                engine_link(&dir, 0, &orders, &positions, &market, &directory, &link).await;
+            let adapter = Arc::new(Adapter::new(
+                vec!["alice".into()],
+                HashMap::new(),
+                access.clone(),
+                directory.clone(),
+                orders.clone(),
+                positions.clone(),
+                market.clone(),
+                link.clone(),
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+            ));
+            Self {
+                adapter,
+                access,
+                directory,
+                orders,
+                positions,
+                market,
+                link,
+                dir,
+                to_gateway,
+                from_gateway,
+                seq: 0,
+            }
+        }
+
+        /// Writes engine lines and waits until the Gateway has applied them all.
+        async fn engine(&mut self, lines: &[Value]) {
+            self.seq += 1;
+            let mut text = String::new();
+            for line in lines {
+                text.push_str(&format!("{line}\n"));
+            }
+            let marker = json!({"v":1,"type":"account_balance","account":"SIM-001",
+                "currency":"USD","balance":"1","ts_event":self.seq});
+            text.push_str(&format!("{marker}\n"));
+            self.to_gateway.write_all(text.as_bytes()).await.unwrap();
+            let seq = self.seq;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self
+                    .directory
+                    .balance(ACCOUNT)
+                    .is_none_or(|b| b["ts_event"] != seq)
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("engine lines applied");
+        }
+
+        async fn lose_link(&mut self) {
+            self.to_gateway.shutdown().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.orders.link_is_up() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            })
+            .await
+            .expect("link lost");
+        }
+
+        async fn reconnect(&mut self) {
+            self.seq += 1;
+            let (from, to) = engine_link(
+                &self.dir,
+                self.seq,
+                &self.orders,
+                &self.positions,
+                &self.market,
+                &self.directory,
+                &self.link,
+            )
+            .await;
+            self.from_gateway = from;
+            self.to_gateway = to;
+        }
+
+        async fn sent(&mut self) -> Value {
+            let line = tokio::time::timeout(Duration::from_secs(2), self.from_gateway.next_line())
+                .await
+                .expect("a command")
+                .unwrap()
+                .unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+
+        async fn nothing_sent(&mut self) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), self.from_gateway.next_line())
+                    .await
+                    .is_err(),
+                "nothing must reach the engine"
+            );
+        }
+
+        async fn read(&self, tail: &str) -> Value {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            self.adapter
+                .read(&caller, &format!("{BASE}/{tail}"), "")
+                .await
+                .unwrap()
+        }
+
+        async fn watch(&self, tail: &str) -> WatchSource {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            self.adapter
+                .watch(&caller, &format!("{BASE}/{tail}"))
+                .await
+                .unwrap()
+        }
+
+        async fn exec(&self, tail: &str, body: Value) -> Result<(u16, Value), (u16, String)> {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            match self
+                .adapter
+                .exec(&caller, &format!("{BASE}/{tail}"), body)
+                .await
+            {
+                Ok(reply) => Ok((reply.status.as_u16(), reply.body)),
+                Err(error) => Err((error.status.as_u16(), error.code.to_owned())),
+            }
+        }
+
+        async fn order(&self, id: &str) -> Value {
+            self.read(&format!("orders/{id}")).await["order"].clone()
+        }
+    }
+
+    fn id(n: u32) -> String {
+        format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c{n:04}")
+    }
+
+    fn position(event: &str, pid: &str, quantity: &str, ts: u64, vid: Option<&str>) -> Value {
+        let mut line = json!({"v":1,"type":"position_event","event":event,"account":"SIM-001",
+            "symbol":"SYN","position_id":pid,"side":if event == "closed" {"flat"} else {"long"},
+            "quantity":quantity,"avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00",
+            "currency":"USD","ts_opened":ts,"ts_closed":null,"ts_event":ts,"ts_init":ts});
+        if let Some(vid) = vid {
+            line["virtual_id"] = json!(vid);
+        }
+        line
+    }
+
+    fn virtual_position(state: &str, quantity: &str, ids: &[&str], ts: u64) -> Value {
+        json!({"v":1,"type":"virtual_position","account":"SIM-001","symbol":"SYN","virtual_id":VID,
+            "state":state,"side":if state == "closed" {"flat"} else {"long"},"quantity":quantity,
+            "avg_px_open":"99.75","realized_pnl":"0.00","unrealized_pnl":"0.45","currency":"USD",
+            "position_ids":ids,"unknown":false,"ts_opened":ts,"ts_closed":null,"ts_event":ts})
+    }
+
+    fn mixed() -> Value {
+        let mut line = virtual_position("mixed", "1", &["P1", "P2"], 10);
+        line["avg_px_open"] = Value::Null;
+        line["sides"] = json!({
+            "long":{"quantity":"3","avg_px_open":"99.75","unrealized_pnl":"0.45","position_ids":["P1"]},
+            "short":{"quantity":"2","avg_px_open":"99.00","unrealized_pnl":"-0.10","position_ids":["P2"]}});
+        line
+    }
+
+    fn settings(mode: &str) -> Value {
+        json!({"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
+            "settings":{"position_mode":mode,"netting_entries":"add_to_first","reduction_order":"fifo",
+                "reversal":"off","warnings_popup":"on","warnings_confirm":"on",
+                "virtual_stops":"emulated","external_positions":"apart"}})
+    }
+
+    fn received(command_id: &str) -> Value {
+        json!({"v":1,"type":"command_received","command_id":command_id,"client_order_id":"",
+            "duplicate":false})
+    }
+
+    fn leg(id: &str, kind: &str, position: Option<&str>, quantity: &str) -> Value {
+        json!({"client_order_id":id,"kind":kind,"side":"sell","position_id":position,
+            "quantity":quantity,"after_closes":false})
+    }
+
+    fn plan(
+        command_id: &str,
+        side: Option<&str>,
+        quantity: &str,
+        legs: &[Value],
+        last: bool,
+    ) -> Value {
+        json!({"v":1,"type":"netting_plan","command_id":command_id,"account":"SIM-001",
+            "symbol":"SYN","virtual_id":VID,"origin":"submit","side":side,"quantity":quantity,
+            "legs":legs,"cut":null,"last":last,"ts_event":100})
+    }
+
+    fn leg_event(command_id: &str, leg: &str, status: &str, filled: &str, ts: u64) -> Value {
+        json!({"v":1,"type":"order_event","event":status,"status":status,"command_id":command_id,
+            "account":"SIM-001","symbol":"SYN","client_order_id":leg,"filled_qty":filled,
+            "leaves_qty":"0","avg_px":"100","custody":"venue","ts_event":ts,"ts_init":ts})
+    }
+
+    fn netting_status(command_id: &str, leg: &str, status: &str, stopped: Option<&str>) -> Value {
+        let mut line = json!({"v":1,"type":"netting_status","command_id":command_id,
+            "account":"SIM-001","legs":[{"client_order_id":leg,"status":status}],"ts_event":150});
+        if let Some(stopped) = stopped {
+            line["stopped"] = json!(stopped);
+        }
+        line
+    }
+
+    fn submit(command_id: &str, quantity: &str) -> Value {
+        json!({"op":"submit","command_id":command_id,"instrument":"cfd/SYN","side":"sell",
+            "order_type":"market","quantity":quantity})
+    }
+
+    fn ids(list: &Value) -> Vec<(String, Option<bool>)> {
+        list["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].as_str().unwrap().to_owned(),
+                    p["virtual"].as_bool(),
+                )
+            })
+            .collect()
+    }
+
+    fn listed(entries: &[(&str, bool)]) -> Vec<(String, Option<bool>)> {
+        entries
+            .iter()
+            .map(|(id, v)| ((*id).to_owned(), Some(*v)))
+            .collect()
+    }
+
+    fn phase_one(pid: &str, quantity: &str, ts: u64) -> Value {
+        json!({"position_id":pid,"path":ACCOUNT,"symbol":"SYN","state":"open","side":"long",
+            "quantity":quantity,"avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00",
+            "currency":"USD","ts_opened":ts,"ts_closed":null,"ts_event":ts})
+    }
+
+    #[tokio::test]
+    async fn netting_lists_virtual_records_and_apart_positions_while_raw_stays_phase_one() {
+        let mut f = Fixture::new().await;
+        let mut watch = f.watch("positions").await;
+        f.engine(&[
+            position("opened", "P1", "2", 10, Some(VID)),
+            position("opened", "P2", "1", 11, None),
+            // Open before the switch: only the virtual record names it.
+            position("opened", "P3", "1", 12, None),
+            virtual_position("open", "3", &["P1", "P3"], 10),
+        ])
+        .await;
+        let raw = json!({"positions":[phase_one("P1","2",10), phase_one("P2","1",11),
+            phase_one("P3","1",12)]});
+        assert_eq!(f.read("positions").await, raw);
+        assert_eq!(f.read("raw_positions").await, raw);
+        for pid in ["P1", "P2", "P3"] {
+            assert_eq!(watch.rx.try_recv().unwrap()["position"]["position_id"], pid);
+        }
+        assert!(
+            watch.rx.try_recv().is_err(),
+            "a raw virtual line notifies nobody"
+        );
+
+        f.engine(&[settings("netting")]).await;
+        let list = f.read("positions").await;
+        assert_eq!(ids(&list), listed(&[(VID, true), ("P2", false)]));
+        assert_eq!(
+            list["positions"][0],
+            json!({"virtual":true,"position_id":VID,"path":ACCOUNT,"symbol":"SYN","state":"open",
+                "side":"long","quantity":"3","avg_px_open":"99.75","realized_pnl":"0.00",
+                "unrealized_pnl":"0.45","currency":"USD","position_ids":["P1","P3"],
+                "unknown":false,"ts_opened":10,"ts_closed":null,"ts_event":10})
+        );
+        let snapshot = watch.rx.try_recv().unwrap();
+        assert_eq!(snapshot["type"], "snapshot");
+        assert_eq!(snapshot["positions"], list["positions"]);
+        assert!(watch.rx.try_recv().is_err());
+        assert_eq!(
+            f.watch("positions").await.initial[0]["positions"],
+            list["positions"]
+        );
+        assert_eq!(f.read("raw_positions").await, raw);
+
+        let mut raw_watch = f.watch("raw_positions").await;
+        assert_eq!(raw_watch.initial[0]["positions"], raw["positions"]);
+        f.engine(&[
+            position("changed", "P1", "4", 10, Some(VID)),
+            virtual_position("open", "5", &["P1", "P3"], 10),
+        ])
+        .await;
+        let update = raw_watch.rx.try_recv().unwrap();
+        assert_eq!(update["position"], phase_one("P1", "4", 10));
+        assert!(raw_watch.rx.try_recv().is_err());
+        let update = watch.rx.try_recv().unwrap();
+        assert_eq!(update["type"], "position_update");
+        assert_eq!(update["position"]["position_id"], VID);
+        assert_eq!(update["position"]["quantity"], "5");
+        assert!(watch.rx.try_recv().is_err(), "a member is not listed");
+    }
+
+    #[tokio::test]
+    async fn a_raw_settings_line_discards_open_virtual_records_and_forgets_membership() {
+        let mut f = Fixture::new().await;
+        let mut closed = virtual_position("closed", "0", &["P0"], 1);
+        closed["ts_closed"] = json!(5);
+        f.engine(&[
+            settings("netting"),
+            position("closed", "P0", "0", 1, Some(VID)),
+            closed,
+            position("opened", "P1", "2", 10, Some(VID)),
+            virtual_position("open", "2", &["P1"], 10),
+        ])
+        .await;
+        let mut watch = f.watch("positions").await;
+        f.engine(&[settings("raw")]).await;
+        let snapshot = watch.rx.try_recv().unwrap();
+        assert_eq!(snapshot["type"], "snapshot");
+        assert_eq!(
+            snapshot["positions"],
+            f.read("raw_positions").await["positions"]
+        );
+        assert_eq!(f.read("positions").await, f.read("raw_positions").await);
+        // Back to netting without new virtual lines: the open cycle is gone, the closed one stays.
+        f.engine(&[settings("netting")]).await;
+        assert_eq!(
+            ids(&f.read("positions").await),
+            listed(&[(VID, true), ("P1", false)])
+        );
+        assert_eq!(f.read("positions").await["positions"][0]["state"], "closed");
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_replay_loses_and_duplicates_nothing() {
+        let mut f = Fixture::new().await;
+        let replay = [
+            position("opened", "P1", "2", 10, Some(VID)),
+            position("opened", "P2", "1", 11, None),
+            virtual_position("open", "2", &["P1"], 10),
+            settings("netting"),
+        ];
+        f.engine(&replay).await;
+        let before = f.read("positions").await;
+        f.lose_link().await;
+        let lost = f.read("positions").await;
+        assert_eq!(ids(&lost), ids(&before));
+        assert_eq!(lost["positions"][0]["state"], "unknown");
+        assert_eq!(lost["positions"][1]["state"], "unknown");
+        f.reconnect().await;
+        f.engine(&replay).await;
+        assert_eq!(f.read("positions").await, before);
+
+        // A position opened while the Gateway was away, listed only by the virtual record, is hidden again;
+        // a cycle that started anew replaces the one the engine no longer has.
+        f.lose_link().await;
+        f.reconnect().await;
+        let mut watch = f.watch("positions").await;
+        f.engine(&[
+            position("opened", "P4", "1", 20, None),
+            virtual_position("open", "1", &["P4"], 20),
+        ])
+        .await;
+        assert_eq!(
+            ids(&f.read("positions").await),
+            listed(&[("P2", false), (VID, true)])
+        );
+        assert_eq!(f.read("positions").await["positions"][1]["ts_opened"], 20);
+        let mut last = Value::Null;
+        while let Ok(message) = watch.rx.try_recv() {
+            last = (*message).clone();
+        }
+        assert_eq!(last["type"], "snapshot");
+        assert_eq!(last["positions"], f.read("positions").await["positions"]);
+    }
+
+    async fn http(
+        address: std::net::SocketAddr,
+        token: &str,
+        method: &str,
+        tail: &str,
+        body: &str,
+    ) -> u16 {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "{method} /v1/ns/adapter{BASE}/{tail} HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn rights_are_checked_before_raw_positions_close_or_keep() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            settings("netting"),
+            virtual_position("open", "2", &["P1"], 10),
+        ])
+        .await;
+        f.access
+            .grant("/adapter/sim/TickBrew/sim/SIM-001", "carol", &[Right::Read]);
+        let gateway = crate::Gateway {
+            tokens: [("carol", "carol"), ("dave", "dave")]
+                .map(|(t, u)| (t.to_owned(), u.to_owned()))
+                .into(),
+            access: f.access.clone(),
+            modules: vec![f.adapter.clone()],
+        };
+        let router = crate::http::router(Arc::new(gateway), None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(crate::serve(listener, router));
+        assert_eq!(
+            http(address, "carol", "GET", "raw_positions", "").await,
+            200
+        );
+        assert_eq!(http(address, "dave", "GET", "raw_positions", "").await, 403);
+        for body in [
+            json!({"op":"close","command_id":id(1)}),
+            json!({"op":"keep","command_id":id(2),"side":"long"}),
+        ] {
+            let status = http(
+                address,
+                "carol",
+                "POST",
+                &format!("positions/{VID}"),
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(status, 403, "{body}");
+        }
+        f.nothing_sent().await;
+    }
+
+    #[tokio::test]
+    async fn close_and_keep_of_a_virtual_position_forward_and_refuse_by_status() {
+        let mut f = Fixture::new().await;
+        let close = |n| json!({"op":"close","command_id":id(n)});
+        let keep = |n, side: &str| json!({"op":"keep","command_id":id(n),"side":side});
+        let virtual_path = format!("positions/{VID}");
+        f.engine(&[
+            position("opened", "P9", "1", 9, None),
+            virtual_position("open", "2", &["P1"], 10),
+        ])
+        .await;
+        let not_found = Err((404, "not_found".to_owned()));
+        let invalid = Err((400, "invalid".to_owned()));
+        let conflict = Err((409, "conflict".to_owned()));
+        // A raw account has no virtual position.
+        assert_eq!(f.exec(&virtual_path, close(1)).await, not_found);
+        assert_eq!(f.exec(&virtual_path, keep(1, "long")).await, not_found);
+        f.engine(&[settings("netting")]).await;
+        assert_eq!(f.exec("positions/virtual-NOPE", close(1)).await, not_found);
+        assert_eq!(
+            f.exec("positions/virtual-NOPE", keep(1, "long")).await,
+            not_found
+        );
+        assert_eq!(f.exec("positions/P9", keep(1, "long")).await, invalid);
+        assert_eq!(f.exec("positions/P404", keep(1, "long")).await, not_found);
+        assert_eq!(f.exec(&virtual_path, keep(1, "flat")).await, invalid);
+        assert_eq!(
+            f.exec(&virtual_path, json!({"op":"close","command_id":"x"}))
+                .await,
+            invalid
+        );
+        f.nothing_sent().await;
+
+        let (status, reply) = f.exec(&virtual_path, close(1)).await.unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(reply["order"]["state"], "forwarded");
+        assert_eq!(reply["order"]["side"], "sell");
+        assert_eq!(reply["order"]["quantity"], "2");
+        assert_eq!(reply["order"]["order_type"], "market");
+        assert_eq!(reply["order"]["reduce_only"], true);
+        assert_eq!(reply["order"]["closes_position"], VID);
+        assert!(reply["order"].get("netting").is_none());
+        assert_eq!(
+            f.sent().await,
+            json!({"v":1,"type":"close_position","command_id":id(1),"account":"SIM-001","position_id":VID})
+        );
+        assert_eq!(f.exec(&virtual_path, close(1)).await.unwrap().0, 200);
+        assert_eq!(f.exec(&virtual_path, keep(1, "long")).await, conflict);
+        assert_eq!(f.exec("positions/P9", close(1)).await, conflict);
+        assert_eq!(f.exec(&virtual_path, close(2)).await, conflict);
+        assert_eq!(f.exec(&virtual_path, keep(2, "long")).await, conflict);
+        f.nothing_sent().await;
+
+        f.engine(&[received(&id(1))]).await;
+        assert_eq!(f.order(&id(1)).await["state"], "received");
+        assert_eq!(f.order(&id(1)).await["client_order_id"], Value::Null);
+        // An unknown outcome allows a manual retry.
+        f.engine(&[
+            plan(
+                &id(1),
+                Some("sell"),
+                "2",
+                &[leg("L1", "close", Some("P1"), "2")],
+                true,
+            ),
+            netting_status(&id(1), "L1", "unknown", None),
+        ])
+        .await;
+        assert_eq!(f.order(&id(1)).await["state"], "unknown");
+        f.engine(&[mixed()]).await;
+        let (status, reply) = f.exec(&virtual_path, keep(3, "long")).await.unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(reply["order"]["side"], "buy");
+        assert_eq!(reply["order"]["quantity"], "2");
+        assert_eq!(reply["order"]["reduce_only"], true);
+        assert_eq!(
+            f.sent().await,
+            json!({"v":1,"type":"keep_side","command_id":id(3),"account":"SIM-001",
+                "virtual_id":VID,"side":"long"})
+        );
+        assert_eq!(f.exec(&virtual_path, keep(3, "long")).await.unwrap().0, 200);
+        assert_eq!(f.exec(&virtual_path, keep(3, "short")).await, conflict);
+        f.engine(&[
+            json!({"v":1,"type":"error","command_id":id(3),"code":"invalid_state",
+            "message":"not mixed"}),
+        ])
+        .await;
+        assert_eq!(f.order(&id(3)).await["state"], "refused");
+        assert_eq!(f.order(&id(3)).await["reason"], "invalid_state: not mixed");
+
+        let mut closed = virtual_position("closed", "0", &["P1"], 10);
+        closed["ts_closed"] = json!(11);
+        f.engine(&[closed]).await;
+        assert_eq!(f.exec(&virtual_path, close(4)).await, conflict);
+        assert_eq!(f.exec(&virtual_path, close(1)).await.unwrap().0, 200);
+        f.nothing_sent().await;
+    }
+
+    #[tokio::test]
+    async fn an_intent_without_primary_follows_its_chunked_plan_and_a_cut_leg_never_counts() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        let command = id(1);
+        assert_eq!(
+            f.exec("orders", submit(&command, "3")).await.unwrap().0,
+            202
+        );
+        f.sent().await;
+        f.engine(&[received(&command)]).await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "received");
+        assert_eq!(order["client_order_id"], Value::Null);
+        assert!(order.get("netting").is_none());
+
+        let legs = [
+            leg("L1", "close", Some("P1"), "1"),
+            leg("L2", "close", Some("P2"), "1"),
+        ];
+        let cut = leg("L3", "cut", None, "1");
+        f.engine(&[plan(&command, Some("sell"), "3", &legs, false)])
+            .await;
+        assert_eq!(f.order(&command).await["state"], "received");
+        let mut watch = f.watch(&format!("orders/{command}")).await;
+        f.engine(&[plan(
+            &command,
+            Some("sell"),
+            "3",
+            std::slice::from_ref(&cut),
+            true,
+        )])
+        .await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "working");
+        assert_eq!(order["filled_quantity"], "0");
+        let mut expected_plan = plan(
+            &command,
+            Some("sell"),
+            "3",
+            &[legs[0].clone(), legs[1].clone(), cut],
+            true,
+        );
+        for key in ["v", "type", "last"] {
+            expected_plan.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(order["netting"]["plan"], expected_plan);
+        assert_eq!(order["netting"]["status"], "working");
+        assert_eq!(
+            order["netting"]["legs"][0],
+            json!({"client_order_id":"L1","kind":"close","side":"sell","position_id":"P1",
+                "quantity":"1","status":null,"filled_quantity":null,"avg_px":null,"reason":null})
+        );
+        assert_eq!(watch.rx.try_recv().unwrap()["order"], order);
+
+        let mut fill = leg_event(&command, "L1", "filled", "1", 200);
+        fill["last_px"] = json!("100");
+        fill["last_qty"] = json!("1");
+        fill["trade_id"] = json!("T1");
+        fill["position_id"] = json!("P1");
+        let mut denied = leg_event(&command, "L3", "denied", "0", 201);
+        denied["reason"] = json!("cut: reversal off");
+        f.engine(&[fill, denied]).await;
+        assert_eq!(f.order(&command).await["state"], "working");
+        f.engine(&[leg_event(&command, "L2", "partially_filled", "0.5", 202)])
+            .await;
+        let order = f.order(&command).await;
+        assert_eq!(order["filled_quantity"], "1.5");
+        assert_eq!(order["fills"][0]["position_id"], "P1");
+        f.engine(&[leg_event(&command, "L2", "filled", "1", 203)])
+            .await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "filled");
+        assert_eq!(order["netting"]["status"], "filled");
+        assert_eq!(order["filled_quantity"], "2");
+        assert_eq!(order["side"], "sell");
+        assert_eq!(order["quantity"], "3");
+        assert_eq!(order["netting"]["legs"][2]["status"], "denied");
+        assert_eq!(order["netting"]["legs"][2]["reason"], "cut: reversal off");
+        assert_eq!(order["reason"], Value::Null);
+        // A repeated submit resolves to the same record and is not forwarded.
+        assert_eq!(
+            f.exec("orders", submit(&command, "3")).await.unwrap().0,
+            200
+        );
+        f.nothing_sent().await;
+    }
+
+    #[tokio::test]
+    async fn stopped_unknown_and_late_intents() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        for n in [1, 2] {
+            f.exec("orders", submit(&id(n), "3")).await.unwrap();
+            f.sent().await;
+        }
+        let mut entry = leg("E1", "entry", None, "1");
+        entry["after_closes"] = json!(true);
+        let mut rejected = leg_event(&id(1), "L1", "rejected", "0", 200);
+        rejected["reason"] = json!("no");
+        f.engine(&[
+            received(&id(1)),
+            plan(
+                &id(1),
+                Some("sell"),
+                "3",
+                &[leg("L1", "close", Some("P1"), "2"), entry],
+                true,
+            ),
+            rejected,
+            netting_status(&id(1), "E1", "not_sent", Some("close L1 rejected")),
+        ])
+        .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "incomplete");
+        assert_eq!(order["netting"]["status"], "incomplete");
+        assert_eq!(order["netting"]["plan"]["stopped"], "close L1 rejected");
+        assert_eq!(order["netting"]["legs"][0]["reason"], "no");
+        assert_eq!(order["netting"]["legs"][1]["status"], "not_sent");
+
+        let legs = [
+            leg("M1", "close", Some("P2"), "2"),
+            leg("M2", "close", Some("P3"), "1"),
+        ];
+        f.engine(&[
+            received(&id(2)),
+            plan(&id(2), Some("sell"), "3", &legs, true),
+            netting_status(&id(2), "M1", "unknown", None),
+        ])
+        .await;
+        assert_eq!(f.order(&id(2)).await["state"], "working");
+        f.engine(&[leg_event(&id(2), "M2", "canceled", "0", 201)])
+            .await;
+        // Unknown wins over incomplete.
+        let order = f.order(&id(2)).await;
+        assert_eq!(order["state"], "unknown");
+        assert_eq!(order["netting"]["status"], "unknown");
+        assert_eq!(order["unknown_reason"], "deadline_expired");
+        assert_eq!(order["late"], false);
+        f.engine(&[leg_event(&id(2), "M1", "filled", "2", 202)])
+            .await;
+        let order = f.order(&id(2)).await;
+        assert_eq!(order["state"], "incomplete");
+        assert_eq!(order["late"], true);
+        assert_eq!(order["filled_quantity"], "2");
+    }
+
+    #[tokio::test]
+    async fn a_mixed_close_has_no_side_and_the_virtual_record_carries_sides() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting"), mixed()]).await;
+        let record = f.read("positions").await["positions"][0].clone();
+        assert_eq!(record["state"], "mixed");
+        assert_eq!(record["sides"], mixed()["sides"]);
+        let (_, reply) = f
+            .exec(
+                &format!("positions/{VID}"),
+                json!({"op":"close","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["order"]["side"], Value::Null);
+        let mut long = leg("L1", "close", Some("P1"), "3");
+        let mut short = leg("L2", "close", Some("P2"), "2");
+        long["side"] = json!("sell");
+        short["side"] = json!("buy");
+        f.engine(&[
+            received(&id(1)),
+            plan(&id(1), None, "5", &[long, short], true),
+        ])
+        .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["side"], Value::Null);
+        assert_eq!(order["quantity"], "5");
+        assert_eq!(order["netting"]["plan"]["side"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_lost_link_marks_legs_and_unfinished_intents_unknown() {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        for n in [1, 2] {
+            f.exec("orders", submit(&id(n), "2")).await.unwrap();
+            f.sent().await;
+        }
+        f.engine(&[
+            received(&id(1)),
+            plan(
+                &id(1),
+                Some("sell"),
+                "2",
+                &[leg("D1", "close", Some("P1"), "2")],
+                true,
+            ),
+            leg_event(&id(1), "D1", "filled", "2", 200),
+            received(&id(2)),
+            plan(
+                &id(2),
+                Some("sell"),
+                "2",
+                &[
+                    leg("W1", "close", Some("P2"), "1"),
+                    leg("W2", "close", Some("P3"), "1"),
+                ],
+                true,
+            ),
+            leg_event(&id(2), "W1", "filled", "1", 201),
+        ])
+        .await;
+        let finished = f.order(&id(1)).await;
+        f.lose_link().await;
+        assert_eq!(f.order(&id(1)).await, finished);
+        let order = f.order(&id(2)).await;
+        assert_eq!(order["state"], "unknown");
+        assert_eq!(order["unknown_reason"], "engine_link_lost");
+        assert_eq!(order["netting"]["status"], "unknown");
+        assert_eq!(order["netting"]["legs"][0]["status"], "filled");
+        assert_eq!(order["netting"]["legs"][1]["status"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_held_order_follows_its_events_until_the_plan_and_a_restored_leg_updates_only_its_leg()
+     {
+        let mut f = Fixture::new().await;
+        f.engine(&[settings("netting")]).await;
+        let command = id(1);
+        let body = json!({"op":"submit","command_id":command,"instrument":"cfd/SYN","side":"sell",
+            "order_type":"limit","quantity":"2","price":"101.00","custody":"local"});
+        f.exec("orders", body).await.unwrap();
+        f.sent().await;
+        let mut emulated = leg_event(&command, "H1", "emulated", "0", 200);
+        emulated["custody"] = json!("local");
+        f.engine(&[emulated]).await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "emulated");
+        assert_eq!(order["client_order_id"], "H1");
+        assert!(order.get("netting").is_none());
+
+        f.engine(&[
+            leg_event(&command, "H1", "released", "0", 201),
+            plan(
+                &command,
+                Some("sell"),
+                "2",
+                &[leg("H1", "close", Some("P1"), "2")],
+                true,
+            ),
+            leg_event(&command, "H1", "accepted", "0", 202),
+        ])
+        .await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "working");
+        assert_eq!(order["custody"], "venue");
+        assert_eq!(order["order_type"], "limit");
+        assert_eq!(order["netting"]["legs"][0]["status"], "accepted");
+
+        f.engine(&[
+            json!({"v":1,"type":"order_snapshot","command_id":command,"account":"SIM-001",
+            "symbol":"SYN","client_order_id":"H1","venue_order_id":"V1","side":"buy",
+            "order_type":"market","quantity":"9","price":null,"trigger_price":null,
+            "status":"filled","filled_qty":"2","avg_px":"101","custody":"venue",
+            "stop_in_market":null,"reduce_only":true,"closes_position":"P1","ts_event":203,
+            "ts_init":203}),
+        ])
+        .await;
+        let order = f.order(&command).await;
+        assert_eq!(order["state"], "filled");
+        assert_eq!(order["side"], "sell");
+        assert_eq!(order["quantity"], "2");
+        assert_eq!(order["filled_quantity"], "2");
+        assert_eq!(order["netting"]["legs"][0]["avg_px"], "101");
+    }
+
+    #[tokio::test]
+    async fn two_panic_closes_that_share_a_child_id_are_told_apart_by_their_target() {
+        let mut f = Fixture::new().await;
+        f.engine(&[position("opened", "P2", "1", 11, None)]).await;
+        let adapter = f.adapter.clone();
+        let command = id(1);
+        let request = tokio::spawn(async move {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            adapter
+                .exec(
+                    &caller,
+                    BASE,
+                    json!({"op":"panic_close","command_id":command}),
+                )
+                .await
+                .map(|reply| reply.body)
+        });
+        f.sent().await;
+        let child = id(2);
+        let action = |target: &str| {
+            json!({"account":"SIM-001","target":"position","target_id":target,"symbol":"SYN",
+                "child_command_id":child})
+        };
+        f.engine(&[
+            json!({"v":1,"type":"clx_plan","command_id":id(1),"actions":[action("P1"), action("P2")]}),
+            json!({"v":1,"type":"clx_summary","command_id":id(1),"last":true,"results":[
+                {"action":action("P1"),"outcome":"closed"},
+                {"action":action("P2"),"outcome":"unknown"}]}),
+        ])
+        .await;
+        assert_eq!(request.await.unwrap().ok().unwrap()["complete"], true);
+        let mut event = leg_event(&child, "C-2", "submitted", "0", 300);
+        event["position_id"] = json!("P2");
+        f.engine(&[event]).await;
+        assert_eq!(f.order(&child).await["closes_position"], "P2");
+        assert_eq!(f.order(&child).await["side"], "sell");
     }
 }
