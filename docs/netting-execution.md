@@ -116,8 +116,8 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
 - Emission, for `netting` accounts only: a `virtual_position` line after every change of the values above and, for
   the PnL, at most once every 500 ms per open cycle while it changes; the last change inside a window is emitted when
   the window ends, never lost. `ts_event` is the triggering event's (the
-  position event's or the quote's); a line caused by a settings change uses the node clock (NautilusTrader's
-  `timestamp_ns`), the only line that does. `position_event` gains `virtual_id` for a member (omitted otherwise), so
+  position event's or the quote's); a line caused by a settings change, or by a leg becoming `unknown`, uses the node clock
+  (NautilusTrader's `timestamp_ns`); no other line does. `position_event` gains `virtual_id` for a member (omitted otherwise), so
   the Gateway knows a position's membership from its own event.
 - Bound: a cycle holds at most 200 members. An entry that would open a 201st is refused with `invalid_state`; a
   switch to `netting` with more than 200 open members in one instrument is refused with `unsupported_setting`.
@@ -173,6 +173,22 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
 - CLX is unchanged: it closes every real position and cancels every working order, including the held netting
   orders; it adopts in-flight close legs by `closes_position`; it stops every reversal of the account whose entry leg
   was not sent and denies every queued order.
+- The node decides, with the settings it holds, whether a market `submit_order` is an intent. The client order id the
+  server reserved becomes the first leg's; the command's own entry then names no order, so a repeat answers
+  `command_received` with an empty `client_order_id` (a repeat that arrives before the node planned it still names the
+  first leg) and `cancel_order` or `modify_order` naming the command is `invalid_state`.
+- All legs are built before anything is sent: a leg that cannot be built refuses the whole intent with an `error` and
+  leaves no order behind. Then, in this order: `command_received`, `netting_plan`, the legs. A leg that fails to
+  enter the cache after the plan is `not_sent` and stops the plan.
+- Order events and position events arrive separately, and a leg's fill is published before its position's event:
+  progress (a close confirmed, the position flat, the reversal's entry) is evaluated by the driver after both, never
+  inside a message-bus callback.
+- The deadline (`clx_deadline`) runs per leg from its own submission. A `netting_status` and the
+  `virtual_position` line that sets `unknown` to `true` have no causing event: they use the node clock. An outcome
+  that arrives after the deadline clears `unknown` and never resumes a stopped plan.
+- A partial close leg adopted by a CLX leaves its position open when it fills; the CLX then closes the rest under a
+  child id of its own (`clx_follow_up`). Several adopted legs of one intent share the intent's `command_id` as
+  `child_command_id`: a receiver tells them apart by `target_id`.
 - Idempotency: the registry keys a virtual close by (account, `virtual_id`) and a keep by (account, `virtual_id`,
   side), like a phase 1 close; a repeated `command_id` with another key is a conflict.
 
@@ -257,6 +273,8 @@ Gateway → engine:
   before the switch to `netting`). A virtual record is the `virtual_position` body with `"virtual":true`, its
   `virtual_id` as `position_id`, and `path` as for positions; with `netting` a real record gains `"virtual":false`.
   With `raw`: phase 1 records, unchanged. A `position_mode` change sends watchers a new snapshot.
+- The CLX book keys a close by account, `child_command_id` and `target_id` (several legs of one intent share the
+  child id).
 - `<account>/raw_positions`: read and watch, the real positions in phase 1 form, in both modes. Right: `read`.
 - `<account>/positions/<virtual id>`: exec `close` (forwards `close_position`) and exec
   `{"op":"keep","command_id":"<uuid>","side":"long"|"short"}` (forwards `keep_side`), each `202 {"order":<order>}`;
@@ -298,6 +316,7 @@ Gateway → engine:
 | T7c | proto, engine | two-phase `set` with the node; netting acceptance (cTrader OMS at connect); the `raw` guard for open `TICKBREW-NETTING` orders (T7c defines the id constant; T7d adds the intents check); membership, `virtual_position`, `position_event.virtual_id`, retention and replay | items 4 (settings vs node ordering) |
 | | | T7c lands as two commits: T7c1 (settings, OMS, guard, exit status) and T7c2 (virtual position and wire; `virtual_id` also touches the Gateway's constructors, with no change of its bodies) | |
 | T7d | proto, engine | planner, intent table and its refusals, market intents, `netting_plan`, `netting_status`, close and keep of a virtual position, CLX adoption and stop, `mixed_position` | items 1 and 4 |
+| | | T7d lands as two commits: T7d1 (planner, market intents, plan and status lines, reversal, unknown, 201st entry, CLX, `raw` guard) and T7d2 (close of a virtual position, `keep_side`, refusal of a member's close) | |
 | T7e | engine | held orders, the algorithm, queue, release planning, `stop_limit` refusal, restart order and `rebuild_orders` | items 1 and 4 |
 | T7f | gateway, tickbrew | § Gateway, § CLI, docs | item 2 (new `exec` operation) |
 | T7g | orchestrator | simulator run and demo 49906084 run (below) | item 1 |
