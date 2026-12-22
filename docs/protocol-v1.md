@@ -614,13 +614,26 @@ keys absent from it keep their current value. A malformed `command_id`, an empty
 non-string value is refused at decoding (`malformed` or `invalid_value`, as for the other commands' field rules). The
 engine then validates the whole command before changing anything, in this order, answering with the first failure:
 an unknown account is `unknown_account`; an unknown key or a value outside the key's values is `invalid_value`, with
-a message naming the first such key in sorted key order; a valid value the account's connector or this
-version cannot honor is `unsupported_setting`, with the key and the reason. Like every command it is written to the
-`--command-log` before it is handled, and `--fault exit-after-receive` fires on it as on any first command. On
-success the engine saves the file (§ Storage of that document), applies the settings and answers with
-`account_settings` carrying the `command_id`; if saving fails the answer is `settings_not_saved` and nothing changed.
-A change applies to commands received after it; working orders and open positions are not touched. A set is
-idempotent by value: the engine does not track its command ids.
+a message naming the first such key in sorted key order; a valid value no account supports (`virtual_stops = venue`)
+is `unsupported_setting`. The node then checks its configured OMS (simulator) or resolved OMS (cTrader):
+`position_mode = netting` on native netting is `unsupported_setting`, with
+`position_mode: the account is netting natively`. Finally, switching from `netting` to `raw` while the account has
+open `TICKBREW-NETTING` algorithm orders (including emulated orders) is `invalid_state`; the reason names the count.
+Like every command it is written to the `--command-log` before validation, and `--fault exit-after-receive` fires on
+it as on any first command.
+
+The node checks the candidate after commands already queued. On allowance the server saves the file
+(§ Storage of that document); a save failure answers once with `settings_not_saved`, changes nothing and discards
+the node's candidate. On success the node applies the committed settings and queues `account_settings` with the
+`command_id` through its ordered output, after all preceding node lines. The reply is never written directly to
+the socket. The connection waits for the node's application acknowledgement before reading another line, so a
+`submit_order` in the same burst runs with the new settings. Replay retains the settings with `command_id: null`.
+If the node channel closes, the connection ends without inventing an answer. A set is idempotent by value: the
+engine does not track its command ids. Working orders and open positions are not touched.
+
+Persisted `netting` on native netting (including a cTrader account resolved at connect), or persisted `raw` with
+restored open `TICKBREW-NETTING` orders, stops startup with exit status `2` and an account diagnostic before the
+socket is bound.
 
 ### `ping`
 

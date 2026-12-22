@@ -100,12 +100,6 @@ impl AccountSettings {
                 }
             }
         }
-        if next.position_mode == PositionMode::Netting {
-            return Err((
-                ErrorCode::UnsupportedSetting,
-                "position_mode: netting execution is not supported in this version".into(),
-            ));
-        }
         if next.virtual_stops == VirtualStops::Venue {
             return Err((
                 ErrorCode::UnsupportedSetting,
@@ -132,6 +126,21 @@ impl AccountSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netting_is_valid_without_account_context_but_venue_stops_are_not() {
+        let patch = BTreeMap::from([("position_mode".into(), "netting".into())]);
+        let next = AccountSettings::default().patched(&patch).unwrap();
+        assert_eq!(next.position_mode, PositionMode::Netting);
+        assert_eq!(next.non_defaults(), patch);
+        assert_eq!(
+            next.patched(&BTreeMap::from([("virtual_stops".into(), "venue".into())])),
+            Err((
+                ErrorCode::UnsupportedSetting,
+                "virtual_stops: venue stops are not supported in this version".into()
+            ))
+        );
+    }
 
     #[test]
     fn warning_settings_are_independent_and_legacy_key_is_unknown() {

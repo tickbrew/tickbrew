@@ -5929,3 +5929,126 @@ fn settings_invalid_configuration_creates_no_lock() {
         assert!(!dir.path().join("settings.json.lock").exists());
     }
 }
+
+#[test]
+fn settings_netting_acceptance_refusal_order_and_restart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (oms, expected) in [
+        ("hedging", None),
+        ("netting", Some(ErrorCode::UnsupportedSetting)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let settings = dir.path().join("settings.json");
+        let mut config = tickbrew_proto::config::EngineConfig::dev();
+        config.accounts[0].oms = if oms == "hedging" {
+            tickbrew_proto::config::Oms::Hedging
+        } else {
+            tickbrew_proto::config::Oms::Netting
+        };
+        std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut engine = Engine::spawn_in(
+            dir,
+            &[
+                "--config",
+                cfg.to_str().unwrap(),
+                "--settings-file",
+                settings.to_str().unwrap(),
+            ],
+        );
+        let mut client = engine.client();
+        for (account, patch, code) in [
+            (
+                "missing",
+                serde_json::json!({"position_mode":"netting","bad":"bad"}),
+                Some(ErrorCode::UnknownAccount),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting","warnings_confirm":"bad","virtual_stops":"venue"}),
+                Some(ErrorCode::InvalidValue),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting","virtual_stops":"venue"}),
+                Some(ErrorCode::UnsupportedSetting),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting"}),
+                expected,
+            ),
+        ] {
+            client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":account,"settings":patch}).to_string());
+            client.send(&GatewayMessage::Ping { nonce: 929 });
+            let messages = client.read_until(Duration::from_secs(10), |m| {
+                m.contains(&EngineMessage::Pong { nonce: 929 })
+            });
+            let replies: Vec<_> = messages
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m,
+                        EngineMessage::Error { .. }
+                            | EngineMessage::AccountSettings {
+                                command_id: Some(_),
+                                ..
+                            }
+                    )
+                })
+                .collect();
+            assert_eq!(replies.len(), 1, "{messages:?}");
+            match code {
+                Some(code) => {
+                    assert!(
+                        matches!(replies[0], EngineMessage::Error {command_id:Some(id),code:c,message} if id == ID1 && *c == code && (!patch.get("virtual_stops").is_some_and(|v| v == "venue") || code != ErrorCode::UnsupportedSetting || message.starts_with("virtual_stops:"))),
+                        "{replies:?}"
+                    );
+                }
+                None => assert!(
+                    matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,persisted:true,..} if id == ID1 && settings.position_mode == tickbrew_proto::settings::PositionMode::Netting)
+                ),
+            }
+        }
+        drop(client);
+        engine.child.kill().unwrap();
+        engine.child.wait().unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&engine.socket);
+        engine.child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--settings-file",
+                settings.to_str().unwrap(),
+                "--socket",
+                engine.socket.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if expected.is_some() {
+            assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(2));
+            assert!(!engine.socket.exists());
+            let mut error = String::new();
+            std::io::Read::read_to_string(engine.child.stderr.as_mut().unwrap(), &mut error)
+                .unwrap();
+            assert!(
+                error.contains("SIM-001") && error.contains("netting natively"),
+                "{error}"
+            );
+        } else {
+            let mut client = engine.client();
+            client.send(&GatewayMessage::Ping { nonce: 930 });
+            let messages = client.read_until(Duration::from_secs(10), |m| {
+                m.contains(&EngineMessage::Pong { nonce: 930 })
+            });
+            assert!(messages.iter().any(|m| matches!(m, EngineMessage::AccountSettings {command_id:None,settings,persisted:true,..} if settings.position_mode == tickbrew_proto::settings::PositionMode::Netting)));
+        }
+    }
+}

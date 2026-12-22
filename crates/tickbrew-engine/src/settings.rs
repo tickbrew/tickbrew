@@ -122,11 +122,11 @@ impl SettingsStore {
         })
     }
 
-    pub fn set(
-        &mut self,
+    pub fn prepare(
+        &self,
         account: &str,
         patch: &BTreeMap<String, String>,
-    ) -> Result<tickbrew_proto::EngineMessage, (ErrorCode, String)> {
+    ) -> Result<AccountSettings, (ErrorCode, String)> {
         let current = self.get(account).ok_or_else(|| {
             (
                 ErrorCode::UnknownAccount,
@@ -136,7 +136,18 @@ impl SettingsStore {
                 ),
             )
         })?;
-        let next = current.patched(patch)?;
+        current.patched(patch)
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, AccountSettings> {
+        self.current.clone()
+    }
+
+    pub fn save_and_apply(
+        &mut self,
+        account: &str,
+        next: AccountSettings,
+    ) -> Result<tickbrew_proto::EngineMessage, (ErrorCode, String)> {
         if let Some(path) = &self.path {
             let mut accounts = self.unconfigured.clone();
             for (id, settings) in &self.current {
@@ -160,6 +171,16 @@ impl SettingsStore {
             persisted: self.path.is_some(),
             settings: next,
         })
+    }
+
+    #[cfg(test)]
+    fn set(
+        &mut self,
+        account: &str,
+        patch: &BTreeMap<String, String>,
+    ) -> Result<tickbrew_proto::EngineMessage, (ErrorCode, String)> {
+        let next = self.prepare(account, patch)?;
+        self.save_and_apply(account, next)
     }
 
     fn save(path: &Path, document: &Document) -> std::io::Result<()> {
@@ -307,7 +328,6 @@ mod tests {
             r#"{"v":2,"accounts":{}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"bad":"on"}}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"warnings_confirm":"bad"}}}"#,
-            r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
             r#"{"v":1,"accounts":{"SIM-001":{"virtual_stops":"venue"}}}"#,
             r#"{"v":1,"accounts":{},"extra":1}"#,
             r#"{"v":1,"accounts":{"other":{"key":false}}}"#,
