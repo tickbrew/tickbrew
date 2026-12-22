@@ -802,3 +802,14 @@ strategy applies when the maintainer asks to publish.
   about 10:00, verbatim: "Si autorizo la corrida en la demo." Scope: that run, on that demo account only, as
   `docs/netting-execution.md` § Demo run describes; positions and orders read before and after, everything the run
   opened closed at once (S2).
+- **L53 (2026-12-22, orchestrator).** T7f1 `d0aaa3b` (`tickbrew-writer`; RED observed by the writer: 10 failed; one later
+  test without a RED): diff inside its declared surfaces, production code read; Neon review running. Workspace: 754
+  passed, 1 ignored, and 144 failures in 8 cTrader test targets, all environmental: a running Codex sandbox with
+  `/var/tmp` writable puts an empty `.git` there and the credentials loader fails closed. The same targets with a private
+  `/var/tmp`: all pass (268 passed, 0 failed with the other targets of those crates); clippy and fmt clean. The suite
+  script now runs with a private `/var/tmp`. Accepted where the contract was silent: the virtual record names its id
+  `position_id`; an unclosed virtual record becomes `unknown` on link loss; a new cycle replaces an unclosed one of the
+  same id; `closes_position` is null for `keep`; a closed virtual position answers `409`. Known limits: a virtual record
+  left `unknown` could hide a real position after an engine restart with `external_positions = apart` (needs a Gateway
+  that reconnects to the engine, which it does not do today; settle it before adding that); after a Gateway restart the
+  snapshots of several legs with one `command_id` overwrite one record (to check with T7e2).

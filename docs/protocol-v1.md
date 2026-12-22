@@ -502,7 +502,8 @@ before `command_received`. A reserved cancel or modify still answers repeats wit
 command becomes an intent while that action is in flight.
 A new member beyond the 200-member cycle bound is refused; adding to an existing member remains allowed.
 `mixed_position` refuses a market intent before any order exists, names both side quantities and asks the user to
-keep a side or close the position. The Gateway currently ignores the plan and status lines.
+keep a side or close the position. The Gateway records the plan and its
+status in the intent's order record (`docs/gateway-api-v1.md`).
 
 ### `clx_plan`
 
