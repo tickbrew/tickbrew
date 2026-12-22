@@ -841,3 +841,18 @@ strategy applies when the maintainer asks to publish.
   position, so with several candidates the Gateway drops the event or loses the reservation (the engine still refuses a
   second close). This is the limit accepted in L55, now closed at its root instead of by more inference: `order_event`
   gains an optional `closes_position`. Part C of `t7engine-fix-prompt.md`; it is this blocker's second and last batch.
+- **L58 (2026-12-22, maintainer).** On L56's decision, verbatim: "CLX es autoridad de cierre por sobre cualquier otra
+  operación mietnras su registro en tiempo haya sido despues de cualquier otra orden cualesquiera que sea, dentro o
+  fuera de TickBrew.  Es orden de pánico CLX por algo, su cierre y ejecución total es autoridad superior salvo que
+  TickBrew esté configurado o declarado por el usuario a no ser la autoridad superior sobre la cuenta correspondiente en
+  ordenes fuera de su propio dominio." Two questions followed. A new order sent through TickBrew after a CLX and before
+  it ends: "Rechazarla hasta que CLX termine (Recomendado)". It replaces L56's "a market submit runs"; in the contract
+  and in the engine batch. CLX scope over what is foreign: "Ajuste por cuenta, al final de la fase 2 (Recomendado)",
+  with the note, verbatim: "Esto no lo habíamos discutido, pero TickBrew por si solo debe tener conocimiento sobre su
+  alcance y autoridad sobre las cuentas a las que será conectado por sus disferentes adaptadores, esto debe ser setting
+  completamente configurable por el usuario/cuenta.  Si TickBrew es declarado como autoridad máxima, entonces en los
+  engines virtuales que estámos construyendo TickBrew asume el control total de lo que encuentre fuera de su registro
+  interno y lo administrará, cuando no sea el caso, tickBrew tiene solo que reportarlo y notificarlo por los canales
+  contractuales pertinentes.  ¿Que opinas al respecto..?" Consequence: a new unit after T7 (account authority), designed
+  before any code: one per-account setting that decides CLX, the `not_owned` refusal of a single close and whether
+  external positions join the virtual position (today `external_positions`). Its design goes to the maintainer first.

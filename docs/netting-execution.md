@@ -137,8 +137,7 @@ position, or a `keep_side`, on a `netting` account.
   virtual `close_position` or a `keep_side` on that instrument is refused with `invalid_state` ("an intent on
   <symbol> is in progress"), and a held order that triggers waits in a queue (in trigger order) until the instrument is
   free, then is planned against the virtual position of that moment. CLX on the account denies every queued order,
-  and every held order that triggers while the CLX is active (`stopped: panic close`); a market `submit_order` sent
-  meanwhile is an explicit user action and runs as on a `raw` account. When the instrument becomes free, the queued
+  and every held order that triggers while the CLX is active (`stopped: panic close`). When the instrument becomes free, the queued
   orders are planned before any command that arrived later.
 - Unresolved unknown. An instrument has an unresolved unknown while a leg of one of its intents is `unknown` (its
   outcome has not arrived). When an intent ends with an `unknown` leg, every order queued behind it is denied
@@ -173,7 +172,11 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
   mixed (also when balanced). `invalid_state` when no member is open.
 - `keep_side`: only when mixed (`invalid_state` otherwise); one reduce-only close leg per open member of the other
   side, for its whole open quantity.
-- CLX is unchanged: it closes every real position and cancels every working order, including the held netting
+- CLX outranks every order registered before it (maintainer, L58). While a CLX is active on an account, in both position
+  modes, every new `submit_order` for it is refused before an order exists: `invalid_state`, "a panic close is in
+  progress on <account>". The account accepts orders again when its CLX has ended (every action terminal or `unknown`
+  by the deadline). Closes and cancels stay allowed: they only reduce, and CLX adopts them.
+- Otherwise CLX is unchanged: it closes every real position and cancels every working order, including the held netting
   orders; it adopts in-flight close legs by `closes_position`; it stops every reversal of the account whose entry leg
   was not sent and denies every queued order.
 - The node decides, with the settings it holds, whether a market `submit_order` is an intent. The client order id the
