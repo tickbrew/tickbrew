@@ -856,3 +856,7 @@ strategy applies when the maintainer asks to publish.
   contractuales pertinentes.  ¿Que opinas al respecto..?" Consequence: a new unit after T7 (account authority), designed
   before any code: one per-account setting that decides CLX, the `not_owned` refusal of a single close and whether
   external positions join the virtual position (today `external_positions`). Its design goes to the maintainer first.
+- **L59 (2026-12-22, maintainer).** On the account authority setting (L58), verbatim: "Si, autoridad máxima deberá ser el
+  default y lo recomendado como setting para la entrevista de instalación al usuario." So: default maximum authority,
+  asked per account in the installation interview with that value recommended. The design must say what changes for
+  existing accounts, whose `external_positions` defaults to `apart` today.
