@@ -37,6 +37,7 @@ pub enum ErrorCode {
     UnsupportedSetting,
     SettingsNotSaved,
     MixedPosition,
+    UnsupportedOrder,
 }
 
 /// The NautilusTrader order events the engine translates.

@@ -8,6 +8,7 @@ compile_error!("tickbrew-engine v1 requires a Unix target (Unix domain sockets)"
 
 pub mod args;
 pub mod netting;
+mod netting_algorithm;
 pub mod node;
 pub mod server;
 pub mod settings;

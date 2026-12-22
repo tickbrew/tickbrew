@@ -71,7 +71,21 @@ use tokio::{
     task::LocalSet,
 };
 
+use crate::netting_algorithm::{NettingAlgorithm, Releases};
 use crate::synth::QuoteSource;
+use nautilus_trading::algorithm::ExecutionAlgorithm;
+
+fn netting_algorithm() -> nautilus_common::actor::registry::ActorRef<NettingAlgorithm> {
+    nautilus_common::actor::registry::get_actor_unchecked::<NettingAlgorithm>(
+        &NETTING_ALGORITHM_ID.into(),
+    )
+}
+
+fn deny_primary(order: &OrderAny, reason: &str) {
+    netting_algorithm()
+        .deny_order(order, reason.into())
+        .expect("deny local primary");
+}
 
 /// NautilusTrader version this engine is pinned to.
 pub const NAUTILUS_VERSION: &str = "0.69.0";
@@ -1949,6 +1963,8 @@ async fn run_node(
     ready: oneshot::Sender<Result<(), ReadyError>>,
     commands: Commands,
 ) -> anyhow::Result<()> {
+    let releases = Releases::default();
+    let release_wake = Rc::new(tokio::sync::Notify::new());
     let ready: Ready = Rc::new(RefCell::new(Some(ready)));
     let trader_id = TraderId::from("TICKBREW-001");
     let mut accounts = account_defs(&config.config);
@@ -2046,7 +2062,11 @@ async fn run_node(
                     Box::new(exec),
                 )?;
         }
-        let node = builder.build()?;
+        let mut node = builder.build()?;
+        node.add_exec_algorithm(NettingAlgorithm::new(
+            Rc::clone(&releases),
+            Rc::clone(&release_wake),
+        ))?;
         for account in accounts.iter().filter(|a| !a.ctrader) {
             for def in &config.config.instruments {
                 node.kernel()
@@ -2211,6 +2231,8 @@ async fn run_node(
     let cache = node.kernel().cache();
     let driver_task = tokio::task::spawn_local(driver(
         config,
+        releases,
+        release_wake,
         accounts,
         ctrader,
         virtuals,
@@ -2255,6 +2277,8 @@ async fn run_node(
 #[allow(clippy::too_many_arguments)]
 async fn driver(
     mut config: NodeConfig,
+    releases: Releases,
+    release_wake: Rc<tokio::sync::Notify>,
     accounts: Vec<AccountDef>,
     ctrader: Vec<CtraderRuntime>,
     virtuals: VirtualTracker,
@@ -2487,6 +2511,7 @@ async fn driver(
         };
         tokio::select! {
             _ = virtual_changed.notified() => {},
+            _ = release_wake.notified() => {},
             _ = tokio::time::sleep(Duration::from_millis(10)), if intents.iter().any(MarketIntent::active) => {},
             _ = virtual_timer => {
                 let lines = virtuals.borrow_mut().flush(node_start.elapsed().as_nanos() as u64);
@@ -2525,6 +2550,9 @@ async fn driver(
                     if injected == Injected::DriverPanic {
                         panic!("injected fault: driver panic");
                     }
+                    if let NodeCommand::PanicClose(spec) = &command {
+                        deny_pending(&spec.accounts, &cache);
+                    }
                     if !prepare_command_intents(&command, stopping(), &mut intents, &virtuals, &cache, trader_id, &meta, &out,
                         clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
                         &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents) {
@@ -2549,6 +2577,14 @@ async fn driver(
                         NodeCommand::Submit(spec) => {
                             if spec.order_type == OrderType::Market && config.settings[&spec.account.name].position_mode == tickbrew_proto::settings::PositionMode::Netting {
                                 start_intent(&spec, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), clx_active_accounts(&clx_runs).contains(&spec.account.name), &|| node_start.elapsed().as_nanos() as u64, );
+                            } else if config.settings[&spec.account.name].position_mode == tickbrew_proto::settings::PositionMode::Netting {
+                                if spec.order_type == OrderType::StopLimit {
+                                    refuse_intent(&spec, &out, ErrorCode::UnsupportedOrder, "stop_limit is not supported with position_mode = netting".into());
+                                } else {
+                                    let mut local = spec.clone();
+                                    local.custody = Custody::Local;
+                                    submit_order(&local, &cache, trader_id, &meta, &watch, &out, true);
+                                }
                             } else { submit(&spec, &cache, trader_id, &meta, &watch, &out); }
                         },
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
@@ -2624,6 +2660,134 @@ async fn driver(
             &|| node_start.elapsed().as_nanos() as u64,
             &commands,
             &unresolved_intents,
+        );
+        drive_releases(
+            &releases,
+            &accounts,
+            &config.settings,
+            &mut intents,
+            &virtuals,
+            &cache,
+            trader_id,
+            &meta,
+            &out,
+            &commands,
+            &|| clock.borrow().timestamp_ns().as_u64(),
+            &|| node_start.elapsed().as_nanos() as u64,
+        );
+    }
+}
+
+/// Deny algorithm-owned local primaries before CLX enumerates emulated orders.
+fn deny_pending(accounts: &[AccountDef], cache: &Rc<RefCell<nautilus_common::cache::Cache>>) {
+    let orders: Vec<_> = cache
+        .borrow()
+        .orders(None, None, None, None, None)
+        .into_iter()
+        .filter(|o| {
+            o.is_primary()
+                && o.status() == OrderStatus::Released
+                && accounts
+                    .iter()
+                    .any(|a| o.instrument_id().venue.as_str() == a.venue)
+        })
+        .map(|o| o.clone())
+        .collect();
+    for order in orders {
+        deny_primary(&order, "stopped: panic close");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_releases(
+    releases: &Releases,
+    accounts: &[AccountDef],
+    settings: &std::collections::BTreeMap<String, tickbrew_proto::AccountSettings>,
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    commands: &Commands,
+    clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
+) {
+    let count = releases.borrow().len();
+    for _ in 0..count {
+        let id = releases.borrow_mut().pop_front().expect("queued release");
+        let Some(order) = cache.borrow().order_owned(&id) else {
+            continue;
+        };
+        if order.is_closed() {
+            continue;
+        }
+        let (account, symbol, command_id, kind) = {
+            let table = meta.borrow();
+            let m = table.get(&id).expect("released order metadata");
+            (
+                accounts
+                    .iter()
+                    .find(|a| a.name == m.account)
+                    .expect("account")
+                    .clone(),
+                m.symbol.clone(),
+                m.command_id.clone(),
+                restored_order_type(&order).expect("held type"),
+            )
+        };
+        // Mark a released primary immediately, including while it waits behind another intent.
+        registry(commands)
+            .netting_commands
+            .insert(command_key(&command_id), account.name.clone());
+        if let Some(unknown) = intents.iter().find(|i| {
+            i.account.name == account.name
+                && i.symbol == symbol
+                && !i.cycle_closed
+                && i.legs
+                    .iter()
+                    .any(|l| matches!(l.state, IntentLegState::Unknown))
+        }) {
+            deny_primary(&order, &format!("intent_unknown: {}", unknown.command_id));
+            continue;
+        }
+        if intents
+            .iter()
+            .any(|i| i.account.name == account.name && i.symbol == symbol && i.active())
+        {
+            releases.borrow_mut().push_back(id);
+            continue;
+        }
+        let spec = SubmitSpec {
+            command_id,
+            client_order_id: id.to_string(),
+            account: account.clone(),
+            symbol,
+            side: if order.order_side() == OrderSide::Buy {
+                Side::Buy
+            } else {
+                Side::Sell
+            },
+            order_type: kind,
+            quantity: order.quantity(),
+            price: None,
+            trigger_price: None,
+            custody: Custody::Local,
+            stop_in_market: StopInMarket::Reject,
+            commands: Arc::clone(commands),
+        };
+        start_intent(
+            &spec,
+            settings[&account.name],
+            intents,
+            virtuals,
+            cache,
+            trader_id,
+            meta,
+            out,
+            clock,
+            false,
+            monotonic,
         );
     }
 }
@@ -3404,6 +3568,22 @@ fn cancel(
     ) {
         return;
     }
+    if cache
+        .borrow()
+        .order(&ClientOrderId::from(spec.client_order_id.as_str()))
+        .is_some_and(|o| o.is_primary() && o.status() == OrderStatus::Released)
+    {
+        refuse(
+            &spec.commands,
+            &spec.command_id,
+            &spec.client_order_id,
+            CommandKind::Cancel,
+            out,
+            ErrorCode::InvalidState,
+            "order has been released into a netting intent".into(),
+        );
+        return;
+    }
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let order = match open_order(cache, &client_order_id) {
         Ok(order) => order,
@@ -3477,6 +3657,22 @@ fn modify(
         CommandKind::Modify,
         out,
     ) {
+        return;
+    }
+    if cache
+        .borrow()
+        .order(&ClientOrderId::from(spec.client_order_id.as_str()))
+        .is_some_and(|o| o.is_primary() && o.status() == OrderStatus::Released)
+    {
+        refuse(
+            &spec.commands,
+            &spec.command_id,
+            &spec.client_order_id,
+            CommandKind::Modify,
+            out,
+            ErrorCode::InvalidState,
+            "order has been released into a netting intent".into(),
+        );
         return;
     }
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
@@ -3930,6 +4126,19 @@ fn submit(
     watch: &Watch,
     out: &Output,
 ) {
+    submit_order(spec, cache, trader_id, meta, watch, out, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_order(
+    spec: &SubmitSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    watch: &Watch,
+    out: &Output,
+    netting: bool,
+) {
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
     let client_id = ClientId::new(spec.account.venue.as_str());
     let side = match spec.side {
@@ -3959,7 +4168,7 @@ fn submit(
         init_id,
         ts_init,
     };
-    let order = match new_order(&params) {
+    let mut order = match new_order(&params) {
         Ok(order) => order,
         Err(NewOrderError::MissingPrice(ty)) => {
             reject(
@@ -3974,6 +4183,19 @@ fn submit(
             return;
         }
     };
+    if netting {
+        match &mut order {
+            OrderAny::Limit(o) => {
+                o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+                o.exec_spawn_id = Some(client_order_id);
+            }
+            OrderAny::StopMarket(o) => {
+                o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+                o.exec_spawn_id = Some(client_order_id);
+            }
+            _ => unreachable!("only held limit and stop orders"),
+        }
+    }
     let order_meta = OrderMeta::new(
         &spec.command_id,
         &spec.client_order_id,
@@ -4269,6 +4491,9 @@ impl MarketIntent {
         let previous = legs.len();
         for leg in &mut self.legs {
             if matches!(leg.state, IntentLegState::Waiting) {
+                if leg.order.is_primary() {
+                    deny_primary(&leg.order, &format!("stopped: {reason}"));
+                }
                 leg.state = IntentLegState::NotSent;
                 if let Some(record) = registry(&self.commands)
                     .orders
@@ -4355,6 +4580,24 @@ fn start_intent_action(
     action: Option<Option<tickbrew_proto::PositionSide>>,
 ) {
     let ts = clock();
+    let primary = (spec.order_type != OrderType::Market).then(|| {
+        cache
+            .borrow()
+            .order_owned(&ClientOrderId::from(spec.client_order_id.as_str()))
+            .expect("released primary")
+    });
+    let refuse = |code: ErrorCode, reason: String| {
+        if let Some(primary) = &primary {
+            let prefix = if code == ErrorCode::MixedPosition {
+                "mixed_position"
+            } else {
+                "invalid_state"
+            };
+            deny_primary(primary, &format!("{prefix}: {reason}"));
+        } else {
+            refuse_intent(spec, out, code, reason);
+        }
+    };
     let same = |i: &&MarketIntent| i.account.name == spec.account.name && i.symbol == spec.symbol;
     let refusal = if intents.iter().filter(same).any(MarketIntent::active) {
         Some(format!("an intent on {} is in progress", spec.symbol))
@@ -4374,7 +4617,7 @@ fn start_intent_action(
         None
     };
     if let Some(reason) = refusal {
-        refuse_intent(spec, out, ErrorCode::InvalidState, reason);
+        refuse(ErrorCode::InvalidState, reason);
         return;
     }
     let (members, count) = virtuals
@@ -4394,7 +4637,7 @@ fn start_intent_action(
     let plan = match planned {
         Ok(plan) => plan,
         Err((code, reason)) => {
-            refuse_intent(spec, out, code, reason);
+            refuse(code, reason);
             return;
         }
     };
@@ -4408,7 +4651,7 @@ fn start_intent_action(
         let quantity = match parse_quantity(&leg.quantity.to_string()) {
             Ok(q) => q,
             Err(reason) => {
-                refuse_intent(spec, out, ErrorCode::InvalidValue, reason);
+                refuse(ErrorCode::InvalidValue, reason);
                 return;
             }
         };
@@ -4423,7 +4666,7 @@ fn start_intent_action(
             match build_close(&close, cache, trader_id, true, Some(quantity)) {
                 Ok((order, _)) => order,
                 Err((code, reason)) => {
-                    refuse_intent(spec, out, code, reason);
+                    refuse(code, reason);
                     return;
                 }
             }
@@ -4454,7 +4697,7 @@ fn start_intent_action(
             match new_order(&params) {
                 Ok(order) => order,
                 Err(NewOrderError::Invalid(e)) => {
-                    refuse_intent(spec, out, ErrorCode::InvalidValue, e.to_string());
+                    refuse(ErrorCode::InvalidValue, e.to_string());
                     return;
                 }
                 Err(NewOrderError::MissingPrice(_)) => unreachable!("market needs no price"),
@@ -4474,7 +4717,7 @@ fn start_intent_action(
         });
     }
     {
-        let mut r = registry(&spec.commands);
+        let r = registry(&spec.commands);
         if action.is_none()
             && let Some(position) = legs
                 .iter()
@@ -4490,7 +4733,7 @@ fn start_intent_action(
         {
             let reason = format!("position {position} already has a close in flight");
             drop(r);
-            refuse_intent(spec, out, ErrorCode::InvalidState, reason);
+            refuse(ErrorCode::InvalidState, reason);
             return;
         }
         if action.is_some() {
@@ -4512,11 +4755,58 @@ fn start_intent_action(
                 return;
             }
         }
-        r.commands
-            .get_mut(&command_key(&spec.command_id))
-            .expect("reserved command")
-            .client_order_id
-            .clear();
+        drop(r);
+    }
+    if let Some(mut primary) = primary {
+        let last = legs.len() - 1;
+        for (n, leg) in legs.iter_mut().enumerate() {
+            let order = if leg.wire.kind == tickbrew_proto::NettingLegKind::Entry
+                || (n == last && plan.cut.is_none())
+            {
+                primary.clone()
+            } else {
+                match netting_algorithm().spawn_market(
+                    &mut primary,
+                    leg.order.quantity(),
+                    TimeInForce::Gtc,
+                    true,
+                    leg.order.tags().map(<[_]>::to_vec),
+                    true,
+                ) {
+                    Ok(order) => OrderAny::Market(order),
+                    Err(e) => {
+                        deny_primary(&primary, &format!("stopped: {e}"));
+                        return;
+                    }
+                }
+            };
+            leg.wire.client_order_id = order.client_order_id().to_string();
+            leg.order = order;
+        }
+        if let Some(cut) = plan.cut {
+            legs.push(IntentLeg {
+                wire: tickbrew_proto::NettingLeg {
+                    client_order_id: primary.client_order_id().to_string(),
+                    kind: tickbrew_proto::NettingLegKind::Cut,
+                    side: spec.side,
+                    position_id: None,
+                    quantity: cut.normalize().to_string(),
+                    after_closes: false,
+                },
+                order: primary,
+                state: IntentLegState::Waiting,
+            });
+        }
+    }
+    {
+        let mut r = registry(&spec.commands);
+        if spec.order_type == OrderType::Market {
+            r.commands
+                .get_mut(&command_key(&spec.command_id))
+                .expect("reserved command")
+                .client_order_id
+                .clear();
+        }
         r.netting_commands
             .insert(command_key(&spec.command_id), spec.account.name.clone());
         r.orders.remove(&spec.client_order_id);
@@ -4539,20 +4829,26 @@ fn start_intent_action(
             );
         }
     }
-    let _ = out.send(EngineMessage::CommandReceived {
-        command_id: spec.command_id.clone(),
-        client_order_id: String::new(),
-        duplicate: false,
-    });
+    if spec.order_type == OrderType::Market {
+        let _ = out.send(EngineMessage::CommandReceived {
+            command_id: spec.command_id.clone(),
+            client_order_id: String::new(),
+            duplicate: false,
+        });
+    }
     for line in tickbrew_proto::netting_plan_lines(EngineMessage::NettingPlan {
         command_id: spec.command_id.clone(),
         account: spec.account.name.clone(),
         symbol: spec.symbol.clone(),
         virtual_id: format!("virtual-{}", spec.symbol),
-        origin: match action {
-            None => "submit",
-            Some(None) => "close",
-            Some(Some(_)) => "keep",
+        origin: if spec.order_type != OrderType::Market {
+            "trigger"
+        } else {
+            match action {
+                None => "submit",
+                Some(None) => "close",
+                Some(Some(_)) => "keep",
+            }
         }
         .into(),
         side: if action.is_none() {
@@ -4639,6 +4935,42 @@ fn send_intent_leg(
             StopInMarket::Reject,
         ),
     );
+    if leg.order.exec_algorithm_id().is_some() {
+        if leg.order.is_primary() {
+            let primary = cache.borrow().order_owned(&id).expect("cached primary");
+            if primary.quantity() != leg.order.quantity() {
+                deny_primary(
+                    &primary,
+                    "stopped: cached primary quantity differs from plan",
+                );
+                return false;
+            }
+            if leg.wire.kind == tickbrew_proto::NettingLegKind::Cut {
+                deny_primary(&primary, "cut: reversal is off");
+                leg.state = IntentLegState::Done(OrderStatus::Denied);
+                return true;
+            }
+            if leg.wire.kind == tickbrew_proto::NettingLegKind::Close
+                && position.is_none_or(|id| {
+                    cache
+                        .borrow()
+                        .position(&id)
+                        .is_none_or(|p| p.is_closed() || p.quantity < primary.quantity())
+                })
+            {
+                deny_primary(
+                    &primary,
+                    "position_changed: member quantity is below primary quantity",
+                );
+                return false;
+            }
+            leg.order = primary;
+        }
+        leg.state = IntentLegState::Sent(ts);
+        return netting_algorithm()
+            .submit_order(leg.order.clone(), position, Some(client))
+            .is_ok();
+    }
     if cache
         .borrow_mut()
         .add_order(leg.order.clone(), position, Some(client), false)
@@ -9632,6 +9964,588 @@ mod tests {
         assert!(!registry.orders["O-1"].converting);
         assert!(registry.orders["O-1"].cancel.is_some());
     }
+    // Prerequisite proof: the real emulator and registered algorithm, driven outside the callback.
+    async fn pending_algorithm_proof(kind: OrderType, mode: u8) {
+        use nautilus_trading::algorithm::ExecutionAlgorithm;
+        let _guard = REPORT_NODE.lock().await;
+        LocalSet::new().run_until(async {
+            let mut config = EngineConfig::dev();
+            config.accounts[0].oms = Oms::Hedging;
+            let account = account_defs(&config).remove(0);
+            let trader = TraderId::from("TICKBREW-001");
+            let mut node = LiveNode::builder(trader, Environment::Sandbox).unwrap()
+                .with_reconciliation(false).with_delay_post_stop_secs(0)
+                .add_simulated_exec_client(Some(account.venue.clone()),
+                    Box::new(SandboxExecutionClientFactory::new()),
+                    Box::new(sandbox_config(&account, &config.accounts[0]).unwrap()))
+                .unwrap().build().unwrap();
+            let released = Releases::default();
+            node.add_exec_algorithm(NettingAlgorithm::new(Rc::clone(&released), Rc::new(tokio::sync::Notify::new()))).unwrap();
+            let cache = node.kernel().cache();
+            cache.borrow_mut().add_instrument(build_instrument(&config.instruments[0], &account.venue).unwrap()).unwrap();
+            let meta = Meta::default();
+            let commands = Commands::default();
+            let id = ClientOrderId::from("O-pending-proof");
+            meta.borrow_mut().insert(id, OrderMeta::new("proof", id.as_str(), &commands,
+                &account.name, "SYN", kind, StopInMarket::Reject).held_locally());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (jobs, mut jobs_rx) = mpsc::unbounded_channel();
+            let fatal = Fatal { message: Rc::default(), handle: node.handle() };
+            subscribe_order_reports(Rc::clone(&meta), Rc::clone(&cache), Output::Test(tx.clone()), fatal.clone(), Injected::None, jobs, None);
+            let handle = node.handle();
+            let stop = handle.clone();
+            let task = tokio::task::spawn_local(async move {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while handle.state() != NodeState::Running {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let instrument = instrument_id("SYN", &account.venue);
+                    let quote = |bid: &str, ask: &str| {
+                        let ts = UnixNanos::from(now_ns());
+                        get_data_event_sender().send(DataEvent::Data(Data::Quote(QuoteTick::new(
+                            instrument, Price::from(bid), Price::from(ask), Quantity::from("100"), Quantity::from("100"), ts, ts)))).unwrap();
+                    };
+                    quote("50.00", "50.25");
+                    while cache.borrow().quote(&instrument).is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let client = ClientId::new(&account.venue);
+                    let position = if mode == 1 || mode >= 4 {
+                        let mut params = test_order_params("proof-open");
+                        params.order_type = OrderType::Market;
+                        params.price = None;
+                        params.quantity = Quantity::from("3");
+                        let order = new_order(&params).unwrap_or_else(|_| panic!("build entry"));
+                        meta.borrow_mut().insert(order.client_order_id(), OrderMeta::new("open", "proof-open", &commands,
+                            &account.name, "SYN", OrderType::Market, StopInMarket::Reject));
+                        cache.borrow_mut().add_order(order.clone(), None, Some(client), false).unwrap();
+                        dispatch_submit(&order, trader, client);
+                        while cache.borrow().order(&order.client_order_id()).unwrap().status() != OrderStatus::Filled {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Some(cache.borrow().positions_open(None, None, None, None, None)[0].id)
+                    } else { None };
+                    if mode == 8 {
+                        let mut params = test_order_params("proof-opposite");
+                        params.order_type = OrderType::Market;
+                        params.price = None;
+                        params.quantity = Quantity::from("1");
+                        params.side = OrderSide::Sell;
+                        let order = new_order(&params).unwrap_or_else(|_| panic!("build opposite"));
+                        meta.borrow_mut().insert(order.client_order_id(), OrderMeta::new("opposite", "proof-opposite", &commands,
+                            &account.name, "SYN", OrderType::Market, StopInMarket::Reject));
+                        cache.borrow_mut().add_order(order.clone(), None, Some(client), false).unwrap();
+                        dispatch_submit(&order, trader, client);
+                        while cache.borrow().order(&order.client_order_id()).unwrap().status() != OrderStatus::Filled {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    let mut params = test_order_params(id.as_str());
+                    params.order_type = kind;
+                    params.quantity = Quantity::from(if mode >= 4 { "4" } else { "3" });
+                    if mode >= 4 { params.side = OrderSide::Sell; }
+                    params.price = (kind == OrderType::Limit).then(|| Price::from("49.00"));
+                    params.trigger_price = (kind == OrderType::Stop).then(|| Price::from(if mode >= 4 { "49.00" } else { "51.00" }));
+                    params.emulation_trigger = Some(TriggerType::BidAsk);
+                    let mut order = new_order(&params).unwrap_or_else(|_| panic!("build proof order"));
+                    match &mut order {
+                        OrderAny::Limit(o) => { o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into()); o.exec_spawn_id = Some(id); }
+                        OrderAny::StopMarket(o) => { o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into()); o.exec_spawn_id = Some(id); }
+                        _ => unreachable!(),
+                    }
+                    let client = ClientId::new(&account.venue);
+                    cache.borrow_mut().add_order(order.clone(), None, Some(client), false).unwrap();
+                    dispatch_submit(&order, trader, client);
+                    while cache.borrow().order(&id).unwrap().status() != OrderStatus::Emulated {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if matches!(mode, 6 | 7) {
+                        params.client_order_id = ClientOrderId::from("O-queued-proof");
+                        let mut queued = new_order(&params).unwrap_or_else(|_| panic!("queued order"));
+                        if let OrderAny::StopMarket(o) = &mut queued {
+                            o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+                            o.exec_spawn_id = Some(params.client_order_id);
+                        }
+                        meta.borrow_mut().insert(params.client_order_id, OrderMeta::new("queued", params.client_order_id.as_str(), &commands,
+                            &account.name, "SYN", kind, StopInMarket::Reject).held_locally());
+                        cache.borrow_mut().add_order(queued.clone(), None, Some(client), false).unwrap();
+                        dispatch_submit(&queued, trader, client);
+                        while cache.borrow().order(&params.client_order_id).unwrap().status() != OrderStatus::Emulated {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    if mode == 6 {
+                        params.client_order_id = ClientOrderId::from("O-held-proof");
+                        params.trigger_price = Some(Price::from("1.00"));
+                        let mut held = new_order(&params).unwrap_or_else(|_| panic!("held order"));
+                        if let OrderAny::StopMarket(o) = &mut held {
+                            o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+                            o.exec_spawn_id = Some(params.client_order_id);
+                        }
+                        meta.borrow_mut().insert(params.client_order_id, OrderMeta::new("held", params.client_order_id.as_str(), &commands,
+                            &account.name, "SYN", kind, StopInMarket::Reject).held_locally());
+                        cache.borrow_mut().add_order(held.clone(), None, Some(client), false).unwrap();
+                        dispatch_submit(&held, trader, client);
+                        while cache.borrow().order(&params.client_order_id).unwrap().status() != OrderStatus::Emulated {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    assert!(released.borrow().is_empty());
+                    if kind == OrderType::Limit || mode >= 4 { quote("48.75", "49.00"); } else { quote("51.00", "51.25"); }
+                    while released.borrow().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(released.borrow().iter().copied().collect::<Vec<_>>(), if matches!(mode, 6 | 7) { vec![id, ClientOrderId::from("O-queued-proof")] } else { vec![id] });
+                    let released_order = cache.borrow().order_owned(&id).unwrap();
+                    assert_eq!(released_order.status(), OrderStatus::Released);
+                    assert_eq!(released_order.order_type(), nautilus_model::enums::OrderType::Market);
+                    assert_eq!(released_order.exec_algorithm_id().unwrap().as_str(), NETTING_ALGORITHM_ID);
+                    assert_eq!(released_order.exec_spawn_id(), Some(id));
+                    if mode >= 4 {
+                        pending_driver_failure(mode, id, &account, &commands, &cache, &meta, &released, &tx, &mut rx, trader).await;
+                        assert!(!fatal.raised(), "{:?}", fatal.message.borrow());
+                        return;
+                    }
+                    let mut primary = cache.borrow().order_owned(&id).unwrap();
+                    let mut algorithm = nautilus_common::actor::registry::get_actor_unchecked::<NettingAlgorithm>(&NETTING_ALGORITHM_ID.into());
+                    let child = algorithm.spawn_market(&mut primary, Quantity::from("1"), TimeInForce::Gtc, true, None, true).unwrap();
+                    assert!(child.is_reduce_only());
+                    assert_eq!(primary.quantity(), Quantity::from("2"));
+                    if mode == 0 {
+                        algorithm.deny_order(&primary, "stopped: proof".into()).unwrap();
+                        drop(algorithm);
+                        assert_eq!(cache.borrow().order(&id).unwrap().status(), OrderStatus::Denied);
+                    } else if mode == 3 {
+                        let child = OrderAny::Market(child);
+                        let child_id = child.client_order_id();
+                        meta.borrow_mut().insert(child_id, OrderMeta::new("proof", child_id.as_str(), &commands,
+                            &account.name, "SYN", OrderType::Market, StopInMarket::Reject));
+                        // No open position: the sandbox must reject this reduce-only close.
+                        algorithm.submit_order(child, None, Some(client)).unwrap();
+                        drop(algorithm);
+                        while !cache.borrow().order(&child_id).unwrap().is_closed() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        assert_eq!(cache.borrow().order(&child_id).unwrap().status(), OrderStatus::Rejected);
+                        assert_eq!(cache.borrow().order(&id).unwrap().quantity(), Quantity::from("3"));
+                        assert_eq!(cache.borrow().order(&id).unwrap().status(), OrderStatus::Released);
+                    } else {
+                        algorithm.submit_order(primary, position, Some(client)).unwrap();
+                        drop(algorithm);
+                        while !cache.borrow().order(&id).unwrap().is_closed() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let cache = cache.borrow();
+                        let order = cache.order(&id).unwrap();
+                        assert_eq!(order.status(), OrderStatus::Filled);
+                        assert_eq!(order.order_type(), nautilus_model::enums::OrderType::Market);
+                        assert_eq!(order.filled_qty(), Quantity::from("2"));
+                        let positions = cache.positions_open(None, None, None, None, None);
+                        assert_eq!(positions.len(), 1);
+                        assert_eq!(positions[0].quantity, Quantity::from(if mode == 1 { "5" } else { "2" }));
+                        if let Some(position) = position { assert_eq!(positions[0].id, position); }
+                    }
+                    let mut events = Vec::new();
+                    while let Ok(event) = rx.try_recv() { events.push(event); }
+                    let changes: Vec<_> = events.iter().filter_map(|event| match event {
+                        EngineMessage::OrderEvent { event: kind @ (OrderEventKind::Updated | OrderEventKind::Denied), cause_command_id, quantity, .. } => {
+                            assert!(cause_command_id.is_none());
+                            Some((*kind, quantity.clone()))
+                        }
+                        _ => None,
+                    }).collect();
+                    assert_eq!(changes, if mode == 0 {
+                        vec![(OrderEventKind::Updated, Some("2".into())), (OrderEventKind::Denied, None)]
+                    } else if mode == 3 {
+                        vec![(OrderEventKind::Updated, Some("2".into())), (OrderEventKind::Updated, Some("3".into()))]
+                    } else { vec![(OrderEventKind::Updated, Some("2".into()))] });
+                    assert!(jobs_rx.try_recv().is_err());
+                    assert!(!fatal.raised(), "{:?}", fatal.message.borrow());
+                }).await.expect("pending algorithm proof timed out");
+            });
+            let watcher = tokio::task::spawn_local(async move { let result = task.await; stop.stop(); result });
+            node.run_with_mode(NodeRunMode::Hosted).await.unwrap();
+            watcher.await.unwrap().unwrap();
+        }).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pending_driver_failure(
+        mode: u8,
+        id: ClientOrderId,
+        account: &AccountDef,
+        commands: &Commands,
+        cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+        meta: &Meta,
+        releases: &Releases,
+        tx: &mpsc::UnboundedSender<EngineMessage>,
+        rx: &mut mpsc::UnboundedReceiver<EngineMessage>,
+        trader: TraderId,
+    ) {
+        let settings = tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let virtuals: VirtualTracker = Rc::default();
+        virtuals.borrow_mut().apply(
+            &account.name,
+            settings,
+            virtual_members(&cache.borrow(), account),
+            now_ns(),
+            &mut |_, _| None,
+        );
+        registry(commands).commands.insert(
+            command_key("proof"),
+            CommandEntry {
+                kind: CommandKind::Submit,
+                client_order_id: id.to_string(),
+            },
+        );
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let captured = Rc::clone(&sent);
+        // Intercept at the public risk queue boundary to make a venue failure deterministic.
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            nautilus_common::msgbus::TypedIntoHandler::from(move |cmd: TradingCommand| {
+                captured.borrow_mut().push(cmd);
+            }),
+        );
+        let out = Output::Test(tx.clone());
+        let mut intents = Vec::new();
+        let settings_map = [(account.name.clone(), settings)].into();
+        let drive = |intents: &mut Vec<MarketIntent>| {
+            drive_releases(
+                releases,
+                std::slice::from_ref(account),
+                &settings_map,
+                intents,
+                &virtuals,
+                cache,
+                trader,
+                meta,
+                &out,
+                commands,
+                &now_ns,
+                &|| 0,
+            )
+        };
+        if mode == 9 {
+            let mut primary = cache.borrow().order_owned(&id).unwrap();
+            netting_algorithm()
+                .spawn_market(
+                    &mut primary,
+                    Quantity::from("1"),
+                    TimeInForce::Gtc,
+                    true,
+                    None,
+                    true,
+                )
+                .unwrap();
+            let position = cache.borrow().positions_open(None, None, None, None, None)[0].id;
+            let mut leg = IntentLeg {
+                wire: tickbrew_proto::NettingLeg {
+                    client_order_id: id.to_string(),
+                    kind: tickbrew_proto::NettingLegKind::Close,
+                    side: Side::Sell,
+                    position_id: Some(position.to_string()),
+                    quantity: "3".into(),
+                    after_closes: false,
+                },
+                order: primary,
+                state: IntentLegState::Waiting,
+            };
+            let fill = nautilus_model::events::OrderFilled::new(
+                trader,
+                StrategyId::from(STRATEGY_ID),
+                instrument_id("SYN", &account.venue),
+                ClientOrderId::from("external-close"),
+                nautilus_model::identifiers::VenueOrderId::from("external-close"),
+                AccountId::from(account.nautilus_account().as_str()),
+                nautilus_model::identifiers::TradeId::from("external-close"),
+                OrderSide::Sell,
+                nautilus_model::enums::OrderType::Market,
+                Quantity::from("3"),
+                Price::from("49.00"),
+                currency("USD").unwrap(),
+                nautilus_model::enums::LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::from(now_ns()),
+                UnixNanos::from(now_ns()),
+                false,
+                Some(position),
+                None,
+                None,
+            );
+            cache
+                .borrow_mut()
+                .update_position_from_fill(position, &fill)
+                .unwrap();
+            assert!(!send_intent_leg(
+                &mut leg, account, "proof", commands, cache, trader, meta, 0
+            ));
+            assert!(sent.borrow().is_empty());
+            let mut lines = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                lines.push(line);
+            }
+            assert!(lines.iter().any(|m| matches!(m,EngineMessage::OrderEvent{event:OrderEventKind::Denied,reason:Some(reason),..} if reason.starts_with("position_changed:"))), "{lines:?}");
+            return;
+        }
+        drive(&mut intents);
+        if mode == 8 {
+            assert!(intents.is_empty());
+            assert!(sent.borrow().is_empty());
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Denied
+            );
+            let mut lines = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                lines.push(line);
+            }
+            assert!(lines.iter().any(|m| matches!(m,EngineMessage::OrderEvent{event:OrderEventKind::Denied,reason:Some(reason),..} if reason.starts_with("mixed_position:"))));
+            return;
+        }
+        assert_eq!(intents.len(), 1);
+        assert_eq!(sent.borrow().len(), 1);
+        assert_eq!(intents[0].legs.len(), 2);
+        assert_eq!(intents[0].legs[1].order.client_order_id(), id);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("1")
+        );
+        let child = intents[0].legs[0].order.client_order_id();
+        if mode == 7 {
+            for target in [id, ClientOrderId::from("O-queued-proof")] {
+                cancel(
+                    &CancelSpec {
+                        command_id: format!("cancel-{target}"),
+                        client_order_id: target.to_string(),
+                        account: account.clone(),
+                        commands: Arc::clone(commands),
+                    },
+                    cache,
+                    trader,
+                    &out,
+                );
+                modify(
+                    &ModifySpec {
+                        command_id: format!("modify-{target}"),
+                        client_order_id: target.to_string(),
+                        account: account.clone(),
+                        quantity: Some(Quantity::from("1")),
+                        price: None,
+                        trigger_price: None,
+                        stop_in_market: StopInMarket::Reject,
+                        commands: Arc::clone(commands),
+                    },
+                    cache,
+                    trader,
+                    meta,
+                    &out,
+                );
+            }
+        }
+        if mode == 4 {
+            submitted(cache, child.as_str());
+            let event = OrderEventAny::Rejected(nautilus_model::events::OrderRejected::new(
+                trader,
+                StrategyId::from(STRATEGY_ID),
+                instrument_id("SYN", &account.venue),
+                child,
+                AccountId::from(account.nautilus_account().as_str()),
+                "venue refused".into(),
+                UUID4::new(),
+                UnixNanos::from(now_ns()),
+                UnixNanos::from(now_ns()),
+                false,
+                false,
+            ));
+            cache.borrow_mut().update_order(&event).unwrap();
+            msgbus::publish_order_event(format!("events.order.{STRATEGY_ID}").into(), &event);
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().quantity(),
+                Quantity::from("4")
+            );
+        } else if mode == 5 {
+            // An unfilled child restores the primary, so even a stale ready plan cannot send it.
+            netting_algorithm()
+                .deny_order(&intents[0].legs[0].order, "venue refused".into())
+                .unwrap();
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().quantity(),
+                Quantity::from("4")
+            );
+            assert!(!send_intent_leg(
+                &mut intents[0].legs[1],
+                account,
+                "proof",
+                commands,
+                cache,
+                trader,
+                meta,
+                0
+            ));
+        } else if mode == 6 {
+            deny_pending(std::slice::from_ref(account), cache);
+            intents[0].stop("panic close", &out, now_ns());
+            assert_eq!(
+                cache
+                    .borrow()
+                    .order(&ClientOrderId::from("O-queued-proof"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Denied
+            );
+            assert_eq!(
+                cache
+                    .borrow()
+                    .order(&ClientOrderId::from("O-held-proof"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Emulated
+            );
+            let external_cancels = RefCell::new(HashMap::new());
+            let env = ClxEnv {
+                cache,
+                exec: None,
+                trader_id: trader,
+                meta,
+                out: &out,
+                deadline: Duration::from_secs(1),
+                external_cancels: &external_cancels,
+            };
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "panic".into(),
+                    accounts: vec![account.clone()],
+                    commands: Arc::clone(commands),
+                },
+                &env,
+            );
+            clx_step(&mut run, &env);
+            assert_eq!(
+                cache
+                    .borrow()
+                    .order(&ClientOrderId::from("O-held-proof"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Canceled
+            );
+        }
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            cache,
+            trader,
+            meta,
+            &out,
+            Duration::ZERO,
+            &now_ns,
+            &|| 1,
+        );
+        if mode == 7 {
+            assert_eq!(releases.borrow().len(), 1, "second release must wait");
+            drive(&mut intents);
+            assert!(releases.borrow().is_empty());
+            assert_eq!(
+                cache
+                    .borrow()
+                    .order(&ClientOrderId::from("O-queued-proof"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Denied
+            );
+        }
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Denied
+        );
+        assert_eq!(sent.borrow().len(), 1, "primary must never be submitted");
+        let mut lines = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            lines.push(line);
+        }
+        if mode == 7 {
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|m| matches!(
+                        m,
+                        EngineMessage::Error {
+                            code: ErrorCode::InvalidState,
+                            ..
+                        }
+                    ))
+                    .count(),
+                4,
+                "{lines:?}"
+            );
+        }
+        if mode == 7 {
+            assert!(lines.iter().any(|m| matches!(m,EngineMessage::OrderEvent{client_order_id,event:OrderEventKind::Denied,reason:Some(reason),..} if client_order_id == "O-queued-proof" && reason == "intent_unknown: proof")), "{lines:?}");
+        }
+        assert!(
+            lines.iter().any(
+                |m| matches!(m, EngineMessage::NettingPlan{origin, ..} if origin == "trigger")
+            )
+        );
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::OrderEvent{client_order_id, event: OrderEventKind::Denied, reason: Some(reason), cause_command_id: None, ..} if client_order_id == id.as_str() && reason.starts_with("stopped:"))), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn pending_rejected_reversal_close_denies_primary_without_submission() {
+        pending_algorithm_proof(OrderType::Stop, 4).await;
+    }
+    #[tokio::test]
+    async fn pending_restored_primary_quantity_cannot_submit_stale_plan() {
+        pending_algorithm_proof(OrderType::Stop, 5).await;
+    }
+    #[tokio::test]
+    async fn pending_panic_denies_planned_reversal_without_submission() {
+        pending_algorithm_proof(OrderType::Stop, 6).await;
+    }
+
+    #[tokio::test]
+    async fn pending_queued_behind_unknown_is_denied_with_intent_id() {
+        pending_algorithm_proof(OrderType::Stop, 7).await;
+    }
+    #[tokio::test]
+    async fn pending_mixed_at_trigger_is_denied_without_submission() {
+        pending_algorithm_proof(OrderType::Stop, 8).await;
+    }
+
+    #[tokio::test]
+    async fn pending_member_closed_before_primary_submit_is_denied() {
+        pending_algorithm_proof(OrderType::Stop, 9).await;
+    }
+
+    #[tokio::test]
+    async fn pending_limit_algorithm_release_spawn_and_deny_proof() {
+        pending_algorithm_proof(OrderType::Limit, 0).await;
+    }
+
+    #[tokio::test]
+    async fn pending_stop_algorithm_release_spawn_and_deny_proof() {
+        pending_algorithm_proof(OrderType::Stop, 0).await;
+    }
+
+    #[tokio::test]
+    async fn pending_reduced_primary_tied_submission_proof() {
+        pending_algorithm_proof(OrderType::Stop, 1).await;
+    }
+
+    #[tokio::test]
+    async fn pending_reduced_primary_untied_submission_proof() {
+        pending_algorithm_proof(OrderType::Limit, 2).await;
+    }
+
+    #[tokio::test]
+    async fn pending_rejected_spawn_restores_held_primary_proof() {
+        pending_algorithm_proof(OrderType::Stop, 3).await;
+    }
+
     // T7d1 gate: measure the native hedging simulator before implementing reversals.
     async fn measure_tied_hedging_order(reduce: bool) {
         let _guard = REPORT_NODE.lock().await;
