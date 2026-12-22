@@ -599,6 +599,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 | GatewayMessage::CancelOrder { .. }
                 | GatewayMessage::ModifyOrder { .. }
                 | GatewayMessage::ClosePosition { .. }
+                | GatewayMessage::KeepSide { .. }
                 | GatewayMessage::PanicClose { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
@@ -811,7 +812,9 @@ fn handle_command(
         GatewayMessage::SubmitOrder { .. } => handle_submit(shared, raw, msg, send),
         GatewayMessage::CancelOrder { .. } => handle_cancel(shared, raw, msg, send),
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
-        GatewayMessage::ClosePosition { .. } => handle_close_position(shared, raw, msg, send),
+        GatewayMessage::ClosePosition { .. } | GatewayMessage::KeepSide { .. } => {
+            handle_close_position(shared, raw, msg, send)
+        }
         GatewayMessage::PanicClose { .. } => handle_panic_close(shared, raw, msg, send),
         GatewayMessage::SetAccountSettings { .. } => {
             unreachable!("settings use the asynchronous path")
@@ -1198,13 +1201,19 @@ fn handle_close_position(
     msg: GatewayMessage,
     send: &dyn Fn(&EngineMessage),
 ) -> bool {
-    let GatewayMessage::ClosePosition {
-        command_id,
-        account,
-        position_id,
-    } = msg
-    else {
-        return true;
+    let (command_id, account, position_id, keep) = match msg {
+        GatewayMessage::ClosePosition {
+            command_id,
+            account,
+            position_id,
+        } => (command_id, account, position_id, None),
+        GatewayMessage::KeepSide {
+            command_id,
+            account,
+            virtual_id,
+            side,
+        } => (command_id, account, virtual_id, Some(side)),
+        _ => return true,
     };
     if !admit(shared, raw) {
         return false;
@@ -1216,21 +1225,39 @@ fn handle_close_position(
             message,
         });
     };
+    // Membership is decided on the node, including when a member already has a close in flight.
+    let netting = shared
+        .settings
+        .lock()
+        .unwrap()
+        .get(&account)
+        .is_some_and(|s| s.position_mode == tickbrew_proto::settings::PositionMode::Netting);
     let key = node::command_key(&command_id);
     let (client_order_id, account_def) = {
         let mut registry = shared.registry();
         if let Some(existing) = registry.commands.get(&key) {
-            let closes_here = registry
-                .orders
-                .get(&existing.client_order_id)
-                .is_some_and(|o| {
-                    o.account == account
-                        && o.closes_position.as_deref() == Some(position_id.as_str())
-                });
+            let closes_here = match registry.close_keys.get(&key) {
+                Some(identity) => identity == &(account.clone(), position_id.clone(), keep),
+                // Phase 1 closes restored from the cache retain their real target in the order record.
+                None => {
+                    keep.is_none()
+                        && registry
+                            .orders
+                            .get(&existing.client_order_id)
+                            .is_some_and(|o| {
+                                o.account == account
+                                    && o.closes_position.as_deref() == Some(position_id.as_str())
+                            })
+                }
+            };
             if existing.kind == CommandKind::ClosePosition && closes_here {
                 send(&EngineMessage::CommandReceived {
                     command_id: command_id.clone(),
-                    client_order_id: existing.client_order_id.clone(),
+                    client_order_id: if netting && position_id.starts_with("virtual-") {
+                        String::new()
+                    } else {
+                        existing.client_order_id.clone()
+                    },
                     duplicate: true,
                 });
             } else {
@@ -1248,11 +1275,15 @@ fn handle_close_position(
             );
             return true;
         };
-        if registry.orders.values().any(|o| {
-            !o.closed
-                && o.account == account_def.name
-                && o.closes_position.as_deref() == Some(position_id.as_str())
-        }) {
+        if !netting
+            && keep.is_none()
+            && !position_id.starts_with("virtual-")
+            && registry.orders.values().any(|o| {
+                !o.closed
+                    && o.account == account_def.name
+                    && o.closes_position.as_deref() == Some(position_id.as_str())
+            })
+        {
             error(
                 ErrorCode::InvalidState,
                 format!("a close of position {position_id} is already in flight"),
@@ -1267,6 +1298,9 @@ fn handle_close_position(
                 client_order_id: client_order_id.clone(),
             },
         );
+        registry
+            .close_keys
+            .insert(key.clone(), (account.clone(), position_id.clone(), keep));
         // The symbol is the position's; the node thread fills it in once it has found the position.
         registry.orders.insert(
             client_order_id.clone(),
@@ -1291,9 +1325,11 @@ fn handle_close_position(
         position_id,
         commands: Arc::clone(&shared.commands),
     };
-    if shared.node.send(NodeCommand::ClosePosition(spec)).is_err() {
+    let command = NodeCommand::ClosePosition(spec);
+    if shared.node.send(command).is_err() {
         let mut registry = shared.registry();
         registry.commands.remove(&key);
+        registry.close_keys.remove(&key);
         registry.orders.remove(&client_order_id);
         drop(registry);
         error(
@@ -1754,6 +1790,46 @@ mod tests {
             node_rx.try_recv().is_err(),
             "no second close was dispatched"
         );
+    }
+
+    #[test]
+    fn virtual_repeat_before_planning_has_no_primary_order_id() {
+        for keep in [None, Some(tickbrew_proto::PositionSide::Long)] {
+            let (shared, mut node_rx) = shared_with_open_order();
+            let mut settings = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+            settings.position_mode = tickbrew_proto::settings::PositionMode::Netting;
+            shared
+                .settings
+                .lock()
+                .unwrap()
+                .save_and_apply("SIM-001", settings)
+                .unwrap();
+            let msg = if let Some(side) = keep {
+                GatewayMessage::KeepSide {
+                    command_id: ID1.into(),
+                    account: "SIM-001".into(),
+                    virtual_id: "virtual-SYN".into(),
+                    side,
+                }
+            } else {
+                GatewayMessage::ClosePosition {
+                    command_id: ID1.into(),
+                    account: "SIM-001".into(),
+                    position_id: "virtual-SYN".into(),
+                }
+            };
+            assert!(answers(&shared, &msg).is_empty());
+            assert!(matches!(
+                node_rx.try_recv().unwrap(),
+                NodeCommand::ClosePosition(_)
+            ));
+            let reply = answers(&shared, &msg);
+            assert!(
+                matches!(&reply[..], [EngineMessage::CommandReceived { duplicate: true, client_order_id, .. }] if client_order_id.is_empty()),
+                "{reply:?}"
+            );
+            assert!(node_rx.try_recv().is_err());
+        }
     }
 
     #[test]

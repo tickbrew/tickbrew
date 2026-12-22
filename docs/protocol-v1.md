@@ -643,6 +643,32 @@ reduce-only, GTC) and submits it through the risk engine tied to that position (
 `order_event` lines carry this `command_id`, as for `submit_order`. On a cTrader account the order is sent as
 `ProtoOAClosePositionReq` (§ cTrader account).
 
+On a `netting` account, `position_id` may be a `virtual_id`. The engine plans one reduce-only leg for
+its whole open quantity per open member, including mixed and balanced positions. No open member is
+`invalid_state`; on a `raw` account a virtual id remains `unknown_position`. Closing a member's real id is
+`invalid_state`: `position <id> belongs to <virtual_id>; close or reduce the virtual position`.
+External positions kept `apart` use the ordinary close rules above.
+
+### `keep_side`
+
+```json
+{"v":1,"type":"keep_side","command_id":"9b1e...","account":"CT-1","virtual_id":"virtual-EURUSD","side":"long"}
+```
+
+`side` is `long` or `short`. Only mixed virtual positions accept this command (`invalid_state` otherwise).
+It plans a full reduce-only close of each open member of the other side. Virtual close and keep share the
+market intent planner, intent table, submission path and deadline reporting. Both refuse a command while
+another intent on that account and instrument is in progress (`invalid_state`, `an intent on <symbol> is in
+progress`), and both remain allowed with an unresolved unknown outcome. Under the registry lock they leave
+out members with a close already in flight, including an unknown close; no member left is `invalid_state`.
+Nothing is resent automatically.
+
+Their `netting_plan.origin` is `close` or `keep`. For a plan with legs on both sides, top-level `side` is null
+and `quantity` is the gross sum of the planned legs. Otherwise `side` is the legs' order side. Both acknowledge
+with an empty `client_order_id` before the plan. A repeated `command_id` with the same (account, virtual id)
+for close, or (account, virtual id, side) for keep, is a duplicate and sends no plan or leg. A different key or
+command kind is `invalid_value`. CLX adopts their in-flight legs by real position id.
+
 ### `panic_close`
 
 ```json

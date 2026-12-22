@@ -26,6 +26,44 @@ pub struct Plan {
     pub cut: Option<Decimal>,
 }
 
+/// Explicit close or keep: all selected members are closed in full, including balanced hedges.
+pub fn plan_close(
+    members: &[Member],
+    keep: Option<PositionSide>,
+) -> Result<Plan, (ErrorCode, String)> {
+    if keep.is_some()
+        && !(members.iter().any(|m| m.side == PositionSide::Long)
+            && members.iter().any(|m| m.side == PositionSide::Short))
+    {
+        return Err((
+            ErrorCode::InvalidState,
+            "keep_side requires a mixed virtual position".into(),
+        ));
+    }
+    let legs: Vec<_> = members
+        .iter()
+        .filter(|m| Some(m.side) != keep)
+        .map(|m| Leg {
+            kind: NettingLegKind::Close,
+            side: if m.side == PositionSide::Long {
+                Side::Sell
+            } else {
+                Side::Buy
+            },
+            position_id: Some(m.id.clone()),
+            quantity: m.quantity,
+            after_closes: false,
+        })
+        .collect();
+    if legs.is_empty() {
+        return Err((
+            ErrorCode::InvalidState,
+            "virtual position has no open members".into(),
+        ));
+    }
+    Ok(Plan { legs, cut: None })
+}
+
 /// `member_count` includes closed members of the current cycle.
 pub fn plan(
     settings: AccountSettings,

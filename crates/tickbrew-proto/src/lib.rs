@@ -770,6 +770,13 @@ pub enum GatewayMessage {
         /// The `position_id` of the engine's `position_event` records.
         position_id: String,
     },
+    /// Keeps one side of a mixed virtual position, closing the other side.
+    KeepSide {
+        command_id: String,
+        account: String,
+        virtual_id: String,
+        side: PositionSide,
+    },
     /// The panic close (CLX): cancels every working order of each listed account, then closes every open position
     /// of it, whoever opened them. The Gateway names the accounts the caller may trade.
     PanicClose {
@@ -938,6 +945,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             | "cancel_order"
             | "modify_order"
             | "close_position"
+            | "keep_side"
             | "panic_close"
             | "set_account_settings"
             | "ping"
@@ -971,6 +979,15 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         bad_custody = Some(s.clone());
         obj.insert("custody".into(), Value::String("venue".into()));
     }
+    if ty == "keep_side"
+        && let Some(Value::String(side)) = obj.get("side")
+        && !matches!(side.as_str(), "long" | "short")
+    {
+        return Err(DecodeError {
+            command_id,
+            ..DecodeError::new(ErrorCode::InvalidValue, "side must be long or short")
+        });
+    }
     let msg: GatewayMessage =
         serde_json::from_value(Value::Object(obj)).map_err(|e| DecodeError {
             command_id: command_id.clone(),
@@ -982,6 +999,23 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             validate_cancel_or_modify(&msg)
         }
         GatewayMessage::ClosePosition { .. } => validate_close_position(&msg),
+        GatewayMessage::KeepSide {
+            command_id,
+            account,
+            virtual_id,
+            side,
+        } => validate_close_position(&GatewayMessage::ClosePosition {
+            command_id: command_id.clone(),
+            account: account.clone(),
+            position_id: virtual_id.clone(),
+        })
+        .and_then(|()| {
+            if matches!(side, PositionSide::Long | PositionSide::Short) {
+                Ok(())
+            } else {
+                Err("side must be long or short".into())
+            }
+        }),
         GatewayMessage::PanicClose { .. } => validate_panic_close(&msg),
         GatewayMessage::SetAccountSettings { .. } => validate_set_account_settings(&msg),
         GatewayMessage::Ping { .. } => Ok(()),
@@ -2604,5 +2638,18 @@ mod netting_tests {
             message: "mixed".into(),
         };
         assert!(encode(&error).unwrap().contains("mixed_position"));
+    }
+    #[test]
+    fn keep_side_round_trips_both_sides() {
+        for side in [PositionSide::Long, PositionSide::Short] {
+            let message = GatewayMessage::KeepSide {
+                command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10".into(),
+                account: "SIM-001".into(),
+                virtual_id: "virtual-SYN".into(),
+                side,
+            };
+            let line = encode_gateway(&message).unwrap();
+            assert_eq!(decode_gateway(&line).unwrap(), message);
+        }
     }
 }

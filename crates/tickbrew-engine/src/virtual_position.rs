@@ -237,6 +237,14 @@ impl Tracker {
         )
     }
 
+    /// Membership remains fixed for the cycle, including members which have closed.
+    pub fn member_virtual_id(&self, account: &str, position: &str) -> Option<String> {
+        self.cycles
+            .iter()
+            .find(|((a, _), cycle)| a == account && cycle.members.iter().any(|m| m.id == position))
+            .map(|((_, symbol), _)| format!("virtual-{symbol}"))
+    }
+
     /// Identity of the currently open cycle, even when its open members changed.
     pub fn open_cycle(&self, account: &str, symbol: &str) -> Option<u64> {
         self.cycles
