@@ -95,12 +95,12 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   their `virtual_position` lines precede readiness. A `set` that keeps `netting` changes no membership.
 - `netting` → `raw` drops the account's cycles without a line: the `account_settings` line with `raw` tells every
   receiver (the engine's retained lines and the Gateway) to discard that account's `virtual_position` records that
-  are not `closed`. A later switch starts new cycles from the positions open then.
+  are not `closed`. The receiver also forgets the `virtual_id` of the positions of those discarded cycles. A later switch starts new cycles from the positions open then.
 - A cycle starts when a member opens while none is open and ends when the last open member closes. `ts_opened` is
   fixed at the cycle's start (the first member's); `ts_closed` is the last close's.
 - Values: `quantity` = the absolute value of the members' signed open sum, `side` `long`, `short` or `flat`;
   `avg_px_open` = volume-weighted average of the open members' `avg_px_open` (NautilusTrader's, from fills; with one
-  member, its value); `realized_pnl` = the sum over the cycle's members of the value in each one's last
+  member, its value; rounded to 9 decimals, like `position_event`); `realized_pnl` = the sum over the cycle's members of the value in each one's last
   `position_event` (so it always agrees with the lines a client saw); `unrealized_pnl` = the sum of NautilusTrader's
   `Position::unrealized_pnl` per open member, a long valued at the latest bid and a short at the latest ask of the
   account's quotes, `null` until a quote exists; `currency` = the members' settlement currency; `position_ids` = every
