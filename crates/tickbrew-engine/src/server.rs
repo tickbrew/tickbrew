@@ -94,6 +94,29 @@ impl Retained {
                         }
                     )
             });
+            for ((a, _, _), message) in &mut self.positions {
+                if a != account {
+                    continue;
+                }
+                if let EngineMessage::PositionEvent {
+                    position_id,
+                    virtual_id,
+                    ts_opened,
+                    ts_closed,
+                    ..
+                } = message
+                {
+                    let retained_closed = self.virtuals.iter().any(|((a, _, _), cycle)| {
+                        a == account && matches!(cycle, EngineMessage::VirtualPosition {
+                            virtual_id: id, position_ids, ts_opened: start, ts_closed: Some(end), state: tickbrew_proto::VirtualState::Closed, ..
+                        } if Some(id) == virtual_id.as_ref() && position_ids.contains(position_id)
+                            && *ts_opened >= *start && ts_closed.is_some_and(|closed| closed <= *end))
+                    });
+                    if !retained_closed {
+                        *virtual_id = None;
+                    }
+                }
+            }
         }
         if let EngineMessage::OrderSnapshot {
             client_order_id,
@@ -3031,5 +3054,45 @@ mod settings_order_tests {
             .await
             .unwrap()
             .unwrap();
+    }
+    #[test]
+    fn raw_replay_clears_only_discarded_cycle_membership_even_with_reused_ids() {
+        let mut retained = Retained::default();
+        for (opened, closed) in [(1, Some(2)), (3, None)] {
+            let position: EngineMessage = serde_json::from_value(serde_json::json!({
+                "v":1,"type":"position_event","event":if closed.is_some(){"closed"}else{"opened"},
+                "account":"CT-1","symbol":"SYN","position_id":"P","virtual_id":"virtual-SYN",
+                "side":if closed.is_some(){"flat"}else{"long"},"quantity":if closed.is_some(){"0"}else{"1"},
+                "avg_px_open":"100","avg_px_close":null,"realized_pnl":"0","currency":"USD",
+                "ts_opened":opened,"ts_closed":closed,"ts_event":opened,"ts_init":opened
+            })).unwrap();
+            retained.keep_position(&position);
+            let cycle: EngineMessage = serde_json::from_value(serde_json::json!({
+                "v":1,"type":"virtual_position","account":"CT-1","symbol":"SYN","virtual_id":"virtual-SYN",
+                "state":if closed.is_some(){"closed"}else{"open"},"side":"long","quantity":"1",
+                "avg_px_open":"100","realized_pnl":"0","unrealized_pnl":null,"currency":"USD",
+                "position_ids":["P"],"unknown":false,"ts_opened":opened,"ts_closed":closed,"ts_event":opened
+            })).unwrap();
+            retained.keep(&cycle);
+        }
+        retained.keep(&EngineMessage::AccountSettings {
+            account: "CT-1".into(),
+            command_id: None,
+            settings: Default::default(),
+            persisted: false,
+        });
+        let positions: Vec<_> = retained
+            .replay()
+            .filter_map(|m| match m {
+                EngineMessage::PositionEvent {
+                    ts_opened,
+                    virtual_id,
+                    ..
+                } => Some((*ts_opened, virtual_id.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(positions, vec![(1, Some("virtual-SYN".into())), (3, None)]);
+        assert_eq!(retained.virtuals.len(), 1);
     }
 }

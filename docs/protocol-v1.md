@@ -487,7 +487,10 @@ with `invalid_state`. Raw accounts retain their existing submit behavior and ord
 Plans split into frames bounded by `MAX_LINE_BYTES`, with `last: true` only on the final frame. Each leg has its own
 order id; all order events carry the intent's command id. `cut` is the unsent decimal excess or null.
 `netting_status` reports `unknown` after a leg's submission deadline, or `not_sent` for an unsent stopped leg;
-`stopped` is omitted unless the plan stopped. Planning, deadline and stop timestamps use the node clock.
+when a deadline also stops an unsent leg, both appear in one status line. `stopped` is omitted if every leg was
+already sent. Submission deadlines and the PnL throttle use monotonic time; wire timestamps keep the node clock.
+The virtual position's `unknown` aggregates all unresolved intents of that account and instrument.
+Planning, deadline status and stop timestamps use the node clock.
 An unresolved unknown marks an open virtual position's `unknown` field and blocks market intents. A late outcome
 clears that flag and never resumes a stopped entry. Nothing is resent. Only one intent may progress per account
 and instrument; changing to raw while intents progress is refused, naming the counts of open algorithm orders and intents.

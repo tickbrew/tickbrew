@@ -17,6 +17,7 @@ struct Member {
     side: PositionSide,
     quantity: Decimal,
     average: Decimal,
+    average_text: String,
     realized: Decimal,
     currency: String,
     closed: Option<u64>,
@@ -41,6 +42,7 @@ impl Member {
                 side: *side,
                 quantity: quantity.parse().expect("authoritative quantity"),
                 average: avg_px_open.parse().expect("authoritative average"),
+                average_text: avg_px_open.clone(),
                 realized: realized_pnl.parse().expect("authoritative realized PnL"),
                 currency: currency.clone(),
                 closed: *ts_closed,
@@ -81,15 +83,20 @@ impl Cycle {
                 .filter(|m| m.open() && m.side == side)
                 .collect();
             let quantity: Decimal = members.iter().map(|m| m.quantity).sum();
-            let average = (quantity > Decimal::ZERO).then(|| {
-                text(
-                    members
+            let average = if members.len() == 1 {
+                Some(members[0].average_text.clone())
+            } else if quantity > Decimal::ZERO {
+                Some(text(
+                    (members
                         .iter()
                         .map(|m| m.quantity * m.average)
                         .sum::<Decimal>()
-                        / quantity,
-                )
-            });
+                        / quantity)
+                        .round_dp(9),
+                ))
+            } else {
+                None
+            };
             let unrealized = quote
                 .and_then(|(bid, ask)| {
                     members
@@ -400,6 +407,15 @@ impl Tracker {
             return None;
         }
         let key = (account.clone(), symbol.clone());
+        if !member.open()
+            && !self.cycles.get(&key).is_some_and(|c| {
+                c.members
+                    .iter()
+                    .any(|m| m.id == member.id && m.opened == member.opened)
+            })
+        {
+            return None;
+        }
         let new_cycle = self.cycles.get(&key).is_none_or(|c| {
             !c.open()
                 && !c
@@ -441,6 +457,7 @@ impl Tracker {
         pnl: &mut Pnl<'_>,
     ) -> Vec<EngineMessage> {
         let Some(key) = self.update_member(&message, owned) else {
+            self.annotate(&mut message);
             return vec![message];
         };
         let ts = if let EngineMessage::PositionEvent {
@@ -752,8 +769,8 @@ mod tests {
             t.quote(
                 "A",
                 "SYN",
-                Decimal::from(102),
-                Decimal::from(106),
+                Decimal::from(103),
+                Decimal::from(108),
                 22,
                 500_000_001,
                 &mut pnl
@@ -791,6 +808,13 @@ mod tests {
         );
         let lines = t.apply("A", settings(false), members, 42, &mut no_pnl);
         assert_eq!(value(&lines[0])["ts_event"], 42);
+        t.quote("A", "SYN", 101.into(), 102.into(), 40, 0, &mut |_, _| {
+            Some(1.into())
+        });
+        t.quote("A", "SYN", 102.into(), 103.into(), 41, 1, &mut |_, _| {
+            Some(2.into())
+        });
+        assert!(t.next_deadline().is_some());
         assert!(
             t.apply("A", AccountSettings::default(), vec![], 43, &mut no_pnl)
                 .is_empty()
@@ -935,5 +959,70 @@ mod tests {
         let lines = t.position(p, true, 1, &mut no_pnl);
         assert_eq!(lines.len(), 1);
         assert_eq!(value(&lines[0])["virtual_id"], "virtual-SYN");
+    }
+    #[test]
+    fn repeated_old_close_never_joins_or_replaces_next_cycle() {
+        let mut t = Tracker::default();
+        start(&mut t);
+        let mut old = position("P", PositionSide::Long, "1", "100");
+        t.position(old.clone(), true, 0, &mut no_pnl);
+        if let EngineMessage::PositionEvent {
+            quantity,
+            ts_closed,
+            ts_event,
+            ..
+        } = &mut old
+        {
+            *quantity = "0".into();
+            *ts_closed = Some(2);
+            *ts_event = 2;
+        }
+        t.position(old.clone(), true, 0, &mut no_pnl);
+        let mut next = position("P", PositionSide::Long, "1", "200");
+        if let EngineMessage::PositionEvent { ts_opened, .. } = &mut next {
+            *ts_opened = 3;
+        }
+        t.position(next.clone(), true, 0, &mut no_pnl);
+        for closed in [false, true] {
+            if closed {
+                if let EngineMessage::PositionEvent {
+                    quantity,
+                    ts_closed,
+                    ..
+                } = &mut next
+                {
+                    *quantity = "0".into();
+                    *ts_closed = Some(4);
+                }
+                t.position(next.clone(), true, 0, &mut no_pnl);
+            }
+            let lines = t.position(old.clone(), true, 0, &mut no_pnl);
+            assert_eq!(
+                lines.len(),
+                1,
+                "old close must not change the current cycle"
+            );
+            assert_eq!(value(&lines[0])["virtual_id"], "virtual-SYN");
+            assert_eq!(t.open_members("A", "SYN").1, if closed { 0 } else { 1 });
+        }
+    }
+    #[test]
+    fn averages_preserve_single_member_and_round_weighted_prices() {
+        let mut t = Tracker::default();
+        start(&mut t);
+        let lines = t.position(
+            position("P", PositionSide::Long, "1", "100.1234567890"),
+            true,
+            0,
+            &mut no_pnl,
+        );
+        assert_eq!(value(&lines[1])["avg_px_open"], "100.1234567890");
+        let lines = t.position(
+            position("Q", PositionSide::Long, "2", "100.123456790"),
+            true,
+            0,
+            &mut no_pnl,
+        );
+        assert_eq!(value(&lines[1])["avg_px_open"], "100.12345679");
     }
 }

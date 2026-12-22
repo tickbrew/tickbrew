@@ -1504,8 +1504,8 @@ fn virtual_members(
                         PositionSide::Flat => WireSide::Flat,
                     },
                     quantity: p.quantity.to_string(),
-                    avg_px_open: p.avg_px_open.normalize().to_string(),
-                    avg_px_close: p.avg_px_close.map(|d| d.normalize().to_string()),
+                    avg_px_open: average(p.avg_px_open),
+                    avg_px_close: p.avg_px_close.map(average),
                     realized_pnl: fixed(
                         p.realized_pnl.map_or(Decimal::ZERO, |m| m.as_decimal()),
                         currency.precision,
@@ -1528,19 +1528,31 @@ fn virtual_quote(
     account: &str,
     quote: &QuoteTick,
     out: &Output,
-) {
-    let lines = tracker.borrow_mut().quote(
+    node_start: tokio::time::Instant,
+    changed: &tokio::sync::Notify,
+) -> Result<(), String> {
+    let mut tracker = tracker
+        .try_borrow_mut()
+        .map_err(|_| "virtual positions are borrowed during a quote".to_string())?;
+    let previous = tracker.next_deadline();
+    let lines = tracker.quote(
         account,
         quote.instrument_id.symbol.as_str(),
         quote.bid_price.as_decimal(),
         quote.ask_price.as_decimal(),
         quote.ts_event.as_u64(),
-        now_ns(),
+        node_start.elapsed().as_nanos() as u64,
         &mut |id, px| virtual_pnl(cache, id, px),
     );
+    let next = tracker.next_deadline();
+    drop(tracker);
+    if next.is_some_and(|end| previous.is_none_or(|old| end < old)) {
+        changed.notify_one();
+    }
     for line in lines {
         let _ = out.send(line);
     }
+    Ok(())
 }
 
 /// The wire message of a NautilusTrader account state: the account's total in its base currency (the first
@@ -2044,6 +2056,7 @@ async fn run_node(
     let virtuals: VirtualTracker = Rc::default();
     let startup_positions: StartupPositions = Rc::new(RefCell::new(Some(Vec::new())));
     let virtual_changed = Rc::new(tokio::sync::Notify::new());
+    let node_start = tokio::time::Instant::now();
     let meta: Meta = Rc::default();
     let watch: Watch = Rc::default();
     // Conversion steps queued by the order-event callback, run by the driver.
@@ -2079,20 +2092,38 @@ async fn run_node(
                             PositionEvent::PositionClosed(e) => e.strategy_id,
                             PositionEvent::PositionAdjusted(_) => unreachable!(),
                         } == StrategyId::from(STRATEGY_ID);
-                        if let Some(events) = startup_positions.borrow_mut().as_mut() {
+                        let Ok(mut startup) = startup_positions.try_borrow_mut() else {
+                            fatal.raise(
+                                "startup positions are borrowed during a position event".into(),
+                            );
+                            return;
+                        };
+                        if let Some(events) = startup.as_mut() {
                             events.push(msg);
                             return;
                         }
-                        let lines =
-                            virtuals
-                                .borrow_mut()
-                                .position(msg, owned, now_ns(), &mut |id, px| {
-                                    virtual_pnl(&cache, id, px)
-                                });
+                        drop(startup);
+                        let Ok(mut tracker) = virtuals.try_borrow_mut() else {
+                            fatal.raise(
+                                "virtual positions are borrowed during a position event".into(),
+                            );
+                            return;
+                        };
+                        let previous = tracker.next_deadline();
+                        let lines = tracker.position(
+                            msg,
+                            owned,
+                            node_start.elapsed().as_nanos() as u64,
+                            &mut |id, px| virtual_pnl(&cache, id, px),
+                        );
+                        let next = tracker.next_deadline();
+                        drop(tracker);
                         for line in lines {
                             let _ = out.send(line);
                         }
-                        virtual_changed.notify_one();
+                        if next.is_some_and(|end| previous.is_none_or(|old| end < old)) {
+                            virtual_changed.notify_one();
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => fatal.raise(e),
@@ -2130,6 +2161,7 @@ async fn run_node(
         let virtuals = Rc::clone(&virtuals);
         let virtual_changed = Rc::clone(&virtual_changed);
         let cache = node.kernel().cache();
+        let fatal = fatal.clone();
         msgbus::subscribe_quotes(
             format!("data.quotes.{}.*", runtime.account.venue)
                 .as_str()
@@ -2139,8 +2171,17 @@ async fn run_node(
                 move |quote: &QuoteTick| {
                     // Every tick the venue sent, in order, scoped to the account that received it.
                     let _ = out.send(quote_message(Some(name.clone()), quote));
-                    virtual_quote(&virtuals, &cache, &name, quote, &out);
-                    virtual_changed.notify_one();
+                    if let Err(e) = virtual_quote(
+                        &virtuals,
+                        &cache,
+                        &name,
+                        quote,
+                        &out,
+                        node_start,
+                        &virtual_changed,
+                    ) {
+                        fatal.raise(e);
+                    }
                 },
             ),
             None,
@@ -2154,6 +2195,7 @@ async fn run_node(
         ctrader,
         virtuals,
         virtual_changed,
+        node_start,
         startup_positions,
         cmd_rx,
         jobs_rx,
@@ -2196,6 +2238,7 @@ async fn driver(
     ctrader: Vec<CtraderRuntime>,
     virtuals: VirtualTracker,
     virtual_changed: Rc<tokio::sync::Notify>,
+    node_start: tokio::time::Instant,
     startup_positions: StartupPositions,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
@@ -2277,6 +2320,18 @@ async fn driver(
                 grid.fmt_size(top.size),
             );
             let symbol = &instrument.symbol;
+            let _ = out.send(EngineMessage::Quote {
+                // The simulated series is shared by every account that trades the symbol.
+                account: None,
+                symbol: symbol.clone(),
+                bid: bid.clone(),
+                ask: ask.clone(),
+                // The simulated series has sizes, and its own timestamp is both the event and the init time.
+                bid_size: Some(size.clone()),
+                ask_size: Some(size.clone()),
+                ts_event: last_ts,
+                ts_init: Some(last_ts),
+            });
             for account in accounts.iter().filter(|a| !a.ctrader) {
                 let quote = QuoteTick::new(
                     instrument_id(symbol, &account.venue),
@@ -2287,22 +2342,20 @@ async fn driver(
                     ts,
                     ts,
                 );
-                virtual_quote(&virtuals, &cache, &account.name, &quote, &out);
+                if let Err(e) = virtual_quote(
+                    &virtuals,
+                    &cache,
+                    &account.name,
+                    &quote,
+                    &out,
+                    node_start,
+                    &virtual_changed,
+                ) {
+                    fatal.raise(e);
+                }
                 let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
                 sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
-            let _ = out.send(EngineMessage::Quote {
-                // The simulated series is shared by every account that trades the symbol.
-                account: None,
-                symbol: symbol.clone(),
-                bid,
-                ask,
-                // The simulated series has sizes, and its own timestamp is both the event and the init time.
-                bid_size: Some(size.clone()),
-                ask_size: Some(size),
-                ts_event: last_ts,
-                ts_init: Some(last_ts),
-            });
         }
         sent
     };
@@ -2380,7 +2433,8 @@ async fn driver(
     }
     // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
     // then annotate those original events without replaying older quantities into the tracker.
-    for mut message in startup_positions.borrow_mut().take().unwrap_or_default() {
+    let startup_events = startup_positions.borrow_mut().take().unwrap_or_default();
+    for mut message in startup_events {
         virtuals.borrow().annotate(&mut message);
         let _ = out.send(message);
     }
@@ -2405,9 +2459,7 @@ async fn driver(
         let deadline = virtuals.borrow().next_deadline();
         let virtual_timer = async {
             match deadline {
-                Some(end) => {
-                    tokio::time::sleep(Duration::from_nanos(end.saturating_sub(now_ns()))).await
-                }
+                Some(end) => tokio::time::sleep_until(node_start + Duration::from_nanos(end)).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -2415,7 +2467,8 @@ async fn driver(
             _ = virtual_changed.notified() => {},
             _ = tokio::time::sleep(Duration::from_millis(10)), if intents.iter().any(MarketIntent::active) => {},
             _ = virtual_timer => {
-                for line in virtuals.borrow_mut().flush(now_ns()) {let _=out.send(line);}
+                let lines = virtuals.borrow_mut().flush(node_start.elapsed().as_nanos() as u64);
+                for line in lines { let _ = out.send(line); }
             },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
                 let env = ClxEnv {
@@ -2466,8 +2519,15 @@ async fn driver(
                             });
                         }
                         NodeCommand::Submit(spec) => {
+                            // Fills and positions may have arrived since the last driver tick.
+                            // Refresh before checking whether the next intent may start.
+                            for intent in &mut intents {
+                                step_intent(intent, &virtuals, &cache, trader_id, &meta, &out,
+                                    clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
+                                    &|| node_start.elapsed().as_nanos() as u64);
+                            }
                             if spec.order_type == OrderType::Market && config.settings[&spec.account.name].position_mode == tickbrew_proto::settings::PositionMode::Netting {
-                                start_intent(&spec, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), clx_active_accounts(&clx_runs).contains(&spec.account.name));
+                                start_intent(&spec, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), clx_active_accounts(&clx_runs).contains(&spec.account.name), &|| node_start.elapsed().as_nanos() as u64, );
                             } else { submit(&spec, &cache, trader_id, &meta, &watch, &out); }
                         },
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
@@ -2529,14 +2589,25 @@ async fn driver(
                 &out,
                 clx_deadline,
                 &|| clock.borrow().timestamp_ns().as_u64(),
+                &|| node_start.elapsed().as_nanos() as u64,
             );
         }
+        project_intent_unknowns(
+            &intents,
+            &virtuals,
+            &out,
+            clock.borrow().timestamp_ns().as_u64(),
+        );
+        let had_intents = !intents.is_empty();
         intents.retain(|i| {
             i.active()
                 || i.legs
                     .iter()
                     .any(|l| matches!(l.state, IntentLegState::Unknown))
         });
+        if !had_intents {
+            continue;
+        }
         let mut r = registry(&commands);
         r.active_intents.clear();
         for intent in intents.iter().filter(|i| i.active()) {
@@ -4053,6 +4124,7 @@ fn start_close(
 #[derive(Clone, Copy)]
 enum IntentLegState {
     Waiting,
+    // Monotonic nanoseconds since node start, independent of wire timestamps.
     Sent(u64),
     Unknown,
     Done(OrderStatus),
@@ -4080,7 +4152,16 @@ impl MarketIntent {
             .any(|l| matches!(l.state, IntentLegState::Waiting | IntentLegState::Sent(_)))
     }
     fn stop(&mut self, reason: &str, out: &Output, ts: u64) {
-        let mut legs = Vec::new();
+        self.stop_with_status(reason, out, ts, Vec::new());
+    }
+    fn stop_with_status(
+        &mut self,
+        reason: &str,
+        out: &Output,
+        ts: u64,
+        mut legs: Vec<tickbrew_proto::NettingStatusLeg>,
+    ) {
+        let previous = legs.len();
         for leg in &mut self.legs {
             if matches!(leg.state, IntentLegState::Waiting) {
                 leg.state = IntentLegState::NotSent;
@@ -4096,12 +4177,13 @@ impl MarketIntent {
                 });
             }
         }
-        if !self.stopped && !legs.is_empty() {
+        let stopped = (legs.len() > previous).then(|| reason.into());
+        if !legs.is_empty() {
             let _ = out.send(EngineMessage::NettingStatus {
                 command_id: self.command_id.clone(),
                 account: self.account.name.clone(),
                 legs,
-                stopped: Some(reason.into()),
+                stopped,
                 ts_event: ts,
             });
         }
@@ -4133,6 +4215,7 @@ fn start_intent(
     out: &Output,
     clock: &dyn Fn() -> u64,
     panic_active: bool,
+    monotonic: &dyn Fn() -> u64,
 ) {
     let ts = clock();
     let same = |i: &&MarketIntent| i.account.name == spec.account.name && i.symbol == spec.symbol;
@@ -4317,7 +4400,7 @@ fn start_intent(
                 cache,
                 trader_id,
                 meta,
-                clock(),
+                monotonic(),
             )
         {
             intent.stop("leg could not enter the cache", out, ts);
@@ -4379,6 +4462,7 @@ fn step_intent(
     out: &Output,
     deadline: Duration,
     clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
 ) {
     let ts = clock();
     let mut unknowns = Vec::new();
@@ -4395,13 +4479,18 @@ fn step_intent(
             leg.state = IntentLegState::Done(status);
             if status != OrderStatus::Filled {
                 failure = Some(format!(
-                    "close {} {}",
+                    "{} {} {}",
+                    if leg.wire.kind == tickbrew_proto::NettingLegKind::Entry {
+                        "entry"
+                    } else {
+                        "close"
+                    },
                     leg.wire.client_order_id,
                     status.to_string().to_lowercase()
                 ));
             }
         } else if let IntentLegState::Sent(since) = leg.state
-            && ts.saturating_sub(since) as u128 >= deadline.as_nanos()
+            && monotonic().saturating_sub(since) as u128 >= deadline.as_nanos()
         {
             leg.state = IntentLegState::Unknown;
             unknowns.push(tickbrew_proto::NettingStatusLeg {
@@ -4414,17 +4503,8 @@ fn step_intent(
             ));
         }
     }
-    if !unknowns.is_empty() {
-        let _ = out.send(EngineMessage::NettingStatus {
-            command_id: intent.command_id.clone(),
-            account: intent.account.name.clone(),
-            legs: unknowns,
-            stopped: failure.clone(),
-            ts_event: ts,
-        });
-    }
     if let Some(reason) = failure {
-        intent.stop(&reason, out, ts);
+        intent.stop_with_status(&reason, out, ts, unknowns);
     }
     let cycle = virtuals
         .borrow()
@@ -4436,19 +4516,6 @@ fn step_intent(
         }
     } else {
         intent.cycle = cycle;
-    }
-    let unknown = !intent.cycle_closed
-        && intent
-            .legs
-            .iter()
-            .any(|l| matches!(l.state, IntentLegState::Unknown));
-    if !intent.cycle_closed
-        && let Some(line) =
-            virtuals
-                .borrow_mut()
-                .set_unknown(&intent.account.name, &intent.symbol, unknown, ts)
-    {
-        let _ = out.send(line);
     }
     let closes_filled = intent
         .legs
@@ -4482,7 +4549,7 @@ fn step_intent(
                         cache,
                         trader_id,
                         meta,
-                        clock(),
+                        monotonic(),
                     )
                 {
                     intent.stop("entry could not enter the cache", out, ts);
@@ -4490,6 +4557,37 @@ fn step_intent(
                 }
             }
         }
+    }
+}
+
+/// Aggregate once after every intent has progressed, so sibling intents cannot clear each other.
+fn project_intent_unknowns(
+    intents: &[MarketIntent],
+    virtuals: &VirtualTracker,
+    out: &Output,
+    ts: u64,
+) {
+    let mut unknowns = std::collections::BTreeMap::new();
+    for intent in intents.iter().filter(|i| !i.cycle_closed) {
+        let unknown = intent
+            .legs
+            .iter()
+            .any(|leg| matches!(leg.state, IntentLegState::Unknown));
+        *unknowns
+            .entry((intent.account.name.as_str(), intent.symbol.as_str()))
+            .or_insert(false) |= unknown;
+    }
+    let lines: Vec<_> = {
+        let mut tracker = virtuals.borrow_mut();
+        unknowns
+            .into_iter()
+            .filter_map(|((account, symbol), unknown)| {
+                tracker.set_unknown(account, symbol, unknown, ts)
+            })
+            .collect()
+    };
+    for line in lines {
+        let _ = out.send(line);
     }
 }
 
@@ -9543,6 +9641,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         assert_eq!(sent.borrow().len(), 1);
         step_intent(
@@ -9554,11 +9653,21 @@ mod tests {
             &clx.out,
             Duration::from_nanos(10),
             &|| 20,
+            &|| 20,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         let mut lines = vec![];
         while let Ok(m) = clx.rx.try_recv() {
             lines.push(m);
         }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::NettingStatus { .. }))
+                .count(),
+            1,
+            "unknown and not_sent belong in one status line"
+        );
         assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::Unknown))));
         assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,stopped:Some(_),..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::NotSent))));
         assert!(lines.iter().any(|m| matches!(
@@ -9580,6 +9689,7 @@ mod tests {
             &clx.out,
             &|| 21,
             false,
+            &|| 21,
         );
         assert!(
             matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("unknown outcome"))
@@ -9595,7 +9705,9 @@ mod tests {
             &clx.out,
             Duration::from_nanos(10),
             &|| 22,
+            &|| 22,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 22);
         assert!(matches!(
             clx.rx.try_recv().unwrap(),
             EngineMessage::VirtualPosition {
@@ -9633,6 +9745,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         while clx.rx.try_recv().is_ok() {}
         start_intent(
@@ -9646,6 +9759,7 @@ mod tests {
             &clx.out,
             &|| 11,
             false,
+            &|| 11,
         );
         assert!(
             matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("in progress"))
@@ -9679,7 +9793,9 @@ mod tests {
             &clx.out,
             Duration::from_secs(1),
             &|| 12,
+            &|| 12,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert!(
             matches!(clx.rx.try_recv().unwrap(), EngineMessage::NettingStatus {stopped:Some(reason),legs,..} if reason.contains("rejected") && legs.len()==1 && legs[0].status==tickbrew_proto::NettingLegStatus::NotSent)
         );
@@ -9760,6 +9876,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         while clx.rx.try_recv().is_ok() {}
         intents[0].stop("panic close", &clx.out, 11);
@@ -9779,7 +9896,9 @@ mod tests {
             &clx.out,
             LONG,
             &|| 31,
+            &|| 31,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert!(clx_step(&mut run, &clx.env(LONG)));
         assert_eq!(sent.borrow().len(), 1, "stopped entry is never sent");
     }
@@ -9803,6 +9922,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         let mut run = clx.start("panic", LONG);
         assert!(!clx_step(&mut run, &clx.env(LONG)));
@@ -9859,6 +9979,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         step_intent(
             &mut intents[0],
@@ -9869,7 +9990,9 @@ mod tests {
             &clx.out,
             Duration::ZERO,
             &|| 20,
+            &|| 20,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         while clx.rx.try_recv().is_ok() {}
         let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
             .remove(0)
@@ -9897,7 +10020,9 @@ mod tests {
             &clx.out,
             Duration::ZERO,
             &|| 21,
+            &|| 21,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         if let EngineMessage::PositionEvent {
             side,
             quantity,
@@ -9929,7 +10054,9 @@ mod tests {
             &clx.out,
             Duration::ZERO,
             &|| 30,
+            &|| 30,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert!(
             clx.rx.try_recv().is_err(),
             "an old resolved intent cannot change a current cycle"
@@ -9960,6 +10087,7 @@ mod tests {
             &clx.out,
             &|| 10,
             false,
+            &|| 10,
         );
         fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
         if let EngineMessage::PositionEvent {
@@ -9985,7 +10113,9 @@ mod tests {
             &clx.out,
             LONG,
             &|| 31,
+            &|| 31,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert_eq!(sent.borrow().len(), 2);
         step_intent(
             &mut intents[0],
@@ -9996,7 +10126,9 @@ mod tests {
             &clx.out,
             Duration::from_nanos(10),
             &|| 50,
+            &|| 50,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         while clx.rx.try_recv().is_ok() {}
         start_intent(
             &intent_test_spec(&clx, "next"),
@@ -10009,6 +10141,7 @@ mod tests {
             &clx.out,
             &|| 51,
             false,
+            &|| 51,
         );
         assert!(
             matches!(clx.rx.try_recv().unwrap(),EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("unknown outcome"))
@@ -10024,7 +10157,7 @@ mod tests {
         let mut spec = intent_test_spec(&clx, "clock");
         spec.quantity = Quantity::from("1");
         let mut intents = vec![];
-        let now = Cell::new(10u64);
+        let now = Cell::new(11u64);
         start_intent(
             &spec,
             tickbrew_proto::AccountSettings::default(),
@@ -10034,12 +10167,13 @@ mod tests {
             TraderId::from("TICKBREW-001"),
             &clx.meta,
             &clx.out,
+            &|| 9_000_000_000,
+            false,
             &|| {
                 let ts = now.get();
                 now.set(ts + 1);
                 ts
             },
-            false,
         );
         while clx.rx.try_recv().is_ok() {}
         step_intent(
@@ -10050,8 +10184,10 @@ mod tests {
             &clx.meta,
             &clx.out,
             Duration::from_nanos(10),
+            &|| 1,
             &|| 20,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert!(
             clx.rx.try_recv().is_err(),
             "planning time must not shorten the leg deadline"
@@ -10064,10 +10200,125 @@ mod tests {
             &clx.meta,
             &clx.out,
             Duration::from_nanos(10),
+            &|| 2,
             &|| 21,
         );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         assert!(
-            matches!(clx.rx.try_recv().unwrap(),EngineMessage::NettingStatus {ts_event:21,legs,..} if legs.len()==1 && legs[0].status==tickbrew_proto::NettingLegStatus::Unknown)
+            matches!(clx.rx.try_recv().unwrap(),EngineMessage::NettingStatus {ts_event:2,legs,..} if legs.len()==1 && legs[0].status==tickbrew_proto::NettingLegStatus::Unknown)
         );
+    }
+    #[test]
+    fn unknown_entry_does_not_claim_the_plan_was_stopped() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut spec = intent_test_spec(&clx, "entry");
+        spec.side = Side::Buy;
+        let mut intents = vec![];
+        start_intent(
+            &spec,
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        let mut statuses = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            if let EngineMessage::NettingStatus { legs, stopped, .. } = m {
+                statuses.push((legs, stopped));
+            }
+        }
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].0.len(), 1);
+        assert_eq!(
+            statuses[0].0[0].status,
+            tickbrew_proto::NettingLegStatus::Unknown
+        );
+        assert_eq!(statuses[0].1, None);
+    }
+
+    #[test]
+    fn two_intents_share_one_unknown_projection_without_alternation() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        for id in ["unknown", "other"] {
+            let mut next = vec![];
+            start_intent(
+                &intent_test_spec(&clx, id),
+                Default::default(),
+                &mut next,
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                &|| 10,
+                false,
+                &|| 10,
+            );
+            assert_eq!(next.len(), 1);
+            if id == "unknown" {
+                step_intent(
+                    &mut next[0],
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &clx.out,
+                    Duration::ZERO,
+                    &|| 20,
+                    &|| 20,
+                );
+            }
+            intents.extend(next);
+        }
+        while clx.rx.try_recv().is_ok() {}
+        for _ in 0..2 {
+            for intent in &mut intents {
+                step_intent(
+                    intent,
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &clx.out,
+                    Duration::from_secs(1),
+                    &|| 20,
+                    &|| 20,
+                );
+            }
+            project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        }
+        let mut values = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            if let EngineMessage::VirtualPosition { unknown, .. } = m {
+                values.push(unknown);
+            }
+        }
+        assert_eq!(values, vec![true]);
     }
 }

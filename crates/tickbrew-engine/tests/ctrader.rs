@@ -1087,7 +1087,7 @@ fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
         if persisted {
             std::fs::write(
                 &settings,
-                r#"{"v":1,"accounts":{"CT-1":{"position_mode":"netting"}}}"#,
+                r#"{"v":1,"accounts":{"CT-1":{"position_mode":"netting","external_positions":"join"}}}"#,
             )
             .unwrap();
         }
@@ -1142,6 +1142,26 @@ fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
         )
         .unwrap();
         let messages = through_pong(&mut client);
+        if oms == ProtoOaAccountType::Hedged && persisted {
+            let position = messages
+                .iter()
+                .position(|m| m["type"] == "position_event" && m["position_id"] == "701")
+                .expect("reconciliation precedes readiness");
+            let virtual_position = messages
+                .iter()
+                .position(|m| {
+                    m["type"] == "virtual_position"
+                        && m["position_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&json!("701")))
+                })
+                .expect("persisted netting announces reconciled membership before readiness");
+            let settings = messages
+                .iter()
+                .position(|m| m["type"] == "account_settings")
+                .unwrap();
+            assert!(position < virtual_position && virtual_position < settings);
+        }
         let answers: Vec<_> = messages.iter().filter(|m| m["command_id"] == id).collect();
         assert_eq!(answers.len(), 1, "{messages:?}");
         if oms == ProtoOaAccountType::Netted {
@@ -1178,6 +1198,59 @@ fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
                     && m["settings"]["warnings_confirm"] == "off"),
                 "{messages:?}"
             );
+            replay
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut tail = String::new();
+            replay.read_to_string(&mut tail).unwrap();
+        }
+        if oms == ProtoOaAccountType::Hedged {
+            // Startup joined the external position. Raw must erase that membership on reconnect,
+            // including after a later netting switch which keeps external positions apart.
+            for (n, mode) in ["raw", "netting"].into_iter().enumerate() {
+                let mut client = connect();
+                let id = format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b{:02}", n + 10);
+                writeln!(client.get_mut(), "{}", json!({"v":1,"type":"set_account_settings","command_id":id,"account":"CT-1","settings":{"position_mode":mode,"external_positions":"apart"}})).unwrap();
+                writeln!(
+                    client.get_mut(),
+                    "{}",
+                    json!({"v":1,"type":"ping","nonce":3})
+                )
+                .unwrap();
+                let messages = through_pong(&mut client);
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m["type"] == "account_settings" && m["command_id"] == id)
+                );
+                client
+                    .get_mut()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
+                let mut tail = String::new();
+                client.read_to_string(&mut tail).unwrap();
+                drop(client);
+                let mut replay = connect();
+                writeln!(
+                    replay.get_mut(),
+                    "{}",
+                    json!({"v":1,"type":"ping","nonce":4})
+                )
+                .unwrap();
+                let messages = through_pong(&mut replay);
+                let position = messages
+                    .iter()
+                    .find(|m| m["type"] == "position_event" && m["position_id"] == "701")
+                    .expect("live external position replays");
+                assert!(position.get("virtual_id").is_none(), "{messages:?}");
+                replay
+                    .get_mut()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
+                let mut tail = String::new();
+                replay.read_to_string(&mut tail).unwrap();
+            }
         }
         for request in TRADING_TYPES {
             assert_eq!(venue.count(request), 0);

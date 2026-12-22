@@ -6478,3 +6478,147 @@ fn netting_mixed_position_refuses_market_before_any_order() {
             | EngineMessage::OrderEvent { .. }
     )));
 }
+
+#[test]
+fn virtual_quote_follows_its_source_quote_and_has_real_pnl() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("one_per_entry", "off");
+    netting_market(&mut c, ID1, "buy", "1");
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    });
+    let lines = c.read_until(Duration::from_secs(5), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    unrealized_pnl: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    let (index, ts) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| match m {
+            EngineMessage::VirtualPosition {
+                unrealized_pnl: Some(pnl),
+                ts_event,
+                ..
+            } => {
+                let _: rust_decimal::Decimal = pnl.parse().unwrap();
+                Some((i, *ts_event))
+            }
+            _ => None,
+        })
+        .expect("NautilusTrader provides live PnL");
+    assert!(
+        lines[..index]
+            .iter()
+            .any(|m| matches!(m,EngineMessage::Quote{ts_event,..} if *ts_event==ts)),
+        "source quote precedes projection: {lines:?}"
+    );
+}
+
+#[test]
+fn finite_quote_script_flushes_its_last_pnl_change() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let script = dir.path().join("quotes.txt");
+    std::fs::write(
+        &script,
+        format!("{}100.50\n101.00\n101.50\n", "100.00\n".repeat(40)),
+    )
+    .unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--interval-ms",
+            "30",
+            "--script",
+            &format!("SYN={}", script.display()),
+        ],
+    );
+    let mut c = engine.client();
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    netting_market(&mut c, ID1, "buy", "1");
+    let opened = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+    });
+    let avg: rust_decimal::Decimal = opened
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::PositionEvent { avg_px_open, .. } => Some(avg_px_open.parse().unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    let expected = (rust_decimal::Decimal::from_str_exact("101.50").unwrap() - avg)
+        .normalize()
+        .to_string();
+    let lines=c.read_until(Duration::from_secs(5), |ms|ms.iter().any(|m|matches!(m,EngineMessage::VirtualPosition{unrealized_pnl:Some(pnl),..} if *pnl==expected)));
+    let last = lines
+        .iter()
+        .position(|m| matches!(m,EngineMessage::Quote{bid,..} if bid=="101.50"))
+        .expect("finite script reached its last price");
+    let emitted=lines.iter().position(|m|matches!(m,EngineMessage::VirtualPosition{unrealized_pnl:Some(pnl),..} if *pnl==expected)).expect("timer emits final authoritative PnL without another price change");
+    assert!(emitted > last);
+    assert!(
+        lines[last..emitted]
+            .iter()
+            .all(|m| !matches!(m,EngineMessage::Quote{bid,..} if bid!="101.50"))
+    );
+}
+
+#[test]
+fn raw_account_position_json_omits_virtual_id() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    netting_market(&mut c, ID1, "buy", "1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match c.reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                assert!(
+                    !line.contains("\"virtual_id\""),
+                    "raw JSON contains a virtual field: {line}"
+                );
+                let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if value["type"] == "position_event" {
+                    found = true;
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("read raw JSON: {e}"),
+        }
+    }
+    assert!(found, "raw position event arrived");
+}
