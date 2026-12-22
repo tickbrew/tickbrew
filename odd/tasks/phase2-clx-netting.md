@@ -798,3 +798,7 @@ strategy applies when the maintainer asks to publish.
   `execution_client` outside it, 68 passed, 0 failed, and relaunched on the proofs already written. Machine: the
   external SSD (USB hub) disconnected at least three times this morning; nothing active uses it, only the main
   checkout's `target` link points there, so builds stay in the two worktrees on the internal disk.
+- **L52 (2026-12-22, maintainer).** Asked whether the T7g run on demo 49906084 may go ahead while they are away from
+  about 10:00, verbatim: "Si autorizo la corrida en la demo." Scope: that run, on that demo account only, as
+  `docs/netting-execution.md` § Demo run describes; positions and orders read before and after, everything the run
+  opened closed at once (S2).
