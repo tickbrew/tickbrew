@@ -489,11 +489,17 @@ order id; all order events carry the intent's command id. `cut` is the unsent de
 `netting_status` reports `unknown` after a leg's submission deadline, or `not_sent` for an unsent stopped leg;
 when a deadline also stops an unsent leg, both appear in one status line. `stopped` is omitted if every leg was
 already sent. Submission deadlines and the PnL throttle use monotonic time; wire timestamps keep the node clock.
-The virtual position's `unknown` aggregates all unresolved intents of that account and instrument.
+The virtual position's `unknown` aggregates unresolved intents bound to its cycle. An entry that becomes unknown
+from flat remains unresolved until its own outcome arrives; it never marks or resolves through an unrelated cycle.
+When an outcome clears `unknown`, `ts_event` is the causing order event's timestamp.
 Planning, deadline status and stop timestamps use the node clock.
 An unresolved unknown marks an open virtual position's `unknown` field and blocks market intents. A late outcome
 clears that flag and never resumes a stopped entry. Nothing is resent. Only one intent may progress per account
 and instrument; changing to raw while intents progress is refused, naming the counts of open algorithm orders and intents.
+Terminal outcomes are processed before a subsequent submit, settings change or panic close checks intents.
+A plan needing a position with a close already in flight is refused with `invalid_state`, naming the position,
+before `command_received`. A reserved cancel or modify still answers repeats with `duplicate: true` if its target
+command becomes an intent while that action is in flight.
 A new member beyond the 200-member cycle bound is refused; adding to an existing member remains allowed.
 `mixed_position` refuses a market intent before any order exists, names both side quantities and asks the user to
 keep a side or close the position. The Gateway currently ignores the plan and status lines.

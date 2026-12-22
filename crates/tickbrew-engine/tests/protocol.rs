@@ -6278,6 +6278,21 @@ fn netting_market_add_reduction_and_cut_follow_announced_plans() {
             .position(|m| matches!(m, EngineMessage::OrderEvent {command_id,..} if command_id==&id))
             .expect("order event");
         assert!(ack < plan && plan < event);
+        let position = ms
+            .iter()
+            .position(|m| {
+                matches!(m,
+            EngineMessage::PositionEvent {virtual_id: Some(id), ..} if id == "virtual-SYN")
+            })
+            .expect("live member position event carries virtual_id");
+        let virtual_position = ms
+            .iter()
+            .position(|m| {
+                matches!(m,
+            EngineMessage::VirtualPosition {quantity, ..} if quantity == expected)
+            })
+            .unwrap();
+        assert!(position < virtual_position, "{ms:?}");
         assert!(matches!(&ms[plan], EngineMessage::NettingPlan {cut:c,..} if c.as_deref()==cut));
         assert!(ms.iter().any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,position_ids,..} if quantity==expected && position_ids.len()==1)), "{ms:?}");
     }
@@ -6621,4 +6636,37 @@ fn raw_account_position_json_omits_virtual_id() {
         }
     }
     assert!(found, "raw position event arrived");
+}
+
+#[test]
+fn netting_terminal_event_immediately_allows_submit_and_raw() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("one_per_entry", "off");
+    netting_market(&mut c, ID1, "buy", "1");
+    let first = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::OrderEvent {command_id, event: OrderEventKind::Filled, ..} if command_id == ID1)));
+    assert!(
+        !first
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{first:?}"
+    );
+    netting_market(&mut c, ID2, "buy", "1");
+    let second = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::OrderEvent {command_id, event: OrderEventKind::Filled, ..} if command_id == ID2)
+        || matches!(m, EngineMessage::Error {command_id: Some(id), ..} if id == ID2)));
+    assert!(
+        second
+            .iter()
+            .any(|m| matches!(m, EngineMessage::OrderEvent {
+        command_id, event: OrderEventKind::Filled, ..} if command_id == ID2)),
+        "{second:?}"
+    );
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":
+        "44444444-4444-4444-8444-444444444444","account":"SIM-001","settings":{"position_mode":"raw"}}).to_string());
+    let raw = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::AccountSettings {command_id: Some(id), ..} if id == "44444444-4444-4444-8444-444444444444")
+        || matches!(m, EngineMessage::Error {..})));
+    assert!(raw.iter().any(|m| matches!(m, EngineMessage::AccountSettings {
+        settings, command_id: Some(_), ..} if settings.position_mode == tickbrew_proto::settings::PositionMode::Raw)), "{raw:?}");
 }

@@ -966,6 +966,22 @@ fn repeat_before_target(
             return answer_repeat(&registry, key, kind, "different account", command_id, send);
         }
     }
+    // A reservation made before planning still targets the first leg after the command
+    // stops naming an order. Preserve that target for an in-flight repeat.
+    if let Some(existing) = registry.commands.get(key)
+        && let Some(order) = registry.orders.get(&existing.client_order_id)
+        && order.account == account
+        && node::command_key(&order.command_id) == node::command_key(order_command_id)
+    {
+        return answer_repeat(
+            &registry,
+            key,
+            kind,
+            &existing.client_order_id,
+            command_id,
+            send,
+        );
+    }
     // An order that is not this account's (or not known) never matches the recorded target.
     let target = registry
         .locate(order_command_id, account)
@@ -1897,6 +1913,33 @@ mod tests {
             .converting = false;
         assert!(answers(&shared, &cancel(A)).is_empty());
         assert!(node_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_reserved_cancel_or_modify_repeats_after_the_target_becomes_an_intent() {
+        const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+        for action in [cancel as fn(&str) -> GatewayMessage, modify] {
+            let (shared, mut rx) = shared_with_open_order();
+            assert!(answers(&shared, &action(A)).is_empty());
+            assert!(rx.try_recv().is_ok());
+            {
+                let mut r = shared.registry();
+                r.commands
+                    .get_mut(&node::command_key(ORDER))
+                    .unwrap()
+                    .client_order_id
+                    .clear();
+                r.netting_commands
+                    .insert(node::command_key(ORDER), "SIM-001".into());
+            }
+            let replies = answers(&shared, &action(A));
+            assert!(
+                matches!(replies.as_slice(), [EngineMessage::CommandReceived {
+                duplicate: true, client_order_id, ..}] if client_order_id == CLIENT_ORDER),
+                "{replies:?}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
