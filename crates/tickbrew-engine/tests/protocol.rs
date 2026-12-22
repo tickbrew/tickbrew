@@ -6052,3 +6052,195 @@ fn settings_netting_acceptance_refusal_order_and_restart() {
         }
     }
 }
+
+#[test]
+fn virtual_membership_settings_order_and_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(dir, &["--config", cfg.to_str().unwrap()]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let market = |id: &str, side: &str| {
+        serde_json::json!({"v":1,"type":"submit_order",
+        "command_id":id,"account":"SIM-001","symbol":"SYN","side":side,"quantity":"1","order_type":"market","stop_in_market":"reject"})
+    };
+    c.send_raw(&market(ID1, "buy").to_string());
+    let raw = c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+    });
+    assert!(
+        raw.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. })),
+        "{raw:?}"
+    );
+    assert!(
+        !raw.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    );
+    assert!(
+        raw.iter()
+            .filter_map(
+                |m| if let EngineMessage::PositionEvent { virtual_id, .. } = m {
+                    Some(virtual_id)
+                } else {
+                    None
+                }
+            )
+            .all(Option::is_none)
+    );
+    let set = |id: &str, mode: &str| {
+        serde_json::json!({"v":1,"type":"set_account_settings",
+        "command_id":id,"account":"SIM-001","settings":{"position_mode":mode}})
+    };
+    c.send_raw(&set(ID2, "netting").to_string());
+    let switched = c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .any(|m| matches!(m,EngineMessage::AccountSettings {command_id:Some(id),..} if id==ID2))
+    });
+    let v = switched
+        .iter()
+        .position(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+        .expect("switch emits virtual position");
+    let reply = switched
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(v < reply);
+    c.send_raw(&market(ID3, "sell").to_string());
+    let mixed = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Mixed,
+                    ..
+                }
+            )
+        })
+    });
+    let p = mixed
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    virtual_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("member event");
+    let v = mixed
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Mixed,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(p < v);
+    drop(c);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = engine.client();
+    let replay = c.read_until(Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+    });
+    let v = replay
+        .iter()
+        .position(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+        .expect("retained virtual position");
+    let s = replay
+        .iter()
+        .position(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+        .unwrap();
+    assert!(v < s);
+    c.send_raw(&set(ID2, "raw").to_string());
+    c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    drop(c);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = engine.client();
+    let replay = c.read_until(Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+    });
+    assert!(
+        !replay
+            .iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    );
+    let id = raw
+        .iter()
+        .find_map(|m| {
+            if let EngineMessage::PositionEvent { position_id, .. } = m {
+                Some(position_id.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    c.send(&GatewayMessage::ClosePosition {
+        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04".into(),
+        account: "SIM-001".into(),
+        position_id: id.clone(),
+    });
+    let closed = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(closed.iter().any(|m| matches!(
+        m,
+        EngineMessage::PositionEvent {
+            event: PositionEventKind::Closed,
+            virtual_id: None,
+            ..
+        }
+    )));
+    c.send_raw(&set(ID2, "netting").to_string());
+    let switched = c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(switched.iter().any(|m|matches!(m,EngineMessage::VirtualPosition {state:tickbrew_proto::VirtualState::Open,side:PositionSide::Short,position_ids,..} if position_ids.len()==1 && !position_ids.contains(&id))));
+}

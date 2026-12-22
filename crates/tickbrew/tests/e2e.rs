@@ -2801,6 +2801,7 @@ fn a_hedging_account_from_the_config_shows_a_position_per_opening_fill() {
 fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) -> EngineMessage {
     let closed = event == PositionEventKind::Closed;
     EngineMessage::PositionEvent {
+        virtual_id: None,
         event,
         account: "SIM-001".into(),
         symbol: "SYN".into(),

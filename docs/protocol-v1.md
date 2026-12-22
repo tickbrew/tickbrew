@@ -340,7 +340,7 @@ becomes a market order:
 
 ### `order_snapshot`
 
-After `hello` (and the retained `account_update`, `account_balance`, `position_event` and `account_settings`
+After `hello` (and the retained `account_update`, `account_balance`, `position_event`, `virtual_position` and `account_settings`
 messages), on every
 connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
 (not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
@@ -370,7 +370,7 @@ the wire; none is lost or sent twice between them. An engine with no such order 
 
 The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
 connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
-retained `account_update`, every `account_balance`, every retained `position_event`, every `account_settings`, then
+retained `account_update`, every `account_balance`, every retained `position_event`, every retained `virtual_position`, every `account_settings`, then
 every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
 command's `command_id`: it is the answer to the command.
 
@@ -430,6 +430,42 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
   each position, closed ones included, and sends them again on every new connection, right after the retained
   `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
   Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
+
+### `virtual_position`
+
+A derived cycle of joined real positions on a `netting` account, emitted after the member's
+`position_event`. A member's event carries `virtual_id`; that field is omitted for other positions,
+including every position on a `raw` account.
+
+Fields: `account`, `symbol`, `virtual_id` (`virtual-<symbol>`, opaque to clients), `state`
+(`open`, `mixed`, `closed`), `side` (`long`, `short`, `flat`), `quantity`, `avg_px_open`,
+`realized_pnl`, `unrealized_pnl`, `currency`, `position_ids`, `unknown`, `ts_opened`,
+`ts_closed` and `ts_event`. Quantities, prices and PnL are decimal strings. Absent averages,
+unrealized PnL and closing times are explicit `null`. `unknown` is currently always `false`.
+
+Membership is fixed at opening, activation of netting, or startup. TickBrew positions join;
+external positions join only with `external_positions = join` at that moment. A cycle ends when
+its last open member closes. Its opening time never changes, its ids include closed members,
+and realized PnL sums their last position events. The closed cycle keeps its last open average.
+
+Open averages are weighted by remaining volume. PnL sums NautilusTrader's member values at the
+latest bid for longs and ask for shorts, scoped to the account and instrument; it is `null`
+before a quote or when calculation fails. Position changes emit immediately. PnL changes emit at
+most once per 500 ms, including the final pending value when the window expires without a new
+quote. `ts_event` is the triggering position or quote timestamp; settings use the node clock.
+
+Only `mixed` includes `sides`: `long` and `short`, each with `quantity`, `avg_px_open`,
+`unrealized_pnl` and open `position_ids`. Mixed averages are `null`; the top-level quantity
+and side are the absolute net quantity and its direction (`"0"`, `flat` when balanced).
+Closed cycles have quantity `"0"`, side `flat` and unrealized PnL `null`.
+
+The latest record of every cycle is retained for all accounts by
+(`account`, `virtual_id`, `ts_opened`). Replay order after `hello` is `account_update`,
+`account_balance`, `position_event`, `virtual_position`, `account_settings`, `order_snapshot`.
+A switch with more than 200 open members in one instrument is refused with `unsupported_setting`.
+Startup classifies all restored open positions before readiness, without applying this bound.
+Applying `netting` emits virtual records before its settings reply. Returning to `raw` emits
+no virtual line and discards retained virtual records that are not closed.
 
 ### `clx_plan`
 

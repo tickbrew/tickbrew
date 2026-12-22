@@ -1355,6 +1355,7 @@ fn position_message(
         None => (fixed(Decimal::ZERO, currency.precision), currency),
     };
     Ok(Some(EngineMessage::PositionEvent {
+        virtual_id: None,
         event: kind,
         account: account.name.clone(),
         symbol: instrument.symbol.to_string(),
@@ -1370,6 +1371,97 @@ fn position_message(
         ts_event: ts_event.as_u64(),
         ts_init: ts_init.as_u64(),
     }))
+}
+
+type VirtualTracker = Rc<RefCell<crate::virtual_position::Tracker>>;
+type StartupPositions = Rc<RefCell<Option<Vec<EngineMessage>>>>;
+
+fn virtual_pnl(
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    id: &str,
+    price: Decimal,
+) -> Option<Decimal> {
+    let result = (|| {
+        let cache = cache.try_borrow().map_err(|e| e.to_string())?;
+        let position = cache
+            .position(&PositionId::from(id))
+            .ok_or_else(|| format!("missing position {id}"))?;
+        let price = Price::from_str(&price.to_string()).map_err(|e| e.to_string())?;
+        position
+            .try_unrealized_pnl(price)
+            .map(|m| m.as_decimal())
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(pnl) => Some(pnl),
+        Err(e) => {
+            eprintln!("tickbrew-engine: unrealized PnL for {id}: {e}");
+            None
+        }
+    }
+}
+
+/// Open cache positions used only as tracker inputs, never emitted as synthetic position events.
+fn virtual_members(
+    cache: &nautilus_common::cache::Cache,
+    account: &AccountDef,
+) -> Vec<(EngineMessage, bool)> {
+    let id = AccountId::from(account.nautilus_account().as_str());
+    cache
+        .positions_open(None, None, None, Some(&id), None)
+        .into_iter()
+        .map(|p| {
+            let currency = p.realized_pnl.map_or(p.settlement_currency, |m| m.currency);
+            (
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Opened,
+                    account: account.name.clone(),
+                    symbol: p.instrument_id.symbol.to_string(),
+                    position_id: p.id.to_string(),
+                    virtual_id: None,
+                    side: match p.side {
+                        PositionSide::Long => WireSide::Long,
+                        PositionSide::Short => WireSide::Short,
+                        PositionSide::Flat => WireSide::Flat,
+                    },
+                    quantity: p.quantity.to_string(),
+                    avg_px_open: p.avg_px_open.normalize().to_string(),
+                    avg_px_close: p.avg_px_close.map(|d| d.normalize().to_string()),
+                    realized_pnl: fixed(
+                        p.realized_pnl.map_or(Decimal::ZERO, |m| m.as_decimal()),
+                        currency.precision,
+                    ),
+                    currency: currency.code.to_string(),
+                    ts_opened: p.ts_opened.as_u64(),
+                    ts_closed: None,
+                    ts_event: p.ts_last.as_u64(),
+                    ts_init: p.ts_init.as_u64(),
+                },
+                p.strategy_id == StrategyId::from(STRATEGY_ID),
+            )
+        })
+        .collect()
+}
+
+fn virtual_quote(
+    tracker: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    account: &str,
+    quote: &QuoteTick,
+    out: &Output,
+) {
+    let lines = tracker.borrow_mut().quote(
+        account,
+        quote.instrument_id.symbol.as_str(),
+        quote.bid_price.as_decimal(),
+        quote.ask_price.as_decimal(),
+        quote.ts_event.as_u64(),
+        now_ns(),
+        &mut |id, px| virtual_pnl(cache, id, px),
+    );
+    for line in lines {
+        let _ = out.send(line);
+    }
 }
 
 /// The wire message of a NautilusTrader account state: the account's total in its base currency (the first
@@ -1846,6 +1938,9 @@ async fn run_node(
         handle: handle.clone(),
     };
     let injected = injected_fault();
+    let virtuals: VirtualTracker = Rc::default();
+    let startup_positions: StartupPositions = Rc::new(RefCell::new(Some(Vec::new())));
+    let virtual_changed = Rc::new(tokio::sync::Notify::new());
     let meta: Meta = Rc::default();
     let watch: Watch = Rc::default();
     // Conversion steps queued by the order-event callback, run by the driver.
@@ -1863,6 +1958,10 @@ async fn run_node(
         let out = out.clone();
         let fatal = fatal.clone();
         let accounts = accounts.clone();
+        let virtuals = Rc::clone(&virtuals);
+        let startup_positions = Rc::clone(&startup_positions);
+        let virtual_changed = Rc::clone(&virtual_changed);
+        let cache = node.kernel().cache();
         msgbus::subscribe_position_events(
             "events.position.*".into(),
             TypedHandler::from_with_id("tickbrew-position-events", move |event: &PositionEvent| {
@@ -1871,7 +1970,26 @@ async fn run_node(
                 }
                 match position_message(event, &accounts) {
                     Ok(Some(msg)) => {
-                        let _ = out.send(msg);
+                        let owned = match event {
+                            PositionEvent::PositionOpened(e) => e.strategy_id,
+                            PositionEvent::PositionChanged(e) => e.strategy_id,
+                            PositionEvent::PositionClosed(e) => e.strategy_id,
+                            PositionEvent::PositionAdjusted(_) => unreachable!(),
+                        } == StrategyId::from(STRATEGY_ID);
+                        if let Some(events) = startup_positions.borrow_mut().as_mut() {
+                            events.push(msg);
+                            return;
+                        }
+                        let lines =
+                            virtuals
+                                .borrow_mut()
+                                .position(msg, owned, now_ns(), &mut |id, px| {
+                                    virtual_pnl(&cache, id, px)
+                                });
+                        for line in lines {
+                            let _ = out.send(line);
+                        }
+                        virtual_changed.notify_one();
                     }
                     Ok(None) => {}
                     Err(e) => fatal.raise(e),
@@ -1906,6 +2024,9 @@ async fn run_node(
     for runtime in &ctrader {
         let out = out.clone();
         let name = runtime.account.name.clone();
+        let virtuals = Rc::clone(&virtuals);
+        let virtual_changed = Rc::clone(&virtual_changed);
+        let cache = node.kernel().cache();
         msgbus::subscribe_quotes(
             format!("data.quotes.{}.*", runtime.account.venue)
                 .as_str()
@@ -1915,6 +2036,8 @@ async fn run_node(
                 move |quote: &QuoteTick| {
                     // Every tick the venue sent, in order, scoped to the account that received it.
                     let _ = out.send(quote_message(Some(name.clone()), quote));
+                    virtual_quote(&virtuals, &cache, &name, quote, &out);
+                    virtual_changed.notify_one();
                 },
             ),
             None,
@@ -1926,11 +2049,15 @@ async fn run_node(
         config,
         accounts,
         ctrader,
+        virtuals,
+        virtual_changed,
+        startup_positions,
         cmd_rx,
         jobs_rx,
         out,
         Rc::clone(&ready),
         handle.clone(),
+        node.kernel().clock(),
         cache,
         node.kernel().exec_engine().clone(),
         trader_id,
@@ -1964,11 +2091,15 @@ async fn driver(
     mut config: NodeConfig,
     accounts: Vec<AccountDef>,
     ctrader: Vec<CtraderRuntime>,
+    virtuals: VirtualTracker,
+    virtual_changed: Rc<tokio::sync::Notify>,
+    startup_positions: StartupPositions,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
     out: Output,
     ready: Ready,
     handle: nautilus_live::node::LiveNodeHandle,
+    clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
     exec: Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>,
     trader_id: TraderId,
@@ -2053,6 +2184,7 @@ async fn driver(
                     ts,
                     ts,
                 );
+                virtual_quote(&virtuals, &cache, &account.name, &quote, &out);
                 let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
                 sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
@@ -2131,6 +2263,27 @@ async fn driver(
             return;
         }
     }
+    let mut initial_virtuals = Vec::new();
+    for account in &accounts {
+        let members = virtual_members(&cache.borrow(), account);
+        let lines = virtuals.borrow_mut().apply(
+            &account.name,
+            config.settings[&account.name],
+            members,
+            clock.borrow().timestamp_ns().as_u64(),
+            &mut |id, px| virtual_pnl(&cache, id, px),
+        );
+        initial_virtuals.extend(lines);
+    }
+    // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
+    // then annotate those original events without replaying older quantities into the tracker.
+    for mut message in startup_positions.borrow_mut().take().unwrap_or_default() {
+        virtuals.borrow().annotate(&mut message);
+        let _ = out.send(message);
+    }
+    for line in initial_virtuals {
+        let _ = out.send(line);
+    }
     answer(&ready, Ok(()));
     let mut pending = None;
 
@@ -2145,7 +2298,20 @@ async fn driver(
     let clx_deadline = config.config.clx_deadline();
     let external_cancels = RefCell::new(HashMap::new());
     loop {
+        let deadline = virtuals.borrow().next_deadline();
+        let virtual_timer = async {
+            match deadline {
+                Some(end) => {
+                    tokio::time::sleep(Duration::from_nanos(end.saturating_sub(now_ns()))).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            _ = virtual_changed.notified() => {},
+            _ = virtual_timer => {
+                for line in virtuals.borrow_mut().flush(now_ns()) {let _=out.send(line);}
+            },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
                 let env = ClxEnv {
                     cache: &cache,
@@ -2186,7 +2352,9 @@ async fn driver(
                                 let runtime = ctrader.iter().find(|r| r.account.name == account).expect("connected cTrader account");
                                 if runtime.oms == "netting" { Oms::Netting } else { Oms::Hedging }
                             } else { def.oms };
-                            let result = check_settings_oms(oms, candidate).and_then(|()| {
+                            let result = check_settings_oms(oms, candidate)
+                            .and_then(|()| virtuals.borrow().check_switch(&account,candidate,&virtual_members(&cache.borrow(),def)))
+                            .and_then(|()| {
                                 if config.settings[&account].position_mode == tickbrew_proto::settings::PositionMode::Netting {
                                     check_raw_settings(&cache.borrow(), def, candidate)
                                 } else { Ok(()) }
@@ -2197,7 +2365,12 @@ async fn driver(
                         NodeCommand::FinishSettings { committed, reply } => {
                             if let Some((account, candidate)) = pending.take()
                                 && let Some(message) = committed {
+                                let def=accounts.iter().find(|a|a.name==account).expect("validated account");
+                                let members=virtual_members(&cache.borrow(),def);
+                                let lines=virtuals.borrow_mut().apply(&account,candidate,members,clock.borrow().timestamp_ns().as_u64(),
+                                    &mut |id,px|virtual_pnl(&cache,id,px));
                                 config.settings.insert(account, candidate);
+                                for line in lines {let _=out.send(line);}
                                 let _ = out.send(message);
                             }
                             let _ = reply.send(());

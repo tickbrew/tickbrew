@@ -957,6 +957,7 @@ mod tests {
         let position_event = |id: &str, event: PositionEventKind| {
             let closed = event == PositionEventKind::Closed;
             EngineMessage::PositionEvent {
+                virtual_id: None,
                 event,
                 account: ACCOUNT.into(),
                 symbol: "SYN".into(),

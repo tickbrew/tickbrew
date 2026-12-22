@@ -11,6 +11,7 @@ pub mod node;
 pub mod server;
 pub mod settings;
 pub mod synth;
+pub mod virtual_position;
 
 use std::time::Duration;
 

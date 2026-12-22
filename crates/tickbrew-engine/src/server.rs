@@ -58,12 +58,43 @@ struct Retained {
     /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
+    virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
     settings: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
     fn keep(&mut self, msg: &EngineMessage) {
+        if let EngineMessage::VirtualPosition {
+            account,
+            virtual_id,
+            ts_opened,
+            ..
+        } = msg
+        {
+            let key = (account.clone(), virtual_id.clone(), *ts_opened);
+            match self.virtuals.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = msg.clone(),
+                None => self.virtuals.push((key, msg.clone())),
+            }
+            return;
+        }
+        if let EngineMessage::AccountSettings {
+            account, settings, ..
+        } = msg
+            && settings.position_mode == tickbrew_proto::settings::PositionMode::Raw
+        {
+            self.virtuals.retain(|((a, _, _), m)| {
+                a != account
+                    || matches!(
+                        m,
+                        EngineMessage::VirtualPosition {
+                            state: tickbrew_proto::VirtualState::Closed,
+                            ..
+                        }
+                    )
+            });
+        }
         if let EngineMessage::OrderSnapshot {
             client_order_id,
             status,
@@ -124,6 +155,7 @@ impl Retained {
             .chain(&self.balances)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
     }
@@ -2156,6 +2188,7 @@ mod replay_tests {
 
     fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
         EngineMessage::PositionEvent {
+            virtual_id: None,
             event: tickbrew_proto::PositionEventKind::Opened,
             account: account.into(),
             symbol: "EURUSD".into(),
@@ -2249,6 +2282,64 @@ mod replay_tests {
         assert!(matches!(lines[0], EngineMessage::Hello { .. }));
         assert_eq!(lines[1], closed, "the closed cycle comes first");
         assert_eq!(lines[2], reopened, "then the cycle that reopened it");
+    }
+    #[tokio::test]
+    async fn virtual_cycles_replay_in_order_for_all_accounts_and_raw_keeps_only_closed() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(tickbrew_proto::config::CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/unused".into(),
+            ctid_trader_account_id: 1,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        });
+        let shared = Shared::new(config, tx, Commands::default(), None, None, exit).unwrap();
+        let cycle = |account: &str, opened: u64, state: &str| {
+            tickbrew_proto::decode_engine(
+            &serde_json::json!({"v":1,"type":"virtual_position","account":account,"symbol":"EURUSD",
+                "virtual_id":"virtual-EURUSD","state":state,"side":"flat","quantity":"0",
+                "avg_px_open":null,"realized_pnl":"0","unrealized_pnl":null,"currency":"USD",
+                "position_ids":["P"],"unknown":false,"ts_opened":opened,
+                "ts_closed":if state=="closed" {Some(5)} else {None},"ts_event":7}).to_string()).unwrap()
+        };
+        shared.forward(&update("1"));
+        shared.forward(&EngineMessage::AccountBalance {
+            account: "CT-1".into(),
+            currency: "USD".into(),
+            balance: "10".into(),
+            ts_event: 1,
+        });
+        shared.forward(&position("CT-1", "P", tickbrew_proto::PositionSide::Long));
+        let closed = cycle("SIM-001", 1, "closed");
+        let open = cycle("SIM-001", 6, "open");
+        let other = cycle("CT-1", 6, "open");
+        for message in [&closed, &open, &other] {
+            shared.forward(message);
+        }
+        let mut latest = other.clone();
+        if let EngineMessage::VirtualPosition { realized_pnl, .. } = &mut latest {
+            *realized_pnl = "3".into();
+        }
+        shared.forward(&latest);
+        let lines = first_lines(&shared, 10).await;
+        assert!(matches!(lines[1], EngineMessage::AccountUpdate { .. }));
+        assert!(matches!(lines[2], EngineMessage::AccountBalance { .. }));
+        assert!(matches!(lines[3], EngineMessage::PositionEvent { .. }));
+        assert_eq!(lines[4], closed);
+        assert_eq!(lines[5], open);
+        assert_eq!(lines[6], latest);
+        assert!(
+            lines[7..]
+                .iter()
+                .all(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+        );
+        shared.forward(&default_settings("SIM-001"));
+        let lines = first_lines(&shared, 9).await;
+        assert_eq!(lines[4], closed);
+        assert_eq!(lines[5], latest);
+        assert!(!lines.contains(&open));
     }
 }
 

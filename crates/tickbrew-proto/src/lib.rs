@@ -414,10 +414,51 @@ pub fn clx_summary_lines(command_id: &str, results: Vec<ClxResult>) -> Vec<Engin
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualState {
+    Open,
+    Mixed,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualSide {
+    pub quantity: String,
+    pub avg_px_open: Option<String>,
+    pub unrealized_pnl: Option<String>,
+    pub position_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualSides {
+    pub long: VirtualSide,
+    pub short: VirtualSide,
+}
+
 /// Messages sent by the engine to the Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineMessage {
+    VirtualPosition {
+        account: String,
+        symbol: String,
+        virtual_id: String,
+        state: VirtualState,
+        side: PositionSide,
+        quantity: String,
+        avg_px_open: Option<String>,
+        realized_pnl: String,
+        unrealized_pnl: Option<String>,
+        currency: String,
+        position_ids: Vec<String>,
+        unknown: bool,
+        ts_opened: u64,
+        ts_closed: Option<u64>,
+        ts_event: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sides: Option<VirtualSides>,
+    },
     AccountSettings {
         account: String,
         command_id: Option<String>,
@@ -540,6 +581,8 @@ pub enum EngineMessage {
         account: String,
         symbol: String,
         position_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        virtual_id: Option<String>,
         side: PositionSide,
         quantity: String,
         avg_px_open: String,
@@ -1412,6 +1455,7 @@ mod tests {
                 message: "m".into(),
             },
             EngineMessage::PositionEvent {
+                virtual_id: None,
                 event: PositionEventKind::Closed,
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
@@ -2028,6 +2072,7 @@ mod tests {
         assert_eq!(
             msg,
             EngineMessage::PositionEvent {
+                virtual_id: None,
                 event: PositionEventKind::Changed,
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
@@ -2381,4 +2426,42 @@ fn validate_set_account_settings(msg: &GatewayMessage) -> Result<(), String> {
         return Err("settings must not be empty".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod virtual_wire_tests {
+    use super::*;
+    #[test]
+    fn virtual_cycles_round_trip() {
+        for state in ["open", "mixed", "closed"] {
+            let mut value = serde_json::json!({"v":1,"type":"virtual_position","account":"A",
+                "symbol":"SYN","virtual_id":"virtual-SYN","state":state,"side":"flat","quantity":"0",
+                "avg_px_open":null,"realized_pnl":"0","unrealized_pnl":null,"currency":"USD",
+                "position_ids":["P"],"unknown":false,"ts_opened":1,"ts_closed":null,"ts_event":2});
+            if state == "mixed" {
+                value["sides"] = serde_json::json!({"long":{"quantity":"1","avg_px_open":"100",
+                    "unrealized_pnl":null,"position_ids":["P"]},"short":{"quantity":"1",
+                    "avg_px_open":"101","unrealized_pnl":null,"position_ids":["Q"]}});
+            }
+            if state == "open" {
+                value["side"] = "long".into();
+                value["quantity"] = "1".into();
+                value["avg_px_open"] = "100".into();
+                value["unrealized_pnl"] = "2".into();
+            }
+            if state == "mixed" {
+                value["position_ids"] = serde_json::json!(["P", "Q"]);
+            }
+            if state == "closed" {
+                value["avg_px_open"] = "100".into();
+                value["ts_closed"] = 2.into();
+            }
+            let message = decode_engine(&value.to_string()).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&encode_engine(&message).unwrap())
+                    .unwrap(),
+                value
+            );
+        }
+    }
 }
