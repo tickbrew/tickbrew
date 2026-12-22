@@ -211,6 +211,16 @@ the primary:
     reason `cut:`); its leg has kind `cut`.
   - `reversal = on` and `E > 0`: every close is spawned and the primary, left with `E`, is held as the entry leg
     (`after_closes`); it is submitted, tied to no position, when step 3 allows, or denied with reason `stopped:`.
+- One planning path. The algorithm's `on_order` runs inside a message-bus callback: it only queues the released
+  order's id (in trigger order) and wakes the driver, which plans it with the same planner and intent table as a market
+  intent and reaches the algorithm for `spawn_market`, `submit_order` and `deny_order`. No plan is made in the callback.
+- NautilusTrader 0.69 facts this rests on: an order with an `exec_algorithm_id` needs an `exec_spawn_id` (a held order
+  names itself); a spawned close gets its id from the algorithm, so it is registered (`closes_position`, command id,
+  tags) under that id before it is submitted; `execute` silently ignores an order while the algorithm is not
+  `Running`, so no quote reaches the emulator before the algorithm runs, and a held order found `Released` with no plan
+  at start is denied (`stopped: restart`); a spawned close that ends unfilled gives its quantity back to a primary
+  still local, so the driver submits a primary only when its cached quantity equals the plan's, else denies it
+  (`stopped:`).
 - A pending order of a `raw` account never carries `TICKBREW-NETTING` (the guard above keeps a `raw` account from
   holding one).
 - Restart: the node rebuilds its order records (`rebuild_orders`) before it subscribes to quotes, so a restored held
@@ -321,6 +331,7 @@ Gateway → engine:
 | T7d | proto, engine | planner, intent table and its refusals, market intents, `netting_plan`, `netting_status`, close and keep of a virtual position, CLX adoption and stop, `mixed_position` | items 1 and 4 |
 | | | T7d lands as two commits: T7d1 (planner, market intents, plan and status lines, reversal, unknown, 201st entry, CLX, `raw` guard) and T7d2 (close of a virtual position, `keep_side`, refusal of a member's close) | |
 | T7e | engine | held orders, the algorithm, queue, release planning, `stop_limit` refusal, restart order and `rebuild_orders` | items 1 and 4 |
+| | | T7e lands as two commits: T7e1 (the proofs above, held orders, algorithm, queue, release planning, `stop_limit` refusal) and T7e2 (restart: `rebuild_orders`, intents and commands restored, quotes after them, the `raw` guard over a restored order) | |
 | T7f | gateway, tickbrew | § Gateway, § CLI, docs | item 2 (new `exec` operation) |
 | T7g | orchestrator | simulator run and demo 49906084 run (below) | item 1 |
 
