@@ -186,6 +186,9 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
 - The deadline (`clx_deadline`) runs per leg from its own submission. A `netting_status` and the
   `virtual_position` line that sets `unknown` to `true` have no causing event: they use the node clock. An outcome
   that arrives after the deadline clears `unknown` and never resumes a stopped plan.
+- No position gets a second close while one is in flight (a CLX's, a phase 1 `close_position`'s, an `unknown` leg's). An
+  order intent whose plan needs such a position is refused with `invalid_state`; a virtual close or a `keep_side`
+  leaves that member out and is refused only when no member is left.
 - A partial close leg adopted by a CLX leaves its position open when it fills; the CLX then closes the rest under a
   child id of its own (`clx_follow_up`). Several adopted legs of one intent share the intent's `command_id` as
   `child_command_id`: a receiver tells them apart by `target_id`.
