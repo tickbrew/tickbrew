@@ -227,7 +227,8 @@ the primary:
   order that triggers on the first quote is reported normally (this also fixes the pre-existing window noted by the
   review). `rebuild_orders` keeps every restored order of one command (several legs share a `command_id`). Intents
   in progress are not resumed after a restart: a held reversal primary that was waiting is denied (`stopped:
-  restart`) when the node starts; its restored close legs follow their own events.
+  restart`) when the node starts; its restored close legs follow their own events. While a restored leg
+  is open its instrument has an unresolved unknown (§ Intents): the restarted engine does not know the plan.
 
 ## cTrader adapter
 

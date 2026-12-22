@@ -774,6 +774,6 @@ strategy applies when the maintainer asks to publish.
   planning path (the algorithm queues, the driver plans). T7e split in T7e1 and T7e2.
 - **L47 (2026-12-22, orchestrator).** T7d1 review batch `d05687a` (Codex `gpt-6.1-sol`; RED observed for findings 1 to 5;
   each rewritten test failed with its guarded line removed): diff inside its declared surfaces and read; workspace
-  860 passed or more, 0 failed (exact count in `t7d1fix` output), clippy and fmt clean. One leftover, sent with T7d2:
+  860 passed, 0 failed, 1 ignored, clippy and fmt clean. One leftover, sent with T7d2:
   the driver takes the registry lock on every turn even without intents. T7d2 runs on Codex; Neon rechecks only the
   three blockers of T7c2 and T7d1.
