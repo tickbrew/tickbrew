@@ -1017,3 +1017,17 @@ strategy applies when the maintainer asks to publish.
   wrong. Contract of T11 extended ("The same comparison without a lost link", `ccf5743`; not yet reviewed by Neon), prompts T11a1 and
   T11a2 updated. Checks before the commit, read in their own step: suite 1034 passed, 0 failed, 7 ignored; 7 of 7 Valkey; clippy and fmt
   clean; the reconnect test of L80 100 of 100. T10d1 running on Codex, with the three T10b2 findings first.
+- **L82 (2026-12-23, maintainer, verbatim).** "Cuando acabe la cuota de Códex, considera poner a prueba el modelo de arnés que propusimos con
+  los modelos proveidos por Gemini, solo que seŕia Claude el revisor cuando Gemini escriba." With it, a proposal the maintainer asked Gemini
+  for: turn A, Sonnet 5.6 writes and Neon high reviews (Carbon high on critical milestones); turn B, Neon medium or high writes and Opus or
+  Sonnet 5.6 medium reviews; turn C, Hydrogen writes mechanical work and Sonnet low reviews; flip by quota, after two failed attempts, and never
+  the same provider on both sides of a critical boundary. Choice on when to start: "Ya, con T10d2 (Recomendado)".
+  Taken: the pairs of A and B, the flip after two failed attempts with the same cause (not for a wrong prompt or environment), the cross review at critical
+  boundaries (here the panic close, authority, custody, reconnect; `tickbrew-client-core` does not exist yet). Changed: Neon
+  **high** in the pilot, so that a failure says something about the model and not the effort; the reviewer is Sonnet 5.6 in a fresh context, because the orchestrator (Opus)
+  reads every diff anyway and Claude's quota is the scarce one; Hydrogen gets no tests (both stops of T12 were in tests); Carbon only breaks a tie, since
+  its only measurement here is lookups (8 of 8 like Hydrogen, 203 s against 33 s). No figure exists yet of Gemini writing logic here.
+  Pilot: T10d2 on `TICKBREW_WRITER_MODEL=gemini-4-neon-high tools/agy/write.sh`, same prompt and checks as any writer. Measured: runs until
+  the checks pass, defects found by the checks and by the review, surface respected, share of the weekly quota. It passes with at most one
+  correction batch and no blocker left; then Gemini may take bounded units, and T11 stays on Codex. If it fails twice for the same cause, the unit goes to Codex.
+  Handoff on a flip: the original prompt, the present diff, the failing command with its output, and the hypotheses already discarded; nothing else.
