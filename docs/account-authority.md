@@ -34,8 +34,8 @@ it, and TickBrew's own positions come back as external. With `own`, a CLX would 
 has three values, shown as `owner` on every position:
 
 - `tickbrew`: the cache says so, or the venue's label does (below).
-- `external`: TickBrew saw it open without having sent its order, its complete registry does not contain it, or the
-  venue reports labels and this one is not TickBrew's (absent included).
+- `external`: TickBrew saw it open without having sent its order, or the venue reports labels and this one is not
+  TickBrew's (absent included). Missing from the cache database is not proof: its writes are asynchronous.
 - `unknown`: it existed when the engine started and nothing proves either answer.
 
 To make `unknown` rare, the cTrader adapter sends a fixed `label` (`tickbrew`) with every new order and reads it back
@@ -89,6 +89,7 @@ No existing account changes silently. When the engine reads a settings file with
 | Unit | Crates | Risk |
 | --- | --- | --- |
 | T10a | ctrader-adapter: label sent and read; demo measurement | items 1, 2 |
-| T10b | proto, engine: `authority`, `owner`, CLX, single close, membership, settings migration | items 1, 2, 3 |
+| T10b1 | proto, engine: `authority`, settings migration, `owner`, single close, membership | items 1, 2, 3 |
+| T10b2 | proto, engine: the panic close under `own` | items 1, 2, 3 |
 | T10c | gateway, CLI: records, CLX report, exit codes, docs, VISION | item 2 |
 | T10d | external working orders: list and cancel | item 2 |
