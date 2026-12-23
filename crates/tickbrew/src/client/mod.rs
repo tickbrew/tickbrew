@@ -70,6 +70,7 @@ pub fn help(command: &str) -> String {
         "clx" => format!(
             "usage: tickbrew clx [options] <account path> | --all\n\n\
              Cancel every working order, then close every position of the account, or every account you may trade.\n\
+             With authority = own, close and cancel only what TickBrew opened.\n\
              Exactly one account path or --all is required. --yes skips both the settings read and confirmation.\n\
              For one account without --yes, read <account path>/settings first (at most 2 seconds):\n\
              warnings_confirm off skips confirmation; warnings_popup has no effect in the CLI. If the read fails, ask as usual. --all asks unless --yes.\n\
@@ -78,9 +79,9 @@ pub fn help(command: &str) -> String {
              POST panic_close once with a new UUID v4; nothing is ever resent.\n\
              Output: JSON lines, flushed per line: each Gateway result unchanged, then clx_done with command_id,\n\
              accounts, complete, counts by outcome and reason when present. Exit 0 requires every result canceled,\n\
-             closed or filled, and complete: true.\n\n\
+             closed, filled or left_external, and complete: true.\n\n\
              {options}\n  5 unknown outcome (any unknown result, complete: false, or reply lost after sending); wins over 6\n  \
-             6 rejected or not_closed result, with no unknown outcome\n  \
+             6 rejected, not_closed or left_unknown_owner result, with no unknown outcome\n  \
              7 not confirmed; nothing was sent (pass --yes)\n\n\
              On exit 5 the line {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} precedes the results and summary.\n\
              A lost reply prints only that unknown line. Nothing is ever resent automatically.",
@@ -467,6 +468,17 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
     ))
 }
 
+fn clx_confirmation(scope: &str, authority: Option<&str>) -> String {
+    let actions = format!("Cancel every working order, then close every position of {scope}.");
+    if authority == Some("full") {
+        format!("{actions} Type yes to confirm: ")
+    } else {
+        format!(
+            "{actions} With authority = own, close and cancel only what TickBrew opened. Type yes to confirm: "
+        )
+    }
+}
+
 pub fn main(command: &str, args: Vec<OsString>) -> i32 {
     let parsed = match parse(command, args) {
         Ok(p) => p,
@@ -500,10 +512,13 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         }
     };
     runtime.block_on(async {
-        if command == "clx"
-            && !parsed.yes
-            && (parsed.all || !commands::warnings_confirm_off(&config, &path, timeout.min(Duration::from_secs(2))).await)
-        {
+        let (skip_confirmation, authority) = if command == "clx" && !parsed.yes && !parsed.all {
+            commands::clx_confirmation_settings(&config, &path, timeout.min(Duration::from_secs(2)))
+                .await
+        } else {
+            (false, None)
+        };
+        if command == "clx" && !parsed.yes && !skip_confirmation {
             let scope = if parsed.all {
                 "every account you may trade"
             } else {
@@ -511,9 +526,7 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
             };
             let mut answer = String::new();
             let confirmed = if std::io::stdin().is_terminal() {
-                eprint!(
-                    "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
-                );
+                eprint!("{}", clx_confirmation(scope, authority.as_deref()));
                 let _ = std::io::stderr().flush();
                 std::io::stdin().read_line(&mut answer).is_ok()
                     && answer.trim().eq_ignore_ascii_case("yes")
@@ -651,5 +664,31 @@ mod tests {
         for bad in ["", "/", "//", "adapter/a b", "adapter/x#y", "search:?q=a b"] {
             assert!(normalize_path(bad).is_err(), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    #[test]
+    fn full_confirmation_is_unchanged_and_own_names_its_scope() {
+        assert_eq!(
+            super::clx_confirmation("ACC-1", Some("full")),
+            "Cancel every working order, then close every position of ACC-1. Type yes to confirm: "
+        );
+        for authority in [Some("own"), Some("future"), None] {
+            assert!(
+                super::clx_confirmation("ACC-1", authority).contains("only what TickBrew opened")
+            );
+        }
+    }
+
+    #[test]
+    fn clx_help_explains_own_authority_and_left_exit_codes() {
+        let text = super::help("clx");
+        assert!(text.contains("authority = own"));
+        assert!(text.contains("only what TickBrew opened"));
+        assert!(text.contains("filled or left_external"));
+        assert!(text.contains("left_unknown_owner"));
+        assert!(text.contains("wins over 6"));
     }
 }

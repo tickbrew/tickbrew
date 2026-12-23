@@ -624,15 +624,25 @@ fn clx_exit_code(reply: &Value) -> i32 {
         || results.iter().any(|r| {
             !matches!(
                 r["outcome"].as_str(),
-                Some("canceled" | "closed" | "filled" | "rejected" | "not_closed")
+                Some(
+                    "canceled"
+                        | "closed"
+                        | "filled"
+                        | "left_external"
+                        | "left_unknown_owner"
+                        | "rejected"
+                        | "not_closed"
+                )
             )
         })
     {
         UNKNOWN
-    } else if results
-        .iter()
-        .any(|r| matches!(r["outcome"].as_str(), Some("rejected" | "not_closed")))
-    {
+    } else if results.iter().any(|r| {
+        matches!(
+            r["outcome"].as_str(),
+            Some("rejected" | "not_closed" | "left_unknown_owner")
+        )
+    }) {
         DENIED
     } else {
         OK
@@ -640,7 +650,11 @@ fn clx_exit_code(reply: &Value) -> i32 {
 }
 
 /// Only an explicit warnings_confirm=off snapshot skips confirmation; every read failure keeps it enabled.
-pub async fn warnings_confirm_off(config: &Config, path: &str, timeout: Duration) -> bool {
+pub async fn clx_confirmation_settings(
+    config: &Config,
+    path: &str,
+    timeout: Duration,
+) -> (bool, Option<String>) {
     let connected = Cell::new(false);
     let settings_uri = uri(&format!("{path}/settings"));
     let request = http::send(
@@ -653,8 +667,16 @@ pub async fn warnings_confirm_off(config: &Config, path: &str, timeout: Duration
     );
     match tokio::time::timeout(timeout, request).await {
         Ok(Ok(reply)) if reply.status == 200 => serde_json::from_slice::<Value>(&reply.body)
-            .is_ok_and(|v| v["settings"]["warnings_confirm"]["value"] == "off"),
-        _ => false,
+            .map(|v| {
+                (
+                    v["settings"]["warnings_confirm"]["value"] == "off",
+                    v["settings"]["authority"]["value"]
+                        .as_str()
+                        .map(str::to_owned),
+                )
+            })
+            .unwrap_or_default(),
+        _ => (false, None),
     }
 }
 
@@ -710,6 +732,22 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
         return unknown_line(path, Some(&id));
     };
     let code = clx_exit_code(&reply);
+    for outcome in ["left_unknown_owner", "left_external"] {
+        let results = reply["results"].as_array().unwrap();
+        let count = |target: &str| {
+            results
+                .iter()
+                .filter(|r| r["outcome"] == outcome && r["target"] == target)
+                .count()
+        };
+        let positions = count("position");
+        let orders = count("order");
+        if positions + orders > 0 {
+            eprintln!(
+                "tickbrew clx: {outcome}: {positions} positions and {orders} orders stay open"
+            );
+        }
+    }
     if code == UNKNOWN {
         eprintln!("tickbrew clx: the outcome is unknown; nothing was resent");
         // Keep clx_done as the final line when a Gateway summary is available.
@@ -745,6 +783,10 @@ mod clx_tests {
         for (complete, outcomes, expected) in [
             (true, vec!["canceled", "closed", "filled"], OK),
             (true, vec![], OK),
+            (true, vec!["left_external", "closed"], OK),
+            (true, vec!["left_unknown_owner", "left_external"], DENIED),
+            (true, vec!["left_unknown_owner", "unknown"], UNKNOWN),
+            (true, vec!["future_outcome"], UNKNOWN),
             (true, vec!["rejected"], DENIED),
             (true, vec!["not_closed"], DENIED),
             (true, vec!["rejected", "unknown"], UNKNOWN),

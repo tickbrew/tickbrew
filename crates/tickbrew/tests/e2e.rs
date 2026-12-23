@@ -2676,6 +2676,8 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     );
     assert!(position["ts_opened"].is_u64() && position["ts_closed"].is_u64());
     assert!(position["ts_event"].as_u64() >= position["ts_opened"].as_u64());
+    assert_eq!(position["owner"], "tickbrew");
+    assert_eq!(position["venue_avg_px_open"], Value::Null);
     let mut keys: Vec<_> = position.as_object().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(
@@ -2684,6 +2686,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
             "avg_px_close",
             "avg_px_open",
             "currency",
+            "owner",
             "path",
             "position_id",
             "quantity",
@@ -2693,7 +2696,8 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
             "symbol",
             "ts_closed",
             "ts_event",
-            "ts_opened"
+            "ts_opened",
+            "venue_avg_px_open"
         ]
     );
 
@@ -5640,4 +5644,136 @@ fn serve_cache_database_restores_resting_and_local_orders_over_http() {
             .iter()
             .any(|o| o["command_id"] == ID_B && o["state"] == "emulated")
     );
+}
+
+#[test]
+fn clx_own_and_full_simulator_close_every_tickbrew_position() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for authority in ["own", "full"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gateway.json");
+        std::fs::write(&config, CONFIG_FILE).unwrap();
+        let server = Server::start_in(dir, &["--config".into(), config.to_str().unwrap().into()]);
+        let path = "/v1/ns/adapter/sim/TickBrew/sim/ACC-1";
+        assert_eq!(
+            server
+                .post(
+                    &format!("{path}/settings"),
+                    "tok-carol",
+                    &json!({"op":"set", "command_id":ID_A, "settings":{"authority":authority}})
+                )
+                .0,
+            200
+        );
+        market(&server, "tok-carol", "ACC-1", "AAA", "buy", "5", ID_B);
+        let rows = wait_positions(&server, &format!("{path}/positions"), "tok-carol", |p| {
+            !p.is_empty()
+        });
+        assert_eq!(rows[0]["owner"], "tickbrew");
+        let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args(["clx", "adapter:/sim/TickBrew/sim/ACC-1", "--yes"])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", "tok-carol")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["outcome"], "closed");
+        assert_eq!(lines[1]["type"], "clx_done");
+        assert_eq!(lines[1]["counts"], json!({"closed":1}));
+        let rows = wait_positions(&server, &format!("{path}/positions"), "tok-carol", |p| {
+            p[0]["state"] == "closed"
+        });
+        assert_eq!(rows[0]["owner"], "tickbrew");
+        assert_eq!(rows[0]["venue_avg_px_open"], Value::Null);
+    }
+}
+
+#[test]
+fn clx_cli_reports_left_counts_and_preserves_full_and_future_results() {
+    for (outcomes, exit, expected_stderr) in [
+        (
+            vec![
+                "left_unknown_owner",
+                "left_external",
+                "left_unknown_owner",
+                "left_external",
+            ],
+            6,
+            "tickbrew clx: left_unknown_owner: 1 positions and 1 orders stay open\ntickbrew clx: left_external: 1 positions and 1 orders stay open\n",
+        ),
+        (
+            vec!["left_external"],
+            0,
+            "tickbrew clx: left_external: 1 positions and 0 orders stay open\n",
+        ),
+        (vec!["closed", "canceled", "filled"], 0, ""),
+        (
+            vec!["left_unknown_owner", "unknown"],
+            5,
+            "tickbrew clx: left_unknown_owner: 1 positions and 0 orders stay open\ntickbrew clx: the outcome is unknown; nothing was resent\n",
+        ),
+        (
+            vec!["future_outcome"],
+            5,
+            "tickbrew clx: the outcome is unknown; nothing was resent\n",
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let results: Vec<Value> = outcomes.iter().enumerate().map(|(i, o)| json!({"account":CLX_PATH,"target":if i < 2 {"position"} else {"order"},"target_id":i.to_string(),"symbol":"SYN","child_command_id":"","outcome":o})).collect();
+        std::thread::scope(|scope| {
+            let expected = &results;
+            let reply = scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["op"], "panic_close");
+                let body = json!({"command_id":request["command_id"],"accounts":[CLX_PATH],"complete":true,"results":expected}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            });
+            let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+                .env("TICKBREW_TOKEN", "test")
+                .args([
+                    "clx",
+                    CLX_PATH,
+                    "--yes",
+                    "--server",
+                    &format!("http://{addr}"),
+                ])
+                .output()
+                .unwrap();
+            reply.join().unwrap();
+            assert_eq!(out.status.code(), Some(exit), "{out:?}");
+            assert_eq!(String::from_utf8(out.stderr).unwrap(), expected_stderr);
+            let lines: Vec<Value> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let offset = usize::from(exit == 5);
+            assert_eq!(&lines[offset..offset + results.len()], results);
+            assert_eq!(lines.len(), offset + results.len() + 1);
+            assert_eq!(lines.last().unwrap()["type"], "clx_done");
+        });
+    }
 }

@@ -1621,7 +1621,7 @@ mod netting_tests {
 
     fn phase_one(pid: &str, quantity: &str, ts: u64) -> Value {
         json!({"position_id":pid,"path":ACCOUNT,"symbol":"SYN","state":"open","side":"long",
-            "quantity":quantity,"avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00",
+            "quantity":quantity,"avg_px_open":"99.75","venue_avg_px_open":null,"owner":"tickbrew","avg_px_close":null,"realized_pnl":"0.00",
             "currency":"USD","ts_opened":ts,"ts_closed":null,"ts_event":ts})
     }
 
@@ -1656,7 +1656,7 @@ mod netting_tests {
             list["positions"][0],
             json!({"virtual":true,"position_id":VID,"path":ACCOUNT,"symbol":"SYN","state":"open",
                 "side":"long","quantity":"3","avg_px_open":"99.75","realized_pnl":"0.00",
-                "unrealized_pnl":"0.45","currency":"USD","position_ids":["P1","P3"],
+                "unrealized_pnl":"0.45","currency":"USD","position_ids":["P1","P3"],"owners":{"P1":"tickbrew","P3":"tickbrew"},
                 "unknown":false,"ts_opened":10,"ts_closed":null,"ts_event":10})
         );
         let snapshot = watch.rx.try_recv().unwrap();
