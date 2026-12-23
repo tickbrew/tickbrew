@@ -113,6 +113,18 @@ contain it, and that catch-up ends `incomplete`. A deal left out still counts as
 account is `incomplete` from that moment, not only after the comparison that follows, which still runs.
 Only executed deals count anywhere here, and a position counts as present only when the venue reports it open.
 
+### Positions whose opening is older than the startup's window
+
+A deal in the window may close a position that was opened before it. Handed over alone it opens a position that does not exist, on the
+opposite side; NautilusTrader corrects a position the venue reports, but not one that is gone (found by T11a2's restart test, L91). So the startup hands
+over deals only where they explain the position, and otherwise the snapshot alone decides:
+
+- Hedging account: the executed deals of a position, oldest first, never take its volume below zero. If they do, all its deals are left out.
+- Natively netted account: when the snapshot has no open position of an instrument, the net volume of its deals is zero. If it is not, all its deals are left out.
+
+This is no difference with the venue, so the account stays `current`. The exception is a deal of an order that is still open: its order would show less than the
+venue executed, so the account ends `incomplete`. A deal left out here is settled: it is logged once, counts as read, and no later catch-up nor live event hands it over.
+
 ## While an account is not `current`
 
 | Action | Link up, `catching_up` | `incomplete` |
