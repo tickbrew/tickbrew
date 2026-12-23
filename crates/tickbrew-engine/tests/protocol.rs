@@ -6019,7 +6019,7 @@ fn settings_netting_acceptance_refusal_order_and_restart() {
         if expected.is_some() {
             std::fs::write(
                 &settings,
-                r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+                r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","authority":"full"}}}"#,
             )
             .unwrap();
         }
@@ -7336,4 +7336,204 @@ fn clx_refuses_netting_market_until_end() {
 #[test]
 fn clx_refuses_netting_pending_until_end() {
     clx_submit_lifecycle(true, true);
+}
+
+/// Starts an engine on a settings file with one `SIM-001` entry. `Ok`: the settings it announced and its
+/// standard error; `Err`: its exit status and standard error.
+fn start_on_settings(
+    values: &serde_json::Value,
+    oms: tickbrew_proto::config::Oms,
+) -> Result<(serde_json::Value, String), (Option<i32>, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let settings = dir.path().join("settings.json");
+    let socket = dir.path().join("engine.sock");
+    let log = dir.path().join("engine.err");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = oms;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(
+        &settings,
+        serde_json::json!({"v":1,"accounts":{"SIM-001":values}}).to_string(),
+    )
+    .unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--config")
+        .arg(&cfg)
+        .arg("--settings-file")
+        .arg(&settings)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut engine = Engine { child, dir, socket };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !engine.socket.exists() {
+        if let Some(status) = engine.child.try_wait().unwrap() {
+            let error = std::fs::read_to_string(&log).unwrap();
+            assert!(!engine.socket.exists(), "{error}");
+            return Err((status.code(), error));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the engine neither served nor exited"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut client = engine.client();
+    client.send(&GatewayMessage::Ping { nonce: 931 });
+    let announced = client
+        .read_until(Duration::from_secs(10), |m| {
+            m.contains(&EngineMessage::Pong { nonce: 931 })
+        })
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::AccountSettings { settings, .. } => {
+                Some(serde_json::to_value(settings).unwrap())
+            }
+            _ => None,
+        })
+        .expect("announced settings");
+    Ok((announced, std::fs::read_to_string(&log).unwrap()))
+}
+
+#[test]
+fn settings_files_written_before_authority_migrate_or_stop_the_engine() {
+    use tickbrew_proto::config::Oms::Hedging;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for values in [
+        serde_json::json!({"position_mode":"netting"}),
+        serde_json::json!({"position_mode":"netting","external_positions":"apart"}),
+    ] {
+        let (status, error) = start_on_settings(&values, Hedging).unwrap_err();
+        assert_eq!(status, Some(2), "{error}");
+        for part in [
+            "settings.json",
+            "SIM-001",
+            r#""authority": "full""#,
+            r#""authority": "own""#,
+        ] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+    for (values, lines) in [
+        (
+            serde_json::json!({"position_mode":"netting","external_positions":"join"}),
+            1,
+        ),
+        (serde_json::json!({"external_positions":"apart"}), 1),
+        (serde_json::json!({"external_positions":"join"}), 1),
+        (serde_json::json!({"warnings_popup":"off"}), 0),
+    ] {
+        let (announced, error) = start_on_settings(&values, Hedging).unwrap();
+        assert_eq!(announced["authority"], "full", "{values}");
+        assert!(announced.get("external_positions").is_none());
+        assert_eq!(
+            error
+                .lines()
+                .filter(|l| l.contains("SIM-001") && l.contains("full authority"))
+                .count(),
+            lines,
+            "{values}: {error}"
+        );
+    }
+    let (announced, error) = start_on_settings(
+        &serde_json::json!({"position_mode":"netting","authority":"own","external_positions":"join"}),
+        Hedging,
+    )
+    .unwrap();
+    assert_eq!(announced["authority"], "own");
+    assert!(!error.contains("full authority"), "{error}");
+    for values in [
+        serde_json::json!({"external_positions":"bad"}),
+        serde_json::json!({"authority":"own","external_positions":"bad"}),
+    ] {
+        let (status, error) = start_on_settings(&values, Hedging).unwrap_err();
+        assert_eq!(status, Some(2), "{error}");
+        assert!(error.contains("external_positions"), "{error}");
+    }
+    let (status, error) = start_on_settings(
+        &serde_json::json!({"authority":"own"}),
+        tickbrew_proto::config::Oms::Netting,
+    )
+    .unwrap_err();
+    assert_eq!(status, Some(2), "{error}");
+    assert!(
+        error.contains("SIM-001") && error.contains("merges every order into one position"),
+        "{error}"
+    );
+}
+
+#[test]
+fn authority_is_set_per_account_saved_and_refused_where_the_venue_nets() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for own_refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let settings = dir.path().join("settings.json");
+        let mut config = tickbrew_proto::config::EngineConfig::dev();
+        config.accounts[0].oms = if own_refused {
+            tickbrew_proto::config::Oms::Netting
+        } else {
+            tickbrew_proto::config::Oms::Hedging
+        };
+        std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+        let engine = Engine::spawn_in(
+            dir,
+            &[
+                "--config",
+                cfg.to_str().unwrap(),
+                "--settings-file",
+                settings.to_str().unwrap(),
+            ],
+        );
+        let mut client = engine.client();
+        let mut set = |patch: serde_json::Value| {
+            client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":patch}).to_string());
+            client.send(&GatewayMessage::Ping { nonce: 932 });
+            client
+                .read_until(Duration::from_secs(10), |m| {
+                    m.contains(&EngineMessage::Pong { nonce: 932 })
+                })
+                .into_iter()
+                .find(|m| {
+                    matches!(
+                        m,
+                        EngineMessage::Error { .. }
+                            | EngineMessage::AccountSettings {
+                                command_id: Some(_),
+                                ..
+                            }
+                    )
+                })
+                .expect("an answer")
+        };
+        let answer = set(serde_json::json!({"external_positions":"join"}));
+        assert!(
+            matches!(&answer, EngineMessage::Error {code: ErrorCode::InvalidValue, message, ..} if message == "external_positions: unknown setting"),
+            "{answer:?}"
+        );
+        let answer = set(serde_json::json!({"authority":"own"}));
+        if own_refused {
+            assert!(
+                matches!(&answer, EngineMessage::Error {code: ErrorCode::UnsupportedSetting, message, ..} if message == "authority: the venue merges every order into one position"),
+                "{answer:?}"
+            );
+            assert!(!settings.exists());
+            continue;
+        }
+        assert!(
+            matches!(&answer, EngineMessage::AccountSettings { .. }),
+            "{answer:?}"
+        );
+        // `netting` with `full` writes the authority out, so the file is not mistaken for an old one.
+        set(serde_json::json!({"position_mode":"netting","authority":"full"}));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&settings).unwrap())
+                .unwrap(),
+            serde_json::json!({"v":1,"accounts":{"SIM-001":{"authority":"full","position_mode":"netting"}}})
+        );
+    }
 }

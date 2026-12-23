@@ -2582,6 +2582,7 @@ mod replay_tests {
 
     fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
         EngineMessage::PositionEvent {
+            owner: tickbrew_proto::Owner::Tickbrew,
             virtual_id: None,
             event: tickbrew_proto::PositionEventKind::Opened,
             account: account.into(),
@@ -3407,7 +3408,7 @@ mod settings_order_tests {
         for (opened, closed) in [(1, Some(2)), (3, None)] {
             let position: EngineMessage = serde_json::from_value(serde_json::json!({
                 "v":1,"type":"position_event","event":if closed.is_some(){"closed"}else{"opened"},
-                "account":"CT-1","symbol":"SYN","position_id":"P","virtual_id":"virtual-SYN",
+                "account":"CT-1","symbol":"SYN","position_id":"P","virtual_id":"virtual-SYN","owner":"tickbrew",
                 "side":if closed.is_some(){"flat"}else{"long"},"quantity":if closed.is_some(){"0"}else{"1"},
                 "avg_px_open":"100","avg_px_close":null,"realized_pnl":"0","currency":"USD",
                 "ts_opened":opened,"ts_closed":closed,"ts_event":opened,"ts_init":opened

@@ -423,7 +423,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
     let script = dir.path().join("quotes.txt");
     std::fs::write(
         &settings,
-        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","authority":"full"}}}"#,
     )
     .unwrap();
     std::fs::write(&script, "100.00\n".repeat(10000)).unwrap();
@@ -506,7 +506,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
     assert!(stderr_of(&mut raw.0).contains("TICKBREW-NETTING"));
     std::fs::write(
         &settings,
-        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","authority":"full"}}}"#,
     )
     .unwrap();
     std::fs::write(

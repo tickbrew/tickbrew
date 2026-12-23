@@ -406,7 +406,7 @@ command's `command_id`: it is the answer to the command.
 ```json
 {"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
  "settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off",
- "warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}
+ "warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","authority":"full"}}
 ```
 
 - `settings` always holds every key with its current value, defaults included, so a key added later reaches an older
@@ -442,12 +442,16 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
 
 ```json
 {"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN",
- "position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,
+ "position_id":"SYN.SIM1-TICKBREW-001","owner":"tickbrew","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,
  "realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,
  "ts_event":1765000000250000000,"ts_init":1765000000250000000}
 ```
 
 - `side` is `long`, `short` or `flat` (closed).
+- `owner` says who opened the position (`docs/account-authority.md`): `tickbrew` (its strategy is TickBrew's, or the
+  venue's order label is `tickbrew`), `external` (the venue reports it with another label or none, or the engine saw
+  it open and did not send its order), or `unknown` (it was open when the engine finished its startup reconciliation
+  and nothing proves either answer). It never changes while the position is open, and replays carry it.
 - On a `netting` account one `position_id` covers every cycle of the instrument: a close then a reopen gives
   `closed` then `opened` with the same id, and a flip (long 4, sell 6) gives `closed` (flat) then `opened` (short 2)
   with no `changed` between them. On a `hedging` account every opening fill gets its own `position_id`, and an
@@ -473,7 +477,7 @@ Fields: `account`, `symbol`, `virtual_id` (`virtual-<symbol>`, opaque to clients
 unrealized PnL and closing times are explicit `null`. `unknown` is currently always `false`.
 
 Membership is fixed at opening, activation of netting, or startup. TickBrew positions join;
-external positions join only with `external_positions = join` at that moment. A cycle ends when
+positions of another `owner` join only with `authority = full` at that moment. A cycle ends when
 its last open member closes. Its opening time never changes, its ids include closed members,
 and realized PnL sums their last position events. The closed cycle keeps its last open average.
 
@@ -692,10 +696,11 @@ At least one of `quantity`, `price`, `trigger_price` is present, each valid for 
 {"v":1,"type":"close_position","command_id":"3c7a...","account":"CT-1","position_id":"55709243"}
 ```
 
-Closes the whole open quantity of one position that TickBrew opened. `position_id` is the record's `position_id`
+Closes the whole open quantity of one position. With the account's `authority = full` the position may have any
+`owner`; with `own` only `tickbrew`. The setting is read when the engine handles the command. `position_id` is the record's `position_id`
 from `position_event`. The engine answers `error` `unknown_position` when the account has no such position,
-`invalid_state` when it is closed or a close of it is already in flight, and `not_owned` when the position was not
-opened by TickBrew's own orders (its strategy is not TickBrew's; positions found by reconciliation are external).
+`invalid_state` when it is closed or a close of it is already in flight, and `not_owned` when `authority` is `own` and
+the position's `owner` is not `tickbrew`.
 Otherwise it answers `command_received`, builds a market order (opposite side, the position's open quantity,
 reduce-only, GTC) and submits it through the risk engine tied to that position (`SubmitOrder.position_id`). Its
 `order_event` lines carry this `command_id`, as for `submit_order`. On a cTrader account the order is sent as
@@ -705,7 +710,7 @@ On a `netting` account, `position_id` may be a `virtual_id`. The engine plans on
 its whole open quantity per open member, including mixed and balanced positions. No open member is
 `invalid_state`; on a `raw` account a virtual id remains `unknown_position`. Closing a member's real id is
 `invalid_state`: `position <id> belongs to <virtual_id>; close or reduce the virtual position`.
-External positions kept `apart` use the ordinary close rules above.
+Positions kept apart (`authority = own`) use the ordinary close rules above.
 
 ### `keep_side`
 
@@ -780,7 +785,10 @@ an unknown account is `unknown_account`; an unknown key or a value outside the k
 a message naming the first such key in sorted key order; a valid value no account supports (`virtual_stops = venue`)
 is `unsupported_setting`. The node then checks its configured OMS (simulator) or resolved OMS (cTrader):
 `position_mode = netting` on native netting is `unsupported_setting`, with
-`position_mode: the account is netting natively`. Finally, switching from `netting` to `raw` while the account has
+`position_mode: the account is netting natively`, and so is `authority = own`, with
+`authority: the venue merges every order into one position`. A change of `authority` is `invalid_state` while a panic
+close is in progress on the account, and, when `position_mode` is `netting` before and after the change, while a
+position whose `owner` is not `tickbrew` is open; the whole command is refused and nothing is saved. Finally, switching from `netting` to `raw` while the account has
 open `TICKBREW-NETTING` algorithm orders (including emulated orders) is `invalid_state`; the reason names the count.
 Like every command it is written to the `--command-log` before validation, and `--fault exit-after-receive` fires on
 it as on any first command.
@@ -794,7 +802,7 @@ the socket. The connection waits for the node's application acknowledgement befo
 If the node channel closes, the connection ends without inventing an answer. A set is idempotent by value: the
 engine does not track its command ids. Working orders and open positions are not touched.
 
-Persisted `netting` on native netting (including a cTrader account resolved at connect), or persisted `raw` with
+Persisted `netting` or `authority = own` on native netting (including a cTrader account resolved at connect), or persisted `raw` with
 restored open `TICKBREW-NETTING` orders, stops startup with exit status `2` and an account diagnostic before the
 socket is bound.
 

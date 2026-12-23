@@ -519,6 +519,7 @@ mod tests {
             account: "SIM-001".into(),
             symbol: "SYN".into(),
             position_id: id.into(),
+            owner: tickbrew_proto::Owner::Tickbrew,
             side: if closed {
                 PositionSide::Flat
             } else {

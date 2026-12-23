@@ -29,7 +29,7 @@ pub enum ErrorCode {
     UnknownOrder,
     /// `close_position`: the account has no position with that id.
     UnknownPosition,
-    /// `close_position`: the position was not opened by TickBrew's own orders.
+    /// `close_position` with `authority = own`: the position's owner is not `tickbrew`.
     NotOwned,
     InvalidValue,
     InvalidState,
@@ -38,6 +38,16 @@ pub enum ErrorCode {
     SettingsNotSaved,
     MixedPosition,
     UnsupportedOrder,
+}
+
+/// Who opened a position (`position_event.owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Tickbrew,
+    External,
+    /// Open when the engine started, and nothing proves either answer.
+    Unknown,
 }
 
 /// The NautilusTrader order events the engine translates.
@@ -639,6 +649,8 @@ pub enum EngineMessage {
         position_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         virtual_id: Option<String>,
+        /// Who opened the position; it never changes while the position is open.
+        owner: Owner,
         side: PositionSide,
         quantity: String,
         avg_px_open: String,
@@ -1573,6 +1585,7 @@ mod tests {
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 position_id: "SYN.SIM1-TICKBREW-001".into(),
+                owner: Owner::Tickbrew,
                 side: PositionSide::Flat,
                 quantity: "0".into(),
                 avg_px_open: "99.75".into(),
@@ -2181,7 +2194,7 @@ mod tests {
 
     #[test]
     fn position_event_wire_shape_matches_the_contract() {
-        let line = r#"{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN","position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}"#;
+        let line = r#"{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN","position_id":"SYN.SIM1-TICKBREW-001","owner":"tickbrew","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}"#;
         let msg = decode_engine(line).unwrap();
         assert_eq!(
             msg,
@@ -2191,6 +2204,7 @@ mod tests {
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 position_id: "SYN.SIM1-TICKBREW-001".into(),
+                owner: Owner::Tickbrew,
                 side: PositionSide::Long,
                 quantity: "4".into(),
                 avg_px_open: "99.75".into(),
@@ -2503,7 +2517,7 @@ mod account_settings_tests {
         let line = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
         let msg = decode_gateway(line).unwrap();
         assert_eq!(decode_gateway(&encode_gateway(&msg).unwrap()).unwrap(), msg);
-        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}"#;
+        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","authority":"full"}}"#;
         let msg = decode_engine(line).unwrap();
         assert_eq!(encode_engine(&msg).unwrap(), line);
         assert_eq!(decode_engine(&encode_engine(&msg).unwrap()).unwrap(), msg);

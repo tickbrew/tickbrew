@@ -38,7 +38,7 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   restored open order stops the engine with exit status `2` (the file was edited while it was stopped).
 - `raw` → `netting` is always allowed. Orders already working at the venue stay there; their fills open TickBrew
   positions that join the virtual position.
-- `external_positions` decides the membership of positions that open after the change; a position's membership is
+- `authority` decides the membership of positions that open after the change; a position's membership is
   fixed when it opens, or when the account switches to `netting` for positions already open (§ Virtual position).
 - A `set` is applied in two phases with the node thread, so it is ordered with everything the node already received
   and the guard sees the node's state: (1) the server sends the node a `NodeCommand` carrying the candidate settings
@@ -88,8 +88,9 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
 
 - Membership. A position belongs to the virtual position of its account and instrument when, at the moment it
   opens on a `netting` account (or the moment the account switches to `netting`, for positions already open), its
-  strategy is TickBrew's, or it is external and `external_positions = join`. Membership never changes afterwards. An
-  external position with `apart` is listed as a real position.
+  `owner` is `tickbrew`, or `authority` is `full`. Membership never changes afterwards. A position that does not join
+  (`authority = own`) is listed as a real position. A change of `authority` under `netting` is refused while such a
+  position, or a joined one TickBrew did not open, is open (`docs/account-authority.md` § Changing it).
 - Engine start counts as a switch: membership is not persisted, so the positions already open (restored or reconciled)
   of a persisted `netting` account are classified with the settings of that moment, never refused by the bound, and
   their `virtual_position` lines precede readiness. A `set` that keeps `netting` changes no membership.

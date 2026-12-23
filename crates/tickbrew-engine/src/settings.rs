@@ -7,7 +7,10 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
-use tickbrew_proto::{AccountSettings, ErrorCode};
+use tickbrew_proto::{
+    AccountSettings, ErrorCode,
+    settings::{Authority, PositionMode},
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +26,58 @@ pub struct SettingsStore {
     _lock: Option<File>,
     current: BTreeMap<String, AccountSettings>,
     unconfigured: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+/// One account entry of the file. A file written before `authority` existed carries none: it means `full`,
+/// except for a `netting` account that kept external positions apart, where neither value keeps what the account
+/// did and its owner has to choose (`docs/account-authority.md`).
+fn migrate(
+    path: &Path,
+    account: &str,
+    current: AccountSettings,
+    mut values: BTreeMap<String, String>,
+) -> Result<AccountSettings, String> {
+    let fail = |e: String| format!("{}: {account}: {e}", path.display());
+    let external = values.remove("external_positions");
+    if let Some(value) = &external
+        && !matches!(value.as_str(), "apart" | "join")
+    {
+        return Err(fail(format!(
+            "external_positions: invalid value {:?}",
+            tickbrew_proto::settings::diagnostic_fragment(value)
+        )));
+    }
+    let next = current.patched(&values).map_err(|(_, e)| fail(e))?;
+    if !values.contains_key("authority") {
+        let netting = next.position_mode == PositionMode::Netting;
+        if netting && external.as_deref() != Some("join") {
+            return Err(fail(
+                r#"with position_mode = netting, add "authority": "full" or "authority": "own" to this account (external_positions no longer exists)"#
+                    .into(),
+            ));
+        }
+        if netting || external.is_some() {
+            eprintln!(
+                "tickbrew-engine: {}: account {account}: TickBrew now has full authority over the account (authority = full)",
+                path.display()
+            );
+        }
+    }
+    Ok(next)
+}
+
+/// The values the file keeps for an account: the non-default ones, and always the `authority` of a `netting`
+/// account, so the file is not read back as one written before it existed.
+fn saved_values(settings: AccountSettings) -> BTreeMap<String, String> {
+    let mut values = settings.non_defaults();
+    if settings.position_mode == PositionMode::Netting {
+        let authority = match settings.authority {
+            Authority::Full => "full",
+            Authority::Own => "own",
+        };
+        values.insert("authority".into(), authority.into());
+    }
+    values
 }
 
 fn suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -92,9 +147,7 @@ impl SettingsStore {
             }
             for (account, values) in document.accounts {
                 if let Some(current) = store.current.get_mut(&account) {
-                    *current = current
-                        .patched(&values)
-                        .map_err(|(_, e)| format!("{}: {account}: {e}", path.display()))?;
+                    *current = migrate(path, &account, *current, values)?;
                 } else {
                     eprintln!(
                         "tickbrew-engine: {}: preserving unconfigured account {}",
@@ -152,7 +205,7 @@ impl SettingsStore {
         if let Some(path) = &self.path {
             let mut accounts = self.unconfigured.clone();
             for (id, settings) in &self.current {
-                let values = if id == account { next } else { *settings }.non_defaults();
+                let values = saved_values(if id == account { next } else { *settings });
                 if !values.is_empty() {
                     accounts.insert(id.clone(), values);
                 }
@@ -270,6 +323,34 @@ mod tests {
     fn patch() -> BTreeMap<String, String> {
         BTreeMap::from([("warnings_confirm".into(), "off".into())])
     }
+    #[test]
+    fn a_migrated_netting_account_is_saved_with_its_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","external_positions":"join"},"other":{"external_positions":"apart"}}}"#,
+        )
+        .unwrap();
+        let mut store = load(&path).unwrap();
+        // Loading rewrites nothing.
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains(r#""external_positions":"join""#)
+        );
+        store.set("SIM-001", &patch()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap(),
+            serde_json::json!({"v":1,"accounts":{
+                "SIM-001":{"authority":"full","position_mode":"netting","warnings_confirm":"off"},
+                "other":{"external_positions":"apart"}}})
+        );
+        drop(store);
+        assert!(load(&path).is_ok());
+    }
+
     #[test]
     fn legacy_warnings_is_unknown_in_patch_and_file() {
         let dir = tempfile::tempdir().unwrap();

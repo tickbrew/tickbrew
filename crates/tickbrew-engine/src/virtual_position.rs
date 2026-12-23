@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use tickbrew_proto::{
     AccountSettings, EngineMessage, ErrorCode, PositionSide, VirtualSide, VirtualSides,
     VirtualState,
-    settings::{ExternalPositions, PositionMode},
+    settings::{Authority, PositionMode},
 };
 
 const WINDOW: u64 = 500_000_000;
@@ -326,7 +326,7 @@ impl Tracker {
                 account: a, symbol, ..
             } = message
                 && a == account
-                && (*owned || candidate.external_positions == ExternalPositions::Join)
+                && (*owned || candidate.authority == Authority::Full)
                 && Member::from_message(message).is_some_and(|m| m.open())
             {
                 *counts.entry(symbol).or_insert(0) += 1;
@@ -408,9 +408,7 @@ impl Tracker {
                 member.id.clone(),
                 member.opened,
             ))
-            .or_insert_with(|| {
-                member.open() && (owned || settings.external_positions == ExternalPositions::Join)
-            });
+            .or_insert_with(|| member.open() && (owned || settings.authority == Authority::Full));
         if !joined {
             return None;
         }
@@ -555,21 +553,22 @@ mod tests {
     use super::*;
     use tickbrew_proto::{
         PositionEventKind,
-        settings::{ExternalPositions, PositionMode},
+        settings::{Authority, PositionMode},
     };
     fn settings(join: bool) -> AccountSettings {
         AccountSettings {
             position_mode: PositionMode::Netting,
-            external_positions: if join {
-                ExternalPositions::Join
+            authority: if join {
+                Authority::Full
             } else {
-                ExternalPositions::Apart
+                Authority::Own
             },
             ..Default::default()
         }
     }
     fn position(id: &str, side: PositionSide, qty: &str, avg: &str) -> EngineMessage {
         EngineMessage::PositionEvent {
+            owner: tickbrew_proto::Owner::Tickbrew,
             event: PositionEventKind::Opened,
             account: "A".into(),
             symbol: "SYN".into(),

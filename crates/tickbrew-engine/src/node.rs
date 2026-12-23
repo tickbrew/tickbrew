@@ -54,17 +54,18 @@ use tickbrew_ctrader::{
 };
 use tickbrew_ctrader_adapter::{
     CtraderDataClientConfig, CtraderDataClientFactory, CtraderExecutionClientConfig,
-    CtraderExecutionClientFactory, SharedInstruments, resolve_account,
+    CtraderExecutionClientFactory, SharedInstruments, SharedOwners, resolve_account,
 };
 use tickbrew_proto::{
     AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage,
     Custody, EngineMessage, ErrorCode, InstrumentInfo, MARKET_ORDER_SUFFIX, OrderEventKind,
-    OrderStatus as WireStatus, OrderType, PositionEventKind, PositionSide as WireSide, Side,
+    OrderStatus as WireStatus, OrderType, Owner, PositionEventKind, PositionSide as WireSide, Side,
     StopInMarket,
     config::{
         AccountConfig, CTRADER_ADAPTER, CTRADER_DEFAULT_URL, CtraderConfig, EngineConfig,
         InstrumentConfig, Oms,
     },
+    settings::Authority,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -278,8 +279,53 @@ pub struct Registry {
     pub close_keys: HashMap<String, (String, String, Option<tickbrew_proto::PositionSide>)>,
     /// Number of active intents per account, maintained only by the node driver.
     pub active_intents: HashMap<String, usize>,
+    /// Who opened each position, maintained only by the node thread.
+    ownership: Ownership,
     /// Orders numbered so far (submits and the market orders of conversions share one sequence).
     sequence: u64,
+}
+
+/// Who opened each position cycle. An answer is decided the first time it is asked and then kept, so the owner
+/// of a position never changes while it is open.
+#[derive(Debug, Default)]
+struct Ownership {
+    /// The venue labels each cTrader execution client has read, by account name.
+    labels: HashMap<String, Arc<SharedOwners>>,
+    /// Set when the positions that were open at startup are decided: what appears later was seen opening.
+    started: bool,
+    decided: HashMap<(String, String, u64), Owner>,
+}
+
+/// The only place that says who opened a position (`docs/account-authority.md` § Who opened a position).
+fn position_owner(
+    commands: &Commands,
+    account: &str,
+    position_id: &str,
+    ts_opened: u64,
+    strategy_id: StrategyId,
+) -> Owner {
+    let mut registry = registry(commands);
+    let ownership = &mut registry.ownership;
+    let key = (account.to_owned(), position_id.to_owned(), ts_opened);
+    if let Some(owner) = ownership.decided.get(&key) {
+        return *owner;
+    }
+    let labelled = || {
+        let id = PositionId::new_checked(position_id).ok()?;
+        ownership.labels.get(account)?.position(&id)
+    };
+    let owner = if strategy_id == StrategyId::from(STRATEGY_ID) {
+        Owner::Tickbrew
+    } else {
+        match labelled() {
+            Some(true) => Owner::Tickbrew,
+            Some(false) => Owner::External,
+            None if ownership.started => Owner::External,
+            None => Owner::Unknown,
+        }
+    };
+    ownership.decided.insert(key, owner);
+    owner
 }
 
 impl Registry {
@@ -424,6 +470,12 @@ pub fn check_settings_oms(
             "position_mode: the account is netting natively".into(),
         ));
     }
+    if oms == Oms::Netting && settings.authority == Authority::Own {
+        return Err((
+            ErrorCode::UnsupportedSetting,
+            "authority: the venue merges every order into one position".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -463,6 +515,38 @@ fn check_raw_settings(
     Ok(())
 }
 
+/// A change of `authority` is refused while a panic close acts on the account, and under `netting` while a
+/// position that is not TickBrew's is open: it would enter or leave a virtual position without a trade.
+fn check_authority_change(
+    account: &str,
+    current: tickbrew_proto::AccountSettings,
+    candidate: tickbrew_proto::AccountSettings,
+    members: &[(EngineMessage, bool)],
+    panic_accounts: &[String],
+) -> Result<(), (ErrorCode, String)> {
+    use tickbrew_proto::settings::PositionMode;
+    if current.authority == candidate.authority {
+        return Ok(());
+    }
+    if panic_accounts.iter().any(|a| a == account) {
+        return Err((
+            ErrorCode::InvalidState,
+            format!("authority: a panic close is in progress on {account}"),
+        ));
+    }
+    let others = members.iter().filter(|(_, owned)| !owned).count();
+    if current.position_mode == PositionMode::Netting
+        && candidate.position_mode == PositionMode::Netting
+        && others != 0
+    {
+        return Err((
+            ErrorCode::InvalidState,
+            format!("authority: {others} open positions not opened by TickBrew under netting"),
+        ));
+    }
+    Ok(())
+}
+
 type PendingSettings = Option<(String, tickbrew_proto::AccountSettings)>;
 
 #[allow(clippy::too_many_arguments)]
@@ -474,6 +558,7 @@ fn prepare_settings(
     cache: &nautilus_common::cache::Cache,
     virtuals: &crate::virtual_position::Tracker,
     commands: &Commands,
+    panic_accounts: &[String],
     account: String,
     candidate: tickbrew_proto::AccountSettings,
     reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
@@ -487,7 +572,17 @@ fn prepare_settings(
         .find(|a| a.name == account)
         .expect("validated account");
     let result = check_settings_oms(def.oms, candidate)
-        .and_then(|()| virtuals.check_switch(&account, candidate, &virtual_members(cache, def)))
+        .and_then(|()| {
+            let members = virtual_members(cache, def, commands);
+            check_authority_change(
+                &account,
+                current[&account],
+                candidate,
+                &members,
+                panic_accounts,
+            )?;
+            virtuals.check_switch(&account, candidate, &members)
+        })
         .and_then(|()| {
             if current[&account].position_mode == tickbrew_proto::settings::PositionMode::Netting {
                 check_raw_settings(
@@ -1508,6 +1603,8 @@ fn position_message(
         None => (fixed(Decimal::ZERO, currency.precision), currency),
     };
     Ok(Some(EngineMessage::PositionEvent {
+        // The caller decides it: see `position_owner`.
+        owner: Owner::Unknown,
         virtual_id: None,
         event: kind,
         account: account.name.clone(),
@@ -1558,6 +1655,7 @@ fn virtual_pnl(
 fn virtual_members(
     cache: &nautilus_common::cache::Cache,
     account: &AccountDef,
+    commands: &Commands,
 ) -> Vec<(EngineMessage, bool)> {
     let id = AccountId::from(account.nautilus_account().as_str());
     cache
@@ -1565,8 +1663,16 @@ fn virtual_members(
         .into_iter()
         .map(|p| {
             let currency = p.realized_pnl.map_or(p.settlement_currency, |m| m.currency);
+            let owner = position_owner(
+                commands,
+                &account.name,
+                p.id.as_str(),
+                p.ts_opened.as_u64(),
+                p.strategy_id,
+            );
             (
                 EngineMessage::PositionEvent {
+                    owner,
                     event: PositionEventKind::Opened,
                     account: account.name.clone(),
                     symbol: p.instrument_id.symbol.to_string(),
@@ -1590,7 +1696,7 @@ fn virtual_members(
                     ts_event: p.ts_last.as_u64(),
                     ts_init: p.ts_init.as_u64(),
                 },
-                p.strategy_id == StrategyId::from(STRATEGY_ID),
+                owner == Owner::Tickbrew,
             )
         })
         .collect()
@@ -2271,6 +2377,10 @@ async fn run_node(
                 return Err(e);
             }
         }
+        registry(&commands)
+            .ownership
+            .labels
+            .insert(runtime.account.name.clone(), Arc::clone(&exec.owners));
         ctrader.push(runtime);
         clients.push((data, exec));
     }
@@ -2387,6 +2497,7 @@ async fn run_node(
         let virtuals = Rc::clone(&virtuals);
         let startup_positions = Rc::clone(&startup_positions);
         let virtual_changed = Rc::clone(&virtual_changed);
+        let commands = Arc::clone(&commands);
         let cache = node.kernel().cache();
         msgbus::subscribe_position_events(
             "events.position.*".into(),
@@ -2395,13 +2506,31 @@ async fn run_node(
                     return;
                 }
                 match position_message(event, &accounts) {
-                    Ok(Some(msg)) => {
-                        let owned = match event {
+                    Ok(Some(mut msg)) => {
+                        let strategy_id = match event {
                             PositionEvent::PositionOpened(e) => e.strategy_id,
                             PositionEvent::PositionChanged(e) => e.strategy_id,
                             PositionEvent::PositionClosed(e) => e.strategy_id,
                             PositionEvent::PositionAdjusted(_) => unreachable!(),
-                        } == StrategyId::from(STRATEGY_ID);
+                        };
+                        let mut owned = false;
+                        if let EngineMessage::PositionEvent {
+                            owner,
+                            account,
+                            position_id,
+                            ts_opened,
+                            ..
+                        } = &mut msg
+                        {
+                            *owner = position_owner(
+                                &commands,
+                                account,
+                                position_id,
+                                *ts_opened,
+                                strategy_id,
+                            );
+                            owned = *owner == Owner::Tickbrew;
+                        }
                         let Ok(mut startup) = startup_positions.try_borrow_mut() else {
                             fatal.raise(
                                 "startup positions are borrowed during a position event".into(),
@@ -2695,7 +2824,7 @@ async fn driver(
     }
     let mut initial_virtuals = Vec::new();
     for account in &accounts {
-        let members = virtual_members(&cache.borrow(), account);
+        let members = virtual_members(&cache.borrow(), account, &commands);
         let lines = virtuals.borrow_mut().apply(
             &account.name,
             config.settings[&account.name],
@@ -2708,6 +2837,8 @@ async fn driver(
     // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
     // then annotate those original events without replaying older quantities into the tracker.
     let startup_events = startup_positions.borrow_mut().take().unwrap_or_default();
+    // Every position open now has its owner: what appears from here on was seen opening.
+    registry(&commands).ownership.started = true;
     for mut message in startup_events {
         virtuals.borrow().annotate(&mut message);
         let _ = out.send(message);
@@ -2853,13 +2984,13 @@ async fn driver(
                     prepare_command_releases(&command, &releases, &accounts, &config.settings, &mut intents, &virtuals, &cache, trader_id, &meta, &out, &commands, &clx_active_accounts(&clx_runs), &|| clock.borrow().timestamp_ns().as_u64(), &|| node_start.elapsed().as_nanos() as u64);
                     match command {
                         NodeCommand::PrepareSettings { account, candidate, reply } => {
-                            prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), &commands, account, candidate, reply);
+                            prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), &commands, &clx_active_accounts(&clx_runs), account, candidate, reply);
                         }
                         NodeCommand::FinishSettings { committed, reply } => {
                             if stopping() { pending = None; }
                             finish_settings(&mut pending, committed, reply, &out, |account, candidate| {
                                 let def = accounts.iter().find(|a| a.name == account).expect("validated account");
-                                let members = virtual_members(&cache.borrow(), def);
+                                let members = virtual_members(&cache.borrow(), def, &commands);
                                 let lines = virtuals.borrow_mut().apply(&account, candidate, members, clock.borrow().timestamp_ns().as_u64(),
                                     &mut |id, px| virtual_pnl(&cache, id, px));
                                 config.settings.insert(account, candidate);
@@ -3060,10 +3191,10 @@ fn handle_close(
                 ),
             );
         } else {
-            close_position(spec, cache, trader_id, meta, out);
+            close_position(spec, settings.authority, cache, trader_id, meta, out);
         }
     } else {
-        close_position(spec, cache, trader_id, meta, out);
+        close_position(spec, settings.authority, cache, trader_id, meta, out);
     }
 }
 
@@ -4730,18 +4861,13 @@ fn submit_order(
     dispatch_submit(&order, trader_id, client_id);
 }
 
-/// Why a position cannot be closed by TickBrew, from the facts of the cached position: `None` when it can.
-fn close_refusal(strategy_id: &str, open: bool, position_id: &str) -> Option<(ErrorCode, String)> {
-    close_refusal_for(strategy_id, open, position_id, false)
-}
-
-/// [`close_refusal`] for a close that may be a panic close's (`clx`): that is an explicit user action on
-/// everything the connector reports, so the position's strategy does not matter, only whether it is open.
-fn close_refusal_for(
-    strategy_id: &str,
+/// Why a position cannot be closed, from the facts of the position: `None` when it can. `any_owner`: the close
+/// reaches what TickBrew did not open too (`authority = full`, or a panic close's action).
+fn close_refusal(
+    owner: Owner,
     open: bool,
     position_id: &str,
-    clx: bool,
+    any_owner: bool,
 ) -> Option<(ErrorCode, String)> {
     if !open {
         return Some((
@@ -4749,7 +4875,7 @@ fn close_refusal_for(
             format!("position {position_id} is closed"),
         ));
     }
-    if !clx && strategy_id != STRATEGY_ID {
+    if !any_owner && owner != Owner::Tickbrew {
         return Some((
             ErrorCode::NotOwned,
             format!("position {position_id} was not opened by TickBrew"),
@@ -4776,29 +4902,29 @@ fn release_close(spec: &CloseSpec) {
     registry.orders.remove(&spec.client_order_id);
 }
 
-/// Closes the whole open quantity of a position TickBrew opened: a reduce-only GTC market order on the opposite
-/// side, submitted through the risk engine tied to the position. Its events carry the close's `command_id`.
+/// Closes the whole open quantity of a position: a reduce-only GTC market order on the opposite side, submitted
+/// through the risk engine tied to the position. Its events carry the close's `command_id`. With
+/// `authority = own` only a position TickBrew opened is closed.
 fn close_position(
     spec: &CloseSpec,
+    authority: Authority,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
     meta: &Meta,
     out: &Output,
 ) {
-    if let Err((code, message)) = start_close(spec, cache, trader_id, meta, out, false) {
+    let any_owner = authority == Authority::Full;
+    if let Err((code, message)) = start_close(spec, cache, trader_id, meta, out, false, any_owner) {
         refuse_close(spec, out, code, message);
     }
 }
 
-/// The close of [`close_position`]. `clx`: a panic close's action, which is not refused for a position TickBrew
-/// did not open and is not announced with `command_received` (the panic close's plan lists it). On `Err`
-/// nothing was sent to NautilusTrader and the caller releases the reservation and tells the client.
 /// Build a validated close without caching or submitting it.
 fn build_close(
     spec: &CloseSpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
-    clx: bool,
+    any_owner: bool,
     requested: Option<Quantity>,
 ) -> Result<(OrderAny, PositionId), (ErrorCode, String)> {
     let Ok(position_id) = PositionId::new_checked(spec.position_id.as_str()) else {
@@ -4815,15 +4941,16 @@ fn build_close(
             .filter(|p| p.account_id == nautilus_account)
             .map(|p| {
                 (
-                    p.strategy_id.to_string(),
+                    p.strategy_id,
                     p.is_open(),
                     p.instrument_id,
                     p.side,
                     p.quantity,
+                    p.ts_opened.as_u64(),
                 )
             })
     };
-    let Some((strategy_id, open, instrument_id, position_side, quantity)) = found else {
+    let Some((strategy_id, open, instrument_id, position_side, quantity, ts_opened)) = found else {
         return Err((
             ErrorCode::UnknownPosition,
             format!(
@@ -4832,12 +4959,14 @@ fn build_close(
             ),
         ));
     };
-    let refusal = if clx {
-        close_refusal_for(&strategy_id, open, &spec.position_id, true)
-    } else {
-        close_refusal(&strategy_id, open, &spec.position_id)
-    };
-    if let Some(refusal) = refusal {
+    let owner = position_owner(
+        &spec.commands,
+        &spec.account.name,
+        &spec.position_id,
+        ts_opened,
+        strategy_id,
+    );
+    if let Some(refusal) = close_refusal(owner, open, &spec.position_id, any_owner) {
         return Err(refusal);
     }
     let side = match position_side {
@@ -4893,6 +5022,9 @@ fn build_close(
     Ok((order, position_id))
 }
 
+/// The close of [`close_position`]. `clx`: a panic close's action, which reaches any owner and is not announced
+/// with `command_received` (the panic close's plan lists it). On `Err` nothing was sent to NautilusTrader and the
+/// caller releases the reservation and tells the client.
 fn start_close(
     spec: &CloseSpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
@@ -4900,8 +5032,9 @@ fn start_close(
     meta: &Meta,
     out: &Output,
     clx: bool,
+    any_owner: bool,
 ) -> Result<(), (ErrorCode, String)> {
-    let (order, position_id) = build_close(spec, cache, trader_id, clx, None)?;
+    let (order, position_id) = build_close(spec, cache, trader_id, clx || any_owner, None)?;
     let client_order_id = order.client_order_id();
     let client_id = ClientId::new(spec.account.venue.as_str());
     let instrument_id = order.instrument_id();
@@ -6625,7 +6758,15 @@ fn clx_send_close(
         position_id: position_id.to_string(),
         commands: Arc::clone(&run.commands),
     };
-    match start_close(&spec, env.cache, env.trader_id, env.meta, env.out, true) {
+    match start_close(
+        &spec,
+        env.cache,
+        env.trader_id,
+        env.meta,
+        env.out,
+        true,
+        true,
+    ) {
         Ok(()) => Ok(CloseSent::Sent(ClientOrderId::from(
             client_order_id.as_str(),
         ))),
@@ -6880,6 +7021,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &Commands::default(),
+            &[],
             accounts[0].name.clone(),
             raw,
             tx,
@@ -6909,6 +7051,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &Commands::default(),
+            &[],
             accounts[0].name.clone(),
             netting,
             tx,
@@ -7100,6 +7243,7 @@ mod tests {
                 &cache.borrow(),
                 &Default::default(),
                 &Commands::default(),
+                &[],
                 accounts[0].name.clone(),
                 raw,
                 tx,
@@ -7743,7 +7887,7 @@ mod tests {
             11,
         );
         assert!(unresolved.get());
-        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account(), &clx.commands)
             .remove(0)
             .0;
         if let EngineMessage::PositionEvent {
@@ -9283,18 +9427,73 @@ mod tests {
 
     #[test]
     fn a_position_not_opened_by_tickbrew_is_not_owned_and_a_closed_one_is_invalid_state() {
-        // Ownership is the strategy of the position: reconciliation creates positions under another one.
-        assert_eq!(close_refusal(STRATEGY_ID, true, "P-1"), None);
-        let external = close_refusal("EXTERNAL", true, "P-1").unwrap();
-        assert_eq!(external.0, ErrorCode::NotOwned);
-        assert!(external.1.contains("P-1"), "{}", external.1);
-        let closed = close_refusal(STRATEGY_ID, false, "P-1").unwrap();
-        assert_eq!(closed.0, ErrorCode::InvalidState);
-        // A closed external position is reported as closed first: there is nothing left to close.
+        assert_eq!(close_refusal(Owner::Tickbrew, true, "P-1", false), None);
+        for owner in [Owner::External, Owner::Unknown] {
+            let refused = close_refusal(owner, true, "P-1", false).unwrap();
+            assert_eq!(refused.0, ErrorCode::NotOwned);
+            assert!(refused.1.contains("P-1"), "{}", refused.1);
+            // A closed position is reported as closed first: there is nothing left to close.
+            assert_eq!(
+                close_refusal(owner, false, "P-1", false).unwrap().0,
+                ErrorCode::InvalidState
+            );
+        }
         assert_eq!(
-            close_refusal("EXTERNAL", false, "P-1").unwrap().0,
+            close_refusal(Owner::Tickbrew, false, "P-1", false)
+                .unwrap()
+                .0,
             ErrorCode::InvalidState
         );
+    }
+
+    #[test]
+    fn the_owner_comes_from_the_strategy_then_the_venue_label_then_the_start_and_never_changes() {
+        let commands = Commands::default();
+        let ours = StrategyId::from(STRATEGY_ID);
+        let other = StrategyId::from("EXTERNAL");
+        let owner = |id: &str, ts, strategy| position_owner(&commands, "CT-1", id, ts, strategy);
+        assert_eq!(owner("1", 1, ours), Owner::Tickbrew);
+        // No answer from the venue: open at startup is unknown, seen opening later is external.
+        assert_eq!(owner("2", 1, other), Owner::Unknown);
+        registry(&commands).ownership.started = true;
+        assert_eq!(owner("3", 1, other), Owner::External);
+        assert_eq!(owner("2", 1, other), Owner::Unknown);
+        assert_eq!(owner("3", 1, ours), Owner::External);
+        // The next cycle of an id is decided again.
+        assert_eq!(owner("2", 2, other), Owner::External);
+    }
+
+    #[test]
+    fn authority_changes_are_refused_under_netting_only_with_positions_of_others() {
+        use tickbrew_proto::settings::PositionMode;
+        let (cache, _) = cache_with_position("EXTERNAL");
+        let account = dev_account();
+        let members = virtual_members(&cache.borrow(), &account, &Commands::default());
+        let settings = |position_mode, authority| tickbrew_proto::AccountSettings {
+            position_mode,
+            authority,
+            ..Default::default()
+        };
+        let check = |current, candidate, active: &[String]| {
+            check_authority_change("SIM-001", current, candidate, &members, active)
+                .map_err(|(code, _)| code)
+        };
+        let netting = settings(PositionMode::Netting, Authority::Full);
+        let netting_own = settings(PositionMode::Netting, Authority::Own);
+        let raw = settings(PositionMode::Raw, Authority::Full);
+        let raw_own = settings(PositionMode::Raw, Authority::Own);
+        assert_eq!(
+            check(netting, netting_own, &[]),
+            Err(ErrorCode::InvalidState)
+        );
+        assert_eq!(check(netting, netting, &[]), Ok(()));
+        // Entering or leaving netting with the same patch is not this rule's case.
+        assert_eq!(check(raw, netting_own, &[]), Ok(()));
+        assert_eq!(check(netting, raw_own, &[]), Ok(()));
+        let active = ["SIM-001".to_owned()];
+        assert_eq!(check(raw, raw_own, &active), Err(ErrorCode::InvalidState));
+        assert_eq!(check(raw, raw, &active), Ok(()));
+        assert_eq!(check(raw, raw_own, &["SIM-002".to_owned()]), Ok(()));
     }
 
     #[test]
@@ -9335,7 +9534,14 @@ mod tests {
         let meta = Meta::default();
         let (out, mut rx) = mpsc::unbounded_channel();
         let out = Output::Test(out);
-        close_position(&spec, &cache, TraderId::from("TICKBREW-001"), &meta, &out);
+        close_position(
+            &spec,
+            Authority::Full,
+            &cache,
+            TraderId::from("TICKBREW-001"),
+            &meta,
+            &out,
+        );
         assert!(matches!(rx.try_recv().unwrap(), EngineMessage::Error {
             command_id: Some(id), code: ErrorCode::UnknownPosition, ..
         } if id == spec.command_id));
@@ -9350,21 +9556,14 @@ mod tests {
     /// The panic close acts on everything the connector reports; a single close still refuses a foreign position.
     #[test]
     fn a_panic_close_is_not_refused_for_a_position_tickbrew_did_not_open() {
-        assert_eq!(close_refusal_for("EXTERNAL", true, "P-1", true), None);
-        assert_eq!(close_refusal_for(STRATEGY_ID, true, "P-1", true), None);
+        assert_eq!(close_refusal(Owner::External, true, "P-1", true), None);
+        assert_eq!(close_refusal(Owner::Unknown, true, "P-1", true), None);
         // An open position is all it needs: a closed one has nothing to close.
         assert_eq!(
-            close_refusal_for("EXTERNAL", false, "P-1", true).unwrap().0,
+            close_refusal(Owner::External, false, "P-1", true)
+                .unwrap()
+                .0,
             ErrorCode::InvalidState
-        );
-        // The single close is unchanged.
-        assert_eq!(
-            close_refusal_for("EXTERNAL", true, "P-1", false),
-            close_refusal("EXTERNAL", true, "P-1")
-        );
-        assert_eq!(
-            close_refusal("EXTERNAL", true, "P-1").unwrap().0,
-            ErrorCode::NotOwned
         );
     }
 
@@ -9424,13 +9623,13 @@ mod tests {
         let out = Output::Test(out);
         let trader = TraderId::from("TICKBREW-001");
         // A single close: `not_owned`, nothing created.
-        let refused = start_close(&spec, &cache, trader, &meta, &out, false).unwrap_err();
+        let refused = start_close(&spec, &cache, trader, &meta, &out, false, false).unwrap_err();
         assert_eq!(refused.0, ErrorCode::NotOwned);
         assert!(meta.borrow().is_empty());
         assert!(cache.borrow().order(&ClientOrderId::from("O-1")).is_none());
         // A panic close: the reduce-only market order of the opposite side is created and handed over, with no
         // `command_received` of its own (the plan lists it).
-        start_close(&spec, &cache, trader, &meta, &out, true).unwrap();
+        start_close(&spec, &cache, trader, &meta, &out, true, false).unwrap();
         let cache = cache.borrow();
         let order = cache.order(&ClientOrderId::from("O-1")).unwrap();
         assert_eq!(order.order_side(), OrderSide::Sell);
@@ -11758,7 +11957,7 @@ mod tests {
                 position_mode: tickbrew_proto::settings::PositionMode::Netting,
                 ..Default::default()
             },
-            virtual_members(&cache.borrow(), account),
+            virtual_members(&cache.borrow(), account, &Commands::default()),
             now_ns(),
             &mut |_, _| None,
         );
@@ -11997,7 +12196,7 @@ mod tests {
         virtuals.borrow_mut().apply(
             &account.name,
             settings,
-            virtual_members(&cache.borrow(), account),
+            virtual_members(&cache.borrow(), account, &Commands::default()),
             now_ns(),
             &mut |_, _| None,
         );
@@ -12950,14 +13149,18 @@ mod tests {
         spec
     }
     fn intent_test_virtuals(clx: &Clx) -> VirtualTracker {
+        intent_test_virtuals_with(clx, Authority::Full)
+    }
+    fn intent_test_virtuals_with(clx: &Clx, authority: Authority) -> VirtualTracker {
         let virtuals: VirtualTracker = Rc::default();
         virtuals.borrow_mut().apply(
             "SIM-001",
             tickbrew_proto::AccountSettings {
                 position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                authority,
                 ..Default::default()
             },
-            virtual_members(&clx.cache.borrow(), &dev_account()),
+            virtual_members(&clx.cache.borrow(), &dev_account(), &clx.commands),
             1,
             &mut |_, _| None,
         );
@@ -13056,7 +13259,7 @@ mod tests {
             &|| 20,
             &|| 20,
         );
-        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account(), &clx.commands)
             .remove(0)
             .0;
         virtuals
@@ -13447,6 +13650,7 @@ mod tests {
             &clx.cache.borrow(),
             &virtuals.borrow(),
             &clx.commands,
+            &[],
             "SIM-001".into(),
             Default::default(),
             tx,
@@ -13502,6 +13706,7 @@ mod tests {
                 continue;
             }
             let member = EngineMessage::PositionEvent {
+                owner: Owner::Tickbrew,
                 event: PositionEventKind::Closed,
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
@@ -13773,7 +13978,7 @@ mod tests {
         );
         project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
         while clx.rx.try_recv().is_ok() {}
-        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account(), &clx.commands)
             .remove(0)
             .0;
         if let EngineMessage::PositionEvent {
@@ -13848,7 +14053,7 @@ mod tests {
         let (cache, target) = cache_with_position(STRATEGY_ID);
         let mut clx = Clx::new(cache);
         let virtuals = intent_test_virtuals(&clx);
-        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account(), &clx.commands)
             .remove(0)
             .0;
         let settings = tickbrew_proto::AccountSettings {
@@ -14340,7 +14545,7 @@ mod tests {
         let sent = capture_trading_commands();
         let (cache, target) = cache_with_position("EXTERNAL");
         let mut clx = Clx::new(cache);
-        let virtuals = intent_test_virtuals(&clx);
+        let virtuals = intent_test_virtuals_with(&clx, Authority::Own);
         assert_eq!(
             virtuals.borrow().member_virtual_id("SIM-001", &target),
             None
@@ -14354,6 +14559,7 @@ mod tests {
         };
         close_position(
             &spec,
+            Authority::Own,
             &clx.cache,
             TraderId::from("TICKBREW-001"),
             &clx.meta,
@@ -14385,7 +14591,14 @@ mod tests {
         for n in 1..=2 {
             spec.client_order_id = format!("O-{n}");
             spec.command_id = format!("close-{n}");
-            close_position(&spec, &cache, TraderId::from("TICKBREW-001"), &meta, &out);
+            close_position(
+                &spec,
+                Authority::Full,
+                &cache,
+                TraderId::from("TICKBREW-001"),
+                &meta,
+                &out,
+            );
             if n == 1 && restored {
                 submitted(&cache, "O-1");
                 meta.borrow_mut().clear();
@@ -14525,13 +14738,14 @@ mod tests {
         ] {
             let (cache, _) = cache_with_position(if external { "EXTERNAL" } else { STRATEGY_ID });
             let mut clx = Clx::new(cache);
-            let virtuals = intent_test_virtuals(&clx);
+            let virtuals = intent_test_virtuals_with(&clx, Authority::Own);
             let settings = tickbrew_proto::AccountSettings {
                 position_mode: if netting {
                     tickbrew_proto::settings::PositionMode::Netting
                 } else {
                     tickbrew_proto::settings::PositionMode::Raw
                 },
+                authority: Authority::Own,
                 ..Default::default()
             };
             for _ in 0..2 {

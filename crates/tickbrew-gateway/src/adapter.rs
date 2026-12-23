@@ -1107,6 +1107,7 @@ mod tests {
                 account: ACCOUNT.into(),
                 symbol: "SYN".into(),
                 position_id: id.into(),
+                owner: tickbrew_proto::Owner::Tickbrew,
                 side: if closed {
                     PositionSide::Flat
                 } else {
@@ -1522,7 +1523,7 @@ mod netting_tests {
 
     fn position(event: &str, pid: &str, quantity: &str, ts: u64, vid: Option<&str>) -> Value {
         let mut line = json!({"v":1,"type":"position_event","event":event,"account":"SIM-001",
-            "symbol":"SYN","position_id":pid,"side":if event == "closed" {"flat"} else {"long"},
+            "symbol":"SYN","position_id":pid,"owner":"tickbrew","side":if event == "closed" {"flat"} else {"long"},
             "quantity":quantity,"avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00",
             "currency":"USD","ts_opened":ts,"ts_closed":null,"ts_event":ts,"ts_init":ts});
         if let Some(vid) = vid {
@@ -1551,7 +1552,7 @@ mod netting_tests {
         json!({"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
             "settings":{"position_mode":mode,"netting_entries":"add_to_first","reduction_order":"fifo",
                 "reversal":"off","warnings_popup":"on","warnings_confirm":"on",
-                "virtual_stops":"emulated","external_positions":"apart"}})
+                "virtual_stops":"emulated","authority":"full"}})
     }
 
     fn received(command_id: &str) -> Value {
