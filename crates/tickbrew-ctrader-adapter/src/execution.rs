@@ -2233,22 +2233,75 @@ impl ExecutionClient for CtraderExecutionClient {
         let to = ns_to_ms(ts_init).saturating_add(60_000);
         let from = start.map_or(to - MAX_DEAL_WINDOW_MS, ns_to_ms).max(0);
         let mut deals = catch_up::deals_between(&self.config.session, from, to).await?;
-        let mut snapshot = self.snapshot().await?;
+        let snapshot = self.snapshot().await?;
         let mapper = self.mapper()?;
-        for o in &mut snapshot.order {
+        let mut permanent = false;
+        for o in &snapshot.order {
             if mapper.symbols.contains_key(&o.trade_data.symbol_id)
                 && catch_up::missing_deals(o, &deals)
             {
-                let details = self
-                    .config
-                    .session
-                    .order_details(o.order_id)
-                    .await
-                    .map_err(|e| anyhow!("{e}"))?;
-                *o = details.order;
-                deals.extend(details.deal);
+                let details = match self.config.session.order_details(o.order_id).await {
+                    Ok(details) => details,
+                    Err(SessionError::Remote { code, .. }) if code == "ORDER_NOT_FOUND" => {
+                        log::warn!(
+                            "startup: venue has no answer for order {}; keeping snapshot",
+                            o.order_id
+                        );
+                        continue;
+                    }
+                    Err(e) => return Err(anyhow!("{e}")),
+                };
+                let mut candidates: Vec<_> = deals
+                    .iter()
+                    .filter(|d| d.order_id == o.order_id)
+                    .cloned()
+                    .collect();
+                candidates.extend(details.deal);
+                candidates.sort_by_key(|d| {
+                    (
+                        d.execution_timestamp,
+                        d.close_position_detail.is_some(),
+                        d.deal_id,
+                    )
+                });
+                let mut ids = std::collections::HashSet::new();
+                let mut volume: i64 = 0;
+                deals.retain(|d| d.order_id != o.order_id);
+                for d in candidates {
+                    if !ids.insert(d.deal_id) {
+                        continue;
+                    }
+                    if catch_up::executed(&d) {
+                        volume = volume.saturating_add(d.filled_volume);
+                        if volume > o.executed_volume.unwrap_or(0) {
+                            continue;
+                        }
+                        if d.execution_timestamp < from
+                            && (!mapper.hedged
+                                || !snapshot
+                                    .position
+                                    .iter()
+                                    .any(|p| p.position_id == d.position_id))
+                        {
+                            permanent = true;
+                            log::warn!(
+                                "startup: leaving out pre-window deal {} whose closing history is unavailable",
+                                d.deal_id
+                            );
+                            continue;
+                        }
+                    }
+                    deals.push(d);
+                }
             }
         }
+        deals.sort_by_key(|d| {
+            (
+                d.execution_timestamp,
+                d.close_position_detail.is_some(),
+                d.deal_id,
+            )
+        });
         mapper.record_owners(&snapshot.order, &snapshot.position);
         let mut seen = std::collections::HashSet::new();
         let mut fills = Vec::new();
@@ -2264,17 +2317,30 @@ impl ExecutionClient for CtraderExecutionClient {
         }
         let complete_ms = deals
             .iter()
+            .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
             .map(|d| d.execution_timestamp)
-            .chain(snapshot.order.iter().flat_map(|o| {
-                [o.utc_last_update_timestamp, o.trade_data.open_timestamp]
-                    .into_iter()
-                    .flatten()
-            }))
-            .chain(snapshot.position.iter().flat_map(|p| {
-                [p.utc_last_update_timestamp, p.trade_data.open_timestamp]
-                    .into_iter()
-                    .flatten()
-            }))
+            .chain(
+                snapshot
+                    .order
+                    .iter()
+                    .filter(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id))
+                    .flat_map(|o| {
+                        [o.utc_last_update_timestamp, o.trade_data.open_timestamp]
+                            .into_iter()
+                            .flatten()
+                    }),
+            )
+            .chain(
+                snapshot
+                    .position
+                    .iter()
+                    .filter(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id))
+                    .flat_map(|p| {
+                        [p.utc_last_update_timestamp, p.trade_data.open_timestamp]
+                            .into_iter()
+                            .flatten()
+                    }),
+            )
             .max()
             .unwrap_or(from.saturating_add(60_000))
             .max(from.saturating_add(60_000));
@@ -2294,7 +2360,7 @@ impl ExecutionClient for CtraderExecutionClient {
         status.add_position_reports(self.positions_from(&snapshot, ts_init));
         self.config
             .catch_up
-            .startup_complete(snapshot, complete_ms, deal_ids);
+            .startup_complete(snapshot, complete_ms, deal_ids, permanent);
         Ok(Some(status))
     }
 }

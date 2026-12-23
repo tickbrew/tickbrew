@@ -19,7 +19,8 @@ pub enum AccountLinkState {
 pub struct CatchUpOrder {
     pub venue_order_id: Option<i64>,
     pub client_order_id: ClientOrderId,
-    pub position_id: Option<i64>,
+    /// Set only when this order closes the position; same-side adds carry no close id.
+    pub close_position_id: Option<i64>,
 }
 
 /// Read the comparison again before deciding: events can add touched positions after hand-over.
@@ -40,6 +41,7 @@ struct Shared {
     permanent: bool,
     complete_ms: Option<i64>,
     startup: Option<ProtoOaReconcileRes>,
+    delivered_deals: HashSet<i64>,
     startup_deals: HashSet<i64>,
     started: bool,
 }
@@ -126,10 +128,18 @@ impl SharedCatchUp {
             c.touched_positions.extend(touched(ev));
         }
     }
-    pub(crate) fn startup_complete(&self, snapshot: ProtoOaReconcileRes, ms: i64, deals: Vec<i64>) {
+    pub(crate) fn startup_complete(
+        &self,
+        snapshot: ProtoOaReconcileRes,
+        ms: i64,
+        deals: Vec<i64>,
+        permanent: bool,
+    ) {
         let mut s = self.lock();
         s.complete_ms = Some(ms);
         s.startup = Some(snapshot);
+        s.permanent = permanent;
+        s.delivered_deals.extend(deals.iter().copied());
         s.startup_deals.extend(deals);
         drop(s);
         self.wake.notify_one();
@@ -301,10 +311,12 @@ async fn read(
             .filter_map(|k| k.strip_prefix("v:").and_then(|v| v.parse::<i64>().ok()))
             .filter(|id| !orders.contains_key(id)),
     );
+    let mut brought_deals = false;
     for id in missing {
         match session.order_details(id).await {
             Ok(details) => {
                 orders.insert(details.order.order_id, details.order);
+                brought_deals |= !details.deal.is_empty();
                 deals.extend(details.deal);
             }
             Err(SessionError::Remote { code, .. }) if code == "ORDER_NOT_FOUND" => {
@@ -313,8 +325,20 @@ async fn read(
             Err(e) => return Err(anyhow!("order {id}: {e}")),
         }
     }
+    if brought_deals {
+        snapshot = session.reconcile().await.map_err(|e| anyhow!("{e}"))?;
+        snapshot
+            .order
+            .retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id));
+        snapshot
+            .position
+            .retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id));
+        for o in &snapshot.order {
+            orders.insert(o.order_id, o.clone());
+        }
+    }
     let mut delivered = seen.clone();
-    delivered.extend(&shared.lock().startup_deals);
+    delivered.extend(&shared.lock().delivered_deals);
     let matched = match_orders(&orders, &deals, &node_orders, mapper, &delivered);
     for n in &node_orders {
         if !matched.values().any(|id| *id == n.client_order_id) {
@@ -341,7 +365,7 @@ async fn read(
     })
 }
 
-fn executed(d: &ProtoOaDeal) -> bool {
+pub(super) fn executed(d: &ProtoOaDeal) -> bool {
     matches!(
         ProtoOaDealStatus::try_from(d.deal_status),
         Ok(ProtoOaDealStatus::Filled | ProtoOaDealStatus::PartiallyFilled)
@@ -377,7 +401,7 @@ fn match_orders(
     for n in nodes {
         let entry = candidates.entry(n.client_order_id).or_default();
         entry.0.extend(n.venue_order_id);
-        entry.1 = n.position_id;
+        entry.1 = n.close_position_id;
     }
     for (key, t) in mapper.tracked_map().iter() {
         let entry = candidates.entry(t.client_order_id).or_default();
@@ -424,17 +448,24 @@ fn match_orders(
     result
 }
 
-fn advance(shared: &SharedCatchUp, ev: &ProtoOaExecutionEvent) {
+fn advance(shared: &SharedCatchUp, mapper: &Mapper, ev: &ProtoOaExecutionEvent) {
     let mut s = shared.lock();
     if s.state == AccountLinkState::Current {
         let ms = ev
             .deal
             .iter()
+            .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
             .map(|d| d.execution_timestamp)
-            .chain(ev.order.iter().filter_map(|o| o.utc_last_update_timestamp))
+            .chain(
+                ev.order
+                    .iter()
+                    .filter(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id))
+                    .filter_map(|o| o.utc_last_update_timestamp),
+            )
             .chain(
                 ev.position
                     .iter()
+                    .filter(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id))
                     .filter_map(|p| p.utc_last_update_timestamp),
             )
             .max();
@@ -455,6 +486,7 @@ fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
 
 /// A single mapping path for both ordinary and held events. The return value asks for a fresh comparison.
 fn live(
+    shared: &SharedCatchUp,
     ev: &ProtoOaExecutionEvent,
     mapper: &Mapper,
     sender: &EventSender<ExecutionEvent>,
@@ -474,6 +506,7 @@ fn live(
                 && let Some(d) = &ev.deal
             {
                 seen.insert(d.deal_id);
+                shared.lock().delivered_deals.insert(d.deal_id);
             }
             let _ = sender.send(ExecutionEvent::Order(e));
         }
@@ -493,12 +526,14 @@ fn live(
             ExecutionReport::Fill(f) => {
                 if let Ok(id) = f.trade_id.as_str().parse() {
                     seen.insert(id);
+                    shared.lock().delivered_deals.insert(id);
                 }
             }
             ExecutionReport::OrderWithFills(_, fills) => {
                 for f in fills {
                     if let Ok(id) = f.trade_id.as_str().parse() {
                         seen.insert(id);
+                        shared.lock().delivered_deals.insert(id);
                     }
                 }
             }
@@ -589,13 +624,15 @@ fn hand_over(
                         | OrderStatus::Expired
                         | OrderStatus::Rejected
                 );
-                if ended && matching.is_none() && !missing_deals(o, &read.deals) && fills.is_empty()
-                {
+                if ended && matching.is_none() && fills.is_empty() {
                     continue;
                 }
                 reported.insert(
                     o.order_id,
-                    (ended, o.utc_last_update_timestamp.unwrap_or(0)),
+                    (
+                        ended && !missing_deals(o, &read.deals),
+                        o.utc_last_update_timestamp.unwrap_or(0),
+                    ),
                 );
                 for f in &fills {
                     if let Ok(id) = f.trade_id.as_str().parse() {
@@ -678,7 +715,7 @@ pub(super) async fn pump(
     restart: bool,
 ) {
     let _link = PumpLink(&shared);
-    let mut seen = HashSet::new();
+    let mut seen = shared.lock().delivered_deals.clone();
     let mut pending = restart;
     let mut compare_live = false;
     let mut delay = Duration::from_secs(1);
@@ -707,7 +744,7 @@ pub(super) async fn pump(
                     event = events.recv() => match event {
                         Ok(SessionEvent::Execution(ev)) => held.push_back(ev),
                         Ok(SessionEvent::Disconnected) => { shared.lost(); interrupted = true; break Err(anyhow!("link lost during catch-up")); },
-                        Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => { for ev in held { live(&ev, &mapper, &sender, &counters, &mut seen); } return; },
+                        Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => { for ev in held { live(&shared, &ev, &mapper, &sender, &counters, &mut seen); } return; },
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             counters.events_lagged.fetch_add(n, Ordering::Relaxed);
                             shared.lost(); interrupted = true;
@@ -728,7 +765,7 @@ pub(super) async fn pump(
                     }
                     Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::TryRecvError::Closed) => {
                         for ev in held {
-                            live(&ev, &mapper, &sender, &counters, &mut seen);
+                            live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                         }
                         return;
                     }
@@ -758,6 +795,7 @@ pub(super) async fn pump(
                         .collect();
                     seen.extend(std::mem::take(&mut shared.lock().startup_deals));
                     let applied = hand_over(&read, &mapper, &sender, &counters, &mut seen);
+                    shared.lock().delivered_deals.extend(seen.iter().copied());
                     let mut later = HashSet::new();
                     for (ev, refusal) in held {
                         if let Some((events, dropped)) = refusal {
@@ -789,16 +827,18 @@ pub(super) async fn pump(
                         );
                         if !drop {
                             later.extend(touched(&ev));
-                            live(&ev, &mapper, &sender, &counters, &mut seen);
+                            live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                         }
                     }
                     let venue_ms = read
                         .deals
                         .iter()
+                        .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
                         .map(|d| d.execution_timestamp)
                         .chain(
                             read.orders
                                 .values()
+                                .filter(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id))
                                 .filter_map(|o| o.utc_last_update_timestamp),
                         )
                         .chain(
@@ -826,7 +866,7 @@ pub(super) async fn pump(
                 Err(e) => {
                     log::warn!("catch-up read failed: {e}");
                     for ev in held {
-                        live(&ev, &mapper, &sender, &counters, &mut seen);
+                        live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                     }
                     retry = tokio::time::Instant::now() + delay;
                     delay = next_backoff(delay, Duration::from_secs(30));
@@ -850,13 +890,13 @@ pub(super) async fn pump(
                     }
                     result = &mut snapshot => {
                         match result {
-                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare(snapshot, later, false); }
+                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); let permanent = shared.lock().permanent; shared.compare(snapshot, later, permanent); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
                         }
                         break;
                     }
                     event = events.recv() => match event {
-                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); advance(&shared, &ev); again |= live(&ev, &mapper, &sender, &counters, &mut seen); }
+                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
                         Ok(SessionEvent::Disconnected) => { shared.lost(); break; }
                         Err(broadcast::error::RecvError::Lagged(n)) => { counters.events_lagged.fetch_add(n, Ordering::Relaxed); shared.lost(); pending = true; break; }
                         Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => return,
@@ -877,9 +917,9 @@ pub(super) async fn pump(
             event = events.recv() => match event {
                 Ok(SessionEvent::Execution(ev)) => {
                     shared.touch(&ev);
-                    let fill = live(&ev, &mapper, &sender, &counters, &mut seen);
+                    let fill = live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                     if shared.state() == AccountLinkState::Current {
-                        advance(&shared, &ev);
+                        advance(&shared, &mapper, &ev);
                         compare_live |= fill;
                     }
                 }
@@ -989,12 +1029,12 @@ mod tests {
             CatchUpOrder {
                 venue_order_id: None,
                 client_order_id: ClientOrderId::from("wrong"),
-                position_id: Some(701),
+                close_position_id: Some(701),
             },
             CatchUpOrder {
                 venue_order_id: Some(501),
                 client_order_id: ClientOrderId::from("right"),
-                position_id: Some(701),
+                close_position_id: Some(701),
             },
         ];
         let events = deliver(
@@ -1024,7 +1064,7 @@ mod tests {
         let pending = CatchUpOrder {
             venue_order_id: None,
             client_order_id: ClientOrderId::from("close"),
-            position_id: Some(701),
+            close_position_id: Some(701),
         };
         let mut add = order(501);
         add.closing_order = Some(false);
@@ -1129,5 +1169,52 @@ mod tests {
                 .is_err()
         );
         assert!(shared.take_order_request().is_none());
+    }
+    #[test]
+    fn correction2_unknown_terminal_without_fills_is_silent_even_if_deals_missing() {
+        let mapper = mapper();
+        let mut ended = order(501);
+        ended.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+        ended.executed_volume = Some(100_000);
+        assert!(deliver(&mapper, vec![ended], vec![], &mut HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn correction2_missing_deals_do_not_suppress_held_terminal_events() {
+        let mapper = mapper();
+        let mut ended = order(501);
+        ended.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+        ended.executed_volume = Some(100_000);
+        let read = Read {
+            orders: HashMap::from([(501, ended)]),
+            deals: vec![],
+            snapshot: ProtoOaReconcileRes::default(),
+            node_orders: vec![CatchUpOrder {
+                venue_order_id: Some(501),
+                client_order_id: ClientOrderId::from("close"),
+                close_position_id: Some(701),
+            }],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let applied = hand_over(
+            &read,
+            &mapper,
+            &tx.into(),
+            &Counters::default(),
+            &mut HashSet::new(),
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(!suppress(
+            ProtoOaExecutionType::OrderCancelled as i32,
+            false,
+            false,
+            applied.reported[&501].0,
+            true,
+            false
+        ));
     }
 }
