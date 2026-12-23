@@ -162,7 +162,8 @@ it stops and loads it when it starts, so held orders survive a restart.
   reservation; `panic_close` treats it like any other working order.
 - Logged once at startup with its `client_order_id`, and not reported: a restored order that is not closed and has
   no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
-  that is still `initialized`. `panic_close` still cancels the ones on configured accounts.
+  that is still `initialized` (except a netting primary that was being sent, below). `panic_close` still cancels the
+  ones on configured accounts.
 - Netting legs also carry `tickbrew.intent=submit|close|keep_long|keep_short`. The engine restores every
   open child of the command, its close reservations and its submit/virtual-close/keep identity. Repeats send
   `command_received` with `duplicate: true` and an empty `client_order_id`; cancel and modify of an intent are
@@ -171,8 +172,14 @@ it stops and loads it when it starts, so held orders survive a restart.
   are refused and triggered held orders are denied with `intent_unknown: <command_id>`. Virtual close, keep
   and CLX remain allowed. Terminal leg outcomes clear the unknown; CLX adopts restored close legs.
 - Order records and initial position membership are rebuilt before subscribing to quotes, with the execution
-  algorithm running. A restored `Released` primary has no recoverable plan and is denied with `stopped: restart`;
-  that denial is reported normally. A `raw` account with an open restored `TICKBREW-NETTING` order exits with status 2.
+  algorithm running. A restored primary that was released and never submitted has no recoverable plan and is denied
+  with `stopped: restart`, before any quote; it is never held, triggered or sent again, and its snapshot says
+  `released`. That denial is reported normally. A `raw` account with an open restored `TICKBREW-NETTING` order exits with status 2.
+- A netting primary that was submitted (as the last close or as an entry) is restored as an intent leg: its
+  submitted order type, its quantity as sent, its prices as last modified, `closes_position` for a close, custody
+  `venue` and the command identity. Before sending it the engine writes all of this, with the `tickbrew.intent` and
+  `tickbrew.closes` tags, into the order's `OrderInitialized`, the only event the cache database keeps of its
+  history before the submission.
 - Every restored child gets its own `order_snapshot`, with `closes_position` for closes on snapshots and subsequent
   events. Without a replayed plan, the Gateway groups distinct child ids into one leg per child under the command.
 - Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
