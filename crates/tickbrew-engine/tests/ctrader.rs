@@ -2462,6 +2462,12 @@ fn order_events_during_a_comparison_leave_a_real_difference_incomplete() {
                 .server
                 .push(wrap(P::ProtoOaExecutionEvent as u32, &event, None));
         }
+        // The cancel on the line proves that the three events were processed.
+        line.read_until(|m| {
+            m["type"] == "external_order"
+                && m["venue_order_id"] == "805"
+                && m["state"] == "canceled"
+        });
         wait_recovery_log(&d.engine, "Incomplete", 0);
         let log = std::fs::read_to_string(&d.engine.log).unwrap();
         assert_eq!(

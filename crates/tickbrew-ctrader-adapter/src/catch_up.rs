@@ -170,15 +170,15 @@ impl SharedCatchUp {
         s.window_from_ms
     }
     /// True when a pending comparison now leaves something out, which is then not proven.
-    fn touch(&self, ev: &ProtoOaExecutionEvent) -> bool {
-        let positions = touched(ev);
+    fn touch(&self, ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> bool {
+        let positions = touched(ev, mapper);
         let mut s = self.lock();
         let Some(c) = &mut s.comparison else {
             return false;
         };
         let left_out = !positions.is_empty();
         c.touched_positions.extend(positions);
-        c.touched_symbols.extend(touched_symbols(ev));
+        c.touched_symbols.extend(touched_symbols(ev, mapper));
         left_out
     }
     pub(crate) fn startup_complete(
@@ -539,13 +539,16 @@ fn advance(shared: &SharedCatchUp, mapper: &Mapper, ev: &ProtoOaExecutionEvent) 
     }
 }
 
-/// Only an executed deal changes a position: the ids an event carries without one touch nothing.
-fn dealt(ev: &ProtoOaExecutionEvent) -> bool {
-    ev.deal.as_ref().is_some_and(executed)
+/// Only an executed deal of a configured symbol changes a position in scope: the ids an event
+/// carries without one touch nothing.
+fn dealt(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> bool {
+    ev.deal
+        .as_ref()
+        .is_some_and(|d| executed(d) && mapper.symbols.contains_key(&d.symbol_id))
 }
 
-fn touched_symbols(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
-    if !dealt(ev) {
+fn touched_symbols(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> HashSet<i64> {
+    if !dealt(ev, mapper) {
         return HashSet::new();
     }
     ev.position
@@ -561,8 +564,8 @@ fn touched_symbols(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
         .collect()
 }
 
-fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
-    if !dealt(ev) {
+fn touched(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> HashSet<i64> {
+    if !dealt(ev, mapper) {
         return HashSet::new();
     }
     ev.position
@@ -940,8 +943,8 @@ pub(super) async fn pump(
                             }),
                         );
                         if !drop {
-                            later.extend(touched(&ev));
-                            later_symbols.extend(touched_symbols(&ev));
+                            later.extend(touched(&ev, &mapper));
+                            later_symbols.extend(touched_symbols(&ev, &mapper));
                             live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                         }
                     }
@@ -1021,7 +1024,7 @@ pub(super) async fn pump(
                         break;
                     }
                     event = events.recv() => match event {
-                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); later_symbols.extend(touched_symbols(&ev)); shared.touch(&ev); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
+                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev, &mapper)); later_symbols.extend(touched_symbols(&ev, &mapper)); shared.touch(&ev, &mapper); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
                         Ok(SessionEvent::Disconnected) => { shared.lost(); break; }
                         Err(broadcast::error::RecvError::Lagged(n)) => { counters.events_lagged.fetch_add(n, Ordering::Relaxed); shared.lost(); pending = true; break; }
                         Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => return,
@@ -1043,7 +1046,7 @@ pub(super) async fn pump(
             event = events.recv() => match event {
                 Ok(SessionEvent::Execution(ev)) => {
                     // Also a tracked order's fill, which `live` does not count.
-                    compare_live |= shared.touch(&ev);
+                    compare_live |= shared.touch(&ev, &mapper);
                     let fill = live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                     if shared.state() == AccountLinkState::Current {
                         advance(&shared, &mapper, &ev);
@@ -1086,9 +1089,10 @@ mod tests {
             }),
             ..Default::default()
         };
+        let mapper = mapper();
         let untouched = |ev: &ProtoOaExecutionEvent| {
-            assert_eq!(touched(ev), HashSet::new(), "{ev:?}");
-            assert_eq!(touched_symbols(ev), HashSet::new(), "{ev:?}");
+            assert_eq!(touched(ev, &mapper), HashSet::new(), "{ev:?}");
+            assert_eq!(touched_symbols(ev, &mapper), HashSet::new(), "{ev:?}");
         };
         untouched(&ev);
         ev.deal = Some(ProtoOaDeal {
@@ -1100,8 +1104,11 @@ mod tests {
         });
         untouched(&ev);
         ev.deal.as_mut().unwrap().deal_status = ProtoOaDealStatus::Filled as i32;
-        assert_eq!(touched(&ev), HashSet::from([701]));
-        assert_eq!(touched_symbols(&ev), HashSet::from([1]));
+        assert_eq!(touched(&ev, &mapper), HashSet::from([701]));
+        assert_eq!(touched_symbols(&ev, &mapper), HashSet::from([1]));
+        // Symbol 99 is not configured.
+        ev.deal.as_mut().unwrap().symbol_id = 99;
+        untouched(&ev);
     }
 
     #[test]
