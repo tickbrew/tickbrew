@@ -758,6 +758,8 @@ struct OrderMeta {
     closed: Cell<bool>,
     /// How many events of the order's history were already handled (the highest handled position plus one).
     handled: Cell<usize>,
+    /// Cached target at restart; the common close classifier decides whether it is a close.
+    restored_position: Option<(String, OrderSide)>,
 }
 
 /// Where an order stands in its conversion to a market order. An order is converted at most once.
@@ -1141,6 +1143,7 @@ impl OrderMeta {
             triggered_sent: Cell::new(false),
             closed: Cell::new(false),
             handled: Cell::new(0),
+            restored_position: None,
         }
     }
 
@@ -1386,6 +1389,12 @@ fn closing_position(order: &OrderAny, meta: &OrderMeta) -> Option<String> {
         .get(&order.client_order_id().to_string())
         .and_then(|record| record.closes_position.clone())
         .or_else(|| parse_order_tags(order).and_then(|tags| tags.closes_position))
+        .or_else(|| {
+            let (id, side) = meta.restored_position.as_ref()?;
+            let tags = parse_order_tags(order)?;
+            (restored_intent_identity(order, &tags).is_some() && *side != order.order_side())
+                .then(|| id.clone())
+        })
 }
 
 /// Who holds the order as of the last event of `order`'s history: the emulator from its `emulated` event until
@@ -2005,6 +2014,178 @@ fn subscribe_order_reports(
     );
 }
 
+/// The emulator can request quotes during its own startup. Delay those venue subscriptions until
+/// the driver has rebuilt metadata and classified positions, as well as waiting for Running.
+#[derive(Clone, Default)]
+struct StartupQuotes(Rc<RefCell<Vec<Rc<RefCell<StartupDataClient>>>>>);
+impl std::fmt::Debug for StartupQuotes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartupQuotes").finish_non_exhaustive()
+    }
+}
+struct StartupDataClient {
+    inner: Option<Box<dyn nautilus_common::clients::DataClient>>,
+    pending: Vec<nautilus_common::messages::data::SubscribeQuotes>,
+    ready: bool,
+}
+struct StartupClient(Rc<RefCell<StartupDataClient>>);
+impl StartupQuotes {
+    fn open(&self) -> anyhow::Result<()> {
+        for client in self.0.borrow().iter() {
+            let mut client = client.borrow_mut();
+            client.ready = true;
+            let pending = std::mem::take(&mut client.pending);
+            for command in pending {
+                client
+                    .inner
+                    .as_mut()
+                    .expect("connected data client")
+                    .subscribe_quotes(command)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl nautilus_common::factories::DataClientFactory for StartupQuotes {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn nautilus_common::factories::ClientConfig,
+        cache: nautilus_common::cache::CacheView,
+        clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
+    ) -> anyhow::Result<Box<dyn nautilus_common::clients::DataClient>> {
+        let inner = nautilus_common::factories::DataClientFactory::create(
+            &CtraderDataClientFactory,
+            name,
+            config,
+            cache,
+            clock,
+        )?;
+        let client = Rc::new(RefCell::new(StartupDataClient {
+            inner: Some(inner),
+            pending: Vec::new(),
+            ready: false,
+        }));
+        self.0.borrow_mut().push(Rc::clone(&client));
+        Ok(Box::new(StartupClient(client)))
+    }
+    fn name(&self) -> &str {
+        "CTRADER"
+    }
+    fn config_type(&self) -> &str {
+        "CtraderDataClientConfig"
+    }
+}
+#[async_trait::async_trait(?Send)]
+impl nautilus_common::clients::DataClient for StartupClient {
+    fn client_id(&self) -> ClientId {
+        self.0
+            .borrow()
+            .inner
+            .as_ref()
+            .expect("data client")
+            .client_id()
+    }
+    fn venue(&self) -> Option<nautilus_model::identifiers::Venue> {
+        self.0.borrow().inner.as_ref().expect("data client").venue()
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .inner
+            .as_mut()
+            .expect("data client")
+            .start()
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .inner
+            .as_mut()
+            .expect("data client")
+            .stop()
+    }
+    fn reset(&mut self) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .inner
+            .as_mut()
+            .expect("data client")
+            .reset()
+    }
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        self.0
+            .borrow_mut()
+            .inner
+            .as_mut()
+            .expect("data client")
+            .dispose()
+    }
+    fn is_connected(&self) -> bool {
+        self.0
+            .borrow()
+            .inner
+            .as_ref()
+            .is_some_and(|inner| inner.is_connected())
+    }
+    fn is_disconnected(&self) -> bool {
+        self.0
+            .borrow()
+            .inner
+            .as_ref()
+            .is_none_or(|inner| inner.is_disconnected())
+    }
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        let mut inner = self.0.borrow_mut().inner.take().expect("data client");
+        let result = inner.connect().await;
+        self.0.borrow_mut().inner = Some(inner);
+        result
+    }
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        let mut inner = self.0.borrow_mut().inner.take().expect("data client");
+        let result = inner.disconnect().await;
+        self.0.borrow_mut().inner = Some(inner);
+        result
+    }
+    fn subscribe_quotes(
+        &mut self,
+        command: nautilus_common::messages::data::SubscribeQuotes,
+    ) -> anyhow::Result<()> {
+        let mut client = self.0.borrow_mut();
+        if client.ready {
+            client
+                .inner
+                .as_mut()
+                .expect("data client")
+                .subscribe_quotes(command)
+        } else {
+            client.pending.push(command);
+            Ok(())
+        }
+    }
+    fn unsubscribe_quotes(
+        &mut self,
+        command: &nautilus_common::messages::data::UnsubscribeQuotes,
+    ) -> anyhow::Result<()> {
+        let mut client = self.0.borrow_mut();
+        if client.ready {
+            client
+                .inner
+                .as_mut()
+                .expect("data client")
+                .unsubscribe_quotes(command)
+        } else {
+            client.pending.retain_mut(|pending| {
+                pending
+                    .instrument_ids
+                    .retain(|id| !command.instrument_ids.contains(id));
+                !pending.instrument_ids.is_empty()
+            });
+            Ok(())
+        }
+    }
+}
+
 async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
@@ -2054,6 +2235,7 @@ async fn run_node(
         ctrader.push(runtime);
         clients.push((data, exec));
     }
+    let startup_quotes = StartupQuotes::default();
     let cache_database = config.config.cache_database.clone();
     let built = (|| -> anyhow::Result<LiveNode> {
         if let Some(database) = &cache_database {
@@ -2102,7 +2284,7 @@ async fn run_node(
             builder = builder
                 .add_data_client(
                     Some(CTRADER_VENUE.into()),
-                    Box::new(CtraderDataClientFactory),
+                    Box::new(startup_quotes.clone()),
                     Box::new(data),
                 )?
                 .add_exec_client(
@@ -2280,6 +2462,7 @@ async fn run_node(
     let cache = node.kernel().cache();
     let driver_task = tokio::task::spawn_local(driver(
         config,
+        startup_quotes,
         releases,
         release_wake,
         accounts,
@@ -2326,6 +2509,7 @@ async fn run_node(
 #[allow(clippy::too_many_arguments)]
 async fn driver(
     mut config: NodeConfig,
+    startup_quotes: StartupQuotes,
     releases: Releases,
     release_wake: Rc<tokio::sync::Notify>,
     accounts: Vec<AccountDef>,
@@ -2373,30 +2557,6 @@ async fn driver(
             handle.stop();
             configuration_error(&ready, format!("account {}: {reason}", account.name));
             return;
-        }
-    }
-
-    // The cTrader accounts are announced, and their quotes asked for, before the engine reports ready: the
-    // announcement then precedes everything a client can learn from the engine.
-    for runtime in &ctrader {
-        let announced = async {
-            let update = runtime.announcement().await?;
-            runtime.subscribe_quotes().await?;
-            anyhow::Ok(update)
-        }
-        .await;
-        match announced {
-            Ok(update) => {
-                let _ = out.send(update);
-            }
-            Err(e) => {
-                handle.stop();
-                answer(
-                    &ready,
-                    Err(format!("cTrader account {}: {e:#}", runtime.account.name)),
-                );
-                return;
-            }
         }
     }
 
@@ -2473,27 +2633,6 @@ async fn driver(
             }
         }
     }
-    // First quotes before any command so the sandbox matching engines exist before orders arrive.
-    emit_quotes(&mut config);
-    let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>, config: &NodeConfig| {
-        accounts.iter().filter(|a| !a.ctrader).all(|a| {
-            config.config.instruments.iter().all(|i| {
-                cache
-                    .borrow()
-                    .quote(&instrument_id(&i.symbol, &a.venue))
-                    .is_some()
-            })
-        })
-    };
-    let waited = tokio::time::Instant::now();
-    while !quoted(&cache, &config) {
-        if waited.elapsed() > Duration::from_secs(10) {
-            handle.stop();
-            answer(&ready, Err("initial quotes never reached the cache".into()));
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
     // Orders restored from the cache database keep their ids: new ids continue after the highest of today's.
     if let Ok(cache) = cache.try_borrow() {
         let ids: Vec<String> = cache
@@ -2537,6 +2676,62 @@ async fn driver(
     for line in initial_virtuals {
         let _ = out.send(line);
     }
+    let mut intents = restored_intents(&cache.borrow(), &accounts, &commands, &virtuals);
+    deny_restarted_primaries(&cache);
+    // The cTrader accounts are announced, and their quotes asked for, before the engine reports ready: the
+    // announcement then precedes everything a client can learn from the engine.
+    for runtime in &ctrader {
+        let announced = async {
+            let update = runtime.announcement().await?;
+            runtime.subscribe_quotes().await?;
+            anyhow::Ok(update)
+        }
+        .await;
+        match announced {
+            Ok(update) => {
+                let _ = out.send(update);
+            }
+            Err(e) => {
+                handle.stop();
+                answer(
+                    &ready,
+                    Err(format!("cTrader account {}: {e:#}", runtime.account.name)),
+                );
+                return;
+            }
+        }
+    }
+
+    if let Err(error) = startup_quotes.open() {
+        handle.stop();
+        answer(
+            &ready,
+            Err(format!("startup quote subscriptions: {error:#}")),
+        );
+        return;
+    }
+
+    // First quotes before any command so the sandbox matching engines exist before orders arrive.
+    emit_quotes(&mut config);
+    let quoted = |cache: &Rc<RefCell<nautilus_common::cache::Cache>>, config: &NodeConfig| {
+        accounts.iter().filter(|a| !a.ctrader).all(|a| {
+            config.config.instruments.iter().all(|i| {
+                cache
+                    .borrow()
+                    .quote(&instrument_id(&i.symbol, &a.venue))
+                    .is_some()
+            })
+        })
+    };
+    let waited = tokio::time::Instant::now();
+    while !quoted(&cache, &config) {
+        if waited.elapsed() > Duration::from_secs(10) {
+            handle.stop();
+            answer(&ready, Err("initial quotes never reached the cache".into()));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     answer(&ready, Ok(()));
     let mut pending = None;
 
@@ -2546,7 +2741,6 @@ async fn driver(
     ticker.tick().await; // the first tick completes immediately
     // Panic closes in progress, looked at every few milliseconds while there is one.
     let mut clx_runs: Vec<ClxRun> = Vec::new();
-    let mut intents: Vec<MarketIntent> = Vec::new();
     let mut clx_ticker = tokio::time::interval(Duration::from_millis(10));
     clx_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let clx_deadline = config.config.clx_deadline();
@@ -2823,6 +3017,25 @@ fn handle_close(
         }
     } else {
         close_position(spec, cache, trader_id, meta, out);
+    }
+}
+
+fn deny_restarted_primaries(cache: &Rc<RefCell<nautilus_common::cache::Cache>>) {
+    // Released primaries have no recoverable plan. Metadata must exist before denying them.
+    let abandoned: Vec<_> = cache
+        .borrow()
+        .orders(None, None, None, None, None)
+        .into_iter()
+        .filter(|o| {
+            o.is_primary()
+                && o.status() == OrderStatus::Released
+                && o.exec_algorithm_id()
+                    .is_some_and(|id| id.as_str() == NETTING_ALGORITHM_ID)
+        })
+        .map(|o| o.clone())
+        .collect();
+    for order in abandoned {
+        deny_primary(&order, "stopped: restart");
     }
 }
 
@@ -3930,6 +4143,7 @@ fn held_by_emulator(order: &OrderAny) -> bool {
 const ACCOUNT_TAG: &str = "tickbrew.account=";
 const COMMAND_TAG: &str = "tickbrew.command=";
 const CLOSES_TAG: &str = "tickbrew.closes=";
+const INTENT_TAG: &str = "tickbrew.intent=";
 const POLICY_TAG: &str = "tickbrew.stop_in_market=";
 
 struct OrderTags {
@@ -3937,6 +4151,7 @@ struct OrderTags {
     command_id: String,
     closes_position: Option<String>,
     stop_in_market: StopInMarket,
+    intent: Option<String>,
 }
 
 fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
@@ -3949,12 +4164,27 @@ fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
     Some(OrderTags {
         account: value(ACCOUNT_TAG).map(str::to_owned),
         command_id: value(COMMAND_TAG)?.into(),
+        intent: value(INTENT_TAG).map(str::to_owned),
         closes_position: value(CLOSES_TAG).map(str::to_owned),
         stop_in_market: if value(POLICY_TAG) == Some("market") {
             StopInMarket::Market
         } else {
             StopInMarket::Reject
         },
+    })
+}
+
+fn restored_intent_identity<'a>(order: &OrderAny, tags: &'a OrderTags) -> Option<&'a str> {
+    tags.intent.as_deref().or_else(|| {
+        (order
+            .exec_algorithm_id()
+            .is_some_and(|id| id.as_str() == NETTING_ALGORITHM_ID)
+            && (order.is_spawned()
+                || order
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, OrderEventAny::Released(_)))))
+        .then_some("submit")
     })
 }
 
@@ -4105,20 +4335,48 @@ fn rebuild_orders(
         if m.stop_limit && !m.local && !m.triggered_sent.get() {
             watch.borrow_mut().insert(id);
         }
-        snapshots.push(order_snapshot(&order, &m)?);
+        let intent = restored_intent_identity(&order, &tags);
+        m.restored_position = cache
+            .position_id(&id)
+            .and_then(|id| cache.position(id).map(|p| (id.to_string(), p.entry)));
+        let closes_position = closing_position(&order, &m);
         {
             let mut r = registry(commands);
             r.commands.insert(
                 command_key(&tags.command_id),
                 CommandEntry {
-                    kind: if tags.closes_position.is_some() {
+                    kind: if intent.is_some_and(|i| i != "submit")
+                        || (intent.is_none() && tags.closes_position.is_some())
+                    {
                         CommandKind::ClosePosition
                     } else {
                         CommandKind::Submit
                     },
-                    client_order_id: id.to_string(),
+                    client_order_id: if intent.is_some() {
+                        String::new()
+                    } else {
+                        id.to_string()
+                    },
                 },
             );
+            if let Some(identity) = intent {
+                let key = command_key(&tags.command_id);
+                r.netting_commands.insert(key.clone(), account.name.clone());
+                if identity != "submit" {
+                    r.close_keys.insert(
+                        key,
+                        (
+                            account.name.clone(),
+                            format!("virtual-{symbol}"),
+                            match identity {
+                                "keep_long" => Some(WireSide::Long),
+                                "keep_short" => Some(WireSide::Short),
+                                _ => None,
+                            },
+                        ),
+                    );
+                }
+            }
             r.orders.insert(
                 id.to_string(),
                 OrderRecord {
@@ -4129,11 +4387,12 @@ fn rebuild_orders(
                     cancel: None,
                     modify: None,
                     converting: false,
-                    closes_position: tags.closes_position,
+                    closes_position,
                     command_id: tags.command_id,
                 },
             );
         }
+        snapshots.push(order_snapshot(&order, &m)?);
         meta.borrow_mut().insert(id, m);
     }
     Ok(snapshots)
@@ -4380,17 +4639,10 @@ fn submit_order(
         }
     };
     if netting {
-        match &mut order {
-            OrderAny::Limit(o) => {
-                o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
-                o.exec_spawn_id = Some(client_order_id);
-            }
-            OrderAny::StopMarket(o) => {
-                o.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
-                o.exec_spawn_id = Some(client_order_id);
-            }
-            _ => unreachable!("only held limit and stop orders"),
-        }
+        let mut init = order.init_event().clone();
+        init.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+        init.exec_spawn_id = Some(client_order_id);
+        order = OrderAny::try_from(init).expect("valid held netting order");
     }
     let order_meta = OrderMeta::new(
         &spec.command_id,
@@ -4663,6 +4915,71 @@ fn start_close(
     Ok(())
 }
 
+/// Recover only the unresolved outcomes; a lost plan is never executed again.
+fn restored_intents(
+    cache: &nautilus_common::cache::Cache,
+    accounts: &[AccountDef],
+    commands: &Commands,
+    virtuals: &VirtualTracker,
+) -> Vec<MarketIntent> {
+    let r = registry(commands);
+    let mut intents: Vec<MarketIntent> = Vec::new();
+    for order in cache.orders(None, None, None, None, None) {
+        let Some(record) = r.orders.get(order.client_order_id().as_str()) else {
+            continue;
+        };
+        if order.is_closed()
+            || !r
+                .netting_commands
+                .contains_key(&command_key(&record.command_id))
+            || (order.is_primary() && order.status() == OrderStatus::Released)
+        {
+            continue;
+        }
+        let Some(account) = accounts.iter().find(|a| a.name == record.account) else {
+            continue;
+        };
+        let index = intents
+            .iter()
+            .position(|i| command_key(&i.command_id) == command_key(&record.command_id));
+        let index = index.unwrap_or_else(|| {
+            intents.push(MarketIntent {
+                commands: Arc::clone(commands),
+                command_id: record.command_id.clone(),
+                account: account.clone(),
+                symbol: record.symbol.clone(),
+                legs: Vec::new(),
+                stopped: true,
+                cycle: virtuals.borrow().open_cycle(&account.name, &record.symbol),
+                cycle_closed: false,
+                unknown_outcome_ts: None,
+            });
+            intents.len() - 1
+        });
+        intents[index].legs.push(IntentLeg {
+            wire: tickbrew_proto::NettingLeg {
+                client_order_id: order.client_order_id().to_string(),
+                kind: if record.closes_position.is_some() {
+                    tickbrew_proto::NettingLegKind::Close
+                } else {
+                    tickbrew_proto::NettingLegKind::Entry
+                },
+                side: if order.order_side() == OrderSide::Buy {
+                    Side::Buy
+                } else {
+                    Side::Sell
+                },
+                position_id: record.closes_position.clone(),
+                quantity: order.quantity().to_string(),
+                after_closes: false,
+            },
+            order: order.clone(),
+            state: IntentLegState::Unknown,
+        });
+    }
+    intents
+}
+
 #[derive(Clone, Copy)]
 enum IntentLegState {
     Waiting,
@@ -4926,7 +5243,7 @@ fn start_intent_action(
                 return;
             }
         };
-        let order = if leg.kind == tickbrew_proto::NettingLegKind::Close {
+        let mut order = if leg.kind == tickbrew_proto::NettingLegKind::Close {
             let close = CloseSpec {
                 command_id: spec.command_id.clone(),
                 client_order_id: id.clone(),
@@ -4974,6 +5291,21 @@ fn start_intent_action(
                 Err(NewOrderError::MissingPrice(_)) => unreachable!("market needs no price"),
             }
         };
+        // Every newly built leg carries the command identity needed after a cache restart.
+        {
+            let identity = match action {
+                None => "submit",
+                Some(None) => "close",
+                Some(Some(WireSide::Long)) => "keep_long",
+                Some(Some(WireSide::Short)) => "keep_short",
+                _ => unreachable!("keep has a side"),
+            };
+            let mut init = order.init_event().clone();
+            init.tags
+                .get_or_insert_with(Vec::new)
+                .push(ustr::Ustr::from(format!("{INTENT_TAG}{identity}").as_str()));
+            order = OrderAny::Market(MarketOrder::try_from(init).expect("valid market leg"));
+        }
         legs.push(IntentLeg {
             wire: tickbrew_proto::NettingLeg {
                 client_order_id: id,
@@ -6752,6 +7084,270 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn restart_quote_gate_defers_emulator_subscriptions_until_open() {
+        use nautilus_common::{
+            clients::DataClient,
+            messages::data::{SubscribeQuotes, UnsubscribeQuotes},
+        };
+        struct Feed(Rc<Cell<usize>>);
+        #[async_trait::async_trait(?Send)]
+        impl DataClient for Feed {
+            fn client_id(&self) -> ClientId {
+                ClientId::new("TEST")
+            }
+            fn venue(&self) -> Option<nautilus_model::identifiers::Venue> {
+                None
+            }
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reset(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn dispose(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn is_disconnected(&self) -> bool {
+                false
+            }
+            fn subscribe_quotes(&mut self, _: SubscribeQuotes) -> anyhow::Result<()> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let published = Rc::new(Cell::new(0));
+        let state = Rc::new(RefCell::new(StartupDataClient {
+            inner: Some(Box::new(Feed(Rc::clone(&published)))),
+            pending: vec![],
+            ready: false,
+        }));
+        let gate = StartupQuotes::default();
+        gate.0.borrow_mut().push(Rc::clone(&state));
+        let mut client = StartupClient(state);
+        let id = instrument_id("SYN", "SIM1");
+        let subscribe = || {
+            SubscribeQuotes::new(
+                id,
+                None,
+                Some(id.venue),
+                UUID4::new(),
+                1u64.into(),
+                None,
+                None,
+            )
+        };
+        client.subscribe_quotes(subscribe()).unwrap();
+        assert_eq!(published.get(), 0);
+        client
+            .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                id,
+                None,
+                Some(id.venue),
+                UUID4::new(),
+                2u64.into(),
+                None,
+                None,
+            ))
+            .unwrap();
+        client.subscribe_quotes(subscribe()).unwrap();
+        assert_eq!(published.get(), 0);
+        gate.open().unwrap();
+        assert_eq!(published.get(), 1);
+        client.subscribe_quotes(subscribe()).unwrap();
+        assert_eq!(published.get(), 2);
+        // A second open does not replay subscriptions already forwarded.
+        gate.open().unwrap();
+        assert_eq!(published.get(), 2);
+    }
+
+    #[test]
+    fn restart_held_stop_keeps_algorithm_in_saved_events() {
+        let sent = capture_trading_commands();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let clx = Clx::new(cache);
+        let mut spec = intent_test_spec(&clx, "held");
+        spec.order_type = OrderType::Stop;
+        spec.custody = Custody::Local;
+        spec.trigger_price = Some(Price::from("49.00"));
+        submit_order(
+            &spec,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &Watch::default(),
+            &clx.out,
+            true,
+        );
+        let id = ClientOrderId::from(spec.client_order_id.as_str());
+        let saved = clx.cache.borrow().order_owned(&id).unwrap();
+        let replay = OrderAny::from_events(saved.events().into_iter().cloned().collect()).unwrap();
+        assert_eq!(
+            replay.exec_algorithm_id(),
+            Some(NETTING_ALGORITHM_ID.into())
+        );
+        assert_eq!(replay.exec_spawn_id(), Some(id));
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn restart_open_close_leg_blocks_entries_until_outcome_and_clx_adopts_it() {
+        for panic in [false, true] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            let virtuals = intent_test_virtuals(&clx);
+            let mut original = vec![];
+            start_intent(
+                &intent_test_spec(&clx, "original"),
+                Default::default(),
+                &mut original,
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                &|| 10,
+                &|| 10,
+            );
+            let id = original[0].legs[0].order.client_order_id();
+            submitted(&clx.cache, id.as_str());
+            *registry(&clx.commands) = Registry::default();
+            clx.meta.borrow_mut().clear();
+            let snapshots = rebuild_orders(
+                &clx.cache.borrow(),
+                &[dev_account()],
+                &clx.commands,
+                &clx.meta,
+                &Watch::default(),
+            )
+            .unwrap();
+            assert!(snapshots.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot {closes_position:Some(p),..} if p == &target)));
+            let mut intents = restored_intents(
+                &clx.cache.borrow(),
+                &[dev_account()],
+                &clx.commands,
+                &virtuals,
+            );
+            while clx.rx.try_recv().is_ok() {}
+            start_intent(
+                &intent_test_spec(&clx, "blocked"),
+                Default::default(),
+                &mut intents,
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                &|| 11,
+                &|| 11,
+            );
+            assert!(
+                matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState, message,..} if message.starts_with("unknown outcome"))
+            );
+            assert_eq!(sent.borrow().len(), 1);
+            if panic {
+                let mut run = clx.start("panic", LONG);
+                assert!(!clx_step(&mut run, &clx.env(LONG)));
+                assert_eq!(sent.borrow().len(), 1, "restored close is adopted");
+            }
+            fill_intent_test_close(&clx, id, &target);
+            feed_closed_intent_member(&clx, &virtuals);
+            step_intent(
+                &mut intents[0],
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                LONG,
+                &|| 12,
+                &|| 12,
+            );
+            start_intent(
+                &intent_test_spec(&clx, "allowed"),
+                Default::default(),
+                &mut intents,
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                &|| 13,
+                &|| 13,
+            );
+            assert_eq!(sent.borrow().len(), 2);
+        }
+    }
+
+    #[test]
+    fn restart_keeps_all_intent_legs_and_the_command_identity() {
+        for identity in ["submit", "close", "keep_long", "keep_short"] {
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            for (id, closes) in [("entry", None), ("close", Some("P-1"))] {
+                let mut params = test_order_params(id);
+                params.order_type = OrderType::Market;
+                params.price = None;
+                params.closes_position = closes;
+                let mut order = new_order(&params).unwrap_or_else(|_| panic!("build"));
+                let mut init = order.init_event().clone();
+                init.tags.as_mut().unwrap().push(ustr::Ustr::from(
+                    format!("tickbrew.intent={identity}").as_str(),
+                ));
+                order = OrderAny::Market(MarketOrder::try_from(init).unwrap());
+                cache
+                    .borrow_mut()
+                    .add_order(order, None, None, false)
+                    .unwrap();
+                accepted(&cache, id);
+            }
+            let commands = Commands::default();
+            let snapshots = rebuild_orders(
+                &cache.borrow(),
+                &account_defs(&EngineConfig::dev()),
+                &commands,
+                &Meta::default(),
+                &Watch::default(),
+            )
+            .unwrap();
+            assert_eq!(snapshots.len(), 2);
+            let r = registry(&commands);
+            assert_eq!(r.orders.len(), 2);
+            assert_eq!(r.commands["cmd"].client_order_id, "");
+            assert_eq!(r.netting_commands["cmd"], "SIM-001");
+            assert_eq!(r.orders["close"].closes_position.as_deref(), Some("P-1"));
+            assert_eq!(
+                r.commands["cmd"].kind,
+                if identity == "submit" {
+                    CommandKind::Submit
+                } else {
+                    CommandKind::ClosePosition
+                }
+            );
+            if identity != "submit" {
+                assert_eq!(
+                    r.close_keys["cmd"],
+                    (
+                        "SIM-001".into(),
+                        "virtual-SYN".into(),
+                        match identity {
+                            "keep_long" => Some(WireSide::Long),
+                            "keep_short" => Some(WireSide::Short),
+                            _ => None,
+                        }
+                    )
+                );
+            }
+            assert!(snapshots.iter().any(|s| matches!(s, EngineMessage::OrderSnapshot {client_order_id, closes_position: Some(p), ..} if client_order_id == "close" && p == "P-1")));
+        }
     }
 
     #[test]
@@ -10220,6 +10816,25 @@ mod tests {
             let meta = Meta::default();
             let commands = Commands::default();
             let id = ClientOrderId::from("O-pending-proof");
+            if matches!(mode, 17..=19) {
+                let mut params = test_order_params(id.as_str());
+                params.order_type = OrderType::Stop;
+                params.price = None;
+                params.trigger_price = Some(Price::from(if mode == 17 {"51.00"} else {"1.00"}));
+                params.emulation_trigger = Some(TriggerType::BidAsk);
+                params.side = OrderSide::Sell;
+                let order = new_order(&params).unwrap_or_else(|_| panic!("held stop"));
+                let mut init = order.init_event().clone();
+                init.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+                init.exec_spawn_id = Some(id);
+                let mut held = OrderAny::try_from(init).unwrap();
+                held.apply(OrderEventAny::Emulated(nautilus_model::events::OrderEmulated::new(
+                    trader, StrategyId::from(STRATEGY_ID), params.instrument_id, id,
+                    UUID4::new(), 2u64.into(), 2u64.into()))).unwrap();
+                cache.borrow_mut().add_order(held, None, Some(ClientId::new(&account.venue)), false).unwrap();
+                let snapshots = rebuild_orders(&cache.borrow(), std::slice::from_ref(&account), &commands, &meta, &Watch::default()).unwrap();
+                assert_eq!(snapshots.len(), 1);
+            }
             meta.borrow_mut().insert(id, OrderMeta::new("proof", id.as_str(), &commands,
                 &account.name, "SYN", kind, StopInMarket::Reject).held_locally());
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -10244,6 +10859,44 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     let client = ClientId::new(&account.venue);
+                    if mode == 18 || mode == 19 {
+                        assert!(released.borrow().is_empty());
+                        let out = Output::Test(tx.clone());
+                        if mode == 18 {
+                            modify(&ModifySpec {command_id:"modify".into(), client_order_id:id.to_string(), account:account.clone(),
+                                quantity:Some(Quantity::from("2")), price:None, trigger_price:Some(Price::from("2.00")),
+                                stop_in_market:StopInMarket::Reject, commands:Arc::clone(&commands)}, &cache, trader, &meta, &out);
+                            while cache.borrow().order(&id).unwrap().quantity() != Quantity::from("2") { tokio::time::sleep(Duration::from_millis(5)).await; }
+                            cancel(&CancelSpec {command_id:"cancel".into(), client_order_id:id.to_string(), account:account.clone(), commands:Arc::clone(&commands)}, &cache, trader, &out);
+                        } else {
+                            let clx = Clx::new(Rc::clone(&cache));
+                            rebuild_orders(&cache.borrow(), std::slice::from_ref(&account), &clx.commands, &clx.meta, &Watch::default()).unwrap();
+                            let mut run = clx.start("panic-restored-held", Duration::from_secs(60));
+                            while !clx_step(&mut run, &clx.env(Duration::from_secs(60))) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                        }
+                        while !cache.borrow().order(&id).unwrap().is_closed() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                        let lines: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                        assert_eq!(lines.iter().filter(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Canceled,..})).count(), 1, "{lines:?}");
+                        if mode == 18 { assert_eq!(lines.iter().filter(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Updated,..})).count(), 1, "{lines:?}"); }
+                        assert!(released.borrow().is_empty());
+                        assert!(!fatal.raised());
+                        return;
+                    }
+                    if mode == 17 {
+                        while released.borrow().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                        let virtuals: VirtualTracker = Rc::default();
+                        let mut intents = vec![];
+                        let settings = tickbrew_proto::AccountSettings { position_mode: tickbrew_proto::settings::PositionMode::Netting, ..Default::default() };
+                        drive_releases(&released, std::slice::from_ref(&account), &[(account.name.clone(), settings)].into(),
+                            &mut intents, &virtuals, &cache, trader, &meta, &Output::Test(tx.clone()), &commands, &[], &now_ns, &|| 0);
+                        while !cache.borrow().order(&id).unwrap().is_closed() { tokio::time::sleep(Duration::from_millis(5)).await; }
+                        let lines: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                        assert_eq!(lines.iter().filter(|m| matches!(m, EngineMessage::NettingPlan {..})).count(), 1, "{lines:?}");
+                        assert_eq!(lines.iter().filter(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Filled,..})).count(), 1, "{lines:?}");
+                        assert_eq!(lines.iter().filter(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Released,..})).count(), 1, "{lines:?}");
+                        assert!(!fatal.raised());
+                        return;
+                    }
                     let position = if mode == 1 || mode >= 4 {
                         let mut params = test_order_params("proof-open");
                         params.order_type = OrderType::Market;
@@ -10446,6 +11099,106 @@ mod tests {
             }),
         );
         let out = Output::Test(tx.clone());
+        if mode == 20 {
+            let mut params = test_order_params("restored-leg");
+            params.command_id = "unresolved";
+            params.order_type = OrderType::Market;
+            params.price = None;
+            let order = new_order(&params).unwrap_or_else(|_| panic!("leg"));
+            let mut init = order.init_event().clone();
+            init.tags
+                .as_mut()
+                .unwrap()
+                .push(ustr::Ustr::from("tickbrew.intent=submit"));
+            cache
+                .borrow_mut()
+                .add_order(OrderAny::try_from(init).unwrap(), None, None, false)
+                .unwrap();
+            accepted(cache, "restored-leg");
+            *registry(commands) = Registry::default();
+            meta.borrow_mut().clear();
+            rebuild_orders(
+                &cache.borrow(),
+                std::slice::from_ref(account),
+                commands,
+                meta,
+                &Watch::default(),
+            )
+            .unwrap();
+            let mut restored = restored_intents(
+                &cache.borrow(),
+                std::slice::from_ref(account),
+                commands,
+                &virtuals,
+            );
+            while rx.try_recv().is_ok() {}
+            drive_releases(
+                releases,
+                std::slice::from_ref(account),
+                &[(account.name.clone(), settings)].into(),
+                &mut restored,
+                &virtuals,
+                cache,
+                trader,
+                meta,
+                &out,
+                commands,
+                &[],
+                &now_ns,
+                &|| 0,
+            );
+            let lines: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                matches!(&lines[0], EngineMessage::OrderEvent {event:OrderEventKind::Denied,reason:Some(reason),..} if reason == "intent_unknown: unresolved")
+            );
+            assert!(sent.borrow().is_empty());
+            return;
+        }
+        if mode == 16 {
+            *registry(commands) = Registry::default();
+            meta.borrow_mut().clear();
+            let snapshots = rebuild_orders(
+                &cache.borrow(),
+                std::slice::from_ref(account),
+                commands,
+                meta,
+                &Watch::default(),
+            )
+            .unwrap();
+            assert_eq!(snapshots.len(), 1);
+            while rx.try_recv().is_ok() {}
+            deny_restarted_primaries(cache);
+            let lines: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                matches!(&lines[0], EngineMessage::OrderEvent {event:OrderEventKind::Denied,reason:Some(reason),..} if reason == "stopped: restart")
+            );
+            assert!(sent.borrow().is_empty());
+            let mut clx = Clx::new(Rc::clone(cache));
+            let mut run = clx.start("panic-after-restart-denial", Duration::from_secs(60));
+            for _ in 0..20 {
+                if clx_step(&mut run, &clx.env(Duration::from_secs(60))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let reports: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+            assert!(
+                reports.iter().any(|m| matches!(
+                    m,
+                    EngineMessage::ClxSummary {results, ..} if results.iter().any(|r| r.outcome == ClxOutcome::Closed)
+                )),
+                "{reports:?}"
+            );
+            assert!(
+                cache
+                    .borrow()
+                    .positions_open(None, None, None, None, None)
+                    .is_empty()
+            );
+            return;
+        }
         let mut intents = Vec::new();
         let settings_map = [(account.name.clone(), settings)].into();
         let drive = |intents: &mut Vec<MarketIntent>| {
@@ -12838,5 +13591,26 @@ mod tests {
     #[tokio::test]
     async fn queued_release_is_planned_before_a_command_in_the_same_turn() {
         pending_algorithm_proof(OrderType::Stop, 15).await;
+    }
+    #[tokio::test]
+    async fn restart_released_primary_is_denied_and_reported() {
+        pending_algorithm_proof(OrderType::Stop, 16).await;
+    }
+
+    #[tokio::test]
+    async fn restart_stop_triggered_by_first_quote_is_planned_once() {
+        pending_algorithm_proof(OrderType::Stop, 17).await;
+    }
+    #[tokio::test]
+    async fn restart_held_stop_can_be_modified_and_canceled() {
+        pending_algorithm_proof(OrderType::Stop, 18).await;
+    }
+    #[tokio::test]
+    async fn restart_clx_cancels_restored_held_stop() {
+        pending_algorithm_proof(OrderType::Stop, 19).await;
+    }
+    #[tokio::test]
+    async fn restart_unknown_leg_denies_a_trigger_without_sending() {
+        pending_algorithm_proof(OrderType::Stop, 20).await;
     }
 }

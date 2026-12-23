@@ -2084,6 +2084,75 @@ mod tests {
     }
 
     #[test]
+    fn restored_intent_identities_repeat_without_dispatch_and_refuse_changes() {
+        for identity in [
+            None,
+            Some(None),
+            Some(Some(tickbrew_proto::PositionSide::Long)),
+            Some(Some(tickbrew_proto::PositionSide::Short)),
+        ] {
+            let (shared, mut rx) = shared_with_open_order();
+            {
+                let mut r = shared.registry();
+                let entry = r.commands.get_mut(&node::command_key(ORDER)).unwrap();
+                entry.client_order_id.clear();
+                entry.kind = if identity.is_none() {
+                    CommandKind::Submit
+                } else {
+                    CommandKind::ClosePosition
+                };
+                r.netting_commands
+                    .insert(node::command_key(ORDER), "SIM-001".into());
+                if let Some(side) = identity {
+                    r.close_keys.insert(
+                        node::command_key(ORDER),
+                        ("SIM-001".into(), "virtual-SYN".into(), side),
+                    );
+                }
+            }
+            let repeat = match identity {
+                None => decode_gateway(&line(ORDER)).unwrap(),
+                Some(None) => GatewayMessage::ClosePosition {
+                    command_id: ORDER.into(),
+                    account: "SIM-001".into(),
+                    position_id: "virtual-SYN".into(),
+                },
+                Some(Some(side)) => GatewayMessage::KeepSide {
+                    command_id: ORDER.into(),
+                    account: "SIM-001".into(),
+                    virtual_id: "virtual-SYN".into(),
+                    side,
+                },
+            };
+            // Virtual close duplicate replies use the persisted account mode.
+            shared
+                .settings
+                .lock()
+                .unwrap()
+                .save_and_apply(
+                    "SIM-001",
+                    tickbrew_proto::AccountSettings {
+                        position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let replies = answers(&shared, &repeat);
+            assert!(
+                matches!(replies.as_slice(), [EngineMessage::CommandReceived {duplicate:true,client_order_id,..}] if client_order_id.is_empty()),
+                "{replies:?}"
+            );
+            for action in [cancel(ID1), modify("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12")] {
+                assert_eq!(
+                    code_of(&answers(&shared, &action)),
+                    [ErrorCode::InvalidState]
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn a_reserved_cancel_or_modify_repeats_after_the_target_becomes_an_intent() {
         const A: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
         for action in [cancel as fn(&str) -> GatewayMessage, modify] {

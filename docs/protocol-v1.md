@@ -163,6 +163,18 @@ it stops and loads it when it starts, so held orders survive a restart.
 - Logged once at startup with its `client_order_id`, and not reported: a restored order that is not closed and has
   no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
   that is still `initialized`. `panic_close` still cancels the ones on configured accounts.
+- Netting legs also carry `tickbrew.intent=submit|close|keep_long|keep_short`. The engine restores every
+  open child of the command, its close reservations and its submit/virtual-close/keep identity. Repeats send
+  `command_received` with `duplicate: true` and an empty `client_order_id`; cancel and modify of an intent are
+  `invalid_state`. A held order that has not triggered remains a plain, cancelable and modifiable order.
+- Plans are not restored or resumed. Open restored legs count as unresolved unknown outcomes: market intents
+  are refused and triggered held orders are denied with `intent_unknown: <command_id>`. Virtual close, keep
+  and CLX remain allowed. Terminal leg outcomes clear the unknown; CLX adopts restored close legs.
+- Order records and initial position membership are rebuilt before subscribing to quotes, with the execution
+  algorithm running. A restored `Released` primary has no recoverable plan and is denied with `stopped: restart`;
+  that denial is reported normally. A `raw` account with an open restored `TICKBREW-NETTING` order exits with status 2.
+- Every restored child gets its own `order_snapshot`, with `closes_position` for closes on snapshots and subsequent
+  events. Without a replayed plan, the Gateway groups distinct child ids into one leg per child under the command.
 - Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
 
 ## Engine → Gateway

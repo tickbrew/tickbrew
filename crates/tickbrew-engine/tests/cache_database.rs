@@ -33,6 +33,10 @@ impl Drop for Engine {
 }
 
 fn spawn(dir: &Path, config: &str) -> Child {
+    spawn_extra(dir, config, &[])
+}
+
+fn spawn_extra(dir: &Path, config: &str, extra: &[&str]) -> Child {
     let cfg = dir.join("engine.json");
     std::fs::write(&cfg, config).unwrap();
     Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
@@ -41,6 +45,7 @@ fn spawn(dir: &Path, config: &str) -> Child {
         .arg("--config")
         .arg(&cfg)
         .args(["--interval-ms", "50"])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -391,5 +396,156 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
     assert!(
         after.iter().any(|k| k.contains(&first)) && after.iter().any(|k| k.contains(&second)),
         "the restart lost {first} or did not save {second}: {after:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
+    let addr = std::env::var("TICKBREW_TEST_VALKEY").expect("set TICKBREW_TEST_VALKEY=host:port");
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    assert!(host == "127.0.0.1" || host == "localhost" || host == "[::1]");
+    assert!(
+        resp(&addr, &["KEYS", PATTERN]).is_empty(),
+        "use an empty database"
+    );
+    let _keys = Keys(&addr);
+    let dir = tempfile::tempdir().unwrap();
+    let text = config(&format!(
+        r#"{{"type":"redis","host":"{}","port":{port}}}"#,
+        host.trim_matches(['[', ']'])
+    ))
+    .replace(
+        r#""starting_balance":"1000000""#,
+        r#""starting_balance":"1000000","oms":"hedging""#,
+    );
+    let settings = dir.path().join("settings.json");
+    let script = dir.path().join("quotes.txt");
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(&script, "100.00\n".repeat(10000)).unwrap();
+    let script_arg = format!("SYN={}", script.display());
+    let extra = [
+        "--settings-file",
+        settings.to_str().unwrap(),
+        "--script",
+        &script_arg,
+    ];
+    let stop_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+    let held = {
+        let mut engine = Engine(spawn_extra(dir.path(), &text, &extra));
+        let (mut w, mut r) = connect(dir.path());
+        let entry = GatewayMessage::SubmitOrder {
+            command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11".into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&entry).unwrap()).as_bytes())
+            .unwrap();
+        let opened = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        });
+        assert!(
+            opened
+                .iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. })),
+            "{opened:?}"
+        );
+        let stop = GatewayMessage::SubmitOrder {
+            command_id: stop_id.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "sell".into(),
+            order_type: "stop".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: Some("99.00".into()),
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&stop).unwrap()).as_bytes())
+            .unwrap();
+        let held = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Emulated,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(held.iter().any(|m| matches!(m, EngineMessage::OrderEvent {event: OrderEventKind::Emulated, command_id,..} if command_id == stop_id)), "{held:?}");
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+        held
+    };
+    assert!(!held.is_empty());
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"raw"}}}"#,
+    )
+    .unwrap();
+    let mut raw = Engine(spawn_extra(dir.path(), &text, &extra));
+    assert_eq!(wait_exit(&mut raw.0, Duration::from_secs(30)), Some(2));
+    assert!(stderr_of(&mut raw.0).contains("TICKBREW-NETTING"));
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        format!("{}{}", "100.00\n".repeat(20), "98.00\n".repeat(10000)),
+    )
+    .unwrap();
+    let _engine = Engine(spawn_extra(dir.path(), &text, &extra));
+    let (_w, mut r) = connect(dir.path());
+    let result = read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(result.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot {command_id, custody: Custody::Local,..} if command_id == stop_id)), "{result:?}");
+    assert_eq!(
+        result
+            .iter()
+            .filter(
+                |m| matches!(m, EngineMessage::NettingPlan {command_id,..} if command_id == stop_id)
+            )
+            .count(),
+        1,
+        "{result:?}"
+    );
+    assert!(
+        result.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                state: tickbrew_proto::VirtualState::Closed,
+                ..
+            }
+        )),
+        "{result:?}"
     );
 }
