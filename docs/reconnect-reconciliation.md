@@ -107,6 +107,12 @@ stream. A deal older than the window is handed over only on a hedging account an
 deals are missing and it would open a position that does not exist. Then it is left out, logged, and the account ends `incomplete`. An order
 the venue no longer knows keeps the snapshot's record.
 
+Only the startup decides about deals older than its own window. A later catch-up may read one again, with the details of a partly filled
+order: unless the startup handed it over, it is left out and logged, on every kind of account, because the startup's positions already
+contain it, and that catch-up ends `incomplete`. A deal left out still counts as read when an order is checked for missing deals. When the startup left a deal out, the
+account is `incomplete` from that moment, not only after the comparison that follows, which still runs.
+Only executed deals count anywhere here, and a position counts as present only when the venue reports it open.
+
 ## While an account is not `current`
 
 | Action | Link up, `catching_up` | `incomplete` |
