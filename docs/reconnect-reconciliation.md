@@ -31,7 +31,7 @@ One value per cTrader account, written by the adapter and the node thread, read 
 
 A catch-up starts on `Connected` whenever the state is not `current` (a lost `Disconnected` event does not matter), and at once
 on `Lagged` with the link up. `Fatal` or a closed session ends the retries. `incomplete` becomes `current` with the next catch-up
-that agrees.
+that agrees, except for what the startup left out of an open order (below).
 
 ## Window
 
@@ -114,7 +114,9 @@ the venue no longer knows keeps the snapshot's record.
 Only the startup decides about deals older than its own window. A later catch-up may read one again, with the details of a partly filled
 order: unless the startup handed it over, it is left out and logged, on every kind of account, because the startup's positions already
 contain it, and that catch-up ends `incomplete`. A deal left out still counts as read when an order is checked for missing deals. When the startup left a deal out, the
-account is `incomplete` from that moment, not only after the comparison that follows, which still runs.
+account is `incomplete` from that moment, not only after the comparison that follows, which still runs. It stays so until the engine restarts: no catch-up
+hands that deal over, so its order keeps showing less than the venue executed, and step 6 compares positions only and would not see it. A catch-up that
+was already reading when the startup finished does not clear it either.
 Only executed deals count anywhere here, and a position counts as present only when the venue reports it open.
 
 ### Positions whose opening is older than the startup's window
@@ -127,7 +129,8 @@ over deals only where they explain the position, and otherwise the snapshot alon
 - Natively netted account: when the snapshot has no open position of an instrument, the net volume of its deals is zero. If it is not, all its deals are left out.
 
 This is no difference with the venue, so the account stays `current`. The exception is a deal of an order that is still open: its order would show less than the
-venue executed, so the account ends `incomplete`. A deal left out here is settled: it is logged once, counts as read, and no later catch-up nor live event hands it over.
+venue executed, so the account ends `incomplete`, until the engine restarts. A deal whose side is unknown explains nothing and is reported as a record that
+cannot be converted. A deal left out here is settled: it is logged once, counts as read, and no later catch-up nor live event hands it over.
 
 ## While an account is not `current`
 
@@ -176,7 +179,7 @@ proves it with a test and turns it off (`0`).
 
 - Simulated accounts have no link and are always `current`.
 - On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
-  live and opens the opposite side. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
+  live and opens the opposite side. On any account, a position opened before the window and closed while the startup reads does the same. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
 - An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
   pause. During a catch-up the account says `catching_up` until then; in the comparison without a lost link it keeps saying `current`, so a difference
   shows only after the pause.
