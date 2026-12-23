@@ -324,6 +324,7 @@ fn buy_limit_is_submitted_accepted_then_filled_when_price_crosses() {
             custody,
             ts_event,
             ts_init,
+            ..
         } = m
         else {
             unreachable!()
@@ -6987,7 +6988,7 @@ fn pending_netting_stop_limit_is_refused() {
             )
         })
     });
-    assert!(ms.iter().any(|m| matches!(m, EngineMessage::Error{message,..} if message == "stop_limit is not supported with position_mode = netting")), "{ms:?}");
+    assert!(ms.iter().any(|m| matches!(m, EngineMessage::Error{code: tickbrew_proto::ErrorCode::UnsupportedOrder,message,..} if message == "stop_limit is not supported with position_mode = netting")), "{ms:?}");
 }
 
 fn pending_execution_case(
@@ -7263,4 +7264,76 @@ fn pending_netting_cancel_before_trigger() {
 fn pending_netting_modify_before_trigger() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     pending_execution_case("modify", &["3"], "2", "off", "2");
+}
+
+fn clx_submit_lifecycle(netting: bool, pending: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &["--config", cfg.to_str().unwrap(), "--interval-ms", "100"],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    if netting {
+        c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ACTION,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+        let messages = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m| matches!(m, EngineMessage::AccountSettings{command_id:Some(id),..} if id==ACTION)));
+        assert!(error_codes(&messages).is_empty(), "{messages:?}");
+    }
+    c.send(&typed(ID1, "buy", "1", "limit", Some("1.00"), None));
+    c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m| matches!(m, EngineMessage::OrderEvent{event:OrderEventKind::Accepted|OrderEventKind::Emulated,command_id,..} if command_id==ID1)));
+    let submit = typed(
+        ID2,
+        "buy",
+        "1",
+        if pending { "limit" } else { "market" },
+        pending.then_some("1.00"),
+        None,
+    );
+    let other = on_account(
+        typed(ID3, "buy", "1", "limit", Some("1.00"), None),
+        "SIM-002",
+    );
+    c.send_raw(
+        &[clx_msg(CLX_ID1, &["SIM-001"]), submit.clone(), other]
+            .iter()
+            .map(|m| encode_gateway(m).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let messages = c.read_until(Duration::from_secs(15), |ms| has_clx_summary(ms,CLX_ID1) && ms.iter().any(|m|matches!(m,EngineMessage::OrderEvent{event:OrderEventKind::Accepted,command_id,..} if command_id==ID3)));
+    assert_eq!(
+        error_codes(&messages),
+        vec![(Some(ID2.into()), ErrorCode::InvalidState)],
+        "{messages:?}"
+    );
+    assert!(messages.iter().any(|m|matches!(m,EngineMessage::Error{command_id:Some(id),message,..} if id==ID2 && message=="a panic close is in progress on SIM-001")));
+    assert!(!messages.iter().any(|m|matches!(m,EngineMessage::OrderEvent{command_id,..}|EngineMessage::NettingPlan{command_id,..}|EngineMessage::CommandReceived{command_id,..} if command_id==ID2)), "{messages:?}");
+    c.send(&submit);
+    let after = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m,EngineMessage::OrderEvent{command_id,..} if command_id==ID2))
+    });
+    assert!(error_codes(&after).is_empty(), "{after:?}");
+    assert!(after.iter().any(|m| matches!(m,EngineMessage::CommandReceived{command_id,duplicate:false,..} if command_id==ID2)), "{after:?}");
+}
+#[test]
+fn clx_refuses_raw_market_until_end() {
+    clx_submit_lifecycle(false, false);
+}
+#[test]
+fn clx_refuses_raw_pending_until_end() {
+    clx_submit_lifecycle(false, true);
+}
+#[test]
+fn clx_refuses_netting_market_until_end() {
+    clx_submit_lifecycle(true, false);
+}
+#[test]
+fn clx_refuses_netting_pending_until_end() {
+    clx_submit_lifecycle(true, true);
 }

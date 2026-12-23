@@ -284,6 +284,10 @@ One per NautilusTrader order event, in emission order for that order.
   NautilusTrader's value rounded to at most 9 decimal places, trailing zeros removed (fills of 10 at `100.25` and 2
   at `100.50` give `"100.291666667"`).
 
+`closes_position` optionally names the real position this closing order closes. It is present on every event of a closing
+order, including a released primary submitted as the last close, and omitted otherwise. It has the same value as the
+order snapshot. The fill's `position_id` remains unchanged and serves a separate purpose.
+
 #### Stop orders
 
 The engine keeps NautilusTrader 0.69's sandbox defaults (`L1_MBP` book, no fill model, `reject_stop_orders: true`,
@@ -708,6 +712,12 @@ The panic close (CLX, `VISION.md` § Product principles). The Gateway names the 
 `accounts` has at least one account, none blank, none repeated (`invalid_value`), and every account must be
 configured (`unknown_account` refuses the whole command, nothing is sent). A repeated `command_id` for the same
 accounts is acknowledged as a duplicate and does nothing else; for other accounts it is `invalid_value`.
+
+While CLX is active on an account, every new `submit_order` for that account, market or pending, in raw or netting mode,
+is refused before an order exists with `invalid_state`: `a panic close is in progress on <account>`.
+The refused command id is released. Submits are accepted again when every CLX action is terminal or unknown by the deadline.
+Other accounts are unaffected. Closes and cancels stay allowed. Held netting orders that trigger during CLX are denied
+with `stopped: panic close` before planning.
 
 For each account, independently of the others, the engine:
 

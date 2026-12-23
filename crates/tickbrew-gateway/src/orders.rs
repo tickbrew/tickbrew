@@ -1489,25 +1489,6 @@ impl OrderBook {
         self.apply_line(&mut self.lock(), msg, reported_order)
     }
 
-    /// The child order `client_order_id` of `command_id` is known, with the position it closes.
-    pub(crate) fn knows_close(&self, command_id: &str, client_order_id: &str) -> bool {
-        let inner = self.lock();
-        let Some(&idx) = inner.by_command.get(&key(command_id)) else {
-            return false;
-        };
-        let order = &inner.orders[idx];
-        match &order.netting {
-            Some(netting) => netting
-                .legs
-                .iter()
-                .any(|l| l.client_order_id == client_order_id && l.position_id.is_some()),
-            None => {
-                order.client_order_id.as_deref() == Some(client_order_id)
-                    && order.closes_position.is_some()
-            }
-        }
-    }
-
     fn apply_line(
         &self,
         inner: &mut Inner,
@@ -2475,6 +2456,7 @@ mod tests {
 
     fn event(kind: OrderEventKind, status: OrderStatus, id: &str) -> EngineMessage {
         EngineMessage::OrderEvent {
+            closes_position: None,
             event: kind,
             status,
             command_id: id.into(),
@@ -2519,6 +2501,7 @@ mod tests {
             unreachable!()
         };
         EngineMessage::OrderEvent {
+            closes_position: None,
             event,
             status: st,
             command_id,
@@ -2889,6 +2872,7 @@ mod tests {
                 unreachable!()
             };
             EngineMessage::OrderEvent {
+                closes_position: None,
                 event,
                 status: st,
                 command_id,

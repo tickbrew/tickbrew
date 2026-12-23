@@ -356,6 +356,9 @@ record follows its own events.
 - A record takes one plan: another `netting_plan` for it, or a plan for a record that already ended, changes
   nothing. Order events and `netting_status` lines that arrive before a plan's last line are applied when the plan
   completes; if the link is lost first, the events apply to the record as they came.
+- Every event of a closing order carries `closes_position`, its acceptance before a fill included. The Gateway uses
+  that field to identify each adopted close leg and reserve its position, even when several legs share a command id.
+  An event without that field for an unknown order is ignored.
 - Several child orders without a plan (the engine does not replay plans, so after a Gateway or engine restart, or
   for closes a panic close adopted from a command the Gateway does not know): from the second distinct
   `client_order_id` of one `command_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`

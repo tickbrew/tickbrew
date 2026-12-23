@@ -608,6 +608,8 @@ pub enum EngineMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        closes_position: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         filled_qty: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leaves_qty: Option<String>,
@@ -980,14 +982,13 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         bad_custody = Some(s.clone());
         obj.insert("custody".into(), Value::String("venue".into()));
     }
+    let mut bad_keep_side = false;
     if ty == "keep_side"
         && let Some(Value::String(side)) = obj.get("side")
         && !matches!(side.as_str(), "long" | "short")
     {
-        return Err(DecodeError {
-            command_id,
-            ..DecodeError::new(ErrorCode::InvalidValue, "side must be long or short")
-        });
+        bad_keep_side = true;
+        obj.insert("side".into(), Value::String("long".into()));
     }
     let msg: GatewayMessage =
         serde_json::from_value(Value::Object(obj)).map_err(|e| DecodeError {
@@ -1004,17 +1005,18 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             command_id,
             account,
             virtual_id,
-            side,
+            ..
         } => validate_close_position(&GatewayMessage::ClosePosition {
             command_id: command_id.clone(),
             account: account.clone(),
             position_id: virtual_id.clone(),
         })
+        .map_err(|e| e.replace("position_id", "virtual_id"))
         .and_then(|()| {
-            if matches!(side, PositionSide::Long | PositionSide::Short) {
-                Ok(())
-            } else {
+            if bad_keep_side {
                 Err("side must be long or short".into())
+            } else {
+                Ok(())
             }
         }),
         GatewayMessage::PanicClose { .. } => validate_panic_close(&msg),
@@ -1506,6 +1508,7 @@ mod tests {
                 duplicate: false,
             },
             EngineMessage::OrderEvent {
+                closes_position: None,
                 event: OrderEventKind::Filled,
                 status: OrderStatus::Filled,
                 command_id: ID.into(),
@@ -1530,6 +1533,7 @@ mod tests {
                 custody: Custody::Venue,
             },
             EngineMessage::OrderEvent {
+                closes_position: None,
                 event: OrderEventKind::Denied,
                 status: OrderStatus::Denied,
                 command_id: ID.into(),
@@ -1591,6 +1595,7 @@ mod tests {
     #[test]
     fn order_event_wire_shape_matches_the_contract() {
         let msg = EngineMessage::OrderEvent {
+            closes_position: None,
             event: OrderEventKind::Accepted,
             status: OrderStatus::Accepted,
             command_id: ID.into(),
@@ -2454,6 +2459,7 @@ mod tests {
     #[test]
     fn every_order_event_carries_custody_and_an_older_line_without_it_is_venue() {
         let msg = EngineMessage::OrderEvent {
+            closes_position: None,
             event: OrderEventKind::Emulated,
             status: OrderStatus::Emulated,
             command_id: ID.into(),
@@ -2651,6 +2657,35 @@ mod netting_tests {
             };
             let line = encode_gateway(&message).unwrap();
             assert_eq!(decode_gateway(&line).unwrap(), message);
+        }
+    }
+    #[test]
+    fn keep_side_validates_structure_before_values() {
+        for (patch, code, text) in [
+            (
+                serde_json::json!({"side":"flat", "account":null}),
+                ErrorCode::Malformed,
+                "invalid type: null",
+            ),
+            (
+                serde_json::json!({"side":"flat"}),
+                ErrorCode::InvalidValue,
+                "side",
+            ),
+            (
+                serde_json::json!({"virtual_id":" "}),
+                ErrorCode::InvalidValue,
+                "virtual_id",
+            ),
+        ] {
+            let mut value = serde_json::json!({"v":1,"type":"keep_side","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10","account":"SIM-001","virtual_id":"virtual-SYN","side":"long"});
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let error = decode_gateway(&value.to_string()).unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(error.message.contains(text), "{error:?}");
         }
     }
 }

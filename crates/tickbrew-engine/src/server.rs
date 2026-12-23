@@ -1253,7 +1253,9 @@ fn handle_close_position(
             if existing.kind == CommandKind::ClosePosition && closes_here {
                 send(&EngineMessage::CommandReceived {
                     command_id: command_id.clone(),
-                    client_order_id: if netting && position_id.starts_with("virtual-") {
+                    client_order_id: if keep.is_some()
+                        || (netting && position_id.starts_with("virtual-"))
+                    {
                         String::new()
                     } else {
                         existing.client_order_id.clone()
@@ -1312,7 +1314,10 @@ fn handle_close_position(
                 cancel: None,
                 modify: None,
                 converting: false,
-                closes_position: Some(position_id.clone()),
+                closes_position: (!netting
+                    && keep.is_none()
+                    && !position_id.starts_with("virtual-"))
+                .then(|| position_id.clone()),
                 command_id: command_id.clone(),
             },
         );
@@ -1832,6 +1837,93 @@ mod tests {
         }
     }
 
+    #[test]
+    fn member_close_with_an_open_close_reaches_the_node() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let mut settings = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+        settings.position_mode = tickbrew_proto::settings::PositionMode::Netting;
+        shared
+            .settings
+            .lock()
+            .unwrap()
+            .save_and_apply("SIM-001", settings)
+            .unwrap();
+        shared
+            .registry()
+            .orders
+            .values_mut()
+            .next()
+            .unwrap()
+            .closes_position = Some("P-1".into());
+        assert!(
+            answers(
+                &shared,
+                &GatewayMessage::ClosePosition {
+                    command_id: ID1.into(),
+                    account: "SIM-001".into(),
+                    position_id: "P-1".into()
+                }
+            )
+            .is_empty()
+        );
+        let NodeCommand::ClosePosition(spec) = node_rx.try_recv().unwrap() else {
+            panic!("close");
+        };
+        assert!(
+            shared.registry().orders[&spec.client_order_id]
+                .closes_position
+                .is_none()
+        );
+    }
+    #[test]
+    fn refused_close_reservations_never_claim_a_position() {
+        for netting in [false, true] {
+            let (shared, mut node_rx) = shared_with_open_order();
+            if netting {
+                let mut settings = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+                settings.position_mode = tickbrew_proto::settings::PositionMode::Netting;
+                shared
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .save_and_apply("SIM-001", settings)
+                    .unwrap();
+            }
+            let keep = GatewayMessage::KeepSide {
+                command_id: ID1.into(),
+                account: "SIM-001".into(),
+                virtual_id: "P-1".into(),
+                side: tickbrew_proto::PositionSide::Long,
+            };
+            assert!(answers(&shared, &keep).is_empty());
+            let NodeCommand::ClosePosition(spec) = node_rx.try_recv().unwrap() else {
+                panic!("close");
+            };
+            assert!(
+                shared.registry().orders[&spec.client_order_id]
+                    .closes_position
+                    .is_none()
+            );
+            assert!(
+                matches!(&answers(&shared, &keep)[..], [EngineMessage::CommandReceived { client_order_id, duplicate:true,.. }] if client_order_id.is_empty())
+            );
+            assert!(
+                answers(
+                    &shared,
+                    &GatewayMessage::ClosePosition {
+                        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02".into(),
+                        account: "SIM-001".into(),
+                        position_id: "P-1".into()
+                    }
+                )
+                .is_empty()
+            );
+            assert!(matches!(
+                node_rx.try_recv().unwrap(),
+                NodeCommand::ClosePosition(_)
+            ));
+        }
+    }
     #[test]
     fn close_idempotency_checks_the_position_and_preserves_cancel_lookup() {
         let (shared, mut node_rx) = shared_with_open_order();
