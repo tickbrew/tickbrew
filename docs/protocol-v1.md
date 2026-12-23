@@ -440,7 +440,9 @@ One per conversion step, after the event that caused it:
 
 One per NautilusTrader position event (opened, changed, closed), in emission order for that position.
 An authority commit also replays the last real events of positions opened during settings persistence with
-corrected `virtual_id` annotations, before the resulting virtual projections and the `account_settings` reply.
+corrected `virtual_id` annotations. The resulting `virtual_position` projections come first, followed by the
+replayed `position_event` lines, then the `account_settings` reply. This order lets Gateway positions watchers
+apply the new membership before the real-position annotations.
 
 ```json
 {"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN",
@@ -455,6 +457,8 @@ corrected `virtual_id` annotations, before the resulting virtual projections and
   it open and did not send its order), or `unknown` (it was open when the engine finished its startup reconciliation
   and nothing proves either answer). On a venue that reports labels, an answer made before the position's
   label arrives is provisional: `unknown` or `external` may become `tickbrew` or `external` once the label is read.
+  A position first seen during startup without a label stays `unknown` until evidence arrives, including after
+  startup finishes; one first seen after startup without a label stays provisionally `external`.
   A label-backed answer never changes back. On venues without labels the first answer stays fixed for that
   position cycle. Replays carry the current answer.
 - On a `netting` account one `position_id` covers every cycle of the instrument: a close then a reopen gives

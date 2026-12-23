@@ -293,6 +293,8 @@ struct Ownership {
     /// Set when the positions that were open at startup are decided: what appears later was seen opening.
     started: bool,
     startup_orders: std::collections::HashSet<ClientOrderId>,
+    /// Unlabelled startup cycles stay unknown until evidence arrives, even after startup finishes.
+    startup_unlabelled: std::collections::HashSet<(String, String, u64)>,
     decided: HashMap<(String, String, u64), Owner>,
 }
 
@@ -320,7 +322,9 @@ fn position_owner(
         match labelled {
             Some(true) => Owner::Tickbrew,
             Some(false) => Owner::External,
-            None if ownership.started => Owner::External,
+            None if ownership.started && !ownership.startup_unlabelled.contains(&key) => {
+                Owner::External
+            }
             None => Owner::Unknown,
         }
     };
@@ -328,7 +332,10 @@ fn position_owner(
         || labelled.is_some()
         || !ownership.labels.contains_key(account)
     {
+        ownership.startup_unlabelled.remove(&key);
         ownership.decided.insert(key, owner);
+    } else if !ownership.started {
+        ownership.startup_unlabelled.insert(key);
     }
     owner
 }
@@ -7284,15 +7291,15 @@ mod tests {
                     if commit { !full } else { full }
                 );
                 if commit {
-                    let replay = reports.try_recv().unwrap();
-                    assert!(
-                        matches!(replay.message, EngineMessage::PositionEvent { virtual_id, .. }
-                        if virtual_id.is_some() != full)
-                    );
                     let projection = reports.try_recv().unwrap();
                     assert!(
                         matches!(projection.message, EngineMessage::VirtualPosition { state, .. }
                         if state == if full { tickbrew_proto::VirtualState::Closed } else { tickbrew_proto::VirtualState::Open })
+                    );
+                    let replay = reports.try_recv().unwrap();
+                    assert!(
+                        matches!(replay.message, EngineMessage::PositionEvent { virtual_id, .. }
+                        if virtual_id.is_some() != full)
                     );
                     let mut committed = reports.try_recv().unwrap();
                     assert_eq!(committed.message, EngineMessage::Pong { nonce: 42 });
@@ -9706,6 +9713,10 @@ mod tests {
         assert!(registry(&commands).ownership.decided.is_empty());
         registry(&commands).ownership.started = true;
         assert_eq!(
+            position_owner(&commands, "CT-1", "701", 1, other),
+            Owner::Unknown
+        );
+        assert_eq!(
             position_owner(&commands, "CT-1", "702", 1, other),
             Owner::External
         );
@@ -9717,7 +9728,14 @@ mod tests {
         ] {
             labels.record_position(PositionId::from(id), label);
             assert_eq!(position_owner(&commands, "CT-1", id, 1, other), expected);
-            labels.record_position(PositionId::from(id), Some("changed-later"));
+            labels.record_position(
+                PositionId::from(id),
+                if expected == Owner::Tickbrew {
+                    None
+                } else {
+                    Some("tickbrew")
+                },
+            );
             assert_eq!(position_owner(&commands, "CT-1", id, 1, other), expected);
         }
     }

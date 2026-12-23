@@ -439,17 +439,22 @@ impl Tracker {
             }
             self.annotate(event);
         }
-        let projections = touched.into_iter().filter_map(|symbol| {
-            let key = (account.into(), symbol.clone());
-            let cycle = self.cycles.get_mut(&key)?;
-            let message = cycle.project(account, &symbol, ts, self.quotes.get(&key).copied(), pnl);
-            cycle.pending = None;
-            cycle.deadline = None;
-            cycle.emitted = Some(message.clone());
-            Some(message)
-        });
-        replay.extend(projections);
-        replay
+        let mut projections: Vec<_> = touched
+            .into_iter()
+            .filter_map(|symbol| {
+                let key = (account.into(), symbol.clone());
+                let cycle = self.cycles.get_mut(&key)?;
+                let message =
+                    cycle.project(account, &symbol, ts, self.quotes.get(&key).copied(), pnl);
+                cycle.pending = None;
+                cycle.deadline = None;
+                cycle.emitted = Some(message.clone());
+                Some(message)
+            })
+            .collect();
+        // Install the new virtual membership before replaying real-position annotations.
+        projections.extend(replay);
+        projections
     }
 
     fn update_member(&mut self, message: &EngineMessage, owned: bool) -> Option<(String, String)> {
@@ -980,9 +985,9 @@ mod tests {
                 &mut no_pnl,
             );
             assert_eq!(lines.len(), 2);
-            assert_eq!(value(&lines[0]).get("virtual_id").is_some(), !full);
+            assert_eq!(value(&lines[1]).get("virtual_id").is_some(), !full);
             assert_eq!(
-                value(&lines[1])["position_ids"],
+                value(&lines[0])["position_ids"],
                 if full {
                     serde_json::json!(["P"])
                 } else {
