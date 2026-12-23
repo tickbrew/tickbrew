@@ -1232,6 +1232,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_accounts_outside_request_keep_reply_incomplete_without_leaking_wire_id() {
+        let mut fixture = Fixture::new();
+        let ct1 = ctrader_account("CT-1", "Fusion Markets", "10161651");
+
+        // Only an account outside the request is listed in incomplete_accounts.
+        let link = fixture.link.clone();
+        let orders = fixture.orders.clone();
+        let start_accounts = vec![ct1.clone()];
+        let request = tokio::spawn(async move {
+            link.clx()
+                .execute(&link, &orders, "alice", "out-only", start_accounts, WAIT)
+                .await
+        });
+        let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"v":1,"type":"panic_close","command_id":"out-only","accounts":["CT-1"]})
+        );
+        fixture.apply(EngineMessage::ClxSummary {
+            command_id: "out-only".into(),
+            results: vec![],
+            incomplete_accounts: vec![tickbrew_proto::IncompleteAccount {
+                account: "CT-9".into(),
+                reason: "catching up after a lost link".into(),
+            }],
+            last: true,
+        });
+
+        let only_outside = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(only_outside["complete"], false, "{only_outside}");
+        assert!(
+            only_outside.get("incomplete_accounts").is_none(),
+            "{only_outside}"
+        );
+        let reason = only_outside["reason"]
+            .as_str()
+            .expect("reason must be present");
+        assert!(!reason.is_empty(), "{only_outside}");
+        assert!(
+            !only_outside.to_string().contains("CT-9"),
+            "outside wire id must not appear in reply: {only_outside}"
+        );
+        assert_eq!(
+            fixture
+                .without_send("alice", "out-only", vec![ct1.clone()])
+                .await
+                .unwrap(),
+            only_outside
+        );
+
+        // One known account beside the outside account: known account is named, CT-9 never appears.
+        let link = fixture.link.clone();
+        let orders = fixture.orders.clone();
+        let start_accounts = vec![ct1.clone()];
+        let request = tokio::spawn(async move {
+            link.clx()
+                .execute(
+                    &link,
+                    &orders,
+                    "alice",
+                    "out-and-known",
+                    start_accounts,
+                    WAIT,
+                )
+                .await
+        });
+        let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"v":1,"type":"panic_close","command_id":"out-and-known","accounts":["CT-1"]})
+        );
+        fixture.apply(EngineMessage::ClxSummary {
+            command_id: "out-and-known".into(),
+            results: vec![],
+            incomplete_accounts: vec![
+                tickbrew_proto::IncompleteAccount {
+                    account: "CT-9".into(),
+                    reason: "reconciliation incomplete".into(),
+                },
+                tickbrew_proto::IncompleteAccount {
+                    account: "CT-1".into(),
+                    reason: "catching up after a lost link".into(),
+                },
+            ],
+            last: true,
+        });
+
+        let with_known = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(with_known["complete"], false, "{with_known}");
+        assert_eq!(
+            with_known["incomplete_accounts"],
+            json!([{"account": ct1.key, "reason": "catching up after a lost link"}]),
+            "{with_known}"
+        );
+        let reason = with_known["reason"]
+            .as_str()
+            .expect("reason must be present");
+        assert!(
+            reason.contains(&ct1.key),
+            "reason must name known account: {reason}"
+        );
+        assert!(
+            !with_known.to_string().contains("CT-9"),
+            "outside wire id must not appear in reply: {with_known}"
+        );
+        assert!(
+            !with_known.to_string().contains("CT-1"),
+            "wire id must not appear in reply: {with_known}"
+        );
+        assert_eq!(
+            fixture
+                .without_send("alice", "out-and-known", vec![ct1])
+                .await
+                .unwrap(),
+            with_known
+        );
+    }
+
+    #[tokio::test]
     async fn empty_incomplete_accounts_is_omitted_and_reply_stays_complete() {
         let mut fixture = Fixture::new();
         let body = fixture.finish_empty("clean-1").await;
