@@ -1062,3 +1062,8 @@ strategy applies when the maintainer asks to publish.
   order open for ever; a report fill during a comparison was not compared; a silent node thread held the events without limit. The contract said "last venue time"
   but not what to do for the startup nor for missing deals: made precise. Neon's fix for the first (venue times only) was changed: the window may not start before the startup's own reads, or an old close without its opening
   would open a position. One batch on Codex (`t11a1-fix2-prompt.md`), then a recheck of these findings.
+- **L88 (2026-12-23, orchestrator).** T11a1 correction `ce706d0` (Codex, 10 min): suite 1097 passed, 0 failed, 7 of 7 Valkey. Its first check had one failure in
+  `tickbrew-engine --test ctrader`: a connection right after another was answered `busy`, the known race of the test helpers (22 repetitions without it); fixed in T11a2. Neon
+  recheck (`recheck-t11a1.md`): ten of eleven FIXED; the match by position could still take an add; and new defects, most of them from reading `order_details` at startup, which this contract asked for without
+  saying what happens with a deal older than the window (a closed position would open again). Confirmed by reading; contract made precise. Second batch on Codex
+  (`t11a1-fix3-prompt.md`) after its 5-hour window resets, then a recheck limited to it. Accepted limit: an old partial fill whose position is closed leaves the account `incomplete`.

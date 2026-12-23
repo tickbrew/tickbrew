@@ -58,10 +58,10 @@ node thread), so steps 3 and 6 use the node thread.
 2. The reconcile snapshot, after them: open orders, open positions, labels and entry prices.
 3. `ProtoOAOrderDetailsReq` for each order still without an answer: the order of a deal that neither the order list nor the snapshot
    has, each order whose executed volume is larger than that of its deals read so far (an older partial fill, or a fill between two
-   reads; the startup does the same for its open orders), and each order that NautilusTrader holds as not ended, at the venue or in flight to it, whoever placed it (the node thread gives
+   reads), and each order that NautilusTrader holds as not ended, at the venue or in flight to it, whoever placed it (the node thread gives
    the list, within 2 s, or the attempt fails). Orders are matched by venue id, then by client order id, then a close by its position; each order
    of the node matches one venue order at most. The position decides only for a close without a venue id and a venue closing order that
-   carries no client order id and has no deal already delivered. What the venue does not know keeps its state and is logged.
+   carries no client order id and has no deal already delivered. When this step brought deals, the snapshot is read again, so it is never older than them. What the venue does not know keeps its state and is logged.
 4. Hand over. Position owners come from the snapshot's labels; for a position that is not in it and has no recorded owner, from its
    oldest opening deal (a deal carries its order's label, so a later add proves nothing). Then one report per order, oldest first (deals by time, opening before
    closing, then deal id): `ExecutionReport::OrderWithFills` with the order and its deals, for TickBrew's and external orders alike. A
@@ -72,8 +72,8 @@ node thread), so steps 3 and 6 use the node thread.
      closes the venue generates itself (`STOP_LOSS_TAKE_PROFIT`), as the live path does;
    - `requires_authoritative_fills` must be `true` for this client: otherwise a filled quantity without its deal becomes an
      invented fill.
-   An ended order the node does not know, whose deals were all delivered before, is not reported: without its fills it would stay
-   open for ever.
+   An ended order the node does not know is not reported without a new fill: it would stay open for ever. An ended order whose
+   deals are still missing is not taken as ended: it stays tracked and its later events are delivered.
    The adapter's own tracking follows: cleared for an order that ended, close locks included; bound to the venue id for one still open.
 5. The held events. A fill already delivered is dropped by deal id. An event without a deal is dropped only when step 4 reported the
    order as ended, when it is an `ORDER_ACCEPTED` of an order step 4 reported, or an `ORDER_REPLACED` strictly older than what was
@@ -98,6 +98,14 @@ So step 6 also runs, with a fresh snapshot, once after the startup reconciliatio
 that is `current`, whoever owns it; fills that come together share one comparison, and one that arrives while a snapshot is
 being read asks for another. The state stays `current` while it runs and becomes `incomplete` if
 the difference remains after the 2 s. Nothing is corrected by inventing a fill (rule 1): a restart of the engine takes the venue's picture again.
+
+### Partial fills older than the startup's window
+
+At startup an open order may have executed more than its deals in the window. Its details are read, the snapshot's own record of the order is kept,
+and its deals are taken, oldest first, only up to the executed volume of that record: a later one belongs to the live
+stream. A deal older than the window is handed over only on a hedging account and only when its position is in the snapshot; otherwise its closing
+deals are missing and it would open a position that does not exist. Then it is left out, logged, and the account ends `incomplete`. An order
+the venue no longer knows keeps the snapshot's record.
 
 ## While an account is not `current`
 
