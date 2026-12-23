@@ -31,11 +31,16 @@ run_agy() {
 # mode denies; agy accepts only absolute-path rules (never `read_file(*)`), so reads stay inside the repository
 # and the directories given here, never the home directory or its secrets.
 readonly_settings() {
-  local out="$1" dir
-  shift
+  settings_with_reads "$here/readonly-settings.json" "$@"
+}
+
+# settings_with_reads BASE OUT DIR... : the same, on top of the settings file BASE.
+settings_with_reads() {
+  local base="$1" out="$2" dir
+  shift 2
   local rules=()
   for dir in "$@"; do
     rules+=("read_file($(cd "$dir" && pwd -P))")
   done
-  jq '.permissions.allow += $ARGS.positional' "$here/readonly-settings.json" --args "${rules[@]}" >"$out"
+  jq '.permissions.allow += $ARGS.positional' "$base" --args "${rules[@]}" >"$out"
 }
