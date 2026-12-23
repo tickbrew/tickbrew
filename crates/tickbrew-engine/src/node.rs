@@ -5665,7 +5665,12 @@ fn send_intent_leg(
                 leg.state = IntentLegState::Done(OrderStatus::Denied);
                 return Err("position_changed: member quantity is below primary quantity".into());
             }
-            leg.order = match sent_primary(&primary, position) {
+            leg.order = match sent_primary(
+                &primary,
+                (leg.wire.kind == tickbrew_proto::NettingLegKind::Close)
+                    .then_some(position)
+                    .flatten(),
+            ) {
                 Ok(order) => order,
                 Err(error) => {
                     deny_primary(&primary, &format!("stopped: {error}"));
@@ -11429,9 +11434,9 @@ mod tests {
                     let mut params = test_order_params(id.as_str());
                     params.order_type = kind;
                     params.quantity = Quantity::from(if matches!(mode, 21 | 23) { "2" } else if mode >= 4 { "4" } else { "3" });
-                    if mode >= 4 { params.side = OrderSide::Sell; }
+                    if mode >= 4 && !matches!(mode, 24 | 25) { params.side = OrderSide::Sell; }
                     params.price = (kind == OrderType::Limit).then(|| Price::from("49.00"));
-                    params.trigger_price = (kind == OrderType::Stop).then(|| Price::from(if mode >= 4 { "49.00" } else { "51.00" }));
+                    params.trigger_price = (kind == OrderType::Stop).then(|| Price::from(if mode >= 4 && !matches!(mode, 24 | 25) { "49.00" } else { "51.00" }));
                     params.emulation_trigger = Some(TriggerType::BidAsk);
                     let restored_limit = mode == 22 && kind == OrderType::Limit;
                     if restored_limit {
@@ -11496,7 +11501,7 @@ mod tests {
                     }
                     assert!(released.borrow().is_empty());
                     if restored_limit { quote("51.25", "51.50"); }
-                    else if kind == OrderType::Limit || mode >= 4 { quote("48.75", "49.00"); } else { quote("51.00", "51.25"); }
+                    else if kind == OrderType::Limit || (mode >= 4 && !matches!(mode, 24 | 25)) { quote("48.75", "49.00"); } else { quote("51.00", "51.25"); }
                     while released.borrow().is_empty() {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -11681,7 +11686,17 @@ mod tests {
         let (expected_price, expected_trigger) = if kind == OrderType::Limit {
             (Some("51.10".to_owned()), None)
         } else {
-            (None, Some("49.10".to_owned()))
+            (
+                None,
+                Some(
+                    if cached.order_side() == OrderSide::Buy {
+                        "51.00"
+                    } else {
+                        "49.10"
+                    }
+                    .to_owned(),
+                ),
+            )
         };
         let stored = if restart.valkey {
             stored_in_valkey(cached, position, restart.unsent)
@@ -11786,10 +11801,10 @@ mod tests {
         assert!(
             matches!(snapshot, EngineMessage::OrderSnapshot {
                 command_id: restored, order_type, quantity, price, trigger_price,
-                closes_position, custody: Custody::Venue, stop_in_market: None, status: WireStatus::Accepted, ..
+                closes_position, reduce_only, custody: Custody::Venue, stop_in_market: None, status: WireStatus::Accepted, ..
             } if *restored == command_id && *order_type == kind && quantity == restart.quantity
                 && *price == expected_price && *trigger_price == expected_trigger
-                && *closes_position == restart.closes),
+                && *closes_position == restart.closes && *reduce_only == restart.closes.is_some()),
             "{snapshot:?}"
         );
         assert!(unresolved.get());
@@ -11848,6 +11863,82 @@ mod tests {
                 "{:?}",
                 others.borrow()
             );
+        }
+        if restart.closes.is_none()
+            && let Some(target) = position
+        {
+            assert!(close_in_flight(commands, &account.name, target.as_str()).is_none());
+            let order = cache.borrow().order_owned(&id).unwrap();
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Canceled(
+                    nautilus_model::events::OrderCanceled::new(
+                        trader,
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        id,
+                        UUID4::new(),
+                        now_ns().into(),
+                        now_ns().into(),
+                        false,
+                        None,
+                        None,
+                        None,
+                    ),
+                ))
+                .unwrap();
+            meta.borrow()[&id].settle(OrderEventKind::Canceled, true);
+            for _ in 0..5 {
+                clx_step(&mut run, &clx.env(LONG));
+                if cache
+                    .borrow()
+                    .orders(None, None, None, None, None)
+                    .iter()
+                    .any(|o| o.is_reduce_only())
+                {
+                    break;
+                }
+            }
+            let close = cache
+                .borrow()
+                .orders(None, None, None, None, None)
+                .iter()
+                .find(|o| o.is_reduce_only())
+                .unwrap()
+                .client_order_id();
+            assert_ne!(close, id);
+            assert_eq!(others.borrow().iter().filter(|cmd| matches!(cmd,
+                TradingCommand::SubmitOrder(cmd) if cmd.client_order_id == close && cmd.position_id == Some(target)
+            )).count(), 1);
+            assert_eq!(cache.borrow().position_id(&close).copied(), Some(target));
+            assert_eq!(
+                cache.borrow().order(&close).unwrap().quantity(),
+                Quantity::from("3")
+            );
+            fill_intent_test_close(&clx, close, target.as_str());
+            let mut done = false;
+            for _ in 0..5 {
+                if clx_step(&mut run, &clx.env(LONG)) {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+            assert!(cache.borrow().position(&target).unwrap().is_closed());
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            let reports: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+            assert!(
+                reports
+                    .iter()
+                    .any(|m| matches!(m, EngineMessage::ClxSummary {results, ..}
+                if results.iter().any(|r| r.outcome == ClxOutcome::Canceled)
+                    && results.iter().any(|r| r.outcome == ClxOutcome::Closed))),
+                "{reports:?}"
+            );
+            return;
         }
         let order = cache.borrow().order_owned(&id).unwrap();
         assert!(!held_by_emulator(&order));
@@ -12117,6 +12208,101 @@ mod tests {
             FAIL_INTENT_SUBMIT.with(|flag| flag.set(true));
         }
         drive(&mut intents);
+        if matches!(mode, 21 | 24 | 25) && !valkey {
+            let leg = &intents[0].legs[0];
+            let target = cache.borrow().positions_open(None, None, None, None, None)[0].id;
+            assert_eq!(leg.wire.position_id.as_deref(), Some(target.as_str()));
+            assert_eq!(cache.borrow().position_id(&id).copied(), Some(target));
+            assert_eq!(sent.borrow().len(), 1);
+            if mode != 25 {
+                let closes = (mode == 21).then(|| target.to_string());
+                let cached = cache.borrow().order_owned(&id).unwrap();
+                assert_eq!(parse_order_tags(&cached).unwrap().closes_position, closes);
+                if mode == 24 {
+                    // Let the captured submission reach the real sandbox so its fill is reported too.
+                    let command = sent.borrow()[0].clone();
+                    msgbus::send_trading_command(
+                        MessagingSwitchboard::risk_engine_execute(),
+                        command,
+                    );
+                    while !cache.borrow().order(&id).unwrap().is_closed() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    assert_eq!(
+                        cache.borrow().order(&id).unwrap().status(),
+                        OrderStatus::Filled
+                    );
+                    assert_eq!(
+                        cache.borrow().position(&target).unwrap().quantity,
+                        Quantity::from("7")
+                    );
+                } else {
+                    submitted(cache, id.as_str());
+                    accepted(cache, id.as_str());
+                    let cached = cache.borrow().order_owned(&id).unwrap();
+                    for event in cached.events().iter().filter(|e| {
+                        matches!(e, OrderEventAny::Submitted(_) | OrderEventAny::Accepted(_))
+                    }) {
+                        msgbus::publish_order_event(
+                            format!("events.order.{STRATEGY_ID}").into(),
+                            event,
+                        );
+                    }
+                }
+                let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter(|m| matches!(m, EngineMessage::OrderEvent {client_order_id, ..} if client_order_id == id.as_str()))
+                    .collect();
+                assert!(events.iter().any(|m| matches!(
+                    m,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Submitted,
+                        ..
+                    }
+                )));
+                if mode == 21 {
+                    assert!(events.iter().any(|m| matches!(
+                        m,
+                        EngineMessage::OrderEvent {
+                            event: OrderEventKind::Accepted,
+                            ..
+                        }
+                    )));
+                }
+                // A closing primary gets its role at planning; its earlier held/released events precede that decision.
+                assert!(events.iter().filter(|m| mode == 24 || matches!(m,
+                    EngineMessage::OrderEvent {event: OrderEventKind::Submitted | OrderEventKind::Accepted, ..}
+                )).all(|m| matches!(m, EngineMessage::OrderEvent {closes_position, ..} if *closes_position == closes)), "{events:?}");
+                if mode == 24 {
+                    assert!(events.iter().any(|m| matches!(
+                        m,
+                        EngineMessage::OrderEvent {
+                            event: OrderEventKind::Filled,
+                            ..
+                        }
+                    )));
+                    return;
+                }
+            } else {
+                assert_restarted_primary(
+                    Restart {
+                        unsent: false,
+                        valkey: false,
+                        quantity: "4",
+                        closes: None,
+                    },
+                    id,
+                    account,
+                    commands,
+                    cache,
+                    meta,
+                    &sent,
+                    rx,
+                    trader,
+                )
+                .await;
+                return;
+            }
+        }
         if matches!(mode, 21 | 23) {
             let position = intents[0].legs[0].wire.position_id.clone().unwrap();
             assert_eq!(
@@ -14474,6 +14660,16 @@ mod tests {
     #[tokio::test]
     async fn restart_closing_primary_persists_target_and_is_adopted() {
         pending_algorithm_proof(OrderType::Stop, 21).await;
+    }
+
+    #[tokio::test]
+    async fn same_side_entry_primary_has_no_close_metadata_live() {
+        pending_algorithm_proof(OrderType::Stop, 24).await;
+    }
+
+    #[tokio::test]
+    async fn restart_same_side_entry_primary_is_canceled_before_panic_close() {
+        pending_algorithm_proof(OrderType::Stop, 25).await;
     }
 
     #[tokio::test]
