@@ -3897,6 +3897,7 @@ fn clx_summary(stub: &mut Stub, id: &str, results: Vec<ClxResult>, last: bool) {
         command_id: id.into(),
         results,
         last,
+        incomplete_accounts: Vec::new(),
     });
 }
 

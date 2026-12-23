@@ -657,6 +657,11 @@ Their `child_command_id` is the empty string: no child command was reserved, ado
 not an execution correlation id. All other actions keep their existing child-id semantics. Left entries are terminal
 immediately: they never wait, time out or turn into `unknown`. `left_unknown_owner` prevents a successful CLX result.
 
+The final `clx_summary` also carries `incomplete_accounts: [{"account","reason"}]` when any selected
+cTrader account is not `current` at completion. It is omitted when empty and absent on earlier chunks.
+Reasons are fixed texts: `catching up after a lost link` or `reconciliation incomplete`. Closing everything
+known does not prove success while an account could not be checked. Simulated accounts are always current.
+
 ### `external_order`
 
 The complete current cached state of an order without TickBrew `OrderMeta`, after NautilusTrader applied its
@@ -689,6 +694,11 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 ```json
 {"v":1,"type":"error","command_id":"0b9c...","code":"unknown_account","message":"account SIM-009 is not configured"}
 ```
+
+With the link up while an account is `catching_up`, `close_position`, `keep_side` and every
+`submit_order` on a `netting` account are refused with `invalid_state`: `the account is catching up after a lost link`.
+Their command reservations are released. `incomplete` permits these actions as today. Raw orders and modifies,
+raw local triggers, stop conversions and cancels keep their ordinary behavior.
 
 Codes: `mixed_position` (a market intent on joined positions on both sides), `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
 `unknown_position`, `not_owned` (`close_position` or `cancel_external_order` with `authority = own`),
@@ -820,6 +830,17 @@ is refused before an order exists with `invalid_state`: `a panic close is in pro
 The refused command id is released. Submits are accepted again when every CLX action is terminal or unknown by the deadline.
 Other accounts are unaffected. Closes and cancels stay allowed. Held netting orders that trigger during CLX are denied
 with `stopped: panic close` before planning.
+
+With the link up and the account `catching_up`, known cancels go out immediately. The cancel phase waits
+for recovery within its deadline, replans working orders when recovery ends, and begins closes with fresh
+positions. At the cancel deadline it begins closes with the known picture. The close phase likewise waits
+for recovery within its own deadline, then replans under the captured authority. New positions and newly
+learned volumes are new actions with new child ids; actions without an answer are never resent.
+After recovery, the close phase plans again after polling its last close result and before ending.
+A completed close that leaves volume open (an add or a partial fill) permits a new action with a new
+child id, within the phase deadline. Only one close per position may be in flight; an unanswered close
+is never repeated. A position still open when the phase ends is never reported as `closed`.
+The two phase deadlines are unchanged. See `docs/reconnect-reconciliation.md` for the recovery contract.
 
 Each account uses its own `authority` at acceptance; changing it while CLX runs is refused. `full` keeps the
 existing behavior below, regardless of ownership. With `own`, only TickBrew-owned positions and working orders

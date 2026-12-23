@@ -385,6 +385,7 @@ impl ClxBook {
                 command_id,
                 results,
                 last,
+                ..
             } => {
                 let id = command_id.to_ascii_lowercase();
                 for result in results {
@@ -531,6 +532,7 @@ mod tests {
 
         fn summary(&self, id: &str, results: Vec<ClxResult>, last: bool) {
             self.apply(EngineMessage::ClxSummary {
+                incomplete_accounts: Vec::new(),
                 command_id: id.into(),
                 results,
                 last,
@@ -785,6 +787,7 @@ mod tests {
     #[test]
     fn a_future_outcome_cannot_be_interpreted_as_success() {
         let mut wire = json!(EngineMessage::ClxSummary {
+            incomplete_accounts: Vec::new(),
             command_id: "future".into(),
             results: vec![result(position("P", "close"), ClxOutcome::Closed, "closed")],
             last: true,

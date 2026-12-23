@@ -2518,3 +2518,167 @@ fn an_order_in_neither_list_nor_snapshot_is_ended_by_its_details() {
     );
     assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
 }
+
+// S4/S13: a returned transport is not proof that the account has caught up.
+#[test]
+fn panic_close_right_after_link_returns_reports_the_unchecked_account() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = direct_with_orders(ProtoOaAccountType::Hedged, &[(701, None)], vec![]);
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&d.engine.config).unwrap()).unwrap();
+    config["clx_deadline_ms"] = json!(500);
+    std::fs::write(&d.engine.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    restart_direct(&mut d, &[]);
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    wait_recovery_log(&d.engine, "Current", 0);
+    assert_eq!(
+        line.set(json!({"authority":"own"})).0["type"],
+        "account_settings"
+    );
+    let before = d.venue.count(P::ProtoOaOrderListReq);
+    d.venue
+        .server
+        .set_silent(vec![P::ProtoOaOrderListReq as u32]);
+    d.venue.server.kick();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while d.venue.count(P::ProtoOaOrderListReq) == before {
+        assert!(Instant::now() < deadline, "the link never returned");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first recovery order-list request proves authentication completed and the link is up.
+    let (answer, mut messages) = line.command(json!({"type":"panic_close","accounts":["CT-1"]}));
+    assert_eq!(answer["type"], "command_received", "{answer}");
+    let id = answer["command_id"].clone();
+    let finished =
+        |m: &Value| m["type"] == "clx_summary" && m["command_id"] == id && m["last"] != false;
+    if !messages.iter().any(finished) {
+        messages.extend(line.read_until(finished));
+    }
+    let summary = messages.iter().find(|m| finished(m)).unwrap();
+    assert_eq!(
+        summary["incomplete_accounts"],
+        json!([{"account":"CT-1","reason":"catching up after a lost link"}])
+    );
+    let results = summary["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{summary}");
+    assert_eq!(results[0]["outcome"], "left_external");
+    assert_eq!(results[0]["action"]["target_id"], "701");
+    assert_eq!(results[0]["action"]["child_command_id"], "");
+    for request in TRADING_TYPES {
+        assert_eq!(d.venue.count(request), 0);
+    }
+}
+
+// S4/S13: an add to the same venue position can outlive a close of its old volume.
+#[test]
+fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = direct_with_orders(
+        ProtoOaAccountType::Hedged,
+        &[(701, Some("tickbrew"))],
+        vec![],
+    );
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&d.engine.config).unwrap()).unwrap();
+    config["clx_deadline_ms"] = json!(3000);
+    std::fs::write(&d.engine.config, serde_json::to_vec(&config).unwrap()).unwrap();
+    restart_direct(&mut d, &[]);
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    wait_recovery_log(&d.engine, "Current", 0);
+    let ts = venue_ms();
+    // A same-side entry naming 701 adds to 701, as cTrader does on a hedging account.
+    let added = recovery_fill(
+        910,
+        701,
+        ProtoOaTradeSide::Buy,
+        200_000,
+        Some("tickbrew"),
+        ts,
+    );
+    d.venue.server.set_replace(recovery_responses(
+        ProtoOaReconcileRes {
+            ctid_trader_account_id: 1,
+            position: vec![added.position.clone().unwrap()],
+            ..Default::default()
+        },
+        &[added],
+    ));
+    // Catch-up reads two one-week ranges; these delays finish it midway through the close phase.
+    d.venue.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaOrderListReq as u32, Duration::from_millis(1900))];
+    let before = d.venue.count(P::ProtoOaOrderListReq);
+    d.venue.server.kick();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while d.venue.count(P::ProtoOaOrderListReq) == before {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (answer, mut messages) = line.command(json!({"type":"panic_close","accounts":["CT-1"]}));
+    assert_eq!(answer["type"], "command_received", "{answer}");
+    let id = answer["command_id"].clone();
+    while d.venue.count(P::ProtoOaClosePositionReq) == 0 {
+        assert!(Instant::now() < deadline, "no initial close");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wait_recovery_log(&d.engine, "Current", 1);
+    let initial = d
+        .venue
+        .server
+        .requests::<ProtoOaClosePositionReq>(P::ProtoOaClosePositionReq);
+    assert_eq!(initial.len(), 1, "one close at a time");
+    assert_eq!((initial[0].position_id, initial[0].volume), (701, 100_000));
+    // The old-volume close fills only after recovery. The remaining volume equals the original volume.
+    let first = recovery_fill(
+        911,
+        701,
+        ProtoOaTradeSide::Sell,
+        100_000,
+        Some("tickbrew"),
+        venue_ms(),
+    );
+    let second = recovery_fill(
+        912,
+        701,
+        ProtoOaTradeSide::Sell,
+        0,
+        Some("tickbrew"),
+        venue_ms() + 1,
+    );
+    d.venue.server.set_queue(vec![reply(
+        P::ProtoOaClosePositionReq,
+        P::ProtoOaExecutionEvent,
+        &second,
+    )]);
+    d.venue
+        .server
+        .push(wrap(P::ProtoOaExecutionEvent as u32, &first, None));
+    let finished =
+        |m: &Value| m["type"] == "clx_summary" && m["command_id"] == id && m["last"] != false;
+    if !messages.iter().any(finished) {
+        messages.extend(line.read_until(finished));
+    }
+    let summary = messages.iter().find(|m| finished(m)).unwrap();
+    assert!(summary.get("incomplete_accounts").is_none(), "{summary}");
+    let results = summary["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{summary}");
+    assert_eq!(results[0]["outcome"], "rejected", "{summary}");
+    assert_eq!(results[1]["outcome"], "closed", "{summary}");
+    assert_ne!(
+        results[0]["action"]["child_command_id"],
+        results[1]["action"]["child_command_id"]
+    );
+    let closes = d
+        .venue
+        .server
+        .requests::<ProtoOaClosePositionReq>(P::ProtoOaClosePositionReq);
+    assert_eq!(closes.len(), 2);
+    assert!(
+        closes
+            .iter()
+            .all(|c| c.position_id == 701 && c.volume == 100_000)
+    );
+    assert_eq!(d.venue.count(P::ProtoOaNewOrderReq), 0);
+    assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+}

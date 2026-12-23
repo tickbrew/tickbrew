@@ -214,6 +214,13 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
 - Idempotency: the registry keys a virtual close by (account, `virtual_id`) and a keep by (account, `virtual_id`,
   side), like a phase 1 close; a repeated `command_id` with another key is a conflict.
 
+While the account is `catching_up` with its link up, new netting orders, closes and keeps are refused with
+`invalid_state`: `the account is catching up after a lost link`. A triggered held order stays in the existing
+release queue and is planned against the positions when recovery ends. A reversal entry also waits; its
+existing filled-close and flat-position checks run after recovery. `incomplete` does not block these actions.
+Cancels remain allowed. CLX still denies queued orders and stops waiting reversal entries.
+See `docs/reconnect-reconciliation.md` for CLX recovery and deadline rules.
+
 ## Pending orders (`limit`, `stop`)
 
 When a held order triggers and its instrument is free, the algorithm plans it as above with the released order as

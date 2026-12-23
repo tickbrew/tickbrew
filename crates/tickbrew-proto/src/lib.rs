@@ -486,11 +486,28 @@ pub fn clx_plan_lines(command_id: &str, actions: Vec<ClxAction>) -> Vec<EngineMe
         .collect()
 }
 
+/// An account whose venue picture could not be checked before panic close ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncompleteAccount {
+    pub account: String,
+    pub reason: String,
+}
+
 /// The `clx_summary` lines of `results`, each within [`MAX_LINE_BYTES`], the final one with `last` set.
 pub fn clx_summary_lines(command_id: &str, results: Vec<ClxResult>) -> Vec<EngineMessage> {
+    clx_summary_with_incomplete(command_id, results, Vec::new())
+}
+
+/// Reserves frame space for account diagnostics and includes them only on the final line.
+pub fn clx_summary_with_incomplete(
+    command_id: &str,
+    results: Vec<ClxResult>,
+    incomplete_accounts: Vec<IncompleteAccount>,
+) -> Vec<EngineMessage> {
     let empty = EngineMessage::ClxSummary {
         command_id: command_id.to_owned(),
         results: Vec::new(),
+        incomplete_accounts: incomplete_accounts.clone(),
         last: true,
     };
     let empty_len = encode(&empty).map_or(0, |l| l.len());
@@ -502,6 +519,11 @@ pub fn clx_summary_lines(command_id: &str, results: Vec<ClxResult>) -> Vec<Engin
         .map(|(i, results)| EngineMessage::ClxSummary {
             command_id: command_id.to_owned(),
             results,
+            incomplete_accounts: if i + 1 == count {
+                incomplete_accounts.clone()
+            } else {
+                Vec::new()
+            },
             last: i + 1 == count,
         })
         .collect()
@@ -764,6 +786,8 @@ pub enum EngineMessage {
     ClxSummary {
         command_id: String,
         results: Vec<ClxResult>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        incomplete_accounts: Vec<IncompleteAccount>,
         /// `true` on the final `clx_summary` of the `command_id` (an absent field reads as `true`).
         #[serde(default = "default_true")]
         last: bool,
@@ -1894,6 +1918,58 @@ mod tests {
     }
 
     #[test]
+    fn clx_incomplete_accounts_are_only_on_the_final_chunk_and_frames_fit() {
+        let accounts = vec![IncompleteAccount {
+            account: "CT-1".into(),
+            reason: "reconciliation incomplete".into(),
+        }];
+        let results: Vec<_> = (0..1000)
+            .map(|n| ClxResult {
+                action: clx_action(ClxTarget::Order, &format!("order-{n}")),
+                outcome: ClxOutcome::Canceled,
+                reason: None,
+            })
+            .collect();
+        let lines = clx_summary_with_incomplete(ID, results.clone(), accounts.clone());
+        assert!(lines.len() > 1);
+        let mut recovered = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let encoded = encode_engine(line).unwrap();
+            assert!(encoded.len() <= MAX_LINE_BYTES);
+            let EngineMessage::ClxSummary {
+                results,
+                last,
+                incomplete_accounts,
+                ..
+            } = decode_engine(&encoded).unwrap()
+            else {
+                panic!("summary")
+            };
+            assert_eq!(last, i + 1 == lines.len());
+            assert_eq!(
+                incomplete_accounts,
+                if last { accounts.clone() } else { vec![] }
+            );
+            recovered.extend(results);
+        }
+        assert_eq!(recovered, results);
+    }
+
+    #[test]
+    fn clx_summary_preserves_incomplete_accounts() {
+        let wire = format!(
+            r#"{{"v":1,"type":"clx_summary","command_id":"{ID}","results":[],"last":true,"incomplete_accounts":[{{"account":"CT-1","reason":"catching up after a lost link"}}]}}"#
+        );
+        let decoded = decode_engine(&wire).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encode(&decoded).unwrap()).unwrap();
+        assert_eq!(value["incomplete_accounts"][0]["account"], "CT-1");
+        assert_eq!(
+            value["incomplete_accounts"][0]["reason"],
+            "catching up after a lost link"
+        );
+    }
+
+    #[test]
     fn panic_close_decodes_and_round_trips() {
         let line = format!(
             r#"{{"v":1,"type":"panic_close","command_id":"{ID}","accounts":["CT-1","SIM-001"]}}"#
@@ -1952,6 +2028,7 @@ mod tests {
         assert!(line.contains(r#""target":"order""#) && line.contains(r#""target":"position""#));
         assert_eq!(decode_engine(&line).unwrap(), plan);
         let summary = EngineMessage::ClxSummary {
+            incomplete_accounts: Vec::new(),
             last: true,
             command_id: ID.into(),
             results: vec![
