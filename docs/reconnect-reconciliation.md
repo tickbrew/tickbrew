@@ -1,6 +1,6 @@
 # Catching up after a lost cTrader link (phase 2, T11)
 
-Status: design, for review. Source: L76 and L77 of `odd/tasks/phase2-clx-netting.md`; it replaces the plan of
+Status: design, revised after Neon's review (L78). Source: L76 and L77 of `odd/tasks/phase2-clx-netting.md`; it replaces the plan of
 `docs/ctrader-adapter-eval.md` § 6.
 
 ## Problem
@@ -16,57 +16,102 @@ picture. `RecvError::Lagged` (the pump fell behind the session) loses events the
 2. Reads only. No order, close or cancel is ever sent or resent by the catch-up.
 3. Every deal reaches NautilusTrader once, whether it arrives as an event, in the deal list, or both.
 4. An action sent before the drop whose answer was lost takes its real state from the venue when the venue has one.
+5. Nothing that adds or closes exposure is sent on a picture known to be old: the account waits, briefly, until it has caught up.
 
-## Trigger and window
+## Account link state
 
-The catch-up runs in the execution pump on `Connected` after a `Disconnected`, and on `Lagged`. The window starts at the
-last venue time the client is known to be complete at (startup reconciliation, then the last completed catch-up or the last
-execution processed while no catch-up was pending) minus 60 s, so clock differences and late deals are covered; rule 3
-removes the overlap. The start only moves forward when a catch-up completes.
+One value per cTrader account, written by the adapter and the node thread, read by the engine:
+
+| State | From | Meaning |
+| --- | --- | --- |
+| `current` | startup reconciliation, or a finished catch-up | the engine knows what the venue knows |
+| `catching_up` | `Disconnected`, or `Lagged` | something may be missing; with the link up, a catch-up is running or being retried |
+| `incomplete` | a catch-up that read everything and still differs from the venue | the difference is known and logged; retrying the same reads cannot fix it |
+
+A catch-up starts on `Connected` whenever the state is not `current` (a lost `Disconnected` event does not matter), and at once
+on `Lagged` with the link up. `Fatal` or a closed session ends the retries. `incomplete` becomes `current` with the next catch-up
+or comparison that agrees.
+
+## Window
+
+From the last venue time the client is known to be complete at, minus 60 s, to the local time plus 60 s (the local clock may be
+behind the venue's). Complete at: the startup reconciliation; then, while `current`, each execution processed; then the end of
+each successful catch-up. It never moves during a catch-up. A read that could not page to its end, or a deal or order that
+could not be converted, makes the attempt fail: `fills_between` must say so instead of returning what it has.
 
 ## Steps
 
-While it runs, the pump keeps reading session events and holds them in order; it processes them after step 4.
+Session events keep being read while this runs and are held in order until step 5. The pump has no access to NautilusTrader's
+cache (it lives on the node thread), so steps 3 and 6 use the node thread.
 
-1. Deal list of the window (existing paging).
-2. The reconcile snapshot, after the deals: open orders, open positions, labels and entry prices.
-3. `ProtoOAOrderDetailsReq` for each order the client believes open that the snapshot does not list. An order without a
-   venue id (its answer was lost) is looked up by its client order id in the snapshot and in the order list of the window.
-4. Hand over, oldest first, through the same mapping the live events use:
-   - deals: orders TickBrew tracks get their `OrderFilled`; the rest go as order and fill reports;
-   - orders that ended: their canceled, expired or rejected state; an order not found anywhere keeps its state and
-     is logged;
-   - open orders: unknown to the client, reported as new; known, with their current price and quantity.
-5. The held events, dropping what steps 1-4 already delivered.
-6. Compare the snapshot's positions with NautilusTrader's open positions of the account (id, side, volume). A difference that
-   the held events do not explain means the catch-up is not complete.
+1. Order list and deal list of the window (both paged, read only, already on the request allow-list).
+2. The reconcile snapshot, after them: open orders, open positions, labels and entry prices.
+3. The node thread gives the orders of the account that NautilusTrader holds as not ended and that are at the venue or in flight
+   to it, whoever placed them. Each one that neither the lists nor the snapshot explain is asked by
+   `ProtoOAOrderDetailsReq`. An order without a venue id is matched by client order id; a close, also by its position, as the live
+   path does. What the venue does not know keeps its state and is logged.
+4. Hand over. Owners are recorded first, from positions, orders and the labels on opening deals. Then one report per order,
+   oldest first (deals by time, opening before closing, then deal id): `ExecutionReport::OrderWithFills` with the order and its deals, for
+   TickBrew's and external orders alike. NautilusTrader applies accepted, fills and end state in order, ignores a repeated
+   `trade_id`, and refuses transitions that go backwards. Facts it depends on, read in 0.69.0:
+   - a fill report alone creates an external order as `reduce_only`, so it cannot open a position: it is used only for the
+     closes the venue generates itself (stop loss, take profit), as the live path does;
+   - `requires_authoritative_fills` must be `true` for this client: otherwise a filled quantity without its deal becomes an
+     invented fill;
+   - the adapter's own tracking of an order that ended is cleared, close locks included.
+5. The held events. A fill already delivered is dropped by deal id. An event without a deal is dropped when it is not newer than
+   the state already reported for its order; the rest goes through the ordinary path.
+6. The node thread compares its open positions of the account with the snapshot (id, side, volume), leaving out positions that a
+   later event touched. Reports are applied asynchronously, so it compares again until both agree or 2 s pass. A position that still
+   differs is read once more by its own deal and order lists (this finds what is older than the window) and handed over
+   the same way. If it still differs the state is `incomplete` and the log names it; otherwise `current`.
 
-A failed read (the link dropped again, a timeout) ends the attempt; the next `Connected` starts again with the same window
-start. While the link is up a failed attempt is retried with the session's backoff.
+An attempt that fails while the link is up is retried with the session's backoff.
 
-## What the user sees
+## While an account is not `current`
 
-- From `Disconnected` until a catch-up completes, the account is `catching_up`. The state is shared by the adapter with the
-  engine, like the owners.
-- **Panic close.** It never waits to act: it cancels and closes at once everything known. While the account is
-  `catching_up` it does not end: when the catch-up completes it plans again what appeared, under the account's
-  authority. If the deadline passes first, `clx_summary` lists the account in `incomplete_accounts` with the reason, the
-  Gateway answers `complete: false`, and the CLI exits 5: "everything known was closed, but the account could not be
-  checked" is never shown as success. An account whose link is down keeps today's `not_closed`, and is listed as well.
-- Order and position records change through the ordinary lines: no new kind of event.
+| Action | Link up, `catching_up` | `incomplete` |
+| --- | --- | --- |
+| Submit, modify, close, keep | refused with `invalid_state`: "the account is catching up after a lost link" | as `current` |
+| Cancel | sent | sent |
+| Held order that triggers, reversal entry, market leg of a conversion | waits; evaluated against the positions of the moment it goes on | as `current` |
+| Panic close | below | below |
+
+With the link down nothing changes: orders fail as today, and the panic close reports `not_closed`. `incomplete` does not block
+the user: refusing closes for a difference that cannot be repaired would be worse. It is shown in the log and by the
+panic close.
+
+NautilusTrader's own in-flight check (`inflight_check_interval_ms`, 2 s by default) invents a rejection of a cancel or modify that has no answer
+after about 25 s, also with the link down. That contradicts rule 1 and phase 1's "unknown outcomes stay visible as unknown". T11a
+proves it with a test and turns it off if so.
+
+## Panic close
+
+- Link down: as today, `not_closed`, over at once.
+- `catching_up` with the link up: the cancels of every known order go out at once. The cancel phase then also waits for the
+  catch-up, within its existing deadline. When it ends, the orders are planned again (an order already in the plan is not repeated), the
+  new ones are canceled, and the close phase starts with the venue's real volumes. If the deadline passes first, the
+  closes go out with what is known. The total stays within the two phases the Gateway already waits for.
+- After closing on an old picture, a position that is still open with a different volume when the catch-up ends within the close
+  deadline gets one new close, with a new `child_command_id`: a different volume is a new action, not a resend.
+- An account that was not `current` when its closes began, or is not when the panic close ends, is listed in
+  `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
+  texts, so a line always fits its frame. The Gateway translates the account to its path, copies the list to its reply and answers
+  `complete: false`; the CLI prints it in `clx_done` and exits 5. "Everything known was closed, but the account could not be checked"
+  is never shown as success.
 
 ## Limits
 
-- A deal older than the window's margin that the venue adds late is not found; the comparison of step 6 reveals it.
-- Simulated accounts have no link and never enter this state.
+- Simulated accounts have no link and are always `current`.
+- History older than the window is read only for positions that differ, not for orders of positions that already closed.
 
 ## Units
 
 | Unit | Crates | Risk |
 | --- | --- | --- |
-| T11a | ctrader-adapter: catch-up in the pump, shared state | items 1, 4 |
-| T11b | proto, engine: panic close waits for it, `incomplete_accounts`; end-to-end test with a cut link | items 1, 4 |
-| T11c | gateway, CLI: `incomplete_accounts` to `complete: false`, docs | item 2 |
+| T11a | ctrader-adapter: state, reads, hand-over, held events; engine: the open orders and the comparison on the node thread, in-flight check | items 1, 4 |
+| T11b | proto, engine: what waits or is refused while catching up; panic close, `incomplete_accounts` | items 1, 4 |
+| T11c | gateway, CLI: `incomplete_accounts`, docs | item 2 |
 
-Each unit is tested against the fake server only. A run on demo 49906084 with a cut link needs the maintainer's
-authorization.
+Each unit is tested against the fake server, with the link cut by its fault switches. A run on demo 49906084 with a cut
+link needs the maintainer's authorization.
