@@ -4293,6 +4293,18 @@ fn panic_close_messages_do_not_change_orders_but_child_events_do() {
             *client_order_id = "O-2".into();
         }
         stub.send(&event);
+        assert!(matches!(
+            watch.next(Duration::from_millis(100)),
+            Frame::Timeout
+        ));
+        assert_eq!(server.get(ORDERS, Some("dev-alice")), before);
+        if let EngineMessage::OrderEvent {
+            closes_position, ..
+        } = &mut event
+        {
+            *closes_position = Some("P-1".into());
+        }
+        stub.send(&event);
         let update = watch.next_of_type("order_update", Duration::from_secs(5));
         assert_eq!(update["order"]["command_id"], "close.1");
         assert_eq!(update["order"]["state"], "accepted");
