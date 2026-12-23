@@ -7588,3 +7588,27 @@ fn external_cancel_refuses_unknown_account_unknown_order_and_tickbrew_flow() {
         "{messages:?}"
     );
 }
+
+#[test]
+fn external_cancel_reused_command_precedes_unknown_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    c.send(&GatewayMessage::CancelExternalOrder {
+        command_id: ID1.into(),
+        account: "absent".into(),
+        order_id: order,
+    });
+    let messages = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| matches!(m, EngineMessage::Error { .. }))
+    });
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        matches!(&messages[0], EngineMessage::Error { code: ErrorCode::InvalidValue, command_id: Some(id), .. } if id == ID1),
+        "{messages:?}"
+    );
+    c.send(&cancel_msg(ID2, ID1));
+    let messages = c.read_until(Duration::from_secs(10), |ms| {
+        kinds(ms).contains(&OrderEventKind::Canceled)
+    });
+    assert!(kinds(&messages).contains(&OrderEventKind::Canceled));
+}

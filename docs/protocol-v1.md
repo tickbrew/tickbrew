@@ -827,7 +827,7 @@ CLX ends when its actionable orders and positions are settled, irrespective of l
 Under `own`, every tick also lists newly discovered orders and positions. Once the current phase deadline has
 passed, it sends no new cancel or close; an unsent action's unknown reason says that nothing was sent.
 Cancels precede closes on each replanning tick. An order still unacknowledged in the close phase says no cancel
-was sent at its deadline.
+was sent at its deadline. The close phase starts with its own full deadline, even when the cancel phase timed out.
 
 A left external order that could reopen or reduce a TickBrew position is outside this operation's scope: CLX
 neither cancels that order nor coordinates future fills from it.

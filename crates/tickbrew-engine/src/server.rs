@@ -1151,17 +1151,10 @@ fn handle_external_cancel(
             message,
         })
     };
-    let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
-        return true;
-    };
     let key = node::command_key(&command_id);
     // Include the account in the identity; ids from different accounts are different targets.
     let target = serde_json::to_string(&(&account, &order_id)).expect("string tuple");
-    {
+    let account_def = {
         let mut r = shared.registry();
         if answer_repeat(
             &r,
@@ -1182,6 +1175,13 @@ fn handle_external_cancel(
         ) {
             return true;
         }
+        let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+            error(
+                ErrorCode::UnknownAccount,
+                format!("account {account} is not configured"),
+            );
+            return true;
+        };
         r.commands.insert(
             key.clone(),
             CommandEntry {
@@ -1189,7 +1189,8 @@ fn handle_external_cancel(
                 client_order_id: target,
             },
         );
-    }
+        account_def
+    };
     if shared
         .node
         .send(NodeCommand::CancelExternal(CancelSpec {

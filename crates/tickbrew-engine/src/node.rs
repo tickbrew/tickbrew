@@ -2896,6 +2896,7 @@ async fn driver(
         accounts.clone(),
         commands.clone(),
         out.clone(),
+        fatal.clone(),
     );
     for order in cache.borrow().orders(None, None, None, None, None) {
         if order.is_closed() || meta.borrow().contains_key(&order.client_order_id()) {
@@ -4275,17 +4276,19 @@ fn external_order_message(
 ) -> EngineMessage {
     use tickbrew_proto::{ExternalCancelState, ExternalOrderState};
     let refusals = cancel_refusals(order);
-    let cancel = {
+    let (cancel, owner) = {
         let mut r = registry(commands);
-        r.external_cancel
-            .get_mut(&order.client_order_id())
-            .map(|(cancel, baseline)| {
-                if cancel.state == ExternalCancelState::Pending && refusals.len() > *baseline {
-                    cancel.state = ExternalCancelState::Rejected;
-                    cancel.reason = refusals.last().cloned();
-                }
-                cancel.clone()
-            })
+        let cancel =
+            r.external_cancel
+                .get_mut(&order.client_order_id())
+                .map(|(cancel, baseline)| {
+                    if cancel.state == ExternalCancelState::Pending && refusals.len() > *baseline {
+                        cancel.state = ExternalCancelState::Rejected;
+                        cancel.reason = refusals.last().cloned();
+                    }
+                    cancel.clone()
+                });
+        (cancel, order_owner(&r, &account.name, order))
     };
     let order_type = match order.order_type() {
         nautilus_model::enums::OrderType::Market => "market".into(),
@@ -4299,7 +4302,7 @@ fn external_order_message(
         symbol: order.instrument_id().symbol.to_string(),
         order_id: order.client_order_id().to_string(),
         venue_order_id: order.venue_order_id().map(|id| id.to_string()),
-        owner: clx_order_owner(commands, &account.name, order),
+        owner,
         side: match order.order_side() {
             OrderSide::Buy => Side::Buy,
             OrderSide::Sell => Side::Sell,
@@ -4328,6 +4331,7 @@ fn subscribe_external_reports(
     accounts: Vec<AccountDef>,
     commands: Commands,
     out: Output,
+    fatal: Fatal,
 ) {
     let last: RefCell<HashMap<ClientOrderId, EngineMessage>> = RefCell::default();
     msgbus::subscribe_order_events(
@@ -4335,23 +4339,43 @@ fn subscribe_external_reports(
         TypedHandler::from_with_id(
             format!("tickbrew-external-orders-{}", UUID4::new()),
             move |event: &OrderEventAny| {
+                if fatal.raised() {
+                    return;
+                }
                 let id = event.client_order_id();
-                if meta.borrow().contains_key(&id) {
-                    return;
+                {
+                    let Ok(meta) = meta.try_borrow() else {
+                        fatal.raise("the order table is borrowed while an external order event is published".into());
+                        return;
+                    };
+                    if meta.contains_key(&id) {
+                        return;
+                    }
                 }
-                let cache = cache.borrow();
-                let Some(order) = cache.order(&id) else {
-                    return;
+                let order = {
+                    let Ok(cache) = cache.try_borrow() else {
+                        fatal.raise("the order cache is borrowed while an external order event is published".into());
+                        return;
+                    };
+                    let Some(order) = cache.order(&id) else {
+                        return;
+                    };
+                    if !order.events().contains(&event) {
+                        return;
+                    }
+                    order.clone()
                 };
-                if !order.events().contains(&event) {
-                    return;
-                }
                 let Some(account) = external_account(&order, &accounts) else {
                     return;
                 };
                 let message = external_order_message(&order, account, &commands);
-                if last.borrow().get(&id) != Some(&message) {
-                    last.borrow_mut().insert(id, message.clone());
+                let Ok(mut last) = last.try_borrow_mut() else {
+                    fatal.raise("the external order report table is borrowed while an order event is published".into());
+                    return;
+                };
+                if last.get(&id) != Some(&message) {
+                    last.insert(id, message.clone());
+                    drop(last);
                     let _ = out.send(message);
                 }
             },
@@ -6493,7 +6517,13 @@ fn clx_order_owner(commands: &Commands, account: &str, order: &OrderAny) -> Owne
     if order.strategy_id() == StrategyId::from(STRATEGY_ID) {
         return Owner::Tickbrew;
     }
-    let registry = registry(commands);
+    order_owner(&registry(commands), account, order)
+}
+
+fn order_owner(registry: &Registry, account: &str, order: &OrderAny) -> Owner {
+    if order.strategy_id() == StrategyId::from(STRATEGY_ID) {
+        return Owner::Tickbrew;
+    }
     let ownership = &registry.ownership;
     let label = order
         .venue_order_id()
@@ -6554,16 +6584,12 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         let left = clx_left(account.authority, owner);
         let (closes, cancel) = {
             let r = registry(&run.commands);
-            match r.orders.get(id.as_str()) {
-                Some(o) => (o.closes_position.is_some(), o.cancel.clone()),
-                None => (
-                    false,
-                    r.external_cancel
-                        .get(&id)
-                        .filter(|(c, _)| c.state == tickbrew_proto::ExternalCancelState::Pending)
-                        .map(|(c, _)| c.command_id.clone()),
-                ),
-            }
+            (
+                r.orders
+                    .get(id.as_str())
+                    .is_some_and(|o| o.closes_position.is_some()),
+                cancel_in_flight(&r, &id),
+            )
         };
         if closes {
             continue;
@@ -6698,6 +6724,19 @@ enum CancelStep {
     Await(Option<String>),
 }
 
+/// The command already canceling this order, regardless of who submitted the order.
+fn cancel_in_flight(r: &Registry, id: &ClientOrderId) -> Option<String> {
+    r.orders
+        .get(id.as_str())
+        .and_then(|o| o.cancel.clone())
+        .or_else(|| {
+            r.external_cancel
+                .get(id)
+                .filter(|(c, _)| c.state == tickbrew_proto::ExternalCancelState::Pending)
+                .map(|(c, _)| c.command_id.clone())
+        })
+}
+
 /// Sends the cancel of every order action of the account that is ready, through the same path as a single cancel.
 /// A cancel already in flight (a client's, a conversion's own, or an earlier panic close's) is awaited, not sent
 /// again. An order the venue has not acknowledged yet waits: it is looked at again on every step.
@@ -6731,20 +6770,7 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         let expired =
             account.authority == Authority::Own && account.since.elapsed() >= env.deadline;
         let step = if expired {
-            let existing = {
-                let r = registry(&run.commands);
-                r.orders
-                    .get(id.as_str())
-                    .and_then(|o| o.cancel.clone())
-                    .or_else(|| {
-                        r.external_cancel
-                            .get(id)
-                            .filter(|(c, _)| {
-                                c.state == tickbrew_proto::ExternalCancelState::Pending
-                            })
-                            .map(|(c, _)| c.command_id.clone())
-                    })
-            };
+            let existing = cancel_in_flight(&registry(&run.commands), id);
             if order.status() == OrderStatus::PendingCancel
                 || existing.is_some()
                 || env.external_cancels.borrow().get(id) == Some(&cancel_refusals(&order).len())
@@ -6765,12 +6791,7 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
             ));
             continue;
         } else if order.status() == OrderStatus::PendingCancel {
-            CancelStep::Await(
-                registry(&run.commands)
-                    .orders
-                    .get(id.as_str())
-                    .and_then(|record| record.cancel.clone()),
-            )
+            CancelStep::Await(cancel_in_flight(&registry(&run.commands), id))
         } else {
             let mut registry = registry(&run.commands);
             if let Some(record) = registry.orders.get_mut(id.as_str()) {
@@ -6799,15 +6820,7 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
                 let refusals = cancel_refusals(&order).len();
                 let mut ledger = env.external_cancels.borrow_mut();
                 if ledger.get(id) == Some(&refusals) {
-                    CancelStep::Await(
-                        registry
-                            .external_cancel
-                            .get(id)
-                            .filter(|(c, _)| {
-                                c.state == tickbrew_proto::ExternalCancelState::Pending
-                            })
-                            .map(|(c, _)| c.command_id.clone()),
-                    )
+                    CancelStep::Await(cancel_in_flight(&registry, id))
                 } else {
                     ledger.insert(*id, refusals);
                     CancelStep::Send
@@ -6924,10 +6937,12 @@ fn clx_poll_position(
 /// Starts the closes of an account: reads its open positions fresh (a position that closed and opened again
 /// while the orders were canceled is open now, and is closed), then closes each through the close path of a
 /// single `close_position` (reduce-only market order tied to the position), except the one already in flight.
-fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
-    let expired = account.authority == Authority::Own && account.since.elapsed() >= env.deadline;
+fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv, replanning: bool) {
+    let expired = replanning
+        && account.authority == Authority::Own
+        && account.since.elapsed() >= env.deadline;
     account.phase = ClxPhase::Close;
-    if !expired {
+    if !replanning {
         account.since = std::time::Instant::now();
     }
     let before = account.acts.len();
@@ -7212,10 +7227,8 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
                 );
             }
             if account.phase == ClxPhase::Close {
-                let since = account.since;
                 clx_send_cancels(run, account, env);
-                clx_begin_close(run, account, env);
-                account.since = since;
+                clx_begin_close(run, account, env, true);
             }
         }
         if account.phase == ClxPhase::Cancel {
@@ -7265,7 +7278,7 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
                         });
                     }
                 }
-                clx_begin_close(run, account, env);
+                clx_begin_close(run, account, env, false);
             }
             ClxPhase::Close if !waiting || late => {
                 for act in &mut account.acts {
@@ -10899,6 +10912,101 @@ mod tests {
     }
 
     #[test]
+    fn clx_cancel_timeout_starts_fresh_close_deadline() {
+        for authority in [Authority::Own, Authority::Full] {
+            let sent = capture_trading_commands();
+            let (cache, position) = cache_with_position(STRATEGY_ID);
+            add_limit(&cache, "unanswered", STRATEGY_ID);
+            accepted(&cache, "unanswered");
+            let mut clx = Clx::new(cache);
+            let mut run = clx.start("panic", LONG);
+            run.accounts[0].authority = authority;
+            let deadline = Duration::from_secs(10);
+            assert_eq!(sent.borrow().len(), 1);
+            assert!(matches!(sent.borrow()[0], TradingCommand::CancelOrder(_)));
+            run.accounts[0].since = std::time::Instant::now() - deadline;
+            assert!(!clx_step(&mut run, &clx.env(deadline)));
+            let closes: Vec<_> = sent
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    TradingCommand::SubmitOrder(c) => Some((c.client_order_id, c.position_id)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(closes.len(), 1, "{authority:?}");
+            assert_eq!(closes[0].1, Some(PositionId::from(position.as_str())));
+            assert!(!clx_step(&mut run, &clx.env(deadline)));
+            fill_intent_test_close(&clx, closes[0].0, &position);
+            assert!(clx_step(&mut run, &clx.env(deadline)));
+            assert_eq!(sent.borrow().len(), 2);
+            let results: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok())
+                .filter_map(|m| match m {
+                    EngineMessage::ClxSummary { results, .. } => Some(results),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().any(|r| r.action.target_id == "unanswered" && r.outcome == ClxOutcome::Unknown));
+            assert!(
+                results
+                    .iter()
+                    .any(|r| r.action.target_id == position && r.outcome == ClxOutcome::Closed)
+            );
+        }
+    }
+
+    #[test]
+    fn clx_adopts_external_pending_cancel_after_acknowledgment() {
+        let sent = capture_cancels();
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        add_limit(&cache, "external", "EXTERNAL");
+        let mut clx = Clx::new(cache);
+        let mut run = clx.start("panic", LONG);
+        assert!(sent.borrow().is_empty());
+        accepted(&clx.cache, "external");
+        cancel_external(
+            &CancelSpec {
+                command_id: "single".into(),
+                client_order_id: "external".into(),
+                account: dev_account(),
+                commands: clx.commands.clone(),
+            },
+            Authority::Full,
+            &clx.env(LONG),
+        );
+        let id = ClientOrderId::from("external");
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(
+                nautilus_model::events::OrderPendingCancel::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from("EXTERNAL"),
+                    instrument_id("SYN", "SIM1"),
+                    id,
+                    Some(AccountId::from("SIM1-001")),
+                    UUID4::new(),
+                    4u64.into(),
+                    4u64.into(),
+                    false,
+                    Some(nautilus_model::identifiers::VenueOrderId::from(
+                        "V-external",
+                    )),
+                ),
+            ))
+            .unwrap();
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1);
+        let plans = clx.plans();
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plans[1].child_command_id, "single");
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1);
+        assert!(clx.rx.try_recv().is_err());
+    }
+
+    #[test]
     fn clx_own_expired_replanning_lists_without_sending() {
         for close_phase in [false, true] {
             let sent = capture_trading_commands();
@@ -10915,10 +11023,14 @@ mod tests {
             add_limit(&clx.cache, "late-order", STRATEGY_ID);
             accepted(&clx.cache, "late-order");
             clx_test_position(&clx, "late-position", Owner::Tickbrew, &dev_account());
-            clx_step(&mut run, &clx.env(Duration::ZERO));
+            let deadline = Duration::from_secs(10);
+            run.accounts[0].since = std::time::Instant::now() - deadline;
+            clx_step(&mut run, &clx.env(deadline));
+            assert_eq!(sent.borrow().len(), if close_phase { 0 } else { 2 });
             assert!(
-                sent.borrow().is_empty(),
-                "expired phase dispatched an action"
+                sent.borrow()
+                    .iter()
+                    .all(|c| matches!(c, TradingCommand::SubmitOrder(_)))
             );
             let plans = clx.plans();
             assert!(plans.iter().any(|a| a.target_id == "late-order"));
@@ -11100,18 +11212,79 @@ mod tests {
     }
 
     #[test]
-    fn external_order_events_publish_current_cache_changes_and_terminal_states_once() {
-        for fill in [false, true] {
+    fn external_reports_stop_cleanly_on_borrow_conflicts_and_fatal() {
+        let _node_guard = REPORT_NODE.blocking_lock();
+        for conflict in ["meta", "cache", "fatal"] {
             let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
             add_limit(&cache, "external", "EXTERNAL");
             accepted(&cache, "external");
             let mut clx = Clx::new(cache);
+            let node = LiveNode::builder(TraderId::from("TICKBREW-001"), Environment::Sandbox)
+                .unwrap()
+                .build()
+                .unwrap();
+            let fatal = Fatal {
+                message: Rc::default(),
+                handle: node.handle(),
+            };
             subscribe_external_reports(
                 clx.meta.clone(),
                 clx.cache.clone(),
                 vec![dev_account()],
                 clx.commands.clone(),
                 clx.out.clone(),
+                fatal.clone(),
+            );
+            let event = clx
+                .cache
+                .borrow()
+                .order(&ClientOrderId::from("external"))
+                .unwrap()
+                .last_event()
+                .clone();
+            let meta_guard = (conflict == "meta").then(|| clx.meta.borrow_mut());
+            let cache_guard = (conflict == "cache").then(|| clx.cache.borrow_mut());
+            if conflict == "fatal" {
+                fatal.raise("already stopped".into());
+            }
+            msgbus::publish_order_event("events.order.external".into(), &event);
+            drop(meta_guard);
+            drop(cache_guard);
+            assert!(fatal.raised());
+            let reason = fatal.message.borrow().clone().unwrap();
+            assert!(reason.contains(match conflict {
+                "meta" => "order table",
+                "cache" => "order cache",
+                _ => "already stopped",
+            }));
+            assert!(clx.rx.try_recv().is_err());
+            msgbus::publish_order_event("events.order.external".into(), &event);
+            assert!(clx.rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn external_order_events_publish_current_cache_changes_and_terminal_states_once() {
+        let _node_guard = REPORT_NODE.blocking_lock();
+        for fill in [false, true] {
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            add_limit(&cache, "external", "EXTERNAL");
+            accepted(&cache, "external");
+            let mut clx = Clx::new(cache);
+            let node = LiveNode::builder(TraderId::from("TICKBREW-001"), Environment::Sandbox)
+                .unwrap()
+                .build()
+                .unwrap();
+            subscribe_external_reports(
+                clx.meta.clone(),
+                clx.cache.clone(),
+                vec![dev_account()],
+                clx.commands.clone(),
+                clx.out.clone(),
+                Fatal {
+                    message: Rc::default(),
+                    handle: node.handle(),
+                },
             );
             let publish_last = || {
                 let e = clx
