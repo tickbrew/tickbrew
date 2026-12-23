@@ -647,13 +647,13 @@ async fn mass_status_combines_orders_positions_and_fills() {
             .map(Vec::len),
         Some(1)
     );
-    // The deal window is the lookback: the last 60 minutes, in milliseconds.
+    // The deal window includes the lookback and sixty seconds ahead of the local clock.
     let req = fx
         .server
         .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
     assert_eq!(req.len(), 1);
     let (from, to) = (req[0].from_timestamp.unwrap(), req[0].to_timestamp.unwrap());
-    assert_eq!(to - from, 60 * 60 * 1000);
+    assert_eq!(to - from, 61 * 60 * 1000);
     assert_no_trading_on_the_wire(&fx.server);
 }
 
@@ -3623,7 +3623,7 @@ async fn catch_up_reconnect_reads_history_before_snapshot_and_never_trades() {
     let mut fx = fixture(Venue_::default()).await;
     fx.client.connect().await.unwrap();
     assert!(matches!(next(&mut fx).await, ExecutionEvent::Account(_)));
-    let order = limit_order(501, "external");
+    let order = recent_order(501, "external");
     let mut script = venue_script(&Venue_ {
         orders: vec![order.clone()],
         ..Default::default()
@@ -3720,7 +3720,7 @@ async fn catch_up_orders_and_positions_from_the_lost_interval_are_handed_to_the_
         fx.config.catch_up.attach_node();
         fx.client.connect().await.unwrap();
         let _ = next(&mut fx).await;
-        let mut order = limit_order(501, "restored-tickbrew");
+        let mut order = recent_order(501, "restored-tickbrew");
         order.trade_data.label = Some(ORDER_LABEL.into());
         order.order_status = status as i32;
         order.executed_volume = Some(if status == ProtoOaOrderStatus::OrderStatusAccepted {
@@ -3728,13 +3728,13 @@ async fn catch_up_orders_and_positions_from_the_lost_interval_are_handed_to_the_
         } else {
             100_000
         });
-        let mut fill = deal(9001, ProtoOaDealStatus::Filled);
+        let mut fill = recent_deal(9001, ProtoOaDealStatus::Filled);
         fill.filled_volume = order.executed_volume.unwrap();
         let open = status == ProtoOaOrderStatus::OrderStatusAccepted;
         let venue = Venue_ {
             deals: vec![fill],
             orders: if open { vec![order.clone()] } else { vec![] },
-            positions: vec![position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+            positions: vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
             ..Default::default()
         };
         catch_up_cut(&fx, &venue, vec![order]).await;
@@ -3788,14 +3788,14 @@ async fn catch_up_without_a_node_keeps_processing_events_and_ignores_unconfigure
     let mut fx = fixture(Venue_::default()).await;
     fx.client.connect().await.unwrap();
     let _ = next(&mut fx).await;
-    let mut other = limit_order(999, "unconfigured");
+    let mut other = recent_order(999, "unconfigured");
     other.trade_data.symbol_id = 99;
     catch_up_cut(&fx, &Venue_::default(), vec![other]).await;
     catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
     assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
     fx.server.push(execution_event(
         ProtoOaExecutionType::OrderAccepted,
-        Some(limit_order(502, "later")),
+        Some(recent_order(502, "later")),
         None,
         None,
     ));
@@ -3812,13 +3812,13 @@ async fn catch_up_permanent_conversion_failure_applies_the_other_orders() {
     let mut fx = fixture(Venue_::default()).await;
     fx.client.connect().await.unwrap();
     let _ = next(&mut fx).await;
-    let mut broken = limit_order(502, "broken");
+    let mut broken = recent_order(502, "broken");
     broken.order_type = ProtoOaOrderType::StopLimit as i32;
     broken.limit_price = None;
     catch_up_cut(
         &fx,
         &Venue_::default(),
-        vec![limit_order(501, "valid"), broken],
+        vec![recent_order(501, "valid"), broken],
     )
     .await;
     assert!(matches!(
@@ -3851,7 +3851,7 @@ async fn catch_up_read_failure_and_truncated_page_retry_without_partial_handover
         ),
         deal_page(vec![], true),
     ]);
-    catch_up_cut(&fx, &Venue_::default(), vec![limit_order(501, "valid")]).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![recent_order(501, "valid")]).await;
     assert!(matches!(
         next(&mut fx).await,
         ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
@@ -3864,7 +3864,7 @@ async fn catch_up_read_failure_and_truncated_page_retry_without_partial_handover
 async fn catch_up_targeted_fills_include_deals_older_than_the_startup_window() {
     let mut fx = fixture(Venue_::default()).await;
     fx.client.connect().await.unwrap();
-    let mut order = limit_order(501, "old-filled");
+    let mut order = recent_order(501, "old-filled");
     order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
     order.executed_volume = Some(100_000);
     fx.server.set_queue(vec![
@@ -3931,15 +3931,15 @@ async fn catch_up_startup_and_report_fills_request_fresh_comparisons() {
     fx.config
         .catch_up
         .finish_comparison(compare.generation, true);
-    let mut order = limit_order(501, "restored-tickbrew");
+    let mut order = recent_order(501, "restored-tickbrew");
     order.trade_data.label = Some(ORDER_LABEL.into());
     order.executed_volume = Some(100_000);
     order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
     fx.server.push(execution_event(
         ProtoOaExecutionType::OrderFilled,
         Some(order),
-        Some(position(701, 100_000, ProtoOaTradeSide::Buy, 1.1)),
-        Some(deal(9001, ProtoOaDealStatus::Filled)),
+        Some(recent_position(701, 100_000, ProtoOaTradeSide::Buy, 1.1)),
+        Some(recent_deal(9001, ProtoOaDealStatus::Filled)),
     ));
     assert!(matches!(
         next(&mut fx).await,
@@ -3966,9 +3966,9 @@ async fn catch_up_holds_repeated_and_new_deals_during_the_reads() {
     let mut fx = fixture(Venue_::default()).await;
     fx.client.connect().await.unwrap();
     let _ = next(&mut fx).await;
-    let mut order = limit_order(501, "external");
+    let mut order = recent_order(501, "external");
     order.executed_volume = Some(50_000);
-    let mut listed = deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    let mut listed = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
     listed.filled_volume = 50_000;
     fx.server.script.lock().unwrap().delay =
         vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
@@ -3989,7 +3989,7 @@ async fn catch_up_holds_repeated_and_new_deals_during_the_reads() {
         None,
         Some(listed),
     ));
-    let mut new_deal = deal(9002, ProtoOaDealStatus::Filled);
+    let mut new_deal = recent_deal(9002, ProtoOaDealStatus::Filled);
     new_deal.execution_timestamp += 1;
     new_deal.filled_volume = 50_000;
     order.executed_volume = Some(100_000);
@@ -4041,7 +4041,7 @@ async fn catch_up_lost_close_answer_matches_with_or_without_client_order_id_and_
         }
         order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
         order.executed_volume = Some(100_000);
-        let mut fill = deal(9001, ProtoOaDealStatus::Filled);
+        let mut fill = recent_deal(9001, ProtoOaDealStatus::Filled);
         fill.trade_side = ProtoOaTradeSide::Sell as i32;
         fill.close_position_detail = Some(ProtoOaClosePositionDetail::default());
         catch_up_cut(
@@ -4085,10 +4085,10 @@ async fn catch_up_external_round_trip_and_stop_loss_preserve_the_openers_owner()
         let mut fx = fixture(Venue_::default()).await;
         fx.client.connect().await.unwrap();
         let _ = next(&mut fx).await;
-        let mut opening = limit_order(501, "external-opener");
+        let mut opening = recent_order(501, "external-opener");
         opening.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
         opening.executed_volume = Some(100_000);
-        let mut add = limit_order(502, "tickbrew-add");
+        let mut add = recent_order(502, "tickbrew-add");
         add.position_id = Some(701);
         add.trade_data.label = Some(ORDER_LABEL.into());
         add.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
@@ -4101,11 +4101,11 @@ async fn catch_up_external_round_trip_and_stop_loss_preserve_the_openers_owner()
         close.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
         close.executed_volume = Some(200_000);
         close.trade_data.volume = 200_000;
-        let a = deal(9001, ProtoOaDealStatus::Filled);
-        let mut b = deal(9002, ProtoOaDealStatus::Filled);
+        let a = recent_deal(9001, ProtoOaDealStatus::Filled);
+        let mut b = recent_deal(9002, ProtoOaDealStatus::Filled);
         b.order_id = 502;
         b.execution_timestamp += 1;
-        let mut c = deal(9003, ProtoOaDealStatus::Filled);
+        let mut c = recent_deal(9003, ProtoOaDealStatus::Filled);
         c.order_id = 503;
         c.execution_timestamp += 2;
         c.volume = 200_000;
@@ -4205,7 +4205,7 @@ async fn catch_up_lagged_events_trigger_reads_without_a_disconnected_message() {
         for _ in 0..1200 {
             server.push(execution_event(
                 ProtoOaExecutionType::OrderAccepted,
-                Some(limit_order(501, "burst")),
+                Some(recent_order(501, "burst")),
                 None,
                 None,
             ));
@@ -4280,4 +4280,259 @@ async fn catch_up_same_millisecond_accept_is_suppressed_but_refused_cancel_is_de
     assert_eq!(event.reason.as_str(), "CANNOT_CANCEL");
     no_event(&mut fx).await;
     fx.client.disconnect().await.unwrap();
+}
+
+fn present_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn correction_startup_uses_venue_watermark_and_reads_sixty_seconds_ahead() {
+    let venue_ms = present_ms() + 30_000;
+    let mut o = recent_order(501, "resting");
+    o.utc_last_update_timestamp = Some(venue_ms);
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert!(pages[0].to_timestamp.unwrap() >= venue_ms + 29_000);
+    catch_up_cut(&fx, &Venue_::default(), vec![o]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(
+        pages.last().unwrap().from_timestamp,
+        Some(venue_ms - 60_000)
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_startup_fetches_missing_snapshot_deals() {
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    let mut d = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    d.filled_volume = 50_000;
+    d.execution_timestamp = present_ms();
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order: o,
+            deal: vec![d],
+            ..Default::default()
+        },
+    )]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 1);
+    assert_eq!(
+        status.fill_reports().values().map(Vec::len).sum::<usize>(),
+        1
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_fill_during_comparison_requests_another_snapshot() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    let mut o = recent_order(501, "external");
+    o.executed_volume = Some(100_000);
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    o.utc_last_update_timestamp = Some(present_ms());
+    let mut d = recent_deal(9001, ProtoOaDealStatus::Filled);
+    d.execution_timestamp = present_ms() + 20_000;
+    let venue_ms = d.execution_timestamp;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) >= 3).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(
+        pages.last().unwrap().from_timestamp,
+        Some(venue_ms - 60_000)
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_order_history_uses_weekly_windows() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client
+        .generate_mass_status(Some(8 * 24 * 60))
+        .await
+        .unwrap();
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| {
+        fx.config.catch_up.comparison().is_some()
+            && fx.server.count(P::ProtoOaOrderListReq as u32) > 0
+    })
+    .await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaOrderListReq>(P::ProtoOaOrderListReq);
+    assert!(pages.len() >= 2);
+    assert!(pages.iter().all(|p| p.to_timestamp.unwrap() - p.from_timestamp.unwrap() <= 7 * 24 * 60 * 60 * 1000));
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_second_connect_catches_up_on_an_already_connected_session() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    assert_eq!(fx.server.count(P::ProtoOaDealListReq as u32), 0);
+    fx.client.disconnect().await.unwrap();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaDealListReq as u32) > 0).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_catch_up_fetches_missing_list_deals_and_deduplicates_live_delivery() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    o.utc_last_update_timestamp = Some(present_ms());
+    let mut d = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    d.filled_volume = 50_000;
+    d.execution_timestamp = present_ms();
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order: o.clone(),
+            deal: vec![d.clone()],
+            ..Default::default()
+        },
+    )]);
+    catch_up_cut(&fx, &Venue_::default(), vec![o.clone()]).await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+        next(&mut fx).await
+    else {
+        panic!("missing recovered fill")
+    };
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+    assert_eq!(
+        fills.iter().map(|f| f.trade_id).collect::<Vec<_>>(),
+        vec![TradeId::from("9001")]
+    );
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 1);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderPartialFill,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_node_timeout_delivers_held_events_in_order_before_retry() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.config.catch_up.attach_node();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > 0).await;
+    for id in [501, 502] {
+        let mut o = recent_order(id, "external");
+        o.utc_last_update_timestamp = Some(present_ms());
+        fx.server.push(execution_event(
+            ProtoOaExecutionType::OrderAccepted,
+            Some(o),
+            None,
+            None,
+        ));
+    }
+    for id in [501, 502] {
+        let ExecutionEvent::Report(ExecutionReport::Order(r)) = next(&mut fx).await else {
+            panic!("held order missing")
+        };
+        assert_eq!(r.venue_order_id, VenueOrderId::from(id.to_string()));
+    }
+    assert!(fx.config.catch_up.comparison().is_none());
+    catch_up_wait(|| {
+        fx.config
+            .catch_up
+            .take_order_request()
+            .is_some_and(|tx| tx.send(vec![]).is_ok())
+    })
+    .await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+fn recent_order(id: i64, client: &str) -> ProtoOaOrder {
+    let mut order = limit_order(id, client);
+    let ms = present_ms();
+    order.trade_data.open_timestamp = Some(ms);
+    order.utc_last_update_timestamp = Some(ms);
+    order
+}
+
+fn recent_deal(id: i64, status: ProtoOaDealStatus) -> ProtoOaDeal {
+    let mut fill = deal(id, status);
+    let ms = present_ms();
+    fill.create_timestamp = ms;
+    fill.execution_timestamp = ms;
+    fill
+}
+
+fn recent_position(id: i64, volume: i64, side: ProtoOaTradeSide, price: f64) -> ProtoOaPosition {
+    let mut p = position(id, volume, side, price);
+    let ms = present_ms();
+    p.trade_data.open_timestamp = Some(ms);
+    p.utc_last_update_timestamp = Some(ms);
+    p
 }

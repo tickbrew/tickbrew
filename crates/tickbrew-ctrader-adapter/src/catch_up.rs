@@ -41,6 +41,7 @@ struct Shared {
     complete_ms: Option<i64>,
     startup: Option<ProtoOaReconcileRes>,
     startup_deals: HashSet<i64>,
+    started: bool,
 }
 
 /// One per account, shared like `SharedOwners`. The node polls `take_order_request` and
@@ -88,7 +89,13 @@ impl SharedCatchUp {
             s.comparison = None;
         }
     }
-    fn lost(&self) {
+    pub(super) fn start_pump(&self) -> bool {
+        let mut s = self.lock();
+        let restart = s.started;
+        s.started = true;
+        restart
+    }
+    pub(super) fn lost(&self) {
         let mut s = self.lock();
         s.state = AccountLinkState::CatchingUp;
         s.generation += 1;
@@ -127,17 +134,21 @@ impl SharedCatchUp {
         drop(s);
         self.wake.notify_one();
     }
-    async fn open_orders(&self) -> Vec<CatchUpOrder> {
+    async fn open_orders(&self) -> anyhow::Result<Vec<CatchUpOrder>> {
         let rx = {
             let mut s = self.lock();
             if !s.node_attached {
-                return Vec::new();
+                return Ok(Vec::new());
             }
             let (tx, rx) = oneshot::channel();
             s.orders = Some(tx);
             rx
         };
-        rx.await.unwrap_or_default()
+        let result = tokio::time::timeout(Duration::from_secs(2), rx).await;
+        self.lock().orders = None;
+        result
+            .map_err(|_| anyhow!("node open orders timed out"))?
+            .map_err(|_| anyhow!("node open orders responder closed"))
     }
 }
 
@@ -209,7 +220,12 @@ struct Read {
     snapshot: ProtoOaReconcileRes,
     node_orders: Vec<CatchUpOrder>,
 }
-async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> anyhow::Result<Read> {
+async fn read(
+    session: &Session,
+    shared: &SharedCatchUp,
+    mapper: &Mapper,
+    seen: &HashSet<i64>,
+) -> anyhow::Result<Read> {
     let end = ns_to_ms(now()).saturating_add(60_000);
     let from = shared
         .lock()
@@ -219,26 +235,38 @@ async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> any
         .max(0);
     let mut deals = deals_between(session, from, end).await?;
     let mut orders = HashMap::new();
-    let mut cursor = end;
-    loop {
-        let page = session
-            .order_list(from, cursor)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        let next = page
-            .order
-            .iter()
-            .filter_map(|o| o.utc_last_update_timestamp)
-            .min();
-        for o in page.order {
-            orders.entry(o.order_id).or_insert(o);
+    let mut start = from;
+    while start < end {
+        let window_end = end.min(start.saturating_add(MAX_DEAL_WINDOW_MS));
+        let mut cursor = window_end;
+        loop {
+            let page = session
+                .order_list(start, cursor)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let next = page
+                .order
+                .iter()
+                .filter_map(|o| o.utc_last_update_timestamp)
+                .min();
+            for o in page.order {
+                orders
+                    .entry(o.order_id)
+                    .and_modify(|old: &mut ProtoOaOrder| {
+                        if o.utc_last_update_timestamp > old.utc_last_update_timestamp {
+                            *old = o.clone();
+                        }
+                    })
+                    .or_insert(o);
+            }
+            if !page.has_more {
+                break;
+            }
+            cursor = next
+                .filter(|&last| last < cursor && last >= start)
+                .ok_or_else(|| anyhow!("order page cannot continue before {cursor} ms"))?;
         }
-        if !page.has_more {
-            break;
-        }
-        cursor = next
-            .filter(|&last| last < cursor && last >= from)
-            .ok_or_else(|| anyhow!("order page cannot continue before {cursor} ms"))?;
+        start = window_end;
     }
     let mut snapshot = session.reconcile().await.map_err(|e| anyhow!("{e}"))?;
     snapshot
@@ -250,7 +278,7 @@ async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> any
     for o in &snapshot.order {
         orders.insert(o.order_id, o.clone());
     }
-    let node_orders = shared.open_orders().await;
+    let node_orders = shared.open_orders().await?;
     let mut missing: HashSet<i64> = deals
         .iter()
         .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
@@ -258,11 +286,14 @@ async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> any
         .filter(|id| !orders.contains_key(id))
         .collect();
     missing.extend(
-        node_orders
-            .iter()
-            .filter_map(|o| o.venue_order_id)
-            .filter(|id| !orders.contains_key(id)),
+        orders
+            .values()
+            .filter(|o| {
+                mapper.symbols.contains_key(&o.trade_data.symbol_id) && missing_deals(o, &deals)
+            })
+            .map(|o| o.order_id),
     );
+    missing.extend(node_orders.iter().filter_map(|o| o.venue_order_id));
     missing.extend(
         mapper
             .tracked_map()
@@ -282,14 +313,11 @@ async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> any
             Err(e) => return Err(anyhow!("order {id}: {e}")),
         }
     }
+    let mut delivered = seen.clone();
+    delivered.extend(&shared.lock().startup_deals);
+    let matched = match_orders(&orders, &deals, &node_orders, mapper, &delivered);
     for n in &node_orders {
-        if !orders.values().any(|o| {
-            n.venue_order_id == Some(o.order_id)
-                || o.client_order_id.as_deref() == Some(n.client_order_id.as_str())
-                || (is_close_position_order(o)
-                    && n.position_id.is_some()
-                    && n.position_id == o.position_id)
-        }) {
+        if !matched.values().any(|id| *id == n.client_order_id) {
             log::warn!(
                 "catch-up: venue has no answer for client order {}; keeping its state",
                 n.client_order_id
@@ -311,6 +339,109 @@ async fn read(session: &Session, shared: &SharedCatchUp, mapper: &Mapper) -> any
         snapshot,
         node_orders,
     })
+}
+
+fn executed(d: &ProtoOaDeal) -> bool {
+    matches!(
+        ProtoOaDealStatus::try_from(d.deal_status),
+        Ok(ProtoOaDealStatus::Filled | ProtoOaDealStatus::PartiallyFilled)
+    ) && d.filled_volume > 0
+}
+
+pub(super) fn missing_deals(o: &ProtoOaOrder, deals: &[ProtoOaDeal]) -> bool {
+    let expected = o.executed_volume.unwrap_or(
+        if o.order_status == ProtoOaOrderStatus::OrderStatusFilled as i32 {
+            o.trade_data.volume
+        } else {
+            0
+        },
+    );
+    let mut ids = HashSet::new();
+    let actual: i64 = deals
+        .iter()
+        .filter(|d| d.order_id == o.order_id && executed(d) && ids.insert(d.deal_id))
+        .map(|d| d.filled_volume)
+        .sum();
+    actual < expected
+}
+
+// Reserve stronger identities across the whole batch before allowing position fallbacks.
+fn match_orders(
+    orders: &HashMap<i64, ProtoOaOrder>,
+    deals: &[ProtoOaDeal],
+    nodes: &[CatchUpOrder],
+    mapper: &Mapper,
+    seen: &HashSet<i64>,
+) -> HashMap<i64, ClientOrderId> {
+    let mut candidates: HashMap<ClientOrderId, (HashSet<i64>, Option<i64>)> = HashMap::new();
+    for n in nodes {
+        let entry = candidates.entry(n.client_order_id).or_default();
+        entry.0.extend(n.venue_order_id);
+        entry.1 = n.position_id;
+    }
+    for (key, t) in mapper.tracked_map().iter() {
+        let entry = candidates.entry(t.client_order_id).or_default();
+        if let Some(id) = key.strip_prefix("v:").and_then(|v| v.parse().ok()) {
+            entry.0.insert(id);
+        }
+        if let Some(id) = key.strip_prefix("p:").and_then(|v| v.parse().ok()) {
+            entry.1 = Some(id);
+        }
+    }
+    let mut ordered: Vec<_> = orders.values().collect();
+    ordered.sort_by_key(|o| o.order_id);
+    let mut result = HashMap::new();
+    let mut used = HashSet::new();
+    for priority in 0..3 {
+        for o in &ordered {
+            if result.contains_key(&o.order_id) {
+                continue;
+            }
+            let found = candidates
+                .iter()
+                .filter(|(id, _)| !used.contains(*id))
+                .filter(|(id, (venues, position))| match priority {
+                    0 => venues.contains(&o.order_id),
+                    1 => o.client_order_id.as_deref() == Some(id.as_str()),
+                    _ => {
+                        venues.is_empty()
+                            && position.is_some()
+                            && *position == o.position_id
+                            && is_close_position_order(o)
+                            && !deals
+                                .iter()
+                                .any(|d| d.order_id == o.order_id && seen.contains(&d.deal_id))
+                    }
+                })
+                .map(|(id, _)| *id)
+                .min_by_key(|id| id.to_string());
+            if let Some(id) = found {
+                result.insert(o.order_id, id);
+                used.insert(id);
+            }
+        }
+    }
+    result
+}
+
+fn advance(shared: &SharedCatchUp, ev: &ProtoOaExecutionEvent) {
+    let mut s = shared.lock();
+    if s.state == AccountLinkState::Current {
+        let ms = ev
+            .deal
+            .iter()
+            .map(|d| d.execution_timestamp)
+            .chain(ev.order.iter().filter_map(|o| o.utc_last_update_timestamp))
+            .chain(
+                ev.position
+                    .iter()
+                    .filter_map(|p| p.utc_last_update_timestamp),
+            )
+            .max();
+        if let Some(ms) = ms {
+            s.complete_ms = Some(s.complete_ms.unwrap_or(ms).max(ms));
+        }
+    }
 }
 
 fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
@@ -394,7 +525,7 @@ fn hand_over(
     for d in read
         .deals
         .iter()
-        .filter(|d| d.close_position_detail.is_none())
+        .filter(|d| d.close_position_detail.is_none() && executed(d))
     {
         if let Ok(Some(id)) = mapper.venue_position_id(d.position_id)
             && mapper.owners.position(&id).is_none()
@@ -424,38 +555,12 @@ fn hand_over(
     let mut permanent = read.deals.iter().any(|d| {
         mapper.symbols.contains_key(&d.symbol_id) && !read.orders.contains_key(&d.order_id)
     });
+    let matching_orders = match_orders(&read.orders, &read.deals, &read.node_orders, mapper, seen);
     for o in orders {
         if !mapper.symbols.contains_key(&o.trade_data.symbol_id) {
             continue;
         }
-        let mut matching = read
-            .node_orders
-            .iter()
-            .find(|n| {
-                n.venue_order_id == Some(o.order_id)
-                    || o.client_order_id.as_deref() == Some(n.client_order_id.as_str())
-                    || (is_close_position_order(o)
-                        && n.position_id.is_some()
-                        && n.position_id == o.position_id)
-            })
-            .map(|n| n.client_order_id);
-        {
-            let map = mapper.tracked_map();
-            matching = matching.or_else(|| {
-                o.client_order_id
-                    .as_ref()
-                    .and_then(|c| map.get(&format!("c:{c}")))
-                    .or_else(|| map.get(&format!("v:{}", o.order_id)))
-                    .or_else(|| {
-                        if is_close_position_order(o) {
-                            o.position_id.and_then(|p| map.get(&format!("p:{p}")))
-                        } else {
-                            None
-                        }
-                    })
-                    .map(|t| t.client_order_id)
-            });
-        }
+        let matching = matching_orders.get(&o.order_id).copied();
         let mut fills = Vec::new();
         for d in read.deals.iter().filter(|d| {
             d.order_id == o.order_id
@@ -484,6 +589,10 @@ fn hand_over(
                         | OrderStatus::Expired
                         | OrderStatus::Rejected
                 );
+                if ended && matching.is_none() && !missing_deals(o, &read.deals) && fills.is_empty()
+                {
+                    continue;
+                }
                 reported.insert(
                     o.order_id,
                     (ended, o.utc_last_update_timestamp.unwrap_or(0)),
@@ -498,16 +607,22 @@ fn hand_over(
                     fills,
                 )));
                 if let Some(id) = matching {
-                    if ended {
+                    if ended && !missing_deals(o, &read.deals) {
                         mapper.untrack(&id);
                     } else {
                         let mut map = mapper.tracked_map();
                         if let Some(t) = map.get(&format!("c:{id}")).cloned() {
                             map.insert(format!("v:{}", o.order_id), t.clone());
-                            if let Some(p) = o.position_id
-                                && map.remove(&format!("p:{p}")).is_some()
-                            {
-                                map.insert(format!("q:{p}"), t);
+                            let pending: Vec<_> = map
+                                .iter()
+                                .filter(|(key, pending)| {
+                                    key.starts_with("p:") && pending.client_order_id == id
+                                })
+                                .map(|(key, _)| key.clone())
+                                .collect();
+                            for key in pending {
+                                map.remove(&key);
+                                map.insert(format!("q:{}", &key[2..]), t.clone());
                             }
                         }
                     }
@@ -560,25 +675,34 @@ pub(super) async fn pump(
     counters: Arc<Counters>,
     session: Session,
     shared: Arc<SharedCatchUp>,
+    restart: bool,
 ) {
     let _link = PumpLink(&shared);
     let mut seen = HashSet::new();
-    let mut pending = false;
+    let mut pending = restart;
     let mut compare_live = false;
     let mut delay = Duration::from_secs(1);
     let mut retry = tokio::time::Instant::now();
     loop {
+        if sender.is_closed() {
+            log::error!("execution channel closed; stopping cTrader pump");
+            return;
+        }
         seen.extend(std::mem::take(&mut shared.lock().startup_deals));
         if pending
             && session.state() == ConnState::Connected
             && tokio::time::Instant::now() >= retry
         {
-            let attempt = read(&session, &shared, &mapper);
+            let delivered = seen.clone();
+            let attempt = read(&session, &shared, &mapper, &delivered);
             tokio::pin!(attempt);
             let mut held = VecDeque::new();
             let mut interrupted = false;
             let result = loop {
                 tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if sender.is_closed() { log::error!("execution channel closed; stopping cTrader pump"); return; }
+                    }
                     result = &mut attempt => break result,
                     event = events.recv() => match event {
                         Ok(SessionEvent::Execution(ev)) => held.push_back(ev),
@@ -673,6 +797,11 @@ pub(super) async fn pump(
                         .iter()
                         .map(|d| d.execution_timestamp)
                         .chain(
+                            read.orders
+                                .values()
+                                .filter_map(|o| o.utc_last_update_timestamp),
+                        )
+                        .chain(
                             read.snapshot
                                 .order
                                 .iter()
@@ -713,8 +842,12 @@ pub(super) async fn pump(
             let snapshot = session.reconcile();
             tokio::pin!(snapshot);
             let mut later = HashSet::new();
+            let mut again = false;
             loop {
                 tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if sender.is_closed() { log::error!("execution channel closed; stopping cTrader pump"); return; }
+                    }
                     result = &mut snapshot => {
                         match result {
                             Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare(snapshot, later, false); }
@@ -723,7 +856,7 @@ pub(super) async fn pump(
                         break;
                     }
                     event = events.recv() => match event {
-                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); live(&ev, &mapper, &sender, &counters, &mut seen); }
+                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); advance(&shared, &ev); again |= live(&ev, &mapper, &sender, &counters, &mut seen); }
                         Ok(SessionEvent::Disconnected) => { shared.lost(); break; }
                         Err(broadcast::error::RecvError::Lagged(n)) => { counters.events_lagged.fetch_add(n, Ordering::Relaxed); shared.lost(); pending = true; break; }
                         Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => return,
@@ -731,10 +864,11 @@ pub(super) async fn pump(
                     }
                 }
             }
-            compare_live = false;
+            compare_live = again;
             continue;
         }
         tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {},
             _ = shared.wake.notified() => {
                 let startup = shared.lock().startup.take();
                 if startup.is_some() { compare_live = true; }
@@ -745,8 +879,7 @@ pub(super) async fn pump(
                     shared.touch(&ev);
                     let fill = live(&ev, &mapper, &sender, &counters, &mut seen);
                     if shared.state() == AccountLinkState::Current {
-                        let venue_ms = ev.deal.as_ref().map(|d| d.execution_timestamp).or_else(|| ev.order.as_ref().and_then(|o| o.utc_last_update_timestamp));
-                        if let Some(ms) = venue_ms { let mut s = shared.lock(); s.complete_ms = Some(s.complete_ms.unwrap_or(ms).max(ms)); }
+                        advance(&shared, &ev);
                         compare_live |= fill;
                     }
                 }
@@ -781,5 +914,220 @@ mod tests {
         assert!(shared.take_order_request().is_none());
         shared.finish_comparison(generation, true);
         assert_eq!(shared.state(), AccountLinkState::CatchingUp);
+    }
+    fn mapper() -> Mapper {
+        Mapper {
+            trader_id: TraderId::from("TEST-001"),
+            account_id: AccountId::from("CTRADER-1"),
+            hedged: true,
+            currency: Currency::USD(),
+            money_digits: 2,
+            symbols: HashMap::from([(
+                1,
+                Sym {
+                    symbol_id: 1,
+                    instrument_id: InstrumentId::from("EURUSD.CTRADER"),
+                    quote_currency: Currency::USD(),
+                    price_precision: 5,
+                    size_precision: 0,
+                },
+            )]),
+            tracked: Mutex::default(),
+            owners: Arc::default(),
+        }
+    }
+    fn order(id: i64) -> ProtoOaOrder {
+        ProtoOaOrder {
+            order_id: id,
+            trade_data: ProtoOaTradeData {
+                symbol_id: 1,
+                volume: 100_000,
+                trade_side: ProtoOaTradeSide::Sell as i32,
+                ..Default::default()
+            },
+            order_type: ProtoOaOrderType::Market as i32,
+            order_status: ProtoOaOrderStatus::OrderStatusAccepted as i32,
+            time_in_force: Some(ProtoOaTimeInForce::ImmediateOrCancel as i32),
+            closing_order: Some(true),
+            position_id: Some(701),
+            ..Default::default()
+        }
+    }
+    fn tracked(id: &str) -> Tracked {
+        Tracked {
+            strategy_id: StrategyId::from("S-001"),
+            instrument_id: InstrumentId::from("EURUSD.CTRADER"),
+            client_order_id: ClientOrderId::from(id),
+        }
+    }
+    fn deliver(
+        mapper: &Mapper,
+        orders: Vec<ProtoOaOrder>,
+        nodes: Vec<CatchUpOrder>,
+        seen: &mut HashSet<i64>,
+    ) -> Vec<ExecutionEvent> {
+        let read = Read {
+            orders: orders.into_iter().map(|o| (o.order_id, o)).collect(),
+            deals: vec![],
+            snapshot: ProtoOaReconcileRes::default(),
+            node_orders: nodes,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hand_over(&read, mapper, &tx.into(), &Counters::default(), seen);
+        let mut result = vec![];
+        while let Ok(event) = rx.try_recv() {
+            result.push(event);
+        }
+        result
+    }
+    #[test]
+    fn matcher_consumes_nodes_once_and_prefers_venue_ids() {
+        let mapper = mapper();
+        let mut first = order(501);
+        first.client_order_id = Some("wrong".into());
+        let nodes = vec![
+            CatchUpOrder {
+                venue_order_id: None,
+                client_order_id: ClientOrderId::from("wrong"),
+                position_id: Some(701),
+            },
+            CatchUpOrder {
+                venue_order_id: Some(501),
+                client_order_id: ClientOrderId::from("right"),
+                position_id: Some(701),
+            },
+        ];
+        let events = deliver(
+            &mapper,
+            vec![first, order(502), order(503)],
+            nodes,
+            &mut HashSet::new(),
+        );
+        let ids: Vec<_> = events
+            .into_iter()
+            .map(|e| match e {
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _)) => {
+                    (r.venue_order_id, r.client_order_id)
+                }
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert!(ids.contains(&(
+            VenueOrderId::from("501"),
+            Some(ClientOrderId::from("right"))
+        )));
+        assert_eq!(ids.iter().filter(|(_, c)| c.is_some()).count(), 2);
+    }
+    #[test]
+    fn position_fallback_refuses_adds_bound_nodes_and_previously_delivered_deals() {
+        let mapper = mapper();
+        let pending = CatchUpOrder {
+            venue_order_id: None,
+            client_order_id: ClientOrderId::from("close"),
+            position_id: Some(701),
+        };
+        let mut add = order(501);
+        add.closing_order = Some(false);
+        let reports = deliver(
+            &mapper,
+            vec![add],
+            vec![pending.clone()],
+            &mut HashSet::new(),
+        );
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _)) = &reports[0] else {
+            panic!("missing report")
+        };
+        assert_eq!(r.client_order_id, None);
+        let mut bound = pending.clone();
+        bound.venue_order_id = Some(999);
+        let reports = deliver(&mapper, vec![order(501)], vec![bound], &mut HashSet::new());
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _)) = &reports[0] else {
+            panic!("missing report")
+        };
+        assert_eq!(r.client_order_id, None);
+        let orders = HashMap::from([(501, order(501))]);
+        let deals = vec![ProtoOaDeal {
+            deal_id: 9001,
+            order_id: 501,
+            ..Default::default()
+        }];
+        assert!(
+            match_orders(&orders, &deals, &[pending], &mapper, &HashSet::from([9001])).is_empty()
+        );
+    }
+    #[test]
+    fn binding_an_add_preserves_another_pending_close() {
+        let mapper = mapper();
+        {
+            let mut map = mapper.tracked_map();
+            map.insert("c:add".into(), tracked("add"));
+            map.insert("p:701".into(), tracked("close"));
+        }
+        let mut add = order(501);
+        add.closing_order = Some(false);
+        add.client_order_id = Some("add".into());
+        let events = deliver(&mapper, vec![add], vec![], &mut HashSet::new());
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            mapper.tracked_map().get("p:701").unwrap().client_order_id,
+            ClientOrderId::from("close")
+        );
+        assert!(!mapper.tracked_map().contains_key("q:701"));
+    }
+    #[test]
+    fn unknown_ended_order_without_new_deals_is_not_reported() {
+        let mapper = mapper();
+        let mut ended = order(501);
+        ended.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        ended.executed_volume = Some(100_000);
+        let read = Read {
+            orders: HashMap::from([(501, ended)]),
+            deals: vec![ProtoOaDeal {
+                deal_id: 9001,
+                order_id: 501,
+                position_id: 701,
+                symbol_id: 1,
+                filled_volume: 100_000,
+                deal_status: ProtoOaDealStatus::Filled as i32,
+                ..Default::default()
+            }],
+            snapshot: ProtoOaReconcileRes::default(),
+            node_orders: vec![],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut seen = HashSet::from([9001]);
+        let applied = hand_over(&read, &mapper, &tx.into(), &Counters::default(), &mut seen);
+        assert!(rx.try_recv().is_err());
+        assert!(applied.reported.is_empty());
+        assert!(!applied.permanent);
+        assert_eq!(seen, HashSet::from([9001]));
+    }
+    #[test]
+    fn ended_order_with_missing_deals_keeps_tracking() {
+        let mapper = mapper();
+        mapper
+            .tracked_map()
+            .insert("c:close".into(), tracked("close"));
+        let mut ended = order(501);
+        ended.client_order_id = Some("close".into());
+        ended.executed_volume = Some(100_000);
+        ended.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        assert_eq!(
+            deliver(&mapper, vec![ended], vec![], &mut HashSet::new()).len(),
+            1
+        );
+        assert!(mapper.tracked_map().contains_key("c:close"));
+    }
+    #[tokio::test]
+    async fn node_order_request_has_a_two_second_deadline() {
+        let shared = SharedCatchUp::default();
+        shared.attach_node();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2200), shared.open_orders())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(shared.take_order_request().is_none());
     }
 }

@@ -1421,6 +1421,7 @@ impl CtraderExecutionClient {
 
     fn release(&mut self) {
         if let Some(task) = self.task.take() {
+            self.config.catch_up.lost();
             task.abort();
         }
         self.mapper = None;
@@ -1780,7 +1781,7 @@ impl CtraderExecutionClient {
         ts_init: UnixNanos,
     ) -> anyhow::Result<Vec<FillReport>> {
         let mapper = self.mapper()?;
-        let to = end.map_or_else(|| ns_to_ms(ts_init), ns_to_ms);
+        let to = end.map_or_else(|| ns_to_ms(ts_init).saturating_add(60_000), ns_to_ms);
         let from = start.map_or(to - MAX_DEAL_WINDOW_MS, ns_to_ms).max(0);
         let deals = catch_up::deals_between(&self.config.session, from, to).await?;
         let mut fills = Vec::new();
@@ -2018,6 +2019,7 @@ impl ExecutionClient for CtraderExecutionClient {
             self.release();
             return Err(e);
         }
+        let restart = self.config.catch_up.start_pump();
         self.task = Some(tokio::spawn(catch_up::pump(
             events,
             mapper,
@@ -2025,11 +2027,17 @@ impl ExecutionClient for CtraderExecutionClient {
             self.counters.clone(),
             self.config.session.clone(),
             self.config.catch_up.clone(),
+            restart,
         )));
         Ok(())
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {
+        if let Some(task) = self.task.take() {
+            self.config.catch_up.lost();
+            task.abort();
+            let _ = task.await;
+        }
         self.release();
         Ok(())
     }
@@ -2118,11 +2126,20 @@ impl ExecutionClient for CtraderExecutionClient {
                 .any(|r| r.venue_order_id == cmd.venue_order_id.expect("present"))
         {
             match self.config.session.order_details(id).await {
-                Ok(details) => reports.push(
-                    self.mapper()?
-                        .order_report(&details.order, now())
-                        .map_err(|e| anyhow!("{e}"))?,
-                ),
+                Ok(details) => {
+                    let mapper = self.mapper()?;
+                    if mapper
+                        .symbols
+                        .contains_key(&details.order.trade_data.symbol_id)
+                    {
+                        mapper.record_owners(std::iter::once(&details.order), &[]);
+                        reports.push(
+                            mapper
+                                .order_report(&details.order, now())
+                                .map_err(|e| anyhow!("{e}"))?,
+                        );
+                    }
+                }
                 Err(SessionError::Remote { code, .. }) if code == "ORDER_NOT_FOUND" => {}
                 Err(e) => return Err(anyhow!("{e}")),
             }
@@ -2150,6 +2167,7 @@ impl ExecutionClient for CtraderExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.mapper()?;
         if cmd.start.is_none()
             && cmd.end.is_none()
             && let Some(id) = cmd
@@ -2212,8 +2230,54 @@ impl ExecutionClient for CtraderExecutionClient {
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|d| ts_init.saturating_sub(d));
-        let fills = self.fills_between(start, None, ts_init).await?;
-        let snapshot = self.snapshot().await?;
+        let to = ns_to_ms(ts_init).saturating_add(60_000);
+        let from = start.map_or(to - MAX_DEAL_WINDOW_MS, ns_to_ms).max(0);
+        let mut deals = catch_up::deals_between(&self.config.session, from, to).await?;
+        let mut snapshot = self.snapshot().await?;
+        let mapper = self.mapper()?;
+        for o in &mut snapshot.order {
+            if mapper.symbols.contains_key(&o.trade_data.symbol_id)
+                && catch_up::missing_deals(o, &deals)
+            {
+                let details = self
+                    .config
+                    .session
+                    .order_details(o.order_id)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                *o = details.order;
+                deals.extend(details.deal);
+            }
+        }
+        mapper.record_owners(&snapshot.order, &snapshot.position);
+        let mut seen = std::collections::HashSet::new();
+        let mut fills = Vec::new();
+        for d in &deals {
+            if !mapper.symbols.contains_key(&d.symbol_id) || !seen.insert(d.deal_id) {
+                continue;
+            }
+            match mapper.fill_report(d, ts_init) {
+                Ok(Some(fill)) => fills.push(fill),
+                Ok(None) => {}
+                Err(e) => self.count_report_drop("deal", d.deal_id, &e),
+            }
+        }
+        let complete_ms = deals
+            .iter()
+            .map(|d| d.execution_timestamp)
+            .chain(snapshot.order.iter().flat_map(|o| {
+                [o.utc_last_update_timestamp, o.trade_data.open_timestamp]
+                    .into_iter()
+                    .flatten()
+            }))
+            .chain(snapshot.position.iter().flat_map(|p| {
+                [p.utc_last_update_timestamp, p.trade_data.open_timestamp]
+                    .into_iter()
+                    .flatten()
+            }))
+            .max()
+            .unwrap_or(from.saturating_add(60_000))
+            .max(from.saturating_add(60_000));
         let mut status = ExecutionMassStatus::new(
             self.config.client_id,
             self.config.account_id,
@@ -2230,7 +2294,7 @@ impl ExecutionClient for CtraderExecutionClient {
         status.add_position_reports(self.positions_from(&snapshot, ts_init));
         self.config
             .catch_up
-            .startup_complete(snapshot, ns_to_ms(ts_init), deal_ids);
+            .startup_complete(snapshot, complete_ms, deal_ids);
         Ok(Some(status))
     }
 }
