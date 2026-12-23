@@ -34,12 +34,16 @@ it, and TickBrew's own positions come back as external. With `own`, a CLX would 
 has three values, shown as `owner` on every position:
 
 - `tickbrew`: the cache says so, or the venue's label does (below).
-- `external`: TickBrew saw it open without having sent its order, or its complete registry does not contain it.
+- `external`: TickBrew saw it open without having sent its order, its complete registry does not contain it, or the
+  venue reports labels and this one is not TickBrew's (absent included).
 - `unknown`: it existed when the engine started and nothing proves either answer.
 
 To make `unknown` rare, the cTrader adapter sends a fixed `label` (`tickbrew`) with every new order and reads it back
-from positions and orders at reconciliation. It adds no request type. To measure on the demo before relying on it:
-that a position keeps the label of its first order. A label is evidence, not security: another program could write it.
+from positions and orders at reconciliation. It adds no request type. Measured on the demo
+(`docs/ctrader-adapter-eval.md` § 17): a position keeps the label of the order that opened it, adds included, and a resting
+order carries it. So the opener owns the position: TickBrew adding to an external position does not take it over. Since
+every TickBrew order is labelled from this feature on, a cTrader position without the label is `external`; `unknown` is
+left for venues that report no label. A label is evidence, not security: another program could write it.
 
 With `own`, an `unknown` position is not touched and is reported first, with the outcome `left_unknown_owner`, and
 the result of the CLX is not a success. With `full` ownership changes nothing.

@@ -96,9 +96,9 @@ per-account position virtualization settings with netting over hedging first, pl
     virtual position is `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL); a new order
     of that instrument is refused with `mixed_position`; `keep` with a side closes every joined position of the other
     side; closing the virtual position and CLX still work. The pop-up is the egui client's (later).
-  - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
-    (the T1 run's two entries filled at the same price and the probe did not record the position price), and an add
-    at another price yields the volume-weighted average that NautilusTrader computes from the fills.
+  - Measured (L72, L74): an add at another price yields the volume-weighted average that NautilusTrader computes. A
+    partial close does **not** keep cTrader's price: it removes the first volume first, so after an add the broker's entry
+    price and the engine's weighted average differ until the position closes.
   - Implementation contract: `docs/netting-execution.md` (L33).
 - **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
   positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
@@ -948,3 +948,11 @@ strategy applies when the maintainer asks to publish.
   como lo recomendaste."; external working orders listed and cancelable one by one, "En esta fase (Recomendado)"; and the
   label measurement on demo 49906084, "Sí, autorizo esa corrida (Recomendado)": that run and account only, minimum volume,
   state read before and after, everything opened closed at once. Units in order: T10a, T10b, T10c, T10d.
+- **L74 (2026-12-22, orchestrator).** T10a measurement: `ctrader-probe --label-check` (`tickbrew-writer`, 10 of 11 tests seen RED;
+  read in full before the run) on demo 49906084, authorized in L73: 0 positions and 0 orders before and after, exit 0. A
+  position keeps the label of its opening order whatever is added later; a resting order carries it; results in
+  `docs/ctrader-adapter-eval.md` § 17. **Correction of L72:** a partial close of a position that was added to changes cTrader's
+  entry price (FIFO: what is left keeps the later fill's price, exact in this run). L72's check compared the engine with
+  itself: a restarted session rebuilds the position from the deal list. Positions, volumes and total result agree; the
+  entry price and breakeven shown by TickBrew and by cTrader differ in that case. To the maintainer: whether TickBrew shows
+  the weighted average (today), the broker's price, or both.
