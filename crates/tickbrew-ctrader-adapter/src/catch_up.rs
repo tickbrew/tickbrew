@@ -112,7 +112,20 @@ impl SharedCatchUp {
         touched_positions: HashSet<i64>,
         permanent: bool,
     ) {
+        Self::post(&mut self.lock(), snapshot, touched_positions, permanent);
+    }
+    /// A comparison that is not a catch-up's: it never turns `incomplete` into `current`.
+    fn compare_again(&self, snapshot: ProtoOaReconcileRes, touched_positions: HashSet<i64>) {
         let mut s = self.lock();
+        let permanent = s.permanent || s.state == AccountLinkState::Incomplete;
+        Self::post(&mut s, snapshot, touched_positions, permanent);
+    }
+    fn post(
+        s: &mut Shared,
+        snapshot: ProtoOaReconcileRes,
+        touched_positions: HashSet<i64>,
+        permanent: bool,
+    ) {
         s.generation += 1;
         s.permanent = permanent;
         s.comparison = Some(CatchUpComparison {
@@ -123,6 +136,13 @@ impl SharedCatchUp {
         if permanent {
             s.state = AccountLinkState::Incomplete;
         }
+    }
+    /// Adds what the startup handed over and returns where its window starts, under one lock: a
+    /// startup finishing between two reads would have its own deals taken as left out.
+    fn startup_view(&self, seen: &mut HashSet<i64>) -> Option<i64> {
+        let mut s = self.lock();
+        seen.extend(std::mem::take(&mut s.startup_deals));
+        s.window_from_ms
     }
     fn touch(&self, ev: &ProtoOaExecutionEvent) {
         let mut s = self.lock();
@@ -142,7 +162,8 @@ impl SharedCatchUp {
         s.window_from_ms = Some(window_from_ms);
         s.complete_ms = Some(ms);
         s.startup = Some(snapshot);
-        s.permanent = permanent;
+        // Only a catch-up clears what is already known to differ.
+        s.permanent |= permanent;
         // A lost link stays `catching_up`: that state refuses closes, `incomplete` does not.
         if permanent && s.state == AccountLinkState::Current {
             s.state = AccountLinkState::Incomplete;
@@ -603,8 +624,11 @@ fn hand_over(
             .unwrap_or((o.trade_data.open_timestamp.unwrap_or(0), false, o.order_id))
     });
     let mut reported = HashMap::new();
+    // A deal already handed over or settled needs no order.
     let mut permanent = read.deals.iter().any(|d| {
-        mapper.symbols.contains_key(&d.symbol_id) && !read.orders.contains_key(&d.order_id)
+        mapper.symbols.contains_key(&d.symbol_id)
+            && !seen.contains(&d.deal_id)
+            && !read.orders.contains_key(&d.order_id)
     });
     let matching_orders = match_orders(&read.orders, &read.deals, &read.node_orders, mapper, seen);
     for o in orders {
@@ -742,6 +766,7 @@ pub(super) async fn pump(
     let _link = PumpLink(&shared);
     let mut seen = shared.lock().delivered_deals.clone();
     let mut pending = restart;
+    let mut compare_startup = false;
     let mut compare_live = false;
     let mut delay = Duration::from_secs(1);
     let mut retry = tokio::time::Instant::now();
@@ -818,8 +843,7 @@ pub(super) async fn pump(
                             (ev, refusal)
                         })
                         .collect();
-                    seen.extend(std::mem::take(&mut shared.lock().startup_deals));
-                    let window_from_ms = shared.lock().window_from_ms;
+                    let window_from_ms = shared.startup_view(&mut seen);
                     let applied = hand_over(
                         &read,
                         &mapper,
@@ -893,6 +917,7 @@ pub(super) async fn pump(
                     }
                     shared.compare(read.snapshot, later, applied.permanent);
                     pending = false;
+                    compare_startup = false;
                     compare_live = false;
                     delay = Duration::from_secs(1);
                 }
@@ -910,8 +935,12 @@ pub(super) async fn pump(
             }
             continue;
         }
-        // `incomplete` too: the startup comparison runs also when the startup left a deal out.
-        if compare_live && shared.state() != AccountLinkState::CatchingUp {
+        // The startup comparison runs also when the startup left a deal out; after a live fill only
+        // a current account is compared.
+        let state = shared.state();
+        if (compare_startup && state != AccountLinkState::CatchingUp)
+            || (compare_live && state == AccountLinkState::Current)
+        {
             // Keep draining events while reading, and coalesce report fills into this one comparison.
             let snapshot = session.reconcile();
             tokio::pin!(snapshot);
@@ -924,7 +953,7 @@ pub(super) async fn pump(
                     }
                     result = &mut snapshot => {
                         match result {
-                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); let permanent = shared.lock().permanent; shared.compare(snapshot, later, permanent); }
+                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
                         }
                         break;
@@ -938,6 +967,7 @@ pub(super) async fn pump(
                     }
                 }
             }
+            compare_startup = false;
             compare_live = again;
             continue;
         }
@@ -945,7 +975,7 @@ pub(super) async fn pump(
             _ = tokio::time::sleep(Duration::from_millis(100)) => {},
             _ = shared.wake.notified() => {
                 let startup = shared.lock().startup.take();
-                if startup.is_some() { compare_live = true; }
+                if startup.is_some() { compare_startup = true; }
             }
             _ = tokio::time::sleep_until(retry), if pending && session.state() == ConnState::Connected => {},
             event = events.recv() => match event {
@@ -1210,6 +1240,45 @@ mod tests {
                 .is_err()
         );
         assert!(shared.take_order_request().is_none());
+    }
+    #[test]
+    fn correction4_startup_view_takes_the_deals_and_the_window_together() {
+        let shared = SharedCatchUp::default();
+        let mut seen = HashSet::new();
+        assert_eq!(shared.startup_view(&mut seen), None);
+        assert!(seen.is_empty());
+        shared.startup_complete(
+            ProtoOaReconcileRes::default(),
+            1_000,
+            2_000,
+            vec![9001],
+            false,
+        );
+        assert_eq!(shared.startup_view(&mut seen), Some(1_000));
+        assert_eq!(seen, HashSet::from([9001]));
+    }
+    #[test]
+    fn correction4_only_a_catch_up_turns_incomplete_into_current() {
+        let shared = SharedCatchUp::default();
+        let agree = || {
+            let generation = shared.comparison().unwrap().generation;
+            shared.finish_comparison(generation, true);
+            shared.state()
+        };
+        let empty = ProtoOaReconcileRes::default;
+        shared.compare_again(empty(), HashSet::new());
+        assert_eq!(agree(), AccountLinkState::Current);
+        shared.compare_again(empty(), HashSet::new());
+        let generation = shared.comparison().unwrap().generation;
+        shared.finish_comparison(generation, false);
+        shared.compare_again(empty(), HashSet::new());
+        assert_eq!(agree(), AccountLinkState::Incomplete);
+        shared.compare(empty(), HashSet::new(), false);
+        assert_eq!(agree(), AccountLinkState::Current);
+        // A startup that finishes while a comparison waits does not clear its difference.
+        shared.compare(empty(), HashSet::new(), true);
+        shared.startup_complete(empty(), 1_000, 2_000, vec![], false);
+        assert_eq!(agree(), AccountLinkState::Incomplete);
     }
     #[test]
     fn correction2_unknown_terminal_without_fills_is_silent_even_if_deals_missing() {

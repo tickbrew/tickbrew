@@ -2302,10 +2302,20 @@ impl ExecutionClient for CtraderExecutionClient {
             )
         });
         mapper.record_owners(&snapshot.order, &snapshot.position);
+        let settled = unexplained_deals(&deals, mapper, &snapshot);
         let mut seen = std::collections::HashSet::new();
         let mut fills = Vec::new();
         for d in &deals {
             if !mapper.symbols.contains_key(&d.symbol_id) || !seen.insert(d.deal_id) {
+                continue;
+            }
+            if settled.contains(&d.deal_id) {
+                log::warn!(
+                    "startup: leaving out deal {} of a position opened before the window",
+                    d.deal_id
+                );
+                // Its open order now shows less than the venue executed.
+                permanent |= snapshot.order.iter().any(|o| o.order_id == d.order_id);
                 continue;
             }
             match mapper.fill_report(d, ts_init) {
@@ -2351,9 +2361,11 @@ impl ExecutionClient for CtraderExecutionClient {
             None,
         );
         status.add_order_reports(self.orders_from(&snapshot, ts_init));
+        // A deal left out as unexplained is settled: nothing hands it over later.
         let deal_ids = fills
             .iter()
             .filter_map(|f| f.trade_id.as_str().parse::<i64>().ok())
+            .chain(settled)
             .collect();
         status.add_fill_reports(fills);
         status.add_position_reports(self.positions_from(&snapshot, ts_init));
@@ -2362,6 +2374,71 @@ impl ExecutionClient for CtraderExecutionClient {
             .startup_complete(snapshot, from, complete_ms, deal_ids, permanent);
         Ok(Some(status))
     }
+}
+
+/// The executed deals that do not explain their position, because it was opened before the window.
+/// Handed over they would open a position that does not exist, so the snapshot alone decides.
+fn unexplained_deals(
+    deals: &[ProtoOaDeal],
+    mapper: &Mapper,
+    snapshot: &ProtoOaReconcileRes,
+) -> std::collections::HashSet<i64> {
+    // Per position on a hedging account, per instrument on a natively netted one.
+    let group = |d: &ProtoOaDeal| {
+        if mapper.hedged {
+            d.position_id
+        } else {
+            d.symbol_id
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let executed: Vec<_> = deals
+        .iter()
+        .filter(|d| {
+            mapper.symbols.contains_key(&d.symbol_id)
+                && catch_up::executed(d)
+                && seen.insert(d.deal_id)
+        })
+        .collect();
+    // `deals` is in hand-over order: oldest first, opening before closing.
+    let mut volumes = std::collections::HashMap::<i64, i64>::new();
+    let mut unexplained = std::collections::HashSet::new();
+    for d in &executed {
+        let adds = if mapper.hedged {
+            d.close_position_detail.is_none()
+        } else {
+            d.trade_side == ProtoOaTradeSide::Buy as i32
+        };
+        let volume = volumes.entry(group(d)).or_default();
+        *volume = volume.saturating_add(if adds {
+            d.filled_volume
+        } else {
+            -d.filled_volume
+        });
+        if mapper.hedged && *volume < 0 {
+            unexplained.insert(group(d));
+        }
+    }
+    if !mapper.hedged {
+        unexplained.extend(
+            volumes
+                .into_iter()
+                .filter(|&(symbol_id, net)| {
+                    net != 0
+                        && !snapshot.position.iter().any(|p| {
+                            p.trade_data.symbol_id == symbol_id
+                                && p.position_status
+                                    == ProtoOaPositionStatus::PositionStatusOpen as i32
+                        })
+                })
+                .map(|(symbol_id, _)| symbol_id),
+        );
+    }
+    executed
+        .into_iter()
+        .filter(|d| unexplained.contains(&group(d)))
+        .map(|d| d.deal_id)
+        .collect()
 }
 
 #[derive(Debug, Default)]
