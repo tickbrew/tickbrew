@@ -82,6 +82,10 @@ node thread), so steps 3 and 6 use the node thread.
    account, net volume per instrument), leaving out positions that a later event touched. Reports are applied asynchronously, so it
    compares again until both agree (`current`) or 2 s pass (`incomplete`, and the log names what differs).
 
+   Only positions the venue reports open are compared: the empty placeholder of a pending order and a closed position are none, and one in error
+   or with an unknown status or a negative volume is a difference. Only an executed deal touches a position (or its instrument): an accepted,
+   replaced or canceled order changes none, whatever ids it carries. What was left out because a deal touched it is not proven, so another comparison follows.
+
 ### The same comparison without a lost link
 
 NautilusTrader 0.69.0 dates the synthetic opening of a position found at the venue with the local clock, not with the
