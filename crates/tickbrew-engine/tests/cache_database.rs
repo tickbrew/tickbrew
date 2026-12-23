@@ -356,7 +356,14 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
         (id, times)
     };
-    let keys = resp(&addr, &["KEYS", PATTERN]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let keys = loop {
+        let keys = resp(&addr, &["KEYS", PATTERN]);
+        if (keys.iter().any(|k| k.contains(&first))) || Instant::now() >= deadline {
+            break keys;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(
         keys.iter().any(|k| k.contains(&first)),
         "no key names {first} after the stop: {keys:?}"
@@ -464,7 +471,16 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         suffix(&first) + 1,
         "the shared sequence continues after restoration"
     );
-    let after = resp(&addr, &["KEYS", PATTERN]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let after = resp(&addr, &["KEYS", PATTERN]);
+        if (after.iter().any(|k| k.contains(&first)) && after.iter().any(|k| k.contains(&second)))
+            || Instant::now() >= deadline
+        {
+            break after;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(
         after.iter().any(|k| k.contains(&first)) && after.iter().any(|k| k.contains(&second)),
         "the restart lost {first} or did not save {second}: {after:?}"
