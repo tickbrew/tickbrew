@@ -17,7 +17,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tools/agy/lib.sh
 source "$here/lib.sh"
 
-model="${TICKBREW_WRITER_MODEL:-claude-sonnet-5-5-high}"
+model="${TICKBREW_WRITER_MODEL:-claude-sonnet-5-5-medium}"
 if [[ $# -ne 1 || ! -f "$1" || ! -r "$1" ]]; then
   echo "usage: tools/agy/write.sh PROMPT_FILE (one readable file)" >&2
   exit 2

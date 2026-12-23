@@ -1031,3 +1031,8 @@ strategy applies when the maintainer asks to publish.
   the checks pass, defects found by the checks and by the review, surface respected, share of the weekly quota. It passes with at most one
   correction batch and no blocker left; then Gemini may take bounded units, and T11 stays on Codex. If it fails twice for the same cause, the unit goes to Codex.
   Handoff on a flip: the original prompt, the present diff, the failing command with its output, and the hypotheses already discarded; nothing else.
+- **L83 (2026-12-23, maintainer choice).** Question: "Sonnet-5.6 en medium ya es muy capaz para generar código como el de TickBrew.  ¿Consideras
+  que es mejor usarlo frente a su esfuerzo high que es el que usamos., y solo subir el esfuerzo cuando algún código complejo lo justifique..?" Choice:
+  "Medium por defecto (Recomendado)". Before: `tickbrew-writer` fixed no effort and `tools/agy/write.sh` used Sonnet 5.5 high. Now both
+  use medium; `CLAUDE.md` rule 6 says when to use high. A judgment, not a measurement: medium and high were never compared here. T10d1 landed as
+  `9fc97a0` (Codex; suite 1045 passed, 0 failed, 7 ignored; 7 of 7 Valkey; clippy and fmt clean); T10c on Codex and Neon's review of T12 and T10d1 running.
