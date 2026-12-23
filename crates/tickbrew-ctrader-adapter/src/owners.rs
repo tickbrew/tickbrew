@@ -36,7 +36,7 @@ impl SharedOwners {
     }
 
     /// `label` is the position's own (the opener's), never an order's.
-    pub(crate) fn record_position(&self, id: PositionId, label: Option<&str>) {
+    pub fn record_position(&self, id: PositionId, label: Option<&str>) {
         self.lock().positions.insert(id, label == Some(ORDER_LABEL));
     }
 

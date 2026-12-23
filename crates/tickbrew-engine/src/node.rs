@@ -285,8 +285,7 @@ pub struct Registry {
     sequence: u64,
 }
 
-/// Who opened each position cycle. An answer is decided the first time it is asked and then kept, so the owner
-/// of a position never changes while it is open.
+/// Who opened each position cycle. Venue-backed answers are final once a label has been read.
 #[derive(Debug, Default)]
 struct Ownership {
     /// The venue labels each cTrader execution client has read, by account name.
@@ -310,21 +309,26 @@ fn position_owner(
     if let Some(owner) = ownership.decided.get(&key) {
         return *owner;
     }
-    let labelled = || {
+    let labelled = (|| {
         let id = PositionId::new_checked(position_id).ok()?;
         ownership.labels.get(account)?.position(&id)
-    };
+    })();
     let owner = if strategy_id == StrategyId::from(STRATEGY_ID) {
         Owner::Tickbrew
     } else {
-        match labelled() {
+        match labelled {
             Some(true) => Owner::Tickbrew,
             Some(false) => Owner::External,
             None if ownership.started => Owner::External,
             None => Owner::Unknown,
         }
     };
-    ownership.decided.insert(key, owner);
+    if strategy_id == StrategyId::from(STRATEGY_ID)
+        || labelled.is_some()
+        || !ownership.labels.contains_key(account)
+    {
+        ownership.decided.insert(key, owner);
+    }
     owner
 }
 
@@ -2377,10 +2381,12 @@ async fn run_node(
                 return Err(e);
             }
         }
-        registry(&commands)
-            .ownership
-            .labels
-            .insert(runtime.account.name.clone(), Arc::clone(&exec.owners));
+        if runtime.account.oms == Oms::Hedging {
+            registry(&commands)
+                .ownership
+                .labels
+                .insert(runtime.account.name.clone(), Arc::clone(&exec.owners));
+        }
         ctrader.push(runtime);
         clients.push((data, exec));
     }
@@ -5447,7 +5453,13 @@ fn start_intent_action(
                 position_id: leg.position_id.clone().expect("close target"),
                 commands: Arc::clone(&spec.commands),
             };
-            match build_close(&close, cache, trader_id, true, Some(quantity)) {
+            match build_close(
+                &close,
+                cache,
+                trader_id,
+                settings.authority == Authority::Full,
+                Some(quantity),
+            ) {
                 Ok((order, _)) => order,
                 Err((code, reason)) => {
                     refuse(code, reason);
@@ -7075,6 +7087,94 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         ));
         assert!(reports.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_authority_window_settles_at_finish_and_reports_projection_before_commit() {
+        use tickbrew_proto::settings::PositionMode;
+        for full in [false, true] {
+            for commit in [false, true] {
+                let mut account = dev_account();
+                account.oms = Oms::Hedging;
+                let old = tickbrew_proto::AccountSettings {
+                    position_mode: PositionMode::Netting,
+                    authority: if full {
+                        Authority::Full
+                    } else {
+                        Authority::Own
+                    },
+                    ..Default::default()
+                };
+                let candidate = tickbrew_proto::AccountSettings {
+                    authority: if full {
+                        Authority::Own
+                    } else {
+                        Authority::Full
+                    },
+                    ..old
+                };
+                let mut tracker = crate::virtual_position::Tracker::default();
+                tracker.apply(&account.name, old, vec![], 0, &mut |_, _| None);
+                let commands = Commands::default();
+                let mut pending = None;
+                let (tx, mut prepared) = oneshot::channel();
+                prepare_settings(
+                    &mut pending,
+                    false,
+                    std::slice::from_ref(&account),
+                    &[(account.name.clone(), old)].into(),
+                    &Default::default(),
+                    &tracker,
+                    &commands,
+                    &[],
+                    account.name.clone(),
+                    candidate,
+                    tx,
+                );
+                assert_eq!(prepared.try_recv().unwrap(), Ok(()));
+                // Only after preparation does the external position open.
+                let (cache, id) = cache_with_position("EXTERNAL");
+                let members = virtual_members(&cache.borrow(), &account, &commands);
+                tracker.position(members[0].0.clone(), false, 1, &mut |_, _| None);
+                let (tx, mut finished) = oneshot::channel();
+                let (out, mut reports) = mpsc::unbounded_channel();
+                let out = Output::Node(out);
+                finish_settings(
+                    &mut pending,
+                    commit.then_some(EngineMessage::Pong { nonce: 42 }),
+                    tx,
+                    &out,
+                    |name, settings| {
+                        for line in tracker.apply(&name, settings, members, 2, &mut |_, _| None) {
+                            out.send(line).unwrap();
+                        }
+                    },
+                );
+                assert!(pending.is_none());
+                assert_eq!(
+                    tracker.member_virtual_id(&account.name, &id).is_some(),
+                    if commit { !full } else { full }
+                );
+                if commit {
+                    let replay = reports.try_recv().unwrap();
+                    assert!(
+                        matches!(replay.message, EngineMessage::PositionEvent { virtual_id, .. }
+                        if virtual_id.is_some() != full)
+                    );
+                    let projection = reports.try_recv().unwrap();
+                    assert!(
+                        matches!(projection.message, EngineMessage::VirtualPosition { state, .. }
+                        if state == if full { tickbrew_proto::VirtualState::Closed } else { tickbrew_proto::VirtualState::Open })
+                    );
+                    let mut committed = reports.try_recv().unwrap();
+                    assert_eq!(committed.message, EngineMessage::Pong { nonce: 42 });
+                    assert!(finished.try_recv().is_err());
+                    committed.acknowledgement.take().unwrap().send(()).unwrap();
+                }
+                assert_eq!(finished.try_recv(), Ok(()));
+                assert!(reports.try_recv().is_err());
+            }
+        }
     }
 
     #[test]
@@ -9461,6 +9561,37 @@ mod tests {
         assert_eq!(owner("3", 1, ours), Owner::External);
         // The next cycle of an id is decided again.
         assert_eq!(owner("2", 2, other), Owner::External);
+    }
+
+    #[test]
+    fn labelled_venue_does_not_freeze_an_owner_before_its_label_arrives() {
+        let commands = Commands::default();
+        registry(&commands)
+            .ownership
+            .labels
+            .insert("CT-1".into(), Arc::new(SharedOwners::default()));
+        let other = StrategyId::from("EXTERNAL");
+        assert_eq!(
+            position_owner(&commands, "CT-1", "701", 1, other),
+            Owner::Unknown
+        );
+        assert!(registry(&commands).ownership.decided.is_empty());
+        registry(&commands).ownership.started = true;
+        assert_eq!(
+            position_owner(&commands, "CT-1", "702", 1, other),
+            Owner::External
+        );
+        assert!(registry(&commands).ownership.decided.is_empty());
+        let labels = Arc::clone(&registry(&commands).ownership.labels["CT-1"]);
+        for (id, label, expected) in [
+            ("701", Some("tickbrew"), Owner::Tickbrew),
+            ("702", None, Owner::External),
+        ] {
+            labels.record_position(PositionId::from(id), label);
+            assert_eq!(position_owner(&commands, "CT-1", id, 1, other), expected);
+            labels.record_position(PositionId::from(id), Some("changed-later"));
+            assert_eq!(position_owner(&commands, "CT-1", id, 1, other), expected);
+        }
     }
 
     #[test]
@@ -13182,6 +13313,43 @@ mod tests {
                 ),
             ))
             .unwrap();
+    }
+
+    #[test]
+    fn netting_own_refuses_external_close_leg_without_sending_anything() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position("EXTERNAL");
+        let mut clx = Clx::new(cache);
+        // Defense against stale or incorrectly joined members.
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "own-defense"),
+            tickbrew_proto::AccountSettings {
+                authority: Authority::Own,
+                ..Default::default()
+            },
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            &|| 10,
+        );
+        assert!(matches!(
+            clx.rx.try_recv().unwrap(),
+            EngineMessage::Error {
+                code: ErrorCode::NotOwned,
+                ..
+            }
+        ));
+        assert!(clx.rx.try_recv().is_err());
+        assert!(sent.borrow().is_empty());
+        assert!(intents.is_empty());
+        assert!(clx.meta.borrow().is_empty());
+        assert!(registry(&clx.commands).orders.is_empty());
     }
 
     #[test]

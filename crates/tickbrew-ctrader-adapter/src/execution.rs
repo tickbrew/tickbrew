@@ -2210,7 +2210,7 @@ impl ExecutionClient for CtraderExecutionClient {
         Ok(reports)
     }
 
-    /// One snapshot of orders and positions and one deal list, so the three agree.
+    /// Read fills before the snapshot so newly opened positions have their venue labels recorded.
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
@@ -2221,8 +2221,8 @@ impl ExecutionClient for CtraderExecutionClient {
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|d| ts_init.saturating_sub(d));
-        let snapshot = self.snapshot().await?;
         let fills = self.fills_between(start, None, ts_init).await?;
+        let snapshot = self.snapshot().await?;
         let mut status = ExecutionMassStatus::new(
             self.config.client_id,
             self.config.account_id,

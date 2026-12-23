@@ -543,6 +543,77 @@ async fn a_hedged_account_reports_its_pending_order_and_both_positions_of_one_sy
 }
 
 #[tokio::test]
+async fn mass_status_reads_labels_after_a_position_opens_between_requests() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    // Hold either first response until the new position has appeared. Both possible
+    // request orders see the same venue transition, without relying on wall-clock timing.
+    fx.server.set_silent(vec![
+        P::ProtoOaReconcileReq as u32,
+        P::ProtoOaDealListReq as u32,
+    ]);
+    let before = fx.server.all_types().len();
+    let status = tokio::time::timeout(WAIT, async {
+        let (status, ()) = tokio::join!(fx.client.generate_mass_status(None), async {
+            let request = loop {
+                let request = {
+                    let log = fx.server.log.lock().unwrap();
+                    log.iter()
+                        .skip(before)
+                        .find(|(_, m)| {
+                            m.payload_type == P::ProtoOaReconcileReq as u32
+                                || m.payload_type == P::ProtoOaDealListReq as u32
+                        })
+                        .map(|(_, m)| m.clone())
+                };
+                if let Some(request) = request {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            };
+            fx.server.set_replace(venue_script(&Venue_ {
+                positions: vec![labelled_position(701, Some("tickbrew"))],
+                deals: vec![deal(9001, ProtoOaDealStatus::Filled)],
+                ..Default::default()
+            }));
+            fx.server.set_silent(vec![]);
+            // The first request's snapshot precedes the opening; its response is empty.
+            let response = if request.payload_type == P::ProtoOaReconcileReq as u32 {
+                wrap(
+                    P::ProtoOaReconcileRes as u32,
+                    &ProtoOaReconcileRes {
+                        ctid_trader_account_id: 1,
+                        ..Default::default()
+                    },
+                    request.client_msg_id,
+                )
+            } else {
+                wrap(
+                    P::ProtoOaDealListRes as u32,
+                    &ProtoOaDealListRes {
+                        ctid_trader_account_id: 1,
+                        has_more: false,
+                        ..Default::default()
+                    },
+                    request.client_msg_id,
+                )
+            };
+            fx.server.push(response);
+        });
+        status.unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status.position_reports().get(&eurusd()).map(Vec::len),
+        Some(1)
+    );
+    assert!(status.fill_reports().is_empty());
+    assert_eq!(position_owner(&fx, "701"), Some(true));
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+#[tokio::test]
 async fn mass_status_combines_orders_positions_and_fills() {
     let mut fx = fixture(Venue_ {
         orders: vec![limit_order(501, "O-1")],

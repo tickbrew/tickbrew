@@ -439,6 +439,8 @@ One per conversion step, after the event that caused it:
 ### `position_event`
 
 One per NautilusTrader position event (opened, changed, closed), in emission order for that position.
+An authority commit also replays the last real events of positions opened during settings persistence with
+corrected `virtual_id` annotations, before the resulting virtual projections and the `account_settings` reply.
 
 ```json
 {"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN",
@@ -451,7 +453,10 @@ One per NautilusTrader position event (opened, changed, closed), in emission ord
 - `owner` says who opened the position (`docs/account-authority.md`): `tickbrew` (its strategy is TickBrew's, or the
   venue's order label is `tickbrew`), `external` (the venue reports it with another label or none, or the engine saw
   it open and did not send its order), or `unknown` (it was open when the engine finished its startup reconciliation
-  and nothing proves either answer). It never changes while the position is open, and replays carry it.
+  and nothing proves either answer). On a venue that reports labels, an answer made before the position's
+  label arrives is provisional: `unknown` or `external` may become `tickbrew` or `external` once the label is read.
+  A label-backed answer never changes back. On venues without labels the first answer stays fixed for that
+  position cycle. Replays carry the current answer.
 - On a `netting` account one `position_id` covers every cycle of the instrument: a close then a reopen gives
   `closed` then `opened` with the same id, and a flip (long 4, sell 6) gives `closed` (flat) then `opened` (short 2)
   with no `changed` between them. On a `hedging` account every opening fill gets its own `position_id`, and an
@@ -476,7 +481,9 @@ Fields: `account`, `symbol`, `virtual_id` (`virtual-<symbol>`, opaque to clients
 `ts_closed` and `ts_event`. Quantities, prices and PnL are decimal strings. Absent averages,
 unrealized PnL and closing times are explicit `null`. `unknown` is currently always `false`.
 
-Membership is fixed at opening, activation of netting, or startup. TickBrew positions join;
+Membership is fixed at opening, activation of netting, or startup, except that an authority change settles
+positions opened during settings persistence when the change commits. A late label proving TickBrew ownership
+also admits a previously unresolved position. TickBrew positions join;
 positions of another `owner` join only with `authority = full` at that moment. A cycle ends when
 its last open member closes. Its opening time never changes, its ids include closed members,
 and realized PnL sums their last position events. The closed cycle keeps its last open average.
