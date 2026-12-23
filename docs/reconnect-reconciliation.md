@@ -156,9 +156,11 @@ proves it with a test and turns it off (`0`).
   new ones are canceled, and the close phase starts with the venue's real volumes. If the deadline passes first, the
   closes go out with what is known. The total stays within the two phases the Gateway already waits for.
 - If the closes went out on the old picture, the close phase does not end before the catch-up does, within its own deadline. Then
-  the account is planned again: every working order without an action is canceled, and every position that is still open and has no
-  close in flight for its present volume gets a close with a new `child_command_id`: a position just learned, or a volume just
-  learned, is a new action, not a resend.
+  the account is planned again: every working order without an action is canceled, and every position that is still open gets a close with a new
+  `child_command_id`, unless a close of it is in flight: the adapter allows one at a time, because it could not tell their events apart, and a request without
+  an answer is never sent twice. When that close ends and the position is still open (it grew, or it filled in part), the position is planned again for what remains; that is a new
+  action, not a resend. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
+  is never reported as `closed`.
 - An account with its link up or down that is not `current` when the panic close ends is listed in
   `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
   texts, so a line always fits its frame. The Gateway translates the account to its path, copies the list to its reply and answers
