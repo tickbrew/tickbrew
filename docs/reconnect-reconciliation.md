@@ -155,13 +155,18 @@ proves it with a test and turns it off (`0`).
   catch-up, within its existing deadline. When it ends, the orders are planned again (an order already in the plan is not repeated), the
   new ones are canceled, and the close phase starts with the venue's real volumes. If the deadline passes first, the
   closes go out with what is known. The total stays within the two phases the Gateway already waits for.
+- A catch-up has ended only when the link is up and the state is not `catching_up`. A link that drops again during the panic close ends nothing: no
+  plan runs for it and nothing is sent to it; what was not sent is `not_closed`.
+- An order found when the deadline of the cancel phase passes is not given up: it is canceled in the close phase, within that phase's deadline.
 - If the closes went out on the old picture, the close phase does not end before the catch-up does, within its own deadline. Then
   the account is planned again: every working order without an action is canceled, and every position that is still open gets a close with a new
   `child_command_id`, unless a close of it is in flight: the adapter allows one at a time, because it could not tell their events apart, and a request without
   an answer is never sent twice. When that close ends and the position is still open (it grew, or it filled in part), the position is planned again for what remains; that is a new
-  action, not a resend. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
+  action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
+  opened again, or turned out to be TickBrew's own, and it gets its one new close too. After that one, only a change (side, volume, or a close that
+  filled in part) asks for another, so a venue that refuses is not asked again and again. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
   is never reported as `closed`.
-- An account with its link up or down that is not `current` when the panic close ends is listed in
+- An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
   `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
   texts, so a line always fits its frame. The Gateway translates the account to its path, copies the list to its reply and answers
   `complete: false`; the CLI prints it in `clx_done` and exits 5. "Everything known was closed, but the account could not be checked"
