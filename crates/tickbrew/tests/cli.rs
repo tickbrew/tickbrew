@@ -3367,3 +3367,148 @@ fn settings_unrecognized_accepted_exec_reply_is_unknown() {
         );
     }
 }
+
+#[test]
+fn netting_exec_follows_status_including_restored_plans_and_maps_exits() {
+    for plan in [Value::Null, json!({"origin":"submit"})] {
+        for (status, exit) in [("filled", 0), ("incomplete", 6), ("unknown", 5)] {
+            for op in ["submit", "close", "keep"] {
+                let path = if op == "submit" {
+                    ORDERS.to_owned()
+                } else {
+                    format!("{POSITIONS}/virtual-SYN")
+                };
+                let body = json!({"op":op,"command_id":ID_A,"side":"long"}).to_string();
+                let working = json!({"command_id":ID_A,"state":"filled",
+                    "netting":{"plan":plan,"status":"working","legs":[]}});
+                let terminal = json!({"command_id":ID_A,"state":"filled",
+                    "netting":{"plan":plan,"status":status,"legs":[]}});
+                let wrap = |order: Value| {
+                    if op == "submit" {
+                        json!({"orders":[order]})
+                    } else {
+                        json!({"order":order})
+                    }
+                };
+                let (addr, requests) = sequence_server(vec![
+                    (
+                        "202 Accepted",
+                        json!({"order":{"command_id":ID_A,"state":"forwarded"}}).to_string(),
+                    ),
+                    ("200 OK", wrap(working).to_string()),
+                    ("200 OK", wrap(terminal.clone()).to_string()),
+                ]);
+                let out = run(&mut tickbrew(
+                    Some(addr),
+                    Some(ALICE),
+                    &["exec", &path, &body],
+                ));
+                assert_eq!(code(&out), exit, "{op} {status} {plan}: {out:?}");
+                if exit == 5 {
+                    assert_eq!(
+                        stdout_json(&out),
+                        json!({"state":"unknown","command_id":ID_A,"path":path})
+                    );
+                    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown"));
+                } else {
+                    assert_eq!(stdout_json(&out), json!({"order":terminal}));
+                    assert!(out.stderr.is_empty(), "{out:?}");
+                }
+                let sent: Vec<_> = requests.iter().collect();
+                assert_eq!(sent.len(), 3);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&sent[0].1).unwrap(),
+                    serde_json::from_str::<Value>(&body).unwrap()
+                );
+                let follow = if op == "submit" {
+                    ORDERS.to_owned()
+                } else {
+                    format!("{ORDERS}/{ID_A}")
+                };
+                for (head, body) in &sent[1..] {
+                    assert!(
+                        head.starts_with(&format!("GET /v1/ns/{follow} HTTP/1.1")),
+                        "{head}"
+                    );
+                    assert!(body.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn netting_keep_generates_uuid_and_preserves_explicit_id() {
+    for supplied in [false, true] {
+        let body = if supplied {
+            json!({"op":"keep","command_id":ID_A,"side":"short"})
+        } else {
+            json!({"op":"keep","side":"short"})
+        };
+        let order = json!({"state":"filled","netting":{"plan":null,"status":"filled","legs":[]}});
+        let (addr, requests) =
+            sequence_server(vec![("202 Accepted", json!({"order":order}).to_string())]);
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &[
+                "exec",
+                &format!("{POSITIONS}/virtual-SYN"),
+                &body.to_string(),
+            ],
+        ));
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert_eq!(stdout_json(&out), json!({"order":order}));
+        assert!(out.stderr.is_empty());
+        let (_, body) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        let id = sent["command_id"].as_str().expect("keep command id");
+        assert!(tickbrew_proto::is_uuid(id));
+        if supplied {
+            assert_eq!(id, ID_A);
+        }
+        assert_eq!(sent, json!({"op":"keep","command_id":id,"side":"short"}));
+        assert!(requests.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+}
+
+#[test]
+fn netting_panic_close_submit_refusal_uses_existing_exit_6() {
+    let order = json!({"command_id":ID_A,"state":"refused","reason":"invalid_state: a panic close is in progress on SIM-001"});
+    let (addr, requests) = sequence_server(vec![
+        (
+            "202 Accepted",
+            json!({"order":{"command_id":ID_A,"state":"forwarded"}}).to_string(),
+        ),
+        ("200 OK", json!({"orders":[order]}).to_string()),
+    ]);
+    let out = run(&mut tickbrew(
+        Some(addr),
+        Some(ALICE),
+        &["exec", ORDERS, &limit_json(ID_A)],
+    ));
+    assert_eq!(code(&out), 6, "{out:?}");
+    assert_eq!(stdout_json(&out), json!({"order":order}));
+    assert!(out.stderr.is_empty());
+    assert_eq!(requests.iter().count(), 2);
+}
+
+#[test]
+fn netting_help_documents_statuses_and_virtual_position_examples() {
+    let out = run(&mut tickbrew(None, None, &["exec", "--help"]));
+    assert_eq!(code(&out), 0);
+    assert!(out.stderr.is_empty());
+    let text = String::from_utf8(out.stdout).unwrap();
+    for needle in [
+        "keep",
+        "netting.status",
+        "filled",
+        "incomplete",
+        "unknown",
+        "tickbrew read adapter:/sim/TickBrew/sim/SIM-001/positions",
+        r#"'{"op":"close"}'"#,
+        r#"'{"op":"keep","side":"long"}'"#,
+    ] {
+        assert!(text.contains(needle), "help lacks {needle}: {text}");
+    }
+}

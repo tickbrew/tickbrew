@@ -5365,3 +5365,192 @@ fn serve_refuses_trailing_slash_symlinks_for_private_directories() {
         assert!(!dir.path().join("rt/engine.log").exists());
     }
 }
+
+/// The CLI and the Gateway execute against a real hedging simulator, with no broker connection.
+#[test]
+fn netting_cli_end_to_end_on_a_hedging_simulator() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.json");
+    std::fs::write(&config, CONFIG_FILE).unwrap();
+    let server = Server::start_in(dir, &["--config".into(), config.to_str().unwrap().into()]);
+    let account = "adapter:/sim/TickBrew/sim/ACC-1";
+    let positions = "/v1/ns/adapter/sim/TickBrew/sim/ACC-1/positions";
+    let raw_positions = "/v1/ns/adapter/sim/TickBrew/sim/ACC-1/raw_positions";
+    let virtual_path = format!("{account}/positions/virtual-AAA");
+    let cli = |command: &str, path: &str, body: Option<Value>, exit: i32| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tickbrew"));
+        cmd.args([command, path])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", "tok-carol")
+            .stdin(Stdio::null());
+        if let Some(body) = body {
+            cmd.arg(body.to_string());
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if command == "clx" {
+            assert_eq!(lines.last().unwrap()["type"], "clx_done");
+            assert_eq!(lines.last().unwrap()["complete"], true);
+            assert!(lines.iter().take(lines.len() - 1).all(|l| matches!(
+                l["outcome"].as_str(),
+                Some("closed" | "canceled" | "filled")
+            )));
+        } else {
+            assert_eq!(lines.len(), 1, "{text}");
+        }
+        lines.last().unwrap().clone()
+    };
+    let set = |settings: Value| {
+        let reply = cli(
+            "exec",
+            &format!("{account}/settings"),
+            Some(json!({"op":"set","settings":settings})),
+            0,
+        );
+        for (key, value) in settings.as_object().unwrap() {
+            assert_eq!(&reply["settings"][key]["value"], value);
+        }
+    };
+    let submit = |side: &str, quantity: &str| {
+        cli(
+            "exec",
+            &format!("{account}/orders"),
+            Some(
+                json!({"op":"submit","instrument":"cfd/AAA","side":side,"quantity":quantity,"order_type":"market"}),
+            ),
+            0,
+        )
+    };
+    let virtual_position = |state: &str, side: &str, quantity: &str| {
+        let list = wait_positions(&server, positions, "tok-carol", |p| {
+            p.iter().filter(|p| p["state"] != "closed").count() == 1
+                && p.iter()
+                    .any(|p| p["state"] == state && p["side"] == side && p["quantity"] == quantity)
+        });
+        let position = list.iter().find(|p| p["state"] == state).unwrap();
+        assert_eq!(position["virtual"], true);
+        assert_eq!(position["position_id"], "virtual-AAA");
+        position.clone()
+    };
+    set(
+        json!({"position_mode":"netting","netting_entries":"one_per_entry","warnings_confirm":"off"}),
+    );
+    for _ in 0..2 {
+        assert_eq!(submit("buy", "10")["order"]["netting"]["status"], "filled");
+    }
+    let position = virtual_position("open", "long", "20");
+    assert_eq!(position["position_ids"].as_array().unwrap().len(), 2);
+    let read = cli("read", &format!("{account}/positions"), None, 0);
+    assert_eq!(read["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(read["positions"][0]["quantity"], "20");
+    submit("sell", "5");
+    virtual_position("open", "long", "15");
+    let cut = submit("sell", "20");
+    assert_eq!(cut["order"]["netting"]["plan"]["cut"], "5");
+    wait_positions(&server, positions, "tok-carol", |p| {
+        !p.is_empty() && p.iter().all(|p| p["state"] == "closed")
+    });
+    set(json!({"reversal":"on"}));
+    submit("buy", "10");
+    let reversal = submit("sell", "15");
+    assert_eq!(reversal["order"]["netting"]["status"], "filled");
+    assert!(
+        reversal["order"]["netting"]["plan"]["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["after_closes"] == true)
+    );
+    virtual_position("open", "short", "5");
+    // An already crossed local buy stop triggers against the current short and closes it.
+    let stop = cli(
+        "exec",
+        &format!("{account}/orders"),
+        Some(
+            json!({"op":"submit","instrument":"cfd/AAA","side":"buy","quantity":"5","order_type":"stop","trigger_price":"40.00"}),
+        ),
+        0,
+    );
+    let stop_id = stop["order"]["command_id"].as_str().unwrap();
+    let filled = server.wait_order("tok-carol", "ACC-1", stop_id, |o| {
+        o["netting"]["status"] == "filled"
+    });
+    assert_eq!(filled["netting"]["plan"]["origin"], "trigger");
+    wait_positions(&server, positions, "tok-carol", |p| {
+        !p.is_empty() && p.iter().all(|p| p["state"] == "closed")
+    });
+    // Raw hedging retains both sides, then switching joins them into one mixed position.
+    set(json!({"position_mode":"raw"}));
+    for (side, quantity) in [("buy", "10"), ("sell", "5")] {
+        let order = submit(side, quantity);
+        assert!(order["order"].get("netting").is_none());
+        server.wait_order(
+            "tok-carol",
+            "ACC-1",
+            order["order"]["command_id"].as_str().unwrap(),
+            |o| o["state"] == "filled",
+        );
+    }
+    let raw = wait_positions(&server, positions, "tok-carol", |p| {
+        p.iter().filter(|p| p["state"] == "open").count() == 2
+    });
+    assert!(raw.iter().all(|p| p.get("virtual").is_none()));
+    set(json!({"position_mode":"netting"}));
+    let mixed = wait_positions(&server, positions, "tok-carol", |p| {
+        p.iter().any(|p| p["state"] == "mixed")
+    });
+    let mixed = mixed.iter().find(|p| p["state"] == "mixed").unwrap();
+    assert_eq!(mixed["sides"]["long"]["quantity"], "10");
+    assert_eq!(mixed["sides"]["short"]["quantity"], "5");
+    let refused = cli(
+        "exec",
+        &format!("{account}/orders"),
+        Some(
+            json!({"op":"submit","instrument":"cfd/AAA","side":"buy","quantity":"5","order_type":"market"}),
+        ),
+        6,
+    );
+    assert_eq!(refused["order"]["state"], "refused");
+    assert!(refused.to_string().contains("mixed_position"));
+    let keep = cli(
+        "exec",
+        &virtual_path,
+        Some(json!({"op":"keep","side":"long"})),
+        0,
+    );
+    assert!(tickbrew_proto::is_uuid(
+        keep["order"]["command_id"].as_str().unwrap()
+    ));
+    assert_eq!(keep["order"]["netting"]["status"], "filled");
+    virtual_position("open", "long", "10");
+    // Exercise virtual close through the CLI as well as panic close.
+    let closed = cli("exec", &virtual_path, Some(json!({"op":"close"})), 0);
+    assert_eq!(closed["order"]["netting"]["status"], "filled");
+    wait_positions(&server, positions, "tok-carol", |p| {
+        !p.is_empty() && p.iter().all(|p| p["state"] == "closed")
+    });
+    submit("buy", "5");
+    virtual_position("open", "long", "5");
+    cli("clx", account, None, 0);
+    wait_positions(&server, raw_positions, "tok-carol", |p| {
+        p.iter().all(|p| p["state"] == "closed")
+    });
+    set(json!({"position_mode":"raw"}));
+    let final_raw = cli("read", &format!("{account}/positions"), None, 0);
+    let underlying = cli("read", &format!("{account}/raw_positions"), None, 0);
+    assert_eq!(final_raw, underlying);
+    assert!(
+        final_raw["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["state"] == "closed" && p.get("virtual").is_none())
+    );
+}

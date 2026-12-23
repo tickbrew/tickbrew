@@ -600,11 +600,13 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 - `tickbrew watch <path>`: WebSocket with subprotocols `tickbrew.v1, bearer.<token>`; prints one JSON line per
   message, flushed per line; prints the final `{"type":"closed",...}` message and exits.
 - `tickbrew exec <path> [<json>|-]`: `POST /v1/ns/<path>`; the body is the argument, or stdin for `-` or no argument.
-  A `submit`, `cancel`, `modify`, `close` or settings `set` without `command_id` gets a generated UUID v4. A submit is followed (by
-  reading the order) until the order leaves `forwarded`/`received`; the final `{"order":...}` is printed. A close is
+  A `submit`, `cancel`, `modify`, `close`, `keep` or settings `set` without `command_id` gets a generated UUID v4.
+  A submit is followed (by reading the order) until the order leaves `forwarded`/`received`; the final `{"order":...}` is printed. A close is
   followed the same way, by reading its closing order at `<account>/orders/<command_id>`; a closing order that ends
-  `refused` exits `6`. A cancel or
-  modify is followed until its command leaves `forwarded`/`received`/`pending`; the final
+  `refused` exits `6`. A `keep` follows its order at the same order path as a close. When the order has `netting`,
+  follow `netting.status` until `filled` (exit `0`), `incomplete` (exit `6`) or `unknown` (exit `5`), including restored
+  records with `netting.plan: null`. A `submit` refused with `invalid_state` while a panic close is active remains a
+  refused order (exit `6`). A cancel or modify is followed until its command leaves `forwarded`/`received`/`pending`; the final
   `{"order":...,"command":...}` is printed. When the submit's order or the modify's command ends converted (the order
   has `converted_to`), the CLI follows the market order instead until it leaves `forwarded`/`received` and prints
   `{"order":<stop order>,"market_order":<market order>}` (plus `"command"` for a modify); the exit code is that of
@@ -612,6 +614,15 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   engine's `conversion` arrive as separate updates, after a `rejected` stop submit, or a `rejected` modify of a
   `stop`/`stop_limit`, resolved `"market"`, the CLI waits up to 1 s for the conversion before printing the refusal
   (exit `6`). A read failure during that wait is exit `5`; a stop that becomes `unknown` ends the wait with exit `5`.
+
+Examples for a hedging simulated account with `position_mode = netting` (use the virtual id returned by `read`):
+
+```sh
+tickbrew read adapter:/sim/TickBrew/sim/SIM-001/positions
+tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"close"}'
+tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"keep","side":"long"}'
+```
+
 - `tickbrew clx [options] <account path>` or `tickbrew clx [options] --all`: cancel every working order,
   then close every position of one account or every account the caller may trade. Exactly one account path or
   `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
