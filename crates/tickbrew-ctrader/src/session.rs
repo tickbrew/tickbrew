@@ -1541,6 +1541,42 @@ impl Session {
             .await
     }
 
+    /// Read-only order history, newest first.
+    pub async fn order_list(
+        &self,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Result<ProtoOaOrderListRes, SessionError> {
+        self.call(
+            P::ProtoOaOrderListReq,
+            &ProtoOaOrderListReq {
+                ctid_trader_account_id: self.account,
+                from_timestamp: Some(from_ms),
+                to_timestamp: Some(to_ms),
+                ..Default::default()
+            },
+            P::ProtoOaOrderListRes,
+        )
+        .await
+    }
+
+    /// Read-only details, including all deals of the order regardless of the history window.
+    pub async fn order_details(
+        &self,
+        order_id: i64,
+    ) -> Result<ProtoOaOrderDetailsRes, SessionError> {
+        self.call(
+            P::ProtoOaOrderDetailsReq,
+            &ProtoOaOrderDetailsReq {
+                ctid_trader_account_id: self.account,
+                order_id,
+                ..Default::default()
+            },
+            P::ProtoOaOrderDetailsRes,
+        )
+        .await
+    }
+
     pub async fn deal_list(
         &self,
         from_ms: i64,
