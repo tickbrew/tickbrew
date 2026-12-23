@@ -423,3 +423,22 @@ account held 0 positions and 0 orders before and after the run; `left_open` was 
   entry, the option the maintainer called the cleanest (phase 2 L1a); a partial `ProtoOAClosePositionReq` reduces it.
 - Every answer is two events: `ORDER_ACCEPTED` reports the position as it was before the execution, and only
   `ORDER_FILLED` reports the result. A close is judged by the last event for its position.
+
+## 16. Average price of a netted position: cTrader's answers (measured, phase 2)
+
+Measured on demo 49906084 (hedging account, BTCUSD) on 2026-12-22 through `tickbrew serve` and the CLI with
+`position_mode = netting`, `netting_entries = add_to_first`, `reversal = on` (`odd/tasks/phase2-clx-netting.md` S9, T7g). The
+account held 0 positions and 0 orders before and after the run; at most 0.03 units were open.
+
+| Step | Result |
+| --- | --- |
+| Buy 0.02 | one real position at 46825.64 |
+| Buy 0.01 at 46824.74 | the same position, 0.03 at 46825.34, the volume-weighted average |
+| Sell 0.01 (partial close) | 0.02 left, average unchanged at 46825.34 |
+| Sell 0.03 with `reversal = on` | two legs: close 0.02 filled, then entry 0.01 short filled |
+| Add and partial close again, then a restarted session that knows no fills | the broker's average for the position is 46841.14, equal to the engine's before the restart |
+
+- cTrader keeps the entry price of a position after a partial close and averages an add by volume, as NautilusTrader
+  computes it from the fills. The two agree to the cent after a reconcile.
+- A local stop closed the position when it triggered, `keep` left the chosen side of a mixed position, and CLX canceled a
+  held limit and closed the position.

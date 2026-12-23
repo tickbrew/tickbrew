@@ -54,7 +54,7 @@ engine,order-emulation,local custody orders from the gateway,verified,odd/tasks/
 engine,order-emulation,order emulator with ctrader adapter,verified,odd/tasks/phase1-emulator.md#S7,docs/client-core-contract.md;crates/tickbrew-engine/src/node.rs;crates/tickbrew-ctrader-adapter/src/execution.rs,
 engine,orders,close a position tickbrew opened,verified,odd/tasks/phase1-emulator.md#S13,crates/tickbrew-engine/src/node.rs;crates/tickbrew-engine/src/server.rs,
 engine,orders,market stop stop-limit and partial fills,verified,odd/tasks/gateway-v1.md#S4,crates/tickbrew-engine/src/node.rs,
-engine,orders,netting orders restored after an engine restart,incomplete,odd/tasks/phase2-clx-netting.md#S9,crates/tickbrew-engine/src/node.rs;crates/tickbrew-engine/src/server.rs,
+engine,orders,netting orders restored after an engine restart,unverified,odd/tasks/phase2-clx-netting.md#S9,crates/tickbrew-engine/src/node.rs;crates/tickbrew-engine/src/server.rs,
 engine,orders,new orders refused while a panic close is active,unverified,odd/tasks/phase2-clx-netting.md#S4,crates/tickbrew-engine/src/node.rs;docs/protocol-v1.md,
 engine,orders,panic close of all positions and orders,verified,odd/tasks/phase2-clx-netting.md#S4,crates/tickbrew-engine/src/node.rs;crates/tickbrew-proto/src/lib.rs;docs/protocol-v1.md,
 engine,orders,pending orders of a netting account held and planned when they trigger,unverified,odd/tasks/phase2-clx-netting.md#S9,crates/tickbrew-engine/src/netting_algorithm.rs;crates/tickbrew-engine/src/node.rs,
