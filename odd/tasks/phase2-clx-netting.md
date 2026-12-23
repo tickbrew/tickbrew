@@ -1036,3 +1036,9 @@ strategy applies when the maintainer asks to publish.
   "Medium por defecto (Recomendado)". Before: `tickbrew-writer` fixed no effort and `tools/agy/write.sh` used Sonnet 5.5 high. Now both
   use medium; `CLAUDE.md` rule 6 says when to use high. A judgment, not a measurement: medium and high were never compared here. T10d1 landed as
   `9fc97a0` (Codex; suite 1045 passed, 0 failed, 7 ignored; 7 of 7 Valkey; clippy and fmt clean); T10c on Codex and Neon's review of T12 and T10d1 running.
+- **L84 (2026-12-23, orchestrator).** Neon on T12 and T10d1 (`review-t12-t10d1.md`): two blockers, two majors, two minors. (1) T10d1 broke the panic close
+  under `own`: after a cancel without an answer the close phase starts with its deadline already spent, sends no close and leaves TickBrew's
+  positions open. Confirmed by reading. The writer's test asserted it, the suite passed, and the orchestrator read that diff and
+  missed it. (2) The T11 addition of L81 was wrong: TickBrew's own orders left working across a restart also arrive as reports and can be skipped; contract and prompts
+  corrected. Batch T10d3 on Codex: (1), both majors, and the order of checks of a reused command id. Left as is: an update sent just before a
+  close may lack the broker's price for an instant (the closed line follows at once).
