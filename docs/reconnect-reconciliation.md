@@ -160,6 +160,9 @@ proves it with a test and turns it off (`0`).
   closes go out with what is known. The total stays within the two phases the Gateway already waits for.
 - A catch-up has ended only when the link is up and the state is not `catching_up`. A link that drops again during the panic close ends nothing: no
   plan runs for it and nothing is sent to it; what was not sent is `not_closed`.
+- While a catch-up runs nothing new is planned, with either authority: its reports arrive one by one, and a position seen halfway may already be closed. What the
+  panic close already knew is still sent. The one plan with what is known is the start of the close phase when the cancel deadline passes first.
+- An order the venue has not acknowledged when the cancel deadline passes during a catch-up waits in the close phase: the catch-up may bring its id, and then it is canceled.
 - An order found when the deadline of the cancel phase passes is not given up: it is canceled in the close phase, within that phase's deadline.
 - If the closes went out on the old picture, the close phase does not end before the catch-up does, within its own deadline. Then
   the account is planned again: every working order without an action is canceled, and every position that is still open gets a close with a new
