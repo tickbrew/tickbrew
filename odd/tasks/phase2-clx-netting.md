@@ -872,3 +872,11 @@ strategy applies when the maintainer asks to publish.
   code follows from it before their approval. Found for T10: ownership of a position rests only on the strategy id in
   the cache (`close_refusal_for`, checked in the source), and the cTrader adapter sends no label, so an engine restart
   without the cache database sees TickBrew's own positions as external.
+- **L62 (2026-12-22, orchestrator).** Engine batch `4ce444d` (Codex `gpt-6.1-sol`, two runs: the first stopped at two
+  constructors of `crates/tickbrew/tests/e2e.rs`, added to its surfaces). RED observed for part of the findings; other tests
+  were written after the code, those of the second run shown failing with their guarded line removed. Double denial was not
+  reproducible as two events (NautilusTrader ignores a denial of a closed order); the wrong leg state and the lost reason
+  were. Diff inside its surfaces and read. The orchestrator committed it before reading the suite, which had one
+  failure: an e2e stub sent a panic close's child event without `closes_position`; fixed in the test (the e2e target now
+  runs as its own group of the suite). Workspace now 957 passed, 0 failed, 1 ignored, clippy and fmt clean. Neon
+  rechecks only the blockers, in two parallel runs; T7e2 launched on Codex.
