@@ -5855,6 +5855,43 @@ fn external_orders_cli_and_gateway_outcomes_and_auth() {
     let (status, orders_body) = server.get(&format!("{http_base}/orders"), Some("dev-alice"));
     assert_eq!((status, orders_body["orders"].clone()), (200, json!([])));
 
+    // Watch authorization through HTTP upgrade before bob has read right: anonymous -> 401, bob -> 403.
+    let ws_upgrade_status = |path: &str, token: Option<&str>| -> u16 {
+        let mut stream = std::net::TcpStream::connect(server.addr).unwrap();
+        let protocols = match token {
+            Some(t) => format!("tickbrew.v1, bearer.{t}"),
+            None => "tickbrew.v1".to_owned(),
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-protocol: {protocols}\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        line.split(' ').nth(1).unwrap().parse().unwrap()
+    };
+    assert_eq!(
+        ws_upgrade_status(&format!("{http_base}/external_orders"), None),
+        401
+    );
+    assert_eq!(
+        ws_upgrade_status(&format!("{http_base}/external_orders/EXT-C"), None),
+        401
+    );
+    assert_eq!(
+        ws_upgrade_status(&format!("{http_base}/external_orders"), Some("dev-bob")),
+        403
+    );
+    assert_eq!(
+        ws_upgrade_status(
+            &format!("{http_base}/external_orders/EXT-C"),
+            Some("dev-bob")
+        ),
+        403
+    );
+
     // Grant bob read-only and verify authorization before dispatch.
     assert_eq!(
         server
@@ -5865,6 +5902,17 @@ fn external_orders_cli_and_gateway_outcomes_and_auth() {
             )
             .0,
         200
+    );
+    assert_eq!(
+        ws_upgrade_status(&format!("{http_base}/external_orders"), Some("dev-bob")),
+        101
+    );
+    assert_eq!(
+        ws_upgrade_status(
+            &format!("{http_base}/external_orders/EXT-C"),
+            Some("dev-bob")
+        ),
+        101
     );
     assert_eq!(
         server.get(&format!("{http_base}/external_orders"), None).0,
@@ -5998,7 +6046,8 @@ fn external_orders_cli_and_gateway_outcomes_and_auth() {
 
     // 5. unknown (3 s Gateway deadline expires with no answer) -> exit 5, nothing resent.
     let child = run_cancel("EXT-U");
-    let _cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cmd_a = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid_a = cmd_a["command_id"].as_str().unwrap().to_owned();
     let out = child.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     let body: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -6008,23 +6057,60 @@ fn external_orders_cli_and_gateway_outcomes_and_auth() {
         "nothing resent after unknown"
     );
 
-    // Manual retry after unknown is allowed and succeeds.
+    // Manual retry B after unknown A: engine refuses B with invalid_state (first cancel has no answer).
+    // Gateway restores A as unknown with the engine's text, and the CLI that sent B exits 5 (never 6).
     let child = run_cancel("EXT-U");
-    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
-    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    let cmd_b = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid_b = cmd_b["command_id"].as_str().unwrap().to_owned();
+    assert_ne!(cid_b, cid_a);
+    stub.send(&EngineMessage::Error {
+        command_id: Some(cid_b),
+        code: tickbrew_proto::ErrorCode::InvalidState,
+        message: "order EXT-U is closed or a cancel is already in flight".into(),
+    });
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["state"], "unknown");
+    let (status, ext_u) = server.get(
+        &format!("{http_base}/external_orders/EXT-U"),
+        Some("dev-alice"),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(ext_u["external_order"]["cancel"]["command_id"], cid_a);
+    assert_eq!(ext_u["external_order"]["cancel"]["state"], "unknown");
+    assert_eq!(
+        ext_u["external_order"]["cancel"]["reason"],
+        "invalid_state: order EXT-U is closed or a cancel is already in flight"
+    );
+
+    // Venue answers A later -> order ends canceled and leaves the list.
     send_ext(
         &mut stub,
         "EXT-U",
         tickbrew_proto::ExternalOrderState::Canceled,
         550,
         Some(tickbrew_proto::ExternalCancel {
-            command_id: cid,
+            command_id: cid_a,
             state: tickbrew_proto::ExternalCancelState::Pending,
             reason: None,
         }),
     );
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, ext_u) = server.get(
+            &format!("{http_base}/external_orders/EXT-U"),
+            Some("dev-alice"),
+        );
+        if status == 200 && ext_u["external_order"]["state"] == "canceled" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "EXT-U did not become canceled: {status} {ext_u}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     // Ended orders (EXT-C, EXT-F, EXT-U) left the list; only EXT-R and EXT-E remain.
     let (status, list) = server.get(&format!("{http_base}/external_orders"), Some("dev-alice"));

@@ -2901,6 +2901,25 @@ mod netting_tests {
         })
     }
 
+    async fn ws_upgrade_raw(address: std::net::SocketAddr, token: Option<&str>, tail: &str) -> u16 {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let protocols = match token {
+            Some(t) => format!("tickbrew.v1, bearer.{t}"),
+            None => "tickbrew.v1".to_owned(),
+        };
+        let request = format!(
+            "GET /v1/ns/adapter{BASE}/{tail} HTTP/1.1\r\nhost: x\r\n\
+             connection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n\
+             sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-protocol: {protocols}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).await.unwrap();
+        status_line.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
     async fn http_raw(
         address: std::net::SocketAddr,
         token: Option<&str>,
@@ -3175,7 +3194,9 @@ mod netting_tests {
             "unknown"
         );
         f.nothing_sent().await;
-        // Manual retry with a fresh command_id is allowed after unknown.
+        // Manual retry with a fresh command_id is allowed after unknown; engine refuses with
+        // invalid_state because id(3) has no answer yet, so cancel goes back to id(3) (unknown)
+        // with the engine's text until the venue answers id(3).
         let (status, _) = f
             .exec(
                 "external_orders/E1",
@@ -3185,12 +3206,27 @@ mod netting_tests {
             .unwrap();
         assert_eq!(status, 202);
         let _ = f.sent().await;
-        // Order ends canceled; new cancel gets 409, duplicate id(4) gets 200 with final state.
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(4),
+            "code": "invalid_state",
+            "message": "order E1 is closed or a cancel is already in flight"
+        })])
+        .await;
+        let rolled_back = f.read("external_orders/E1").await;
+        assert_eq!(rolled_back["external_order"]["cancel"]["command_id"], id(3));
+        assert_eq!(rolled_back["external_order"]["cancel"]["state"], "unknown");
+        assert_eq!(
+            rolled_back["external_order"]["cancel"]["reason"],
+            "invalid_state: order E1 is closed or a cancel is already in flight"
+        );
+        // Venue answers id(3) later -> order ends canceled; new cancel gets 409, duplicate id(4) gets 200.
         f.engine(&[ext_order(
             "E1",
             "canceled",
             300,
-            json!({"command_id":id(4),"state":"pending","reason":null}),
+            json!({"command_id":id(3),"state":"pending","reason":null}),
         )])
         .await;
         assert_eq!(
@@ -3323,7 +3359,7 @@ mod netting_tests {
         tokio::spawn(crate::serve(listener, router));
 
         let cancel = json!({"op":"cancel","command_id":id(1)}).to_string();
-        // Anonymous: 401 on read and exec.
+        // Anonymous: 401 on read, watch upgrade, and exec.
         assert_eq!(
             http_raw(address, None, "GET", "external_orders", "").await,
             401
@@ -3332,18 +3368,35 @@ mod netting_tests {
             http_raw(address, None, "GET", "external_orders/E1", "").await,
             401
         );
+        assert_eq!(ws_upgrade_raw(address, None, "external_orders").await, 401);
+        assert_eq!(
+            ws_upgrade_raw(address, None, "external_orders/E1").await,
+            401
+        );
         assert_eq!(
             http_raw(address, None, "POST", "external_orders/E1", &cancel).await,
             401
         );
 
-        // No right (dave): 403 on read and exec (even with invalid body).
+        // No right (dave): 403 on read, watch upgrade, and exec (even with invalid body).
         assert_eq!(
             http_raw(address, Some("dave"), "GET", "external_orders", "").await,
             403
         );
         assert_eq!(
             http_raw(address, Some("dave"), "GET", "external_orders/E1", "").await,
+            403
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("dave"), "external_orders").await,
+            403
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("dave"), "external_orders/E1").await,
+            403
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("dave"), "external_orders/NOPE").await,
             403
         );
         assert_eq!(
@@ -3362,7 +3415,7 @@ mod netting_tests {
             403
         );
 
-        // Read-only grantee (carol): 200 on read, 403 on exec.
+        // Read-only grantee (carol): 200 on read, 101 on watch upgrade, 403 on exec.
         assert_eq!(
             http_raw(address, Some("carol"), "GET", "external_orders", "").await,
             200
@@ -3370,6 +3423,14 @@ mod netting_tests {
         assert_eq!(
             http_raw(address, Some("carol"), "GET", "external_orders/E1", "").await,
             200
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("carol"), "external_orders").await,
+            101
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("carol"), "external_orders/E1").await,
+            101
         );
         assert_eq!(
             http_raw(
@@ -3397,7 +3458,15 @@ mod netting_tests {
         // Engine received nothing from any unauthorized attempt.
         f.nothing_sent().await;
 
-        // Owner (alice): 202 on exec and engine receives cancel_external_order.
+        // Owner (alice): 101 on watch upgrade, 202 on exec and engine receives cancel_external_order.
+        assert_eq!(
+            ws_upgrade_raw(address, Some("alice"), "external_orders").await,
+            101
+        );
+        assert_eq!(
+            ws_upgrade_raw(address, Some("alice"), "external_orders/E1").await,
+            101
+        );
         assert_eq!(
             http_raw(
                 address,
@@ -3410,5 +3479,360 @@ mod netting_tests {
             202
         );
         assert_eq!(f.sent().await["type"], "cancel_external_order");
+    }
+
+    #[tokio::test]
+    async fn external_order_retry_after_unknown_invalid_state_and_other_refusal() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 200, Value::Null),
+        ])
+        .await;
+
+        // Cancel A on E1 times out -> unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            110,
+            json!({"command_id":id(1),"state":"pending","reason":null}),
+        )])
+        .await;
+        f.external_orders.deadline_expired(&id(1));
+
+        let mut list_watch = f.watch("external_orders").await;
+        let mut single_watch = f.watch("external_orders/E1").await;
+
+        // Retry B on E1 -> engine refuses with invalid_state -> cancel reverts to A (unknown) with reason.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        let _ = list_watch.rx.try_recv().unwrap();
+        let _ = single_watch.rx.try_recv().unwrap();
+
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(2),
+            "code": "invalid_state",
+            "message": "order E1 is closed or a cancel is already in flight"
+        })])
+        .await;
+        let rec = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(rec["cancel"]["command_id"], id(1));
+        assert_eq!(rec["cancel"]["state"], "unknown");
+        assert_eq!(
+            rec["cancel"]["reason"],
+            "invalid_state: order E1 is closed or a cancel is already in flight"
+        );
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], rec);
+        assert_eq!(single_watch.rx.try_recv().unwrap()["external_order"], rec);
+
+        // Venue answers A later with rejected -> A's answer wins.
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            120,
+            json!({"command_id":id(1),"state":"rejected","reason":"venue rejected A"}),
+        )])
+        .await;
+        let answered = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(answered["cancel"]["command_id"], id(1));
+        assert_eq!(answered["cancel"]["state"], "rejected");
+        assert_eq!(answered["cancel"]["reason"], "venue rejected A");
+        assert_eq!(
+            list_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+        assert_eq!(
+            single_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+
+        // Any other refusal of B (e.g. not_owned) after unknown A stays refused on B.
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(3)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.external_orders.deadline_expired(&id(3));
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(4)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(4),
+            "code": "not_owned",
+            "message": "order E2 is not owned by TickBrew"
+        })])
+        .await;
+        let refused = f.read("external_orders/E2").await["external_order"].clone();
+        assert_eq!(refused["cancel"]["command_id"], id(4));
+        assert_eq!(refused["cancel"]["state"], "refused");
+        assert_eq!(
+            refused["cancel"]["reason"],
+            "not_owned: order E2 is not owned by TickBrew"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_order_canceled_and_expired_accept_late_fills_without_relisting() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 200, Value::Null),
+            ext_order("E3", "working", 300, Value::Null),
+            ext_order("E4", "working", 400, Value::Null),
+            ext_order("E5", "working", 500, Value::Null),
+        ])
+        .await;
+        let mut list_watch = f.watch("external_orders").await;
+        let mut e1_watch = f.watch("external_orders/E1").await;
+        let mut e2_watch = f.watch("external_orders/E2").await;
+        let mut e3_watch = f.watch("external_orders/E3").await;
+        let mut e4_watch = f.watch("external_orders/E4").await;
+        let mut e5_watch = f.watch("external_orders/E5").await;
+
+        let mut e1_canceled = ext_order("E1", "canceled", 110, Value::Null);
+        e1_canceled["filled_qty"] = json!("2");
+        let e2_expired = ext_order("E2", "expired", 210, Value::Null);
+        let mut e3_filled = ext_order("E3", "filled", 310, Value::Null);
+        e3_filled["filled_qty"] = json!("10");
+        let e4_rejected = ext_order("E4", "rejected", 410, Value::Null);
+        let mut e5_canceled = ext_order("E5", "canceled", 510, Value::Null);
+        e5_canceled["filled_qty"] = json!("2");
+        f.engine(&[e1_canceled, e2_expired, e3_filled, e4_rejected, e5_canceled])
+            .await;
+
+        while list_watch.rx.try_recv().is_ok() {}
+        while e1_watch.rx.try_recv().is_ok() {}
+        while e2_watch.rx.try_recv().is_ok() {}
+        while e3_watch.rx.try_recv().is_ok() {}
+        while e4_watch.rx.try_recv().is_ok() {}
+        while e5_watch.rx.try_recv().is_ok() {}
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+
+        // 1. Canceled accepts a later line with larger filled_qty (published on both topics, not relisted).
+        let mut e1_more = ext_order("E1", "canceled", 120, Value::Null);
+        e1_more["filled_qty"] = json!("5");
+        f.engine(&[e1_more]).await;
+        let got = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(got["state"], "canceled");
+        assert_eq!(got["filled_qty"], "5");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(e1_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+
+        // 2. Canceled -> Filled (published on both topics, not relisted).
+        let mut e1_filled = ext_order("E1", "filled", 130, Value::Null);
+        e1_filled["filled_qty"] = json!("10");
+        f.engine(&[e1_filled]).await;
+        let got = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(got["state"], "filled");
+        assert_eq!(got["filled_qty"], "10");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(e1_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+
+        // 3. Expired -> Filled (published on both topics, not relisted).
+        let mut e2_filled = ext_order("E2", "filled", 220, Value::Null);
+        e2_filled["filled_qty"] = json!("10");
+        f.engine(&[e2_filled]).await;
+        let got = f.read("external_orders/E2").await["external_order"].clone();
+        assert_eq!(got["state"], "filled");
+        assert_eq!(got["filled_qty"], "10");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(e2_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+
+        // 4. Numeric comparison: "10" > "2" on E5 (canceled).
+        let mut e5_more = ext_order("E5", "canceled", 520, Value::Null);
+        e5_more["filled_qty"] = json!("10");
+        f.engine(&[e5_more]).await;
+        let got = f.read("external_orders/E5").await["external_order"].clone();
+        assert_eq!(got["state"], "canceled");
+        assert_eq!(got["filled_qty"], "10");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(e5_watch.rx.try_recv().unwrap()["external_order"], got);
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+
+        // 5. Any other later line for an ended order stays ignored:
+        //    - filled order getting working/canceled
+        //    - rejected order getting filled
+        //    - canceled order getting working with same/smaller filled_qty
+        let mut e5_same = ext_order("E5", "working", 530, Value::Null);
+        e5_same["filled_qty"] = json!("10");
+        let mut e4_late_fill = ext_order("E4", "filled", 420, Value::Null);
+        e4_late_fill["filled_qty"] = json!("10");
+        let e3_working = ext_order("E3", "working", 320, Value::Null);
+        f.engine(&[e5_same, e4_late_fill, e3_working]).await;
+
+        assert!(list_watch.rx.try_recv().is_err());
+        assert!(e3_watch.rx.try_recv().is_err());
+        assert!(e4_watch.rx.try_recv().is_err());
+        assert!(e5_watch.rx.try_recv().is_err());
+        assert_eq!(
+            f.read("external_orders/E3").await["external_order"]["state"],
+            "filled"
+        );
+        assert_eq!(
+            f.read("external_orders/E4").await["external_order"]["state"],
+            "rejected"
+        );
+        assert_eq!(
+            f.read("external_orders/E5").await["external_order"]["state"],
+            "canceled"
+        );
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn external_order_first_seen_with_pending_cancel_shows_unknown_at_once() {
+        let mut f = Fixture::new().await;
+        let mut list_watch = f.watch("external_orders").await;
+
+        // First seen after Gateway restart with cancel.state = pending -> immediately unknown.
+        f.engine(&[
+            ext_order(
+                "E1",
+                "working",
+                100,
+                json!({"command_id":id(1),"state":"pending","reason":null}),
+            ),
+            ext_order(
+                "E2",
+                "working",
+                200,
+                json!({"command_id":id(2),"state":"rejected","reason":"venue refused"}),
+            ),
+        ])
+        .await;
+
+        let e1 = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(e1["cancel"]["command_id"], id(1));
+        assert_eq!(e1["cancel"]["state"], "unknown");
+        assert_eq!(e1["cancel"]["reason"], Value::Null);
+
+        let e2 = f.read("external_orders/E2").await["external_order"].clone();
+        assert_eq!(e2["cancel"]["command_id"], id(2));
+        assert_eq!(e2["cancel"]["state"], "rejected");
+        assert_eq!(e2["cancel"]["reason"], "venue refused");
+
+        let ev1 = list_watch.rx.try_recv().unwrap();
+        assert_eq!(ev1["external_order"]["order_id"], "E1");
+        assert_eq!(ev1["external_order"]["cancel"]["state"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn external_orders_replay_drop_emits_last_unknown_to_single_watcher_only() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 200, Value::Null),
+        ])
+        .await;
+        let mut list_watch = f.watch("external_orders").await;
+        let mut e2_watch = f.watch("external_orders/E2").await;
+
+        f.lose_link().await;
+        // Drain link-loss unknown events.
+        while list_watch.rx.try_recv().is_ok() {}
+        let lost_e2 = e2_watch.rx.try_recv().unwrap();
+        assert_eq!(lost_e2["type"], "external_order_update");
+        assert_eq!(lost_e2["external_order"]["state"], "unknown");
+        assert!(e2_watch.rx.try_recv().is_err());
+
+        // Watcher attached while E2 is unknown also gets the drop update.
+        let mut e2_late_watch = f.watch("external_orders/E2").await;
+        assert_eq!(
+            e2_late_watch.initial[0]["external_order"]["state"],
+            "unknown"
+        );
+
+        // Reconnect replays only E1; E2 is dropped.
+        f.reconnect().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+
+        // Single watchers of E2 get one last external_order_update with state: "unknown", then nothing.
+        let drop_msg = e2_watch.rx.try_recv().unwrap();
+        assert_eq!(drop_msg["type"], "external_order_update");
+        assert_eq!(drop_msg["external_order"]["order_id"], "E2");
+        assert_eq!(drop_msg["external_order"]["state"], "unknown");
+        assert!(e2_watch.rx.try_recv().is_err());
+
+        let late_drop_msg = e2_late_watch.rx.try_recv().unwrap();
+        assert_eq!(late_drop_msg["type"], "external_order_update");
+        assert_eq!(late_drop_msg["external_order"]["order_id"], "E2");
+        assert_eq!(late_drop_msg["external_order"]["state"], "unknown");
+        assert!(e2_late_watch.rx.try_recv().is_err());
+
+        // List watchers keep getting their snapshot (no E2 update).
+        let mut list_msgs = Vec::new();
+        while let Ok(msg) = list_watch.rx.try_recv() {
+            list_msgs.push((*msg).clone());
+        }
+        assert!(
+            list_msgs
+                .iter()
+                .all(|m| m["external_order"]["order_id"] != "E2"),
+            "list watchers should get snapshot, not an E2 drop update: {list_msgs:?}"
+        );
+        let last = list_msgs.last().unwrap();
+        assert_eq!(last["type"], "snapshot");
+        assert_eq!(last["external_orders"].as_array().unwrap().len(), 1);
+        assert_eq!(last["external_orders"][0]["order_id"], "E1");
+
+        // Subsequent link loss and replay emit nothing further to E2's watchers.
+        f.lose_link().await;
+        f.reconnect().await;
+        f.engine(&[json!({"v": 1, "type": "pong", "nonce": 1})])
+            .await;
+        assert!(e2_watch.rx.try_recv().is_err());
+        assert!(e2_late_watch.rx.try_recv().is_err());
     }
 }

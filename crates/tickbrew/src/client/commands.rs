@@ -718,6 +718,10 @@ mod tests {
                 json!({"state":"unknown","cancel":{"command_id":id,"state":"unknown","reason":null}}),
                 UNKNOWN,
             ),
+            (
+                json!({"state":"working","cancel":{"command_id":"11111111-1111-4111-8111-111111111111","state":"unknown","reason":"invalid_state: cancel already in flight"}}),
+                UNKNOWN,
+            ),
         ] {
             assert!(!external_cancel_in_flight(&record, id), "{record}");
             assert_eq!(external_cancel_outcome(&record, id), expected, "{record}");
