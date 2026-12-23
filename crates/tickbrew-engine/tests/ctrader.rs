@@ -1388,8 +1388,10 @@ impl Line {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // A zero timeout is an error to set.
             stream
-                .set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
                 .unwrap();
             let mut stream = std::io::BufReader::new(stream);
             let mut first = String::new();
@@ -2138,7 +2140,6 @@ fn lost_link_recovers_changed_closed_and_new_positions_and_an_unknown_submit_onc
         .pop()
         .unwrap();
     assert_eq!(request.position_id, None, "{request:?}");
-    d.venue.server.kick();
     let ts = venue_ms();
     let mut events = vec![
         recovery_fill(801, 701, ProtoOaTradeSide::Sell, 0, Some("tickbrew"), ts),
@@ -2187,9 +2188,31 @@ fn lost_link_recovers_changed_closed_and_new_positions_and_an_unknown_submit_onc
     d.venue
         .server
         .set_replace(recovery_responses(snapshot, &history));
+    d.venue.server.kick();
     wait_recovery_log(&d.engine, "Current", 1);
-    let mut messages =
-        line.read_until(|m| m["type"] == "position_event" && m["position_id"] == "704");
+    // The reports reach the client in no order relative to a ping: wait for each line itself.
+    let external = |id: &'static str| {
+        move |m: &Value| m["type"] == "external_order" && m["venue_order_id"] == id
+    };
+    // The startup already listed 805 and 806: only what they became counts.
+    let recovered: [&dyn Fn(&Value) -> bool; 5] = [
+        &move |m| external("805")(m) && m["price"] == "1.09500",
+        &move |m| external("806")(m) && m["state"] == "canceled",
+        &external("807"),
+        &|m| m["type"] == "virtual_position" && m["quantity"] == "4000",
+        &|m| m["type"] == "position_event" && m["position_id"] == "704",
+    ];
+    let mut messages: Vec<Value> = Vec::new();
+    loop {
+        let missing: Vec<_> = recovered
+            .iter()
+            .filter(|wanted| !messages.iter().any(wanted))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        messages.extend(line.read_until(|m| missing.iter().any(|wanted| wanted(m))));
+    }
     messages.extend(line.settle());
     for (id, event, owner, quantity) in [
         ("701", "closed", "tickbrew", "0"),
@@ -2302,14 +2325,11 @@ fn report_fill_before_startup_opening_is_incomplete_and_later_fill_is_current() 
             order.executed_volume = Some(0);
             order.time_in_force = Some(ProtoOaTimeInForce::GoodTillCancel as i32);
             order.client_order_id = own.then(|| "prior-process".into());
-            let mut d = direct_with_orders(
+            let d = direct_with_orders(
                 ProtoOaAccountType::Hedged,
                 &[(701, label)],
                 vec![order.clone()],
             );
-            if own {
-                restart_direct(&mut d, &[]);
-            }
             let mut line = Line::connect(&d.engine.socket);
             line.settle();
             wait_recovery_log(&d.engine, "Current", 0);
@@ -2355,4 +2375,146 @@ fn report_fill_before_startup_opening_is_incomplete_and_later_fill_is_current() 
             assert_eq!(d.venue.count(P::ProtoOaNewOrderReq), 0);
         }
     }
+}
+
+/// TickBrew's position 701 as a snapshot carries it.
+fn recovery_position(volume: i64) -> ProtoOaPosition {
+    recovery_fill(
+        800,
+        701,
+        ProtoOaTradeSide::Buy,
+        volume,
+        Some("tickbrew"),
+        venue_ms(),
+    )
+    .position
+    .unwrap()
+}
+
+// S13: the empty placeholder of a pending order is no position to compare.
+#[test]
+fn a_pending_order_s_placeholder_leaves_the_recovered_account_current() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Hedged, &[(701, Some("tickbrew"))]);
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    wait_recovery_log(&d.engine, "Current", 0);
+    let mut pending = recovery_working_order(805, 1.09);
+    pending.position_id = Some(709);
+    let mut placeholder = recovery_position(100_000);
+    placeholder.position_id = 709;
+    placeholder.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+    let snapshot = ProtoOaReconcileRes {
+        ctid_trader_account_id: 1,
+        position: vec![recovery_position(100_000), placeholder],
+        order: vec![pending],
+        ..Default::default()
+    };
+    d.venue
+        .server
+        .set_replace(recovery_responses(snapshot, &[]));
+    d.venue.server.kick();
+    wait_recovery_log(&d.engine, "Current", 1);
+}
+
+// S2/S13: an order event without an executed deal changes no position, so it hides no difference.
+#[test]
+fn order_events_during_a_comparison_leave_a_real_difference_incomplete() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for oms in [ProtoOaAccountType::Hedged, ProtoOaAccountType::Netted] {
+        let d = direct(oms, &[(701, Some("tickbrew"))]);
+        let mut line = Line::connect(&d.engine.socket);
+        line.settle();
+        wait_recovery_log(&d.engine, "Current", 0);
+        // The venue holds more than the node and no deal explains it.
+        let snapshot = ProtoOaReconcileRes {
+            ctid_trader_account_id: 1,
+            position: vec![recovery_position(300_000)],
+            ..Default::default()
+        };
+        let reads = d.venue.count(P::ProtoOaReconcileReq);
+        d.venue
+            .server
+            .set_replace(recovery_responses(snapshot, &[]));
+        d.venue.server.kick();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while d.venue.count(P::ProtoOaReconcileReq) == reads {
+            assert!(Instant::now() < deadline, "{oms:?}: no recovery read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for (kind, price) in [
+            (ProtoOaExecutionType::OrderAccepted, 1.09),
+            (ProtoOaExecutionType::OrderReplaced, 1.095),
+            (ProtoOaExecutionType::OrderCancelled, 1.095),
+        ] {
+            let mut order = recovery_working_order(805, price);
+            order.position_id = Some(701);
+            if kind == ProtoOaExecutionType::OrderCancelled {
+                order.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+            }
+            let event = ProtoOaExecutionEvent {
+                ctid_trader_account_id: 1,
+                execution_type: kind as i32,
+                order: Some(order),
+                ..Default::default()
+            };
+            d.venue
+                .server
+                .push(wrap(P::ProtoOaExecutionEvent as u32, &event, None));
+        }
+        wait_recovery_log(&d.engine, "Incomplete", 0);
+        let log = std::fs::read_to_string(&d.engine.log).unwrap();
+        assert_eq!(
+            log.matches("account CT-1 reconciliation Current").count(),
+            1,
+            "{oms:?}: {log}"
+        );
+    }
+}
+
+// S4/S13: an order the node holds as open, which neither list has any more, is asked for by its id.
+#[test]
+fn an_order_in_neither_list_nor_snapshot_is_ended_by_its_details() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct_with_orders(
+        ProtoOaAccountType::Hedged,
+        &[(701, Some("tickbrew"))],
+        vec![recovery_working_order(805, 1.09)],
+    );
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    wait_recovery_log(&d.engine, "Current", 0);
+    let snapshot = ProtoOaReconcileRes {
+        ctid_trader_account_id: 1,
+        position: vec![recovery_position(100_000)],
+        ..Default::default()
+    };
+    let mut ended = recovery_working_order(805, 1.09);
+    ended.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+    let mut responses = recovery_responses(snapshot, &[]);
+    responses.push(reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order: ended,
+            ..Default::default()
+        },
+    ));
+    d.venue.server.set_replace(responses);
+    d.venue.server.kick();
+    wait_recovery_log(&d.engine, "Current", 1);
+    line.read_until(|m| {
+        m["type"] == "external_order" && m["venue_order_id"] == "805" && m["state"] == "canceled"
+    });
+    let asked = d
+        .venue
+        .server
+        .requests::<ProtoOaOrderDetailsReq>(P::ProtoOaOrderDetailsReq);
+    assert_eq!(
+        asked.iter().map(|r| r.order_id).collect::<Vec<_>>(),
+        [805],
+        "{asked:?}"
+    );
+    assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
 }

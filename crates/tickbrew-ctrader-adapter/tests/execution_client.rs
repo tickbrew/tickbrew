@@ -5811,3 +5811,143 @@ async fn correction4_comparison_after_a_fill_never_turns_incomplete_into_current
     assert!(fx.config.catch_up.comparison().is_none());
     fx.client.disconnect().await.unwrap();
 }
+
+/// A fill of TickBrew's own tracked order, dated now, that adds to position 701.
+fn tracked_fill(mut filled: ProtoOaOrder, deal_id: i64) -> ProtoMessage {
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    let mut fill = recent_deal(deal_id, ProtoOaDealStatus::Filled);
+    fill.order_id = filled.order_id;
+    fill.position_id = 701;
+    execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        None,
+        Some(fill),
+    )
+}
+
+/// Sends a market order of TickBrew's and returns the venue's record of it.
+async fn accepted_on_701(fx: &mut Fx) -> ProtoOaOrder {
+    let order = market_order();
+    let mut venue = venue_order(501, order.client_order_id(), ProtoOaOrderType::Market);
+    venue.position_id = Some(701);
+    // Its date moves the point the account is known to be complete at.
+    venue.trade_data.open_timestamp = Some(present_ms());
+    venue.utc_last_update_timestamp = Some(present_ms());
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        venue.clone(),
+    )]);
+    fx.submit(submit_cmd(&order)).unwrap();
+    assert!(matches!(order_event(fx).await, OrderEventAny::Submitted(_)));
+    assert!(matches!(order_event(fx).await, OrderEventAny::Accepted(_)));
+    venue
+}
+
+/// The node left position 701 out of `first`, so it agrees there; the comparison that follows must
+/// see the position again, and finds the difference.
+async fn difference_found_by_the_next_comparison(fx: &Fx, first: u64) {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(first, true),
+        Some(State::Current)
+    );
+    catch_up_wait(|| {
+        fx.config
+            .catch_up
+            .comparison()
+            .is_some_and(|c| c.generation > first)
+    })
+    .await;
+    let next = fx.config.catch_up.comparison().unwrap();
+    assert!(next.touched_positions.is_empty(), "{next:?}");
+    assert!(next.touched_symbols.is_empty(), "{next:?}");
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(next.generation, false),
+        Some(State::Incomplete)
+    );
+    // A verdict already given, or superseded, is no verdict.
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(next.generation, true),
+        None
+    );
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+}
+
+// S13: what a tracked order's fill leaves out of a comparison is compared again.
+#[tokio::test]
+async fn catch_up_tracked_fill_while_a_comparison_is_read_asks_for_another() {
+    let mut fx = connected().await;
+    let venue = accepted_on_701(&mut fx).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(500))];
+    // Another's fill starts a comparison, whose snapshot takes a while.
+    let mut other = recent_order(502, "external");
+    other.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    other.executed_volume = Some(100_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(other),
+        None,
+        Some(opening_of(8_502, 502, 100_000)),
+    ));
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    fx.server.push(tracked_fill(venue, 9001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    difference_found_by_the_next_comparison(&fx, first).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_tracked_fill_on_a_pending_comparison_asks_for_another_once_current() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = connected().await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    let venue = accepted_on_701(&mut fx).await;
+    let reads = fx.server.count(P::ProtoOaReconcileReq as u32);
+    fx.server.push(tracked_fill(venue, 9001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    // Nothing more is read while the account is still catching up.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads);
+    assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+    difference_found_by_the_next_comparison(&fx, first).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads + 1);
+    fx.client.disconnect().await.unwrap();
+}
+
+// S13: a fill held during the catch-up's own reads is left out of its comparison, so another follows.
+#[tokio::test]
+async fn catch_up_tracked_fill_held_during_the_reads_asks_for_another_comparison() {
+    let mut fx = connected().await;
+    let venue = accepted_on_701(&mut fx).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![venue.clone()]).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(500))];
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    fx.server.push(tracked_fill(venue, 9001));
+    // The hand-over's report of the order comes first.
+    while !matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Order(OrderEventAny::Filled(_))
+    ) {}
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap();
+    assert!(first.touched_positions.contains(&701), "{first:?}");
+    difference_found_by_the_next_comparison(&fx, first.generation).await;
+    fx.client.disconnect().await.unwrap();
+}

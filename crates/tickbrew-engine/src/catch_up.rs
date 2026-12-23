@@ -2,11 +2,13 @@
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use tickbrew_ctrader::pb::ProtoOaPositionStatus as Status;
 use tickbrew_ctrader_adapter::CatchUpComparison;
 
 #[derive(Debug, Clone)]
 struct PositionView {
-    id: i64,
+    /// `None` on a natively netted account whose node id is not the venue's number.
+    id: Option<i64>,
     instrument: InstrumentId,
     signed: Decimal,
 }
@@ -34,21 +36,20 @@ fn differences(
         .chain(
             positions
                 .iter()
-                .filter(|p| touched.contains(&p.id))
+                .filter(|p| p.id.is_some_and(|id| touched.contains(&id)))
                 .map(|p| p.instrument),
         )
         .collect();
-    let key = |id: i64, instrument: InstrumentId| {
-        if netted {
-            instrument.to_string()
-        } else {
-            format!("{instrument}/{id}")
-        }
+    let key = |id: Option<i64>, instrument: InstrumentId| match id {
+        Some(id) if !netted => format!("{instrument}/{id}"),
+        _ => instrument.to_string(),
     };
     let mut local = BTreeMap::<String, Decimal>::new();
     let mut venue = BTreeMap::<String, Decimal>::new();
     for p in positions {
-        if touched.contains(&p.id) || (netted && touched_instruments.contains(&p.instrument)) {
+        if p.id.is_some_and(|id| touched.contains(&id))
+            || (netted && touched_instruments.contains(&p.instrument))
+        {
             continue;
         }
         *local.entry(key(p.id, p.instrument)).or_default() += p.signed;
@@ -61,6 +62,17 @@ fn differences(
         {
             continue;
         }
+        // Read by status as the adapter's position reports are.
+        match Status::try_from(p.position_status) {
+            Ok(Status::PositionStatusOpen) if p.trade_data.volume >= 0 => {}
+            Ok(Status::PositionStatusCreated | Status::PositionStatusClosed) => continue,
+            _ => {
+                return vec![format!(
+                    "position {}: status {} with volume {} is not a position",
+                    p.position_id, p.position_status, p.trade_data.volume
+                )];
+            }
+        }
         let sign = match p.trade_data.trade_side {
             1 => Decimal::ONE,
             2 => -Decimal::ONE,
@@ -71,8 +83,9 @@ fn differences(
                 )];
             }
         };
-        *venue.entry(key(p.position_id, instrument)).or_default() +=
-            Decimal::from(p.trade_data.volume) / Decimal::from(100) * sign;
+        *venue
+            .entry(key(Some(p.position_id), instrument))
+            .or_default() += Decimal::from(p.trade_data.volume) / Decimal::from(100) * sign;
     }
     let keys: HashSet<_> = local.keys().chain(venue.keys()).cloned().collect();
     let mut result: Vec<_> = keys
@@ -133,6 +146,24 @@ pub(super) fn open_orders(cache: &Cache, account: &AccountDef) -> Vec<CatchUpOrd
         .collect()
 }
 
+/// Gives the node's verdict and returns the lines to log: none for a comparison superseded meanwhile.
+fn verdict(shared: &SharedCatchUp, account: &str, generation: u64, diff: &[String]) -> Vec<String> {
+    let Some(state) = shared.finish_comparison(generation, diff.is_empty()) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if !diff.is_empty() {
+        lines.push(format!(
+            "tickbrew-engine: account {account} reconciliation incomplete: {}",
+            diff.join("; ")
+        ));
+    }
+    lines.push(format!(
+        "tickbrew-engine: account {account} reconciliation {state:?}"
+    ));
+    lines
+}
+
 #[derive(Default)]
 pub(super) struct Responder {
     pending: Option<(u64, std::time::Instant)>,
@@ -167,16 +198,11 @@ impl Responder {
             .positions_open(None, None, None, Some(&account_id), None)
             .into_iter()
             .filter_map(|p| {
-                let Ok(id) = p.id.as_str().parse().or_else(|e| {
-                    if account.oms == tickbrew_proto::config::Oms::Netting {
-                        Ok(0)
-                    } else {
-                        Err(e)
-                    }
-                }) else {
+                let id = p.id.as_str().parse().ok();
+                if id.is_none() && account.oms != tickbrew_proto::config::Oms::Netting {
                     invalid.push(format!("invalid node position id {}", p.id));
                     return None;
-                };
+                }
                 Some(PositionView {
                     id,
                     instrument: p.instrument_id,
@@ -202,19 +228,9 @@ impl Responder {
                 .pending
                 .is_some_and(|(_, start)| start.elapsed() >= std::time::Duration::from_secs(2))
         {
-            if !agrees {
-                eprintln!(
-                    "tickbrew-engine: account {} reconciliation incomplete: {}",
-                    account.name,
-                    diff.join("; ")
-                );
+            for line in verdict(shared, &account.name, comparison.generation, &diff) {
+                eprintln!("{line}");
             }
-            shared.finish_comparison(comparison.generation, agrees);
-            eprintln!(
-                "tickbrew-engine: account {} reconciliation {:?}",
-                account.name,
-                shared.state()
-            );
             self.pending = None;
         }
     }
@@ -240,6 +256,7 @@ mod tests {
                             trade_side: side,
                             ..Default::default()
                         },
+                        position_status: ProtoOaPositionStatus::PositionStatusOpen as i32,
                         ..Default::default()
                     })
                     .collect(),
@@ -249,7 +266,7 @@ mod tests {
     }
     fn position(id: i64, signed: i64) -> PositionView {
         PositionView {
-            id,
+            id: Some(id),
             instrument: InstrumentId::from("EURUSD.CTRADER"),
             signed: Decimal::from(signed),
         }
@@ -257,6 +274,65 @@ mod tests {
     fn symbols() -> HashMap<i64, InstrumentId> {
         HashMap::from([(1, InstrumentId::from("EURUSD.CTRADER"))])
     }
+    /// A natively netted node position whose id is not a number.
+    fn unnumbered(signed: i64) -> PositionView {
+        PositionView {
+            id: None,
+            ..position(0, signed)
+        }
+    }
+    fn with_status(status: i32, volume: i64) -> CatchUpComparison {
+        let mut c = comparison(&[(701, volume, 1)]);
+        c.snapshot.position[0].position_status = status;
+        c
+    }
+    #[test]
+    fn placeholders_and_closed_positions_are_no_position() {
+        use ProtoOaPositionStatus as Status;
+        for status in [Status::PositionStatusCreated, Status::PositionStatusClosed] {
+            let c = with_status(status as i32, 100_000);
+            for netted in [false, true] {
+                let diff = differences(vec![], &c, &symbols(), netted);
+                assert!(diff.is_empty(), "{status:?}: {diff:?}");
+                assert!(!differences(vec![position(701, 1000)], &c, &symbols(), netted).is_empty());
+            }
+        }
+    }
+    #[test]
+    fn a_position_in_error_unknown_or_negative_is_a_difference() {
+        use ProtoOaPositionStatus as Status;
+        // In each case the node holds what the venue's figures alone would add up to.
+        for (status, volume, signed) in [
+            (Status::PositionStatusError as i32, 100_000, 1000),
+            (0, 100_000, 1000),
+            (99, 100_000, 1000),
+            (Status::PositionStatusOpen as i32, -100_000, -1000),
+        ] {
+            for netted in [false, true] {
+                let c = with_status(status, volume);
+                let diff = differences(vec![position(701, signed)], &c, &symbols(), netted);
+                assert!(!diff.is_empty(), "status {status}, volume {volume}");
+            }
+        }
+    }
+    #[test]
+    fn a_position_without_an_id_is_not_the_touched_position_zero() {
+        let mut c = comparison(&[]);
+        c.touched_positions.insert(0);
+        assert!(!differences(vec![unnumbered(1000)], &c, &symbols(), true).is_empty());
+    }
+    #[test]
+    fn a_superseded_verdict_logs_nothing() {
+        let shared = SharedCatchUp::default();
+        for diff in [vec![], vec!["a difference".to_owned()]] {
+            assert_eq!(
+                verdict(&shared, "CT-1", 1, &diff),
+                Vec::<String>::new(),
+                "{diff:?}"
+            );
+        }
+    }
+
     #[test]
     fn hedged_comparison_checks_identity_side_volume_and_absence() {
         let c = comparison(&[(701, 100_000, 1)]);

@@ -81,19 +81,22 @@ impl SharedCatchUp {
     }
     /// Stale verdicts cannot make a later disconnection current. `agrees = false` is the
     /// node's final verdict after allowing asynchronous reports two seconds to settle.
-    pub fn finish_comparison(&self, generation: u64, agrees: bool) {
+    /// Returns the state the verdict left, `None` when `generation` was no longer the pending one.
+    pub fn finish_comparison(&self, generation: u64, agrees: bool) -> Option<AccountLinkState> {
         let mut s = self.lock();
         if s.comparison
             .as_ref()
-            .is_some_and(|c| c.generation == generation)
+            .is_none_or(|c| c.generation != generation)
         {
-            s.state = if agrees && !s.permanent {
-                AccountLinkState::Current
-            } else {
-                AccountLinkState::Incomplete
-            };
-            s.comparison = None;
+            return None;
         }
+        s.state = if agrees && !s.permanent {
+            AccountLinkState::Current
+        } else {
+            AccountLinkState::Incomplete
+        };
+        s.comparison = None;
+        Some(s.state)
     }
     pub(super) fn start_pump(&self) -> bool {
         let mut s = self.lock();
@@ -166,12 +169,17 @@ impl SharedCatchUp {
         seen.extend(std::mem::take(&mut s.startup_deals));
         s.window_from_ms
     }
-    fn touch(&self, ev: &ProtoOaExecutionEvent) {
+    /// True when a pending comparison now leaves something out, which is then not proven.
+    fn touch(&self, ev: &ProtoOaExecutionEvent) -> bool {
+        let positions = touched(ev);
         let mut s = self.lock();
-        if let Some(c) = &mut s.comparison {
-            c.touched_positions.extend(touched(ev));
-            c.touched_symbols.extend(touched_symbols(ev));
-        }
+        let Some(c) = &mut s.comparison else {
+            return false;
+        };
+        let left_out = !positions.is_empty();
+        c.touched_positions.extend(positions);
+        c.touched_symbols.extend(touched_symbols(ev));
+        left_out
     }
     pub(crate) fn startup_complete(
         &self,
@@ -531,7 +539,15 @@ fn advance(shared: &SharedCatchUp, mapper: &Mapper, ev: &ProtoOaExecutionEvent) 
     }
 }
 
+/// Only an executed deal changes a position: the ids an event carries without one touch nothing.
+fn dealt(ev: &ProtoOaExecutionEvent) -> bool {
+    ev.deal.as_ref().is_some_and(executed)
+}
+
 fn touched_symbols(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
+    if !dealt(ev) {
+        return HashSet::new();
+    }
     ev.position
         .iter()
         .map(|p| p.trade_data.symbol_id)
@@ -546,6 +562,9 @@ fn touched_symbols(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
 }
 
 fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
+    if !dealt(ev) {
+        return HashSet::new();
+    }
     ev.position
         .iter()
         .map(|p| p.position_id)
@@ -954,10 +973,11 @@ pub(super) async fn pump(
                         let mut s = shared.lock();
                         s.complete_ms = Some(s.complete_ms.unwrap_or(ms).max(ms));
                     }
+                    // What a held deal left out is compared again, once the account is current.
+                    compare_live = !later.is_empty();
                     shared.compare(read.snapshot, later, later_symbols, applied.permanent);
                     pending = false;
                     compare_startup = false;
-                    compare_live = false;
                     delay = Duration::from_secs(1);
                 }
                 Err(e) => {
@@ -992,6 +1012,8 @@ pub(super) async fn pump(
                         if sender.is_closed() { log::error!("execution channel closed; stopping cTrader pump"); return; }
                     }
                     result = &mut snapshot => {
+                        // What a deal left out of this comparison is compared again.
+                        again |= !later.is_empty();
                         match result {
                             Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later, later_symbols); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
@@ -1020,7 +1042,8 @@ pub(super) async fn pump(
             _ = tokio::time::sleep_until(retry), if pending && session.state() == ConnState::Connected => {},
             event = events.recv() => match event {
                 Ok(SessionEvent::Execution(ev)) => {
-                    shared.touch(&ev);
+                    // Also a tracked order's fill, which `live` does not count.
+                    compare_live |= shared.touch(&ev);
                     let fill = live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                     if shared.state() == AccountLinkState::Current {
                         advance(&shared, &mapper, &ev);
@@ -1043,6 +1066,43 @@ pub(super) async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_executed_deal_touches_positions_and_symbols() {
+        let data = ProtoOaTradeData {
+            symbol_id: 1,
+            ..Default::default()
+        };
+        let mut ev = ProtoOaExecutionEvent {
+            order: Some(ProtoOaOrder {
+                position_id: Some(701),
+                trade_data: data.clone(),
+                ..Default::default()
+            }),
+            position: Some(ProtoOaPosition {
+                position_id: 701,
+                trade_data: data,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let untouched = |ev: &ProtoOaExecutionEvent| {
+            assert_eq!(touched(ev), HashSet::new(), "{ev:?}");
+            assert_eq!(touched_symbols(ev), HashSet::new(), "{ev:?}");
+        };
+        untouched(&ev);
+        ev.deal = Some(ProtoOaDeal {
+            position_id: 701,
+            symbol_id: 1,
+            filled_volume: 100_000,
+            deal_status: ProtoOaDealStatus::Rejected as i32,
+            ..Default::default()
+        });
+        untouched(&ev);
+        ev.deal.as_mut().unwrap().deal_status = ProtoOaDealStatus::Filled as i32;
+        assert_eq!(touched(&ev), HashSet::from([701]));
+        assert_eq!(touched_symbols(&ev), HashSet::from([1]));
+    }
 
     #[test]
     fn stopped_pump_invalidates_current_state_and_pending_comparison() {
