@@ -729,12 +729,18 @@ mod tests {
     }
 }
 
-/// Unknown takes precedence over a known failure, including a missing final summary.
+/// Unknown takes precedence over a known failure, including a missing final summary or unchecked accounts.
 fn clx_exit_code(reply: &Value) -> i32 {
     let Some(results) = reply["results"].as_array() else {
         return UNKNOWN;
     };
+    let has_incomplete_accounts = match reply.get("incomplete_accounts") {
+        None => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    };
     if reply["complete"] != true
+        || has_incomplete_accounts
         || results.iter().any(|r| {
             !matches!(
                 r["outcome"].as_str(),
@@ -794,7 +800,53 @@ pub async fn clx_confirmation_settings(
     }
 }
 
+fn write_out_line(
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    line: &str,
+) -> Result<(), i32> {
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(OK),
+        Err(e) => {
+            let _ = writeln!(err, "tickbrew: cannot write to stdout: {e}");
+            Err(TRANSPORT)
+        }
+    }
+}
+
+fn write_unknown_line(
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    path: &str,
+    command_id: Option<&str>,
+) -> i32 {
+    let mut line = json!({"state": "unknown", "path": path});
+    if let Some(id) = command_id {
+        line["command_id"] = id.into();
+    }
+    let _ = write_out_line(out, err, &line.to_string());
+    UNKNOWN
+}
+
 pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
+    clx_with_io(
+        config,
+        path,
+        timeout,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .await
+}
+
+async fn clx_with_io(
+    config: &Config,
+    path: &str,
+    timeout: Duration,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
     let id = uuid::Uuid::new_v4().to_string();
     let connected = Cell::new(false);
     let request_uri = uri(path);
@@ -813,11 +865,14 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
     let reply = match tokio::time::timeout(timeout, request).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(Fault::NotSent(m))) => {
-            eprintln!("tickbrew clx: {m}; nothing was sent");
+            let _ = writeln!(err, "tickbrew clx: {m}; nothing was sent");
             return UNAVAILABLE;
         }
         Err(_) if !connected.get() => {
-            eprintln!("tickbrew clx: deadline expired before connecting; nothing was sent");
+            let _ = writeln!(
+                err,
+                "tickbrew clx: deadline expired before connecting; nothing was sent"
+            );
             return UNAVAILABLE;
         }
         fault => {
@@ -825,8 +880,11 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
                 Ok(Err(Fault::Lost(m))) => m,
                 _ => "client deadline expired".into(),
             };
-            eprintln!("tickbrew clx: {message}; the outcome is unknown and nothing was resent");
-            return unknown_line(path, Some(&id));
+            let _ = writeln!(
+                err,
+                "tickbrew clx: {message}; the outcome is unknown and nothing was resent"
+            );
+            return write_unknown_line(out, err, path, Some(&id));
         }
     };
     if let Some(code) = refusal(reply.status, &reply.body) {
@@ -841,9 +899,19 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
                 .is_some_and(|a| a.iter().all(Value::is_string))
             && v["complete"].is_boolean()
             && v["results"].is_array()
+            && v.get("incomplete_accounts").is_none_or(|a| {
+                a.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|item| item["account"].is_string() && item["reason"].is_string())
+                })
+            })
     }) else {
-        eprintln!("tickbrew clx: unexpected reply; the outcome is unknown and nothing was resent");
-        return unknown_line(path, Some(&id));
+        let _ = writeln!(
+            err,
+            "tickbrew clx: unexpected reply; the outcome is unknown and nothing was resent"
+        );
+        return write_unknown_line(out, err, path, Some(&id));
     };
     let code = clx_exit_code(&reply);
     for outcome in ["left_unknown_owner", "left_external"] {
@@ -857,15 +925,33 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
         let positions = count("position");
         let orders = count("order");
         if positions + orders > 0 {
-            eprintln!(
+            let _ = writeln!(
+                err,
                 "tickbrew clx: {outcome}: {positions} positions and {orders} orders stay open"
             );
         }
     }
+    let incomplete_accounts = reply
+        .get("incomplete_accounts")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    if let Some(incomplete) = incomplete_accounts {
+        for entry in incomplete {
+            let account = entry["account"].as_str().unwrap_or_default();
+            let reason = entry["reason"].as_str().unwrap_or_default();
+            let _ = writeln!(
+                err,
+                "tickbrew clx: account could not be checked: {account} ({reason})"
+            );
+        }
+    }
     if code == UNKNOWN {
-        eprintln!("tickbrew clx: the outcome is unknown; nothing was resent");
+        let _ = writeln!(
+            err,
+            "tickbrew clx: the outcome is unknown; nothing was resent"
+        );
         // Keep clx_done as the final line when a Gateway summary is available.
-        let _ = unknown_line(path, Some(&id));
+        let _ = write_unknown_line(out, err, path, Some(&id));
     }
     let mut counts = serde_json::Map::new();
     for result in reply["results"].as_array().unwrap() {
@@ -873,7 +959,7 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
             let count = counts.entry(outcome).or_insert(json!(0));
             *count = json!(count.as_u64().unwrap() + 1);
         }
-        if let Err(write_code) = out_line(&result.to_string()) {
+        if let Err(write_code) = write_out_line(out, err, &result.to_string()) {
             return if code == OK { write_code } else { code };
         }
     }
@@ -882,7 +968,10 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
     if let Some(reason) = reply.get("reason") {
         done["reason"] = reason.clone();
     }
-    if let Err(write_code) = out_line(&done.to_string()) {
+    if let Some(incomplete) = incomplete_accounts {
+        done["incomplete_accounts"] = Value::Array(incomplete.clone());
+    }
+    if let Err(write_code) = write_out_line(out, err, &done.to_string()) {
         return if code == OK { write_code } else { code };
     }
     code
@@ -891,6 +980,61 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
 #[cfg(test)]
 mod clx_tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn run_clx_against_reply(mut body_template: Value) -> (i32, Vec<Value>, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut req_body = vec![0u8; length];
+            reader.read_exact(&mut req_body).await.unwrap();
+            let req: Value = serde_json::from_slice(&req_body).unwrap();
+            body_template["command_id"] = req["command_id"].clone();
+            let resp = body_template.to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            );
+            stream.write_all(http_resp.as_bytes()).await.unwrap();
+        });
+        let config = Config {
+            server: addr.to_string(),
+            token: Some("test".into()),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = clx_with_io(
+            &config,
+            "adapter",
+            Duration::from_secs(5),
+            &mut out,
+            &mut err,
+        )
+        .await;
+        server.await.unwrap();
+        let lines = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        (code, lines, String::from_utf8(err).unwrap())
+    }
 
     #[test]
     fn clx_exit_mapping_unknown_wins_over_rejection() {
@@ -913,5 +1057,73 @@ mod clx_tests {
                 expected
             );
         }
+        // Any non-empty incomplete_accounts exits 5 even if complete were true.
+        assert_eq!(
+            clx_exit_code(&json!({
+                "complete": true,
+                "results": [{"outcome": "closed"}],
+                "incomplete_accounts": [{"account": "adapter:/cTrader/Fusion%20Markets/demo/10161651", "reason": "catching up after a lost link"}]
+            })),
+            UNKNOWN
+        );
+    }
+
+    #[tokio::test]
+    async fn clx_copies_incomplete_accounts_to_clx_done_warns_on_stderr_and_exits_5() {
+        let acc1 = "adapter:/cTrader/Fusion%20Markets/demo/10161651";
+        let acc2 = "adapter:/cTrader/Demo/demo/20202020";
+        let incomplete = json!([
+            {"account": acc1, "reason": "catching up after a lost link"},
+            {"account": acc2, "reason": "reconciliation incomplete"}
+        ]);
+        let reply = json!({
+            "command_id": "",
+            "accounts": [acc1, acc2],
+            "complete": false,
+            "reason": format!("accounts could not be checked: {acc1} (catching up after a lost link), {acc2} (reconciliation incomplete)"),
+            "incomplete_accounts": incomplete,
+            "results": [
+                {"account": acc1, "target": "position", "target_id": "P-1", "symbol": "EURUSD", "child_command_id": "c.1", "outcome": "closed"}
+            ]
+        });
+        let (code, lines, stderr) = run_clx_against_reply(reply).await;
+        assert_eq!(code, UNKNOWN);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["state"], "unknown");
+        assert_eq!(lines[1]["outcome"], "closed");
+        assert_eq!(lines[2]["type"], "clx_done");
+        assert_eq!(lines[2]["complete"], false);
+        assert_eq!(lines[2]["incomplete_accounts"], incomplete);
+        assert!(stderr.contains(acc1), "stderr must name {acc1}: {stderr}");
+        assert!(
+            stderr.contains("catching up after a lost link"),
+            "stderr must include reason: {stderr}"
+        );
+        assert!(stderr.contains(acc2), "stderr must name {acc2}: {stderr}");
+        assert!(
+            stderr.contains("reconciliation incomplete"),
+            "stderr must include reason: {stderr}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clx_without_incomplete_accounts_behaves_as_today() {
+        let acc = "adapter:/sim/TickBrew/sim/SIM-001";
+        let reply = json!({
+            "command_id": "",
+            "accounts": [acc],
+            "complete": true,
+            "results": [
+                {"account": acc, "target": "position", "target_id": "P-1", "symbol": "SYN", "child_command_id": "c.1", "outcome": "closed"}
+            ]
+        });
+        let (code, lines, stderr) = run_clx_against_reply(reply).await;
+        assert_eq!(code, OK);
+        assert_eq!(stderr, "");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[1]["type"], "clx_done");
+        assert_eq!(lines[1]["complete"], true);
+        assert!(lines[1].get("incomplete_accounts").is_none());
+        assert!(lines[1].get("reason").is_none());
     }
 }

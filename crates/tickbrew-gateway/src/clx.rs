@@ -9,7 +9,8 @@ use std::{
 
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    ClxAction, ClxOutcome, ClxResult, ClxTarget, EngineMessage, GatewayMessage, encode_gateway,
+    ClxAction, ClxOutcome, ClxResult, ClxTarget, EngineMessage, GatewayMessage, IncompleteAccount,
+    encode_gateway,
 };
 use tokio::sync::oneshot;
 
@@ -37,6 +38,7 @@ struct Pending {
     reservation: Arc<Reservation>,
     actions: Vec<ClxAction>,
     results: Vec<ClxResult>,
+    incomplete_accounts: Vec<IncompleteAccount>,
     received: bool,
     generation: u64,
     reply: oneshot::Sender<Value>,
@@ -103,7 +105,38 @@ impl Pending {
                 Some(result)
             })
             .collect();
-        let body = self.reservation.body(results, reason);
+        let incomplete_pairs: Vec<(String, String)> = self
+            .incomplete_accounts
+            .iter()
+            .filter_map(|entry| {
+                let path = self.reservation.scope.path(&entry.account)?;
+                Some((path.to_owned(), entry.reason.clone()))
+            })
+            .collect();
+        let incomplete_accounts: Vec<Value> = incomplete_pairs
+            .iter()
+            .map(|(path, reason)| json!({"account": path, "reason": reason}))
+            .collect();
+        let incomplete_reason = if !incomplete_pairs.is_empty() {
+            let list = incomplete_pairs
+                .iter()
+                .map(|(path, reason)| format!("{path} ({reason})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if incomplete_pairs.len() == 1 {
+                Some(format!("account could not be checked: {list}"))
+            } else {
+                Some(format!("accounts could not be checked: {list}"))
+            }
+        } else if !self.incomplete_accounts.is_empty() {
+            Some("an account could not be checked".to_owned())
+        } else {
+            None
+        };
+        let final_reason = reason.map(str::to_owned).or(incomplete_reason);
+        let body = self
+            .reservation
+            .body(results, incomplete_accounts, final_reason.as_deref());
         let _ = self.reply.send(body.clone());
         Finished {
             id: self.reservation.id.to_ascii_lowercase(),
@@ -118,13 +151,21 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn body(&self, results: Vec<Value>, reason: Option<&str>) -> Value {
+    fn body(
+        &self,
+        results: Vec<Value>,
+        incomplete_accounts: Vec<Value>,
+        reason: Option<&str>,
+    ) -> Value {
         let mut body = json!({
             "command_id": self.id,
             "accounts": self.scope.accounts.iter().map(|(_, path)| path).collect::<Vec<_>>(),
-            "complete": reason.is_none(),
+            "complete": reason.is_none() && incomplete_accounts.is_empty(),
             "results": results,
         });
+        if !incomplete_accounts.is_empty() {
+            body["incomplete_accounts"] = json!(incomplete_accounts);
+        }
         if let Some(reason) = reason {
             body["reason"] = json!(reason);
         }
@@ -241,12 +282,13 @@ impl ClxBook {
                     return Err(conflict());
                 }
                 if reservation.scope.accounts.is_empty() {
-                    return Ok(reservation.body(vec![], None));
+                    return Ok(reservation.body(vec![], vec![], None));
                 }
                 if let Some(finished) = inner.finished.iter().find(|f| f.id == key) {
                     return Ok(finished.body.clone());
                 }
                 return Ok(reservation.body(
+                    vec![],
                     vec![],
                     Some("the reply is no longer kept; nothing was resent"),
                 ));
@@ -279,7 +321,7 @@ impl ClxBook {
             inner.reserved.insert(key.clone(), reservation.clone());
             let Some(line) = line else {
                 // The empty reply can always be reconstructed from the reservation.
-                return Ok(reservation.body(vec![], None));
+                return Ok(reservation.body(vec![], vec![], None));
             };
             let (reply, receiver) = oneshot::channel();
             inner.generation += 1;
@@ -290,6 +332,7 @@ impl ClxBook {
                     reservation,
                     actions: Vec::new(),
                     results: Vec::new(),
+                    incomplete_accounts: Vec::new(),
                     received: false,
                     generation,
                     reply,
@@ -384,8 +427,8 @@ impl ClxBook {
             EngineMessage::ClxSummary {
                 command_id,
                 results,
+                incomplete_accounts,
                 last,
-                ..
             } => {
                 let id = command_id.to_ascii_lowercase();
                 for result in results {
@@ -400,6 +443,7 @@ impl ClxBook {
                 if let Some(pending) = inner.pending.get_mut(&id) {
                     pending.results.extend_from_slice(results);
                     if *last {
+                        pending.incomplete_accounts = incomplete_accounts.clone();
                         inner.finish(&id, None);
                     }
                 }
@@ -1039,5 +1083,160 @@ mod tests {
                 .unwrap(),
             second_reply
         );
+    }
+
+    fn ctrader_account(id: &str, broker: &str, number: &str) -> DirAccount {
+        let encoded_broker = broker.replace(' ', "%20");
+        DirAccount {
+            wire_id: id.into(),
+            adapter: "cTrader".into(),
+            broker: broker.into(),
+            environment: "demo".into(),
+            number: number.into(),
+            oms: "hedging".into(),
+            currency: "USD".into(),
+            owner: "alice".into(),
+            key: format!("adapter:/cTrader/{encoded_broker}/demo/{number}"),
+            access_path: format!("/adapter/cTrader/{encoded_broker}/demo/{number}"),
+            instruments: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_accounts_are_translated_named_in_reason_and_replayed() {
+        let mut fixture = Fixture::new();
+        let ct1 = ctrader_account("CT-1", "Fusion Markets", "10161651");
+        let ct2 = ctrader_account("CT-2", "Demo Broker", "20202020");
+        let accounts = vec![ct1.clone(), ct2.clone()];
+
+        let link = fixture.link.clone();
+        let orders = fixture.orders.clone();
+        let start_accounts = accounts.clone();
+        let request = tokio::spawn(async move {
+            link.clx()
+                .execute(&link, &orders, "alice", "inc-1", start_accounts, WAIT)
+                .await
+        });
+        let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"v":1,"type":"panic_close","command_id":"inc-1","accounts":["CT-1","CT-2"]})
+        );
+
+        let closed = ClxResult {
+            action: ClxAction {
+                account: "CT-1".into(),
+                target: ClxTarget::Position,
+                target_id: "P-1".into(),
+                symbol: "EURUSD".into(),
+                child_command_id: "inc-1.1".into(),
+                order_command_id: None,
+            },
+            outcome: ClxOutcome::Closed,
+            reason: None,
+        };
+        fixture.apply(EngineMessage::ClxSummary {
+            command_id: "inc-1".into(),
+            results: vec![closed],
+            incomplete_accounts: vec![
+                tickbrew_proto::IncompleteAccount {
+                    account: "CT-1".into(),
+                    reason: "catching up after a lost link".into(),
+                },
+                tickbrew_proto::IncompleteAccount {
+                    account: "CT-2".into(),
+                    reason: "reconciliation incomplete".into(),
+                },
+            ],
+            last: true,
+        });
+
+        let body = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(body["complete"], false, "{body}");
+        assert_eq!(
+            body["incomplete_accounts"],
+            json!([
+                {"account": ct1.key, "reason": "catching up after a lost link"},
+                {"account": ct2.key, "reason": "reconciliation incomplete"},
+            ]),
+            "{body}"
+        );
+        let reason = body["reason"].as_str().expect("reason must be present");
+        assert!(reason.contains(&ct1.key), "reason must name ct1: {reason}");
+        assert!(reason.contains(&ct2.key), "reason must name ct2: {reason}");
+        assert!(
+            !reason.contains("CT-1"),
+            "reason must not leak wire id: {reason}"
+        );
+        assert!(
+            !reason.contains("CT-2"),
+            "reason must not leak wire id: {reason}"
+        );
+
+        // Replaying the same command_id and scope keeps incomplete_accounts, complete: false, and reason.
+        let replayed = fixture
+            .without_send("alice", "INC-1", accounts)
+            .await
+            .unwrap();
+        assert_eq!(replayed, body);
+
+        // Single incomplete account with empty results across multi-chunk summary still answers complete: false.
+        let link = fixture.link.clone();
+        let orders = fixture.orders.clone();
+        let single_accounts = vec![ct1.clone()];
+        let request = tokio::spawn(async move {
+            link.clx()
+                .execute(&link, &orders, "alice", "inc-2", single_accounts, WAIT)
+                .await
+        });
+        let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            json!({"v":1,"type":"panic_close","command_id":"inc-2","accounts":["CT-1"]})
+        );
+        fixture.apply(EngineMessage::ClxSummary {
+            command_id: "inc-2".into(),
+            results: vec![],
+            incomplete_accounts: vec![],
+            last: false,
+        });
+        fixture.apply(EngineMessage::ClxSummary {
+            command_id: "inc-2".into(),
+            results: vec![],
+            incomplete_accounts: vec![tickbrew_proto::IncompleteAccount {
+                account: "CT-1".into(),
+                reason: "catching up after a lost link".into(),
+            }],
+            last: true,
+        });
+        let single = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(single["complete"], false, "{single}");
+        assert_eq!(single["results"], json!([]));
+        assert_eq!(
+            single["incomplete_accounts"],
+            json!([{"account": ct1.key, "reason": "catching up after a lost link"}])
+        );
+        assert!(
+            single["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains(&ct1.key) && !r.contains("CT-1")),
+            "{single}"
+        );
+        assert_eq!(
+            fixture
+                .without_send("alice", "inc-2", vec![ct1])
+                .await
+                .unwrap(),
+            single
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_incomplete_accounts_is_omitted_and_reply_stays_complete() {
+        let mut fixture = Fixture::new();
+        let body = fixture.finish_empty("clean-1").await;
+        assert!(body.get("incomplete_accounts").is_none(), "{body}");
+        assert_eq!(body["complete"], true, "{body}");
+        assert!(body.get("reason").is_none(), "{body}");
     }
 }
