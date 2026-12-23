@@ -40,6 +40,8 @@ struct Shared {
     generation: u64,
     permanent: bool,
     complete_ms: Option<i64>,
+    /// Start of the startup's deal window: only the startup decides about deals older than it.
+    window_from_ms: Option<i64>,
     startup: Option<ProtoOaReconcileRes>,
     delivered_deals: HashSet<i64>,
     startup_deals: HashSet<i64>,
@@ -131,14 +133,20 @@ impl SharedCatchUp {
     pub(crate) fn startup_complete(
         &self,
         snapshot: ProtoOaReconcileRes,
+        window_from_ms: i64,
         ms: i64,
         deals: Vec<i64>,
         permanent: bool,
     ) {
         let mut s = self.lock();
+        s.window_from_ms = Some(window_from_ms);
         s.complete_ms = Some(ms);
         s.startup = Some(snapshot);
         s.permanent = permanent;
+        // A lost link stays `catching_up`: that state refuses closes, `incomplete` does not.
+        if permanent && s.state == AccountLinkState::Current {
+            s.state = AccountLinkState::Incomplete;
+        }
         s.delivered_deals.extend(deals.iter().copied());
         s.startup_deals.extend(deals);
         drop(s);
@@ -372,21 +380,25 @@ pub(super) fn executed(d: &ProtoOaDeal) -> bool {
     ) && d.filled_volume > 0
 }
 
-pub(super) fn missing_deals(o: &ProtoOaOrder, deals: &[ProtoOaDeal]) -> bool {
-    let expected = o.executed_volume.unwrap_or(
+/// The volume the venue says an order executed.
+pub(super) fn expected_volume(o: &ProtoOaOrder) -> i64 {
+    o.executed_volume.unwrap_or(
         if o.order_status == ProtoOaOrderStatus::OrderStatusFilled as i32 {
             o.trade_data.volume
         } else {
             0
         },
-    );
+    )
+}
+
+pub(super) fn missing_deals(o: &ProtoOaOrder, deals: &[ProtoOaDeal]) -> bool {
     let mut ids = HashSet::new();
     let actual: i64 = deals
         .iter()
         .filter(|d| d.order_id == o.order_id && executed(d) && ids.insert(d.deal_id))
         .map(|d| d.filled_volume)
         .sum();
-    actual < expected
+    actual < expected_volume(o)
 }
 
 // Reserve stronger identities across the whole batch before allowing position fallbacks.
@@ -493,7 +505,10 @@ fn live(
     counters: &Counters,
     seen: &mut HashSet<i64>,
 ) -> bool {
-    if ev.deal.as_ref().is_some_and(|d| seen.contains(&d.deal_id)) {
+    // The startup can finish, and deliver the deal, while the pump waits.
+    if ev.deal.as_ref().is_some_and(|d| {
+        seen.contains(&d.deal_id) || shared.lock().delivered_deals.contains(&d.deal_id)
+    }) {
         return false;
     }
     mapper.record_owners(&ev.order, &ev.position);
@@ -554,6 +569,7 @@ fn hand_over(
     sender: &EventSender<ExecutionEvent>,
     counters: &Counters,
     seen: &mut HashSet<i64>,
+    window_from_ms: Option<i64>,
 ) -> Applied {
     mapper.record_owners(read.orders.values(), &read.snapshot.position);
     // Oldest opening deal proves the opener; a later add never changes an existing owner.
@@ -602,6 +618,15 @@ fn hand_over(
                 && mapper.symbols.contains_key(&d.symbol_id)
                 && !seen.contains(&d.deal_id)
         }) {
+            // The startup's positions already contain it: handing it over would count it twice.
+            if executed(d) && window_from_ms.is_some_and(|from| d.execution_timestamp < from) {
+                log::warn!(
+                    "catch-up: leaving out deal {} older than the startup's window",
+                    d.deal_id
+                );
+                permanent = true;
+                continue;
+            }
             match mapper.fill_report(d, now()) {
                 Ok(Some(mut f)) => {
                     f.client_order_id = matching;
@@ -794,7 +819,15 @@ pub(super) async fn pump(
                         })
                         .collect();
                     seen.extend(std::mem::take(&mut shared.lock().startup_deals));
-                    let applied = hand_over(&read, &mapper, &sender, &counters, &mut seen);
+                    let window_from_ms = shared.lock().window_from_ms;
+                    let applied = hand_over(
+                        &read,
+                        &mapper,
+                        &sender,
+                        &counters,
+                        &mut seen,
+                        window_from_ms,
+                    );
                     shared.lock().delivered_deals.extend(seen.iter().copied());
                     let mut later = HashSet::new();
                     for (ev, refusal) in held {
@@ -877,7 +910,8 @@ pub(super) async fn pump(
             }
             continue;
         }
-        if compare_live && shared.state() == AccountLinkState::Current {
+        // `incomplete` too: the startup comparison runs also when the startup left a deal out.
+        if compare_live && shared.state() != AccountLinkState::CatchingUp {
             // Keep draining events while reading, and coalesce report fills into this one comparison.
             let snapshot = session.reconcile();
             tokio::pin!(snapshot);
@@ -1013,7 +1047,7 @@ mod tests {
             node_orders: nodes,
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        hand_over(&read, mapper, &tx.into(), &Counters::default(), seen);
+        hand_over(&read, mapper, &tx.into(), &Counters::default(), seen, None);
         let mut result = vec![];
         while let Ok(event) = rx.try_recv() {
             result.push(event);
@@ -1136,7 +1170,14 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut seen = HashSet::from([9001]);
-        let applied = hand_over(&read, &mapper, &tx.into(), &Counters::default(), &mut seen);
+        let applied = hand_over(
+            &read,
+            &mapper,
+            &tx.into(),
+            &Counters::default(),
+            &mut seen,
+            None,
+        );
         assert!(rx.try_recv().is_err());
         assert!(applied.reported.is_empty());
         assert!(!applied.permanent);
@@ -1202,6 +1243,7 @@ mod tests {
             &tx.into(),
             &Counters::default(),
             &mut HashSet::new(),
+            None,
         );
         assert!(matches!(
             rx.try_recv().unwrap(),

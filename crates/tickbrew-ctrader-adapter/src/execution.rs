@@ -2268,28 +2268,27 @@ impl ExecutionClient for CtraderExecutionClient {
                 let mut volume: i64 = 0;
                 deals.retain(|d| d.order_id != o.order_id);
                 for d in candidates {
-                    if !ids.insert(d.deal_id) {
+                    if !catch_up::executed(&d) || !ids.insert(d.deal_id) {
                         continue;
                     }
-                    if catch_up::executed(&d) {
-                        volume = volume.saturating_add(d.filled_volume);
-                        if volume > o.executed_volume.unwrap_or(0) {
-                            continue;
-                        }
-                        if d.execution_timestamp < from
-                            && (!mapper.hedged
-                                || !snapshot
-                                    .position
-                                    .iter()
-                                    .any(|p| p.position_id == d.position_id))
-                        {
-                            permanent = true;
-                            log::warn!(
-                                "startup: leaving out pre-window deal {} whose closing history is unavailable",
-                                d.deal_id
-                            );
-                            continue;
-                        }
+                    volume = volume.saturating_add(d.filled_volume);
+                    if volume > catch_up::expected_volume(o) {
+                        continue;
+                    }
+                    if d.execution_timestamp < from
+                        && (!mapper.hedged
+                            || !snapshot.position.iter().any(|p| {
+                                p.position_id == d.position_id
+                                    && p.position_status
+                                        == ProtoOaPositionStatus::PositionStatusOpen as i32
+                            }))
+                    {
+                        permanent = true;
+                        log::warn!(
+                            "startup: leaving out pre-window deal {} whose closing history is unavailable",
+                            d.deal_id
+                        );
+                        continue;
                     }
                     deals.push(d);
                 }
@@ -2317,7 +2316,7 @@ impl ExecutionClient for CtraderExecutionClient {
         }
         let complete_ms = deals
             .iter()
-            .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
+            .filter(|d| mapper.symbols.contains_key(&d.symbol_id) && catch_up::executed(d))
             .map(|d| d.execution_timestamp)
             .chain(
                 snapshot
@@ -2360,7 +2359,7 @@ impl ExecutionClient for CtraderExecutionClient {
         status.add_position_reports(self.positions_from(&snapshot, ts_init));
         self.config
             .catch_up
-            .startup_complete(snapshot, complete_ms, deal_ids, permanent);
+            .startup_complete(snapshot, from, complete_ms, deal_ids, permanent);
         Ok(Some(status))
     }
 }
