@@ -128,6 +128,10 @@ its wire and API details into `docs/protocol-v1.md` and `docs/gateway-api-v1.md`
   replay order: `account_update`, `account_balance`, `position_event`, `virtual_position`, `account_settings`,
   `order_snapshot`).
 
+Real `position_event` lines carry the optional `venue_avg_px_open` at their last event (omitted when unreported or
+closed); the virtual position and PnL retain NautilusTrader's weighted average even when cTrader's FIFO reductions
+change the venue's price.
+
 ## Intents
 
 An intent is a market `submit_order`, a triggered held order (§ Pending orders), a `close_position` of a virtual

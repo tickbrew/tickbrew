@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use prost::Message;
@@ -1301,6 +1301,8 @@ fn direct_with_orders(
                     let mut p = template.clone();
                     p.position_id = *id;
                     p.trade_data.label = label.map(str::to_owned);
+                    p.trade_data.open_timestamp = Some(1_700_000_000_000);
+                    p.utc_last_update_timestamp = Some(1_700_000_000_000);
                     p
                 })
                 .collect();
@@ -1368,12 +1370,34 @@ impl Line {
 
     fn read_until(&mut self, done: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut messages = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "read_until exceeded 20 s; last 20 messages: {:?}",
+                &messages[messages.len().saturating_sub(20)..]
+            );
+            self.stream
+                .get_mut()
+                .set_read_timeout(Some(remaining))
+                .unwrap();
             let mut line = String::new();
-            assert_ne!(self.stream.read_line(&mut line).unwrap(), 0, "{messages:?}");
+            let read = self.stream.read_line(&mut line).unwrap_or_else(|error| {
+                panic!(
+                    "read_until failed: {error}; last 20 messages: {:?}",
+                    &messages[messages.len().saturating_sub(20)..]
+                )
+            });
+            assert_ne!(read, 0, "{messages:?}");
             let message: Value = serde_json::from_str(&line).unwrap();
             let end = done(&message);
             messages.push(message);
+            assert!(
+                Instant::now() < deadline,
+                "read_until exceeded 20 s; last 20 messages: {:?}",
+                &messages[messages.len().saturating_sub(20)..]
+            );
             if end {
                 return messages;
             }
@@ -1647,4 +1671,167 @@ fn clx_own_never_closes_or_cancels_unlabelled_venue_items() {
     assert!(results.iter().any(|r| r["action"]["target"] == "order"));
     assert_eq!(d.venue.count(P::ProtoOaClosePositionReq), 0);
     assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+}
+
+// S8-S10 (T12): the venue's FIFO price and NautilusTrader's weighted average remain distinct.
+#[test]
+fn venue_entry_price_survives_an_add_a_fifo_reduction_and_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let r = direct(ProtoOaAccountType::Hedged, &[(701, Some("tickbrew"))]);
+    let mut line = Line::connect(&r.engine.socket);
+    let initial = line.settle();
+    let first = initial
+        .iter()
+        .find(|m| m["type"] == "position_event")
+        .unwrap();
+    assert_eq!(first["venue_avg_px_open"], "1.10123");
+    assert_eq!(first["avg_px_open"], "1.10123");
+    assert_eq!(
+        line.set(json!({"position_mode":"netting"})).0["type"],
+        "account_settings"
+    );
+    let mut previous_ts = 0_i64;
+    for (n, side, volume, remaining, fill_price, venue_price, event) in [
+        (
+            1,
+            ProtoOaTradeSide::Buy,
+            100_000,
+            200_000,
+            1.10323,
+            1.10223,
+            "changed",
+        ),
+        (
+            2,
+            ProtoOaTradeSide::Sell,
+            100_000,
+            100_000,
+            1.10423,
+            1.10323,
+            "changed",
+        ),
+        (
+            3,
+            ProtoOaTradeSide::Sell,
+            100_000,
+            0,
+            1.10423,
+            1.10323,
+            "closed",
+        ),
+    ] {
+        // Fills must follow NautilusTrader's synthetic opening, which uses the engine's startup clock.
+        let ts = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+        .max(previous_ts + 1);
+        previous_ts = ts;
+        let data = ProtoOaTradeData {
+            symbol_id: 1,
+            volume,
+            trade_side: side as i32,
+            label: Some("tickbrew".into()),
+            open_timestamp: Some(ts),
+            ..Default::default()
+        };
+        r.venue.server.push(wrap(
+            P::ProtoOaExecutionEvent as u32,
+            &ProtoOaExecutionEvent {
+                ctid_trader_account_id: 1,
+                execution_type: ProtoOaExecutionType::OrderFilled as i32,
+                order: Some(ProtoOaOrder {
+                    order_id: 800 + n,
+                    trade_data: data.clone(),
+                    order_type: ProtoOaOrderType::Market as i32,
+                    order_status: ProtoOaOrderStatus::OrderStatusFilled as i32,
+                    execution_price: Some(fill_price),
+                    executed_volume: Some(volume),
+                    position_id: Some(701),
+                    utc_last_update_timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                position: Some(ProtoOaPosition {
+                    position_id: 701,
+                    trade_data: ProtoOaTradeData {
+                        volume: remaining,
+                        trade_side: ProtoOaTradeSide::Buy as i32,
+                        open_timestamp: Some(1_700_000_000_000),
+                        ..data
+                    },
+                    position_status: if remaining == 0 {
+                        ProtoOaPositionStatus::PositionStatusClosed
+                    } else {
+                        ProtoOaPositionStatus::PositionStatusOpen
+                    } as i32,
+                    price: Some(venue_price),
+                    utc_last_update_timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                deal: Some(ProtoOaDeal {
+                    deal_id: 900 + n,
+                    order_id: 800 + n,
+                    position_id: 701,
+                    symbol_id: 1,
+                    volume,
+                    filled_volume: volume,
+                    trade_side: side as i32,
+                    create_timestamp: ts,
+                    execution_timestamp: ts,
+                    execution_price: Some(fill_price),
+                    deal_status: ProtoOaDealStatus::Filled as i32,
+                    commission: Some(0),
+                    money_digits: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        ));
+        let messages = line.read_until(|m| m["type"] == "position_event" && m["event"] == event);
+        let position = messages.last().unwrap();
+        assert_eq!(position["avg_px_open"], "1.10223", "{messages:?}");
+        if remaining == 0 {
+            assert!(position.get("venue_avg_px_open").is_none(), "{position}");
+        } else {
+            assert_eq!(
+                position["venue_avg_px_open"],
+                venue_price.to_string(),
+                "{position}"
+            );
+        }
+        let projections = line.read_until(|m| {
+            m["type"] == "virtual_position"
+                && m["state"] == if remaining == 0 { "closed" } else { "open" }
+        });
+        let projection = projections.last().unwrap();
+        if remaining != 0 {
+            assert_eq!(projection["avg_px_open"], "1.10223", "{projection}");
+            assert_eq!(projection["quantity"], if n == 1 { "2000" } else { "1000" });
+        }
+        assert!(
+            projection.get("venue_avg_px_open").is_none(),
+            "{projection}"
+        );
+        if n == 2 {
+            line.stream
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut tail = String::new();
+            line.stream.read_to_string(&mut tail).unwrap();
+            drop(line);
+            line = Line::connect(&r.engine.socket);
+            let replay = line.settle();
+            let p = replay
+                .iter()
+                .find(|m| m["type"] == "position_event" && m["position_id"] == "701")
+                .unwrap();
+            assert_eq!(p["avg_px_open"], "1.10223");
+            assert_eq!(p["venue_avg_px_open"], "1.10323");
+        }
+    }
 }

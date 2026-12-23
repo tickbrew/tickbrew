@@ -2591,6 +2591,7 @@ mod replay_tests {
             side,
             quantity: "1000".into(),
             avg_px_open: "1.10123".into(),
+            venue_avg_px_open: None,
             avg_px_close: None,
             realized_pnl: "0.00".into(),
             currency: "USD".into(),

@@ -674,6 +674,7 @@ mod tests {
             side,
             quantity: qty.into(),
             avg_px_open: avg.into(),
+            venue_avg_px_open: None,
             avg_px_close: None,
             realized_pnl: "0".into(),
             currency: "USD".into(),
@@ -1017,6 +1018,30 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(value(&lines[0])["virtual_id"], "virtual-SYN");
         assert_eq!(value(&lines[1])["position_ids"], serde_json::json!(["P"]));
+    }
+
+    #[test]
+    fn authority_replay_preserves_the_venue_price_at_the_last_event() {
+        let mut t = Tracker::default();
+        t.apply("A", settings(false), vec![], 0, &mut no_pnl);
+        let mut event = position("E", PositionSide::Long, "1", "100");
+        if let EngineMessage::PositionEvent {
+            venue_avg_px_open, ..
+        } = &mut event
+        {
+            *venue_avg_px_open = Some("101.123456789".into());
+        }
+        t.position(event.clone(), false, 1, &mut no_pnl);
+        // A later venue-only price update is present in the cache snapshot, but has no position event.
+        if let EngineMessage::PositionEvent {
+            venue_avg_px_open, ..
+        } = &mut event
+        {
+            *venue_avg_px_open = Some("102".into());
+        }
+        let lines = t.apply("A", settings(true), vec![(event, false)], 2, &mut no_pnl);
+        assert_eq!(value(&lines[1])["venue_avg_px_open"], "101.123456789");
+        assert_eq!(value(&lines[1])["avg_px_open"], "100");
     }
 
     #[test]

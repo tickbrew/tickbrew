@@ -1625,6 +1625,7 @@ fn position_message(
         side,
         quantity: quantity.to_string(),
         avg_px_open: average(avg_px_open),
+        venue_avg_px_open: None,
         avg_px_close: avg_px_close.map(average),
         realized_pnl,
         currency: pnl_currency.code.to_string(),
@@ -1697,6 +1698,11 @@ fn virtual_members(
                     },
                     quantity: p.quantity.to_string(),
                     avg_px_open: average(p.avg_px_open),
+                    venue_avg_px_open: registry(commands)
+                        .ownership
+                        .labels
+                        .get(&account.name)
+                        .and_then(|venue| venue.venue_avg_px_open(&p.id)),
                     avg_px_close: p.avg_px_close.map(average),
                     realized_pnl: fixed(
                         p.realized_pnl.map_or(Decimal::ZERO, |m| m.as_decimal()),
@@ -2533,6 +2539,8 @@ async fn run_node(
                             account,
                             position_id,
                             ts_opened,
+                            venue_avg_px_open,
+                            event,
                             ..
                         } = &mut msg
                         {
@@ -2543,6 +2551,16 @@ async fn run_node(
                                 *ts_opened,
                                 strategy_id,
                             );
+                            if *event != PositionEventKind::Closed {
+                                *venue_avg_px_open =
+                                    registry(&commands).ownership.labels.get(account).and_then(
+                                        |venue| {
+                                            venue.venue_avg_px_open(&PositionId::from(
+                                                position_id.as_str(),
+                                            ))
+                                        },
+                                    );
+                            }
                             owned = *owner == Owner::Tickbrew;
                         }
                         let Ok(mut startup) = startup_positions.try_borrow_mut() else {
@@ -14347,6 +14365,7 @@ mod tests {
                 side: WireSide::Flat,
                 quantity: p.quantity.to_string(),
                 avg_px_open: average(p.avg_px_open),
+                venue_avg_px_open: None,
                 avg_px_close: p.avg_px_close.map(average),
                 realized_pnl: "0".into(),
                 currency: "USD".into(),

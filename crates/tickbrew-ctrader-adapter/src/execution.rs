@@ -415,6 +415,14 @@ impl Mapper {
             if let Ok(Some(id)) = self.venue_position_id(p.position_id) {
                 self.owners
                     .record_position(id, p.trade_data.label.as_deref());
+                // Averages need not lie on the instrument's tick grid. Use the wire's nine decimal places.
+                let price = (ProtoOaPositionStatus::try_from(p.position_status)
+                    == Ok(ProtoOaPositionStatus::PositionStatusOpen))
+                .then_some(p.price)
+                .flatten()
+                .and_then(|price| price_from_f64(price, 9))
+                .map(|price| price.normalize().to_string());
+                self.owners.record_venue_price(id, price);
             }
         }
     }

@@ -658,6 +658,9 @@ pub enum EngineMessage {
         side: PositionSide,
         quantity: String,
         avg_px_open: String,
+        /// The venue's own average at the last position event; absent when unreported or closed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        venue_avg_px_open: Option<String>,
         /// `null` until NautilusTrader has one.
         avg_px_close: Option<String>,
         realized_pnl: String,
@@ -1593,6 +1596,7 @@ mod tests {
                 side: PositionSide::Flat,
                 quantity: "0".into(),
                 avg_px_open: "99.75".into(),
+                venue_avg_px_open: None,
                 avg_px_close: Some("100.25".into()),
                 realized_pnl: "2.00".into(),
                 currency: "USD".into(),
@@ -2221,6 +2225,7 @@ mod tests {
                 side: PositionSide::Long,
                 quantity: "4".into(),
                 avg_px_open: "99.75".into(),
+                venue_avg_px_open: None,
                 avg_px_close: None,
                 realized_pnl: "0.00".into(),
                 currency: "USD".into(),
@@ -2232,6 +2237,25 @@ mod tests {
         );
         // The nulls are part of the shape: they are sent, not omitted, and the key order is the contract's.
         assert_eq!(encode_engine(&msg).unwrap(), line);
+    }
+
+    #[test]
+    fn position_event_preserves_optional_venue_average() {
+        let base = serde_json::json!({"v":1,"type":"position_event","event":"changed",
+            "account":"CT-1","symbol":"EURUSD","position_id":"701","owner":"external",
+            "side":"long","quantity":"1000","avg_px_open":"1.101234567",
+            "avg_px_close":null,"realized_pnl":"0","currency":"USD",
+            "ts_opened":1,"ts_closed":null,"ts_event":2,"ts_init":2});
+        for venue in [None, Some("1.102345678")] {
+            let mut value = base.clone();
+            if let Some(price) = venue {
+                value["venue_avg_px_open"] = price.into();
+            }
+            let decoded = decode_engine(&value.to_string()).unwrap();
+            let encoded: serde_json::Value =
+                serde_json::from_str(&encode_engine(&decoded).unwrap()).unwrap();
+            assert_eq!(encoded, value);
+        }
     }
 
     #[test]

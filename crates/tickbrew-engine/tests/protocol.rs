@@ -3420,6 +3420,12 @@ fn a_netting_position_opens_changes_and_closes_with_the_fills_position_id() {
         &mut c,
         &[("buy", "4", 1), ("buy", "2", 1), ("sell", "6", 1)],
     );
+    for message in &msgs {
+        if matches!(message, EngineMessage::PositionEvent { .. }) {
+            let wire = serde_json::to_value(message).unwrap();
+            assert!(wire.get("venue_avg_px_open").is_none(), "{wire}");
+        }
+    }
     let ps = positions(&msgs);
     let ids = fill_position_ids(&msgs);
     assert_eq!(ids.len(), 3, "{msgs:?}");

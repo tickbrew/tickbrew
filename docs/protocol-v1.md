@@ -466,6 +466,11 @@ apply the new membership before the real-position annotations.
   with no `changed` between them. On a `hedging` account every opening fill gets its own `position_id`, and an
   opposite order without a `position_id` opens a new position instead of reducing one. `ts_opened` tells cycles of
   one id apart.
+- `venue_avg_px_open`, when present, is the venue's own average entry price at the last position event,
+  as a decimal string with up to nine fractional digits, without rounding to the tick grid. It is omitted when
+  unreported (including the simulator and natively netted cTrader accounts) and on `closed`. Retained replay
+  preserves it. A venue-only price change emits no extra event. `avg_px_open` remains NautilusTrader's weighted
+  average; virtual averages and PnL calculations keep using NautilusTrader's values.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
 - For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of

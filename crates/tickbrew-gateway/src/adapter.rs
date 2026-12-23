@@ -1115,6 +1115,7 @@ mod tests {
                 },
                 quantity: if closed { "0" } else { "2" }.into(),
                 avg_px_open: "100.25".into(),
+                venue_avg_px_open: None,
                 avg_px_close: closed.then(|| "100.00".into()),
                 realized_pnl: "0.00".into(),
                 currency: "USD".into(),

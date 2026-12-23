@@ -527,6 +527,7 @@ mod tests {
             },
             quantity: quantity.into(),
             avg_px_open: "99.75".into(),
+            venue_avg_px_open: None,
             avg_px_close: closed.then(|| "100.00".to_owned()),
             realized_pnl: "0.00".into(),
             currency: "USD".into(),

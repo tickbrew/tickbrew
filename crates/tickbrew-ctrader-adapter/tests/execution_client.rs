@@ -3433,7 +3433,11 @@ async fn a_reconcile_records_who_opened_each_position_and_order() {
             labelled_order(504, Some("TickBrew")),
         ],
         positions: vec![
-            labelled_position(701, Some("tickbrew")),
+            {
+                let mut p = labelled_position(701, Some("tickbrew"));
+                p.price = Some(1.101234567);
+                p
+            },
             labelled_position(702, Some("other")),
             labelled_position(703, None),
             labelled_position(704, Some("tickbrew ")),
@@ -3463,6 +3467,13 @@ async fn a_reconcile_records_who_opened_each_position_and_order() {
     ] {
         assert_eq!(order_owner(&fx, id), Some(owner), "order {id}");
     }
+    assert_eq!(
+        fx.config
+            .owners
+            .venue_avg_px_open(&PositionId::from("701"))
+            .as_deref(),
+        Some("1.101234567")
+    );
     assert_eq!(position_owner(&fx, "999"), None);
     assert_eq!(order_owner(&fx, "999"), None);
 }
@@ -3527,13 +3538,24 @@ async fn an_execution_event_records_the_owners_before_it_reaches_the_receiver() 
     fx.server.push(execution_event(
         ProtoOaExecutionType::OrderFilled,
         Some(filled),
-        Some(labelled_position(701, None)),
+        Some({
+            let mut p = labelled_position(701, None);
+            p.price = Some(1.101234567);
+            p
+        }),
         Some(deal(8001, ProtoOaDealStatus::Filled)),
     ));
     assert!(matches!(
         order_event(&mut fx).await,
         OrderEventAny::Filled(_)
     ));
+    assert_eq!(
+        fx.config
+            .owners
+            .venue_avg_px_open(&PositionId::from("701"))
+            .as_deref(),
+        Some("1.101234567")
+    );
     assert_eq!(position_owner(&fx, "701"), Some(false));
     assert_eq!(order_owner(&fx, "501"), Some(true));
 
@@ -3570,6 +3592,17 @@ async fn an_execution_event_records_the_owners_before_it_reaches_the_receiver() 
             None,
         ));
         assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
+        assert_eq!(
+            fx.config
+                .owners
+                .venue_avg_px_open(&PositionId::from("703"))
+                .as_deref(),
+            if status == ProtoOaPositionStatus::PositionStatusOpen {
+                Some("1.10123")
+            } else {
+                None
+            }
+        );
         assert_eq!(position_owner(&fx, "703"), Some(true));
         assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
     }
