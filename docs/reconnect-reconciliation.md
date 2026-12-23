@@ -164,6 +164,8 @@ proves it with a test and turns it off (`0`).
 ## Limits
 
 - Simulated accounts have no link and are always `current`.
+- On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
+  live and opens the opposite side. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
 - History older than the window is not searched: a position it would explain ends as `incomplete`, which is what it is.
 
 ## Units
