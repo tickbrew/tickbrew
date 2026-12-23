@@ -37,7 +37,10 @@ that agrees.
 
 From the last venue time the client is known to be complete at, minus 60 s, to the local time plus 60 s (the local clock may be
 behind the venue's). Complete at: the startup reconciliation; then, while `current`, each execution processed; then the end of
-each finished catch-up. It never moves during a catch-up. What a read can answer:
+each finished catch-up. It never moves during a catch-up. The local clock never sets it: for the startup it is the newest venue
+time among the deals, orders and positions that were read, and at least the start of the startup's own deal window plus 60 s. Starting earlier
+would hand over deals the startup never read, and a close whose opening is missing would open a position that does not exist. Deal and order
+lists are both read in ranges of at most one week. What a read can answer:
 
 - A failed or truncated read (`fills_between` must report a page it cannot continue from, instead of returning what it has) makes
   the attempt fail; it is retried with the session's backoff while the link is up.
@@ -54,9 +57,11 @@ node thread), so steps 3 and 6 use the node thread.
    newest first).
 2. The reconcile snapshot, after them: open orders, open positions, labels and entry prices.
 3. `ProtoOAOrderDetailsReq` for each order still without an answer: the order of a deal that neither the order list nor the snapshot
-   has, and each order that NautilusTrader holds as not ended, at the venue or in flight to it, whoever placed it (the node thread gives
-   the list). An order without a venue id is matched by client order id; a close, also by its position, as the live path
-   does. What the venue does not know keeps its state and is logged.
+   has, each order whose executed volume is larger than that of its deals read so far (an older partial fill, or a fill between two
+   reads; the startup does the same for its open orders), and each order that NautilusTrader holds as not ended, at the venue or in flight to it, whoever placed it (the node thread gives
+   the list, within 2 s, or the attempt fails). Orders are matched by venue id, then by client order id, then a close by its position; each order
+   of the node matches one venue order at most. The position decides only for a close without a venue id and a venue closing order that
+   carries no client order id and has no deal already delivered. What the venue does not know keeps its state and is logged.
 4. Hand over. Position owners come from the snapshot's labels; for a position that is not in it and has no recorded owner, from its
    oldest opening deal (a deal carries its order's label, so a later add proves nothing). Then one report per order, oldest first (deals by time, opening before
    closing, then deal id): `ExecutionReport::OrderWithFills` with the order and its deals, for TickBrew's and external orders alike. A
@@ -67,6 +72,8 @@ node thread), so steps 3 and 6 use the node thread.
      closes the venue generates itself (`STOP_LOSS_TAKE_PROFIT`), as the live path does;
    - `requires_authoritative_fills` must be `true` for this client: otherwise a filled quantity without its deal becomes an
      invented fill.
+   An ended order the node does not know, whose deals were all delivered before, is not reported: without its fills it would stay
+   open for ever.
    The adapter's own tracking follows: cleared for an order that ended, close locks included; bound to the venue id for one still open.
 5. The held events. A fill already delivered is dropped by deal id. An event without a deal is dropped only when step 4 reported the
    order as ended, when it is an `ORDER_ACCEPTED` of an order step 4 reported, or an `ORDER_REPLACED` strictly older than what was
@@ -88,7 +95,8 @@ are order events and are never skipped. A fill report without its order is compa
 hedging account, so the fill of one position can be skipped because of another's opening.
 
 So step 6 also runs, with a fresh snapshot, once after the startup reconciliation and after each fill delivered as a report on an account
-that is `current`, whoever owns it; fills that come together share one comparison. The state stays `current` while it runs and becomes `incomplete` if
+that is `current`, whoever owns it; fills that come together share one comparison, and one that arrives while a snapshot is
+being read asks for another. The state stays `current` while it runs and becomes `incomplete` if
 the difference remains after the 2 s. Nothing is corrected by inventing a fill (rule 1): a restart of the engine takes the venue's picture again.
 
 ## While an account is not `current`

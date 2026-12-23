@@ -1057,3 +1057,8 @@ strategy applies when the maintainer asks to publish.
   Sonnet recheck (74 s, 104 k tokens): five of five FIXED, no blockers, one new minor (three cancels in a row with a stalled engine restore the wrong one;
   goes into T11c). One correction batch and no blocker, as L82 asked. Gemini Neon high may take bounded units (Gateway, CLI, docs), reviewed by Sonnet; T11c goes to
   it. T11a2 and T11b stay on Codex. Two units on one crate are a small sample: concurrency, custody and the engine remain untested on Gemini.
+- **L87 (2026-12-23, orchestrator).** Neon on T11a1 (`review-t11a1.md`): six blockers, two majors, three minors, all confirmed by reading: the window's start came from
+  the local clock; a close could be matched to an older or foreign closing order of the position; another order could take a pending close's lock; a fill whose deal was not read left its
+  order open for ever; a report fill during a comparison was not compared; a silent node thread held the events without limit. The contract said "last venue time"
+  but not what to do for the startup nor for missing deals: made precise. Neon's fix for the first (venue times only) was changed: the window may not start before the startup's own reads, or an old close without its opening
+  would open a position. One batch on Codex (`t11a1-fix2-prompt.md`), then a recheck of these findings.
