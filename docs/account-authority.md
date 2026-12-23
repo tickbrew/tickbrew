@@ -51,7 +51,9 @@ the result of the CLX is not a success. With `full` ownership changes nothing.
 ## Accounts that net natively
 
 There the venue keeps one position per instrument, and orders from inside and outside TickBrew merge in it, so "only
-what TickBrew opened" does not exist. `own` is refused with `unsupported_setting` and that reason. `full` applies.
+what TickBrew opened" does not exist. `own` is refused with `unsupported_setting` and that reason. `full` applies. Positions found at
+startup on such an account have the owner `unknown`: the reports carry no venue position id to match a label. It changes
+nothing, because `full` reaches every position.
 
 ## Changing it
 
@@ -65,7 +67,8 @@ what TickBrew opened" does not exist. `own` is refused with `unsupported_setting
 No existing account changes silently. When the engine reads a settings file without `authority`:
 
 - `raw` accounts, and `netting` accounts with `external_positions = join`: `full`. CLX is the same as today; the only
-  difference is that closing an external position by hand stops being refused. The engine logs one line per account.
+  difference is that closing an external position by hand stops being refused. The engine logs one line per
+  account whose file names `netting` or the old key; a `raw` account on defaults has neither, so nothing is logged.
 - `netting` accounts with `external_positions = apart` (also when it was only the default): neither value keeps today's
   behavior (positions apart, CLX over everything). The engine stops with exit status 2 and names the account and the
   line to write. The owner chooses.
