@@ -2024,11 +2024,54 @@ impl std::fmt::Debug for StartupQuotes {
     }
 }
 struct StartupDataClient {
+    client_id: ClientId,
+    venue: Option<nautilus_model::identifiers::Venue>,
     inner: Option<Box<dyn nautilus_common::clients::DataClient>>,
     pending: Vec<nautilus_common::messages::data::SubscribeQuotes>,
     ready: bool,
 }
 struct StartupClient(Rc<RefCell<StartupDataClient>>);
+/// Own the client across an await and restore it even when the future is cancelled.
+struct StartupInner {
+    state: Rc<RefCell<StartupDataClient>>,
+    inner: Option<Box<dyn nautilus_common::clients::DataClient>>,
+}
+impl StartupInner {
+    fn take(state: &Rc<RefCell<StartupDataClient>>) -> anyhow::Result<Self> {
+        let inner = state
+            .borrow_mut()
+            .inner
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?;
+        Ok(Self {
+            state: Rc::clone(state),
+            inner: Some(inner),
+        })
+    }
+}
+impl Drop for StartupInner {
+    fn drop(&mut self) {
+        // Move the owned value back without requiring a placeholder client.
+        self.state.borrow_mut().inner = self.inner.take();
+    }
+}
+impl StartupClient {
+    fn cleanup(
+        &mut self,
+        operation: &str,
+        call: impl FnOnce(&mut dyn nautilus_common::clients::DataClient) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.0.borrow_mut();
+        state.pending.clear();
+        match state.inner.as_mut() {
+            Some(inner) => call(inner.as_mut()),
+            None => {
+                eprintln!("tickbrew-engine: startup data client missing during {operation}");
+                Ok(())
+            }
+        }
+    }
+}
 impl StartupQuotes {
     fn open(&self) -> anyhow::Result<()> {
         for client in self.0.borrow().iter() {
@@ -2036,11 +2079,16 @@ impl StartupQuotes {
             client.ready = true;
             let pending = std::mem::take(&mut client.pending);
             for command in pending {
-                client
+                let inner = client
                     .inner
                     .as_mut()
-                    .expect("connected data client")
-                    .subscribe_quotes(command)?;
+                    .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?;
+                let instrument_ids = command.instrument_ids.clone();
+                if let Err(error) = inner.subscribe_quotes(command) {
+                    eprintln!(
+                        "tickbrew-engine: restored quote subscription {instrument_ids:?}: {error:#}"
+                    );
+                }
             }
         }
         Ok(())
@@ -2062,6 +2110,8 @@ impl nautilus_common::factories::DataClientFactory for StartupQuotes {
             clock,
         )?;
         let client = Rc::new(RefCell::new(StartupDataClient {
+            client_id: inner.client_id(),
+            venue: inner.venue(),
             inner: Some(inner),
             pending: Vec::new(),
             ready: false,
@@ -2079,47 +2129,27 @@ impl nautilus_common::factories::DataClientFactory for StartupQuotes {
 #[async_trait::async_trait(?Send)]
 impl nautilus_common::clients::DataClient for StartupClient {
     fn client_id(&self) -> ClientId {
-        self.0
-            .borrow()
-            .inner
-            .as_ref()
-            .expect("data client")
-            .client_id()
+        self.0.borrow().client_id
     }
     fn venue(&self) -> Option<nautilus_model::identifiers::Venue> {
-        self.0.borrow().inner.as_ref().expect("data client").venue()
+        self.0.borrow().venue
     }
     fn start(&mut self) -> anyhow::Result<()> {
         self.0
             .borrow_mut()
             .inner
             .as_mut()
-            .expect("data client")
+            .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?
             .start()
     }
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.0
-            .borrow_mut()
-            .inner
-            .as_mut()
-            .expect("data client")
-            .stop()
+        self.cleanup("stop", |inner| inner.stop())
     }
     fn reset(&mut self) -> anyhow::Result<()> {
-        self.0
-            .borrow_mut()
-            .inner
-            .as_mut()
-            .expect("data client")
-            .reset()
+        self.cleanup("reset", |inner| inner.reset())
     }
     fn dispose(&mut self) -> anyhow::Result<()> {
-        self.0
-            .borrow_mut()
-            .inner
-            .as_mut()
-            .expect("data client")
-            .dispose()
+        self.cleanup("dispose", |inner| inner.dispose())
     }
     fn is_connected(&self) -> bool {
         self.0
@@ -2136,27 +2166,35 @@ impl nautilus_common::clients::DataClient for StartupClient {
             .is_none_or(|inner| inner.is_disconnected())
     }
     async fn connect(&mut self) -> anyhow::Result<()> {
-        let mut inner = self.0.borrow_mut().inner.take().expect("data client");
-        let result = inner.connect().await;
-        self.0.borrow_mut().inner = Some(inner);
-        result
+        let mut guard = StartupInner::take(&self.0)?;
+        guard
+            .inner
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?
+            .connect()
+            .await
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
-        let mut inner = self.0.borrow_mut().inner.take().expect("data client");
-        let result = inner.disconnect().await;
-        self.0.borrow_mut().inner = Some(inner);
-        result
+        self.0.borrow_mut().pending.clear();
+        let mut guard = StartupInner::take(&self.0)?;
+        guard
+            .inner
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?
+            .disconnect()
+            .await
     }
     fn subscribe_quotes(
         &mut self,
         command: nautilus_common::messages::data::SubscribeQuotes,
     ) -> anyhow::Result<()> {
         let mut client = self.0.borrow_mut();
+        anyhow::ensure!(client.inner.is_some(), "missing startup data client");
         if client.ready {
             client
                 .inner
                 .as_mut()
-                .expect("data client")
+                .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?
                 .subscribe_quotes(command)
         } else {
             client.pending.push(command);
@@ -2168,11 +2206,12 @@ impl nautilus_common::clients::DataClient for StartupClient {
         command: &nautilus_common::messages::data::UnsubscribeQuotes,
     ) -> anyhow::Result<()> {
         let mut client = self.0.borrow_mut();
+        anyhow::ensure!(client.inner.is_some(), "missing startup data client");
         if client.ready {
             client
                 .inner
                 .as_mut()
-                .expect("data client")
+                .ok_or_else(|| anyhow::anyhow!("missing startup data client"))?
                 .unsubscribe_quotes(command)
         } else {
             client.pending.retain_mut(|pending| {
@@ -2676,7 +2715,15 @@ async fn driver(
     for line in initial_virtuals {
         let _ = out.send(line);
     }
-    let mut intents = restored_intents(&cache.borrow(), &accounts, &commands, &virtuals);
+    let mut intents = restore_startup_intents(
+        &cache.borrow(),
+        &accounts,
+        &commands,
+        &virtuals,
+        &unresolved_intents,
+        &out,
+        clock.borrow().timestamp_ns().as_u64(),
+    );
     deny_restarted_primaries(&cache);
     // The cTrader accounts are announced, and their quotes asked for, before the engine reports ready: the
     // announcement then precedes everything a client can learn from the engine.
@@ -3279,9 +3326,10 @@ fn refresh_intents(
     project_intent_unknowns(intents, virtuals, out, clock());
     intents.retain(|i| {
         i.active()
-            || i.legs
-                .iter()
-                .any(|l| matches!(l.state, IntentLegState::Unknown))
+            || (!i.cycle_closed
+                && i.legs
+                    .iter()
+                    .any(|l| matches!(l.state, IntentLegState::Unknown)))
     });
     let mut r = registry(commands);
     r.active_intents.clear();
@@ -4914,6 +4962,21 @@ fn start_close(
     }
     dispatch_submit_for(&order, trader_id, client_id, Some(position_id));
     Ok(())
+}
+
+fn restore_startup_intents(
+    cache: &nautilus_common::cache::Cache,
+    accounts: &[AccountDef],
+    commands: &Commands,
+    virtuals: &VirtualTracker,
+    unresolved: &Cell<bool>,
+    out: &Output,
+    ts: u64,
+) -> Vec<MarketIntent> {
+    let intents = restored_intents(cache, accounts, commands, virtuals);
+    project_intent_unknowns(&intents, virtuals, out, ts);
+    unresolved.set(!intents.is_empty());
+    intents
 }
 
 /// Recover only the unresolved outcomes; a lost plan is never executed again.
@@ -7088,6 +7151,216 @@ mod tests {
     }
 
     #[test]
+    fn restart_cancelled_client_futures_and_stale_quotes() {
+        use nautilus_common::{
+            clients::DataClient,
+            messages::data::{SubscribeQuotes, UnsubscribeQuotes},
+        };
+        struct Feed(Rc<Cell<usize>>);
+        #[async_trait::async_trait(?Send)]
+        impl DataClient for Feed {
+            fn client_id(&self) -> ClientId {
+                ClientId::new("TEST")
+            }
+            fn venue(&self) -> Option<nautilus_model::identifiers::Venue> {
+                None
+            }
+            fn start(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn reset(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn dispose(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn is_disconnected(&self) -> bool {
+                false
+            }
+            async fn connect(&mut self) -> anyhow::Result<()> {
+                std::future::pending().await
+            }
+            async fn disconnect(&mut self) -> anyhow::Result<()> {
+                std::future::pending().await
+            }
+            fn subscribe_quotes(&mut self, command: SubscribeQuotes) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    !command
+                        .instrument_ids
+                        .iter()
+                        .any(|id| id.symbol.as_str() == "STALE"),
+                    "stale symbol"
+                );
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        for disconnect in [false, true] {
+            let state = Rc::new(RefCell::new(StartupDataClient {
+                client_id: ClientId::new("TEST"),
+                venue: None,
+                inner: Some(Box::new(Feed(Rc::default()))),
+                pending: vec![],
+                ready: false,
+            }));
+            let mut client = StartupClient(Rc::clone(&state));
+            {
+                let mut future = if disconnect {
+                    client.disconnect()
+                } else {
+                    client.connect()
+                };
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(client.client_id(), ClientId::new("TEST"));
+            assert_eq!(client.venue(), None);
+            assert!(client.is_connected());
+            assert!(!client.is_disconnected());
+            client.start().unwrap();
+            client.stop().unwrap();
+            client.reset().unwrap();
+            client.dispose().unwrap();
+            let id = instrument_id("SYN", "SIM1");
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            client
+                .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            assert!(state.borrow().pending.is_empty());
+        }
+        let published = Rc::new(Cell::new(0));
+        let state = Rc::new(RefCell::new(StartupDataClient {
+            client_id: ClientId::new("TEST"),
+            venue: None,
+            inner: Some(Box::new(Feed(Rc::clone(&published)))),
+            pending: vec![],
+            ready: false,
+        }));
+        let gate = StartupQuotes::default();
+        gate.0.borrow_mut().push(Rc::clone(&state));
+        let mut client = StartupClient(state);
+        for symbol in ["STALE", "SYN"] {
+            let id = instrument_id(symbol, "SIM1");
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+        gate.open().unwrap();
+        assert_eq!(
+            published.get(),
+            1,
+            "configured command after stale command still subscribes"
+        );
+        for operation in ["stop", "reset", "disconnect"] {
+            let state = Rc::clone(&client.0);
+            state.borrow_mut().ready = false;
+            let id = instrument_id("SYN", "SIM1");
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            match operation {
+                "stop" => client.stop().unwrap(),
+                "reset" => client.reset().unwrap(),
+                _ => {
+                    let mut future = client.disconnect();
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                }
+            }
+            assert!(
+                state.borrow().pending.is_empty(),
+                "{operation} clears pending quotes"
+            );
+        }
+        client.0.borrow_mut().inner = None;
+        assert_eq!(client.client_id(), ClientId::new("TEST"));
+        assert_eq!(client.venue(), None);
+        assert!(!client.is_connected());
+        assert!(client.is_disconnected());
+        assert!(client.start().is_err());
+        client.stop().unwrap();
+        client.reset().unwrap();
+        client.dispose().unwrap();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            client.connect().as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            client.disconnect().as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(_))
+        ));
+        let id = instrument_id("SYN", "SIM1");
+        assert!(
+            client
+                .subscribe_quotes(SubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None
+                ))
+                .is_err()
+        );
+        assert!(
+            client
+                .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                    id,
+                    None,
+                    Some(id.venue),
+                    UUID4::new(),
+                    1u64.into(),
+                    None,
+                    None
+                ))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn restart_quote_gate_defers_emulator_subscriptions_until_open() {
         use nautilus_common::{
             clients::DataClient,
@@ -7127,6 +7400,8 @@ mod tests {
         }
         let published = Rc::new(Cell::new(0));
         let state = Rc::new(RefCell::new(StartupDataClient {
+            client_id: ClientId::new("TEST"),
+            venue: None,
             inner: Some(Box::new(Feed(Rc::clone(&published)))),
             pending: vec![],
             ready: false,
@@ -7201,7 +7476,12 @@ mod tests {
 
     #[test]
     fn restart_open_close_leg_blocks_entries_until_outcome_and_clx_adopts_it() {
+        let _node_guard = REPORT_NODE.blocking_lock();
         for panic in [false, true] {
+            let node = LiveNode::builder(TraderId::from("TICKBREW-001"), Environment::Sandbox)
+                .unwrap()
+                .build()
+                .unwrap();
             let sent = capture_trading_commands();
             let (cache, target) = cache_with_position(STRATEGY_ID);
             let mut clx = Clx::new(cache);
@@ -7232,12 +7512,40 @@ mod tests {
             )
             .unwrap();
             assert!(snapshots.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot {closes_position:Some(p),..} if p == &target)));
-            let mut intents = restored_intents(
+            while clx.rx.try_recv().is_ok() {}
+            let unresolved = Rc::new(Cell::new(false));
+            let wake = Rc::new(tokio::sync::Notify::new());
+            let fatal = Fatal {
+                message: Rc::default(),
+                handle: node.handle(),
+            };
+            let (jobs, _jobs_rx) = mpsc::unbounded_channel();
+            subscribe_order_reports(
+                Rc::clone(&clx.meta),
+                Rc::clone(&clx.cache),
+                clx.out.clone(),
+                fatal.clone(),
+                Injected::None,
+                jobs,
+                Some((Rc::clone(&unresolved), Rc::clone(&wake))),
+            );
+            let mut intents = restore_startup_intents(
                 &clx.cache.borrow(),
                 &[dev_account()],
                 &clx.commands,
                 &virtuals,
+                &unresolved,
+                &clx.out,
+                11,
             );
+            assert!(
+                unresolved.get(),
+                "an immediate outcome must wake the driver"
+            );
+            assert!(matches!(
+                clx.rx.try_recv().unwrap(),
+                EngineMessage::VirtualPosition { unknown: true, .. }
+            ));
             while clx.rx.try_recv().is_ok() {}
             start_intent(
                 &intent_test_spec(&clx, "blocked"),
@@ -7261,6 +7569,24 @@ mod tests {
                 assert_eq!(sent.borrow().len(), 1, "restored close is adopted");
             }
             fill_intent_test_close(&clx, id, &target);
+            let fill_event = clx
+                .cache
+                .borrow()
+                .order(&id)
+                .unwrap()
+                .events()
+                .last()
+                .unwrap()
+                .to_owned()
+                .clone();
+            msgbus::publish_order_event(format!("events.order.{STRATEGY_ID}").into(), &fill_event);
+            let mut notified = std::pin::pin!(wake.notified());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(
+                std::future::Future::poll(notified.as_mut(), &mut cx).is_ready(),
+                "the first restored outcome wakes the driver immediately"
+            );
+            assert!(!fatal.raised());
             feed_closed_intent_member(&clx, &virtuals);
             step_intent(
                 &mut intents[0],
@@ -7287,6 +7613,93 @@ mod tests {
             );
             assert_eq!(sent.borrow().len(), 2);
         }
+    }
+
+    #[test]
+    fn restart_cycle_closure_resolves_unknown_with_leg_still_open() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut original = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "original"),
+            Default::default(),
+            &mut original,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            &|| 10,
+        );
+        let id = original[0].legs[0].order.client_order_id();
+        submitted(&clx.cache, id.as_str());
+        *registry(&clx.commands) = Registry::default();
+        clx.meta.borrow_mut().clear();
+        rebuild_orders(
+            &clx.cache.borrow(),
+            &[dev_account()],
+            &clx.commands,
+            &clx.meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        let unresolved = Cell::new(false);
+        let mut intents = restore_startup_intents(
+            &clx.cache.borrow(),
+            &[dev_account()],
+            &clx.commands,
+            &virtuals,
+            &unresolved,
+            &clx.out,
+            11,
+        );
+        assert!(unresolved.get());
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+            .remove(0)
+            .0;
+        if let EngineMessage::PositionEvent {
+            side,
+            quantity,
+            ts_closed,
+            ..
+        } = &mut member
+        {
+            *side = WireSide::Flat;
+            *quantity = "0".into();
+            *ts_closed = Some(12);
+        }
+        let closed = virtuals
+            .borrow_mut()
+            .position(member, true, 12, &mut |_, _| None);
+        assert!(closed.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                unknown: false,
+                state: tickbrew_proto::VirtualState::Closed,
+                ..
+            }
+        )));
+        refresh_intents(
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 12,
+            &|| 12,
+            &clx.commands,
+            &unresolved,
+        );
+        assert!(
+            !unresolved.get(),
+            "closing the cycle resolves the unknown while its leg stays open"
+        );
+        assert!(!clx.cache.borrow().order(&id).unwrap().is_closed());
     }
 
     #[test]
@@ -10931,7 +11344,7 @@ mod tests {
                     }
                     let mut params = test_order_params(id.as_str());
                     params.order_type = kind;
-                    params.quantity = Quantity::from(if mode >= 4 { "4" } else { "3" });
+                    params.quantity = Quantity::from(if mode == 21 { "2" } else if mode >= 4 { "4" } else { "3" });
                     if mode >= 4 { params.side = OrderSide::Sell; }
                     params.price = (kind == OrderType::Limit).then(|| Price::from("49.00"));
                     params.trigger_price = (kind == OrderType::Stop).then(|| Price::from(if mode >= 4 { "49.00" } else { "51.00" }));
@@ -11291,6 +11704,54 @@ mod tests {
             FAIL_INTENT_SUBMIT.with(|flag| flag.set(true));
         }
         drive(&mut intents);
+        if mode == 21 {
+            let position = intents[0].legs[0].wire.position_id.clone().unwrap();
+            assert_eq!(
+                cache.borrow().position_id(&id).map(ToString::to_string),
+                Some(position.clone()),
+                "caller persists the closing primary target before submission"
+            );
+            for accepted_state in [false, true] {
+                if accepted_state {
+                    accepted(cache, id.as_str());
+                } else {
+                    submitted(cache, id.as_str());
+                }
+                cache.borrow_mut().build_index();
+                *registry(commands) = Registry::default();
+                meta.borrow_mut().clear();
+                let snapshots = rebuild_orders(
+                    &cache.borrow(),
+                    std::slice::from_ref(account),
+                    commands,
+                    meta,
+                    &Watch::default(),
+                )
+                .unwrap();
+                assert!(snapshots.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot {client_order_id, closes_position:Some(p), ..} if client_order_id == id.as_str() && p == &position)));
+                let restored = restored_intents(
+                    &cache.borrow(),
+                    std::slice::from_ref(account),
+                    commands,
+                    &virtuals,
+                );
+                assert_eq!(
+                    restored[0].legs[0].wire.kind,
+                    tickbrew_proto::NettingLegKind::Close
+                );
+                assert!(close_in_flight(commands, &account.name, &position).is_some());
+                let mut clx = Clx::new(Rc::clone(cache));
+                clx.commands = Arc::clone(commands);
+                let mut run = clx.start("panic-restored-primary", Duration::from_secs(60));
+                assert!(!clx_step(&mut run, &clx.env(Duration::from_secs(60))));
+                assert_eq!(
+                    sent.borrow().len(),
+                    1,
+                    "panic close adopts without cancel or duplicate submit"
+                );
+            }
+            return;
+        }
         if mode == 15 {
             assert_eq!(intents.len(), 1);
             assert_eq!(releases.borrow().len(), 1);
@@ -13611,6 +14072,11 @@ mod tests {
     async fn restart_clx_cancels_restored_held_stop() {
         pending_algorithm_proof(OrderType::Stop, 19).await;
     }
+    #[tokio::test]
+    async fn restart_closing_primary_persists_target_and_is_adopted() {
+        pending_algorithm_proof(OrderType::Stop, 21).await;
+    }
+
     #[tokio::test]
     async fn restart_unknown_leg_denies_a_trigger_without_sending() {
         pending_algorithm_proof(OrderType::Stop, 20).await;

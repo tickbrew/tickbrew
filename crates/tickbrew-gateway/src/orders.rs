@@ -2179,6 +2179,27 @@ mod tests {
     }
 
     #[test]
+    fn restarted_primary_snapshot_then_denial_keeps_restart_reason() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let mut snapshot = serde_json::to_value(restored_snapshot("aa")).unwrap();
+        snapshot["status"] = json!("released");
+        restore(
+            &book,
+            &serde_json::from_value(snapshot).unwrap(),
+            Some("SIM-001"),
+        );
+        let mut denied = event(OrderEventKind::Denied, OrderStatus::Denied, "aa");
+        if let EngineMessage::OrderEvent { reason, .. } = &mut denied {
+            *reason = Some("stopped: restart".into());
+        }
+        book.apply_engine(&denied);
+        let order = book.order_of_account("SIM-001", "aa").unwrap();
+        assert_eq!(order.state, State::Denied);
+        assert_eq!(order.reason.as_deref(), Some("stopped: restart"));
+    }
+
+    #[test]
     fn restored_snapshot_updates_working_order_and_notifies_watchers() {
         let hub = Hub::default();
         let book = OrderBook::new(hub.clone());

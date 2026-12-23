@@ -60,6 +60,7 @@ struct Retained {
     positions: Vec<((String, String, u64), EngineMessage)>,
     virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
+    restart_denials: Vec<[EngineMessage; 2]>,
     settings: Vec<(String, EngineMessage)>,
 }
 
@@ -181,6 +182,7 @@ impl Retained {
             .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
+            .chain(self.restart_denials.iter().flatten())
     }
 }
 
@@ -251,6 +253,20 @@ impl Shared {
         let client = self.client.lock().unwrap();
         {
             let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+            if client.is_none()
+                && let EngineMessage::OrderEvent {
+                    client_order_id,
+                    event: tickbrew_proto::OrderEventKind::Denied,
+                    reason: Some(reason),
+                    ..
+                } = msg
+                && reason == "stopped: restart"
+                && let Some((_, before)) =
+                    retained.orders.iter().find(|(id, _)| id == client_order_id)
+            {
+                let pair = [before.clone(), msg.clone()];
+                retained.restart_denials.push(pair);
+            }
             retained.keep(msg);
             if let Some(snapshot) = snapshot {
                 retained.keep(snapshot);
@@ -2446,6 +2462,56 @@ mod replay_tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn restart_denial_replays_snapshot_then_event_beside_open_sibling() {
+        for sibling in [false, true] {
+            let (node_tx, _) = mpsc::unbounded_channel();
+            let (exit_tx, _) = mpsc::unbounded_channel();
+            let shared = Shared::new(
+                EngineConfig::dev(),
+                node_tx,
+                Commands::default(),
+                None,
+                None,
+                exit_tx,
+            )
+            .unwrap();
+            let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"released","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"ts_event":2,"ts_init":2}"#).unwrap();
+            shared.forward_report(node::NodeReport {
+                message: snapshot.clone(),
+                snapshot: None,
+                acknowledgement: None,
+            });
+            if sibling {
+                let mut value = serde_json::to_value(&snapshot).unwrap();
+                value["client_order_id"] = "close".into();
+                value["status"] = "accepted".into();
+                value["closes_position"] = "P-1".into();
+                shared.forward_report(node::NodeReport {
+                    message: serde_json::from_value(value).unwrap(),
+                    snapshot: None,
+                    acknowledgement: None,
+                });
+            }
+            let event = decode_engine(r#"{"v":1,"type":"order_event","event":"denied","status":"denied","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","reason":"stopped: restart","ts_event":3,"ts_init":3}"#).unwrap();
+            let mut terminal = serde_json::to_value(&snapshot).unwrap();
+            terminal["status"] = "denied".into();
+            shared.forward_report(node::NodeReport {
+                message: event.clone(),
+                snapshot: Some(serde_json::from_value(terminal).unwrap()),
+                acknowledgement: None,
+            });
+            for _ in 0..2 {
+                let lines = first_lines(&shared, 5 + usize::from(sibling)).await;
+                let primary: Vec<_> = lines.iter().filter(|m| matches!(m, EngineMessage::OrderSnapshot {client_order_id,..} | EngineMessage::OrderEvent {client_order_id,..} if client_order_id == "primary")).cloned().collect();
+                assert_eq!(primary, vec![snapshot.clone(), event.clone()]);
+                if sibling {
+                    assert!(lines.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot { client_order_id, .. } if client_order_id == "close")));
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -549,3 +549,138 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
         "{result:?}"
     );
 }
+
+/// A market close fills immediately on the simulator, so persist its unfilled routing index directly.
+/// This exercises the same add_order replacement used by ExecutionAlgorithm::submit_order, and the explicit
+/// add_position_id API, then loads a new cache without any position or fill to reconstruct the link from.
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn unfilled_primary_position_index_survives_database_reload() {
+    use nautilus_common::cache::{Cache, CacheConfig};
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_infrastructure::redis::cache::{
+        RedisCacheConfig, RedisCacheDatabase, RedisCacheDatabaseAdapter,
+    };
+    use nautilus_model::{
+        enums::{OrderSide, OrderStatus, TimeInForce},
+        events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+        identifiers::{
+            AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
+        },
+        orders::{MarketOrder, Order, OrderAny},
+        types::Quantity,
+    };
+    let addr = std::env::var("TICKBREW_TEST_VALKEY").expect("set TICKBREW_TEST_VALKEY=host:port");
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    assert!(resp(&addr, &["KEYS", PATTERN]).is_empty());
+    let _keys = Keys(&addr);
+    let runtime = nautilus_common::live::get_runtime();
+    let database = RedisCacheConfig {
+        host: Some(host.into()),
+        port: Some(port.parse().unwrap()),
+        ..Default::default()
+    };
+    let make_cache = || {
+        let database = database.clone();
+        let db = runtime.block_on(async move {
+            RedisCacheDatabase::new(
+                TraderId::from("TICKBREW-001"),
+                UUID4::new(),
+                CacheConfig::default(),
+                database,
+            )
+            .await
+            .unwrap()
+        });
+        Cache::new(
+            None,
+            Some(Box::new(RedisCacheDatabaseAdapter { database: db })),
+        )
+    };
+    let trader = TraderId::from("TICKBREW-001");
+    let strategy = StrategyId::from("TICKBREW-001");
+    let instrument = InstrumentId::from("SYN.SIM1");
+    let target = PositionId::from("P-unfilled-target");
+    let mut cache = make_cache();
+    for (name, accepted) in [("submitted-primary", false), ("accepted-primary", true)] {
+        let id = ClientOrderId::from(name);
+        let order = OrderAny::Market(MarketOrder::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            OrderSide::Sell,
+            Quantity::from("1"),
+            TimeInForce::Gtc,
+            UUID4::new(),
+            UnixNanos::from(1u64),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some("TICKBREW-NETTING".into()),
+            None,
+            Some(id),
+            None,
+        ));
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        // The algorithm replaces the existing released primary with its position routing before risk dispatch.
+        cache.add_order(order, Some(target), None, true).unwrap();
+        if accepted {
+            cache
+                .add_position_id(&target, &instrument.venue, &id, &strategy)
+                .unwrap();
+        }
+        cache
+            .update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                AccountId::from("SIM1-001"),
+                UUID4::new(),
+                2u64.into(),
+                2u64.into(),
+            )))
+            .unwrap();
+        if accepted {
+            cache
+                .update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+                    trader,
+                    strategy,
+                    instrument,
+                    id,
+                    VenueOrderId::from(name),
+                    AccountId::from("SIM1-001"),
+                    UUID4::new(),
+                    3u64.into(),
+                    3u64.into(),
+                    false,
+                )))
+                .unwrap();
+        }
+        assert!(cache.order(&id).unwrap().position_id().is_none());
+    }
+    cache.dispose();
+    let mut loaded = make_cache();
+    // Load methods block for the Redis reader internally; run outside the runtime driving its tasks.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(loaded.cache_orders())
+        .unwrap();
+    loaded.build_index();
+    for (name, status) in [
+        ("submitted-primary", OrderStatus::Submitted),
+        ("accepted-primary", OrderStatus::Accepted),
+    ] {
+        let id = ClientOrderId::from(name);
+        assert_eq!(loaded.order(&id).unwrap().status(), status);
+        assert!(loaded.order(&id).unwrap().position_id().is_none());
+        assert_eq!(loaded.position_id(&id), Some(&target));
+    }
+    loaded.dispose();
+}

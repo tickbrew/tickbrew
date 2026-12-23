@@ -362,6 +362,11 @@ connection, one `order_snapshot` per order the engine reports that is not closed
 (not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
 the wire; none is lost or sent twice between them. An engine with no such order sends none.
 
+Orders denied during engine startup with reason `stopped: restart` are an exception:
+the engine retains their snapshot from before the denial and the subsequent `denied` event. Every connection
+receives both, in that order, in this `order_snapshot` portion of the replay. Open sibling legs of the same command
+keep their own snapshots. Other terminal orders and historical events are not retained for replay.
+
 ```json
 {"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
  "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1","side":"buy","order_type":"stop",
