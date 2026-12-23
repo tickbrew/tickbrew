@@ -183,6 +183,8 @@ proves it with a test and turns it off (`0`).
 - An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
   pause. During a catch-up the account says `catching_up` until then; in the comparison without a lost link it keeps saying `current`, so a difference
   shows only after the pause.
+- The broker's entry price shown on a position can go back to an older value when a deal arrives while the startup, or a targeted report, reads its snapshot. The
+  next event or snapshot corrects it. It is display only: volumes, orders and closes never use it.
 - History older than the window is not searched: a position it would explain ends as `incomplete`, which is what it is.
 
 ## Units
