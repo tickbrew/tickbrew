@@ -172,6 +172,9 @@ proves it with a test and turns it off (`0`).
 - Simulated accounts have no link and are always `current`.
 - On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
   live and opens the opposite side. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
+- An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
+  pause. During a catch-up the account says `catching_up` until then; in the comparison without a lost link it keeps saying `current`, so a difference
+  shows only after the pause.
 - History older than the window is not searched: a position it would explain ends as `incomplete`, which is what it is.
 
 ## Units
