@@ -22,6 +22,8 @@ pub(crate) struct Flow {
     event: &'static str,
     /// Also record each execution's deal and position (`--hedging-volume`).
     pub(crate) detail: bool,
+    /// With `detail`, also record the labels, volumes and prices (`--label-check`).
+    pub(crate) tags: bool,
     /// Orders and positions that could not be confirmed cleaned up.
     pub(crate) left_open: Vec<Value>,
     pub(crate) cases: Vec<Value>,
@@ -92,8 +94,28 @@ pub(crate) fn is_exec(a: &Answers, t: ProtoOaExecutionType) -> bool {
         .any(|g| matches!(g, Got::Exec(e) if e.execution_type == t as i32))
 }
 
+/// Adds the labels, volumes and prices of an execution's order and position.
+fn tag(v: &mut Value, g: &Got, digits: u32) {
+    let Got::Exec(e) = g else { return };
+    let price = |p: Option<f64>| {
+        p.and_then(|p| convert::price_from_f64(p, digits))
+            .map(|p| p.to_string())
+    };
+    if let Some(p) = &e.position {
+        v["positionLabel"] = json!(p.trade_data.label);
+        v["positionVolume"] = p.trade_data.volume.into();
+        v["positionPrice"] = json!(price(p.price));
+    }
+    if let Some(o) = &e.order {
+        v["orderLabel"] = json!(o.trade_data.label);
+        v["orderVolume"] = o.trade_data.volume.into();
+        v["orderLimitPrice"] = json!(price(o.limit_price));
+        v["orderExecutionPrice"] = json!(price(o.execution_price));
+    }
+}
+
 /// The id of an order that was accepted and is still resting after these answers.
-fn resting(a: &Answers) -> Option<i64> {
+pub(crate) fn resting(a: &Answers) -> Option<i64> {
     let v = a.as_ref()?;
     let ended = v.iter().any(|g| match g {
         Got::Err(_) => true,
@@ -150,6 +172,7 @@ impl Flow {
             d,
             event,
             detail: false,
+            tags: false,
             left_open: vec![],
             cases: vec![],
             open: vec![],
@@ -177,9 +200,17 @@ impl Flow {
         request["name"] = name.into();
         let answer = match &a {
             None => json!("unknown"),
-            Some(v) if self.detail => {
-                Value::Array(v.iter().map(|g| detailed_json(g, self.d)).collect())
-            }
+            Some(v) if self.detail => Value::Array(
+                v.iter()
+                    .map(|g| {
+                        let mut x = detailed_json(g, self.d);
+                        if self.tags {
+                            tag(&mut x, g, self.d);
+                        }
+                        x
+                    })
+                    .collect(),
+            ),
             Some(v) => Value::Array(v.iter().map(answer_json).collect()),
         };
         c.emit(json!({"event":self.event,"case":case,"request":request,"answer":answer}))?;
@@ -256,7 +287,7 @@ impl Flow {
         }
     }
 
-    async fn cancel(
+    pub(crate) async fn cancel(
         &mut self,
         c: &mut Conn<'_>,
         case: &str,

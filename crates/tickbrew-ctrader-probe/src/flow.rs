@@ -26,6 +26,8 @@ pub struct Options {
     pub stops_beyond_market: bool,
     /// Demo only: measure adding to a hedged position and a partial close.
     pub hedging_volume: bool,
+    /// Demo only: measure what cTrader does with the order label.
+    pub label_check: bool,
     /// Per-request timeout before an outcome is reported as unknown.
     pub timeout: Duration,
     pub heartbeat: Duration,
@@ -41,6 +43,7 @@ impl Default for Options {
             trade: false,
             stops_beyond_market: false,
             hedging_volume: false,
+            label_check: false,
             timeout: Duration::from_secs(10),
             heartbeat: Duration::from_secs(10),
         }
@@ -153,11 +156,11 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
             "account {id} is live or not in the token's account list"
         )));
     };
-    if (opts.trade || opts.stops_beyond_market || opts.hedging_volume)
+    if (opts.trade || opts.stops_beyond_market || opts.hedging_volume || opts.label_check)
         && acct.is_live != Some(false)
     {
         return Err(ProbeError::Refused(
-            "--trade, --stops-beyond-market and --hedging-volume need an account the server reports as demo (isLive = false)"
+            "--trade, --stops-beyond-market, --hedging-volume and --label-check need an account the server reports as demo (isLive = false)"
                 .into(),
         ));
     }
@@ -245,6 +248,9 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     }
     if opts.hedging_volume {
         crate::hedging::run(c, id, &sym).await?;
+    }
+    if opts.label_check {
+        crate::label::run(c, id, &sym).await?;
     }
     Ok(())
 }

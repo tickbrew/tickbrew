@@ -12,7 +12,9 @@ use crate::flow::{now_ms, reconcile_state, valid_digits};
 use crate::stops::{Answers, Flow, is_exec, labels, positions};
 use crate::{ProbeError, ProbeError::Refused};
 
-type State = Option<(Vec<Value>, Vec<Value>)>;
+const SUMMARY: &str = "hedging_summary";
+
+pub(crate) type State = Option<(Vec<Value>, Vec<Value>)>;
 
 /// An answer that ends the request: a fill, a rejection, a cancel, an expiry or an error.
 fn terminal(a: &Answers) -> bool {
@@ -40,14 +42,16 @@ fn filled_positions(a: &Answers) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Sends one BUY market order (optionally carrying `position_id`) and tracks its positions. An
+/// Sends one BUY market order (optionally carrying `position_id` and `label`) and tracks its
+/// positions. An
 /// answer without a terminal event is an unknown outcome and is recorded as left open.
-async fn market_buy(
+pub(crate) async fn market_buy(
     fl: &mut Flow,
     c: &mut Conn<'_>,
     case: &str,
     volume: i64,
     position_id: Option<i64>,
+    label: Option<&str>,
 ) -> Result<Answers, ProbeError> {
     let cid = format!(
         "tbhedge-{}-{}",
@@ -62,9 +66,13 @@ async fn market_buy(
         volume,
         position_id,
         client_order_id: Some(cid.clone()),
+        label: label.map(Into::into),
         ..Default::default()
     };
-    let desc = json!({"type":"MARKET","side":"BUY","volume":volume,"positionId":position_id});
+    let mut desc = json!({"type":"MARKET","side":"BUY","volume":volume,"positionId":position_id});
+    if let Some(l) = label {
+        desc["label"] = l.into();
+    }
     let ids = Ids {
         client_order_id: Some(&cid),
         ..Default::default()
@@ -128,9 +136,9 @@ fn classify_add(a: &Answers, p1: i64, v: i64) -> &'static str {
     }
 }
 
-fn skip_summary(c: &mut Conn<'_>, reason: &str) -> Result<(), ProbeError> {
+pub(crate) fn skip_summary(c: &mut Conn<'_>, event: &str, reason: &str) -> Result<(), ProbeError> {
     c.emit(
-        json!({"event":"hedging_summary","cases":[{"case":"all","skipped":reason}],
+        json!({"event":event,"cases":[{"case":"all","skipped":reason}],
         "positions_before":null,"orders_before":null,"positions_after":null,"orders_after":null,
         "left_open":[]}),
     )
@@ -150,10 +158,10 @@ pub(crate) async fn run(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Resul
 
     // Nothing is opened on top of an earlier unknown outcome or an unknown starting state.
     if c.unknown > 0 {
-        return skip_summary(c, "an earlier outcome is unknown");
+        return skip_summary(c, SUMMARY, "an earlier outcome is unknown");
     }
     let Some(before) = reconcile_state(c, id).await? else {
-        return skip_summary(c, "the initial reconcile has no answer");
+        return skip_summary(c, SUMMARY, "the initial reconcile has no answer");
     };
     let before = Some(before);
 
@@ -170,24 +178,24 @@ pub(crate) async fn run(c: &mut Conn<'_>, id: i64, sym: &ProtoOaSymbol) -> Resul
             fl.left_open
                 .push(json!({"positionId":p,"volume":vol,"state":"unknown"}));
         }
-        summary(c, fl, before, None)?;
+        summary(c, SUMMARY, fl, before, None)?;
         return result;
     }
     let after = match reconcile_state(c, id).await {
         Ok(a) => a,
         Err(e) => {
-            summary(c, fl, before, None)?;
+            summary(c, SUMMARY, fl, before, None)?;
             return Err(e);
         }
     };
-    summary(c, fl, before, after)?;
+    summary(c, SUMMARY, fl, before, after)?;
     result
 }
 
 /// Cases 1 to 3. Returns early without opening anything new when an outcome is unknown.
 async fn body(fl: &mut Flow, c: &mut Conn<'_>, v: i64, double_v: i64) -> Result<(), ProbeError> {
     // Case 1: open one minimum-volume position; P1 only from a confirmed fill.
-    let a = market_buy(fl, c, "open", v, None).await?;
+    let a = market_buy(fl, c, "open", v, None, None).await?;
     fl.case("open", &[("NewOrder", labels(&a))]);
     let p1 = if is_exec(&a, ProtoOaExecutionType::OrderFilled) {
         filled_positions(&a)
@@ -202,7 +210,7 @@ async fn body(fl: &mut Flow, c: &mut Conn<'_>, v: i64, double_v: i64) -> Result<
     };
 
     // Case 2: add to it with a same-side market order carrying its position id.
-    let a = market_buy(fl, c, "add_same_side", v, Some(p1)).await?;
+    let a = market_buy(fl, c, "add_same_side", v, Some(p1), None).await?;
     let class = classify_add(&a, p1, v);
     fl.case("add_same_side", &[("NewOrder", labels(&a))]);
     if let Some(last) = fl.cases.last_mut() {
@@ -219,7 +227,7 @@ async fn body(fl: &mut Flow, c: &mut Conn<'_>, v: i64, double_v: i64) -> Result<
     let target = if class == "added_to_position" && fl.open.contains(&(p1, double_v)) {
         Some(p1)
     } else {
-        let a = market_buy(fl, c, "open_double", double_v, None).await?;
+        let a = market_buy(fl, c, "open_double", double_v, None, None).await?;
         fl.case("open_double", &[("NewOrder", labels(&a))]);
         if is_exec(&a, ProtoOaExecutionType::OrderFilled) {
             filled_positions(&a)
@@ -231,7 +239,9 @@ async fn body(fl: &mut Flow, c: &mut Conn<'_>, v: i64, double_v: i64) -> Result<
         }
     };
     match target {
-        Some(pid) => partial_close(fl, c, pid, v).await,
+        Some(pid) => partial_close(fl, c, "partial_close", pid, v)
+            .await
+            .map(drop),
         None => {
             fl.cases.push(
                 json!({"case":"partial_close","skipped":"no confirmed position with double volume"}),
@@ -242,7 +252,13 @@ async fn body(fl: &mut Flow, c: &mut Conn<'_>, v: i64, double_v: i64) -> Result<
 }
 
 /// `left_open` from what appeared during the run, and the summary line.
-fn summary(c: &mut Conn<'_>, mut fl: Flow, before: State, after: State) -> Result<(), ProbeError> {
+pub(crate) fn summary(
+    c: &mut Conn<'_>,
+    event: &str,
+    mut fl: Flow,
+    before: State,
+    after: State,
+) -> Result<(), ProbeError> {
     if let (Some((bp, bo)), Some((ap, ao))) = (&before, &after) {
         let known = |l: &[Value], key: &str, x: &Value| l.iter().any(|y| y[key] == x[key]);
         for p in ap.iter().filter(|p| !known(bp, "positionId", p)) {
@@ -265,7 +281,7 @@ fn summary(c: &mut Conn<'_>, mut fl: Flow, before: State, after: State) -> Resul
     let ((bp, bo), (ap, ao)) = (to_value(before), to_value(after));
     // Anything left open makes the exit nonzero (the count feeds the exit code 4).
     c.unknown = c.unknown.max(fl.left_open.len());
-    c.emit(json!({"event":"hedging_summary","cases":fl.cases,
+    c.emit(json!({"event":event,"cases":fl.cases,
         "positions_before":bp,"orders_before":bo,"positions_after":ap,"orders_after":ao,
         "left_open":fl.left_open}))
 }
@@ -273,12 +289,13 @@ fn summary(c: &mut Conn<'_>, mut fl: Flow, before: State, after: State) -> Resul
 /// Partially closes `pid` by `volume`. The position stays tracked only after a confirmed fill
 /// that reports it (its new volume) or a definitive rejection; any other answer leaves its
 /// volume unknown: it is listed as left open and never closed or resent.
-async fn partial_close(
+pub(crate) async fn partial_close(
     fl: &mut Flow,
     c: &mut Conn<'_>,
+    case: &str,
     pid: i64,
     volume: i64,
-) -> Result<(), ProbeError> {
+) -> Result<Answers, ProbeError> {
     let req = ProtoOaClosePositionReq {
         ctid_trader_account_id: fl.id,
         position_id: pid,
@@ -292,7 +309,7 @@ async fn partial_close(
     let a = fl
         .step(
             c,
-            "partial_close",
+            case,
             "ClosePosition",
             ProtoOaPayloadType::ProtoOaClosePositionReq,
             &req,
@@ -316,6 +333,6 @@ async fn partial_close(
         fl.left_open
             .push(json!({"positionId":pid,"state":"unknown"}));
     }
-    fl.case("partial_close", &[("ClosePosition", labels(&a))]);
-    Ok(())
+    fl.case(case, &[("ClosePosition", labels(&a))]);
+    Ok(a)
 }

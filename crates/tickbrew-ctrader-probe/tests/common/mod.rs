@@ -61,6 +61,16 @@ pub struct Hedge {
     pub close_reports_open: bool,
     /// Reconcile requests with this 0-based index or later are never answered.
     pub silent_reconcile_from: Option<u32>,
+    /// The account already holds a position (id 5).
+    pub preopened_position: bool,
+    /// The account already holds a pending order (id 6).
+    pub preopened_order: bool,
+    /// A market order carrying a `positionId` is applied but never answered.
+    pub silent_applied_add: bool,
+    /// A LIMIT order rests but is never answered.
+    pub silent_limit: bool,
+    /// A cancel is never answered (the order keeps resting).
+    pub silent_cancel: bool,
 }
 
 #[derive(Clone)]
@@ -95,6 +105,8 @@ pub struct Mock {
     pub bid: u64,
     pub digits: i32,
     pub min_volume: i64,
+    /// No spot is ever sent after the spot subscription.
+    pub no_spots: bool,
 }
 
 impl Default for Mock {
@@ -117,6 +129,7 @@ impl Default for Mock {
             bid: 110_000,
             digits: 5,
             min_volume: 100_000,
+            no_spots: false,
         }
     }
 }
@@ -252,6 +265,45 @@ struct Sim {
     reconciles: u32,
     next: i64,
     positions: Vec<(i64, i64)>,
+    /// Label of each position's first order (the model keeps it).
+    labels: std::collections::HashMap<i64, Option<String>>,
+    /// Resting LIMIT orders.
+    resting: Vec<ProtoOaOrder>,
+    started: bool,
+}
+
+fn labelled(id: i64, volume: i64, closed: bool, sim: &Sim) -> ProtoOaPosition {
+    let mut p = position(id, volume, closed);
+    p.trade_data.label = sim.labels.get(&id).cloned().flatten();
+    p.price = Some(1.1);
+    p
+}
+
+fn new_order(order_id: i64, r: &ProtoOaNewOrderReq) -> ProtoOaOrder {
+    ProtoOaOrder {
+        order_id,
+        order_type: r.order_type,
+        client_order_id: r.client_order_id.clone(),
+        limit_price: r.limit_price,
+        trade_data: ProtoOaTradeData {
+            symbol_id: r.symbol_id,
+            volume: r.volume,
+            trade_side: r.trade_side,
+            label: r.label.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn order_exec(kind: ProtoOaExecutionType, order: ProtoOaOrder) -> ProtoMessage {
+    let e = ProtoOaExecutionEvent {
+        ctid_trader_account_id: 1,
+        execution_type: kind as i32,
+        order: Some(order),
+        ..Default::default()
+    };
+    wrap(P::ProtoOaExecutionEvent as u32, &e, None)
 }
 
 fn open_position(sim: &mut Sim, volume: i64) -> i64 {
@@ -265,6 +317,19 @@ fn open_position(sim: &mut Sim, volume: i64) -> i64 {
 fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<Vec<ProtoMessage>> {
     let id = &m.client_msg_id;
     let t = m.payload_type;
+    if !sim.started {
+        sim.started = true;
+        if h.preopened_position {
+            sim.positions.push((5, 100_000));
+        }
+        if h.preopened_order {
+            sim.resting.push(ProtoOaOrder {
+                order_id: 6,
+                order_type: ProtoOaOrderType::Limit as i32,
+                ..Default::default()
+            });
+        }
+    }
     if t == P::ProtoOaReconcileReq as u32 {
         sim.reconciles += 1;
         if h.silent_reconcile_from.is_some_and(|n| sim.reconciles > n) {
@@ -275,14 +340,23 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<
             position: sim
                 .positions
                 .iter()
-                .map(|&(p, v)| position(p, v, false))
+                .map(|&(p, v)| labelled(p, v, false, sim))
                 .collect(),
+            order: sim.resting.clone(),
             ..Default::default()
         };
         return Some(vec![msg(P::ProtoOaReconcileRes, &r, id)]);
     }
     if t == P::ProtoOaNewOrderReq as u32 {
         let r = ProtoOaNewOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        if r.order_type == ProtoOaOrderType::Limit as i32 {
+            let o = new_order(70, &r);
+            sim.resting.push(o.clone());
+            if h.silent_limit {
+                return Some(vec![]);
+            }
+            return Some(vec![order_exec(ProtoOaExecutionType::OrderAccepted, o)]);
+        }
         if r.order_type != ProtoOaOrderType::Market as i32 {
             return None;
         }
@@ -334,19 +408,24 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<
             }
             None => (open_position(sim, r.volume), r.volume),
         };
+        sim.labels.entry(pid).or_insert_with(|| r.label.clone());
+        if h.silent_applied_add && r.position_id.is_some() {
+            return Some(vec![]);
+        }
+        let filled = ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: ProtoOaExecutionType::OrderFilled as i32,
+            order: Some(new_order(60, &r)),
+            position: Some(labelled(pid, vol, false, sim)),
+            ..Default::default()
+        };
         return Some(vec![
             exec(
                 ProtoOaExecutionType::OrderAccepted,
                 60,
                 r.client_order_id.clone(),
             ),
-            exec_pos(
-                ProtoOaExecutionType::OrderFilled,
-                60,
-                r.client_order_id,
-                Some(position(pid, vol, false)),
-                None,
-            ),
+            wrap(P::ProtoOaExecutionEvent as u32, &filled, None),
         ]);
     }
     if t == P::ProtoOaClosePositionReq as u32 {
@@ -393,7 +472,7 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<
                 position_id: Some(r.position_id),
                 ..Default::default()
             }),
-            position: Some(position(r.position_id, left, left == 0)),
+            position: Some(labelled(r.position_id, left, left == 0, sim)),
             deal: Some(ProtoOaDeal {
                 deal_id: 900,
                 order_id: 62,
@@ -418,6 +497,15 @@ fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<
             return Some(vec![accepted, filled]);
         }
         return Some(vec![filled]);
+    }
+    if t == P::ProtoOaCancelOrderReq as u32 {
+        let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let idx = sim.resting.iter().position(|o| o.order_id == r.order_id)?;
+        if h.silent_cancel {
+            return Some(vec![]);
+        }
+        let o = sim.resting.remove(idx);
+        return Some(vec![order_exec(ProtoOaExecutionType::OrderCancelled, o)]);
     }
     None
 }
@@ -565,7 +653,9 @@ fn script(m: &ProtoMessage, cfg: &Mock, sim: &mut Sim) -> Vec<ProtoMessage> {
             },
             id,
         );
-        if cfg.split_spots {
+        if cfg.no_spots {
+            vec![ok]
+        } else if cfg.split_spots {
             vec![
                 ok,
                 spot(Some(cfg.bid), None),
