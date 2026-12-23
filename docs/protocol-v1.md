@@ -120,6 +120,10 @@ A `ctrader` list adds a cTrader account next to the simulated ones; at most one 
   force or stop-limit cTrader cannot honor exactly, a contingent order, a given position to close or reduce) comes
   back `denied` with the reason; a refusal reported by cTrader comes back `rejected`. A request whose answer is lost is reported as unknown and never resent; the order
   keeps its last state reported by cTrader until reconciliation settles it.
+- After a lost venue link, the engine reads orders, deals and a fresh position snapshot and delivers recovered
+  changes through the ordinary event lines, without resending trading requests. Unproven outcomes remain unknown.
+  A comparison also detects report fills older than a synthetic startup opening; a persistent difference leaves
+  the account incomplete. The rules and limits are in [reconnect reconciliation](reconnect-reconciliation.md).
 - A connection or authentication failure at startup makes the engine exit nonzero with a message naming the
   account; there is no fallback.
 

@@ -29,6 +29,8 @@ pub struct CatchUpComparison {
     pub generation: u64,
     pub snapshot: ProtoOaReconcileRes,
     pub touched_positions: HashSet<i64>,
+    /// Native netting cache ids need not be venue position ids.
+    pub touched_symbols: HashSet<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -110,20 +112,39 @@ impl SharedCatchUp {
         &self,
         snapshot: ProtoOaReconcileRes,
         touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
         permanent: bool,
     ) {
-        Self::post(&mut self.lock(), snapshot, touched_positions, permanent);
+        Self::post(
+            &mut self.lock(),
+            snapshot,
+            touched_positions,
+            touched_symbols,
+            permanent,
+        );
     }
     /// A comparison that is not a catch-up's: it never turns `incomplete` into `current`.
-    fn compare_again(&self, snapshot: ProtoOaReconcileRes, touched_positions: HashSet<i64>) {
+    fn compare_again(
+        &self,
+        snapshot: ProtoOaReconcileRes,
+        touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
+    ) {
         let mut s = self.lock();
         let permanent = s.permanent || s.state == AccountLinkState::Incomplete;
-        Self::post(&mut s, snapshot, touched_positions, permanent);
+        Self::post(
+            &mut s,
+            snapshot,
+            touched_positions,
+            touched_symbols,
+            permanent,
+        );
     }
     fn post(
         s: &mut Shared,
         snapshot: ProtoOaReconcileRes,
         touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
         permanent: bool,
     ) {
         s.generation += 1;
@@ -132,6 +153,7 @@ impl SharedCatchUp {
             generation: s.generation,
             snapshot,
             touched_positions,
+            touched_symbols,
         });
         if permanent {
             s.state = AccountLinkState::Incomplete;
@@ -148,6 +170,7 @@ impl SharedCatchUp {
         let mut s = self.lock();
         if let Some(c) = &mut s.comparison {
             c.touched_positions.extend(touched(ev));
+            c.touched_symbols.extend(touched_symbols(ev));
         }
     }
     pub(crate) fn startup_complete(
@@ -508,6 +531,20 @@ fn advance(shared: &SharedCatchUp, mapper: &Mapper, ev: &ProtoOaExecutionEvent) 
     }
 }
 
+fn touched_symbols(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
+    ev.position
+        .iter()
+        .map(|p| p.trade_data.symbol_id)
+        .chain(
+            ev.order
+                .iter()
+                .filter(|o| o.position_id.is_some())
+                .map(|o| o.trade_data.symbol_id),
+        )
+        .chain(ev.deal.iter().map(|d| d.symbol_id))
+        .collect()
+}
+
 fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
     ev.position
         .iter()
@@ -854,6 +891,7 @@ pub(super) async fn pump(
                     );
                     shared.lock().delivered_deals.extend(seen.iter().copied());
                     let mut later = HashSet::new();
+                    let mut later_symbols = HashSet::new();
                     for (ev, refusal) in held {
                         if let Some((events, dropped)) = refusal {
                             mapper.record_owners(&ev.order, &ev.position);
@@ -884,6 +922,7 @@ pub(super) async fn pump(
                         );
                         if !drop {
                             later.extend(touched(&ev));
+                            later_symbols.extend(touched_symbols(&ev));
                             live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                         }
                     }
@@ -915,7 +954,7 @@ pub(super) async fn pump(
                         let mut s = shared.lock();
                         s.complete_ms = Some(s.complete_ms.unwrap_or(ms).max(ms));
                     }
-                    shared.compare(read.snapshot, later, applied.permanent);
+                    shared.compare(read.snapshot, later, later_symbols, applied.permanent);
                     pending = false;
                     compare_startup = false;
                     compare_live = false;
@@ -945,6 +984,7 @@ pub(super) async fn pump(
             let snapshot = session.reconcile();
             tokio::pin!(snapshot);
             let mut later = HashSet::new();
+            let mut later_symbols = HashSet::new();
             let mut again = false;
             loop {
                 tokio::select! {
@@ -953,13 +993,13 @@ pub(super) async fn pump(
                     }
                     result = &mut snapshot => {
                         match result {
-                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later); }
+                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later, later_symbols); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
                         }
                         break;
                     }
                     event = events.recv() => match event {
-                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
+                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); later_symbols.extend(touched_symbols(&ev)); shared.touch(&ev); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
                         Ok(SessionEvent::Disconnected) => { shared.lost(); break; }
                         Err(broadcast::error::RecvError::Lagged(n)) => { counters.events_lagged.fetch_add(n, Ordering::Relaxed); shared.lost(); pending = true; break; }
                         Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => return,
@@ -1007,7 +1047,12 @@ mod tests {
     #[test]
     fn stopped_pump_invalidates_current_state_and_pending_comparison() {
         let shared = SharedCatchUp::default();
-        shared.compare(ProtoOaReconcileRes::default(), HashSet::new(), false);
+        shared.compare(
+            ProtoOaReconcileRes::default(),
+            HashSet::new(),
+            HashSet::new(),
+            false,
+        );
         let generation = shared.comparison().unwrap().generation;
         assert_eq!(shared.state(), AccountLinkState::Current);
         {
@@ -1266,17 +1311,17 @@ mod tests {
             shared.state()
         };
         let empty = ProtoOaReconcileRes::default;
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         assert_eq!(agree(), AccountLinkState::Current);
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         let generation = shared.comparison().unwrap().generation;
         shared.finish_comparison(generation, false);
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         assert_eq!(agree(), AccountLinkState::Incomplete);
-        shared.compare(empty(), HashSet::new(), false);
+        shared.compare(empty(), HashSet::new(), HashSet::new(), false);
         assert_eq!(agree(), AccountLinkState::Current);
         // A startup that finishes while a comparison waits does not clear its difference.
-        shared.compare(empty(), HashSet::new(), true);
+        shared.compare(empty(), HashSet::new(), HashSet::new(), true);
         shared.startup_complete(empty(), 1_000, 2_000, vec![], false);
         assert_eq!(agree(), AccountLinkState::Incomplete);
     }

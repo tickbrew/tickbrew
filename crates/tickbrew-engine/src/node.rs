@@ -680,6 +680,8 @@ pub struct CtraderStart {
 
 /// A connected cTrader account, kept for the life of the node.
 struct CtraderRuntime {
+    catch_up: Arc<tickbrew_ctrader_adapter::SharedCatchUp>,
+    catch_up_symbols: HashMap<i64, InstrumentId>,
     account: AccountDef,
     session: Session,
     instruments: Arc<SharedInstruments>,
@@ -734,7 +736,17 @@ async fn connect_ctrader(
         OmsType::Netting => Oms::Netting,
         _ => Oms::Hedging,
     };
+    exec.catch_up.attach_node();
+    let catch_up_symbols = data
+        .instruments
+        .get()
+        .await?
+        .iter()
+        .map(|l| (l.symbol_id, l.instrument.id()))
+        .collect();
     let runtime = CtraderRuntime {
+        catch_up: Arc::clone(&exec.catch_up),
+        catch_up_symbols,
         account,
         session,
         instruments: data.instruments.clone(),
@@ -2446,6 +2458,7 @@ async fn run_node(
             // with no extra delay before the periodic checks the node already runs.
             let engine = LiveExecutionEngineConfig {
                 reconciliation: true,
+                inflight_check_interval_ms: 0,
                 reconciliation_startup_delay_secs: 0.0,
                 reconciliation_instrument_ids: Some(ctrader_instruments),
                 ..Default::default()
@@ -2983,6 +2996,12 @@ async fn driver(
     clx_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let clx_deadline = config.config.clx_deadline();
     let external_cancels = RefCell::new(HashMap::new());
+    let mut catch_up_responders: Vec<_> = ctrader
+        .iter()
+        .map(|_| crate::catch_up::Responder::default())
+        .collect();
+    let mut catch_up_tick = tokio::time::interval(Duration::from_millis(10));
+    catch_up_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let deadline = virtuals.borrow().next_deadline();
         let virtual_timer = async {
@@ -2992,6 +3011,11 @@ async fn driver(
             }
         };
         tokio::select! {
+            _ = catch_up_tick.tick(), if !ctrader.is_empty() => {
+                for (runtime, responder) in ctrader.iter().zip(&mut catch_up_responders) {
+                    responder.poll(&cache.borrow(), &runtime.account, &runtime.catch_up, &runtime.catch_up_symbols);
+                }
+            },
             _ = virtual_changed.notified() => {},
             _ = release_wake.notified() => {},
             _ = tokio::time::sleep(Duration::from_millis(10)), if intents.iter().any(MarketIntent::active) => {},
@@ -4583,7 +4607,7 @@ fn modify(
 
 /// Whether the order's cancels and modifies go to the `OrderEmulator`: NautilusTrader's Strategy sends them
 /// there for an order with an emulation trigger or that is emulated (`strategy/mod.rs`).
-fn held_by_emulator(order: &OrderAny) -> bool {
+pub(super) fn held_by_emulator(order: &OrderAny) -> bool {
     !left_emulator(order) && (order.emulation_trigger().is_some() || order.is_emulated())
 }
 
@@ -4593,15 +4617,15 @@ const CLOSES_TAG: &str = "tickbrew.closes=";
 const INTENT_TAG: &str = "tickbrew.intent=";
 const POLICY_TAG: &str = "tickbrew.stop_in_market=";
 
-struct OrderTags {
-    account: Option<String>,
+pub(super) struct OrderTags {
+    pub(super) account: Option<String>,
     command_id: String,
-    closes_position: Option<String>,
+    pub(super) closes_position: Option<String>,
     stop_in_market: StopInMarket,
     intent: Option<String>,
 }
 
-fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
+pub(super) fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
     let tags = order.tags()?;
     let value = |prefix| {
         tags.iter()
@@ -7437,6 +7461,172 @@ mod tests {
             o.tags = None;
         }
         assert!(parse_order_tags(&order).is_none());
+    }
+
+    // S2/S13: pin NautilusTrader's timeout decision through its public manager interface.
+    #[test]
+    fn unanswered_cancel_inflight_check_invents_a_rejection() {
+        use nautilus_live::execution::{config::ExecutionManagerConfig, manager::ExecutionManager};
+        use nautilus_model::events::OrderPendingCancel;
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        let p = test_order_params("timeout-cancel");
+        cache
+            .borrow_mut()
+            .add_order(
+                new_order(&p).unwrap_or_else(|_| panic!("test order")),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        accepted(&cache, "timeout-cancel");
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                p.trader_id,
+                p.strategy_id,
+                p.instrument_id,
+                p.client_order_id,
+                Some(AccountId::from("SIM1-001")),
+                UUID4::new(),
+                4u64.into(),
+                4u64.into(),
+                false,
+                Some("V-timeout-cancel".into()),
+            )))
+            .unwrap();
+        let mut manager = ExecutionManager::new(
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new())),
+            Rc::clone(&cache),
+            ExecutionManagerConfig {
+                inflight_threshold_ms: 1,
+                inflight_max_retries: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        manager.register_inflight(p.client_order_id, UUID4::new());
+        std::thread::sleep(Duration::from_millis(5));
+        let result = manager.check_inflight_orders();
+        assert!(result.queries.is_empty());
+        assert_eq!(result.events.len(), 1, "{:?}", result.events);
+        assert!(
+            matches!(&result.events[0], OrderEventAny::CancelRejected(e) if e.client_order_id == p.client_order_id)
+        );
+        cache.borrow_mut().update_order(&result.events[0]).unwrap();
+        assert_eq!(
+            cache.borrow().order(&p.client_order_id).unwrap().status(),
+            OrderStatus::Accepted
+        );
+        let again = manager.check_inflight_orders();
+        assert!(again.events.is_empty());
+        assert!(again.queries.is_empty());
+        let submit = test_order_params("unanswered-submit");
+        cache
+            .borrow_mut()
+            .add_order(
+                new_order(&submit).unwrap_or_else(|_| panic!("test order")),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        submitted(&cache, "unanswered-submit");
+        manager.register_inflight(submit.client_order_id, UUID4::new());
+        std::thread::sleep(Duration::from_millis(5));
+        let retained = manager.check_inflight_orders();
+        assert!(retained.events.is_empty());
+        assert!(retained.queries.is_empty());
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&submit.client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Submitted
+        );
+    }
+
+    #[test]
+    fn catch_up_orders_include_external_and_inflight_but_exclude_local_and_other_accounts() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        for id in [
+            "working", "external", "inflight", "add", "close", "held", "other",
+        ] {
+            let mut p = test_order_params(id);
+            if id == "held" {
+                p.emulation_trigger = Some(TriggerType::BidAsk);
+            }
+            if id == "close" {
+                p.closes_position = Some("701");
+                p.reduce_only = true;
+            }
+            let mut order = new_order(&p).unwrap_or_else(|_| panic!("test order"));
+            if id == "external" {
+                let mut init = order.init_event().clone();
+                init.tags = None;
+                order = OrderAny::try_from(init).unwrap();
+            }
+            cache
+                .borrow_mut()
+                .add_order(
+                    order,
+                    (id == "add" || id == "close").then(|| PositionId::from("701")),
+                    None,
+                    false,
+                )
+                .unwrap();
+            if id != "held" {
+                submitted(&cache, id);
+            }
+            if id == "working" || id == "external" || id == "add" || id == "close" {
+                accepted(&cache, id);
+            }
+            if id == "other" {
+                // The account on the venue event takes precedence over the local tag.
+                let mut other = cache.borrow().order(&p.client_order_id).unwrap().clone();
+                other
+                    .apply(OrderEventAny::Accepted(
+                        nautilus_model::events::OrderAccepted::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            "123".into(),
+                            "SIM2-001".into(),
+                            UUID4::new(),
+                            3u64.into(),
+                            3u64.into(),
+                            false,
+                        ),
+                    ))
+                    .unwrap();
+                cache.borrow_mut().update_order(other.last_event()).unwrap();
+            }
+        }
+        let account = account_defs(&EngineConfig::dev()).remove(0);
+        let orders = crate::catch_up::open_orders(&cache.borrow(), &account);
+        let ids: HashSet<_> = orders.iter().map(|o| o.client_order_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            HashSet::from(["working", "external", "inflight", "add", "close"])
+        );
+        assert_eq!(
+            orders
+                .iter()
+                .find(|o| o.client_order_id.as_str() == "close")
+                .unwrap()
+                .close_position_id,
+            Some(701)
+        );
+        assert_eq!(
+            orders
+                .iter()
+                .find(|o| o.client_order_id.as_str() == "add")
+                .unwrap()
+                .close_position_id,
+            None
+        );
     }
 
     fn test_order_params(id: &str) -> OrderParams<'_> {
