@@ -865,3 +865,10 @@ strategy applies when the maintainer asks to publish.
   review, no TickBrew session, no broker account touched. Both writer worktrees are clean at the branch head. Next:
   the engine batch on Codex after its reset (about 12:25), suite, Neon recheck of its blockers only, then T7e2 with the
   Valkey tests, T7f2, T7g, the follow-up tests, T10, the feature verifier and T9.
+- **L61 (2026-12-22, orchestrator).** New thread from handoff #85. The engine batch (`t7engine-fix-prompt.md`) runs on
+  Codex `gpt-6.1-sol`. Meanwhile, without writer quota: the T7e2 and T7f2 prompts re-read against L53-L59 (restored
+  legs name `closes_position`, a CLX over restored orders, records whose plan is `null`), the L26 and L31 follow-ups
+  gathered in `t8-followup2-prompt.md`, and the T10 draft written in `docs/account-authority.md` for the maintainer; no
+  code follows from it before their approval. Found for T10: ownership of a position rests only on the strategy id in
+  the cache (`close_refusal_for`, checked in the source), and the cTrader adapter sends no label, so an engine restart
+  without the cache database sees TickBrew's own positions as external.
