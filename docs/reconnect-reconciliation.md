@@ -25,9 +25,9 @@ One value per cTrader account, written by the adapter and the node thread, read 
 
 | State | From | Meaning |
 | --- | --- | --- |
-| `current` | startup reconciliation, or a finished catch-up | the engine knows what the venue knows |
+| `current` | startup reconciliation, or a catch-up or comparison that agrees | the engine knows what the venue knows |
 | `catching_up` | `Disconnected`, or `Lagged` | something may be missing; with the link up, a catch-up is running or being retried |
-| `incomplete` | a catch-up that read everything, and a record could not be converted or a position still differs from the venue | the difference is known and logged; retrying the same reads cannot fix it |
+| `incomplete` | a comparison that still differs, or a catch-up that read everything, and a record could not be converted or a position still differs from the venue | the difference is known and logged; retrying the same reads cannot fix it |
 
 A catch-up starts on `Connected` whenever the state is not `current` (a lost `Disconnected` event does not matter), and at once
 on `Lagged` with the link up. `Fatal` or a closed session ends the retries. `incomplete` becomes `current` with the next catch-up
@@ -74,6 +74,17 @@ node thread), so steps 3 and 6 use the node thread.
 6. The node thread compares its open positions of the account with the snapshot (id, side and volume; on a natively netted
    account, net volume per instrument), leaving out positions that a later event touched. Reports are applied asynchronously, so it
    compares again until both agree (`current`) or 2 s pass (`incomplete`, and the log names what differs).
+
+### The same comparison without a lost link
+
+NautilusTrader 0.69.0 dates the synthetic opening of a position found at the venue with the local clock, not with the
+venue's time, and an external fill older than that updates its order but not the position (`fill_precedes_reconciled_position`; found
+with T12, L81). With the local clock ahead of the venue, or with a deal between the startup snapshot and the opening, a
+position changed by hand stays wrong, and only an error in the log says so. Fills of TickBrew's own orders are not affected.
+
+So step 6 also runs, with a fresh snapshot, once after the startup reconciliation and after each external fill on an account
+that is `current`; fills that come together share one comparison. The state stays `current` while it runs and becomes `incomplete` if
+the difference remains after the 2 s. Nothing is corrected by inventing a fill (rule 1): a restart of the engine takes the venue's picture again.
 
 ## While an account is not `current`
 
