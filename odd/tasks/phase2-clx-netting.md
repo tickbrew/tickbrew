@@ -134,7 +134,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25), verifier follow-ups done (L67) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a`, `2847102` |
 | T10 | S7, S9 (L58, L59) | orchestrator: design of the per-account authority setting (maximum authority by default), shown to the maintainer before any code; then writer units; Risk: items 1 and 2 | design approved (L73): `docs/account-authority.md`; T10a done (L74, L75); T10b1 landed, reviewed, batch landed (L75, L76, L78); T10b2, T10d1, T10c, T10d2 pending (L77) | `9fbd55c`, `df8bdff`, `5c5e4c5`, `072b0be` |
 | T12 | S8, S9, S10 (L77) | writer on Codex: the broker's own entry price beside the weighted average (adapter, proto, engine); the Gateway shows it with T10c; Risk: none | pending | |
-| T11 | S2, S4, S13 (L77) | orchestrator: design `docs/reconnect-reconciliation.md`, Neon review before code; writer units T11a (adapter), T11b (engine), T11c (Gateway, CLI); Risk: items 1, 2, 4 | design reviewed and rewritten (L78) | |
+| T11 | S2, S4, S13 (L77) | orchestrator: design `docs/reconnect-reconciliation.md`, Neon review before code; writer units T11a1 (adapter), T11a2 and T11b (engine), T11c (Gateway, CLI); Risk: items 1, 2, 4 | design reviewed twice (L78, L79) | |
 | T9 | S1-S13 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -995,3 +995,10 @@ strategy applies when the maintainer asks to publish.
   an old picture; regressions by held events; the panic close on old volumes). Design rewritten around one report per order
   with its deals, a per-account link state that holds new exposure back while catching up, and a comparison on the node thread. Also found:
   NautilusTrader's in-flight check may invent a rejection for a cancel without an answer after about 25 s; T11a tests it.
+- **L79 (2026-12-23, orchestrator).** Neon recheck of the T10b1 batch (`recheck-t10b1.md`): the major is fixed, and the batch itself brought two
+  defects, confirmed by reading: the lines of an authority commit go out in an order that hides the position from the Gateway's
+  watchers, and a startup position without a label turns from `unknown` to `external` by itself. Second batch on Codex. Neon's
+  second reading of the T11 design (`review-t11-design2.md`): its four claims about NautilusTrader hold; five more blockers, all taken: records that
+  can never be converted no longer retry for ever, the panic close plans again after the catch-up, a deal without its order asks for it, matched
+  reports carry the client order id, and only what is computed from positions waits (orders of `raw` accounts do not). The second reading per
+  position was cut. Prompts: `t11a1-`, `t11a2-`, `t11b-`, `t11c-prompt.md`.
