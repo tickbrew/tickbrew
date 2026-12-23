@@ -617,8 +617,8 @@ The actions of a `panic_close`, sent right after its `command_received` and befo
 
 ### `clx_summary`
 
-The end of a `panic_close`: one result per action of the plans (accounts in the order listed), sent when every action is terminal or
-the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
+The end of a `panic_close`: one result per action of the plans (`left_unknown_owner` first across all accounts
+and chunks, then the remaining results in account and plan order), sent when every action is terminal or the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
 get an empty plan and an immediate summary.
 
 A summary with many results is sent as several `clx_summary` lines of the same `command_id` (each within the 64 KiB
@@ -638,6 +638,11 @@ has ended when the line with `last: true` arrived.
 terminal answer by the deadline: it stays unknown and nothing is resent) or `not_closed` (the account's execution
 client was not connected, so nothing was sent). A position that was already closed when the closes began is `closed`
 with a `reason` saying so.
+
+With `authority = own`, `left_external` and `left_unknown_owner` report positions and working orders left untouched.
+Their `child_command_id` is the empty string: no child command was reserved, adopted or sent. It is a report entry,
+not an execution correlation id. All other actions keep their existing child-id semantics. Left entries are terminal
+immediately: they never wait, time out or turn into `unknown`. `left_unknown_owner` prevents a successful CLX result.
 
 ### `error`
 
@@ -756,15 +761,26 @@ The refused command id is released. Submits are accepted again when every CLX ac
 Other accounts are unaffected. Closes and cancels stay allowed. Held netting orders that trigger during CLX are denied
 with `stopped: panic close` before planning.
 
+Each account uses its own `authority` at acceptance; changing it while CLX runs is refused. `full` keeps the
+existing behavior below, regardless of ownership. With `own`, only TickBrew-owned positions and working orders
+are acted on; others, including those discovered during the run, get `left_external` or `left_unknown_owner`.
+Position ownership uses the same classification as `position_event.owner`. An order belongs to TickBrew if its
+strategy id is TickBrew's or its venue label, looked up by `VenueOrderId`, is `tickbrew`. Another label or no label
+is external. Without a venue answer, an order present at startup is unknown; one seen afterwards is external.
+CLX ends when its actionable orders and positions are settled, irrespective of left entries.
+
+A left external order that could reopen or reduce a TickBrew position is outside this operation's scope: CLX
+neither cancels that order nor coordinates future fills from it.
+
 For each account, independently of the others, the engine:
 
-1. cancels every working order of the account in NautilusTrader's cache, whoever owns it (TickBrew's, from elsewhere,
+1. cancels every working order within its authority in NautilusTrader's cache (TickBrew's, or under `full` from elsewhere,
    or held by the `OrderEmulator`), through the path of `cancel_order`;
 2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes (an
    order the venue has not acknowledged yet is canceled once it is, and every `stop_in_market` conversion of the
    account in progress when the command starts is aborted at once and submits no market order, now or later: its
    `conversion` line says `aborted` with the reason `panic_close`);
-3. reads the account's open positions again and closes each, whoever opened it (the `not_owned` refusal of
+3. reads the account's open positions again and closes each within its authority (under `full` the `not_owned` refusal of
    `close_position` does not apply: this is an explicit user action), through the path of `close_position`
    (reduce-only market order tied to the position; on a cTrader account `ProtoOAClosePositionReq`).
 

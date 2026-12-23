@@ -177,9 +177,17 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
   modes, every new `submit_order` for it is refused before an order exists: `invalid_state`, "a panic close is in
   progress on <account>". The account accepts orders again when its CLX has ended (every action terminal or `unknown`
   by the deadline). Closes and cancels stay allowed: they only reduce, and CLX adopts them.
-- Otherwise CLX is unchanged: it closes every real position and cancels every working order, including the held netting
-  orders; it adopts in-flight close legs by `closes_position`; it stops every reversal of the account whose entry leg
-  was not sent and denies every queued order.
+- CLX snapshots each account's `authority` when accepted (`docs/account-authority.md`). With `full`, it closes every
+  real position and cancels every working order as before. With `own`, it acts only on TickBrew-owned positions and
+  orders. Every other item, including one discovered during CLX, is reported as `left_external` or
+  `left_unknown_owner`; unknown owners come first across the complete summary, before chunking. Left items have
+  an empty `child_command_id` (no child command exists) and settle immediately without waiting or timing out.
+  Position ownership uses the shared position-owner function. Orders use TickBrew's strategy id or the venue's
+  `tickbrew` label by `VenueOrderId`; another or absent label is external. Without a venue answer, startup orders
+  are unknown and later orders are external. A left external order that could reopen or reduce a TickBrew position
+  is outside scope; CLX does not coordinate its later fills.
+  In both modes, CLX cancels TickBrew's held netting orders, adopts in-flight close legs by `closes_position`, stops
+  every reversal whose entry leg was not sent, and denies every queued order. New-order refusals are unchanged.
 - The node decides, with the settings it holds, whether a market `submit_order` is an intent. The client order id the
   server reserved becomes the first leg's; the command's own entry then names no order, so a repeat answers
   `command_received` with an empty `client_order_id` (a repeat that arrives before the node planned it still names the

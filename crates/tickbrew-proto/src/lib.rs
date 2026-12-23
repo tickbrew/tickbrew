@@ -335,6 +335,10 @@ pub enum ClxOutcome {
     Unknown,
     /// The account's execution client was not connected: nothing was sent.
     NotClosed,
+    /// Authority `own` leaves an external position or order untouched.
+    LeftExternal,
+    /// Authority `own` leaves a position or order whose owner cannot be proven untouched.
+    LeftUnknownOwner,
 }
 
 /// One cancel or close of a panic close.
@@ -346,7 +350,7 @@ pub struct ClxAction {
     pub target_id: String,
     pub symbol: String,
     /// The `command_id` the engine assigned to this action: a cancel's events carry it as `cause_command_id`,
-    /// a close's events as `command_id`.
+    /// a close's events as `command_id`. Empty for a left action: no child command exists.
     pub child_command_id: String,
     /// For an order TickBrew submitted, the `command_id` of its `submit_order`; absent for any other order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1901,6 +1905,15 @@ mod tests {
         ] {
             let json = serde_json::to_string(&outcome).unwrap();
             assert_eq!(serde_json::from_str::<ClxOutcome>(&json).unwrap(), outcome);
+        }
+    }
+
+    #[test]
+    fn clx_left_outcomes_roundtrip() {
+        for value in ["left_external", "left_unknown_owner"] {
+            let json = format!("\"{value}\"");
+            let outcome: ClxOutcome = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), json);
         }
     }
 

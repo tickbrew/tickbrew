@@ -1267,6 +1267,14 @@ struct Direct {
 }
 
 fn direct(oms: ProtoOaAccountType, positions: &[(i64, Option<&str>)]) -> Direct {
+    direct_with_orders(oms, positions, Vec::new())
+}
+
+fn direct_with_orders(
+    oms: ProtoOaAccountType,
+    positions: &[(i64, Option<&str>)],
+    orders: Vec<ProtoOaOrder>,
+) -> Direct {
     let scratch = tempfile::tempdir().unwrap();
     let credentials_dir = tempfile::Builder::new()
         .prefix("ctrader-e2e-")
@@ -1285,6 +1293,7 @@ fn direct(oms: ProtoOaAccountType, positions: &[(i64, Option<&str>)]) -> Direct 
         if *request == P::ProtoOaReconcileReq as u32 {
             let mut snapshot =
                 ProtoOaReconcileRes::decode(response.payload.as_ref().unwrap().as_slice()).unwrap();
+            snapshot.order = orders.clone();
             let template = snapshot.position[0].clone();
             snapshot.position = positions
                 .iter()
@@ -1583,4 +1592,59 @@ fn authority_cannot_change_during_a_panic_close() {
     let answer = line.set(json!({"warnings_popup":"off"})).0;
     assert_eq!(answer["type"], "account_settings", "{answer}");
     assert_eq!(answer["settings"]["authority"], "full", "{answer}");
+}
+
+// S2, S4, S7: an unlabelled position and working order are external; own never sends venue requests for them.
+#[test]
+fn clx_own_never_closes_or_cancels_unlabelled_venue_items() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let order = ProtoOaOrder {
+        order_id: 801,
+        trade_data: ProtoOaTradeData {
+            symbol_id: 1,
+            volume: 100_000,
+            trade_side: ProtoOaTradeSide::Buy as i32,
+            open_timestamp: Some(1_700_000_000_000),
+            ..Default::default()
+        },
+        order_type: ProtoOaOrderType::Limit as i32,
+        order_status: ProtoOaOrderStatus::OrderStatusAccepted as i32,
+        limit_price: Some(1.095),
+        time_in_force: Some(ProtoOaTimeInForce::GoodTillCancel as i32),
+        utc_last_update_timestamp: Some(1_700_000_100_000),
+        ..Default::default()
+    };
+    let d = direct_with_orders(ProtoOaAccountType::Hedged, &[(701, None)], vec![order]);
+    let mut line = Line::connect(&d.engine.socket);
+    assert_eq!(
+        line.set(json!({"authority":"own"})).0["type"],
+        "account_settings"
+    );
+    let (answer, mut messages) = line.command(json!({"type":"panic_close","accounts":["CT-1"]}));
+    assert_eq!(answer["type"], "command_received");
+    let id = answer["command_id"].clone();
+    let finished =
+        |m: &Value| m["type"] == "clx_summary" && m["command_id"] == id && m["last"] != false;
+    if !messages.iter().any(finished) {
+        messages.extend(line.read_until(finished));
+    }
+    messages.extend(line.settle());
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|m| m["type"] == "clx_summary" && m["command_id"] == id)
+        .flat_map(|m| m["results"].as_array().unwrap())
+        .collect();
+    assert_eq!(results.len(), 2, "{messages:?}");
+    for result in &results {
+        assert_eq!(result["outcome"], "left_external");
+        assert_eq!(result["action"]["child_command_id"], "");
+    }
+    assert!(
+        results
+            .iter()
+            .any(|r| r["action"]["target"] == "position" && r["action"]["target_id"] == "701")
+    );
+    assert!(results.iter().any(|r| r["action"]["target"] == "order"));
+    assert_eq!(d.venue.count(P::ProtoOaClosePositionReq), 0);
+    assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
 }

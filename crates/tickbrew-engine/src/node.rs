@@ -292,6 +292,7 @@ struct Ownership {
     labels: HashMap<String, Arc<SharedOwners>>,
     /// Set when the positions that were open at startup are decided: what appears later was seen opening.
     started: bool,
+    startup_orders: std::collections::HashSet<ClientOrderId>,
     decided: HashMap<(String, String, u64), Owner>,
 }
 
@@ -2844,7 +2845,16 @@ async fn driver(
     // then annotate those original events without replaying older quantities into the tracker.
     let startup_events = startup_positions.borrow_mut().take().unwrap_or_default();
     // Every position open now has its owner: what appears from here on was seen opening.
-    registry(&commands).ownership.started = true;
+    {
+        let mut registry = registry(&commands);
+        registry.ownership.startup_orders = cache
+            .borrow()
+            .orders(None, None, None, None, None)
+            .iter()
+            .map(|o| o.client_order_id())
+            .collect();
+        registry.ownership.started = true;
+    }
     for mut message in startup_events {
         virtuals.borrow().annotate(&mut message);
         let _ = out.send(message);
@@ -2947,6 +2957,7 @@ async fn driver(
             },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
                 let env = ClxEnv {
+                    settings: Some(&config.settings),
                     cache: &cache,
                     exec: Some(&exec),
                     trader_id,
@@ -3009,6 +3020,7 @@ async fn driver(
                         NodeCommand::ClosePosition(spec) => handle_close(&spec, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), &|| node_start.elapsed().as_nanos() as u64),
                         NodeCommand::PanicClose(spec) => {
                             let env = ClxEnv {
+                                settings: Some(&config.settings),
                                 cache: &cache,
                                 exec: Some(&exec),
                                 trader_id,
@@ -6009,6 +6021,7 @@ fn project_intent_unknowns(
 
 /// What a running panic close needs from the node thread.
 struct ClxEnv<'a> {
+    settings: Option<&'a std::collections::BTreeMap<String, tickbrew_proto::AccountSettings>>,
     cache: &'a Rc<RefCell<nautilus_common::cache::Cache>>,
     /// Where NautilusTrader's execution clients are; `None` knows no client's state.
     exec: Option<&'a Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>>,
@@ -6061,6 +6074,7 @@ enum ClxPhase {
 }
 
 struct ClxAccount {
+    authority: Authority,
     def: AccountDef,
     phase: ClxPhase,
     /// When the phase began.
@@ -6148,6 +6162,10 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
     }
     for def in &spec.accounts {
         let mut account = ClxAccount {
+            authority: env
+                .settings
+                .and_then(|settings| settings.get(&def.name))
+                .map_or(Authority::Full, |s| s.authority),
             def: def.clone(),
             phase: ClxPhase::Cancel,
             since: std::time::Instant::now(),
@@ -6158,6 +6176,9 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
         if clx_connected(env, def) == Some(false) {
             // The engine knows the connector is offline: nothing is sent, everything is reported as not closed.
             for act in &mut account.acts {
+                if act.result.is_some() {
+                    continue;
+                }
                 act.watch = ClxWatch::None;
                 act.result = Some((
                     ClxOutcome::NotClosed,
@@ -6236,13 +6257,43 @@ fn clx_abort_conversions(account: &str, only: Option<&ClientOrderId>, env: &ClxE
     ended
 }
 
+/// The strategy or venue label proves ownership; an unclassified startup order stays unknown.
+fn clx_order_owner(commands: &Commands, account: &str, order: &OrderAny) -> Owner {
+    if order.strategy_id() == StrategyId::from(STRATEGY_ID) {
+        return Owner::Tickbrew;
+    }
+    let registry = registry(commands);
+    let ownership = &registry.ownership;
+    let label = order
+        .venue_order_id()
+        .and_then(|id| ownership.labels.get(account)?.order(&id));
+    match label {
+        Some(true) => Owner::Tickbrew,
+        Some(false) => Owner::External,
+        None if !ownership.started
+            || ownership.startup_orders.contains(&order.client_order_id()) =>
+        {
+            Owner::Unknown
+        }
+        None => Owner::External,
+    }
+}
+
+fn clx_left(authority: Authority, owner: Owner) -> Option<(ClxOutcome, Option<String>)> {
+    match (authority, owner) {
+        (Authority::Own, Owner::External) => Some((ClxOutcome::LeftExternal, None)),
+        (Authority::Own, Owner::Unknown) => Some((ClxOutcome::LeftUnknownOwner, None)),
+        _ => None,
+    }
+}
+
 /// Adds an action for every working order of the account: every order of the venue that has not ended (open, in
 /// flight, held by the `OrderEmulator`, or not acknowledged yet), whoever owns it. A closing order is not a
 /// working order: its position is the action. An order whose cancel is already in flight keeps that cancel's
 /// `command_id`.
 fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let venue = Venue::new(account.def.venue.as_str());
-    let found: Vec<(ClientOrderId, String, usize)> = env
+    let found: Vec<(ClientOrderId, String, usize, Owner)> = env
         .cache
         .borrow()
         .orders(Some(&venue), None, None, None, None)
@@ -6253,10 +6304,23 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
                 o.client_order_id(),
                 o.instrument_id().symbol.to_string(),
                 cancel_refusals(o).len(),
+                if account.authority == Authority::Own {
+                    clx_order_owner(&run.commands, &account.def.name, o)
+                } else {
+                    Owner::Tickbrew
+                },
             )
         })
         .collect();
-    for (id, symbol, rejects) in found {
+    for (id, symbol, rejects, owner) in found {
+        if account
+            .acts
+            .iter()
+            .any(|a| a.action.target == ClxTarget::Order && a.action.target_id == id.as_str())
+        {
+            continue;
+        }
+        let left = clx_left(account.authority, owner);
         let (closes, cancel) = match registry(&run.commands).orders.get(id.as_str()) {
             Some(o) => (o.closes_position.is_some(), o.cancel.clone()),
             None => (false, None),
@@ -6271,17 +6335,25 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
             target: ClxTarget::Order,
             target_id: id.to_string(),
             symbol,
-            child_command_id: cancel.unwrap_or_else(|| run.next_child()),
+            child_command_id: if left.is_some() {
+                String::new()
+            } else {
+                cancel.unwrap_or_else(|| run.next_child())
+            },
             order_command_id,
         };
         account.acts.push(ClxAct {
             action,
-            watch: ClxWatch::Order {
-                id,
-                rejects,
-                sent: false,
+            watch: if left.is_some() {
+                ClxWatch::None
+            } else {
+                ClxWatch::Order {
+                    id,
+                    rejects,
+                    sent: false,
+                }
             },
-            result: None,
+            result: left,
             adopted,
         });
     }
@@ -6291,24 +6363,49 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
 /// whose single close is in flight keeps that close's `command_id`.
 fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let nautilus_account = AccountId::from(account.def.nautilus_account().as_str());
-    let found: Vec<(PositionId, String)> = env
+    let found: Vec<(PositionId, String, Owner)> = env
         .cache
         .borrow()
         .positions_open(None, None, None, Some(&nautilus_account), None)
         .iter()
-        .map(|p| (p.id, p.instrument_id.symbol.to_string()))
+        .map(|p| {
+            (
+                p.id,
+                p.instrument_id.symbol.to_string(),
+                if account.authority == Authority::Own {
+                    position_owner(
+                        &run.commands,
+                        &account.def.name,
+                        p.id.as_str(),
+                        p.ts_opened.as_u64(),
+                        p.strategy_id,
+                    )
+                } else {
+                    Owner::Tickbrew
+                },
+            )
+        })
         .collect();
-    for (id, symbol) in found {
+    for (id, symbol, owner) in found {
         if account
             .acts
             .iter()
-            .any(|a| matches!(&a.watch, ClxWatch::Position { id: known, .. } if *known == id))
+            .any(|a| a.action.target == ClxTarget::Position && a.action.target_id == id.as_str())
         {
             continue;
         }
-        let in_flight = close_in_flight(&run.commands, &account.def.name, id.as_str());
+        let left = clx_left(account.authority, owner);
+        let in_flight = if left.is_none() {
+            close_in_flight(&run.commands, &account.def.name, id.as_str())
+        } else {
+            None
+        };
         let adopted = in_flight.is_some();
-        let child = in_flight.map_or_else(|| run.next_child(), |(_, command_id)| command_id);
+        let child = if left.is_some() {
+            String::new()
+        } else {
+            in_flight.map_or_else(|| run.next_child(), |(_, command_id)| command_id)
+        };
         account.acts.push(ClxAct {
             action: ClxAction {
                 account: account.def.name.clone(),
@@ -6318,8 +6415,12 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
                 child_command_id: child,
                 order_command_id: None,
             },
-            watch: ClxWatch::Position { id, close: None },
-            result: None,
+            watch: if left.is_some() {
+                ClxWatch::None
+            } else {
+                ClxWatch::Position { id, close: None }
+            },
+            result: left,
             adopted,
         });
     }
@@ -6562,7 +6663,7 @@ fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         let ClxWatch::Position { id, close } = &mut act.watch else {
             continue;
         };
-        if act.result.is_some() {
+        if act.result.is_some() || close.is_some() {
             continue;
         }
         if !open.contains(id) {
@@ -6803,13 +6904,37 @@ fn clx_phase_act(act: &ClxAct, phase: ClxPhase) -> bool {
 fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
     let mut accounts = std::mem::take(&mut run.accounts);
     for account in &mut accounts {
+        if account.authority == Authority::Own && account.phase != ClxPhase::Done {
+            let before = account.acts.len();
+            clx_plan_orders(run, account, env);
+            if account.acts.len() > before {
+                clx_announce(
+                    &run.command_id,
+                    account.acts[before..]
+                        .iter()
+                        .map(|a| a.action.clone())
+                        .collect(),
+                    env,
+                );
+            }
+            if account.phase == ClxPhase::Close {
+                let since = account.since;
+                clx_begin_close(run, account, env);
+                account.since = since;
+                clx_send_cancels(run, account, env);
+            }
+        }
         if account.phase == ClxPhase::Cancel {
             // An order acknowledged since the last step can be canceled now.
             clx_send_cancels(run, account, env);
         }
         let phase = account.phase;
         for act in &mut account.acts {
-            if act.result.is_some() || !clx_phase_act(act, phase) {
+            if act.result.is_some()
+                || !(clx_phase_act(act, phase)
+                    || (account.authority == Authority::Own
+                        && matches!(act.watch, ClxWatch::Order { .. })))
+            {
                 continue;
             }
             act.result = match &act.watch {
@@ -6823,10 +6948,12 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
         if phase == ClxPhase::Close {
             clx_follow_up(run, account, env);
         }
-        let waiting = account
-            .acts
-            .iter()
-            .any(|a| a.result.is_none() && clx_phase_act(a, account.phase));
+        let waiting = account.acts.iter().any(|a| {
+            a.result.is_none()
+                && (clx_phase_act(a, account.phase)
+                    || (account.authority == Authority::Own
+                        && matches!(a.watch, ClxWatch::Order { .. })))
+        });
         let late = account.since.elapsed() >= env.deadline;
         match account.phase {
             ClxPhase::Cancel if !waiting || late => {
@@ -6877,7 +7004,7 @@ fn clx_unknown() -> (ClxOutcome, Option<String>) {
 /// The summary of a finished panic close: every action with its outcome, accounts in the order listed, as
 /// `clx_summary` lines that each fit a frame (the final one is marked `last`).
 fn clx_summary(run: &ClxRun) -> Vec<EngineMessage> {
-    let results = run
+    let mut results: Vec<_> = run
         .accounts
         .iter()
         .flat_map(|a| &a.acts)
@@ -6890,6 +7017,7 @@ fn clx_summary(run: &ClxRun) -> Vec<EngineMessage> {
             }
         })
         .collect();
+    results.sort_by_key(|result| result.outcome != ClxOutcome::LeftUnknownOwner);
     tickbrew_proto::clx_summary_lines(&run.command_id, results)
 }
 
@@ -9840,6 +9968,7 @@ mod tests {
         let out = Output::Test(out);
         let external = RefCell::new(HashMap::new());
         let env = ClxEnv {
+            settings: None,
             cache: &cache,
             exec: None,
             trader_id: TraderId::from("TICKBREW-001"),
@@ -9860,6 +9989,7 @@ mod tests {
             command_id: "clx".into(),
             commands: Commands::default(),
             accounts: vec![ClxAccount {
+                authority: Authority::Full,
                 def: account_defs(&EngineConfig::dev()).remove(0),
                 phase: ClxPhase::Cancel,
                 since: std::time::Instant::now(),
@@ -10067,6 +10197,7 @@ mod tests {
 
         fn env(&self, deadline: Duration) -> ClxEnv<'_> {
             ClxEnv {
+                settings: None,
                 cache: &self.cache,
                 exec: self.exec.as_ref(),
                 trader_id: TraderId::from("TICKBREW-001"),
@@ -10097,6 +10228,312 @@ mod tests {
                 }
             }
             actions
+        }
+    }
+
+    fn clx_test_position(clx: &Clx, id: &str, owner: Owner, account: &AccountDef) {
+        let mut position = clx
+            .cache
+            .borrow()
+            .positions_open(None, None, None, None, None)[0]
+            .clone();
+        position.id = PositionId::from(id);
+        position.account_id = AccountId::from(account.nautilus_account().as_str());
+        position.strategy_id = StrategyId::from(if owner == Owner::Tickbrew {
+            STRATEGY_ID
+        } else {
+            "EXTERNAL"
+        });
+        registry(&clx.commands).ownership.decided.insert(
+            (account.name.clone(), id.into(), position.ts_opened.as_u64()),
+            owner,
+        );
+        clx.cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+    }
+
+    #[test]
+    fn clx_mixed_owners_full_and_own_and_arrivals() {
+        for authority in [Authority::Full, Authority::Own] {
+            let sent = capture_trading_commands();
+            let (cache, original) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            clx_test_position(&clx, "external", Owner::External, &dev_account());
+            clx_test_position(&clx, "unknown", Owner::Unknown, &dev_account());
+            for (id, strategy) in [
+                ("own-order", STRATEGY_ID),
+                ("external-order", "EXTERNAL"),
+                ("unknown-order", "EXTERNAL"),
+            ] {
+                add_limit(&clx.cache, id, strategy);
+                accepted(&clx.cache, id);
+            }
+            {
+                let mut r = registry(&clx.commands);
+                r.ownership.started = true;
+                r.ownership
+                    .startup_orders
+                    .insert(ClientOrderId::from("unknown-order"));
+            }
+            let settings = [(
+                "SIM-001".into(),
+                tickbrew_proto::AccountSettings {
+                    authority,
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect();
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "mixed".into(),
+                    accounts: vec![dev_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &env,
+            );
+            let canceled: Vec<_> = sent
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    TradingCommand::CancelOrder(c) => Some(c.client_order_id.to_string()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                canceled.len(),
+                if authority == Authority::Full { 3 } else { 1 }
+            );
+            for id in &canceled {
+                cancel_denied(&clx.cache, id, "refused cancel");
+            }
+            clx_test_position(&clx, "arrived", Owner::External, &dev_account());
+            if authority == Authority::Own {
+                add_limit(&clx.cache, "arrived-order", "EXTERNAL");
+                accepted(&clx.cache, "arrived-order");
+            }
+            assert!(!clx_step(&mut run, &env));
+            let closes: Vec<_> = sent
+                .borrow()
+                .iter()
+                .filter_map(|c| match c {
+                    TradingCommand::SubmitOrder(c) => {
+                        Some((c.client_order_id, c.position_id.unwrap().to_string()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                closes.len(),
+                if authority == Authority::Full { 4 } else { 1 }
+            );
+            if authority == Authority::Own {
+                assert_eq!(closes[0].1, original);
+            }
+            if authority == Authority::Own {
+                clx_test_position(
+                    &clx,
+                    "arrived-during-close",
+                    Owner::External,
+                    &dev_account(),
+                );
+                add_limit(&clx.cache, "order-during-close", "EXTERNAL");
+                accepted(&clx.cache, "order-during-close");
+            }
+            for (id, _) in closes {
+                deny_intent_close(&clx, id);
+            }
+            assert!(
+                clx_step(&mut run, &env),
+                "left items never delay completion"
+            );
+            assert_eq!(
+                sent.borrow().len(),
+                if authority == Authority::Full { 7 } else { 2 }
+            );
+            let messages: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+            let results: Vec<_> = messages
+                .iter()
+                .filter_map(|m| match m {
+                    EngineMessage::ClxSummary { results, .. } => Some(results),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(
+                results.len(),
+                if authority == Authority::Full { 7 } else { 10 }
+            );
+            if authority == Authority::Own {
+                assert!(
+                    results[..2]
+                        .iter()
+                        .all(|r| r.outcome == ClxOutcome::LeftUnknownOwner)
+                );
+                assert_eq!(
+                    results
+                        .iter()
+                        .filter(|r| r.outcome == ClxOutcome::LeftExternal)
+                        .count(),
+                    6
+                );
+                assert!(
+                    results
+                        .iter()
+                        .filter(|r| matches!(
+                            r.outcome,
+                            ClxOutcome::LeftExternal | ClxOutcome::LeftUnknownOwner
+                        ))
+                        .all(|r| r.action.child_command_id.is_empty())
+                );
+            } else {
+                assert!(results.iter().all(|r| r.outcome == ClxOutcome::Rejected));
+            }
+            assert!(
+                results
+                    .iter()
+                    .filter(|r| r.outcome == ClxOutcome::Rejected)
+                    .all(|r| !r.action.child_command_id.is_empty() && r.reason.is_some())
+            );
+        }
+    }
+
+    #[test]
+    fn clx_accounts_snapshot_authority_and_unknowns_precede_all_chunks() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position("EXTERNAL");
+        let mut clx = Clx::new(cache);
+        let second = AccountDef {
+            name: "SIM-002".into(),
+            venue: "SIM2".into(),
+            ..dev_account()
+        };
+        for n in 0..700 {
+            clx_test_position(&clx, &format!("unknown-{n:04}"), Owner::Unknown, &second);
+        }
+        clx_test_position(&clx, "outside", Owner::External, &second);
+        let mut settings = [
+            ("SIM-001".into(), tickbrew_proto::AccountSettings::default()),
+            (
+                second.name.clone(),
+                tickbrew_proto::AccountSettings {
+                    authority: Authority::Own,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        let mut env = clx.env(Duration::ZERO);
+        env.settings = Some(&settings);
+        let mut run = clx_start(
+            &PanicSpec {
+                command_id: "accounts".into(),
+                accounts: vec![dev_account(), second],
+                commands: Arc::clone(&clx.commands),
+            },
+            &env,
+        );
+        // Subsequent environment settings cannot change the run's accepted authority.
+        settings.get_mut("SIM-002").unwrap().authority = Authority::Full;
+        let mut env = clx.env(Duration::ZERO);
+        env.settings = Some(&settings);
+        assert!(!clx_step(&mut run, &env));
+        assert!(clx_step(&mut run, &env));
+        assert_eq!(
+            sent.borrow()
+                .iter()
+                .filter(|c| matches!(c, TradingCommand::SubmitOrder(_)))
+                .count(),
+            1
+        );
+        let messages: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+        let chunks: Vec<_> = messages
+            .iter()
+            .filter(|m| matches!(m, EngineMessage::ClxSummary { .. }))
+            .collect();
+        assert!(chunks.len() > 1);
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert!(
+                tickbrew_proto::encode_engine(chunk).unwrap().len()
+                    <= tickbrew_proto::MAX_LINE_BYTES
+            );
+            assert!(
+                matches!(chunk, EngineMessage::ClxSummary {last, ..} if *last == (index + 1 == chunks.len()))
+            );
+        }
+        let results: Vec<_> = chunks
+            .iter()
+            .flat_map(|m| match m {
+                EngineMessage::ClxSummary { results, .. } => results.iter(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(results.len(), 702);
+        assert!(
+            results[..700]
+                .iter()
+                .all(|r| r.outcome == ClxOutcome::LeftUnknownOwner)
+        );
+        assert_eq!(results[700].outcome, ClxOutcome::Unknown);
+        assert_eq!(results[701].outcome, ClxOutcome::LeftExternal);
+    }
+
+    #[test]
+    fn clx_own_leaves_unowned_without_waiting_or_sending() {
+        let cancels = capture_cancels();
+        let (cache, _) = cache_with_position("EXTERNAL");
+        add_limit(&cache, "outside", "EXTERNAL");
+        accepted(&cache, "outside");
+        let mut clx = Clx::new(cache);
+        let settings = [(
+            "SIM-001".into(),
+            tickbrew_proto::AccountSettings {
+                authority: Authority::Own,
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        let mut env = clx.env(LONG);
+        env.settings = Some(&settings);
+        let mut run = clx_start(
+            &PanicSpec {
+                command_id: "own".into(),
+                accounts: vec![dev_account()],
+                commands: Arc::clone(&clx.commands),
+            },
+            &env,
+        );
+        assert!(
+            cancels.borrow().is_empty(),
+            "unowned orders must never be canceled"
+        );
+        for _ in 0..3 {
+            if clx_step(&mut run, &env) {
+                break;
+            }
+        }
+        let messages: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+        let results: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match m {
+                EngineMessage::ClxSummary { results, .. } => Some(results),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert_eq!(
+                serde_json::to_value(result.outcome).unwrap(),
+                "left_unknown_owner"
+            );
+            assert!(result.action.child_command_id.is_empty());
         }
     }
 
@@ -10316,6 +10753,7 @@ mod tests {
             children: 0,
         };
         let mut account = ClxAccount {
+            authority: Authority::Full,
             def: dev_account(),
             phase: ClxPhase::Cancel,
             since: std::time::Instant::now(),
@@ -11629,6 +12067,8 @@ mod tests {
     async fn pending_algorithm_proof(kind: OrderType, mode: u8) {
         use nautilus_trading::algorithm::ExecutionAlgorithm;
         let _guard = REPORT_NODE.lock().await;
+        let own_authority = mode == 26;
+        let mode = if own_authority { 19 } else { mode };
         // Modes 31 to 33 are 21 to 23 with the stored order read back from Valkey.
         let valkey = mode >= 30;
         let mode = if valkey { mode - 10 } else { mode };
@@ -11705,8 +12145,13 @@ mod tests {
                         } else {
                             let clx = Clx::new(Rc::clone(&cache));
                             rebuild_orders(&cache.borrow(), std::slice::from_ref(&account), &clx.commands, &clx.meta, &Watch::default()).unwrap();
-                            let mut run = clx.start("panic-restored-held", Duration::from_secs(60));
-                            while !clx_step(&mut run, &clx.env(Duration::from_secs(60))) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                            let settings = [(account.name.clone(), tickbrew_proto::AccountSettings {
+                                authority: if own_authority { Authority::Own } else { Authority::Full }, ..Default::default()
+                            })].into_iter().collect();
+                            let mut env = clx.env(Duration::from_secs(60));
+                            env.settings = Some(&settings);
+                            let mut run = clx_start(&PanicSpec {command_id: "panic-restored-held".into(), accounts: vec![account.clone()], commands: Arc::clone(&clx.commands)}, &env);
+                            while !clx_step(&mut run, &env) { tokio::time::sleep(Duration::from_millis(5)).await; }
                         }
                         while !cache.borrow().order(&id).unwrap().is_closed() { tokio::time::sleep(Duration::from_millis(5)).await; }
                         let lines: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -12961,6 +13406,7 @@ mod tests {
             );
             let external_cancels = RefCell::new(HashMap::new());
             let env = ClxEnv {
+                settings: None,
                 cache,
                 exec: None,
                 trader_id: trader,
@@ -15035,6 +15481,11 @@ mod tests {
     async fn restart_held_stop_can_be_modified_and_canceled() {
         pending_algorithm_proof(OrderType::Stop, 18).await;
     }
+    #[tokio::test]
+    async fn clx_own_cancels_restored_held_netting_stop() {
+        pending_algorithm_proof(OrderType::Stop, 26).await;
+    }
+
     #[tokio::test]
     async fn restart_clx_cancels_restored_held_stop() {
         pending_algorithm_proof(OrderType::Stop, 19).await;
