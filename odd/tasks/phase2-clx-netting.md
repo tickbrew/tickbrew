@@ -1067,3 +1067,6 @@ strategy applies when the maintainer asks to publish.
   recheck (`recheck-t11a1.md`): ten of eleven FIXED; the match by position could still take an add; and new defects, most of them from reading `order_details` at startup, which this contract asked for without
   saying what happens with a deal older than the window (a closed position would open again). Confirmed by reading; contract made precise. Second batch on Codex
   (`t11a1-fix3-prompt.md`) after its 5-hour window resets, then a recheck limited to it. Accepted limit: an old partial fill whose position is closed leaves the account `incomplete`.
+- **L89 (2026-12-23, maintainer).** "Cuando concluyan cualquier proceso que esté corriendo ahora, da mejor por concluido el thread (chat) y dejemos lo pendiente para otro
+  handoff.  Voy a cerrar el equipo, lo apagaré y continuaremos cuando vuelva a encender." The second correction of T11a1 had not started (it waited for Codex's quota) and was
+  stopped. Next step: run `t11a1-fix3-prompt.md` on Codex from `../tickbrew-codex61`.
