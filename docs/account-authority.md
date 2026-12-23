@@ -1,7 +1,7 @@
-# Account authority (design draft, phase 2, T10)
+# Account authority (phase 2, T10)
 
-Status: **draft for the maintainer; no code is written from it before their approval.** Source: L58 and L59 of
-`odd/tasks/phase2-clx-netting.md`. Once approved it amends `docs/virtualization-settings.md`,
+Status: **approved by the maintainer on 2026-12-22 (L73).** Source: L58, L59 and L73 of
+`odd/tasks/phase2-clx-netting.md`. It amends `docs/virtualization-settings.md`,
 `docs/netting-execution.md`, `docs/protocol-v1.md`, `docs/gateway-api-v1.md` and VISION.md.
 
 ## The setting
@@ -72,19 +72,19 @@ No existing account changes silently. When the engine reads a settings file with
 - With `own`, a CLX report names every position and order it left. The CLI prints them and exits 0 only when nothing of
   TickBrew's, and nothing of unknown owner, is left open.
 - External working orders are not shown by the Gateway today; only CLX sees them. This design adds them to the CLX
-  report. A list of them with a cancel for each one is a separate unit (question 2).
+  report; a list of them with a cancel for each one is unit T10d.
 
-## Questions for the maintainer
+## Maintainer choices (L73)
 
-1. With `own`, a CLX meets a position of unknown owner: leave it and report it first (recommended), or close it?
-2. A list of external working orders, each cancelable with `full`: in this phase (recommended, since `full` promises
-   control of what is found), or later with the client?
+1. With `full` a CLX closes everything, whoever opened it. With `own` it leaves a position of unknown owner and reports
+   it first.
+2. The list of external working orders, each cancelable with `full`, is part of this phase (T10d).
 
-## Units, after approval
+## Units
 
 | Unit | Crates | Risk |
 | --- | --- | --- |
 | T10a | ctrader-adapter: label sent and read; demo measurement | items 1, 2 |
 | T10b | proto, engine: `authority`, `owner`, CLX, single close, membership, settings migration | items 1, 2, 3 |
 | T10c | gateway, CLI: records, CLX report, exit codes, docs, VISION | item 2 |
-| T10d | external working orders: list and cancel, if approved | item 2 |
+| T10d | external working orders: list and cancel | item 2 |
