@@ -41,6 +41,9 @@ struct Shared {
     comparison: Option<CatchUpComparison>,
     generation: u64,
     permanent: bool,
+    /// The startup left out a deal of an open order, which no catch-up hands over: nothing but a
+    /// restart of the engine clears it.
+    startup_left_out: bool,
     complete_ms: Option<i64>,
     /// Start of the startup's deal window: only the startup decides about deals older than it.
     window_from_ms: Option<i64>,
@@ -90,7 +93,7 @@ impl SharedCatchUp {
         {
             return None;
         }
-        s.state = if agrees && !s.permanent {
+        s.state = if agrees && !s.permanent && !s.startup_left_out {
             AccountLinkState::Current
         } else {
             AccountLinkState::Incomplete
@@ -187,16 +190,15 @@ impl SharedCatchUp {
         window_from_ms: i64,
         ms: i64,
         deals: Vec<i64>,
-        permanent: bool,
+        left_out: bool,
     ) {
         let mut s = self.lock();
         s.window_from_ms = Some(window_from_ms);
         s.complete_ms = Some(ms);
         s.startup = Some(snapshot);
-        // Only a catch-up clears what is already known to differ.
-        s.permanent |= permanent;
+        s.startup_left_out |= left_out;
         // A lost link stays `catching_up`: that state refuses closes, `incomplete` does not.
-        if permanent && s.state == AccountLinkState::Current {
+        if left_out && s.state == AccountLinkState::Current {
             s.state = AccountLinkState::Incomplete;
         }
         s.delivered_deals.extend(deals.iter().copied());
@@ -349,9 +351,11 @@ async fn read(
         orders.insert(o.order_id, o.clone());
     }
     let node_orders = shared.open_orders().await?;
+    let mut delivered = seen.clone();
+    delivered.extend(&shared.lock().delivered_deals);
     let mut missing: HashSet<i64> = deals
         .iter()
-        .filter(|d| mapper.symbols.contains_key(&d.symbol_id))
+        .filter(|d| mapper.symbols.contains_key(&d.symbol_id) && !delivered.contains(&d.deal_id))
         .map(|d| d.order_id)
         .filter(|id| !orders.contains_key(id))
         .collect();
@@ -397,7 +401,7 @@ async fn read(
             orders.insert(o.order_id, o.clone());
         }
     }
-    let mut delivered = seen.clone();
+    // A startup may have delivered more while the details were read.
     delivered.extend(&shared.lock().delivered_deals);
     let matched = match_orders(&orders, &deals, &node_orders, mapper, &delivered);
     for n in &node_orders {
@@ -1018,7 +1022,7 @@ pub(super) async fn pump(
                         // What a deal left out of this comparison is compared again.
                         again |= !later.is_empty();
                         match result {
-                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later, later_symbols); }
+                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners_except(&snapshot.order, &snapshot.position, &later); shared.compare_again(snapshot, later, later_symbols); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
                         }
                         break;
