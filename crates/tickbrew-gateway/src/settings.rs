@@ -155,6 +155,13 @@ impl SettingsBook {
                 }
                 let Some(mut body) = directory.set_settings(account, persisted, &value["settings"])
                 else {
+                    if let Some(id) = id {
+                        eprintln!(
+                            "ignored account_settings {}: account {} is not announced",
+                            tickbrew_proto::settings::diagnostic_fragment(id),
+                            tickbrew_proto::settings::diagnostic_fragment(account)
+                        );
+                    }
                     return true;
                 };
                 if let Some(id) = id {
@@ -219,6 +226,68 @@ mod tests {
             directory.announce(&account, &[]);
         }
         directory
+    }
+
+    #[tokio::test]
+    async fn unannounced_settings_reply_is_logged_and_stays_unknown() {
+        const MARKER: &str = "TICKBREW_SETTINGS_DIAGNOSTIC_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::unannounced_settings_reply_is_logged_and_stays_unknown",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let log = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                log.contains("account_settings")
+                    && log.contains(ID)
+                    && log.contains("not announced"),
+                "{log}"
+            );
+            return;
+        }
+        let directory = directory();
+        let account = directory.by_wire("SIM-001").unwrap();
+        let before = directory
+            .set_settings("SIM-001", true, &json!({"warnings_confirm":"on"}))
+            .unwrap();
+        let link = EngineLink::detached();
+        let mut commands = link.attach_for_test();
+        let orders = OrderBook::new(Hub::default());
+        let body = json!({"command_id":ID,"settings":{"warnings_confirm":"off"}});
+        let mut request = Box::pin(link.settings().execute(
+            &link,
+            &orders,
+            &account,
+            &body,
+            Duration::from_millis(20),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("request should await engine"),
+            line = commands.recv() => assert!(line.is_some()),
+        }
+        assert!(link.settings().apply_value(&json!({"v":1,"type":"account_settings","command_id":ID,"account":"UNANNOUNCED","persisted":true,"settings":{"warnings_confirm":"off"}}), &directory, &PositionBook::new(Hub::default())));
+        let reply = request.await.unwrap();
+        assert_eq!(reply.status, StatusCode::ACCEPTED);
+        assert_eq!(reply.body["state"], "unknown");
+        assert_eq!(reply.body["command_id"], ID);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            directory
+                .set_settings("SIM-001", true, &json!({"warnings_confirm":"on"}))
+                .unwrap(),
+            before
+        );
     }
 
     #[tokio::test]

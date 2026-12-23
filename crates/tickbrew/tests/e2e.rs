@@ -5554,3 +5554,88 @@ fn netting_cli_end_to_end_on_a_hedging_simulator() {
             .all(|p| p["state"] == "closed" && p.get("virtual").is_none())
     );
 }
+
+#[test]
+fn unknown_settings_child_matches_other_unknown_paths_before_dispatch() {
+    let server = Server::real(None);
+    for child in ["settings/child", "balance/child", "unknown/child"] {
+        let path = format!("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/{child}");
+        let (status, body) = http(
+            server.addr,
+            "POST",
+            &path,
+            Some("dev-alice"),
+            Some("not json"),
+        );
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(server.post(&path, "dev-alice", &json!({"op":"set"})).0, 404);
+    }
+    assert_eq!(lines_in(&server.command_log()), 0);
+}
+
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn serve_cache_database_restores_resting_and_local_orders_over_http() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = std::env::var("TICKBREW_TEST_VALKEY").expect("set TICKBREW_TEST_VALKEY=host:port");
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port: u16 = port.parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gateway.json");
+    std::fs::write(&config, json!({
+        "users":[{"name":"alice","token":"dev-alice"}],
+        "accounts":[{"id":"SIM-001","owner":"alice","oms":"netting","currency":"USD","starting_balance":"1000000"}],
+        "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}],
+        "cache_database":{"type":"redis","host":host,"port":port}
+    }).to_string()).unwrap();
+    let args = vec![
+        "--config".into(),
+        config.to_str().unwrap().into(),
+        "--state-dir".into(),
+        dir.path().join("state").to_str().unwrap().into(),
+    ];
+    let mut first = Server::start(&args);
+    assert_eq!(first.submit("dev-alice", "SIM-001", ID_A, "50.00").0, 202);
+    first.wait_order("dev-alice", "SIM-001", ID_A, |o| o["state"] == "accepted");
+    let orders = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
+    assert_eq!(first.post(orders, "dev-alice", &json!({"op":"submit","command_id":ID_B,"instrument":"cfd/SYN","side":"buy","order_type":"stop","quantity":"1","trigger_price":"150.00","custody":"local"})).0, 202);
+    first.wait_order("dev-alice", "SIM-001", ID_B, |o| o["state"] == "emulated");
+    first.terminate();
+    let second = Server::start(&args);
+    // The Gateway starts after hello; retained snapshots are consumed by its link task.
+    second.wait_order("dev-alice", "SIM-001", ID_A, |o| o["state"] == "accepted");
+    second.wait_order("dev-alice", "SIM-001", ID_B, |o| o["state"] == "emulated");
+    let (status, body) = second.get(orders, Some("dev-alice"));
+    assert_eq!(status, 200);
+    let restored = body["orders"].as_array().unwrap();
+    assert_eq!(restored.len(), 2, "{body}");
+    for (id, custody, state) in [(ID_A, "venue", "accepted"), (ID_B, "local", "emulated")] {
+        let order = restored
+            .iter()
+            .find(|o| o["command_id"] == id)
+            .expect("restored command_id");
+        assert_eq!(order["custody"], custody);
+        assert_eq!(order["state"], state);
+    }
+    assert_eq!(
+        second
+            .post(
+                &format!("{orders}/{ID_A}"),
+                "dev-alice",
+                &json!({"op":"cancel","command_id":ID_C})
+            )
+            .0,
+        202
+    );
+    second.wait_order("dev-alice", "SIM-001", ID_A, |o| o["state"] == "canceled");
+    let (_, body) = second.get(orders, Some("dev-alice"));
+    assert_eq!(body["orders"].as_array().unwrap().len(), 2);
+    assert!(
+        body["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["command_id"] == ID_B && o["state"] == "emulated")
+    );
+}

@@ -4257,7 +4257,8 @@ fn order_snapshot(order: &OrderAny, meta: &OrderMeta) -> Result<EngineMessage, S
             order.avg_px().map(average)
         },
         custody,
-        stop_in_market: (custody == Custody::Venue
+        stop_in_market: (!meta.local
+            && custody == Custody::Venue
             && order.exec_algorithm_id().is_none()
             && closes_position.is_none()
             && matches!(ty, OrderType::Stop | OrderType::StopLimit))
@@ -8135,6 +8136,7 @@ mod tests {
         assert_eq!(json["price"], "112.00");
         assert_eq!(json["trigger_price"], "111.00");
         assert_eq!(json["custody"], "venue");
+        assert!(json["stop_in_market"].is_null());
     }
 
     #[test]

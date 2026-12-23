@@ -168,6 +168,9 @@ fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::R
         return Ok(PathBuf::from(base).join("tickbrew"));
     }
     if let Some(base) = home.filter(|base| !base.is_empty()) {
+        if !Path::new(&base).is_absolute() {
+            bail!("HOME must be absolute; pass --state-dir");
+        }
         return Ok(PathBuf::from(base).join(".local/state/tickbrew"));
     }
     bail!("cannot determine persistent state directory; pass --state-dir")
@@ -498,6 +501,17 @@ mod tests {
                 .to_string()
                 .contains("--state-dir")
         );
+    }
+
+    #[test]
+    fn relative_home_is_refused_and_named() {
+        for xdg in [None, Some("relative")] {
+            let error = resolve_state_dir(xdg.map(OsString::from), Some("relative-home".into()))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("HOME"), "{error}");
+            assert!(error.contains("--state-dir"), "{error}");
+        }
     }
 
     #[test]

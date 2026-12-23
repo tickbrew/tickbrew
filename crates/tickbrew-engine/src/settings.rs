@@ -97,8 +97,9 @@ impl SettingsStore {
                         .map_err(|(_, e)| format!("{}: {account}: {e}", path.display()))?;
                 } else {
                     eprintln!(
-                        "tickbrew-engine: {}: preserving unconfigured account {account}",
-                        path.display()
+                        "tickbrew-engine: {}: preserving unconfigured account {}",
+                        path.display(),
+                        tickbrew_proto::settings::diagnostic_fragment(&account)
                     );
                     store.unconfigured.insert(account, values);
                 }
@@ -224,6 +225,45 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn startup_diagnostic_truncates_unconfigured_account() {
+        const MARKER: &str = "TICKBREW_DIAGNOSTIC_CHILD";
+        let account = "x".repeat(1000);
+        if std::env::var_os(MARKER).is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            std::fs::write(
+                &path,
+                serde_json::json!({"v":1,"accounts":{account:{}}}).to_string(),
+            )
+            .unwrap();
+            assert!(load(&path).is_ok());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "settings::tests::startup_diagnostic_truncates_unconfigured_account",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let log = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            log.contains(&tickbrew_proto::settings::diagnostic_fragment(&account)),
+            "{log}"
+        );
+        assert!(!log.contains(&account), "{log}");
+        assert_eq!(
+            log.lines()
+                .filter(|line| line.contains("preserving unconfigured account"))
+                .count(),
+            1
+        );
+    }
+
     fn load(path: &Path) -> Result<SettingsStore, String> {
         SettingsStore::load(Some(path), ["SIM-001".to_owned()])
     }

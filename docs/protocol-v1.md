@@ -378,9 +378,10 @@ the wire; none is lost or sent twice between them. An engine with no such order 
 - `filled_qty` is `"0"` before the first fill; `avg_px` is `null` before the first fill. The snapshot carries no list
   of earlier fills.
 - `venue_order_id` is `null` before the venue acknowledged the order. `closes_position` is the position a close
-  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` with `venue` custody
-  that is not a close, else `null`. `reduce_only` is `true` for a close and for a `together` conversion's market
-  order.
+  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` submitted
+  with `venue` custody that is not a close or a netting algorithm order, else `null`.
+  An order submitted with local custody keeps `stop_in_market: null` after release. `reduce_only` is `true` for a
+  close and for a `together` conversion's market order.
 
 ### `account_settings`
 

@@ -19,7 +19,8 @@ what the engine reported.
   `--settings-file <state-dir>/account-settings.json` (`docs/virtualization-settings.md` § Storage). Default:
   `$XDG_STATE_HOME/tickbrew` when `XDG_STATE_HOME` is set to an absolute path (an empty or relative value is
   ignored, per the XDG specification), else `$HOME/.local/state/tickbrew`; with neither, a spawning `serve` exits
-  nonzero naming `--state-dir`. It is created or checked like the runtime directory (mode `0700`, owned by the caller,
+  nonzero naming `--state-dir`. A relative `HOME` is refused with an error naming `HOME` and `--state-dir`.
+  It is created or checked like the runtime directory (mode `0700`, owned by the caller,
   not a symlink). `--state-dir` with `--no-spawn-engine` is a usage error (that engine has its own command line).
   Two spawning `serve` processes need distinct state directories as well as distinct runtime directories: the second
   engine refuses to start on the settings file's lock and names the file. Tests and isolated sessions pass their own
@@ -205,7 +206,7 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   held locally").
 - A local submit with `stop_in_market` is `400` `invalid` ("stop_in_market does not apply to local custody"): the
   emulator decides when a crossed trigger releases (phase 1 verifies it). The order record's `stop_in_market` is
-  `null`, and a modify's `stop_in_market` is ignored while the engine holds the order.
+  `null`, including after release, and a modify's `stop_in_market` is ignored while the engine holds the order.
 - Cancel and modify use the same paths and rules as for any order; the engine routes them to the emulator while it
   holds the order.
 - When the emulator releases the order, NautilusTrader sends it as a market order (from `stop`, and from `limit`:

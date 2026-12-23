@@ -2336,6 +2336,156 @@ mod tests {
     }
 
     #[test]
+    fn close_reservation_covers_every_working_and_terminal_state() {
+        for state in [
+            "forwarded",
+            "received",
+            "submitted",
+            "accepted",
+            "triggered",
+            "emulated",
+            "released",
+            "pending_update",
+            "pending_cancel",
+            "partially_filled",
+            "filled",
+            "canceled",
+            "expired",
+            "denied",
+            "rejected",
+            "refused",
+            "unknown",
+        ] {
+            let book = OrderBook::new(Hub::default());
+            book.set_link_up();
+            let close = |id: &str| NewOrder {
+                closes_position: Some("P-1".into()),
+                ..new_order(id)
+            };
+            assert!(matches!(book.submit(close("aa")), Submitted::New(_)));
+            match state {
+                "forwarded" => {}
+                "received" => {
+                    book.apply_engine(&EngineMessage::CommandReceived {
+                        command_id: "aa".into(),
+                        client_order_id: "O-1".into(),
+                        duplicate: false,
+                    });
+                }
+                "unknown" => book.deadline_expired("aa"),
+                "refused" => {
+                    book.apply_engine(&EngineMessage::Error {
+                        command_id: Some("aa".into()),
+                        code: tickbrew_proto::ErrorCode::InvalidValue,
+                        message: "refused".into(),
+                    });
+                }
+                _ => {
+                    let mut snapshot = serde_json::to_value(restored_snapshot("aa")).unwrap();
+                    snapshot["status"] = json!(state);
+                    restore(
+                        &book,
+                        &serde_json::from_value(snapshot).unwrap(),
+                        Some("SIM-001"),
+                    );
+                }
+            }
+            let order = book.order_of_account("SIM-001", "aa").unwrap();
+            assert_eq!(serde_json::to_value(order.state).unwrap(), state);
+            let result = book.submit(close("bb"));
+            let working = matches!(
+                state,
+                "forwarded"
+                    | "received"
+                    | "submitted"
+                    | "accepted"
+                    | "triggered"
+                    | "emulated"
+                    | "released"
+                    | "pending_update"
+                    | "pending_cancel"
+                    | "partially_filled"
+            );
+            if working {
+                assert!(matches!(result, Submitted::CloseInFlight), "{state}");
+                assert!(book.order_of_account("SIM-001", "bb").is_none());
+            } else {
+                assert!(matches!(result, Submitted::New(_)), "{state}");
+            }
+        }
+    }
+
+    #[test]
+    fn same_state_snapshot_updates_fields_without_history_or_late_change() {
+        for late in [false, true] {
+            let book = OrderBook::new(Hub::default());
+            book.set_link_up();
+            book.submit(new_order("aa"));
+            if late {
+                book.deadline_expired("aa");
+            }
+            restore(&book, &restored_snapshot("aa"), Some("SIM-001"));
+            let before = book.order_of_account("SIM-001", "aa").unwrap();
+            assert_eq!(before.late, late);
+            let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+            let mut value = serde_json::to_value(restored_snapshot("aa")).unwrap();
+            value["quantity"] = json!("20");
+            value["price"] = json!("103");
+            value["filled_qty"] = json!("3");
+            value["ts_event"] = json!(99);
+            restore(
+                &book,
+                &serde_json::from_value(value).unwrap(),
+                Some("SIM-001"),
+            );
+            let after = book.order_of_account("SIM-001", "aa").unwrap();
+            assert_eq!(
+                serde_json::to_value(&after.history).unwrap(),
+                serde_json::to_value(&before.history).unwrap()
+            );
+            assert_eq!(after.late, late);
+            assert_eq!(after.quantity, "20");
+            assert_eq!(after.price.as_deref(), Some("103"));
+            assert_eq!(after.filled_quantity.as_deref(), Some("3"));
+            assert_eq!(*rx.try_recv().unwrap(), update_message(&after));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn unknown_id_terminal_snapshot_is_stored_without_reservation_or_forwarding() {
+        for state in ["filled", "canceled", "expired", "denied", "rejected"] {
+            let book = OrderBook::new(Hub::default());
+            book.set_link_up();
+            let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+            let mut value = serde_json::to_value(restored_snapshot("aa")).unwrap();
+            value["status"] = json!(state);
+            let forwarded = book.apply_engine_with_close(
+                &serde_json::from_value(value).unwrap(),
+                Some(new_order("aa")),
+            );
+            assert!(forwarded.is_empty());
+            let stored = book.order_of_account("SIM-001", "aa").unwrap();
+            assert!(stored.state.is_terminal());
+            assert_eq!(serde_json::to_value(stored.state).unwrap(), state);
+            assert_eq!(stored.history.len(), 1);
+            assert_eq!(*rx.try_recv().unwrap(), update_message(&stored));
+            assert!(rx.try_recv().is_err());
+            assert!(matches!(
+                book.submit(NewOrder {
+                    closes_position: Some("P-1".into()),
+                    ..new_order("bb")
+                }),
+                Submitted::New(_)
+            ));
+            assert!(matches!(
+                book.dispatch("SIM-001", "aa", CommandOp::Cancel, "cancel", None),
+                Dispatched::Refused(_)
+            ));
+        }
+    }
+
+    #[test]
     fn restored_close_reserves_its_position() {
         let book = OrderBook::new(Hub::default());
         book.set_link_up();
