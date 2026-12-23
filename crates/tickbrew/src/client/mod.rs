@@ -53,6 +53,8 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (watch: snapshot, then order_update)
+  adapter:/<account>/external_orders            external working orders (watch: snapshot, then external_order_update)
+  adapter:/<account>/external_orders/<order_id> one external order (watch: snapshot, then external_order_update; exec cancel)
   adapter:/<account>/positions                  positions, open and closed; virtual with netting (watch: snapshot, then position_update)
   adapter:/<account>/positions/<position_id>    close a position or keep a virtual side (exec only)
   adapter:/<account>/instruments                the instruments the account trades (read only)
@@ -112,6 +114,9 @@ pub fn help(command: &str) -> String {
              A cancel or modify is followed until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
              adapter:/<account>/orders/<order command_id>).\n\n\
+             An external-order cancel ({{\"op\":\"cancel\"}} on adapter:/<account>/external_orders/<order_id>) follows\n\
+             the record until the cancel ends: canceled exits 0; rejected, refused or filled first exits 6; unknown\n\
+             exits 5.\n\n\
              A limit, stop or stop_limit submit takes an optional \"custody\": \"venue\" (default) or \"local\".\n\
              With local custody the engine's OrderEmulator holds the order until the bid/ask reaches its price or trigger.\n\
              \"stop_in_market\" does not apply to local custody.\n\n\
@@ -690,5 +695,16 @@ mod authority_tests {
         assert!(text.contains("filled or left_external"));
         assert!(text.contains("left_unknown_owner"));
         assert!(text.contains("wins over 6"));
+    }
+
+    #[test]
+    fn help_lists_external_orders_resource() {
+        for cmd in ["read", "watch", "exec"] {
+            let text = super::help(cmd);
+            assert!(
+                text.contains("external_orders"),
+                "{cmd} help must list external_orders"
+            );
+        }
     }
 }

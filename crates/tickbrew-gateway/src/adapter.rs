@@ -17,11 +17,15 @@ use crate::{
     access::{AccessControl, Requirement, Right},
     directory::{DirAccount, Directory},
     error::ApiError,
+    external_orders::{CancelDispatched, ExternalOrderBook},
     link::EngineLink,
     market::Market,
     module::{Caller, ExecReply, Module, Op, WatchSource},
     names::{adapter_name, decode_segment, encode_segment},
-    orders::{CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted, VirtualTarget},
+    orders::{
+        CommandOp, Dispatched, NewOrder, OrderBook, Requested, Submitted, VirtualTarget,
+        schedule_deadline,
+    },
     positions::{PositionBook, PositionState, VirtualRecordState},
 };
 
@@ -76,6 +80,8 @@ enum Below {
     Settings,
     Orders,
     Order(String),
+    ExternalOrders,
+    ExternalOrder(String),
     Positions,
     Position(String),
     RawPositions,
@@ -91,6 +97,7 @@ pub struct Adapter {
     access: Arc<AccessControl>,
     directory: Arc<Directory>,
     orders: Arc<OrderBook>,
+    external_orders: Arc<ExternalOrderBook>,
     positions: Arc<PositionBook>,
     market: Arc<Market>,
     engine: EngineLink,
@@ -106,6 +113,7 @@ impl Adapter {
         access: Arc<AccessControl>,
         directory: Arc<Directory>,
         orders: Arc<OrderBook>,
+        external_orders: Arc<ExternalOrderBook>,
         positions: Arc<PositionBook>,
         market: Arc<Market>,
         engine: EngineLink,
@@ -118,6 +126,7 @@ impl Adapter {
             access,
             directory,
             orders,
+            external_orders,
             positions,
             market,
             engine,
@@ -148,6 +157,8 @@ impl Adapter {
             [g] if g == "settings" => Below::Settings,
             [g] if g == "orders" => Below::Orders,
             [g, id] if g == "orders" => Below::Order(id.clone()),
+            [g] if g == "external_orders" => Below::ExternalOrders,
+            [g, id] if g == "external_orders" => Below::ExternalOrder(id.clone()),
             [g] if g == "positions" => Below::Positions,
             [g, id] if g == "positions" => Below::Position(id.clone()),
             [g] if g == "raw_positions" => Below::RawPositions,
@@ -546,10 +557,8 @@ impl Adapter {
                 // One write, never repeated: a failed or lost write ends as `unknown`.
                 self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
-                let deadline = self.deadline;
                 let id = order.command_id.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(deadline).await;
+                schedule_deadline(self.deadline, move || {
                     orders.deadline_expired(&id);
                 });
                 Ok(ExecReply {
@@ -646,15 +655,62 @@ impl Adapter {
             Dispatched::New(order, command) => {
                 self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
-                let deadline = self.deadline;
                 let id = command_id.to_owned();
-                tokio::spawn(async move {
-                    tokio::time::sleep(deadline).await;
+                schedule_deadline(self.deadline, move || {
                     orders.command_deadline_expired(&id);
                 });
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order, "command": command}),
+                })
+            }
+        }
+    }
+
+    fn cancel_external_order(
+        &self,
+        account: &DirAccount,
+        order_id: &str,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let line = encode_gateway(&GatewayMessage::CancelExternalOrder {
+            command_id: command_id.to_owned(),
+            account: account.wire_id.clone(),
+            order_id: order_id.to_owned(),
+        })
+        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        match self
+            .external_orders
+            .cancel(&self.orders, &account.key, order_id, command_id)
+        {
+            CancelDispatched::Duplicate(record) => Ok(ExecReply {
+                status: StatusCode::OK,
+                body: json!({"external_order": record}),
+            }),
+            CancelDispatched::Conflict => Err(ApiError::conflict(
+                "command_id is already in use for another command",
+            )),
+            CancelDispatched::NotFound => Err(ApiError::not_found(format!(
+                "unknown external order {order_id}"
+            ))),
+            CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
+            CancelDispatched::LinkDown => Err(ApiError::engine_unavailable(
+                "the engine link is down; the command was not forwarded",
+            )),
+            CancelDispatched::New(record) => {
+                self.engine.send_line(line);
+                let external_orders = Arc::clone(&self.external_orders);
+                let id = command_id.to_owned();
+                schedule_deadline(self.deadline, move || {
+                    external_orders.deadline_expired(&id);
+                });
+                Ok(ExecReply {
+                    status: StatusCode::ACCEPTED,
+                    body: json!({"external_order": record}),
                 })
             }
         }
@@ -747,6 +803,8 @@ impl Module for Adapter {
                 Op::Watch,
                 Below::Orders
                 | Below::Order(_)
+                | Below::ExternalOrders
+                | Below::ExternalOrder(_)
                 | Below::Positions
                 | Below::RawPositions
                 | Below::Balance
@@ -754,7 +812,7 @@ impl Module for Adapter {
                 | Below::Quotes(..),
             ) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found(
-                "only orders, positions, balance, settings and quotes can be watched",
+                "only orders, external_orders, positions, balance, settings and quotes can be watched",
             )),
             // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
             // the path is rejected by `exec`, after authorization.
@@ -818,6 +876,17 @@ impl Module for Adapter {
                 .balance(&account.key)
                 .ok_or_else(|| ApiError::not_found("no balance reported yet")),
             Below::Orders => Ok(json!({"orders": self.orders.orders_of(&account.key)})),
+            Below::ExternalOrders => Ok(json!({
+                "external_orders": self.external_orders.list_of(&account.key)
+            })),
+            Below::ExternalOrder(order_id) => {
+                match self.external_orders.get(&account.key, &order_id) {
+                    Some(record) => Ok(json!({"external_order": record})),
+                    None => Err(ApiError::not_found(format!(
+                        "unknown external order {order_id}"
+                    ))),
+                }
+            }
             Below::Positions => Ok(json!({"positions": self.positions.list_of(&account.key)})),
             Below::RawPositions => {
                 Ok(json!({"positions": self.positions.positions_of(&account.key)}))
@@ -899,6 +968,28 @@ impl Module for Adapter {
                     .ok_or_else(|| ApiError::not_found(format!("unknown order {order_id}")))?;
                 Ok(WatchSource {
                     initial: vec![json!({"type": "snapshot", "order": order})],
+                    rx,
+                    conflate_ms: None,
+                })
+            }
+            Below::ExternalOrders => {
+                let (external_orders, rx) =
+                    self.external_orders.snapshot_and_subscribe(&account.key);
+                Ok(WatchSource {
+                    initial: vec![json!({"type": "snapshot", "external_orders": external_orders})],
+                    rx,
+                    conflate_ms: None,
+                })
+            }
+            Below::ExternalOrder(order_id) => {
+                let (external_order, rx) = self
+                    .external_orders
+                    .single_snapshot_and_subscribe(&account.key, &order_id)
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!("unknown external order {order_id}"))
+                    })?;
+                Ok(WatchSource {
+                    initial: vec![json!({"type": "snapshot", "external_order": external_order})],
                     rx,
                     conflate_ms: None,
                 })
@@ -987,6 +1078,9 @@ impl Module for Adapter {
                     CommandOp::Modify
                 };
                 self.command(&caller.user, &account, &order_id, op, &body)
+            }
+            (Some("cancel"), Below::ExternalOrder(order_id)) => {
+                self.cancel_external_order(&account, &order_id, &body)
             }
             _ => Err(ApiError::invalid("this op is not available on this path")),
         }
@@ -1083,6 +1177,7 @@ mod tests {
         );
         let orders = Arc::new(OrderBook::new(hub.clone()));
         orders.set_link_up();
+        let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
         let positions = Arc::new(PositionBook::new(hub.clone()));
         let adapter = Adapter::new(
             vec!["alice".into()],
@@ -1090,6 +1185,7 @@ mod tests {
             access,
             directory,
             orders.clone(),
+            external_orders,
             positions.clone(),
             Arc::new(Market::new(hub)),
             EngineLink::detached(),
@@ -1304,6 +1400,7 @@ mod netting_tests {
         access: Arc<AccessControl>,
         directory: Arc<Directory>,
         orders: Arc<OrderBook>,
+        external_orders: Arc<ExternalOrderBook>,
         positions: Arc<PositionBook>,
         market: Arc<Market>,
         link: EngineLink,
@@ -1313,10 +1410,12 @@ mod netting_tests {
         seq: u64,
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn engine_link(
         dir: &tempfile::TempDir,
         n: u64,
         orders: &Arc<OrderBook>,
+        external_orders: &Arc<ExternalOrderBook>,
         positions: &Arc<PositionBook>,
         market: &Arc<Market>,
         directory: &Arc<Directory>,
@@ -1346,6 +1445,7 @@ mod netting_tests {
             timing,
             Duration::from_secs(60),
             orders.clone(),
+            external_orders.clone(),
             positions.clone(),
             market.clone(),
             directory.clone(),
@@ -1364,18 +1464,29 @@ mod netting_tests {
                 HashMap::from([("SIM-001".into(), "alice".into())]),
             ));
             let orders = Arc::new(OrderBook::new(hub.clone()));
+            let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
             let positions = Arc::new(PositionBook::new(hub.clone()));
             let market = Arc::new(Market::new(hub));
             let link = EngineLink::detached();
             let dir = tempfile::tempdir().unwrap();
-            let (from_gateway, to_gateway) =
-                engine_link(&dir, 0, &orders, &positions, &market, &directory, &link).await;
+            let (from_gateway, to_gateway) = engine_link(
+                &dir,
+                0,
+                &orders,
+                &external_orders,
+                &positions,
+                &market,
+                &directory,
+                &link,
+            )
+            .await;
             let adapter = Arc::new(Adapter::new(
                 vec!["alice".into()],
                 HashMap::new(),
                 access.clone(),
                 directory.clone(),
                 orders.clone(),
+                external_orders.clone(),
                 positions.clone(),
                 market.clone(),
                 link.clone(),
@@ -1387,6 +1498,7 @@ mod netting_tests {
                 access,
                 directory,
                 orders,
+                external_orders,
                 positions,
                 market,
                 link,
@@ -1451,6 +1563,7 @@ mod netting_tests {
                 &self.dir,
                 self.seq,
                 &self.orders,
+                &self.external_orders,
                 &self.positions,
                 &self.market,
                 &self.directory,
@@ -2764,5 +2877,538 @@ mod netting_tests {
         assert_eq!(order["commands"][0]["state"], "rejected");
         assert_eq!(order["commands"][0]["reason"], "already denied");
         assert_eq!(watch.rx.try_recv().unwrap()["order"], order);
+    }
+
+    fn ext_order(order_id: &str, state: &str, ts_event: u64, cancel: Value) -> Value {
+        json!({
+            "v": 1,
+            "type": "external_order",
+            "account": "SIM-001",
+            "symbol": "SYN",
+            "order_id": order_id,
+            "venue_order_id": format!("V-{order_id}"),
+            "owner": "external",
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": "10",
+            "filled_qty": "0",
+            "price": "99.50",
+            "trigger_price": null,
+            "state": state,
+            "reduce_only": false,
+            "cancel": cancel,
+            "ts_event": ts_event,
+        })
+    }
+
+    async fn http_raw(
+        address: std::net::SocketAddr,
+        token: Option<&str>,
+        method: &str,
+        tail: &str,
+        body: &str,
+    ) -> u16 {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let auth = token
+            .map(|t| format!("authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "{method} /v1/ns/adapter{BASE}/{tail} HTTP/1.1\r\nhost: x\r\n{auth}\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        reply.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn external_orders_list_order_watch_and_terminal_removal() {
+        let mut f = Fixture::new().await;
+        // First appearance timestamps arrive out of order: E2 (ts 100) must sort before E1 (ts 200).
+        f.engine(&[
+            ext_order("E1", "working", 200, Value::Null),
+            ext_order("E2", "working", 100, Value::Null),
+        ])
+        .await;
+        // Updating E2 with a higher ts_event keeps its first-appearance order.
+        let mut e2_partial = ext_order("E2", "working", 300, Value::Null);
+        e2_partial["filled_qty"] = json!("3");
+        f.engine(&[e2_partial]).await;
+
+        let list = f.read("external_orders").await;
+        let items = list["external_orders"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["order_id"], "E2");
+        assert_eq!(items[0]["path"], ACCOUNT);
+        assert_eq!(items[0]["filled_qty"], "3");
+        assert_eq!(items[0]["ts_event"], 300);
+        assert_eq!(items[0].get("account"), None);
+        assert_eq!(items[1]["order_id"], "E1");
+        assert_eq!(items[1]["path"], ACCOUNT);
+
+        // `<account>/orders` does not list external orders.
+        assert_eq!(f.read("orders").await["orders"], json!([]));
+
+        // Watch snapshot and single terminal emission before leaving the list.
+        let mut list_watch = f.watch("external_orders").await;
+        assert_eq!(list_watch.initial[0]["type"], "snapshot");
+        assert_eq!(
+            list_watch.initial[0]["external_orders"],
+            list["external_orders"]
+        );
+
+        let mut single_watch = f.watch("external_orders/E2").await;
+        assert_eq!(single_watch.initial[0]["type"], "snapshot");
+        assert_eq!(single_watch.initial[0]["external_order"]["order_id"], "E2");
+
+        let ended = ext_order("E2", "filled", 400, Value::Null);
+        f.engine(&[ended.clone(), ended]).await;
+        let update = list_watch.rx.try_recv().unwrap();
+        assert_eq!(update["type"], "external_order_update");
+        assert_eq!(update["external_order"]["order_id"], "E2");
+        assert_eq!(update["external_order"]["state"], "filled");
+        assert!(
+            list_watch.rx.try_recv().is_err(),
+            "ended order must be sent once"
+        );
+        let single_update = single_watch.rx.try_recv().unwrap();
+        assert_eq!(single_update["type"], "external_order_update");
+        assert_eq!(single_update["external_order"]["state"], "filled");
+        assert!(single_watch.rx.try_recv().is_err());
+
+        // E2 left the working list, while its final state stays readable at its own path.
+        let after = f.read("external_orders").await;
+        assert_eq!(after["external_orders"].as_array().unwrap().len(), 1);
+        assert_eq!(after["external_orders"][0]["order_id"], "E1");
+        assert_eq!(
+            f.read("external_orders/E2").await["external_order"]["state"],
+            "filled"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_orders_link_loss_and_reconnect_replay_settle_list() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 200, Value::Null),
+        ])
+        .await;
+        let mut list_watch = f.watch("external_orders").await;
+        f.lose_link().await;
+        let lost = f.read("external_orders").await;
+        assert_eq!(lost["external_orders"].as_array().unwrap().len(), 2);
+        assert_eq!(lost["external_orders"][0]["state"], "unknown");
+        assert_eq!(lost["external_orders"][1]["state"], "unknown");
+        let mut lost_events = Vec::new();
+        while let Ok(msg) = list_watch.rx.try_recv() {
+            lost_events.push((*msg).clone());
+        }
+        assert_eq!(lost_events.len(), 2);
+        assert!(
+            lost_events
+                .iter()
+                .all(|m| m["type"] == "external_order_update"
+                    && m["external_order"]["state"] == "unknown")
+        );
+
+        // Reconnect replays only E1; E2 is no longer reported and leaves the list.
+        f.reconnect().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+        let settled = f.read("external_orders").await;
+        assert_eq!(settled["external_orders"].as_array().unwrap().len(), 1);
+        assert_eq!(settled["external_orders"][0]["order_id"], "E1");
+        assert_eq!(settled["external_orders"][0]["state"], "working");
+        let mut last = Value::Null;
+        while let Ok(msg) = list_watch.rx.try_recv() {
+            last = (*msg).clone();
+        }
+        assert_eq!(last["type"], "snapshot");
+        assert_eq!(last["external_orders"], settled["external_orders"]);
+
+        // Reconnect with zero external orders drops E1 once replay finishes (pong).
+        f.lose_link().await;
+        assert_eq!(
+            f.read("external_orders").await["external_orders"][0]["state"],
+            "unknown"
+        );
+        f.reconnect().await;
+        f.engine(&[json!({"v": 1, "type": "pong", "nonce": 1})])
+            .await;
+        assert_eq!(
+            f.read("external_orders").await["external_orders"],
+            json!([])
+        );
+    }
+
+    #[tokio::test]
+    async fn external_order_cancel_errors_idempotency_shared_registry_and_deadline() {
+        let mut f = Fixture::new().await;
+        let not_found = Err((404, "not_found".to_owned()));
+        let conflict = Err((409, "conflict".to_owned()));
+        let invalid = Err((400, "invalid".to_owned()));
+
+        // Unknown order -> 404.
+        assert_eq!(
+            f.exec(
+                "external_orders/NOPE",
+                json!({"op":"cancel","command_id":id(1)})
+            )
+            .await,
+            not_found
+        );
+        f.nothing_sent().await;
+
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 200, Value::Null),
+        ])
+        .await;
+
+        // Wrong op -> 400.
+        assert_eq!(
+            f.exec(
+                "external_orders/E1",
+                json!({"op":"modify","command_id":id(1)})
+            )
+            .await,
+            invalid
+        );
+        f.nothing_sent().await;
+
+        // Valid cancel -> 202, cancel.state = pending, forwards cancel_external_order.
+        let (status, body) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(body["external_order"]["order_id"], "E1");
+        assert_eq!(body["external_order"]["cancel"]["command_id"], id(1));
+        assert_eq!(body["external_order"]["cancel"]["state"], "pending");
+        assert_eq!(
+            f.sent().await,
+            json!({"v":1,"type":"cancel_external_order","command_id":id(1),"account":"SIM-001","order_id":"E1"})
+        );
+
+        // Same command_id (case-insensitive) and same operation -> 200 current state, nothing sent.
+        let (status, dup) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1).to_uppercase()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(dup, body);
+        f.nothing_sent().await;
+
+        // Same command_id on another external order -> 409 conflict.
+        assert_eq!(
+            f.exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(1)})
+            )
+            .await,
+            conflict
+        );
+        // Same command_id reused as an order submit -> 409 conflict (shared registry).
+        assert_eq!(
+            f.exec(
+                "orders",
+                json!({"op":"submit","command_id":id(1),"instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.00"})
+            )
+            .await,
+            conflict
+        );
+        // Second cancel with a new command_id while pending -> 409 conflict.
+        assert_eq!(
+            f.exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(2)})
+            )
+            .await,
+            conflict
+        );
+        f.nothing_sent().await;
+
+        // Engine error -> cancel.state = refused with code and message in reason.
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(1),
+            "code": "not_owned",
+            "message": "order E1 is not owned by TickBrew"
+        })])
+        .await;
+        let refused = f.read("external_orders/E1").await;
+        assert_eq!(refused["external_order"]["cancel"]["state"], "refused");
+        assert_eq!(
+            refused["external_order"]["cancel"]["reason"],
+            "not_owned: order E1 is not owned by TickBrew"
+        );
+
+        // After refusal, a new cancel is allowed; expire its deadline and verify unknown + manual retry.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(3)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        // Engine ack + pending projection do NOT clear the deadline.
+        f.engine(&[
+            json!({"v":1,"type":"command_received","command_id":id(3),"client_order_id":"E1","duplicate":false}),
+            ext_order("E1", "working", 250, json!({"command_id":id(3),"state":"pending","reason":null})),
+        ])
+        .await;
+        f.external_orders.deadline_expired(&id(3));
+        assert_eq!(
+            f.read("external_orders/E1").await["external_order"]["cancel"]["state"],
+            "unknown"
+        );
+        f.nothing_sent().await;
+        // Manual retry with a fresh command_id is allowed after unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(4)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        // Order ends canceled; new cancel gets 409, duplicate id(4) gets 200 with final state.
+        f.engine(&[ext_order(
+            "E1",
+            "canceled",
+            300,
+            json!({"command_id":id(4),"state":"pending","reason":null}),
+        )])
+        .await;
+        assert_eq!(
+            f.exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(5)})
+            )
+            .await,
+            conflict
+        );
+        let (status, replay) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(4)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(replay["external_order"]["state"], "canceled");
+
+        // Command id already used for an order submit cannot be reused for external cancel.
+        let (status, _) = f
+            .exec(
+                "orders",
+                json!({"op":"submit","command_id":id(6),"instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.00"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        assert_eq!(
+            f.exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(6)})
+            )
+            .await,
+            conflict
+        );
+        // External cancel id also conflicts with settings set and CLX in the shared registry.
+        assert!(!f.orders.reserve_settings(&id(1)));
+        assert!(!f.orders.reserve_clx(&id(1)));
+        assert!(f.orders.reserve_settings(&id(7)));
+        assert_eq!(
+            f.exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(7)})
+            )
+            .await,
+            conflict
+        );
+        assert!(f.orders.reserve_clx(&id(8)));
+        assert_eq!(
+            f.exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(8)})
+            )
+            .await,
+            conflict
+        );
+        // Unknown single external order read and watch return 404.
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        assert_eq!(
+            f.adapter
+                .read(&caller, &format!("{BASE}/external_orders/NOPE"), "")
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            f.adapter
+                .watch(&caller, &format!("{BASE}/external_orders/NOPE"))
+                .await
+                .err()
+                .expect("404 on unknown watch")
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        // Exec on collection path returns 400.
+        assert_eq!(
+            f.exec("external_orders", json!({"op":"cancel","command_id":id(9)}))
+                .await,
+            invalid
+        );
+        f.nothing_sent().await;
+
+        // While link is down, new cancel is 503 and does not reserve the command id.
+        f.lose_link().await;
+        assert_eq!(
+            f.exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(10)})
+            )
+            .await,
+            Err((503, "engine_unavailable".to_owned()))
+        );
+        f.reconnect().await;
+        f.engine(&[ext_order("E2", "working", 200, Value::Null)])
+            .await;
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(10)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+    }
+
+    #[tokio::test]
+    async fn external_orders_authorization_blocks_before_dispatch() {
+        let mut f = Fixture::new().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+        f.access
+            .grant("/adapter/sim/TickBrew/sim/SIM-001", "carol", &[Right::Read]);
+        let gateway = crate::Gateway {
+            tokens: [("alice", "alice"), ("carol", "carol"), ("dave", "dave")]
+                .map(|(t, u)| (t.to_owned(), u.to_owned()))
+                .into(),
+            access: f.access.clone(),
+            modules: vec![f.adapter.clone()],
+        };
+        let router = crate::http::router(Arc::new(gateway), None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(crate::serve(listener, router));
+
+        let cancel = json!({"op":"cancel","command_id":id(1)}).to_string();
+        // Anonymous: 401 on read and exec.
+        assert_eq!(
+            http_raw(address, None, "GET", "external_orders", "").await,
+            401
+        );
+        assert_eq!(
+            http_raw(address, None, "GET", "external_orders/E1", "").await,
+            401
+        );
+        assert_eq!(
+            http_raw(address, None, "POST", "external_orders/E1", &cancel).await,
+            401
+        );
+
+        // No right (dave): 403 on read and exec (even with invalid body).
+        assert_eq!(
+            http_raw(address, Some("dave"), "GET", "external_orders", "").await,
+            403
+        );
+        assert_eq!(
+            http_raw(address, Some("dave"), "GET", "external_orders/E1", "").await,
+            403
+        );
+        assert_eq!(
+            http_raw(address, Some("dave"), "POST", "external_orders/E1", &cancel).await,
+            403
+        );
+        assert_eq!(
+            http_raw(
+                address,
+                Some("dave"),
+                "POST",
+                "external_orders/E1",
+                "not-json"
+            )
+            .await,
+            403
+        );
+
+        // Read-only grantee (carol): 200 on read, 403 on exec.
+        assert_eq!(
+            http_raw(address, Some("carol"), "GET", "external_orders", "").await,
+            200
+        );
+        assert_eq!(
+            http_raw(address, Some("carol"), "GET", "external_orders/E1", "").await,
+            200
+        );
+        assert_eq!(
+            http_raw(
+                address,
+                Some("carol"),
+                "POST",
+                "external_orders/E1",
+                &cancel
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            http_raw(
+                address,
+                Some("carol"),
+                "POST",
+                "external_orders/E1",
+                "not-json"
+            )
+            .await,
+            403
+        );
+
+        // Engine received nothing from any unauthorized attempt.
+        f.nothing_sent().await;
+
+        // Owner (alice): 202 on exec and engine receives cancel_external_order.
+        assert_eq!(
+            http_raw(
+                address,
+                Some("alice"),
+                "POST",
+                "external_orders/E1",
+                &cancel
+            )
+            .await,
+            202
+        );
+        assert_eq!(f.sent().await["type"], "cancel_external_order");
     }
 }

@@ -11,6 +11,7 @@ mod clx;
 pub mod config;
 pub mod directory;
 pub mod error;
+pub mod external_orders;
 mod http;
 pub mod link;
 pub mod market;
@@ -28,6 +29,7 @@ use access::AccessControl;
 use anyhow::Context;
 use config::Config;
 use directory::Directory;
+use external_orders::ExternalOrderBook;
 use module::{Hub, Module};
 use orders::OrderBook;
 use positions::PositionBook;
@@ -73,6 +75,7 @@ fn log_mismatch(config: &Config, info: &link::EngineInfo, diff: &str, last: &mut
 pub async fn build(config: Config) -> anyhow::Result<Router> {
     let hub = Hub::default();
     let orders = Arc::new(OrderBook::new(hub.clone()));
+    let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
     let positions = Arc::new(PositionBook::new(hub.clone()));
     let handshake = link::handshake(&config.engine_socket, config.timing)
         .await
@@ -106,6 +109,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
             config.timing,
             config.order_deadline,
             Arc::clone(&orders),
+            Arc::clone(&external_orders),
             Arc::clone(&positions),
             Arc::clone(&market),
             Arc::clone(&directory),
@@ -120,8 +124,9 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                 config.order_deadline,
                 config.engine.clone(),
             );
-            let (orders, positions, market, directory, link) = (
+            let (orders, external_orders, positions, market, directory, link) = (
                 Arc::clone(&orders),
+                Arc::clone(&external_orders),
                 Arc::clone(&positions),
                 Arc::clone(&market),
                 Arc::clone(&directory),
@@ -141,6 +146,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                                 timing,
                                 order_deadline,
                                 orders,
+                                external_orders,
                                 positions,
                                 market,
                                 directory,
@@ -175,6 +181,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         access.clone(),
         Arc::clone(&directory),
         orders,
+        external_orders,
         positions,
         market,
         link,

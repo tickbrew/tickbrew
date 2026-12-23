@@ -247,10 +247,44 @@ into the market describes. The Gateway never checks a trigger against quotes.
   `cancel_first`, or its fill if it filled first.
 - `aborted` leaves the modify command `converted` with `reason` from the engine and no `converted_to` on the order.
 
+### `<account>/external_orders`
+- read → `{"external_orders":[<external_order>...]}`, the working orders of the account not placed through this
+  Gateway's engine flow, in `ts_event` order of first appearance. Right: `read`.
+- watch → first `{"type":"snapshot","external_orders":[...]}`, then
+  `{"type":"external_order_update","external_order":<external_order>}` on every change. An order that ends
+  (`canceled`, `filled`, `expired`, `rejected`) is sent once with its final state and leaves the list. Right: `read`.
+- Record: the engine's `external_order` fields (`docs/protocol-v1.md` § `external_order`) with `path` as the
+  account's canonical name (replacing `account`): `path`, `symbol`, `order_id`, `venue_order_id`, `owner`, `side`,
+  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
+- `<account>/orders` does not list external orders and is unchanged.
+- When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
+  `cancel.state: "unknown"`). After a reconnect, the engine's replay settles them: a replayed order returns to its
+  reported state, and any order the engine no longer reports leaves the list (list watchers receive a fresh
+  `snapshot`).
+
+### `<account>/external_orders/<order_id>`
+- read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
+- watch → first `{"type":"snapshot","external_order":<external_order>}`, then
+  `{"type":"external_order_update","external_order":<external_order>}` on every change; `404` `not_found` for an
+  unknown order. Right: `read`.
+- exec `{"op":"cancel","command_id":"<uuid>"}` → `202 {"external_order":<external_order>}` with
+  `cancel: {"command_id":"<uuid>","state":"pending","reason":null}`. Right: `execute`, checked by the central
+  policy before dispatch (and before body parsing).
+- Refused and not forwarded: `404` `not_found` for an unknown order; `409` `conflict` for an order that ended or
+  whose cancel is already `pending`; `400` `invalid` for another `op` or a missing/malformed `command_id`; `503`
+  `engine_unavailable` when the engine link is down.
+- An engine `error` (such as `not_owned` under `authority = own` or `invalid_state`) leaves `cancel.state = "refused"`
+  with `<code>: <message>` in `cancel.reason`.
+- If no terminal answer arrives within the 3 s deadline (neither a terminal order state nor `rejected`/`refused`),
+  `cancel.state` becomes `"unknown"`. Nothing is resent automatically; a new cancel with a fresh `command_id` is then
+  allowed by hand.
+
 ### Command ids
 
-A `command_id` names one command: a submit, a cancel, a modify, or a close or keep of a position. A repeated `command_id` (case-insensitive) for the
-**same operation on the same target** returns the existing order (and command) with `200` and is not forwarded
+A `command_id` names one command: a submit, a cancel, a modify, an external-order cancel, a close or keep of a
+position, a settings `set`, or a CLX. A repeated `command_id` (case-insensitive) for the
+**same operation on the same target** returns the existing order (and command), or the existing external order
+(`200 {"external_order":...}`), with `200` and is not forwarded
 again. A `command_id` already used for anything else, on any account, is refused with `409` `conflict`, carries no
 data about the other command, and is not forwarded.
 
@@ -620,7 +654,11 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   follow `netting.status` until `filled` (exit `0`), `incomplete` (exit `6`) or `unknown` (exit `5`), including restored
   records with `netting.plan: null`. A `submit` refused with `invalid_state` while a panic close is active remains a
   refused order (exit `6`). A cancel or modify is followed until its command leaves `forwarded`/`received`/`pending`; the final
-  `{"order":...,"command":...}` is printed. When the submit's order or the modify's command ends converted (the order
+  `{"order":...,"command":...}` is printed. An external-order cancel
+  (`exec <account>/external_orders/<order_id> '{"op":"cancel"}'`) gets a generated UUID v4 `command_id` when
+  omitted and follows the record at that path until the cancel ends: `canceled` prints `{"external_order":...}` and
+  exits `0`; `rejected`, `refused` or `filled` (or `expired`) first prints `{"external_order":...}` and exits `6`;
+  `unknown` (deadline expired, link lost or unreadable) prints the unknown line and exits `5`. When the submit's order or the modify's command ends converted (the order
   has `converted_to`), the CLI follows the market order instead until it leaves `forwarded`/`received` and prints
   `{"order":<stop order>,"market_order":<market order>}` (plus `"command"` for a modify); the exit code is that of
   the market order. A modify whose conversion was `aborted` exits `6`. Because NautilusTrader's refusal and the
