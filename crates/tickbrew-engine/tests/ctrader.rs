@@ -2077,6 +2077,32 @@ fn recovery_responses(
     responses
 }
 
+/// Stops holding the order lists and answers the one asked last.
+fn release_order_list(venue: &Venue, order: ProtoOaOrder) {
+    venue.server.set_silent(vec![]);
+    let id = venue
+        .server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, m)| m.payload_type == P::ProtoOaOrderListReq as u32)
+        .expect("no order list request to answer")
+        .1
+        .client_msg_id
+        .clone();
+    let answer = ProtoOaOrderListRes {
+        ctid_trader_account_id: 1,
+        order: vec![order],
+        has_more: false,
+        ..Default::default()
+    };
+    venue
+        .server
+        .push(wrap(P::ProtoOaOrderListRes as u32, &answer, id));
+}
+
 fn wait_recovery_log(engine: &Engine, state: &str, previous: usize) {
     let expected = format!("account CT-1 reconciliation {state}");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2609,11 +2635,12 @@ fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
             position: vec![added.position.clone().unwrap()],
             ..Default::default()
         },
-        &[added],
+        std::slice::from_ref(&added),
     ));
-    // Catch-up reads two one-week ranges; these delays finish it midway through the close phase.
-    d.venue.server.script.lock().unwrap().delay =
-        vec![(P::ProtoOaOrderListReq as u32, Duration::from_millis(1900))];
+    // The catch-up cannot end before its first order list is answered, below.
+    d.venue
+        .server
+        .set_silent(vec![P::ProtoOaOrderListReq as u32]);
     let before = d.venue.count(P::ProtoOaOrderListReq);
     d.venue.server.kick();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2628,6 +2655,7 @@ fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
         assert!(Instant::now() < deadline, "no initial close");
         std::thread::sleep(Duration::from_millis(5));
     }
+    release_order_list(&d.venue, added.order.unwrap());
     wait_recovery_log(&d.engine, "Current", 1);
     let initial = d
         .venue
