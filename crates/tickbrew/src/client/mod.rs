@@ -53,8 +53,8 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (watch: snapshot, then order_update)
-  adapter:/<account>/positions                  positions, open and closed (watch: snapshot, then position_update)
-  adapter:/<account>/positions/<position_id>    close a position (exec only)
+  adapter:/<account>/positions                  positions, open and closed; virtual with netting (watch: snapshot, then position_update)
+  adapter:/<account>/positions/<position_id>    close a position or keep a virtual side (exec only)
   adapter:/<account>/instruments                the instruments the account trades (read only)
   adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
   adapter:/<account>/instruments/<kind>/<symbol>/quotes  the last quote (watch: every quote)
@@ -63,7 +63,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, the order or command is unknown, or a settings set answered 202 with state unknown)
-  6 the order was denied (engine risk), rejected (venue) or refused by the engine, or a cancel or modify was\n    rejected, superseded or refused by the engine, or a conversion to a market order was aborted; the outcome\n    is still printed, with its reason";
+  6 the order was denied (engine risk), rejected (venue) or refused by the engine, or a cancel or modify was\n    rejected, superseded or refused by the engine, or a conversion to a market order was aborted, or netting.status is incomplete; the outcome\n    is still printed, with its reason";
 
 pub fn help(command: &str) -> String {
     match command {
@@ -98,10 +98,16 @@ pub fn help(command: &str) -> String {
         ),
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\
-             when the argument is - or absent. A submit, cancel, modify, close or settings set without command_id gets a fresh UUID v4.\n\
+             when the argument is - or absent. A submit, cancel, modify, close, keep or settings set without command_id gets a fresh UUID v4.\n\
              A settings set uses adapter:/<account>/settings with {{\"op\":\"set\",\"settings\":{{...}}}}.\n\
              A submit or close is followed until the order leaves forwarded/received. A close ({{\"op\":\"close\",...}})\n\
              operates on adapter:/<account>/positions/<position_id> and follows the closing order at its order path.\n\
+             A keep ({{\"op\":\"keep\",\"side\":\"long\"|\"short\"}}) follows its order path like close.\n\
+             With netting, follow netting.status until filled (exit 0), incomplete (6) or unknown (5), including a restored null plan.\n\n\
+             Examples with position_mode = netting on a hedging simulator account:\n\
+               tickbrew read adapter:/sim/TickBrew/sim/SIM-001/positions\n\
+               tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{{\"op\":\"close\"}}'\n\
+               tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{{\"op\":\"keep\",\"side\":\"long\"}}'\n\n\
              A cancel or modify is followed until its command\n\
              leaves forwarded/received/pending ({{\"op\":\"cancel\",...}} or {{\"op\":\"modify\",...}} on\n\
              adapter:/<account>/orders/<order command_id>).\n\n\

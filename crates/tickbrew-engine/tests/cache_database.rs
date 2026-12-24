@@ -33,6 +33,10 @@ impl Drop for Engine {
 }
 
 fn spawn(dir: &Path, config: &str) -> Child {
+    spawn_extra(dir, config, &[])
+}
+
+fn spawn_extra(dir: &Path, config: &str, extra: &[&str]) -> Child {
     let cfg = dir.join("engine.json");
     std::fs::write(&cfg, config).unwrap();
     Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
@@ -41,6 +45,7 @@ fn spawn(dir: &Path, config: &str) -> Child {
         .arg("--config")
         .arg(&cfg)
         .args(["--interval-ms", "50"])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -392,4 +397,290 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
         after.iter().any(|k| k.contains(&first)) && after.iter().any(|k| k.contains(&second)),
         "the restart lost {first} or did not save {second}: {after:?}"
     );
+}
+
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
+    let addr = std::env::var("TICKBREW_TEST_VALKEY").expect("set TICKBREW_TEST_VALKEY=host:port");
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    assert!(host == "127.0.0.1" || host == "localhost" || host == "[::1]");
+    assert!(
+        resp(&addr, &["KEYS", PATTERN]).is_empty(),
+        "use an empty database"
+    );
+    let _keys = Keys(&addr);
+    let dir = tempfile::tempdir().unwrap();
+    let text = config(&format!(
+        r#"{{"type":"redis","host":"{}","port":{port}}}"#,
+        host.trim_matches(['[', ']'])
+    ))
+    .replace(
+        r#""starting_balance":"1000000""#,
+        r#""starting_balance":"1000000","oms":"hedging""#,
+    );
+    let settings = dir.path().join("settings.json");
+    let script = dir.path().join("quotes.txt");
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(&script, "100.00\n".repeat(10000)).unwrap();
+    let script_arg = format!("SYN={}", script.display());
+    let extra = [
+        "--settings-file",
+        settings.to_str().unwrap(),
+        "--script",
+        &script_arg,
+    ];
+    let stop_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+    let held = {
+        let mut engine = Engine(spawn_extra(dir.path(), &text, &extra));
+        let (mut w, mut r) = connect(dir.path());
+        let entry = GatewayMessage::SubmitOrder {
+            command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11".into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&entry).unwrap()).as_bytes())
+            .unwrap();
+        let opened = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        });
+        assert!(
+            opened
+                .iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. })),
+            "{opened:?}"
+        );
+        let stop = GatewayMessage::SubmitOrder {
+            command_id: stop_id.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "sell".into(),
+            order_type: "stop".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: Some("99.00".into()),
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&stop).unwrap()).as_bytes())
+            .unwrap();
+        let held = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Emulated,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(held.iter().any(|m| matches!(m, EngineMessage::OrderEvent {event: OrderEventKind::Emulated, command_id,..} if command_id == stop_id)), "{held:?}");
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+        held
+    };
+    assert!(!held.is_empty());
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"raw"}}}"#,
+    )
+    .unwrap();
+    let mut raw = Engine(spawn_extra(dir.path(), &text, &extra));
+    assert_eq!(wait_exit(&mut raw.0, Duration::from_secs(30)), Some(2));
+    assert!(stderr_of(&mut raw.0).contains("TICKBREW-NETTING"));
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &script,
+        format!("{}{}", "100.00\n".repeat(20), "98.00\n".repeat(10000)),
+    )
+    .unwrap();
+    let _engine = Engine(spawn_extra(dir.path(), &text, &extra));
+    let (_w, mut r) = connect(dir.path());
+    let result = read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(result.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot {command_id, custody: Custody::Local,..} if command_id == stop_id)), "{result:?}");
+    assert_eq!(
+        result
+            .iter()
+            .filter(
+                |m| matches!(m, EngineMessage::NettingPlan {command_id,..} if command_id == stop_id)
+            )
+            .count(),
+        1,
+        "{result:?}"
+    );
+    assert!(
+        result.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                state: tickbrew_proto::VirtualState::Closed,
+                ..
+            }
+        )),
+        "{result:?}"
+    );
+}
+
+/// A market close fills immediately on the simulator, so persist its unfilled routing index directly.
+/// This exercises the same add_order replacement used by ExecutionAlgorithm::submit_order, and the explicit
+/// add_position_id API, then loads a new cache without any position or fill to reconstruct the link from.
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn unfilled_primary_position_index_survives_database_reload() {
+    use nautilus_common::cache::{Cache, CacheConfig};
+    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_infrastructure::redis::cache::{
+        RedisCacheConfig, RedisCacheDatabase, RedisCacheDatabaseAdapter,
+    };
+    use nautilus_model::{
+        enums::{OrderSide, OrderStatus, TimeInForce},
+        events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+        identifiers::{
+            AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, VenueOrderId,
+        },
+        orders::{MarketOrder, Order, OrderAny},
+        types::Quantity,
+    };
+    let addr = std::env::var("TICKBREW_TEST_VALKEY").expect("set TICKBREW_TEST_VALKEY=host:port");
+    let (host, port) = addr.rsplit_once(':').unwrap();
+    assert!(resp(&addr, &["KEYS", PATTERN]).is_empty());
+    let _keys = Keys(&addr);
+    let runtime = nautilus_common::live::get_runtime();
+    let database = RedisCacheConfig {
+        host: Some(host.into()),
+        port: Some(port.parse().unwrap()),
+        ..Default::default()
+    };
+    let make_cache = || {
+        let database = database.clone();
+        let db = runtime.block_on(async move {
+            RedisCacheDatabase::new(
+                TraderId::from("TICKBREW-001"),
+                UUID4::new(),
+                CacheConfig::default(),
+                database,
+            )
+            .await
+            .unwrap()
+        });
+        Cache::new(
+            None,
+            Some(Box::new(RedisCacheDatabaseAdapter { database: db })),
+        )
+    };
+    let trader = TraderId::from("TICKBREW-001");
+    let strategy = StrategyId::from("TICKBREW-001");
+    let instrument = InstrumentId::from("SYN.SIM1");
+    let target = PositionId::from("P-unfilled-target");
+    let mut cache = make_cache();
+    for (name, accepted) in [("submitted-primary", false), ("accepted-primary", true)] {
+        let id = ClientOrderId::from(name);
+        let order = OrderAny::Market(MarketOrder::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            OrderSide::Sell,
+            Quantity::from("1"),
+            TimeInForce::Gtc,
+            UUID4::new(),
+            UnixNanos::from(1u64),
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            Some("TICKBREW-NETTING".into()),
+            None,
+            Some(id),
+            None,
+        ));
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        // The algorithm replaces the existing released primary with its position routing before risk dispatch.
+        cache.add_order(order, Some(target), None, true).unwrap();
+        if accepted {
+            cache
+                .add_position_id(&target, &instrument.venue, &id, &strategy)
+                .unwrap();
+        }
+        cache
+            .update_order(&OrderEventAny::Submitted(OrderSubmitted::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                AccountId::from("SIM1-001"),
+                UUID4::new(),
+                2u64.into(),
+                2u64.into(),
+            )))
+            .unwrap();
+        if accepted {
+            cache
+                .update_order(&OrderEventAny::Accepted(OrderAccepted::new(
+                    trader,
+                    strategy,
+                    instrument,
+                    id,
+                    VenueOrderId::from(name),
+                    AccountId::from("SIM1-001"),
+                    UUID4::new(),
+                    3u64.into(),
+                    3u64.into(),
+                    false,
+                )))
+                .unwrap();
+        }
+        assert!(cache.order(&id).unwrap().position_id().is_none());
+    }
+    cache.dispose();
+    let mut loaded = make_cache();
+    // Load methods block for the Redis reader internally; run outside the runtime driving its tasks.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(loaded.cache_orders())
+        .unwrap();
+    loaded.build_index();
+    for (name, status) in [
+        ("submitted-primary", OrderStatus::Submitted),
+        ("accepted-primary", OrderStatus::Accepted),
+    ] {
+        let id = ClientOrderId::from(name);
+        assert_eq!(loaded.order(&id).unwrap().status(), status);
+        assert!(loaded.order(&id).unwrap().position_id().is_none());
+        assert_eq!(loaded.position_id(&id), Some(&target));
+    }
+    loaded.dispose();
 }

@@ -60,6 +60,7 @@ struct Retained {
     positions: Vec<((String, String, u64), EngineMessage)>,
     virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
+    restart_denials: Vec<[EngineMessage; 2]>,
     settings: Vec<(String, EngineMessage)>,
 }
 
@@ -181,6 +182,7 @@ impl Retained {
             .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
+            .chain(self.restart_denials.iter().flatten())
     }
 }
 
@@ -251,6 +253,20 @@ impl Shared {
         let client = self.client.lock().unwrap();
         {
             let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+            if client.is_none()
+                && let EngineMessage::OrderEvent {
+                    client_order_id,
+                    event: tickbrew_proto::OrderEventKind::Denied,
+                    reason: Some(reason),
+                    ..
+                } = msg
+                && reason == "stopped: restart"
+                && let Some((_, before)) =
+                    retained.orders.iter().find(|(id, _)| id == client_order_id)
+            {
+                let pair = [before.clone(), msg.clone()];
+                retained.restart_denials.push(pair);
+            }
             retained.keep(msg);
             if let Some(snapshot) = snapshot {
                 retained.keep(snapshot);
@@ -1253,7 +1269,9 @@ fn handle_close_position(
             if existing.kind == CommandKind::ClosePosition && closes_here {
                 send(&EngineMessage::CommandReceived {
                     command_id: command_id.clone(),
-                    client_order_id: if netting && position_id.starts_with("virtual-") {
+                    client_order_id: if keep.is_some()
+                        || (netting && position_id.starts_with("virtual-"))
+                    {
                         String::new()
                     } else {
                         existing.client_order_id.clone()
@@ -1312,7 +1330,10 @@ fn handle_close_position(
                 cancel: None,
                 modify: None,
                 converting: false,
-                closes_position: Some(position_id.clone()),
+                closes_position: (!netting
+                    && keep.is_none()
+                    && !position_id.starts_with("virtual-"))
+                .then(|| position_id.clone()),
                 command_id: command_id.clone(),
             },
         );
@@ -1833,6 +1854,93 @@ mod tests {
     }
 
     #[test]
+    fn member_close_with_an_open_close_reaches_the_node() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let mut settings = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+        settings.position_mode = tickbrew_proto::settings::PositionMode::Netting;
+        shared
+            .settings
+            .lock()
+            .unwrap()
+            .save_and_apply("SIM-001", settings)
+            .unwrap();
+        shared
+            .registry()
+            .orders
+            .values_mut()
+            .next()
+            .unwrap()
+            .closes_position = Some("P-1".into());
+        assert!(
+            answers(
+                &shared,
+                &GatewayMessage::ClosePosition {
+                    command_id: ID1.into(),
+                    account: "SIM-001".into(),
+                    position_id: "P-1".into()
+                }
+            )
+            .is_empty()
+        );
+        let NodeCommand::ClosePosition(spec) = node_rx.try_recv().unwrap() else {
+            panic!("close");
+        };
+        assert!(
+            shared.registry().orders[&spec.client_order_id]
+                .closes_position
+                .is_none()
+        );
+    }
+    #[test]
+    fn refused_close_reservations_never_claim_a_position() {
+        for netting in [false, true] {
+            let (shared, mut node_rx) = shared_with_open_order();
+            if netting {
+                let mut settings = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+                settings.position_mode = tickbrew_proto::settings::PositionMode::Netting;
+                shared
+                    .settings
+                    .lock()
+                    .unwrap()
+                    .save_and_apply("SIM-001", settings)
+                    .unwrap();
+            }
+            let keep = GatewayMessage::KeepSide {
+                command_id: ID1.into(),
+                account: "SIM-001".into(),
+                virtual_id: "P-1".into(),
+                side: tickbrew_proto::PositionSide::Long,
+            };
+            assert!(answers(&shared, &keep).is_empty());
+            let NodeCommand::ClosePosition(spec) = node_rx.try_recv().unwrap() else {
+                panic!("close");
+            };
+            assert!(
+                shared.registry().orders[&spec.client_order_id]
+                    .closes_position
+                    .is_none()
+            );
+            assert!(
+                matches!(&answers(&shared, &keep)[..], [EngineMessage::CommandReceived { client_order_id, duplicate:true,.. }] if client_order_id.is_empty())
+            );
+            assert!(
+                answers(
+                    &shared,
+                    &GatewayMessage::ClosePosition {
+                        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02".into(),
+                        account: "SIM-001".into(),
+                        position_id: "P-1".into()
+                    }
+                )
+                .is_empty()
+            );
+            assert!(matches!(
+                node_rx.try_recv().unwrap(),
+                NodeCommand::ClosePosition(_)
+            ));
+        }
+    }
+    #[test]
     fn close_idempotency_checks_the_position_and_preserves_cancel_lookup() {
         let (shared, mut node_rx) = shared_with_open_order();
         let close = |id: &str, position: &str| GatewayMessage::ClosePosition {
@@ -1989,6 +2097,75 @@ mod tests {
             .converting = false;
         assert!(answers(&shared, &cancel(A)).is_empty());
         assert!(node_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn restored_intent_identities_repeat_without_dispatch_and_refuse_changes() {
+        for identity in [
+            None,
+            Some(None),
+            Some(Some(tickbrew_proto::PositionSide::Long)),
+            Some(Some(tickbrew_proto::PositionSide::Short)),
+        ] {
+            let (shared, mut rx) = shared_with_open_order();
+            {
+                let mut r = shared.registry();
+                let entry = r.commands.get_mut(&node::command_key(ORDER)).unwrap();
+                entry.client_order_id.clear();
+                entry.kind = if identity.is_none() {
+                    CommandKind::Submit
+                } else {
+                    CommandKind::ClosePosition
+                };
+                r.netting_commands
+                    .insert(node::command_key(ORDER), "SIM-001".into());
+                if let Some(side) = identity {
+                    r.close_keys.insert(
+                        node::command_key(ORDER),
+                        ("SIM-001".into(), "virtual-SYN".into(), side),
+                    );
+                }
+            }
+            let repeat = match identity {
+                None => decode_gateway(&line(ORDER)).unwrap(),
+                Some(None) => GatewayMessage::ClosePosition {
+                    command_id: ORDER.into(),
+                    account: "SIM-001".into(),
+                    position_id: "virtual-SYN".into(),
+                },
+                Some(Some(side)) => GatewayMessage::KeepSide {
+                    command_id: ORDER.into(),
+                    account: "SIM-001".into(),
+                    virtual_id: "virtual-SYN".into(),
+                    side,
+                },
+            };
+            // Virtual close duplicate replies use the persisted account mode.
+            shared
+                .settings
+                .lock()
+                .unwrap()
+                .save_and_apply(
+                    "SIM-001",
+                    tickbrew_proto::AccountSettings {
+                        position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let replies = answers(&shared, &repeat);
+            assert!(
+                matches!(replies.as_slice(), [EngineMessage::CommandReceived {duplicate:true,client_order_id,..}] if client_order_id.is_empty()),
+                "{replies:?}"
+            );
+            for action in [cancel(ID1), modify("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12")] {
+                assert_eq!(
+                    code_of(&answers(&shared, &action)),
+                    [ErrorCode::InvalidState]
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -2285,6 +2462,56 @@ mod replay_tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn restart_denial_replays_snapshot_then_event_beside_open_sibling() {
+        for sibling in [false, true] {
+            let (node_tx, _) = mpsc::unbounded_channel();
+            let (exit_tx, _) = mpsc::unbounded_channel();
+            let shared = Shared::new(
+                EngineConfig::dev(),
+                node_tx,
+                Commands::default(),
+                None,
+                None,
+                exit_tx,
+            )
+            .unwrap();
+            let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"released","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"ts_event":2,"ts_init":2}"#).unwrap();
+            shared.forward_report(node::NodeReport {
+                message: snapshot.clone(),
+                snapshot: None,
+                acknowledgement: None,
+            });
+            if sibling {
+                let mut value = serde_json::to_value(&snapshot).unwrap();
+                value["client_order_id"] = "close".into();
+                value["status"] = "accepted".into();
+                value["closes_position"] = "P-1".into();
+                shared.forward_report(node::NodeReport {
+                    message: serde_json::from_value(value).unwrap(),
+                    snapshot: None,
+                    acknowledgement: None,
+                });
+            }
+            let event = decode_engine(r#"{"v":1,"type":"order_event","event":"denied","status":"denied","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","reason":"stopped: restart","ts_event":3,"ts_init":3}"#).unwrap();
+            let mut terminal = serde_json::to_value(&snapshot).unwrap();
+            terminal["status"] = "denied".into();
+            shared.forward_report(node::NodeReport {
+                message: event.clone(),
+                snapshot: Some(serde_json::from_value(terminal).unwrap()),
+                acknowledgement: None,
+            });
+            for _ in 0..2 {
+                let lines = first_lines(&shared, 5 + usize::from(sibling)).await;
+                let primary: Vec<_> = lines.iter().filter(|m| matches!(m, EngineMessage::OrderSnapshot {client_order_id,..} | EngineMessage::OrderEvent {client_order_id,..} if client_order_id == "primary")).cloned().collect();
+                assert_eq!(primary, vec![snapshot.clone(), event.clone()]);
+                if sibling {
+                    assert!(lines.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot { client_order_id, .. } if client_order_id == "close")));
+                }
+            }
+        }
     }
 
     #[tokio::test]

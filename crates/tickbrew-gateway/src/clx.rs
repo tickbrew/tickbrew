@@ -425,25 +425,14 @@ impl ClxBook {
         }
     }
 
-    /// The position a panic close's child order closes. Only a fill names its `position`; without one the
-    /// child id must name a single close.
-    pub fn closing_position(
-        &self,
-        account: &str,
-        child: &str,
-        position: Option<&str>,
-    ) -> Option<String> {
-        let child = child.to_ascii_lowercase();
-        let mut inner = self.lock();
-        let mut found = inner.closing_orders.keys().filter(|key| {
-            key.0 == account && key.1 == child && position.is_none_or(|p| key.2 == p)
-        });
-        let (Some(key), None) = (found.next(), found.next()) else {
-            return None;
-        };
-        let key = key.clone();
-        inner.closing_orders.remove(&key);
-        Some(key.2)
+    /// Releases the tracked close when an authoritative event names its position.
+    pub fn closing_position(&self, account: &str, child: &str, position: &str) {
+        let key = (
+            account.to_owned(),
+            child.to_ascii_lowercase(),
+            position.to_owned(),
+        );
+        self.lock().closing_orders.remove(&key);
     }
 }
 
@@ -860,14 +849,10 @@ mod tests {
             expected
         );
         assert_eq!(tracked_children(fixture.link.clx()), ["unknown"]);
-        assert_eq!(
-            fixture
-                .link
-                .clx()
-                .closing_position(ACCOUNT, "unknown", None)
-                .as_deref(),
-            Some("P-3")
-        );
+        fixture
+            .link
+            .clx()
+            .closing_position(ACCOUNT, "unknown", "P-3");
         assert!(tracked_children(fixture.link.clx()).is_empty());
         assert_eq!(
             fixture
@@ -910,14 +895,10 @@ mod tests {
             );
             assert_eq!(tracked_children(fixture.link.clx()), ["unanswered"]);
             if lost {
-                assert_eq!(
-                    fixture
-                        .link
-                        .clx()
-                        .closing_position(ACCOUNT, "unanswered", None)
-                        .as_deref(),
-                    Some("P-2")
-                );
+                fixture
+                    .link
+                    .clx()
+                    .closing_position(ACCOUNT, "unanswered", "P-2");
             } else {
                 let new = position("P-2", "new");
                 fixture.plan("clx", vec![new.clone()]);
@@ -968,14 +949,10 @@ mod tests {
             first_reply
         );
         assert_eq!(tracked_children(fixture.link.clx()), ["first.1"]);
-        assert_eq!(
-            fixture
-                .link
-                .clx()
-                .closing_position(ACCOUNT, "first.1", None)
-                .as_deref(),
-            Some("P-1")
-        );
+        fixture
+            .link
+            .clx()
+            .closing_position(ACCOUNT, "first.1", "P-1");
         assert!(tracked_children(fixture.link.clx()).is_empty());
         assert_eq!(
             fixture

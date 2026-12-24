@@ -414,22 +414,18 @@ impl Handshake {
                             account,
                             command_id,
                             symbol,
-                            position_id,
-                            client_order_id,
+                            closes_position,
                             custody,
                             ..
                         } = &msg
                         {
-                            // A line of an order already known must not take another child's close.
-                            let close = (!orders.knows_close(command_id, client_order_id))
-                                .then(|| {
-                                    reader_link.clx().closing_position(
-                                        account,
-                                        command_id,
-                                        position_id.as_deref(),
-                                    )
+                            let close = closes_position
+                                .clone()
+                                .inspect(|position| {
+                                    reader_link
+                                        .clx()
+                                        .closing_position(account, command_id, position);
                                 })
-                                .flatten()
                                 .and_then(|position_id| {
                                     let account = directory.by_wire(account)?;
                                     let side = positions

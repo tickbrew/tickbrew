@@ -162,7 +162,26 @@ it stops and loads it when it starts, so held orders survive a restart.
   reservation; `panic_close` treats it like any other working order.
 - Logged once at startup with its `client_order_id`, and not reported: a restored order that is not closed and has
   no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
-  that is still `initialized`. `panic_close` still cancels the ones on configured accounts.
+  that is still `initialized` (except a netting primary that was being sent, below). `panic_close` still cancels the
+  ones on configured accounts.
+- Netting legs also carry `tickbrew.intent=submit|close|keep_long|keep_short`. The engine restores every
+  open child of the command, its close reservations and its submit/virtual-close/keep identity. Repeats send
+  `command_received` with `duplicate: true` and an empty `client_order_id`; cancel and modify of an intent are
+  `invalid_state`. A held order that has not triggered remains a plain, cancelable and modifiable order.
+- Plans are not restored or resumed. Open restored legs count as unresolved unknown outcomes: market intents
+  are refused and triggered held orders are denied with `intent_unknown: <command_id>`. Virtual close, keep
+  and CLX remain allowed. Terminal leg outcomes clear the unknown; CLX adopts restored close legs.
+- Order records and initial position membership are rebuilt before subscribing to quotes, with the execution
+  algorithm running. A restored primary that was released and never submitted has no recoverable plan and is denied
+  with `stopped: restart`, before any quote; it is never held, triggered or sent again, and its snapshot says
+  `released`. That denial is reported normally. A `raw` account with an open restored `TICKBREW-NETTING` order exits with status 2.
+- A netting primary that was submitted (as the last close or as an entry) is restored as an intent leg: its
+  submitted order type, its quantity as sent, its prices as last modified, `closes_position` for a close, custody
+  `venue` and the command identity. Before sending it the engine writes all of this, with the `tickbrew.intent` and
+  `tickbrew.closes` tags, into the order's `OrderInitialized`, the only event the cache database keeps of its
+  history before the submission.
+- Every restored child gets its own `order_snapshot`, with `closes_position` for closes on snapshots and subsequent
+  events. Without a replayed plan, the Gateway groups distinct child ids into one leg per child under the command.
 - Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
 
 ## Engine → Gateway
@@ -284,6 +303,10 @@ One per NautilusTrader order event, in emission order for that order.
   NautilusTrader's value rounded to at most 9 decimal places, trailing zeros removed (fills of 10 at `100.25` and 2
   at `100.50` give `"100.291666667"`).
 
+`closes_position` optionally names the real position this closing order closes. It is present on every event of a closing
+order, including a released primary submitted as the last close, and omitted otherwise. It has the same value as the
+order snapshot. The fill's `position_id` remains unchanged and serves a separate purpose.
+
 #### Stop orders
 
 The engine keeps NautilusTrader 0.69's sandbox defaults (`L1_MBP` book, no fill model, `reject_stop_orders: true`,
@@ -346,6 +369,11 @@ connection, one `order_snapshot` per order the engine reports that is not closed
 (not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
 the wire; none is lost or sent twice between them. An engine with no such order sends none.
 
+Orders denied during engine startup with reason `stopped: restart` are an exception:
+the engine retains their snapshot from before the denial and the subsequent `denied` event. Every connection
+receives both, in that order, in this `order_snapshot` portion of the replay. Open sibling legs of the same command
+keep their own snapshots. Other terminal orders and historical events are not retained for replay.
+
 ```json
 {"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
  "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1","side":"buy","order_type":"stop",
@@ -362,9 +390,10 @@ the wire; none is lost or sent twice between them. An engine with no such order 
 - `filled_qty` is `"0"` before the first fill; `avg_px` is `null` before the first fill. The snapshot carries no list
   of earlier fills.
 - `venue_order_id` is `null` before the venue acknowledged the order. `closes_position` is the position a close
-  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` with `venue` custody
-  that is not a close, else `null`. `reduce_only` is `true` for a close and for a `together` conversion's market
-  order.
+  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` submitted
+  with `venue` custody that is not a close or a netting algorithm order, else `null`.
+  An order submitted with local custody keeps `stop_in_market: null` after release. `reduce_only` is `true` for a
+  close and for a `together` conversion's market order.
 
 ### `account_settings`
 
@@ -708,6 +737,12 @@ The panic close (CLX, `VISION.md` § Product principles). The Gateway names the 
 `accounts` has at least one account, none blank, none repeated (`invalid_value`), and every account must be
 configured (`unknown_account` refuses the whole command, nothing is sent). A repeated `command_id` for the same
 accounts is acknowledged as a duplicate and does nothing else; for other accounts it is `invalid_value`.
+
+While CLX is active on an account, every new `submit_order` for that account, market or pending, in raw or netting mode,
+is refused before an order exists with `invalid_state`: `a panic close is in progress on <account>`.
+The refused command id is released. Submits are accepted again when every CLX action is terminal or unknown by the deadline.
+Other accounts are unaffected. Closes and cancels stay allowed. Held netting orders that trigger during CLX are denied
+with `stopped: panic close` before planning.
 
 For each account, independently of the others, the engine:
 

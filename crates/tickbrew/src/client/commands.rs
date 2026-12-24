@@ -150,7 +150,7 @@ pub async fn watch(config: &Config, path: &str) -> i32 {
 }
 
 /// The request body of `exec`: the argument, or stdin for `-` or no argument. A `submit`, `cancel`, `modify`
-/// or `close` (on `<account>/positions/<position_id>`), or settings `set` without `command_id` gets one.
+/// or `close`/`keep` (on `<account>/positions/<position_id>`), or settings `set` without `command_id` gets one.
 pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     let text = match arg {
         Some(a) if a != "-" => a.to_owned(),
@@ -173,7 +173,7 @@ pub fn exec_body(arg: Option<&str>) -> Result<Value, String> {
     };
     if matches!(
         object.get("op").and_then(Value::as_str),
-        Some("submit" | "cancel" | "modify" | "close" | "set")
+        Some("submit" | "cancel" | "modify" | "close" | "keep" | "set")
     ) && !object.contains_key("command_id")
     {
         object.insert("command_id".into(), uuid::Uuid::new_v4().to_string().into());
@@ -329,6 +329,12 @@ fn conversion_unknown(order: &Value, command: &Value) -> bool {
 }
 
 fn in_flight(order: &Value) -> bool {
+    if order["netting"].is_object() {
+        return !matches!(
+            order["netting"]["status"].as_str(),
+            Some("filled" | "incomplete" | "unknown")
+        );
+    }
     matches!(order["state"].as_str(), Some("forwarded" | "received"))
 }
 
@@ -339,8 +345,8 @@ fn command_open(command: &Value) -> bool {
     )
 }
 
-/// Sends the request once. A submit or close is then followed until the order leaves
-/// `forwarded`/`received`, and a cancel or modify (by reading the order) until its command leaves
+/// Sends the request once. A submit, close or keep follows `netting.status` when present, otherwise
+/// until the order leaves `forwarded`/`received`. A cancel or modify reads the order until its command leaves
 /// `forwarded`/`received`/`pending`, because the Gateway only decides `unknown` after its own deadline.
 pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -> i32 {
     let command_id = body["command_id"].as_str().map(str::to_owned);
@@ -393,7 +399,7 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         ) {
             while in_flight(&reply_json["order"]) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let order = if body["op"] == "close" {
+                let order = if matches!(body["op"].as_str(), Some("close" | "keep")) {
                     read_order(config, token, &order_path(path, id), &connected).await
                 } else {
                     let poll =
@@ -419,6 +425,19 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
                     return unknown_line(path, command_id.as_deref());
                 };
                 reply_json = json!({"order": order});
+            }
+            if reply_json["order"]["netting"].is_object() {
+                let status = reply_json["order"]["netting"]["status"].as_str();
+                if status == Some("unknown") {
+                    eprintln!("tickbrew exec: the netting outcome is unknown; nothing was resent");
+                    return unknown_line(path, command_id.as_deref());
+                }
+                let printed = out_line(&reply_json.to_string());
+                return if status == Some("incomplete") {
+                    DENIED
+                } else {
+                    printed.err().unwrap_or(OK)
+                };
             }
             if reply_json["order"]["state"] == "unknown" {
                 eprintln!(

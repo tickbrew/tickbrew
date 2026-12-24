@@ -2225,7 +2225,7 @@ mod netting_tests {
         .await;
         assert_eq!(request.await.unwrap().ok().unwrap()["complete"], true);
         let mut event = leg_event(&child, "C-2", "submitted", "0", 300);
-        event["position_id"] = json!("P2");
+        event["closes_position"] = json!("P2");
         f.engine(&[event]).await;
         assert_eq!(f.order(&child).await["closes_position"], "P2");
         assert_eq!(f.order(&child).await["side"], "sell");
@@ -2356,65 +2356,120 @@ mod netting_tests {
         );
     }
 
-    #[tokio::test]
-    async fn adopted_closes_of_an_unknown_command_keep_one_leg_each() {
+    async fn adopted_closes_case(count: usize, known: bool) {
         let mut f = Fixture::new().await;
-        f.engine(&[
-            position("opened", "P1", "1", 10, None),
-            position("opened", "P2", "1", 11, None),
-        ])
-        .await;
+        let child = id(2);
+        let targets: Vec<_> = (1..=count).map(|n| format!("P{n}")).collect();
+        let positions: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(n, p)| position("opened", p, "1", 10 + n as u64, None))
+            .collect();
+        f.engine(&positions).await;
+        if known {
+            f.engine(&[snapshot(&child, "C-1", "P1", "accepted")]).await;
+        }
         let adapter = f.adapter.clone();
-        let command = id(1);
         let request = tokio::spawn(async move {
-            let caller = Caller {
-                user: "alice".into(),
-            };
             adapter
                 .exec(
-                    &caller,
+                    &Caller {
+                        user: "alice".into(),
+                    },
                     BASE,
-                    json!({"op":"panic_close","command_id":command}),
+                    json!({"op":"panic_close","command_id":id(1)}),
                 )
                 .await
                 .map(|reply| reply.body)
         });
         f.sent().await;
-        let child = id(2);
-        let action = |target: &str| {
-            json!({"account":"SIM-001","target":"position","target_id":target,"symbol":"SYN",
-                "child_command_id":child})
-        };
+        let actions: Vec<_> = targets.iter().map(|p|json!({"account":"SIM-001","target":"position","target_id":p,"symbol":"SYN","child_command_id":child})).collect();
+        let results: Vec<_> = actions
+            .iter()
+            .map(|a| json!({"action":a,"outcome":"unknown"}))
+            .collect();
         f.engine(&[
-            json!({"v":1,"type":"clx_plan","command_id":id(1),"actions":[action("P1"), action("P2")]}),
-            json!({"v":1,"type":"clx_summary","command_id":id(1),"last":true,"results":[
-                {"action":action("P1"),"outcome":"unknown"},
-                {"action":action("P2"),"outcome":"unknown"}]}),
+            json!({"v":1,"type":"clx_plan","command_id":id(1),"actions":actions}),
+            json!({"v":1,"type":"clx_summary","command_id":id(1),"last":true,"results":results}),
         ])
         .await;
-        request.await.unwrap().ok().unwrap();
-        let mut first = leg_event(&child, "C-1", "partially_filled", "0.5", 300);
-        first["position_id"] = json!("P1");
-        // Neither later event names a position: only the second child's may take the remaining close.
-        f.engine(&[
-            first,
-            leg_event(&child, "C-1", "partially_filled", "0.5", 301),
-            leg_event(&child, "C-2", "accepted", "0", 302),
-        ])
-        .await;
+        request.await.unwrap().unwrap();
+        let events: Vec<_> = targets
+            .iter()
+            .enumerate()
+            .map(|(n, p)| {
+                let mut event = leg_event(
+                    &child,
+                    &format!("C-{}", n + 1),
+                    "accepted",
+                    "0",
+                    300 + n as u64,
+                );
+                event["closes_position"] = json!(p);
+                event
+            })
+            .collect();
+        f.engine(&events).await;
+        let order = f.order(&child).await;
+        assert_eq!(order["netting"]["legs"].as_array().unwrap().len(), count);
+        for (n, p) in targets.iter().enumerate() {
+            assert_eq!(order["netting"]["legs"][n]["kind"], "close");
+            assert_eq!(order["netting"]["legs"][n]["position_id"], *p);
+            assert_eq!(
+                f.exec(&format!("positions/{p}"), close(&id(n as u32 + 3)))
+                    .await,
+                Err((409, "conflict".to_owned()))
+            );
+        }
+        let mut fill = leg_event(&child, "C-1", "filled", "1", 400);
+        fill["closes_position"] = json!("P1");
+        fill["position_id"] = json!("P1");
+        f.engine(&[fill]).await;
         let order = f.order(&child).await;
         assert_eq!(order["state"], "working");
-        assert_eq!(
-            leg_states(&order),
-            [
-                state_of("C-1", "P1", "partially_filled"),
-                state_of("C-2", "P2", "accepted")
-            ]
-        );
-        assert_eq!(
-            f.exec("positions/P2", close(&id(3))).await,
-            Err((409, "conflict".to_owned()))
-        );
+        assert_eq!(order["netting"]["legs"][0]["status"], "filled");
+        for n in 1..count {
+            assert_eq!(order["netting"]["legs"][n]["status"], "accepted");
+        }
+    }
+    #[tokio::test]
+    async fn adopted_closes_of_an_unknown_command_keep_one_leg_each() {
+        adopted_closes_case(2, false).await;
+    }
+    #[tokio::test]
+    async fn three_adopted_closes_accept_before_any_fill() {
+        adopted_closes_case(3, false).await;
+    }
+    #[tokio::test]
+    async fn adopted_closes_keep_a_child_known_from_snapshot() {
+        adopted_closes_case(3, true).await;
+    }
+
+    #[tokio::test]
+    async fn close_events_keep_unannounced_and_closed_positions_reserved() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            position("opened", "P-closed", "1", 10, None),
+            position("closed", "P-closed", "0", 20, None),
+        ])
+        .await;
+        for (n, target) in ["P-unannounced", "P-closed"].iter().enumerate() {
+            let command = id(n as u32 + 10);
+            let mut event = leg_event(&command, &format!("C-{n}"), "accepted", "0", 300);
+            event["closes_position"] = json!(target);
+            f.engine(&[event]).await;
+            let order = f.order(&command).await;
+            assert_eq!(order["closes_position"], *target);
+            assert_eq!(order["state"], "accepted");
+            // A later position announcement must see the reservation established by acceptance.
+            f.engine(&[position("opened", target, "1", 400, None)])
+                .await;
+            assert_eq!(
+                f.exec(&format!("positions/{target}"), close(&id(n as u32 + 20)))
+                    .await,
+                Err((409, "conflict".to_owned()))
+            );
+        }
     }
 
     #[tokio::test]
