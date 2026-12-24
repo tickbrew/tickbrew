@@ -3028,7 +3028,8 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
             GatewayMessage::CancelOrder { command_id, .. }
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
-            | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
+            | GatewayMessage::ClosePosition { command_id, .. }
+            | GatewayMessage::KeepSide { command_id, .. } => command_id.clone(),
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
@@ -3100,7 +3101,8 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             GatewayMessage::CancelOrder { command_id, .. }
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
-            | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
+            | GatewayMessage::ClosePosition { command_id, .. }
+            | GatewayMessage::KeepSide { command_id, .. } => command_id.clone(),
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
@@ -6099,6 +6101,19 @@ fn virtual_membership_settings_order_and_replay() {
         serde_json::json!({"v":1,"type":"set_account_settings",
         "command_id":id,"account":"SIM-001","settings":{"position_mode":mode}})
     };
+    // Build both sides through raw hedging; netting market sells now reduce the long.
+    c.send_raw(&market(ID3, "sell").to_string());
+    c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    side: PositionSide::Short,
+                    ..
+                }
+            )
+        })
+    });
     c.send_raw(&set(ID2, "netting").to_string());
     let switched = c.read_until(Duration::from_secs(10), |m| {
         m.iter()
@@ -6121,43 +6136,13 @@ fn virtual_membership_settings_order_and_replay() {
         })
         .unwrap();
     assert!(v < reply);
-    c.send_raw(&market(ID3, "sell").to_string());
-    let mixed = c.read_until(Duration::from_secs(10), |m| {
-        m.iter().any(|m| {
-            matches!(
-                m,
-                EngineMessage::VirtualPosition {
-                    state: tickbrew_proto::VirtualState::Mixed,
-                    ..
-                }
-            )
-        })
-    });
-    let p = mixed
-        .iter()
-        .position(|m| {
-            matches!(
-                m,
-                EngineMessage::PositionEvent {
-                    virtual_id: Some(_),
-                    ..
-                }
-            )
-        })
-        .expect("member event");
-    let v = mixed
-        .iter()
-        .position(|m| {
-            matches!(
-                m,
-                EngineMessage::VirtualPosition {
-                    state: tickbrew_proto::VirtualState::Mixed,
-                    ..
-                }
-            )
-        })
-        .unwrap();
-    assert!(p < v);
+    assert!(switched.iter().any(|m| matches!(
+        m,
+        EngineMessage::VirtualPosition {
+            state: tickbrew_proto::VirtualState::Mixed,
+            ..
+        }
+    )));
     drop(c);
     std::thread::sleep(Duration::from_millis(300));
     let mut c = engine.client();
@@ -6245,4 +6230,746 @@ fn virtual_membership_settings_order_and_replay() {
         })
     });
     assert!(switched.iter().any(|m|matches!(m,EngineMessage::VirtualPosition {state:tickbrew_proto::VirtualState::Open,side:PositionSide::Short,position_ids,..} if position_ids.len()==1 && !position_ids.contains(&id))));
+}
+
+#[test]
+fn netting_market_add_reduction_and_cut_follow_announced_plans() {
+    let _serial = SERIAL.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(&config, r#"{"accounts":[{"id":"SIM-001","oms":"hedging","currency":"USD","starting_balance":"1000000"}],"instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"50.00","top_size":"100"}]}"#).unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &["--config", config.to_str().unwrap(), "--interval-ms", "30"],
+    );
+    let mut c = engine.client();
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+    let set = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        !set.iter().any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{set:?}"
+    );
+    for (n, side, quantity, expected, cut) in [
+        (11, "buy", "3", "3", None),
+        (12, "buy", "2", "5", None),
+        (13, "sell", "2", "3", None),
+        (14, "sell", "4", "0", Some("1")),
+    ] {
+        let id = format!("0b9c3f2e-5d4a-4e1b-9c7a-{n:012}");
+        c.send_raw(&serde_json::json!({"v":1,"type":"submit_order","command_id":id,"account":"SIM-001","symbol":"SYN","side":side,"quantity":quantity,"order_type":"market","stop_in_market":"reject"}).to_string());
+        let ms = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,..} if quantity == expected)));
+        let ack = ms.iter().position(|m| matches!(m, EngineMessage::CommandReceived { command_id, client_order_id, duplicate:false } if command_id==&id && client_order_id.is_empty())).unwrap_or_else(|| panic!("intent acknowledgement: {ms:?}"));
+        let plan = ms
+            .iter()
+            .position(
+                |m| matches!(m, EngineMessage::NettingPlan {command_id,..} if command_id==&id),
+            )
+            .expect("announced plan");
+        let event = ms
+            .iter()
+            .position(|m| matches!(m, EngineMessage::OrderEvent {command_id,..} if command_id==&id))
+            .expect("order event");
+        assert!(ack < plan && plan < event);
+        let position = ms
+            .iter()
+            .position(|m| {
+                matches!(m,
+            EngineMessage::PositionEvent {virtual_id: Some(id), ..} if id == "virtual-SYN")
+            })
+            .expect("live member position event carries virtual_id");
+        let virtual_position = ms
+            .iter()
+            .position(|m| {
+                matches!(m,
+            EngineMessage::VirtualPosition {quantity, ..} if quantity == expected)
+            })
+            .unwrap();
+        assert!(position < virtual_position, "{ms:?}");
+        assert!(matches!(&ms[plan], EngineMessage::NettingPlan {cut:c,..} if c.as_deref()==cut));
+        assert!(ms.iter().any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,position_ids,..} if quantity==expected && position_ids.len()==1)), "{ms:?}");
+    }
+}
+
+fn netting_fixture(entries: &str, reversal: &str) -> (Engine, Client) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &["--config", cfg.to_str().unwrap(), "--interval-ms", "30"],
+    );
+    let mut c = engine.client();
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting","netting_entries":entries,"reversal":reversal}}).to_string());
+    let ms = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        !ms.iter().any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{ms:?}"
+    );
+    (engine, c)
+}
+fn netting_market(c: &mut Client, id: &str, side: &str, quantity: &str) {
+    c.send_raw(&serde_json::json!({"v":1,"type":"submit_order","command_id":id,"account":"SIM-001","symbol":"SYN","side":side,"quantity":quantity,"order_type":"market","stop_in_market":"reject"}).to_string());
+}
+
+#[test]
+fn netting_reversal_closes_before_opening_the_excess() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("add_to_first", "on");
+    netting_market(&mut c, ID1, "buy", "2");
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,..} if quantity=="2"))
+    });
+    netting_market(&mut c, ID2, "sell", "3");
+    let ms = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,side:PositionSide::Short,..} if quantity=="1")));
+    let legs = ms
+        .iter()
+        .find_map(|m| {
+            if let EngineMessage::NettingPlan { legs, .. } = m {
+                Some(legs)
+            } else {
+                None
+            }
+        })
+        .expect("plan");
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0].quantity, "2");
+    assert_eq!(legs[1].quantity, "1");
+    assert!(legs[1].after_closes && legs[1].position_id.is_none());
+    let closed = ms
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Closed,
+                    ..
+                }
+            )
+        })
+        .expect("flat before entry");
+    let entry = ms.iter().position(|m| matches!(m, EngineMessage::OrderEvent {client_order_id,..} if client_order_id==&legs[1].client_order_id)).expect("entry event");
+    assert!(closed < entry, "{ms:?}");
+    assert!(ms.iter().any(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Filled,client_order_id,command_id,..} if client_order_id==&legs[0].client_order_id && command_id==ID2)));
+}
+
+#[test]
+fn netting_reduces_across_two_real_positions() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("one_per_entry", "off");
+    for (id, qty, total) in [(ID1, "2", "2"), (ID2, "3", "5")] {
+        netting_market(&mut c, id, "buy", qty);
+        c.read_until(Duration::from_secs(10), |ms| {
+            ms.iter().any(
+                |m| matches!(m, EngineMessage::VirtualPosition {quantity,..} if quantity==total),
+            )
+        });
+    }
+    let reduce = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04";
+    netting_market(&mut c, reduce, "sell", "4");
+    let ms = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,..} if quantity=="1"))
+    });
+    let legs = ms
+        .iter()
+        .find_map(|m| {
+            if let EngineMessage::NettingPlan { legs, .. } = m {
+                Some(legs)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0].quantity, "2");
+    assert_eq!(legs[1].quantity, "2");
+    assert_ne!(legs[0].position_id, legs[1].position_id);
+    for leg in legs {
+        assert!(ms.iter().any(|m| matches!(m, EngineMessage::OrderEvent {event:OrderEventKind::Filled,client_order_id,command_id,..} if client_order_id==&leg.client_order_id && command_id==reduce)));
+    }
+}
+
+#[test]
+fn netting_repeat_sends_no_second_plan_and_cancel_of_intent_is_invalid_state() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("add_to_first", "off");
+    netting_market(&mut c, ID1, "buy", "2");
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition {quantity,..} if quantity=="2"))
+    });
+    netting_market(&mut c, ID1, "buy", "2");
+    c.send(&GatewayMessage::CancelOrder {
+        command_id: ID2.into(),
+        account: "SIM-001".into(),
+        order_command_id: ID1.into(),
+    });
+    let ms = c.read_until(Duration::from_secs(5), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::Error {command_id:Some(id),..} if id==ID2))
+    });
+    assert!(ms.iter().any(|m| matches!(m, EngineMessage::CommandReceived {duplicate:true,client_order_id,..} if client_order_id.is_empty())));
+    assert!(ms.iter().any(|m| matches!(
+        m,
+        EngineMessage::Error {
+            code: ErrorCode::InvalidState,
+            ..
+        }
+    )));
+    assert!(!ms.iter().any(|m| matches!(
+        m,
+        EngineMessage::NettingPlan { .. } | EngineMessage::OrderEvent { .. }
+    )));
+}
+
+#[test]
+fn netting_mixed_position_refuses_market_before_any_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(dir, &["--config", cfg.to_str().unwrap()]);
+    let mut c = engine.client();
+    for (id, side, qty) in [(ID1, "buy", "2"), (ID2, "sell", "3")] {
+        netting_market(&mut c, id, side, qty);
+        let raw = c.read_until(Duration::from_secs(10), |ms| {
+            ms.iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        });
+        assert!(!raw.iter().any(|m| matches!(
+            m,
+            EngineMessage::NettingPlan { .. }
+                | EngineMessage::NettingStatus { .. }
+                | EngineMessage::VirtualPosition { .. }
+        )));
+        assert!(raw.iter().any(|m| matches!(m, EngineMessage::CommandReceived {client_order_id,..} if !client_order_id.is_empty())));
+    }
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    let id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04";
+    netting_market(&mut c, id, "buy", "1");
+    let ms = c.read_until(Duration::from_secs(5), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::Error {command_id:Some(c),..} if c==id))
+    });
+    assert!(ms.iter().any(|m| matches!(m,EngineMessage::Error {code:ErrorCode::MixedPosition,message,..} if message.contains("long 2") && message.contains("short 3"))));
+    assert!(!ms.iter().any(|m| matches!(
+        m,
+        EngineMessage::CommandReceived { .. }
+            | EngineMessage::NettingPlan { .. }
+            | EngineMessage::OrderEvent { .. }
+    )));
+}
+
+#[test]
+fn virtual_quote_follows_its_source_quote_and_has_real_pnl() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("one_per_entry", "off");
+    netting_market(&mut c, ID1, "buy", "1");
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    });
+    let lines = c.read_until(Duration::from_secs(5), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    unrealized_pnl: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    let (index, ts) = lines
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| match m {
+            EngineMessage::VirtualPosition {
+                unrealized_pnl: Some(pnl),
+                ts_event,
+                ..
+            } => {
+                let _: rust_decimal::Decimal = pnl.parse().unwrap();
+                Some((i, *ts_event))
+            }
+            _ => None,
+        })
+        .expect("NautilusTrader provides live PnL");
+    assert!(
+        lines[..index]
+            .iter()
+            .any(|m| matches!(m,EngineMessage::Quote{ts_event,..} if *ts_event==ts)),
+        "source quote precedes projection: {lines:?}"
+    );
+}
+
+#[test]
+fn finite_quote_script_flushes_its_last_pnl_change() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let script = dir.path().join("quotes.txt");
+    std::fs::write(
+        &script,
+        format!("{}100.50\n101.00\n101.50\n", "100.00\n".repeat(40)),
+    )
+    .unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--interval-ms",
+            "30",
+            "--script",
+            &format!("SYN={}", script.display()),
+        ],
+    );
+    let mut c = engine.client();
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+    c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    netting_market(&mut c, ID1, "buy", "1");
+    let opened = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+    });
+    let avg: rust_decimal::Decimal = opened
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::PositionEvent { avg_px_open, .. } => Some(avg_px_open.parse().unwrap()),
+            _ => None,
+        })
+        .unwrap();
+    let expected = (rust_decimal::Decimal::from_str_exact("101.50").unwrap() - avg)
+        .normalize()
+        .to_string();
+    let lines=c.read_until(Duration::from_secs(5), |ms|ms.iter().any(|m|matches!(m,EngineMessage::VirtualPosition{unrealized_pnl:Some(pnl),..} if *pnl==expected)));
+    let last = lines
+        .iter()
+        .position(|m| matches!(m,EngineMessage::Quote{bid,..} if bid=="101.50"))
+        .expect("finite script reached its last price");
+    let emitted=lines.iter().position(|m|matches!(m,EngineMessage::VirtualPosition{unrealized_pnl:Some(pnl),..} if *pnl==expected)).expect("timer emits final authoritative PnL without another price change");
+    assert!(emitted > last);
+    assert!(
+        lines[last..emitted]
+            .iter()
+            .all(|m| !matches!(m,EngineMessage::Quote{bid,..} if bid!="101.50"))
+    );
+}
+
+#[test]
+fn raw_account_position_json_omits_virtual_id() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = script_engine(1000, &[]);
+    let mut c = engine.client();
+    netting_market(&mut c, ID1, "buy", "1");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = false;
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match c.reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                assert!(
+                    !line.contains("\"virtual_id\""),
+                    "raw JSON contains a virtual field: {line}"
+                );
+                let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if value["type"] == "position_event" {
+                    found = true;
+                    break;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("read raw JSON: {e}"),
+        }
+    }
+    assert!(found, "raw position event arrived");
+}
+
+#[test]
+fn netting_terminal_event_immediately_allows_submit_and_raw() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("one_per_entry", "off");
+    netting_market(&mut c, ID1, "buy", "1");
+    let first = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::OrderEvent {command_id, event: OrderEventKind::Filled, ..} if command_id == ID1)));
+    assert!(
+        !first
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{first:?}"
+    );
+    netting_market(&mut c, ID2, "buy", "1");
+    let second = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::OrderEvent {command_id, event: OrderEventKind::Filled, ..} if command_id == ID2)
+        || matches!(m, EngineMessage::Error {command_id: Some(id), ..} if id == ID2)));
+    assert!(
+        second
+            .iter()
+            .any(|m| matches!(m, EngineMessage::OrderEvent {
+        command_id, event: OrderEventKind::Filled, ..} if command_id == ID2)),
+        "{second:?}"
+    );
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":
+        "44444444-4444-4444-8444-444444444444","account":"SIM-001","settings":{"position_mode":"raw"}}).to_string());
+    let raw = c.read_until(Duration::from_secs(10), |ms| ms.iter().any(|m|
+        matches!(m, EngineMessage::AccountSettings {command_id: Some(id), ..} if id == "44444444-4444-4444-8444-444444444444")
+        || matches!(m, EngineMessage::Error {..})));
+    assert!(raw.iter().any(|m| matches!(m, EngineMessage::AccountSettings {
+        settings, command_id: Some(_), ..} if settings.position_mode == tickbrew_proto::settings::PositionMode::Raw)), "{raw:?}");
+}
+
+fn virtual_action_fixture(sides: &[(&str, &str)], netting: bool) -> (Engine, Client, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &["--config", cfg.to_str().unwrap(), "--interval-ms", "30"],
+    );
+    let mut c = engine.client();
+    let mut members = vec![];
+    for (n, (side, quantity)) in sides.iter().enumerate() {
+        netting_market(&mut c, if n == 0 { ID1 } else { ID2 }, side, quantity);
+        let ms = c.read_until(Duration::from_secs(10), |ms| {
+            ms.iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        });
+        members.extend(ms.iter().filter_map(|m| match m {
+            EngineMessage::PositionEvent { position_id, .. } => Some(position_id.clone()),
+            _ => None,
+        }));
+    }
+    if netting {
+        c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting"}}).to_string());
+        c.read_until(Duration::from_secs(10), |ms| {
+            ms.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::AccountSettings {
+                        command_id: Some(_),
+                        ..
+                    }
+                )
+            })
+        });
+    }
+    (engine, c, members)
+}
+const ACTION: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10";
+fn virtual_action(c: &mut Client, id: &str, keep: Option<&str>, position: &str) {
+    let msg = if let Some(side) = keep {
+        serde_json::json!({"v":1,"type":"keep_side","command_id":id,"account":"SIM-001","virtual_id":position,"side":side})
+    } else {
+        serde_json::json!({"v":1,"type":"close_position","command_id":id,"account":"SIM-001","position_id":position})
+    };
+    c.send_raw(&msg.to_string());
+}
+fn check_virtual_close(sides: &[(&str, &str)], keep: Option<&str>) {
+    let (_engine, mut c, members) = virtual_action_fixture(sides, true);
+    virtual_action(&mut c, ACTION, keep, "virtual-SYN");
+    let expected: Vec<_> = sides
+        .iter()
+        .enumerate()
+        .filter(|(_, (side, _))| keep.is_none_or(|k| (*side == "buy") != (k == "long")))
+        .collect();
+    let ms = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    EngineMessage::PositionEvent {
+                        event: PositionEventKind::Closed,
+                        ..
+                    }
+                )
+            })
+            .count()
+            == expected.len()
+            || ms.iter().any(|m| matches!(m, EngineMessage::Error { .. }))
+    });
+    assert!(
+        !ms.iter().any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{ms:?}"
+    );
+    let plan = ms
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::NettingPlan { .. } => Some(serde_json::to_value(m).unwrap()),
+            _ => None,
+        })
+        .expect("plan");
+    assert_eq!(
+        plan["origin"],
+        if keep.is_some() { "keep" } else { "close" }
+    );
+    assert_eq!(plan["legs"].as_array().unwrap().len(), expected.len());
+    let mut gross = 0;
+    for (leg, (n, (side, qty))) in plan["legs"].as_array().unwrap().iter().zip(&expected) {
+        assert_eq!(leg["kind"], "close");
+        assert_eq!(leg["position_id"], members[*n]);
+        assert_eq!(leg["side"], if *side == "buy" { "sell" } else { "buy" });
+        assert_eq!(leg["quantity"], *qty);
+        assert_eq!(leg["after_closes"], false);
+        gross += qty.parse::<u64>().unwrap();
+    }
+    assert_eq!(plan["quantity"], gross.to_string());
+    if keep.is_none() && sides.len() == 2 && sides[0].0 != sides[1].0 {
+        assert!(plan["side"].is_null());
+    }
+    assert!(ms.iter().any(|m| matches!(m,EngineMessage::CommandReceived{client_order_id,duplicate:false,..} if client_order_id.is_empty())));
+    assert_eq!(ms.iter().filter(|m| matches!(m,EngineMessage::OrderEvent{command_id,status:OrderStatus::Filled,..} if command_id==ACTION)).count(), expected.len());
+}
+#[test]
+fn virtual_close_one_member() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2")], None);
+}
+#[test]
+fn virtual_close_two_members() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2"), ("buy", "3")], None);
+}
+#[test]
+fn virtual_close_mixed_gross_and_null_side() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2"), ("sell", "3")], None);
+}
+#[test]
+fn virtual_close_balanced() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2"), ("sell", "2")], None);
+}
+#[test]
+fn virtual_keep_long() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2"), ("sell", "3")], Some("long"));
+}
+#[test]
+fn virtual_keep_short() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_close(&[("buy", "2"), ("sell", "3")], Some("short"));
+}
+fn check_virtual_refusal(
+    netting: bool,
+    sides: &[(&str, &str)],
+    keep: Option<&str>,
+    member: bool,
+    code: ErrorCode,
+) {
+    let (_engine, mut c, members) = virtual_action_fixture(sides, netting);
+    let target = if member { &members[0] } else { "virtual-SYN" };
+    virtual_action(&mut c, ACTION, keep, target);
+    let ms = c.read_until(Duration::from_secs(5), |ms| !error_codes(ms).is_empty());
+    assert_eq!(
+        error_codes(&ms),
+        vec![(Some(ACTION.into()), code)],
+        "{ms:?}"
+    );
+    if member {
+        assert!(ms.iter().any(|m| matches!(m,EngineMessage::Error{message,..} if message==&format!("position {target} belongs to virtual-SYN; close or reduce the virtual position"))));
+    }
+    assert!(!ms.iter().any(|m| matches!(
+        m,
+        EngineMessage::CommandReceived { .. }
+            | EngineMessage::NettingPlan { .. }
+            | EngineMessage::OrderEvent { .. }
+    )));
+}
+#[test]
+fn virtual_close_no_open_members() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_refusal(true, &[], None, false, ErrorCode::InvalidState);
+}
+#[test]
+fn virtual_close_raw_unknown() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_refusal(
+        false,
+        &[("buy", "2")],
+        None,
+        false,
+        ErrorCode::UnknownPosition,
+    );
+}
+#[test]
+fn virtual_member_close_refused() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_refusal(true, &[("buy", "2")], None, true, ErrorCode::InvalidState);
+}
+#[test]
+fn virtual_keep_requires_mixed() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_virtual_refusal(
+        true,
+        &[("buy", "2")],
+        Some("long"),
+        false,
+        ErrorCode::InvalidState,
+    );
+}
+
+#[test]
+fn virtual_close_and_keep_command_keys_are_exact() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for keep in [None, Some("long")] {
+        let (_engine, mut c, _) = virtual_action_fixture(&[("buy", "2"), ("sell", "3")], true);
+        virtual_action(&mut c, ACTION, keep, "virtual-SYN");
+        let first = c.read_until(Duration::from_secs(10), |ms| {
+            ms.iter()
+                .filter(|m| {
+                    matches!(
+                        m,
+                        EngineMessage::PositionEvent {
+                            event: PositionEventKind::Closed,
+                            ..
+                        }
+                    )
+                })
+                .count()
+                == if keep.is_some() { 1 } else { 2 }
+        });
+        assert!(error_codes(&first).is_empty());
+        virtual_action(&mut c, ACTION, keep, "virtual-SYN");
+        c.send(&GatewayMessage::Ping { nonce: 987 });
+        let repeat = c.read_until(Duration::from_secs(5), |ms| {
+            ms.iter()
+                .any(|m| matches!(m, EngineMessage::Pong { nonce: 987 }))
+        });
+        assert!(repeat.iter().any(|m|matches!(m,EngineMessage::CommandReceived{duplicate:true,client_order_id,..} if client_order_id.is_empty())),"{repeat:?}");
+        assert!(!repeat.iter().any(|m|matches!(m,EngineMessage::NettingPlan{command_id,..}|EngineMessage::OrderEvent{command_id,..} if command_id==ACTION)));
+        for (other_keep, target) in [
+            (keep, "virtual-OTHER"),
+            (Some("short"), "virtual-SYN"),
+            (
+                if keep.is_some() { None } else { Some("long") },
+                "virtual-SYN",
+            ),
+        ] {
+            virtual_action(&mut c, ACTION, other_keep, target);
+            let conflict = c.read_until(Duration::from_secs(5), |ms| !error_codes(ms).is_empty());
+            assert_eq!(
+                error_codes(&conflict),
+                vec![(Some(ACTION.into()), ErrorCode::InvalidValue)]
+            );
+        }
+    }
+}
+
+#[test]
+fn virtual_keep_rejects_invalid_sides_and_blank_ids() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = virtual_action_fixture(&[], true);
+    for (side, id) in [
+        ("buy", "virtual-SYN"),
+        ("flat", "virtual-SYN"),
+        ("long", " "),
+    ] {
+        virtual_action(&mut c, ACTION, Some(side), id);
+        let ms = c.read_until(Duration::from_secs(5), |ms| !error_codes(ms).is_empty());
+        assert_eq!(
+            error_codes(&ms),
+            vec![(Some(ACTION.into()), ErrorCode::InvalidValue)],
+            "{ms:?}"
+        );
+    }
+}
+
+#[test]
+fn member_close_during_virtual_close_keeps_the_membership_refusal() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, members) = virtual_action_fixture(&[("buy", "2")], true);
+    virtual_action(&mut c, ACTION, None, "virtual-SYN");
+    let mut ms = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::NettingPlan { .. } | EngineMessage::Error { .. }
+            )
+        })
+    });
+    assert!(error_codes(&ms).is_empty(), "{ms:?}");
+    // Wait for the plan to reserve its legs before submitting the refused member close.
+    // Sending both commands together would reserve the real close before the virtual plan.
+    virtual_action(&mut c, CLOSE_ID1, None, &members[0]);
+    ms.extend(c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            )
+        }) && ms
+            .iter()
+            .any(|m| matches!(m, EngineMessage::Error {command_id:Some(id),..} if id == CLOSE_ID1))
+    }));
+    assert!(ms.iter().any(|m| matches!(m, EngineMessage::Error {command_id:Some(id),code:ErrorCode::InvalidState,message}
+        if id == CLOSE_ID1 && message == &format!("position {} belongs to virtual-SYN; close or reduce the virtual position", members[0]))));
+    assert!(!ms.iter().any(
+        |m| matches!(m, EngineMessage::OrderEvent {command_id,..} if command_id == CLOSE_ID1)
+    ));
+    assert_eq!(
+        ms.iter()
+            .filter(|m| matches!(m, EngineMessage::NettingPlan { .. }))
+            .count(),
+        1
+    );
 }

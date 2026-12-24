@@ -218,6 +218,12 @@ pub struct Registry {
     pub orders: HashMap<String, OrderRecord>,
     /// Lower-case `command_id` of a `panic_close` -> its accounts, sorted: what a repeated command is compared to.
     pub clx_accounts: HashMap<String, Vec<String>>,
+    /// Planned intent identity; retained for repeat, cancel and modify checks.
+    pub netting_commands: HashMap<String, String>,
+    /// Close/keep identity, retained independently of the intent's leg orders.
+    pub close_keys: HashMap<String, (String, String, Option<tickbrew_proto::PositionSide>)>,
+    /// Number of active intents per account, maintained only by the node driver.
+    pub active_intents: HashMap<String, usize>,
     /// Orders numbered so far (submits and the market orders of conversions share one sequence).
     sequence: u64,
 }
@@ -387,13 +393,16 @@ fn check_raw_settings(
     cache: &nautilus_common::cache::Cache,
     account: &AccountDef,
     settings: tickbrew_proto::AccountSettings,
+    intents: usize,
 ) -> Result<(), (ErrorCode, String)> {
     if settings.position_mode == tickbrew_proto::settings::PositionMode::Raw {
         let count = netting_open_orders(cache, account);
-        if count != 0 {
+        if count + intents != 0 {
             return Err((
                 ErrorCode::InvalidState,
-                format!("position_mode: {count} open TICKBREW-NETTING orders"),
+                format!(
+                    "position_mode: {count} open TICKBREW-NETTING orders, {intents} intents in progress"
+                ),
             ));
         }
     }
@@ -410,6 +419,7 @@ fn prepare_settings(
     current: &std::collections::BTreeMap<String, tickbrew_proto::AccountSettings>,
     cache: &nautilus_common::cache::Cache,
     virtuals: &crate::virtual_position::Tracker,
+    commands: &Commands,
     account: String,
     candidate: tickbrew_proto::AccountSettings,
     reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
@@ -426,7 +436,16 @@ fn prepare_settings(
         .and_then(|()| virtuals.check_switch(&account, candidate, &virtual_members(cache, def)))
         .and_then(|()| {
             if current[&account].position_mode == tickbrew_proto::settings::PositionMode::Netting {
-                check_raw_settings(cache, def, candidate)
+                check_raw_settings(
+                    cache,
+                    def,
+                    candidate,
+                    registry(commands)
+                        .active_intents
+                        .get(&account)
+                        .copied()
+                        .unwrap_or(0),
+                )
             } else {
                 Ok(())
             }
@@ -1487,8 +1506,8 @@ fn virtual_members(
                         PositionSide::Flat => WireSide::Flat,
                     },
                     quantity: p.quantity.to_string(),
-                    avg_px_open: p.avg_px_open.normalize().to_string(),
-                    avg_px_close: p.avg_px_close.map(|d| d.normalize().to_string()),
+                    avg_px_open: average(p.avg_px_open),
+                    avg_px_close: p.avg_px_close.map(average),
                     realized_pnl: fixed(
                         p.realized_pnl.map_or(Decimal::ZERO, |m| m.as_decimal()),
                         currency.precision,
@@ -1511,19 +1530,31 @@ fn virtual_quote(
     account: &str,
     quote: &QuoteTick,
     out: &Output,
-) {
-    let lines = tracker.borrow_mut().quote(
+    node_start: tokio::time::Instant,
+    changed: &tokio::sync::Notify,
+) -> Result<(), String> {
+    let mut tracker = tracker
+        .try_borrow_mut()
+        .map_err(|_| "virtual positions are borrowed during a quote".to_string())?;
+    let previous = tracker.next_deadline();
+    let lines = tracker.quote(
         account,
         quote.instrument_id.symbol.as_str(),
         quote.bid_price.as_decimal(),
         quote.ask_price.as_decimal(),
         quote.ts_event.as_u64(),
-        now_ns(),
+        node_start.elapsed().as_nanos() as u64,
         &mut |id, px| virtual_pnl(cache, id, px),
     );
+    let next = tracker.next_deadline();
+    drop(tracker);
+    if next.is_some_and(|end| previous.is_none_or(|old| end < old)) {
+        changed.notify_one();
+    }
     for line in lines {
         let _ = out.send(line);
     }
+    Ok(())
 }
 
 /// The wire message of a NautilusTrader account state: the account's total in its base currency (the first
@@ -1814,6 +1845,7 @@ fn subscribe_order_reports(
     fatal: Fatal,
     injected: Injected,
     jobs_tx: mpsc::UnboundedSender<Job>,
+    intent_wake: Option<(Rc<Cell<bool>>, Rc<tokio::sync::Notify>)>,
 ) {
     msgbus::subscribe_order_events(
         "events.order.*".into(),
@@ -1878,6 +1910,21 @@ fn subscribe_order_reports(
                 Ok(Some(msg)) => {
                     // The event goes out unchanged; the conversion it may bring about follows it.
                     let job = conversion_job(&msg, m);
+                    if matches!(
+                        &msg,
+                        EngineMessage::OrderEvent {
+                            status: WireStatus::Filled
+                                | WireStatus::Denied
+                                | WireStatus::Rejected
+                                | WireStatus::Canceled
+                                | WireStatus::Expired,
+                            ..
+                        }
+                    ) && let Some((unresolved, wake)) = &intent_wake
+                        && unresolved.get()
+                    {
+                        wake.notify_one();
+                    }
                     if let Err(e) =
                         order_as_of(&history, position).and_then(|order| out.report(msg, &order, m))
                     {
@@ -2027,6 +2074,8 @@ async fn run_node(
     let virtuals: VirtualTracker = Rc::default();
     let startup_positions: StartupPositions = Rc::new(RefCell::new(Some(Vec::new())));
     let virtual_changed = Rc::new(tokio::sync::Notify::new());
+    let unresolved_intents = Rc::new(Cell::new(false));
+    let node_start = tokio::time::Instant::now();
     let meta: Meta = Rc::default();
     let watch: Watch = Rc::default();
     // Conversion steps queued by the order-event callback, run by the driver.
@@ -2038,6 +2087,7 @@ async fn run_node(
         fatal.clone(),
         injected,
         jobs_tx,
+        Some((Rc::clone(&unresolved_intents), Rc::clone(&virtual_changed))),
     );
 
     {
@@ -2062,20 +2112,38 @@ async fn run_node(
                             PositionEvent::PositionClosed(e) => e.strategy_id,
                             PositionEvent::PositionAdjusted(_) => unreachable!(),
                         } == StrategyId::from(STRATEGY_ID);
-                        if let Some(events) = startup_positions.borrow_mut().as_mut() {
+                        let Ok(mut startup) = startup_positions.try_borrow_mut() else {
+                            fatal.raise(
+                                "startup positions are borrowed during a position event".into(),
+                            );
+                            return;
+                        };
+                        if let Some(events) = startup.as_mut() {
                             events.push(msg);
                             return;
                         }
-                        let lines =
-                            virtuals
-                                .borrow_mut()
-                                .position(msg, owned, now_ns(), &mut |id, px| {
-                                    virtual_pnl(&cache, id, px)
-                                });
+                        drop(startup);
+                        let Ok(mut tracker) = virtuals.try_borrow_mut() else {
+                            fatal.raise(
+                                "virtual positions are borrowed during a position event".into(),
+                            );
+                            return;
+                        };
+                        let previous = tracker.next_deadline();
+                        let lines = tracker.position(
+                            msg,
+                            owned,
+                            node_start.elapsed().as_nanos() as u64,
+                            &mut |id, px| virtual_pnl(&cache, id, px),
+                        );
+                        let next = tracker.next_deadline();
+                        drop(tracker);
                         for line in lines {
                             let _ = out.send(line);
                         }
-                        virtual_changed.notify_one();
+                        if next.is_some_and(|end| previous.is_none_or(|old| end < old)) {
+                            virtual_changed.notify_one();
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => fatal.raise(e),
@@ -2113,6 +2181,7 @@ async fn run_node(
         let virtuals = Rc::clone(&virtuals);
         let virtual_changed = Rc::clone(&virtual_changed);
         let cache = node.kernel().cache();
+        let fatal = fatal.clone();
         msgbus::subscribe_quotes(
             format!("data.quotes.{}.*", runtime.account.venue)
                 .as_str()
@@ -2122,8 +2191,17 @@ async fn run_node(
                 move |quote: &QuoteTick| {
                     // Every tick the venue sent, in order, scoped to the account that received it.
                     let _ = out.send(quote_message(Some(name.clone()), quote));
-                    virtual_quote(&virtuals, &cache, &name, quote, &out);
-                    virtual_changed.notify_one();
+                    if let Err(e) = virtual_quote(
+                        &virtuals,
+                        &cache,
+                        &name,
+                        quote,
+                        &out,
+                        node_start,
+                        &virtual_changed,
+                    ) {
+                        fatal.raise(e);
+                    }
                 },
             ),
             None,
@@ -2137,6 +2215,8 @@ async fn run_node(
         ctrader,
         virtuals,
         virtual_changed,
+        unresolved_intents,
+        node_start,
         startup_positions,
         cmd_rx,
         jobs_rx,
@@ -2179,6 +2259,8 @@ async fn driver(
     ctrader: Vec<CtraderRuntime>,
     virtuals: VirtualTracker,
     virtual_changed: Rc<tokio::sync::Notify>,
+    unresolved_intents: Rc<Cell<bool>>,
+    node_start: tokio::time::Instant,
     startup_positions: StartupPositions,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
@@ -2212,7 +2294,7 @@ async fn driver(
 
     for account in &accounts {
         if let Err((_, reason)) =
-            check_raw_settings(&cache.borrow(), account, config.settings[&account.name])
+            check_raw_settings(&cache.borrow(), account, config.settings[&account.name], 0)
         {
             handle.stop();
             configuration_error(&ready, format!("account {}: {reason}", account.name));
@@ -2260,6 +2342,18 @@ async fn driver(
                 grid.fmt_size(top.size),
             );
             let symbol = &instrument.symbol;
+            let _ = out.send(EngineMessage::Quote {
+                // The simulated series is shared by every account that trades the symbol.
+                account: None,
+                symbol: symbol.clone(),
+                bid: bid.clone(),
+                ask: ask.clone(),
+                // The simulated series has sizes, and its own timestamp is both the event and the init time.
+                bid_size: Some(size.clone()),
+                ask_size: Some(size.clone()),
+                ts_event: last_ts,
+                ts_init: Some(last_ts),
+            });
             for account in accounts.iter().filter(|a| !a.ctrader) {
                 let quote = QuoteTick::new(
                     instrument_id(symbol, &account.venue),
@@ -2270,22 +2364,20 @@ async fn driver(
                     ts,
                     ts,
                 );
-                virtual_quote(&virtuals, &cache, &account.name, &quote, &out);
+                if let Err(e) = virtual_quote(
+                    &virtuals,
+                    &cache,
+                    &account.name,
+                    &quote,
+                    &out,
+                    node_start,
+                    &virtual_changed,
+                ) {
+                    fatal.raise(e);
+                }
                 let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
                 sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
-            let _ = out.send(EngineMessage::Quote {
-                // The simulated series is shared by every account that trades the symbol.
-                account: None,
-                symbol: symbol.clone(),
-                bid,
-                ask,
-                // The simulated series has sizes, and its own timestamp is both the event and the init time.
-                bid_size: Some(size.clone()),
-                ask_size: Some(size),
-                ts_event: last_ts,
-                ts_init: Some(last_ts),
-            });
         }
         sent
     };
@@ -2363,7 +2455,8 @@ async fn driver(
     }
     // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
     // then annotate those original events without replaying older quantities into the tracker.
-    for mut message in startup_positions.borrow_mut().take().unwrap_or_default() {
+    let startup_events = startup_positions.borrow_mut().take().unwrap_or_default();
+    for mut message in startup_events {
         virtuals.borrow().annotate(&mut message);
         let _ = out.send(message);
     }
@@ -2379,6 +2472,7 @@ async fn driver(
     ticker.tick().await; // the first tick completes immediately
     // Panic closes in progress, looked at every few milliseconds while there is one.
     let mut clx_runs: Vec<ClxRun> = Vec::new();
+    let mut intents: Vec<MarketIntent> = Vec::new();
     let mut clx_ticker = tokio::time::interval(Duration::from_millis(10));
     clx_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let clx_deadline = config.config.clx_deadline();
@@ -2387,16 +2481,16 @@ async fn driver(
         let deadline = virtuals.borrow().next_deadline();
         let virtual_timer = async {
             match deadline {
-                Some(end) => {
-                    tokio::time::sleep(Duration::from_nanos(end.saturating_sub(now_ns()))).await
-                }
+                Some(end) => tokio::time::sleep_until(node_start + Duration::from_nanos(end)).await,
                 None => std::future::pending::<()>().await,
             }
         };
         tokio::select! {
             _ = virtual_changed.notified() => {},
+            _ = tokio::time::sleep(Duration::from_millis(10)), if intents.iter().any(MarketIntent::active) => {},
             _ = virtual_timer => {
-                for line in virtuals.borrow_mut().flush(now_ns()) {let _=out.send(line);}
+                let lines = virtuals.borrow_mut().flush(node_start.elapsed().as_nanos() as u64);
+                for line in lines { let _ = out.send(line); }
             },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
                 let env = ClxEnv {
@@ -2431,9 +2525,15 @@ async fn driver(
                     if injected == Injected::DriverPanic {
                         panic!("injected fault: driver panic");
                     }
+                    if !prepare_command_intents(&command, stopping(), &mut intents, &virtuals, &cache, trader_id, &meta, &out,
+                        clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
+                        &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents) {
+                        handle.stop();
+                        return;
+                    }
                     match command {
                         NodeCommand::PrepareSettings { account, candidate, reply } => {
-                            prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), account, candidate, reply);
+                            prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), &commands, account, candidate, reply);
                         }
                         NodeCommand::FinishSettings { committed, reply } => {
                             if stopping() { pending = None; }
@@ -2446,10 +2546,31 @@ async fn driver(
                                 for line in lines { let _ = out.send(line); }
                             });
                         }
-                        NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
+                        NodeCommand::Submit(spec) => {
+                            if spec.order_type == OrderType::Market && config.settings[&spec.account.name].position_mode == tickbrew_proto::settings::PositionMode::Netting {
+                                start_intent(&spec, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), clx_active_accounts(&clx_runs).contains(&spec.account.name), &|| node_start.elapsed().as_nanos() as u64, );
+                            } else { submit(&spec, &cache, trader_id, &meta, &watch, &out); }
+                        },
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
-                        NodeCommand::ClosePosition(spec) => close_position(&spec, &cache, trader_id, &meta, &out),
+                        NodeCommand::ClosePosition(spec) => {
+                            let keep = registry(&spec.commands).close_keys.get(&command_key(&spec.command_id)).and_then(|k| k.2);
+                            if keep.is_some() && (!spec.position_id.starts_with("virtual-") || config.settings[&spec.account.name].position_mode != tickbrew_proto::settings::PositionMode::Netting) {
+                                refuse_close(&spec, &out, ErrorCode::UnknownPosition, format!("unknown virtual position {}", spec.position_id));
+                            } else if config.settings[&spec.account.name].position_mode == tickbrew_proto::settings::PositionMode::Netting {
+                                if let Some(symbol) = spec.position_id.strip_prefix("virtual-") {
+                                    let submit = SubmitSpec {
+                                        command_id: spec.command_id.clone(), client_order_id: spec.client_order_id.clone(),
+                                        account: spec.account.clone(), symbol: symbol.into(), side: Side::Buy,
+                                        order_type: OrderType::Market, quantity: Quantity::from(1), price: None, trigger_price: None,
+                                        stop_in_market: StopInMarket::Reject, custody: Custody::Venue, commands: Arc::clone(&spec.commands),
+                                    };
+                                    start_intent_action(&submit, config.settings[&spec.account.name], &mut intents, &virtuals, &cache, trader_id, &meta, &out, &|| clock.borrow().timestamp_ns().as_u64(), false, &|| node_start.elapsed().as_nanos() as u64, Some(keep));
+                                } else if let Some(virtual_id) = virtuals.borrow().member_virtual_id(&spec.account.name, &spec.position_id) {
+                                    refuse_close(&spec, &out, ErrorCode::InvalidState, format!("position {} belongs to {virtual_id}; close or reduce the virtual position", spec.position_id));
+                                } else { close_position(&spec, &cache, trader_id, &meta, &out); }
+                            } else { close_position(&spec, &cache, trader_id, &meta, &out); }
+                        },
                         NodeCommand::PanicClose(spec) => {
                             let env = ClxEnv {
                                 cache: &cache,
@@ -2491,7 +2612,113 @@ async fn driver(
         if stopping() {
             return;
         }
+        refresh_intents(
+            &mut intents,
+            &virtuals,
+            &cache,
+            trader_id,
+            &meta,
+            &out,
+            clx_deadline,
+            &|| clock.borrow().timestamp_ns().as_u64(),
+            &|| node_start.elapsed().as_nanos() as u64,
+            &commands,
+            &unresolved_intents,
+        );
     }
+}
+
+/// Advances intents before dispatching a queued command; false ends the driver.
+#[allow(clippy::too_many_arguments)]
+fn prepare_command_intents(
+    command: &NodeCommand,
+    stopping: bool,
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clx_deadline: Duration,
+    clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
+    commands: &Commands,
+    unresolved: &Cell<bool>,
+) -> bool {
+    if stopping || matches!(command, NodeCommand::Shutdown) {
+        for intent in intents {
+            intent.stop("engine stopping", out, clock());
+        }
+        return false;
+    }
+    if let NodeCommand::PanicClose(spec) = command {
+        for intent in intents.iter_mut() {
+            if spec.accounts.iter().any(|a| a.name == intent.account.name) {
+                intent.stop("panic close", out, clock());
+            }
+        }
+    }
+    refresh_intents(
+        intents,
+        virtuals,
+        cache,
+        trader_id,
+        meta,
+        out,
+        clx_deadline,
+        clock,
+        monotonic,
+        commands,
+        unresolved,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_intents(
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clx_deadline: Duration,
+    clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
+    commands: &Commands,
+    unresolved: &Cell<bool>,
+) {
+    if intents.is_empty() {
+        return;
+    }
+    for intent in intents.iter_mut() {
+        step_intent(
+            intent,
+            virtuals,
+            cache,
+            trader_id,
+            meta,
+            out,
+            clx_deadline,
+            clock,
+            monotonic,
+        );
+    }
+    project_intent_unknowns(intents, virtuals, out, clock());
+    intents.retain(|i| {
+        i.active()
+            || i.legs
+                .iter()
+                .any(|l| matches!(l.state, IntentLegState::Unknown))
+    });
+    let mut r = registry(commands);
+    r.active_intents.clear();
+    for intent in intents.iter().filter(|i| i.active()) {
+        *r.active_intents
+            .entry(intent.account.name.clone())
+            .or_default() += 1;
+    }
+    unresolved.set(!intents.is_empty());
 }
 
 /// Runs the conversion steps already queued, with `panic_accounts` as the accounts under a panic close: a step
@@ -3074,6 +3301,33 @@ fn refuse(
     });
 }
 
+fn refuse_if_intent(
+    commands: &Commands,
+    command_id: &str,
+    client_order_id: &str,
+    kind: CommandKind,
+    out: &Output,
+) -> bool {
+    let released = {
+        let r = registry(commands);
+        r.orders
+            .get(client_order_id)
+            .is_some_and(|o| r.netting_commands.contains_key(&command_key(&o.command_id)))
+    };
+    if released {
+        refuse(
+            commands,
+            command_id,
+            client_order_id,
+            kind,
+            out,
+            ErrorCode::InvalidState,
+            "cancel_order and modify_order cannot change a released netting intent".into(),
+        );
+    }
+    released
+}
+
 /// The reason a cancel or modify of a stop that is being converted to a market order is refused. Shared with
 /// the server's reservation so both answer alike.
 pub fn converting_message(client_order_id: &str) -> String {
@@ -3132,6 +3386,15 @@ fn cancel(
     trader_id: TraderId,
     out: &Output,
 ) {
+    if refuse_if_intent(
+        &spec.commands,
+        &spec.command_id,
+        &spec.client_order_id,
+        CommandKind::Cancel,
+        out,
+    ) {
+        return;
+    }
     if refuse_if_converting(
         &spec.commands,
         &spec.command_id,
@@ -3198,6 +3461,15 @@ fn modify(
     meta: &Meta,
     out: &Output,
 ) {
+    if refuse_if_intent(
+        &spec.commands,
+        &spec.command_id,
+        &spec.client_order_id,
+        CommandKind::Modify,
+        out,
+    ) {
+        return;
+    }
     if refuse_if_converting(
         &spec.commands,
         &spec.command_id,
@@ -3782,6 +4054,7 @@ fn refuse_close(spec: &CloseSpec, out: &Output, code: ErrorCode, message: String
 fn release_close(spec: &CloseSpec) {
     let mut registry = registry(&spec.commands);
     registry.commands.remove(&command_key(&spec.command_id));
+    registry.close_keys.remove(&command_key(&spec.command_id));
     registry.orders.remove(&spec.client_order_id);
 }
 
@@ -3802,14 +4075,14 @@ fn close_position(
 /// The close of [`close_position`]. `clx`: a panic close's action, which is not refused for a position TickBrew
 /// did not open and is not announced with `command_received` (the panic close's plan lists it). On `Err`
 /// nothing was sent to NautilusTrader and the caller releases the reservation and tells the client.
-fn start_close(
+/// Build a validated close without caching or submitting it.
+fn build_close(
     spec: &CloseSpec,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
-    meta: &Meta,
-    out: &Output,
     clx: bool,
-) -> Result<(), (ErrorCode, String)> {
+    requested: Option<Quantity>,
+) -> Result<(OrderAny, PositionId), (ErrorCode, String)> {
     let Ok(position_id) = PositionId::new_checked(spec.position_id.as_str()) else {
         return Err((
             ErrorCode::UnknownPosition,
@@ -3859,8 +4132,17 @@ fn start_close(
             ));
         }
     };
+    let quantity = match requested {
+        Some(q) if q > quantity => {
+            return Err((
+                ErrorCode::InvalidState,
+                "close quantity exceeds the open position".into(),
+            ));
+        }
+        Some(q) => q,
+        None => quantity,
+    };
     let client_order_id = ClientOrderId::from(spec.client_order_id.as_str());
-    let client_id = ClientId::new(spec.account.venue.as_str());
     let params = OrderParams {
         account: &spec.account.name,
         command_id: &spec.command_id,
@@ -3890,6 +4172,21 @@ fn start_close(
         }
         Err(NewOrderError::Invalid(e)) => return Err((ErrorCode::InvalidValue, e.to_string())),
     };
+    Ok((order, position_id))
+}
+
+fn start_close(
+    spec: &CloseSpec,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clx: bool,
+) -> Result<(), (ErrorCode, String)> {
+    let (order, position_id) = build_close(spec, cache, trader_id, clx, None)?;
+    let client_order_id = order.client_order_id();
+    let client_id = ClientId::new(spec.account.venue.as_str());
+    let instrument_id = order.instrument_id();
     let symbol = instrument_id.symbol.to_string();
     if let Some(record) = registry(&spec.commands)
         .orders
@@ -3926,6 +4223,594 @@ fn start_close(
     }
     dispatch_submit_for(&order, trader_id, client_id, Some(position_id));
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum IntentLegState {
+    Waiting,
+    // Monotonic nanoseconds since node start, independent of wire timestamps.
+    Sent(u64),
+    Unknown,
+    Done(OrderStatus),
+    NotSent,
+}
+struct IntentLeg {
+    wire: tickbrew_proto::NettingLeg,
+    order: OrderAny,
+    state: IntentLegState,
+}
+struct MarketIntent {
+    commands: Commands,
+    command_id: String,
+    account: AccountDef,
+    symbol: String,
+    legs: Vec<IntentLeg>,
+    stopped: bool,
+    cycle: Option<u64>,
+    cycle_closed: bool,
+    unknown_outcome_ts: Option<u64>,
+}
+impl MarketIntent {
+    fn active(&self) -> bool {
+        self.legs
+            .iter()
+            .any(|l| matches!(l.state, IntentLegState::Waiting | IntentLegState::Sent(_)))
+    }
+    fn stop(&mut self, reason: &str, out: &Output, ts: u64) {
+        self.stop_with_status(reason, out, ts, Vec::new());
+    }
+    fn stop_with_status(
+        &mut self,
+        reason: &str,
+        out: &Output,
+        ts: u64,
+        mut legs: Vec<tickbrew_proto::NettingStatusLeg>,
+    ) {
+        let previous = legs.len();
+        for leg in &mut self.legs {
+            if matches!(leg.state, IntentLegState::Waiting) {
+                leg.state = IntentLegState::NotSent;
+                if let Some(record) = registry(&self.commands)
+                    .orders
+                    .get_mut(&leg.wire.client_order_id)
+                {
+                    record.closed = true;
+                }
+                legs.push(tickbrew_proto::NettingStatusLeg {
+                    client_order_id: leg.wire.client_order_id.clone(),
+                    status: tickbrew_proto::NettingLegStatus::NotSent,
+                });
+            }
+        }
+        let stopped = (legs.len() > previous).then(|| reason.into());
+        if !legs.is_empty() {
+            let _ = out.send(EngineMessage::NettingStatus {
+                command_id: self.command_id.clone(),
+                account: self.account.name.clone(),
+                legs,
+                stopped,
+                ts_event: ts,
+            });
+        }
+        self.stopped = true;
+    }
+}
+
+fn refuse_intent(spec: &SubmitSpec, out: &Output, code: ErrorCode, message: String) {
+    let mut r = registry(&spec.commands);
+    r.commands.remove(&command_key(&spec.command_id));
+    r.close_keys.remove(&command_key(&spec.command_id));
+    r.orders.remove(&spec.client_order_id);
+    drop(r);
+    let _ = out.send(EngineMessage::Error {
+        command_id: Some(spec.command_id.clone()),
+        code,
+        message,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_intent(
+    spec: &SubmitSpec,
+    settings: tickbrew_proto::AccountSettings,
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clock: &dyn Fn() -> u64,
+    panic_active: bool,
+    monotonic: &dyn Fn() -> u64,
+) {
+    start_intent_action(
+        spec,
+        settings,
+        intents,
+        virtuals,
+        cache,
+        trader_id,
+        meta,
+        out,
+        clock,
+        panic_active,
+        monotonic,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_intent_action(
+    spec: &SubmitSpec,
+    settings: tickbrew_proto::AccountSettings,
+    intents: &mut Vec<MarketIntent>,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    clock: &dyn Fn() -> u64,
+    panic_active: bool,
+    monotonic: &dyn Fn() -> u64,
+    action: Option<Option<tickbrew_proto::PositionSide>>,
+) {
+    let ts = clock();
+    let same = |i: &&MarketIntent| i.account.name == spec.account.name && i.symbol == spec.symbol;
+    let refusal = if intents.iter().filter(same).any(MarketIntent::active) {
+        Some(format!("an intent on {} is in progress", spec.symbol))
+    } else if action.is_none()
+        && intents.iter().filter(same).any(|i| {
+            !i.cycle_closed
+                && i.legs
+                    .iter()
+                    .any(|l| matches!(l.state, IntentLegState::Unknown))
+        })
+    {
+        Some(format!(
+            "unknown outcome on {}: close the virtual position, keep a side or wait for the outcome",
+            spec.symbol
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        refuse_intent(spec, out, ErrorCode::InvalidState, reason);
+        return;
+    }
+    let (members, count) = virtuals
+        .borrow()
+        .open_members(&spec.account.name, &spec.symbol);
+    let planned = if let Some(keep) = action {
+        crate::netting::plan_close(&members, keep)
+    } else {
+        crate::netting::plan(
+            settings,
+            &members,
+            count,
+            spec.side,
+            spec.quantity.as_decimal(),
+        )
+    };
+    let plan = match planned {
+        Ok(plan) => plan,
+        Err((code, reason)) => {
+            refuse_intent(spec, out, code, reason);
+            return;
+        }
+    };
+    let mut legs = Vec::new();
+    for (n, leg) in plan.legs.into_iter().enumerate() {
+        let id = if n == 0 {
+            spec.client_order_id.clone()
+        } else {
+            registry(&spec.commands).next_client_order_id()
+        };
+        let quantity = match parse_quantity(&leg.quantity.to_string()) {
+            Ok(q) => q,
+            Err(reason) => {
+                refuse_intent(spec, out, ErrorCode::InvalidValue, reason);
+                return;
+            }
+        };
+        let order = if leg.kind == tickbrew_proto::NettingLegKind::Close {
+            let close = CloseSpec {
+                command_id: spec.command_id.clone(),
+                client_order_id: id.clone(),
+                account: spec.account.clone(),
+                position_id: leg.position_id.clone().expect("close target"),
+                commands: Arc::clone(&spec.commands),
+            };
+            match build_close(&close, cache, trader_id, true, Some(quantity)) {
+                Ok((order, _)) => order,
+                Err((code, reason)) => {
+                    refuse_intent(spec, out, code, reason);
+                    return;
+                }
+            }
+        } else {
+            let params = OrderParams {
+                account: &spec.account.name,
+                command_id: &spec.command_id,
+                closes_position: None,
+                stop_in_market: StopInMarket::Reject,
+                trader_id,
+                strategy_id: StrategyId::from(STRATEGY_ID),
+                instrument_id: instrument_id(&spec.symbol, &spec.account.venue),
+                client_order_id: ClientOrderId::from(id.as_str()),
+                side: if leg.side == Side::Buy {
+                    OrderSide::Buy
+                } else {
+                    OrderSide::Sell
+                },
+                quantity,
+                order_type: OrderType::Market,
+                price: None,
+                trigger_price: None,
+                emulation_trigger: None,
+                reduce_only: false,
+                init_id: UUID4::new(),
+                ts_init: UnixNanos::from(ts),
+            };
+            match new_order(&params) {
+                Ok(order) => order,
+                Err(NewOrderError::Invalid(e)) => {
+                    refuse_intent(spec, out, ErrorCode::InvalidValue, e.to_string());
+                    return;
+                }
+                Err(NewOrderError::MissingPrice(_)) => unreachable!("market needs no price"),
+            }
+        };
+        legs.push(IntentLeg {
+            wire: tickbrew_proto::NettingLeg {
+                client_order_id: id,
+                kind: leg.kind,
+                side: leg.side,
+                position_id: leg.position_id,
+                quantity: leg.quantity.normalize().to_string(),
+                after_closes: leg.after_closes,
+            },
+            order,
+            state: IntentLegState::Waiting,
+        });
+    }
+    {
+        let mut r = registry(&spec.commands);
+        if action.is_none()
+            && let Some(position) = legs
+                .iter()
+                .filter(|leg| leg.wire.kind == tickbrew_proto::NettingLegKind::Close)
+                .filter_map(|leg| leg.wire.position_id.as_ref())
+                .find(|position| {
+                    r.orders.values().any(|order| {
+                        order.account == spec.account.name
+                            && !order.closed
+                            && order.closes_position.as_ref() == Some(position)
+                    })
+                })
+        {
+            let reason = format!("position {position} already has a close in flight");
+            drop(r);
+            refuse_intent(spec, out, ErrorCode::InvalidState, reason);
+            return;
+        }
+        if action.is_some() {
+            legs.retain(|leg| {
+                !r.orders.values().any(|order| {
+                    order.account == spec.account.name
+                        && !order.closed
+                        && order.closes_position == leg.wire.position_id
+                })
+            });
+            if legs.is_empty() {
+                drop(r);
+                refuse_intent(
+                    spec,
+                    out,
+                    ErrorCode::InvalidState,
+                    "no open member without a close in flight".into(),
+                );
+                return;
+            }
+        }
+        r.commands
+            .get_mut(&command_key(&spec.command_id))
+            .expect("reserved command")
+            .client_order_id
+            .clear();
+        r.netting_commands
+            .insert(command_key(&spec.command_id), spec.account.name.clone());
+        r.orders.remove(&spec.client_order_id);
+        for leg in &legs {
+            r.orders.insert(
+                leg.wire.client_order_id.clone(),
+                OrderRecord {
+                    account: spec.account.name.clone(),
+                    symbol: spec.symbol.clone(),
+                    order_type: OrderType::Market,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: (leg.wire.kind == tickbrew_proto::NettingLegKind::Close)
+                        .then(|| leg.wire.position_id.clone())
+                        .flatten(),
+                    command_id: spec.command_id.clone(),
+                },
+            );
+        }
+    }
+    let _ = out.send(EngineMessage::CommandReceived {
+        command_id: spec.command_id.clone(),
+        client_order_id: String::new(),
+        duplicate: false,
+    });
+    for line in tickbrew_proto::netting_plan_lines(EngineMessage::NettingPlan {
+        command_id: spec.command_id.clone(),
+        account: spec.account.name.clone(),
+        symbol: spec.symbol.clone(),
+        virtual_id: format!("virtual-{}", spec.symbol),
+        origin: match action {
+            None => "submit",
+            Some(None) => "close",
+            Some(Some(_)) => "keep",
+        }
+        .into(),
+        side: if action.is_none() {
+            Some(spec.side)
+        } else {
+            let side = legs[0].wire.side;
+            legs.iter().all(|l| l.wire.side == side).then_some(side)
+        },
+        quantity: if action.is_none() {
+            spec.quantity.to_string()
+        } else {
+            legs.iter()
+                .map(|l| l.order.quantity().as_decimal())
+                .sum::<rust_decimal::Decimal>()
+                .normalize()
+                .to_string()
+        },
+        legs: legs.iter().map(|l| l.wire.clone()).collect(),
+        cut: plan.cut.map(|q| q.normalize().to_string()),
+        last: true,
+        ts_event: ts,
+    }) {
+        let _ = out.send(line);
+    }
+    let mut intent = MarketIntent {
+        commands: Arc::clone(&spec.commands),
+        command_id: spec.command_id.clone(),
+        account: spec.account.clone(),
+        symbol: spec.symbol.clone(),
+        legs,
+        stopped: false,
+        cycle: virtuals
+            .borrow()
+            .open_cycle(&spec.account.name, &spec.symbol),
+        cycle_closed: false,
+        unknown_outcome_ts: None,
+    };
+    for n in 0..intent.legs.len() {
+        if !intent.legs[n].wire.after_closes
+            && !send_intent_leg(
+                &mut intent.legs[n],
+                &intent.account,
+                &intent.command_id,
+                &spec.commands,
+                cache,
+                trader_id,
+                meta,
+                monotonic(),
+            )
+        {
+            intent.stop("leg could not enter the cache", out, ts);
+            break;
+        }
+    }
+    if panic_active {
+        intent.stop("panic close", out, ts);
+    }
+    intents.push(intent);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_intent_leg(
+    leg: &mut IntentLeg,
+    account: &AccountDef,
+    command_id: &str,
+    commands: &Commands,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    ts: u64,
+) -> bool {
+    let id = leg.order.client_order_id();
+    let position = leg.wire.position_id.as_deref().map(PositionId::from);
+    let client = ClientId::new(&account.venue);
+    meta.borrow_mut().insert(
+        id,
+        OrderMeta::new(
+            command_id,
+            &leg.wire.client_order_id,
+            commands,
+            &account.name,
+            leg.order.instrument_id().symbol.as_ref(),
+            OrderType::Market,
+            StopInMarket::Reject,
+        ),
+    );
+    if cache
+        .borrow_mut()
+        .add_order(leg.order.clone(), position, Some(client), false)
+        .is_err()
+    {
+        meta.borrow_mut().remove(&id);
+        return false;
+    }
+    leg.state = IntentLegState::Sent(ts);
+    dispatch_submit_for(&leg.order, trader_id, client, position);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_intent(
+    intent: &mut MarketIntent,
+    virtuals: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    trader_id: TraderId,
+    meta: &Meta,
+    out: &Output,
+    deadline: Duration,
+    clock: &dyn Fn() -> u64,
+    monotonic: &dyn Fn() -> u64,
+) {
+    let ts = clock();
+    let mut unknowns = Vec::new();
+    let mut failure = None;
+    for leg in &mut intent.legs {
+        if !matches!(leg.state, IntentLegState::Sent(_) | IntentLegState::Unknown) {
+            continue;
+        }
+        let status = cache
+            .borrow()
+            .order(&leg.order.client_order_id())
+            .map(|o| (o.status(), o.is_closed(), o.ts_last().as_u64()));
+        if let Some((status, true, event_ts)) = status {
+            if matches!(leg.state, IntentLegState::Unknown) {
+                intent.unknown_outcome_ts =
+                    Some(intent.unknown_outcome_ts.unwrap_or(0).max(event_ts));
+            }
+            leg.state = IntentLegState::Done(status);
+            if status != OrderStatus::Filled {
+                failure = Some(format!(
+                    "{} {} {}",
+                    if leg.wire.kind == tickbrew_proto::NettingLegKind::Entry {
+                        "entry"
+                    } else {
+                        "close"
+                    },
+                    leg.wire.client_order_id,
+                    status.to_string().to_lowercase()
+                ));
+            }
+        } else if let IntentLegState::Sent(since) = leg.state
+            && monotonic().saturating_sub(since) as u128 >= deadline.as_nanos()
+        {
+            leg.state = IntentLegState::Unknown;
+            unknowns.push(tickbrew_proto::NettingStatusLeg {
+                client_order_id: leg.wire.client_order_id.clone(),
+                status: tickbrew_proto::NettingLegStatus::Unknown,
+            });
+            failure = Some(format!(
+                "leg {} has no outcome by the deadline",
+                leg.wire.client_order_id
+            ));
+        }
+    }
+    if let Some(reason) = failure {
+        intent.stop_with_status(&reason, out, ts, unknowns);
+    }
+    let cycle = virtuals
+        .borrow()
+        .open_cycle(&intent.account.name, &intent.symbol);
+    let flat = cycle.is_none();
+    if let Some(previous) = intent.cycle {
+        if cycle != Some(previous) {
+            intent.cycle_closed = true;
+        }
+    } else if !intent
+        .legs
+        .iter()
+        .any(|leg| matches!(leg.state, IntentLegState::Unknown))
+    {
+        intent.cycle = cycle;
+    }
+    let closes_filled = intent
+        .legs
+        .iter()
+        .filter(|l| l.wire.kind == tickbrew_proto::NettingLegKind::Close)
+        .all(|l| matches!(l.state, IntentLegState::Done(OrderStatus::Filled)));
+    if !intent.stopped
+        && closes_filled
+        && intent
+            .legs
+            .iter()
+            .any(|l| l.wire.after_closes && matches!(l.state, IntentLegState::Waiting))
+    {
+        if !flat {
+            intent.stop("virtual position is not flat after closes", out, ts);
+            return;
+        }
+        // The reversal entry belongs to a new cycle, including an unknown entry from flat.
+        intent.cycle = None;
+        intent.cycle_closed = false;
+        let commands = Arc::clone(&intent.commands);
+        {
+            for leg in &mut intent.legs {
+                if leg.wire.after_closes
+                    && matches!(leg.state, IntentLegState::Waiting)
+                    && !send_intent_leg(
+                        leg,
+                        &intent.account,
+                        &intent.command_id,
+                        &commands,
+                        cache,
+                        trader_id,
+                        meta,
+                        monotonic(),
+                    )
+                {
+                    intent.stop("entry could not enter the cache", out, ts);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Aggregate once after every intent has progressed, so sibling intents cannot clear each other.
+fn project_intent_unknowns(
+    intents: &[MarketIntent],
+    virtuals: &VirtualTracker,
+    out: &Output,
+    ts: u64,
+) {
+    let mut unknowns = std::collections::BTreeMap::new();
+    for intent in intents
+        .iter()
+        .filter(|i| !i.cycle_closed && i.cycle.is_some())
+    {
+        let unknown = intent
+            .legs
+            .iter()
+            .any(|leg| matches!(leg.state, IntentLegState::Unknown));
+        let entry = unknowns
+            .entry((intent.account.name.as_str(), intent.symbol.as_str()))
+            .or_insert((false, None::<u64>));
+        entry.0 |= unknown;
+        entry.1 = entry.1.max(intent.unknown_outcome_ts);
+    }
+    let lines: Vec<_> = {
+        let mut tracker = virtuals.borrow_mut();
+        unknowns
+            .into_iter()
+            .filter_map(|((account, symbol), (unknown, outcome_ts))| {
+                tracker.set_unknown(
+                    account,
+                    symbol,
+                    unknown,
+                    if unknown {
+                        ts
+                    } else {
+                        outcome_ts.unwrap_or(ts)
+                    },
+                )
+            })
+            .collect()
+    };
+    for line in lines {
+        let _ = out.send(line);
+    }
 }
 
 // ---- panic close (CLX) ----------------------------------------------------------------------------
@@ -4947,6 +5832,7 @@ mod tests {
             &[(accounts[0].name.clone(), raw)].into(),
             &Default::default(),
             &Default::default(),
+            &Commands::default(),
             accounts[0].name.clone(),
             raw,
             tx,
@@ -4975,6 +5861,7 @@ mod tests {
             &[(accounts[0].name.clone(), raw)].into(),
             &Default::default(),
             &Default::default(),
+            &Commands::default(),
             accounts[0].name.clone(),
             netting,
             tx,
@@ -5165,6 +6052,7 @@ mod tests {
                 &[(accounts[0].name.clone(), netting)].into(),
                 &cache.borrow(),
                 &Default::default(),
+                &Commands::default(),
                 accounts[0].name.clone(),
                 raw,
                 tx,
@@ -5173,7 +6061,7 @@ mod tests {
                 rx.try_recv().unwrap(),
                 Err((
                     ErrorCode::InvalidState,
-                    "position_mode: 1 open TICKBREW-NETTING orders".into()
+                    "position_mode: 1 open TICKBREW-NETTING orders, 0 intents in progress".into()
                 ))
             );
             assert!(pending.is_none());
@@ -5276,10 +6164,15 @@ mod tests {
         assert_eq!(netting_open_orders(&cache, &account), 2);
         assert_eq!(cache.orders_emulated(None, None, None, None, None).len(), 1);
         assert_eq!(
-            check_raw_settings(&cache, &account, tickbrew_proto::AccountSettings::default()),
+            check_raw_settings(
+                &cache,
+                &account,
+                tickbrew_proto::AccountSettings::default(),
+                0
+            ),
             Err((
                 ErrorCode::InvalidState,
-                "position_mode: 2 open TICKBREW-NETTING orders".into()
+                "position_mode: 2 open TICKBREW-NETTING orders, 0 intents in progress".into()
             ))
         );
         assert_eq!(
@@ -5289,7 +6182,8 @@ mod tests {
                 tickbrew_proto::AccountSettings {
                     position_mode: tickbrew_proto::settings::PositionMode::Netting,
                     ..Default::default()
-                }
+                },
+                0
             ),
             Ok(())
         );
@@ -5598,6 +6492,7 @@ mod tests {
             fatal.clone(),
             Injected::None,
             jobs,
+            None,
         );
         // Stand in for the venue at NautilusTrader's dispatch boundary, returning its authoritative events.
         for endpoint in [
@@ -5801,6 +6696,7 @@ mod tests {
             fatal.clone(),
             Injected::None,
             jobs,
+            None,
         );
         let history: Vec<_> = cache
             .borrow()
@@ -8735,5 +9631,1625 @@ mod tests {
         let registry = registry(&clx.commands);
         assert!(!registry.orders["O-1"].converting);
         assert!(registry.orders["O-1"].cancel.is_some());
+    }
+    // T7d1 gate: measure the native hedging simulator before implementing reversals.
+    async fn measure_tied_hedging_order(reduce: bool) {
+        let _guard = REPORT_NODE.lock().await;
+        LocalSet::new()
+            .run_until(async {
+                let mut config = EngineConfig::dev();
+                config.accounts[0].oms = Oms::Hedging;
+                let account = account_defs(&config).remove(0);
+                let trader = TraderId::from("TICKBREW-001");
+                let mut node = LiveNode::builder(trader, Environment::Sandbox)
+                    .unwrap()
+                    .with_reconciliation(false)
+                    .with_delay_post_stop_secs(0)
+                    .add_simulated_exec_client(
+                        Some(account.venue.clone()),
+                        Box::new(SandboxExecutionClientFactory::new()),
+                        Box::new(sandbox_config(&account, &config.accounts[0]).unwrap()),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let cache = node.kernel().cache();
+                cache
+                    .borrow_mut()
+                    .add_instrument(
+                        build_instrument(&config.instruments[0], &account.venue).unwrap(),
+                    )
+                    .unwrap();
+                let handle = node.handle();
+                let stop = handle.clone();
+                let task = tokio::task::spawn_local(async move {
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while handle.state() != NodeState::Running {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let instrument = instrument_id("SYN", &account.venue);
+                        let quote = |bid: &str, ask: &str| {
+                            let ts = UnixNanos::from(now_ns());
+                            get_data_event_sender()
+                                .send(DataEvent::Data(Data::Quote(QuoteTick::new(
+                                    instrument,
+                                    Price::from(bid),
+                                    Price::from(ask),
+                                    Quantity::from("100"),
+                                    Quantity::from("100"),
+                                    ts,
+                                    ts,
+                                ))))
+                                .unwrap();
+                        };
+                        quote("50.00", "50.25");
+                        while cache.borrow().quote(&instrument).is_none() {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        for (id, tied) in [("gate-open", false), ("gate-tied", true)] {
+                            let mut params = test_order_params(id);
+                            params.order_type = OrderType::Market;
+                            params.price = None;
+                            params.quantity = Quantity::from(if tied { "1" } else { "3" });
+                            params.reduce_only = tied && reduce;
+                            params.side = if tied && reduce {
+                                OrderSide::Sell
+                            } else {
+                                OrderSide::Buy
+                            };
+                            let position = if tied {
+                                Some(
+                                    cache.borrow().positions_open(None, None, None, None, None)[0]
+                                        .id,
+                                )
+                            } else {
+                                None
+                            };
+                            let before =
+                                position.map(|p| cache.borrow().position(&p).unwrap().avg_px_open);
+                            let order =
+                                new_order(&params).unwrap_or_else(|_| panic!("build gate order"));
+                            let client = ClientId::new(&account.venue);
+                            cache
+                                .borrow_mut()
+                                .add_order(order.clone(), position, Some(client), false)
+                                .unwrap();
+                            dispatch_submit_for(&order, trader, client, position);
+                            loop {
+                                let status = cache
+                                    .borrow()
+                                    .order(&ClientOrderId::from(id))
+                                    .unwrap()
+                                    .status();
+                                if status == OrderStatus::Filled {
+                                    break;
+                                }
+                                assert!(
+                                    !matches!(
+                                        status,
+                                        OrderStatus::Denied
+                                            | OrderStatus::Rejected
+                                            | OrderStatus::Canceled
+                                    ),
+                                    "gate order ended {status:?}"
+                                );
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            if tied {
+                                let cache = cache.borrow();
+                                let positions = cache.positions_open(None, None, None, None, None);
+                                assert_eq!(
+                                    positions.len(),
+                                    1,
+                                    "tied order must keep exactly one open position"
+                                );
+                                assert_eq!(positions[0].id, position.unwrap());
+                                assert_eq!(
+                                    positions[0].quantity,
+                                    Quantity::from(if reduce { "2" } else { "4" })
+                                );
+                                if reduce {
+                                    assert_eq!(
+                                        positions[0].avg_px_open,
+                                        before.unwrap(),
+                                        "partial reduction must preserve average entry price"
+                                    );
+                                }
+                            } else {
+                                quote("51.00", "51.25");
+                                while cache.borrow().quote(&instrument).unwrap().ask_price
+                                    != Price::from("51.25")
+                                {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .expect("hedging measurement timed out");
+                });
+                let watcher = tokio::task::spawn_local(async move {
+                    let result = task.await;
+                    stop.stop();
+                    result
+                });
+                node.run_with_mode(NodeRunMode::Hosted).await.unwrap();
+                watcher.await.unwrap().unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn hedging_gate_same_side_tied_market_adds_to_one_position() {
+        measure_tied_hedging_order(false).await;
+    }
+
+    #[tokio::test]
+    async fn hedging_gate_tied_partial_reduce_preserves_average_open_price() {
+        measure_tied_hedging_order(true).await;
+    }
+    fn intent_test_spec(clx: &Clx, id: &str) -> SubmitSpec {
+        let spec = SubmitSpec {
+            command_id: id.into(),
+            client_order_id: format!("O-{id}"),
+            account: dev_account(),
+            symbol: "SYN".into(),
+            side: Side::Sell,
+            order_type: OrderType::Market,
+            quantity: Quantity::from("3"),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+            commands: Arc::clone(&clx.commands),
+        };
+        registry(&clx.commands).commands.insert(
+            command_key(id),
+            CommandEntry {
+                kind: CommandKind::Submit,
+                client_order_id: spec.client_order_id.clone(),
+            },
+        );
+        spec
+    }
+    fn intent_test_virtuals(clx: &Clx) -> VirtualTracker {
+        let virtuals: VirtualTracker = Rc::default();
+        virtuals.borrow_mut().apply(
+            "SIM-001",
+            tickbrew_proto::AccountSettings {
+                position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                ..Default::default()
+            },
+            virtual_members(&clx.cache.borrow(), &dev_account()),
+            1,
+            &mut |_, _| None,
+        );
+        virtuals
+    }
+    fn deny_intent_close(clx: &Clx, id: ClientOrderId) {
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Denied(
+                nautilus_model::events::OrderDenied::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    id,
+                    "venue refused".into(),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                ),
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn netting_refuses_existing_close_before_acknowledgment() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let _panic = clx.start("panic", LONG);
+        // CLX reserves its close on its first step.
+        let mut run = _panic;
+        clx_step(&mut run, &clx.env(LONG));
+        while clx.rx.try_recv().is_ok() {}
+        let before = sent.borrow().len();
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "new"),
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        assert!(matches!(clx.rx.try_recv().unwrap(),
+            EngineMessage::Error {code: ErrorCode::InvalidState, message, ..}
+                if message.contains(&target)));
+        assert!(clx.rx.try_recv().is_err());
+        assert_eq!(sent.borrow().len(), before);
+        assert!(intents.is_empty());
+    }
+
+    #[test]
+    fn netting_unknown_from_flat_never_claims_an_unrelated_cycle() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals: VirtualTracker = Rc::default();
+        virtuals.borrow_mut().apply(
+            "SIM-001",
+            tickbrew_proto::AccountSettings {
+                position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                ..Default::default()
+            },
+            vec![],
+            1,
+            &mut |_, _| None,
+        );
+        let mut intents = vec![];
+        let mut spec = intent_test_spec(&clx, "flat");
+        spec.side = Side::Buy;
+        start_intent(
+            &spec,
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+            .remove(0)
+            .0;
+        virtuals
+            .borrow_mut()
+            .position(member.clone(), true, 21, &mut |_, _| None);
+        while clx.rx.try_recv().is_ok() {}
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 22,
+            &|| 22,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 22);
+        assert!(
+            clx.rx.try_recv().is_err(),
+            "unrelated cycle must not become unknown"
+        );
+        if let EngineMessage::PositionEvent {
+            side,
+            quantity,
+            ts_closed,
+            ..
+        } = &mut member
+        {
+            *side = WireSide::Flat;
+            *quantity = "0".into();
+            *ts_closed = Some(23);
+        }
+        virtuals
+            .borrow_mut()
+            .position(member, true, 23, &mut |_, _| None);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 24,
+            &|| 24,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        start_intent(
+            &intent_test_spec(&clx, "blocked"),
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 25,
+            false,
+            &|| 25,
+        );
+        assert!(matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {
+            code: ErrorCode::InvalidState, message, ..} if message.contains("unknown outcome")));
+    }
+    #[test]
+    fn netting_unknown_deadline_blocks_new_intents_and_late_outcome_never_resumes() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "first"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 20,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        let mut lines = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            lines.push(m);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::NettingStatus { .. }))
+                .count(),
+            1,
+            "unknown and not_sent belong in one status line"
+        );
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::Unknown))));
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,stopped:Some(_),..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::NotSent))));
+        assert!(lines.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                unknown: true,
+                ts_event: 20,
+                ..
+            }
+        )));
+        start_intent(
+            &intent_test_spec(&clx, "second"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 21,
+            false,
+            &|| 21,
+        );
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("unknown outcome"))
+        );
+        assert!(!registry(&clx.commands).commands.contains_key("second"));
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        feed_closed_intent_member(&clx, &virtuals);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 22,
+            &|| 22,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 22);
+        while clx.rx.try_recv().is_ok() {}
+        assert_eq!(
+            sent.borrow().len(),
+            1,
+            "late outcome never sends reversal entry"
+        );
+    }
+    #[test]
+    fn netting_unknown_clear_uses_outcome_timestamp() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "first"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 20,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        let mut lines = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            lines.push(m);
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::NettingStatus { .. }))
+                .count(),
+            1,
+            "unknown and not_sent belong in one status line"
+        );
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::Unknown))));
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingStatus {legs,stopped:Some(_),..} if legs.iter().any(|l| l.status==tickbrew_proto::NettingLegStatus::NotSent))));
+        assert!(lines.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                unknown: true,
+                ts_event: 20,
+                ..
+            }
+        )));
+        start_intent(
+            &intent_test_spec(&clx, "second"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 21,
+            false,
+            &|| 21,
+        );
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("unknown outcome"))
+        );
+        assert!(!registry(&clx.commands).commands.contains_key("second"));
+        deny_intent_close(&clx, intents[0].legs[0].order.client_order_id());
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 22,
+            &|| 22,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 22);
+        assert!(matches!(
+            clx.rx.try_recv().unwrap(),
+            EngineMessage::VirtualPosition {
+                unknown: false,
+                ts_event: 21,
+                ..
+            }
+        ));
+        assert!(clx.rx.try_recv().is_err());
+        assert_eq!(
+            sent.borrow().len(),
+            1,
+            "late outcome never sends reversal entry"
+        );
+    }
+    #[test]
+    fn netting_rejected_close_stops_entry_and_in_progress_intent_refuses_another() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "first"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        start_intent(
+            &intent_test_spec(&clx, "second"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 11,
+            false,
+            &|| 11,
+        );
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("in progress"))
+        );
+        let id = intents[0].legs[0].order.client_order_id();
+        submitted(&clx.cache, id.as_str());
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Rejected(
+                nautilus_model::events::OrderRejected::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    id,
+                    AccountId::from("SIM1-001"),
+                    "venue refused".into(),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                    false,
+                    false,
+                ),
+            ))
+            .unwrap();
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_secs(1),
+            &|| 12,
+            &|| 12,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::NettingStatus {stopped:Some(reason),legs,..} if reason.contains("rejected") && legs.len()==1 && legs[0].status==tickbrew_proto::NettingLegStatus::NotSent)
+        );
+        assert!(clx.rx.try_recv().is_err());
+        assert_eq!(sent.borrow().len(), 1);
+    }
+    #[test]
+    fn netting_raw_guard_counts_intents_and_orders() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut spec = intent_test_spec(&clx, "active");
+        spec.side = Side::Buy;
+        let mut intents = vec![];
+        start_intent(
+            &spec,
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        refresh_intents(
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 11,
+            &|| 11,
+            &clx.commands,
+            &Cell::new(false),
+        );
+        let current = [(
+            "SIM-001".into(),
+            tickbrew_proto::AccountSettings {
+                position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+        let (tx, mut rx) = oneshot::channel();
+        let mut pending = None;
+        prepare_settings(
+            &mut pending,
+            false,
+            &[dev_account()],
+            &current,
+            &clx.cache.borrow(),
+            &virtuals.borrow(),
+            &clx.commands,
+            "SIM-001".into(),
+            Default::default(),
+            tx,
+        );
+        let refusal = rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(refusal.0, ErrorCode::InvalidState);
+        assert!(refusal.1.contains("0 open") && refusal.1.contains("1 intents"));
+        assert!(pending.is_none());
+    }
+    fn fill_intent_test_close(clx: &Clx, id: ClientOrderId, target: &str) {
+        accepted(&clx.cache, id.as_str());
+        let order = clx.cache.borrow().order(&id).unwrap().clone();
+        let fill = nautilus_model::events::OrderFilled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            nautilus_model::identifiers::VenueOrderId::from("V-fill"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from(id.as_str()),
+            order.order_side(),
+            nautilus_model::enums::OrderType::Market,
+            order.quantity(),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(30u64),
+            UnixNanos::from(30u64),
+            false,
+            Some(PositionId::from(target)),
+            None,
+            None,
+        );
+        let mut cache = clx.cache.borrow_mut();
+        cache
+            .update_order(&OrderEventAny::Filled(fill.clone()))
+            .unwrap();
+        let mut position = cache.position(&PositionId::from(target)).unwrap().clone();
+        position.apply(&fill);
+        cache.update_position(&position).unwrap();
+        drop(cache);
+        clx.meta
+            .borrow()
+            .get(&id)
+            .unwrap()
+            .settle(OrderEventKind::Filled, true);
+    }
+    fn feed_closed_intent_member(clx: &Clx, virtuals: &VirtualTracker) {
+        let cache = clx.cache.borrow();
+        for p in cache.positions(None, None, None, None, None) {
+            if !p.is_closed() {
+                continue;
+            }
+            let member = EngineMessage::PositionEvent {
+                event: PositionEventKind::Closed,
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                position_id: p.id.to_string(),
+                virtual_id: None,
+                side: WireSide::Flat,
+                quantity: p.quantity.to_string(),
+                avg_px_open: average(p.avg_px_open),
+                avg_px_close: p.avg_px_close.map(average),
+                realized_pnl: "0".into(),
+                currency: "USD".into(),
+                ts_opened: p.ts_opened.as_u64(),
+                ts_closed: p.ts_closed.map(|ts| ts.as_u64()),
+                ts_event: p.ts_last.as_u64(),
+                ts_init: p.ts_init.as_u64(),
+            };
+            virtuals
+                .borrow_mut()
+                .position(member, true, 30, &mut |_, _| None);
+        }
+        assert!(virtuals.borrow().open_cycle("SIM-001", "SYN").is_none());
+    }
+    fn queued_command_after_reversal_close(kind: &str) {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "reversal"),
+            tickbrew_proto::AccountSettings {
+                reversal: tickbrew_proto::settings::Reversal::On,
+                ..Default::default()
+            },
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        let entry_id = intents[0].legs[1].order.client_order_id();
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        feed_closed_intent_member(&clx, &virtuals);
+        assert!(
+            clx.cache
+                .borrow()
+                .positions_open(None, None, None, None, None)
+                .is_empty()
+        );
+        while clx.rx.try_recv().is_ok() {}
+        let mut account = dev_account();
+        if kind == "other" {
+            account.name = "OTHER".into();
+        }
+        let command = match kind {
+            "shutdown" => NodeCommand::Shutdown,
+            "stopping" => NodeCommand::Submit(intent_test_spec(&clx, "next")),
+            _ => NodeCommand::PanicClose(PanicSpec {
+                command_id: "panic".into(),
+                accounts: vec![account],
+                commands: Arc::clone(&clx.commands),
+            }),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(command).unwrap();
+        let proceed = prepare_command_intents(
+            &rx.try_recv().unwrap(),
+            kind == "stopping",
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 40,
+            &|| 40,
+            &clx.commands,
+            &Cell::new(true),
+        );
+        if kind == "other" {
+            assert!(proceed);
+            assert_eq!(
+                sent.borrow().len(),
+                2,
+                "the unaffected account must progress"
+            );
+            assert!(clx.cache.borrow().order(&entry_id).is_some());
+            assert!(clx.rx.try_recv().is_err());
+        } else {
+            assert_eq!(
+                sent.borrow().len(),
+                1,
+                "queued {kind} must never send the entry"
+            );
+            assert!(clx.cache.borrow().order(&entry_id).is_none());
+            assert_eq!(proceed, kind == "panic");
+            assert!(
+                matches!(clx.rx.try_recv().unwrap(), EngineMessage::NettingStatus {
+                command_id, account, legs, stopped: Some(reason), ts_event: 40,
+            } if command_id == "reversal" && account == "SIM-001" && legs.len() == 1
+                && legs[0].client_order_id == entry_id.as_str()
+                && legs[0].status == tickbrew_proto::NettingLegStatus::NotSent
+                && reason == if kind == "panic" { "panic close" } else { "engine stopping" })
+            );
+            assert!(clx.rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn netting_queued_panic_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("panic");
+    }
+
+    #[test]
+    fn netting_queued_shutdown_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("shutdown");
+    }
+
+    #[test]
+    fn netting_queued_command_on_stopping_node_never_sends_ready_reversal() {
+        queued_command_after_reversal_close("stopping");
+    }
+
+    #[test]
+    fn netting_queued_panic_allows_other_account_reversal() {
+        queued_command_after_reversal_close("other");
+    }
+
+    #[test]
+    fn netting_panic_stops_reversal_and_adopts_close_without_sending_entry() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "first"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        intents[0].stop("panic close", &clx.out, 11);
+        let mut run = clx.start("panic", LONG);
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::NettingStatus {stopped:Some(reason),legs,..} if reason=="panic close" && legs.len()==1)
+        );
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1, "CLX adopts the existing close");
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        feed_closed_intent_member(&clx, &virtuals);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 31,
+            &|| 31,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1, "stopped entry is never sent");
+    }
+    #[test]
+    fn netting_panic_adopts_partial_reduction_then_closes_the_remaining_member_quantity() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut spec = intent_test_spec(&clx, "partial");
+        spec.quantity = Quantity::from("1");
+        let mut intents = vec![];
+        start_intent(
+            &spec,
+            tickbrew_proto::AccountSettings::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        let mut run = clx.start("panic", LONG);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1);
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        let next = sent
+            .borrow()
+            .iter()
+            .filter_map(|cmd| {
+                if let TradingCommand::SubmitOrder(cmd) = cmd {
+                    Some(cmd.clone())
+                } else {
+                    None
+                }
+            })
+            .next_back()
+            .unwrap();
+        assert_eq!(sent.borrow().len(), 2);
+        assert_eq!(next.position_id, Some(PositionId::from(target.as_str())));
+        let order = clx
+            .cache
+            .borrow()
+            .order(&next.client_order_id)
+            .unwrap()
+            .clone();
+        assert_eq!(order.quantity(), Quantity::from("1"));
+        assert!(order.is_reduce_only());
+        fill_intent_test_close(&clx, next.client_order_id, &target);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert!(
+            clx.cache
+                .borrow()
+                .position(&PositionId::from(target.as_str()))
+                .unwrap()
+                .is_closed()
+        );
+    }
+    #[test]
+    fn netting_unknown_of_a_closed_cycle_does_not_clear_a_later_cycles_unknown() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "old"),
+            tickbrew_proto::AccountSettings::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        while clx.rx.try_recv().is_ok() {}
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+            .remove(0)
+            .0;
+        if let EngineMessage::PositionEvent {
+            side,
+            quantity,
+            ts_closed,
+            ..
+        } = &mut member
+        {
+            *side = WireSide::Flat;
+            *quantity = "0".into();
+            *ts_closed = Some(21);
+        }
+        virtuals
+            .borrow_mut()
+            .position(member.clone(), true, 21, &mut |_, _| None);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 21,
+            &|| 21,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        if let EngineMessage::PositionEvent {
+            side,
+            quantity,
+            position_id,
+            ts_opened,
+            ts_closed,
+            ..
+        } = &mut member
+        {
+            *side = WireSide::Long;
+            *quantity = "2".into();
+            *position_id = "new-cycle".into();
+            *ts_opened = 22;
+            *ts_closed = None;
+        }
+        virtuals
+            .borrow_mut()
+            .position(member, true, 22, &mut |_, _| None);
+        virtuals
+            .borrow_mut()
+            .set_unknown("SIM-001", "SYN", true, 23);
+        deny_intent_close(&clx, intents[0].legs[0].order.client_order_id());
+        while clx.rx.try_recv().is_ok() {}
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 30,
+            &|| 30,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert!(
+            clx.rx.try_recv().is_err(),
+            "an old resolved intent cannot change a current cycle"
+        );
+    }
+    #[test]
+    fn netting_reversal_entry_unknown_blocks_a_new_intent_from_flat() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut member = virtual_members(&clx.cache.borrow(), &dev_account())
+            .remove(0)
+            .0;
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, "reverse"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        if let EngineMessage::PositionEvent {
+            side,
+            quantity,
+            ts_closed,
+            ..
+        } = &mut member
+        {
+            *side = WireSide::Flat;
+            *quantity = "0".into();
+            *ts_closed = Some(30);
+        }
+        virtuals
+            .borrow_mut()
+            .position(member, true, 30, &mut |_, _| None);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| 31,
+            &|| 31,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert_eq!(sent.borrow().len(), 2);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 50,
+            &|| 50,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        while clx.rx.try_recv().is_ok() {}
+        start_intent(
+            &intent_test_spec(&clx, "next"),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 51,
+            false,
+            &|| 51,
+        );
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(),EngineMessage::Error {code:ErrorCode::InvalidState,message,..} if message.contains("unknown outcome"))
+        );
+        assert_eq!(sent.borrow().len(), 2);
+    }
+    #[test]
+    fn netting_deadline_starts_at_leg_submission_instead_of_planning() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut spec = intent_test_spec(&clx, "clock");
+        spec.quantity = Quantity::from("1");
+        let mut intents = vec![];
+        let now = Cell::new(11u64);
+        start_intent(
+            &spec,
+            tickbrew_proto::AccountSettings::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 9_000_000_000,
+            false,
+            &|| {
+                let ts = now.get();
+                now.set(ts + 1);
+                ts
+            },
+        );
+        while clx.rx.try_recv().is_ok() {}
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 1,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert!(
+            clx.rx.try_recv().is_err(),
+            "planning time must not shorten the leg deadline"
+        );
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::from_nanos(10),
+            &|| 2,
+            &|| 21,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(),EngineMessage::NettingStatus {ts_event:2,legs,..} if legs.len()==1 && legs[0].status==tickbrew_proto::NettingLegStatus::Unknown)
+        );
+    }
+    #[test]
+    fn unknown_entry_does_not_claim_the_plan_was_stopped() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut spec = intent_test_spec(&clx, "entry");
+        spec.side = Side::Buy;
+        let mut intents = vec![];
+        start_intent(
+            &spec,
+            Default::default(),
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        let mut statuses = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            if let EngineMessage::NettingStatus { legs, stopped, .. } = m {
+                statuses.push((legs, stopped));
+            }
+        }
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].0.len(), 1);
+        assert_eq!(
+            statuses[0].0[0].status,
+            tickbrew_proto::NettingLegStatus::Unknown
+        );
+        assert_eq!(statuses[0].1, None);
+    }
+
+    #[test]
+    fn two_intents_share_one_unknown_projection_without_alternation() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        for id in ["unknown", "other"] {
+            let mut next = vec![];
+            let mut spec = intent_test_spec(&clx, id);
+            spec.side = Side::Buy;
+            start_intent(
+                &spec,
+                Default::default(),
+                &mut next,
+                &virtuals,
+                &clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &clx.meta,
+                &clx.out,
+                &|| 10,
+                false,
+                &|| 10,
+            );
+            assert_eq!(next.len(), 1);
+            if id == "unknown" {
+                step_intent(
+                    &mut next[0],
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &clx.out,
+                    Duration::ZERO,
+                    &|| 20,
+                    &|| 20,
+                );
+            }
+            intents.extend(next);
+        }
+        while clx.rx.try_recv().is_ok() {}
+        for _ in 0..2 {
+            for intent in &mut intents {
+                step_intent(
+                    intent,
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &clx.out,
+                    Duration::from_secs(1),
+                    &|| 20,
+                    &|| 20,
+                );
+            }
+            project_intent_unknowns(&intents, &virtuals, &clx.out, 20);
+        }
+        let mut values = vec![];
+        while let Ok(m) = clx.rx.try_recv() {
+            if let EngineMessage::VirtualPosition { unknown, .. } = m {
+                values.push(unknown);
+            }
+        }
+        assert_eq!(values, vec![true]);
+    }
+    fn explicit_test_action(
+        clx: &Clx,
+        virtuals: &VirtualTracker,
+        intents: &mut Vec<MarketIntent>,
+        id: &str,
+        keep: Option<tickbrew_proto::PositionSide>,
+    ) {
+        start_intent_action(
+            &intent_test_spec(clx, id),
+            Default::default(),
+            intents,
+            virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            &|| 10,
+            false,
+            &|| 10,
+            Some(keep),
+        );
+    }
+
+    #[test]
+    fn explicit_close_and_keep_refuse_an_active_intent() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        explicit_test_action(&clx, &virtuals, &mut intents, "first", None);
+        while clx.rx.try_recv().is_ok() {}
+        for (id, keep) in [
+            ("close", None),
+            ("keep", Some(tickbrew_proto::PositionSide::Long)),
+        ] {
+            explicit_test_action(&clx, &virtuals, &mut intents, id, keep);
+            assert!(
+                matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == "an intent on SYN is in progress")
+            );
+            assert!(clx.rx.try_recv().is_err());
+        }
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn explicit_close_skips_an_unknown_close_and_refuses_when_nothing_remains() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        explicit_test_action(&clx, &virtuals, &mut intents, "first", None);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        explicit_test_action(&clx, &virtuals, &mut intents, "second", None);
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == "no open member without a close in flight")
+        );
+        assert!(clx.rx.try_recv().is_err());
+        assert_eq!(sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn panic_adopts_virtual_close_without_a_second_submission() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let mut intents = vec![];
+        explicit_test_action(&clx, &virtuals, &mut intents, "first", None);
+        while clx.rx.try_recv().is_ok() {}
+        let mut run = clx.start("panic", LONG);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1);
+        fill_intent_test_close(&clx, intents[0].legs[0].order.client_order_id(), &target);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent.borrow().len(), 1);
+        let plans = clx.plans();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].target_id, target);
+        assert_eq!(plans[0].child_command_id, "first");
+    }
+
+    #[test]
+    fn idle_refresh_never_borrows_cache_or_locks_registry_or_reads_clock() {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        let _cache_guard = clx.cache.borrow_mut();
+        let _registry_guard = registry(&clx.commands);
+        refresh_intents(
+            &mut vec![],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            LONG,
+            &|| panic!("idle clock"),
+            &|| panic!("idle clock"),
+            &clx.commands,
+            &Cell::new(false),
+        );
+    }
+    fn mixed_action_fixture() -> (Clx, VirtualTracker) {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let instrument = build_instrument(&EngineConfig::dev().instruments[0], "SIM1").unwrap();
+        let fill = nautilus_model::events::OrderFilled::new(
+            TraderId::from("TICKBREW-001"),
+            StrategyId::from(STRATEGY_ID),
+            instrument.id(),
+            ClientOrderId::from("X-2"),
+            nautilus_model::identifiers::VenueOrderId::from("V-2"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-2"),
+            OrderSide::Sell,
+            nautilus_model::enums::OrderType::Market,
+            Quantity::from("3"),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(2u64),
+            UnixNanos::from(2u64),
+            false,
+            Some(PositionId::from("SYN.SIM1-EXT-2")),
+            None,
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_position(
+                &nautilus_model::position::Position::new(&instrument, fill),
+                OmsType::Hedging,
+            )
+            .unwrap();
+        let clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        (clx, virtuals)
+    }
+
+    fn action_after_unknown(keep: Option<tickbrew_proto::PositionSide>) {
+        let sent = capture_trading_commands();
+        let (mut clx, virtuals) = mixed_action_fixture();
+        let mut intents = vec![];
+        explicit_test_action(
+            &clx,
+            &virtuals,
+            &mut intents,
+            "first",
+            Some(tickbrew_proto::PositionSide::Short),
+        );
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        explicit_test_action(&clx, &virtuals, &mut intents, "second", keep);
+        let mut lines = vec![];
+        while let Ok(line) = clx.rx.try_recv() {
+            lines.push(line);
+        }
+        assert!(
+            !lines
+                .iter()
+                .any(|m| matches!(m, EngineMessage::Error { .. })),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|m| matches!(m, EngineMessage::NettingPlan { legs, quantity, side: Some(Side::Buy), .. }
+            if legs.len() == 1 && legs[0].position_id.as_deref() == Some("SYN.SIM1-EXT-2") && quantity == "3")));
+        assert_eq!(sent.borrow().len(), 2);
+    }
+
+    #[test]
+    fn virtual_close_with_unresolved_unknown_closes_only_the_other_member() {
+        action_after_unknown(None);
+    }
+
+    #[test]
+    fn keep_with_unresolved_unknown_closes_only_the_other_side() {
+        action_after_unknown(Some(tickbrew_proto::PositionSide::Long));
+    }
+
+    #[test]
+    fn keep_leaves_out_a_member_with_a_close_in_flight() {
+        let sent = capture_trading_commands();
+        let (mut clx, virtuals) = mixed_action_fixture();
+        let mut intents = vec![];
+        explicit_test_action(
+            &clx,
+            &virtuals,
+            &mut intents,
+            "first",
+            Some(tickbrew_proto::PositionSide::Short),
+        );
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            Duration::ZERO,
+            &|| 20,
+            &|| 20,
+        );
+        while clx.rx.try_recv().is_ok() {}
+        explicit_test_action(
+            &clx,
+            &virtuals,
+            &mut intents,
+            "second",
+            Some(tickbrew_proto::PositionSide::Short),
+        );
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == "no open member without a close in flight")
+        );
+        assert!(clx.rx.try_recv().is_err());
+        assert_eq!(sent.borrow().len(), 1);
+    }
+    #[test]
+    fn external_apart_position_keeps_the_phase_one_close_refusal() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position("EXTERNAL");
+        let mut clx = Clx::new(cache);
+        let virtuals = intent_test_virtuals(&clx);
+        assert_eq!(
+            virtuals.borrow().member_virtual_id("SIM-001", &target),
+            None
+        );
+        let spec = CloseSpec {
+            command_id: "external".into(),
+            client_order_id: "O-external".into(),
+            account: dev_account(),
+            position_id: target,
+            commands: Arc::clone(&clx.commands),
+        };
+        close_position(
+            &spec,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+        );
+        assert!(matches!(
+            clx.rx.try_recv().unwrap(),
+            EngineMessage::Error {
+                code: ErrorCode::NotOwned,
+                ..
+            }
+        ));
+        assert!(clx.rx.try_recv().is_err());
+        assert!(sent.borrow().is_empty());
     }
 }

@@ -329,6 +329,8 @@ impl Handshake {
                             });
                         }
                     }
+                    Ok(EngineMessage::NettingPlan { .. } | EngineMessage::NettingStatus { .. }) => {
+                    }
                     Ok(
                         msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. }),
                     ) => {

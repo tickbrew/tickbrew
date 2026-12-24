@@ -125,7 +125,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
-| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 landed, reviewed, batch pending (L42, L43); T7d split in T7d1 and T7d2 (L42), pending; T7e-T7g pending | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc` |
+| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 done, reviewed, batch landed (L42, L43, L46); T7d split in T7d1 and T7d2 (L42): T7d1 done, reviewed, batch landed (L44, L45, L47), reopened and fixed: panic close against a waiting reversal (L48, L50); T7d2 landed, reviewed, batch pending (L49, L51); T7e split in T7e1 and T7e2 (L46), T7e1 in progress; T7f split in T7f1 and T7f2, T7f1 in progress (L49); T7g pending | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc`, `5579247`, `9c0af52`, `d05687a`, `88cb085`, `cf6d53d` |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
@@ -750,3 +750,55 @@ strategy applies when the maintainer asks to publish.
   averages not rounded like `position_event`, simulated quote sent after the line it causes. The batch
   (`t7c2-fix-prompt.md`) runs after T7d1, which edits the same files. The contract now says a receiver of `raw` also
   forgets those `virtual_id`s (the Gateway does it in T7f).
+- **L44 (2026-12-22, orchestrator).** T7d1 `5579247` (Codex `gpt-6.1-sol`, one run; RED not observed for every rule, the
+  in-progress refusal has node-level coverage only). Diff inside its declared surfaces, production code read in full;
+  workspace 847 passed, 0 failed, 1 ignored, clippy and fmt clean. Measured on the sandbox with a hedging account: a
+  same-side order tied to a position adds to it (3 to 4, one position) and a tied reduce-only order reduces it (3 to 2)
+  with `avg_px_open` unchanged, two of the proofs § Architecture asks for before T7e. Orchestrator findings, added to
+  the T7c2 batch: `netting_status.stopped` present when no leg was waiting (a late fill would read as `incomplete`),
+  the leg deadline on the wall clock, and `unknown` computed by each intent in turn (two intents of one instrument, as
+  T7d2 allows, would alternate it). Neon on `5579247` runs beside the batch. For T7e: `netting_commands` is not
+  rebuilt after a restart, so a restored intent's legs could be canceled by command until `rebuild_orders` does it.
+- **L45 (2026-12-22, orchestrator).** Neon on `5579247` (`review-t7d1.md`): two blockers, two majors, three minors, all
+  confirmed by reading, none reproduced yet; T7d1 reopened. Blockers: an intent can send a second close to a position
+  whose close is in flight; the driver reads intents before stepping them, so a valid command right after a terminal
+  event is refused. Majors: an unknown entry from flat binds to a later unrelated cycle; four tests pass without the
+  behavior they name. The contract now rules on closes in flight. The batch (`t7d1-fix-prompt.md`) runs after the
+  T7c2 batch, then T7d2.
+- **L46 (2026-12-22, orchestrator).** T7c2 batch with the three T7d1 corrections `9c0af52` (Codex `gpt-6.1-sol`; RED
+  observed for items 1, 2, 5, 6, 7 and 9): diff inside its 6 declared surfaces and read; workspace 855 passed, 0
+  failed, 1 ignored, scripted cTrader tests run outside the sandbox. The recheck of its blocker goes with T7d1's. T7e
+  prepared from two scout maps (`scout-t7e1.md`, `scout-t7e2.md`), checked in the NautilusTrader 0.69 sources: an
+  algorithm that is not running drops a released order without a word, and an unfilled spawned close gives its quantity
+  back to a primary still held, which could then go out larger than planned. The contract now rules on both, and on one
+  planning path (the algorithm queues, the driver plans). T7e split in T7e1 and T7e2.
+- **L47 (2026-12-22, orchestrator).** T7d1 review batch `d05687a` (Codex `gpt-6.1-sol`; RED observed for findings 1 to 5;
+  each rewritten test failed with its guarded line removed): diff inside its declared surfaces and read; workspace
+  860 passed, 0 failed, 1 ignored, clippy and fmt clean. One leftover, sent with T7d2:
+  the driver takes the registry lock on every turn even without intents. T7d2 runs on Codex; Neon rechecks only the
+  three blockers of T7c2 and T7d1.
+- **L48 (2026-12-22, orchestrator).** Neon recheck (`recheck-t7cd.md`): the three blockers of T7c2 and T7d1 FIXED. The
+  third fix introduced a new blocker, confirmed by reading, not reproduced yet: the driver steps the intents before
+  every command, so a panic close (or a shutdown) that arrives when a reversal's closes just filled sends the waiting
+  entry and opens a position. T7d1 reopened; its fix (`t7d-fix3-prompt.md`) runs right after T7d2, before T7e1.
+- **L49 (2026-12-22, orchestrator).** T7d2 `88cb085` (Codex `gpt-6.1-sol`; supplementary tests without an individual RED):
+  diff inside its 7 declared surfaces and read; `keep_side` with `flat` is refused at decoding; workspace 883 passed, 0
+  failed, 1 ignored, clippy and fmt clean. The panic close fix (L48) runs on Codex and Neon reviews T7d2. T7f split in
+  T7f1 (Gateway) and T7f2 (CLI, end to end). T7f1 shares no file with the engine units, so it runs beside them on
+  `tickbrew-writer` in `../tickbrew-codex62` with one cargo job (7 GiB of memory); that worktree's leftover diff was
+  checked against the branch (all landed) and reset.
+- **L50 (2026-12-22, orchestrator).** L48's blocker fixed in `cf6d53d` (Codex `gpt-6.1-sol`): RED observed for a queued
+  panic close, a shutdown and a stopping node (3 failed), another account's reversal still progresses; only `node.rs`
+  changed; workspace 887 passed, 0 failed, 1 ignored, clippy and fmt clean. T7e1 launched on Codex from there.
+- **L51 (2026-12-22, orchestrator).** Neon on T7d2 (`review-t7d2.md`): one blocker, one major, three minors, confirmed
+  by reading, none reproduced yet; T7d2 reopened. Blocker: the server records `closes_position` before the node
+  accepts a close, so an invalid member close or `keep_side` makes a virtual close leave a member out or refuses a valid
+  command. The batch (`t7d2-fix-prompt.md`) runs after T7e1. T7e1's first run stopped at the proofs, before production
+  code: the cTrader tests cannot run in the Codex sandbox (the prompt had not said so); the orchestrator ran
+  `execution_client` outside it, 68 passed, 0 failed, and relaunched on the proofs already written. Machine: the
+  external SSD (USB hub) disconnected at least three times this morning; nothing active uses it, only the main
+  checkout's `target` link points there, so builds stay in the two worktrees on the internal disk.
+- **L52 (2026-12-22, maintainer).** Asked whether the T7g run on demo 49906084 may go ahead while they are away from
+  about 10:00, verbatim: "Si autorizo la corrida en la demo." Scope: that run, on that demo account only, as
+  `docs/netting-execution.md` § Demo run describes; positions and orders read before and after, everything the run
+  opened closed at once (S2).
