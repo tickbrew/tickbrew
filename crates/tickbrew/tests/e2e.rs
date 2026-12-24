@@ -15,8 +15,9 @@ use std::{
 use common::*;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    ConversionRoute, ConversionStage, Custody, EngineMessage, OrderEventKind, OrderStatus,
-    PositionEventKind, PositionSide, config::EngineConfig, encode_engine,
+    ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage, Custody,
+    EngineMessage, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
+    config::EngineConfig, encode_engine,
 };
 
 #[test]
@@ -469,7 +470,13 @@ impl Stub {
                 let value: Value = serde_json::from_str(&line).unwrap();
                 if matches!(
                     value["type"].as_str(),
-                    Some("submit_order" | "cancel_order" | "modify_order" | "close_position")
+                    Some(
+                        "submit_order"
+                            | "cancel_order"
+                            | "modify_order"
+                            | "close_position"
+                            | "panic_close"
+                    )
                 ) {
                     let _ = ctx.send(value);
                 }
@@ -3769,4 +3776,828 @@ fn a_venue_submit_and_its_modify_keep_their_stop_in_market_and_carry_no_custody_
     assert_eq!(body["command"]["requested"]["stop_in_market"], "market");
     let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(sent["stop_in_market"], "market");
+}
+
+// ---- panic close (phase2 S5) ----
+
+const CLX_ACCOUNT: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
+const CLX_PATH: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+const CLX_ROOT: &str = "/v1/ns/adapter/";
+
+fn panic_body(id: &str) -> Value {
+    json!({"op":"panic_close","command_id":id})
+}
+
+fn clx_ack(stub: &mut Stub, id: &str, duplicate: bool) {
+    stub.send(&EngineMessage::CommandReceived {
+        command_id: id.into(),
+        client_order_id: String::new(),
+        duplicate,
+    });
+}
+
+fn clx_action(target: ClxTarget, target_id: &str, child: &str) -> ClxAction {
+    ClxAction {
+        account: "SIM-001".into(),
+        target,
+        target_id: target_id.into(),
+        symbol: "SYN".into(),
+        child_command_id: child.into(),
+        order_command_id: (target == ClxTarget::Order).then(|| ID_A.into()),
+    }
+}
+
+fn clx_plan(stub: &mut Stub, id: &str, actions: Vec<ClxAction>) {
+    stub.send(&EngineMessage::ClxPlan {
+        command_id: id.into(),
+        actions,
+    });
+}
+
+fn clx_summary(stub: &mut Stub, id: &str, results: Vec<ClxResult>, last: bool) {
+    stub.send(&EngineMessage::ClxSummary {
+        command_id: id.into(),
+        results,
+        last,
+    });
+}
+
+fn clx_result(action: ClxAction, outcome: ClxOutcome, reason: Option<&str>) -> ClxResult {
+    ClxResult {
+        action,
+        outcome,
+        reason: reason.map(str::to_owned),
+    }
+}
+
+fn expect_clx(stub: &Stub, id: &str, accounts: &[&str]) {
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"v":1,"type":"panic_close","command_id":id,"accounts":accounts})
+    );
+}
+
+fn clx_stub_config(
+    dir: &Path,
+    both_owned: bool,
+    deadline_ms: Option<u64>,
+) -> (Server, Stub, UnixListener) {
+    let socket = dir.join("stub.sock");
+    let (listener, stubs) = Stub::start(&socket);
+    let engine = EngineConfig::dev();
+    let mut config = json!({
+        "users":[{"name":"alice","token":"dev-alice"},{"name":"bob","token":"dev-bob"},{"name":"eve","token":"dev-eve"}],
+        "accounts":engine.accounts,
+        "instruments":engine.instruments
+    });
+    config["accounts"][0]["owner"] = json!("alice");
+    config["accounts"][1]["owner"] = json!(if both_owned { "alice" } else { "bob" });
+    if let Some(ms) = deadline_ms {
+        config["clx_deadline_ms"] = json!(ms);
+    }
+    let path = dir.join("gateway.json");
+    std::fs::write(&path, config.to_string()).unwrap();
+    let server = Server::start(&[
+        "--no-spawn-engine".into(),
+        "--engine-socket".into(),
+        socket.to_str().unwrap().into(),
+        "--config".into(),
+        path.to_str().unwrap().into(),
+    ]);
+    let stub = stubs.recv_timeout(Duration::from_secs(10)).unwrap();
+    (server, stub, listener)
+}
+
+#[test]
+fn panic_close_denies_read_grantee_and_stranger() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    assert_eq!(
+        server
+            .post(
+                CLX_ACCOUNT,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    for token in ["dev-bob", "dev-eve"] {
+        let (status, body) = server.post(CLX_ACCOUNT, token, &panic_body(ID_A));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (403, Some("forbidden"))
+        );
+    }
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_collects_chunked_plans_and_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let order = clx_action(ClxTarget::Order, "O-1", "cancel.1");
+    let old = clx_action(ClxTarget::Position, "P-1", "close.old");
+    let position = clx_action(ClxTarget::Position, "P-1", "close.new");
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let server = &server;
+        scope.spawn(move || {
+            tx.send(server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)))
+                .unwrap()
+        });
+        expect_clx(&stub, ID_B, &["SIM-001"]);
+        clx_ack(&mut stub, ID_B, false);
+        clx_plan(&mut stub, ID_B, vec![order.clone(), old]);
+        clx_plan(&mut stub, ID_B, vec![position.clone()]);
+        clx_summary(
+            &mut stub,
+            ID_B,
+            vec![clx_result(order, ClxOutcome::Canceled, None)],
+            false,
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        clx_summary(
+            &mut stub,
+            ID_B,
+            vec![clx_result(
+                position,
+                ClxOutcome::Unknown,
+                Some("venue's answer was lost"),
+            )],
+            true,
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (
+                200,
+                json!({
+                    "command_id":ID_B,"accounts":[CLX_PATH],"complete":true,
+                    "results":[
+                        {"account":CLX_PATH,"target":"order","target_id":"O-1","symbol":"SYN","child_command_id":"cancel.1","order_command_id":ID_A,"outcome":"canceled"},
+                        {"account":CLX_PATH,"target":"position","target_id":"P-1","symbol":"SYN","child_command_id":"close.new","outcome":"unknown","reason":"venue's answer was lost"}
+                    ]
+                })
+            )
+        );
+        assert!(stub.commands.try_recv().is_err());
+    });
+}
+
+#[test]
+fn panic_close_root_filters_execute_and_keeps_directory_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), true, None);
+    assert_eq!(
+        server
+            .post(
+                CLX_ACCOUNT,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        server.post(CLX_ROOT, "dev-bob", &panic_body(ID_A)),
+        (
+            200,
+            json!({
+                "command_id":ID_A,"accounts":[],"complete":true,"results":[]
+            })
+        )
+    );
+    assert!(stub.commands.try_recv().is_err());
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ROOT, "dev-alice", &panic_body(ID_B)));
+        expect_clx(&stub, ID_B, &["SIM-001", "SIM-002"]);
+        clx_ack(&mut stub, ID_B, false);
+        clx_plan(&mut stub, ID_B, vec![]);
+        clx_summary(&mut stub, ID_B, vec![], true);
+        assert_eq!(
+            request.join().unwrap(),
+            (
+                200,
+                json!({
+                    "command_id":ID_B,"accounts":[CLX_PATH, "adapter:/sim/TickBrew/sim/SIM-002"],"complete":true,"results":[]
+                })
+            )
+        );
+    });
+    assert!(stub.commands.try_recv().is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    assert_eq!(
+        server
+            .post(
+                CLX_ACCOUNT,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ROOT, "dev-bob", &panic_body(ID_C)));
+        expect_clx(&stub, ID_C, &["SIM-002"]);
+        clx_ack(&mut stub, ID_C, false);
+        clx_summary(&mut stub, ID_C, vec![], true);
+        assert_eq!(
+            request.join().unwrap(),
+            (
+                200,
+                json!({
+                    "command_id":ID_C,"accounts":["adapter:/sim/TickBrew/sim/SIM-002"],"complete":true,"results":[]
+                })
+            )
+        );
+    });
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_command_ids_conflict_and_replay_finished_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &panic_body("bad"));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    stub_accepted(&server, &mut stub, ID_A);
+    let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_A));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(stub.commands.try_recv().is_err());
+
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)));
+        expect_clx(&stub, ID_B, &["SIM-001"]);
+        for (status, body) in [
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&ID_B.to_uppercase())),
+            server.submit("dev-alice", "SIM-001", ID_B, "99.75"),
+            server.post(CLX_ROOT, "dev-bob", &panic_body(ID_B)),
+        ] {
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (409, Some("conflict"))
+            );
+        }
+        assert!(stub.commands.try_recv().is_err());
+        clx_ack(&mut stub, ID_B, false);
+        clx_summary(&mut stub, ID_B, vec![], true);
+        let reply = request.join().unwrap();
+        assert_eq!(
+            reply,
+            (
+                200,
+                json!({"command_id":ID_B,"accounts":[CLX_PATH],"complete":true,"results":[]})
+            )
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)),
+            reply
+        );
+        assert_eq!(server.post(CLX_ROOT, "dev-bob", &panic_body(ID_B)).0, 409);
+        assert!(stub.commands.try_recv().is_err());
+    });
+}
+
+#[test]
+fn panic_close_missing_summary_and_link_loss_preserve_known_results() {
+    for disconnect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, Some(100));
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)));
+            expect_clx(&stub, ID_B, &["SIM-001"]);
+            clx_ack(&mut stub, ID_B, false);
+            let order = clx_action(ClxTarget::Order, "O-1", "cancel.1");
+            clx_plan(
+                &mut stub,
+                ID_B,
+                vec![
+                    order.clone(),
+                    clx_action(ClxTarget::Position, "P-1", "close.old"),
+                ],
+            );
+            clx_plan(
+                &mut stub,
+                ID_B,
+                vec![clx_action(ClxTarget::Position, "P-1", "close.new")],
+            );
+            clx_summary(
+                &mut stub,
+                ID_B,
+                vec![clx_result(order, ClxOutcome::Canceled, None)],
+                false,
+            );
+            if disconnect {
+                stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            let (status, body) = request.join().unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body["complete"], false);
+            assert_eq!(body["command_id"], ID_B);
+            assert_eq!(body["accounts"], json!([CLX_PATH]));
+            assert!(body["reason"].as_str().unwrap().contains(if disconnect {
+                "link"
+            } else {
+                "deadline"
+            }));
+            let results = body["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            assert_eq!(
+                results[0],
+                json!({"account":CLX_PATH,"target":"order","target_id":"O-1","symbol":"SYN","child_command_id":"cancel.1","order_command_id":ID_A,"outcome":"canceled"})
+            );
+            let why = results[1]["reason"].as_str().unwrap();
+            assert!(why.contains("nothing was resent"));
+            assert_eq!(
+                results[1],
+                json!({"account":CLX_PATH,"target":"position","target_id":"P-1","symbol":"SYN","child_command_id":"close.new","outcome":"unknown","reason":why})
+            );
+            assert_eq!(
+                server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)),
+                (status, body)
+            );
+        });
+        if disconnect {
+            let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C));
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (503, Some("engine_unavailable"))
+            );
+        } else {
+            assert!(start.elapsed() >= Duration::from_millis(1200));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        assert!(stub.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn panic_close_messages_do_not_change_orders_but_child_events_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    stub_accepted(&server, &mut stub, ID_A);
+    let before = server.get(ORDERS, Some("dev-alice"));
+    let mut watch = server.ws(ORDERS, "dev-alice");
+    assert_eq!(
+        watch.next_of_type("snapshot", Duration::from_secs(5))["orders"],
+        before.1["orders"]
+    );
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)));
+        expect_clx(&stub, ID_B, &["SIM-001"]);
+        clx_ack(&mut stub, ID_B, false);
+        let position = clx_action(ClxTarget::Position, "P-1", "close.1");
+        clx_plan(&mut stub, ID_B, vec![position.clone()]);
+        clx_summary(
+            &mut stub,
+            ID_B,
+            vec![clx_result(
+                position,
+                ClxOutcome::Unknown,
+                Some("no terminal answer by the deadline"),
+            )],
+            true,
+        );
+        let reply = request.join().unwrap();
+        assert_eq!(
+            reply,
+            (
+                200,
+                json!({
+                    "command_id":ID_B,"accounts":[CLX_PATH],"complete":true,
+                    "results":[{"account":CLX_PATH,"target":"position","target_id":"P-1","symbol":"SYN",
+                        "child_command_id":"close.1","outcome":"unknown","reason":"no terminal answer by the deadline"}]
+                })
+            )
+        );
+        assert_eq!(server.get(ORDERS, Some("dev-alice")), before);
+        assert!(matches!(
+            watch.next(Duration::from_millis(100)),
+            Frame::Timeout
+        ));
+        let mut event = stub_event(
+            OrderEventKind::Accepted,
+            OrderStatus::Accepted,
+            "close.1",
+            None,
+        );
+        if let EngineMessage::OrderEvent {
+            client_order_id, ..
+        } = &mut event
+        {
+            *client_order_id = "O-2".into();
+        }
+        stub.send(&event);
+        let update = watch.next_of_type("order_update", Duration::from_secs(5));
+        assert_eq!(update["order"]["command_id"], "close.1");
+        assert_eq!(update["order"]["state"], "accepted");
+        assert_eq!(update["order"]["client_order_id"], "O-2");
+        assert_eq!(update["order"]["path"], CLX_PATH);
+        assert_eq!(update["order"]["closes_position"], "P-1");
+        assert_eq!(update["order"]["reduce_only"], true);
+        let (_, body) = server.get(ORDERS, Some("dev-alice"));
+        assert_eq!(
+            body["orders"],
+            json!([before.1["orders"][0], update["order"]])
+        );
+        if let EngineMessage::OrderEvent {
+            event,
+            status,
+            ts_event,
+            ..
+        } = &mut event
+        {
+            *event = OrderEventKind::Canceled;
+            *status = OrderStatus::Canceled;
+            *ts_event += 1;
+        }
+        stub.send(&event);
+        let terminal = watch.next_of_type("order_update", Duration::from_secs(5));
+        assert_eq!(terminal["order"]["command_id"], "close.1");
+        assert_eq!(terminal["order"]["state"], "canceled");
+        assert_eq!(terminal["order"]["closes_position"], "P-1");
+        assert_eq!(
+            server.get(ORDERS, Some("dev-alice")),
+            (
+                200,
+                json!({"orders":[before.1["orders"][0], terminal["order"]]})
+            )
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_B)),
+            reply
+        );
+    });
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_through_the_gateway_with_real_sandbox() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let alice = "dev-alice";
+    market(&server, alice, "SIM-001", "SYN", "buy", "4", ID_A);
+    let positions = wait_positions(&server, POSITIONS, alice, |p| {
+        p.len() == 1 && p[0]["state"] == "open"
+    });
+    assert_eq!(server.submit(alice, "SIM-001", ID_B, "99.00").0, 202);
+    let order = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "accepted");
+    let mut order_watch = server.ws(ORDERS, alice);
+    order_watch.next_of_type("snapshot", Duration::from_secs(5));
+    let mut position_watch = server.ws(POSITIONS, alice);
+    assert_eq!(
+        position_watch.next_of_type("snapshot", Duration::from_secs(5))["positions"],
+        json!(positions)
+    );
+    let (status, body) = server.post(CLX_ACCOUNT, alice, &panic_body(ID_C));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["accounts"], json!([CLX_PATH]));
+    assert_eq!(body["command_id"], ID_C);
+    assert_eq!(body["complete"], true);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["target"], "order");
+    assert_eq!(results[0]["target_id"], order["client_order_id"]);
+    assert_eq!(results[0]["order_command_id"], ID_B);
+    assert_eq!(results[0]["outcome"], "canceled");
+    assert_eq!(results[1]["target"], "position");
+    assert_eq!(results[1]["target_id"], positions[0]["position_id"]);
+    assert!(results[1].get("order_command_id").is_none());
+    assert_eq!(results[1]["outcome"], "closed");
+    assert!(
+        results
+            .iter()
+            .all(|r| r["account"] == CLX_PATH && r["symbol"] == "SYN")
+    );
+    let positions = wait_positions(&server, POSITIONS, alice, |p| {
+        p.iter().all(|p| p["state"] == "closed")
+    });
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0]["quantity"], "0");
+    assert_eq!(
+        next_position_update(&mut position_watch, |p| p["state"] == "closed"),
+        positions[0]
+    );
+    let canceled = server.wait_order(alice, "SIM-001", ID_B, |o| o["state"] == "canceled");
+    assert_eq!(canceled["client_order_id"], order["client_order_id"]);
+    let child = results[1]["child_command_id"].as_str().unwrap();
+    let closing = server.wait_order(alice, "SIM-001", child, |o| o["state"] == "filled");
+    assert_eq!(closing["closes_position"], positions[0]["position_id"]);
+    assert_eq!(closing["side"], "sell");
+    assert_eq!(closing["order_type"], "market");
+    assert_eq!(closing["reduce_only"], true);
+    assert_eq!(closing["quantity"], "4");
+    assert_eq!(closing["filled_quantity"], "4");
+    assert_eq!(closing["history"][0]["state"], "submitted");
+    assert!(closing["history"][0].get("ts_gateway").is_none());
+    assert_eq!(
+        order_watch.order_states(ID_B, "canceled", Duration::from_secs(5)),
+        ["canceled"]
+    );
+    assert_eq!(
+        order_watch.order_states(child, "filled", Duration::from_secs(5)),
+        ["submitted", "filled"]
+    );
+    assert_eq!(
+        server.post(CLX_ROOT, alice, &panic_body(ID_D)),
+        (
+            200,
+            json!({
+                "command_id":ID_D,"accounts":[CLX_PATH],"complete":true,"results":[]
+            })
+        )
+    );
+    let log = std::fs::read_to_string(server.command_log()).unwrap();
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    for (line, id) in [(2, ID_C), (3, ID_D)] {
+        assert_eq!(
+            lines[line],
+            json!({"v":1,"type":"panic_close","command_id":id,"accounts":["SIM-001"]})
+        );
+    }
+}
+
+#[test]
+fn panic_close_other_listing_levels_are_not_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    for path in [
+        "/v1/ns/adapter/sim",
+        "/v1/ns/adapter/sim/TickBrew",
+        "/v1/ns/adapter/sim/TickBrew/sim",
+    ] {
+        let (status, body) = server.post(path, "dev-alice", &panic_body(ID_A));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (404, Some("not_found"))
+        );
+    }
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_order_and_position_paths_are_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    for path in [format!("{ORDERS}/{ID_A}"), format!("{POSITIONS}/P-1")] {
+        let (status, body) = server.post(&path, "dev-alice", &panic_body(ID_B));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (400, Some("invalid"))
+        );
+        assert_eq!(
+            body["error"]["message"],
+            "this op is not available on this path"
+        );
+    }
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_exec_op_list_names_every_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &json!({"op":"nope"}));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (400, Some("invalid"))
+    );
+    for op in [
+        "grant",
+        "revoke",
+        "submit",
+        "cancel",
+        "modify",
+        "close",
+        "panic_close",
+    ] {
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("\"{op}\""))
+        );
+    }
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_grant_and_revoke_stay_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    let grant = json!({"op":"grant","user":"bob","rights":["read"]});
+    let revoke = json!({"op":"revoke","user":"bob"});
+    assert_eq!(server.post(CLX_ACCOUNT, "dev-alice", &grant).0, 200);
+    for body in [&grant, &revoke] {
+        let (status, reply) = server.post(CLX_ACCOUNT, "dev-bob", body);
+        assert_eq!(
+            (status, reply["error"]["code"].as_str()),
+            (403, Some("forbidden"))
+        );
+    }
+    assert_eq!(
+        server.post(CLX_ACCOUNT, "dev-alice", &revoke),
+        (200, json!({"path":CLX_PATH,"grants":[]}))
+    );
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_evicted_reply_and_engine_error_finish_without_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), true, None);
+    for n in 0..65 {
+        let id = uuid(n);
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&id)));
+            expect_clx(&stub, &id, &["SIM-001"]);
+            clx_ack(&mut stub, &id, false);
+            clx_summary(&mut stub, &id, vec![], true);
+            assert_eq!(
+                request.join().unwrap(),
+                (
+                    200,
+                    json!({
+                        "command_id":id,"accounts":[CLX_PATH],"complete":true,"results":[]
+                    })
+                )
+            );
+        });
+        if n == 0 {
+            for empty in 100..165 {
+                let empty_id = uuid(empty);
+                assert_eq!(
+                    server.post(CLX_ROOT, "dev-eve", &panic_body(&empty_id)),
+                    (
+                        200,
+                        json!({
+                            "command_id":empty_id,"accounts":[],"complete":true,"results":[]
+                        })
+                    )
+                );
+            }
+            assert_eq!(
+                server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&id)),
+                (
+                    200,
+                    json!({
+                        "command_id":id,"accounts":[CLX_PATH],"complete":true,"results":[]
+                    })
+                )
+            );
+            assert!(stub.commands.try_recv().is_err());
+        }
+    }
+    let evicted = uuid(0);
+    let conflict = (
+        409,
+        json!({"error":{"code":"conflict","message":"command_id is already in use for another command"}}),
+    );
+    for id in [&evicted, &uuid(64)] {
+        for token in ["dev-alice", "dev-eve"] {
+            assert_eq!(server.post(CLX_ROOT, token, &panic_body(id)), conflict);
+        }
+    }
+    assert_eq!(
+        server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&uuid(100))),
+        conflict
+    );
+    assert_eq!(
+        server.post(CLX_ROOT, "dev-eve", &panic_body(&uuid(100))),
+        (
+            200,
+            json!({
+                "command_id":uuid(100),"accounts":[],"complete":true,"results":[]
+            })
+        )
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&evicted)),
+            (
+                200,
+                json!({
+                    "command_id":evicted,"accounts":[CLX_PATH],"complete":false,"results":[],
+                    "reason":"the reply is no longer kept; nothing was resent"
+                })
+            )
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&uuid(64))),
+            (
+                200,
+                json!({
+                    "command_id":uuid(64),"accounts":[CLX_PATH],"complete":true,"results":[]
+                })
+            )
+        );
+        assert!(stub.commands.try_recv().is_err());
+    }
+    // A new Gateway reservation can still encounter an id already known to the engine.
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C)));
+        expect_clx(&stub, ID_C, &["SIM-001"]);
+        clx_ack(&mut stub, ID_C, true);
+        let (status, reply) = request.join().unwrap();
+        assert_eq!(status, 200);
+        let reason = reply["reason"].as_str().unwrap();
+        assert!(reason.contains("duplicate"));
+        assert_eq!(
+            reply,
+            json!({"command_id":ID_C,"accounts":[CLX_PATH],"complete":false,"results":[],"reason":reason})
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C)),
+            (status, reply)
+        );
+    });
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_D)));
+        expect_clx(&stub, ID_D, &["SIM-001"]);
+        stub.send(&EngineMessage::Error {
+            command_id: Some(ID_D.into()),
+            code: tickbrew_proto::ErrorCode::UnknownAccount,
+            message: "account no longer configured".into(),
+        });
+        assert_eq!(
+            request.join().unwrap(),
+            (
+                200,
+                json!({
+                    "command_id":ID_D,"accounts":[CLX_PATH],"complete":false,"results":[],
+                    "reason":"unknown_account: account no longer configured"
+                })
+            )
+        );
+    });
+    assert!(stub.commands.try_recv().is_err());
+    assert_eq!(
+        server.get(ORDERS, Some("dev-alice")),
+        (200, json!({"orders":[]}))
+    );
+}
+
+#[test]
+fn panic_close_conflicts_with_cancel_modify_and_single_close_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    stub_accepted(&server, &mut stub, ID_A);
+    for (op, id, expected_type) in [
+        ("cancel", ID_B, "cancel_order"),
+        ("modify", ID_C, "modify_order"),
+    ] {
+        let body = if op == "modify" {
+            json!({"op":op,"command_id":id,"price":"99.50"})
+        } else {
+            json!({"op":op,"command_id":id})
+        };
+        assert_eq!(server.post(&order_url(ID_A), "dev-alice", &body).0, 202);
+        let command = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(command["type"], expected_type);
+        assert_eq!(command["command_id"], id);
+        let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &panic_body(id));
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (409, Some("conflict"))
+        );
+        assert!(stub.commands.try_recv().is_err());
+    }
+    stub.send(&stub_position(PositionEventKind::Opened, "P-1", "4"));
+    wait_positions(&server, POSITIONS, "dev-alice", |p| p.len() == 1);
+    assert_eq!(
+        server
+            .post(
+                &format!("{POSITIONS}/P-1"),
+                "dev-alice",
+                &json!({"op":"close","command_id":ID_D})
+            )
+            .0,
+        202
+    );
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap()["type"],
+        "close_position"
+    );
+    let (status, body) = server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_D));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert!(stub.commands.try_recv().is_err());
 }

@@ -1,0 +1,982 @@
+//! Panic-close replies follow the engine's plan and summary. The HTTP request may disappear while the
+//! command is running, so the link owns the waiter and its deadline.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tickbrew_proto::{
+    ClxAction, ClxOutcome, ClxResult, ClxTarget, EngineMessage, GatewayMessage, encode_gateway,
+};
+use tokio::sync::oneshot;
+
+use crate::{directory::DirAccount, error::ApiError, link::EngineLink, orders::OrderBook};
+
+const FINISHED_LIMIT: usize = 64;
+
+#[derive(PartialEq, Eq)]
+struct Scope {
+    user: String,
+    // Engine key and canonical path, in directory order.
+    accounts: Vec<(String, String)>,
+}
+
+impl Scope {
+    fn path(&self, wire: &str) -> Option<&str> {
+        self.accounts
+            .iter()
+            .find(|(id, _)| id == wire)
+            .map(|(_, path)| path.as_str())
+    }
+}
+
+struct Pending {
+    reservation: Arc<Reservation>,
+    actions: Vec<ClxAction>,
+    results: Vec<ClxResult>,
+    received: bool,
+    generation: u64,
+    reply: oneshot::Sender<Value>,
+    timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn same_target(a: &ClxAction, b: &ClxAction) -> bool {
+    a.account == b.account && a.target == b.target && a.target_id == b.target_id
+}
+
+fn closing_key(action: &ClxAction) -> (String, String) {
+    (
+        action.account.clone(),
+        action.child_command_id.to_ascii_lowercase(),
+    )
+}
+
+impl Pending {
+    fn plan(&mut self, action: &ClxAction) -> Option<ClxAction> {
+        if let Some(previous) = self.actions.iter_mut().find(|a| same_target(a, action)) {
+            Some(std::mem::replace(previous, action.clone()))
+        } else {
+            self.actions.push(action.clone());
+            None
+        }
+    }
+
+    fn finish(mut self, reason: Option<&str>) -> Finished {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+        if let Some(reason) = reason {
+            for action in self.actions {
+                // A prior attempt may already have a result; a new child needs its own answer.
+                if !self.results.iter().any(|r| {
+                    same_target(&r.action, &action)
+                        && r.action
+                            .child_command_id
+                            .eq_ignore_ascii_case(&action.child_command_id)
+                }) {
+                    self.results.push(ClxResult {
+                        action,
+                        outcome: ClxOutcome::Unknown,
+                        reason: Some(format!("{reason}; nothing was resent")),
+                    });
+                }
+            }
+        }
+        let results: Vec<Value> = self
+            .results
+            .iter()
+            .filter_map(|r| {
+                let path = self.reservation.scope.path(&r.action.account)?;
+                let mut result = json!(r.action);
+                result["account"] = json!(path);
+                result["outcome"] = json!(r.outcome);
+                if let Some(reason) = &r.reason {
+                    result["reason"] = json!(reason);
+                }
+                Some(result)
+            })
+            .collect();
+        let body = self.reservation.body(results, reason);
+        let _ = self.reply.send(body.clone());
+        Finished {
+            id: self.reservation.id.to_ascii_lowercase(),
+            body,
+        }
+    }
+}
+
+struct Reservation {
+    id: String,
+    scope: Scope,
+}
+
+impl Reservation {
+    fn body(&self, results: Vec<Value>, reason: Option<&str>) -> Value {
+        let mut body = json!({
+            "command_id": self.id,
+            "accounts": self.scope.accounts.iter().map(|(_, path)| path).collect::<Vec<_>>(),
+            "complete": reason.is_none(),
+            "results": results,
+        });
+        if let Some(reason) = reason {
+            body["reason"] = json!(reason);
+        }
+        body
+    }
+}
+
+struct Finished {
+    id: String,
+    body: Value,
+}
+
+struct ClosingOrder {
+    // Several panic closes may adopt the same closing order.
+    parents: HashSet<String>,
+    position: String,
+}
+
+#[derive(Default)]
+struct Inner {
+    pending: HashMap<String, Pending>,
+    generation: u64,
+    // Command ids and their scopes outlive the bounded reply cache, like OrderBook's CLX ids.
+    reserved: HashMap<String, Arc<Reservation>>,
+    finished: VecDeque<Finished>,
+    // Plan metadata for closing orders that have yet to emit their first event. Unanswered
+    // actions may still emit events after the HTTP reply has ended.
+    closing_orders: HashMap<(String, String), ClosingOrder>,
+}
+
+impl Inner {
+    fn plan(&mut self, id: &str, actions: &[ClxAction]) {
+        for action in actions {
+            let pending = self.pending.get_mut(id);
+            let late = pending.is_none();
+            let previous = pending.and_then(|pending| pending.plan(action));
+            if action.target != ClxTarget::Position {
+                continue;
+            }
+            let key = closing_key(action);
+            if let Some(previous) = previous {
+                let old_key = closing_key(&previous);
+                if old_key != key {
+                    self.remove_closing_plan(id, &old_key);
+                }
+            } else if late {
+                // The engine can announce a replacement after the Gateway's reply deadline.
+                self.closing_orders.retain(|old_key, old| {
+                    if old_key.0 == action.account
+                        && old.position == action.target_id
+                        && *old_key != key
+                    {
+                        old.parents.remove(id);
+                    }
+                    !old.parents.is_empty()
+                });
+            }
+            self.closing_orders
+                .entry(key)
+                .or_insert_with(|| ClosingOrder {
+                    parents: HashSet::new(),
+                    position: action.target_id.clone(),
+                })
+                .parents
+                .insert(id.to_owned());
+        }
+    }
+
+    fn remove_closing_plan(&mut self, id: &str, key: &(String, String)) {
+        if let Some(order) = self.closing_orders.get_mut(key) {
+            order.parents.remove(id);
+            if order.parents.is_empty() {
+                self.closing_orders.remove(key);
+            }
+        }
+    }
+
+    fn finish(&mut self, id: &str, reason: Option<&str>) {
+        if let Some(pending) = self.pending.remove(id) {
+            self.finished.push_back(pending.finish(reason));
+            if self.finished.len() > FINISHED_LIMIT {
+                self.finished.pop_front();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClxBook {
+    inner: Mutex<Inner>,
+}
+
+impl ClxBook {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub async fn execute(
+        &self,
+        link: &EngineLink,
+        orders: &OrderBook,
+        user: &str,
+        id: &str,
+        accounts: Vec<DirAccount>,
+        deadline: Duration,
+    ) -> Result<Value, ApiError> {
+        let key = id.to_ascii_lowercase();
+        let scope = Scope {
+            user: user.to_owned(),
+            accounts: accounts.into_iter().map(|a| (a.wire_id, a.key)).collect(),
+        };
+        let receiver = {
+            let mut inner = self.lock();
+            let conflict =
+                || ApiError::conflict("command_id is already in use for another command");
+            if inner.pending.contains_key(&key) {
+                return Err(ApiError::conflict(
+                    "panic_close with this command_id is in flight",
+                ));
+            }
+            if let Some(reservation) = inner.reserved.get(&key) {
+                if reservation.scope != scope {
+                    return Err(conflict());
+                }
+                if reservation.scope.accounts.is_empty() {
+                    return Ok(reservation.body(vec![], None));
+                }
+                if let Some(finished) = inner.finished.iter().find(|f| f.id == key) {
+                    return Ok(finished.body.clone());
+                }
+                return Ok(reservation.body(
+                    vec![],
+                    Some("the reply is no longer kept; nothing was resent"),
+                ));
+            }
+            let line = if scope.accounts.is_empty() {
+                None
+            } else {
+                Some(
+                    encode_gateway(&GatewayMessage::PanicClose {
+                        command_id: id.to_owned(),
+                        accounts: scope
+                            .accounts
+                            .iter()
+                            .map(|(wire, _)| wire.clone())
+                            .collect(),
+                    })
+                    .map_err(|e| {
+                        ApiError::invalid(format!("the command is too large for the engine: {e}"))
+                    })?,
+                )
+            };
+            // Reserve against submit, close, cancel and modify under the order book's command-id lock.
+            if !orders.reserve_clx(&key) {
+                return Err(conflict());
+            }
+            let reservation = Arc::new(Reservation {
+                id: id.to_owned(),
+                scope,
+            });
+            inner.reserved.insert(key.clone(), reservation.clone());
+            let Some(line) = line else {
+                // The empty reply can always be reconstructed from the reservation.
+                return Ok(reservation.body(vec![], None));
+            };
+            let (reply, receiver) = oneshot::channel();
+            inner.generation += 1;
+            let generation = inner.generation;
+            inner.pending.insert(
+                key.clone(),
+                Pending {
+                    reservation,
+                    actions: Vec::new(),
+                    results: Vec::new(),
+                    received: false,
+                    generation,
+                    reply,
+                    timer: None,
+                },
+            );
+            let at = tokio::time::Instant::now().checked_add(deadline);
+            if !link.send_line(line) {
+                inner.pending.remove(&key);
+                inner.reserved.remove(&key);
+                orders.release_clx(&key);
+                return Err(ApiError::engine_unavailable(
+                    "the engine link is down; the command was not forwarded",
+                ));
+            }
+            let clx = link.clone();
+            let id = key.clone();
+            // This timer owns the command's lifetime even when the HTTP client disconnects.
+            let timer = tokio::spawn(async move {
+                match at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => tokio::time::sleep(deadline).await,
+                }
+                clx.clx().deadline(&id, generation);
+            });
+            inner.pending.get_mut(&key).expect("just inserted").timer = Some(timer);
+            receiver
+        };
+        Ok(receiver
+            .await
+            .expect("CLX waiter is finished by the link or its deadline"))
+    }
+
+    fn deadline(&self, id: &str, generation: u64) {
+        let mut inner = self.lock();
+        let Some(pending) = inner.pending.get(id).filter(|p| p.generation == generation) else {
+            return;
+        };
+        let reason = if pending.received {
+            "deadline expired before final clx_summary"
+        } else {
+            "deadline expired before command_received and final clx_summary"
+        };
+        inner.finish(id, Some(reason));
+    }
+
+    pub fn link_lost(&self) {
+        let mut inner = self.lock();
+        let ids: Vec<_> = inner.pending.keys().cloned().collect();
+        for id in ids {
+            let reason = if inner.pending[&id].received {
+                "engine link lost before final clx_summary"
+            } else {
+                "engine link lost before command_received and final clx_summary"
+            };
+            inner.finish(&id, Some(reason));
+        }
+    }
+
+    /// The CLX transport acknowledgement and result lines never enter the order book.
+    /// Return true when the line belongs to CLX.
+    pub fn apply_engine(&self, message: &EngineMessage) -> bool {
+        let mut inner = self.lock();
+        match message {
+            EngineMessage::CommandReceived {
+                command_id,
+                client_order_id,
+                duplicate,
+            } if client_order_id.is_empty() => {
+                let id = command_id.to_ascii_lowercase();
+                if *duplicate {
+                    inner.finish(
+                        &id,
+                        Some("engine acknowledged a duplicate; no clx_summary will be sent"),
+                    );
+                } else if let Some(pending) = inner.pending.get_mut(&id) {
+                    pending.received = true;
+                }
+                true
+            }
+            EngineMessage::ClxPlan {
+                command_id,
+                actions,
+            } => {
+                inner.plan(&command_id.to_ascii_lowercase(), actions);
+                true
+            }
+            EngineMessage::ClxSummary {
+                command_id,
+                results,
+                last,
+            } => {
+                let id = command_id.to_ascii_lowercase();
+                for result in results {
+                    // Only unknown or still-unanswered position actions may need metadata for
+                    // a late first event. Process every chunk, even after a local deadline.
+                    if result.action.target == ClxTarget::Position
+                        && result.outcome != ClxOutcome::Unknown
+                    {
+                        inner.remove_closing_plan(&id, &closing_key(&result.action));
+                    }
+                }
+                if let Some(pending) = inner.pending.get_mut(&id) {
+                    pending.results.extend_from_slice(results);
+                    if *last {
+                        inner.finish(&id, None);
+                    }
+                }
+                true
+            }
+            EngineMessage::Error {
+                command_id: Some(command_id),
+                code,
+                message,
+            } => {
+                let id = command_id.to_ascii_lowercase();
+                if !inner.pending.contains_key(&id) {
+                    return false;
+                }
+                // As with a refused single close, preserve the engine's wire code and reason.
+                let code = json!(code);
+                inner.finish(
+                    &id,
+                    Some(&format!("{}: {message}", code.as_str().unwrap_or_default())),
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn closing_position(&self, account: &str, child: &str) -> Option<String> {
+        self.lock()
+            .closing_orders
+            .remove(&(account.to_owned(), child.to_ascii_lowercase()))
+            .map(|close| close.position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::Hub;
+    use axum::http::StatusCode;
+    use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+
+    const WAIT: Duration = Duration::from_secs(2);
+    const ACCOUNT: &str = "SIM-001";
+    const PATH: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+
+    fn account(id: &str) -> DirAccount {
+        DirAccount {
+            wire_id: id.into(),
+            adapter: "sim".into(),
+            broker: "TickBrew".into(),
+            environment: "sim".into(),
+            number: id.into(),
+            oms: "netting".into(),
+            currency: "USD".into(),
+            owner: "alice".into(),
+            key: format!("adapter:/sim/TickBrew/sim/{id}"),
+            access_path: format!("/adapter/sim/TickBrew/sim/{id}"),
+            instruments: vec![],
+        }
+    }
+
+    fn reply(id: &str, accounts: &[&str], reason: Option<&str>) -> Value {
+        let mut body = json!({
+            "command_id": id, "accounts": accounts, "complete": reason.is_none(), "results": []
+        });
+        if let Some(reason) = reason {
+            body["reason"] = json!(reason);
+        }
+        body
+    }
+
+    struct Fixture {
+        link: EngineLink,
+        orders: std::sync::Arc<OrderBook>,
+        lines: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let link = EngineLink::detached();
+            let lines = link.attach_for_test();
+            Self {
+                link,
+                orders: std::sync::Arc::new(OrderBook::new(Hub::default())),
+                lines,
+            }
+        }
+
+        async fn start(
+            &mut self,
+            id: &str,
+            deadline: Duration,
+        ) -> JoinHandle<Result<Value, ApiError>> {
+            let link = self.link.clone();
+            let orders = self.orders.clone();
+            let owned_id = id.to_owned();
+            let request = tokio::spawn(async move {
+                link.clx()
+                    .execute(
+                        &link,
+                        &orders,
+                        "alice",
+                        &owned_id,
+                        vec![account(ACCOUNT)],
+                        deadline,
+                    )
+                    .await
+            });
+            let line = timeout(WAIT, self.lines.recv()).await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"v":1,"type":"panic_close","command_id":id,"accounts":[ACCOUNT]})
+            );
+            request
+        }
+
+        fn apply(&self, message: EngineMessage) {
+            assert!(self.link.clx().apply_engine(&message));
+        }
+
+        fn plan(&self, id: &str, actions: Vec<ClxAction>) {
+            self.apply(EngineMessage::ClxPlan {
+                command_id: id.into(),
+                actions,
+            });
+        }
+
+        fn summary(&self, id: &str, results: Vec<ClxResult>, last: bool) {
+            self.apply(EngineMessage::ClxSummary {
+                command_id: id.into(),
+                results,
+                last,
+            });
+        }
+
+        async fn finish_empty(&mut self, id: &str) -> Value {
+            let request = self.start(id, WAIT).await;
+            self.summary(id, vec![], true);
+            let body = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+            assert_eq!(body, reply(id, &[PATH], None));
+            assert!(self.lines.try_recv().is_err());
+            body
+        }
+
+        async fn without_send(
+            &mut self,
+            user: &str,
+            id: &str,
+            accounts: Vec<DirAccount>,
+        ) -> Result<Value, ApiError> {
+            let future =
+                self.link
+                    .clx()
+                    .execute(&self.link, &self.orders, user, id, accounts, WAIT);
+            let result = tokio::select! {
+                biased;
+                result = future => result,
+                line = self.lines.recv() => panic!("unexpected engine line: {line:?}"),
+                _ = tokio::time::sleep(WAIT) => panic!("request did not finish"),
+            };
+            assert!(self.lines.try_recv().is_err(), "unexpected engine line");
+            result
+        }
+
+        async fn fill_cache(&mut self) {
+            for n in 0..FINISHED_LIMIT {
+                self.finish_empty(&format!("filler-{n}")).await;
+            }
+        }
+    }
+
+    fn assert_conflict(result: Result<Value, ApiError>) {
+        let error = result.unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.code, "conflict");
+        assert_eq!(
+            error.message,
+            "command_id is already in use for another command"
+        );
+    }
+
+    #[tokio::test]
+    async fn evicted_same_scope_never_resends() {
+        let mut fixture = Fixture::new();
+        fixture.finish_empty("Original").await;
+        fixture.fill_cache().await;
+        let expected = reply(
+            "Original",
+            &[PATH],
+            Some("the reply is no longer kept; nothing was resent"),
+        );
+        for id in ["original", "ORIGINAL"] {
+            assert_eq!(
+                fixture
+                    .without_send("alice", id, vec![account(ACCOUNT)])
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            fixture
+                .without_send("alice", "filler-0", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            reply("filler-0", &[PATH], None)
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_scopes_cannot_take_reserved_id() {
+        let mut fixture = Fixture::new();
+        let original = fixture.finish_empty("Original").await;
+        for evicted in [false, true] {
+            if evicted {
+                fixture.fill_cache().await;
+            }
+            for (user, accounts) in [
+                ("bob", vec![account(ACCOUNT)]),
+                ("alice", vec![account("SIM-002")]),
+                ("eve", vec![]),
+            ] {
+                assert_conflict(fixture.without_send(user, "original", accounts).await);
+            }
+            let expected = if evicted {
+                reply(
+                    "Original",
+                    &[PATH],
+                    Some("the reply is no longer kept; nothing was resent"),
+                )
+            } else {
+                original.clone()
+            };
+            assert_eq!(
+                fixture
+                    .without_send("alice", "Original", vec![account(ACCOUNT)])
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_scope_reserves_id_without_evicting_replies() {
+        let mut fixture = Fixture::new();
+        let original = fixture.finish_empty("Original").await;
+        for n in 0..=FINISHED_LIMIT {
+            let id = format!("empty-{n}");
+            assert_eq!(
+                fixture.without_send("eve", &id, vec![]).await.unwrap(),
+                reply(&id, &[], None)
+            );
+        }
+        assert_eq!(
+            fixture
+                .without_send("alice", "original", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            original
+        );
+        for (user, accounts) in [("alice", vec![account(ACCOUNT)]), ("bob", vec![])] {
+            assert_conflict(fixture.without_send(user, "EMPTY-0", accounts).await);
+        }
+        fixture.fill_cache().await;
+        assert_eq!(
+            fixture
+                .without_send("eve", "EMPTY-0", vec![])
+                .await
+                .unwrap(),
+            reply("empty-0", &[], None)
+        );
+        assert_conflict(
+            fixture
+                .without_send("alice", "empty-0", vec![account(ACCOUNT)])
+                .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_queue_releases_id_and_scope() {
+        let mut fixture = Fixture::new();
+        // Attach a closed command channel so the actual send fails.
+        drop(fixture.lines);
+        let error = fixture
+            .link
+            .clx()
+            .execute(
+                &fixture.link,
+                &fixture.orders,
+                "alice",
+                "failed",
+                vec![account(ACCOUNT)],
+                WAIT,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.code, "engine_unavailable");
+        assert_eq!(
+            error.message,
+            "the engine link is down; the command was not forwarded"
+        );
+        fixture.lines = fixture.link.attach_for_test();
+        assert_eq!(
+            fixture.without_send("eve", "failed", vec![]).await.unwrap(),
+            reply("failed", &[], None)
+        );
+        assert_conflict(
+            fixture
+                .without_send("alice", "failed", vec![account(ACCOUNT)])
+                .await,
+        );
+    }
+
+    #[tokio::test]
+    async fn huge_deadline_ends_on_summary_or_link_loss() {
+        for lost in [false, true] {
+            let mut fixture = Fixture::new();
+            let request = fixture.start("huge", Duration::MAX).await;
+            let reason = if lost {
+                fixture.link.clx().link_lost();
+                Some("engine link lost before command_received and final clx_summary")
+            } else {
+                fixture.summary("huge", vec![], true);
+                None
+            };
+            let expected = reply("huge", &[PATH], reason);
+            assert_eq!(
+                timeout(WAIT, request).await.unwrap().unwrap().unwrap(),
+                expected
+            );
+            assert_eq!(
+                fixture
+                    .without_send("alice", "huge", vec![account(ACCOUNT)])
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    fn position(target: &str, child: &str) -> ClxAction {
+        ClxAction {
+            account: ACCOUNT.into(),
+            target: ClxTarget::Position,
+            target_id: target.into(),
+            symbol: "SYN".into(),
+            child_command_id: child.into(),
+            order_command_id: None,
+        }
+    }
+
+    fn result(action: ClxAction, outcome: ClxOutcome, reason: &str) -> ClxResult {
+        ClxResult {
+            action,
+            outcome,
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn result_body(result: &ClxResult) -> Value {
+        let mut body = json!(result.action);
+        body["account"] = json!(PATH);
+        body["outcome"] = json!(result.outcome);
+        body["reason"] = json!(result.reason);
+        body
+    }
+
+    fn tracked_children(book: &ClxBook) -> Vec<String> {
+        let mut children: Vec<_> = book
+            .lock()
+            .closing_orders
+            .keys()
+            .map(|(_, child)| child.clone())
+            .collect();
+        children.sort();
+        children
+    }
+
+    #[tokio::test]
+    async fn replaced_plan_drops_old_child() {
+        let mut fixture = Fixture::new();
+        let request = fixture.start("clx", WAIT).await;
+        fixture.plan("clx", vec![position("P-1", "old")]);
+        assert_eq!(tracked_children(fixture.link.clx()), ["old"]);
+        let replacement = position("P-1", "new");
+        fixture.plan("clx", vec![replacement.clone()]);
+        assert_eq!(tracked_children(fixture.link.clx()), ["new"]);
+        let closed = result(replacement, ClxOutcome::Closed, "already closed");
+        fixture.summary("clx", vec![closed.clone()], true);
+        let mut expected = reply("clx", &[PATH], None);
+        expected["results"] = json!([result_body(&closed)]);
+        assert_eq!(
+            timeout(WAIT, request).await.unwrap().unwrap().unwrap(),
+            expected
+        );
+        assert!(tracked_children(fixture.link.clx()).is_empty());
+        assert_eq!(
+            fixture
+                .without_send("alice", "clx", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_summary_prunes_closes_without_future_events() {
+        let mut fixture = Fixture::new();
+        let request = fixture.start("clx", WAIT).await;
+        let closed = result(
+            position("P-1", "closed"),
+            ClxOutcome::Closed,
+            "already closed",
+        );
+        let rejected = result(
+            position("P-2", "rejected"),
+            ClxOutcome::Rejected,
+            "close never submitted",
+        );
+        let unknown = result(
+            position("P-3", "unknown"),
+            ClxOutcome::Unknown,
+            "no terminal answer",
+        );
+        fixture.plan(
+            "clx",
+            vec![
+                closed.action.clone(),
+                rejected.action.clone(),
+                unknown.action.clone(),
+            ],
+        );
+        fixture.summary("clx", vec![closed.clone()], false);
+        fixture.summary("clx", vec![rejected.clone(), unknown.clone()], true);
+        let mut expected = reply("clx", &[PATH], None);
+        expected["results"] = json!([
+            result_body(&closed),
+            result_body(&rejected),
+            result_body(&unknown)
+        ]);
+        assert_eq!(
+            timeout(WAIT, request).await.unwrap().unwrap().unwrap(),
+            expected
+        );
+        assert_eq!(tracked_children(fixture.link.clx()), ["unknown"]);
+        assert_eq!(
+            fixture
+                .link
+                .clx()
+                .closing_position(ACCOUNT, "unknown")
+                .as_deref(),
+            Some("P-3")
+        );
+        assert!(tracked_children(fixture.link.clx()).is_empty());
+        assert_eq!(
+            fixture
+                .without_send("alice", "clx", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_clx_prunes_resolved_actions_and_keeps_possible_late_events() {
+        for lost in [false, true] {
+            let mut fixture = Fixture::new();
+            let request = fixture.start("clx", Duration::from_millis(50)).await;
+            let closed = result(
+                position("P-1", "closed"),
+                ClxOutcome::Closed,
+                "already closed",
+            );
+            let unanswered = position("P-2", "unanswered");
+            fixture.plan("clx", vec![closed.action.clone(), unanswered.clone()]);
+            fixture.summary("clx", vec![closed.clone()], false);
+            let reason = if lost {
+                fixture.link.clx().link_lost();
+                "engine link lost before command_received and final clx_summary"
+            } else {
+                "deadline expired before command_received and final clx_summary"
+            };
+            let mut expected = reply("clx", &[PATH], Some(reason));
+            let unknown = result(
+                unanswered,
+                ClxOutcome::Unknown,
+                &format!("{reason}; nothing was resent"),
+            );
+            expected["results"] = json!([result_body(&closed), result_body(&unknown)]);
+            assert_eq!(
+                timeout(WAIT, request).await.unwrap().unwrap().unwrap(),
+                expected
+            );
+            assert_eq!(tracked_children(fixture.link.clx()), ["unanswered"]);
+            if lost {
+                assert_eq!(
+                    fixture
+                        .link
+                        .clx()
+                        .closing_position(ACCOUNT, "unanswered")
+                        .as_deref(),
+                    Some("P-2")
+                );
+            } else {
+                let new = position("P-2", "new");
+                fixture.plan("clx", vec![new.clone()]);
+                assert_eq!(tracked_children(fixture.link.clx()), ["new"]);
+                fixture.summary(
+                    "clx",
+                    vec![result(new, ClxOutcome::Rejected, "close never submitted")],
+                    true,
+                );
+            }
+            assert!(tracked_children(fixture.link.clx()).is_empty());
+            assert_eq!(
+                fixture
+                    .without_send("alice", "clx", vec![account(ACCOUNT)])
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn adopted_child_is_kept_for_another_clx_with_a_possible_late_event() {
+        let mut fixture = Fixture::new();
+        let first = fixture.start("first", WAIT).await;
+        let second = fixture.start("second", WAIT).await;
+        let action = position("P-1", "first.1");
+        fixture.plan("first", vec![action.clone()]);
+        fixture.plan("second", vec![action.clone()]);
+        let offline = result(
+            action.clone(),
+            ClxOutcome::NotClosed,
+            "execution client offline",
+        );
+        fixture.summary("second", vec![offline.clone()], true);
+        let mut second_reply = reply("second", &[PATH], None);
+        second_reply["results"] = json!([result_body(&offline)]);
+        assert_eq!(
+            timeout(WAIT, second).await.unwrap().unwrap().unwrap(),
+            second_reply
+        );
+        let unknown = result(action, ClxOutcome::Unknown, "no terminal answer");
+        fixture.summary("first", vec![unknown.clone()], true);
+        let mut first_reply = reply("first", &[PATH], None);
+        first_reply["results"] = json!([result_body(&unknown)]);
+        assert_eq!(
+            timeout(WAIT, first).await.unwrap().unwrap().unwrap(),
+            first_reply
+        );
+        assert_eq!(tracked_children(fixture.link.clx()), ["first.1"]);
+        assert_eq!(
+            fixture
+                .link
+                .clx()
+                .closing_position(ACCOUNT, "first.1")
+                .as_deref(),
+            Some("P-1")
+        );
+        assert!(tracked_children(fixture.link.clx()).is_empty());
+        assert_eq!(
+            fixture
+                .without_send("alice", "first", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            first_reply
+        );
+        assert_eq!(
+            fixture
+                .without_send("alice", "second", vec![account(ACCOUNT)])
+                .await
+                .unwrap(),
+            second_reply
+        );
+    }
+}

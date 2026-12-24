@@ -90,6 +90,7 @@ pub struct Adapter {
     market: Arc<Market>,
     engine: EngineLink,
     deadline: Duration,
+    clx_deadline: Duration,
 }
 
 impl Adapter {
@@ -104,6 +105,7 @@ impl Adapter {
         market: Arc<Market>,
         engine: EngineLink,
         deadline: Duration,
+        clx_deadline: Duration,
     ) -> Self {
         Self {
             users,
@@ -115,6 +117,7 @@ impl Adapter {
             market,
             engine,
             deadline,
+            clx_deadline,
         }
     }
 
@@ -307,6 +310,34 @@ impl Adapter {
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
         self.forward_order(self.orders.submit(new), line)
+    }
+
+    async fn panic_close(
+        &self,
+        caller: &Caller,
+        accounts: Vec<DirAccount>,
+        body: &Value,
+    ) -> Result<ExecReply, ApiError> {
+        let command_id = body_str(body, "command_id")?;
+        if !is_uuid(command_id) {
+            return Err(ApiError::invalid("command_id must be a UUID"));
+        }
+        let body = self
+            .engine
+            .clx()
+            .execute(
+                &self.engine,
+                &self.orders,
+                &caller.user,
+                command_id,
+                accounts,
+                self.clx_deadline,
+            )
+            .await?;
+        Ok(ExecReply {
+            status: StatusCode::OK,
+            body,
+        })
     }
 
     fn close_position(
@@ -567,12 +598,21 @@ impl Module for Adapter {
         op: Op,
         body: Option<&Value>,
     ) -> Result<Requirement, ApiError> {
-        let Target::Account(_, below) = Self::split(sub)? else {
-            // A listing level: filtered per caller by `read`.
-            return match op {
-                Op::Read => Ok(Requirement::Public),
-                _ => Err(ApiError::not_found("a listing level supports read only")),
-            };
+        let below = match Self::split(sub)? {
+            Target::Account(_, below) => below,
+            Target::Level(segments) => {
+                return match op {
+                    Op::Read => Ok(Requirement::Public),
+                    Op::Exec
+                        if segments.is_empty()
+                            && body.and_then(|b| b.get("op")).and_then(Value::as_str)
+                                == Some("panic_close") =>
+                    {
+                        Ok(Requirement::Public)
+                    }
+                    _ => Err(ApiError::not_found("a listing level supports read only")),
+                };
+            }
         };
         match (op, below) {
             (Op::Read, _) => Ok(Requirement::Right(Right::Read)),
@@ -591,11 +631,11 @@ impl Module for Adapter {
             // the path is rejected by `exec`, after authorization.
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
                 Some("grant" | "revoke") => Ok(Requirement::Owner),
-                Some("submit" | "cancel" | "modify" | "close") => {
+                Some("submit" | "cancel" | "modify" | "close" | "panic_close") => {
                     Ok(Requirement::Right(Right::Execute))
                 }
                 _ => Err(ApiError::invalid(
-                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\", \"modify\" or \"close\"",
+                    "op must be \"grant\", \"revoke\", \"submit\", \"cancel\", \"modify\", \"close\" or \"panic_close\"",
                 )),
             },
         }
@@ -732,11 +772,28 @@ impl Module for Adapter {
     }
 
     async fn exec(&self, caller: &Caller, sub: &str, body: Value) -> Result<ExecReply, ApiError> {
-        let Target::Account(name, below) = Self::split(sub)? else {
-            return Err(ApiError::not_found("not executable"));
+        let (name, below) = match Self::split(sub)? {
+            Target::Account(name, below) => (name, below),
+            Target::Level(segments) if segments.is_empty() && body["op"] == "panic_close" => {
+                let accounts = self
+                    .directory
+                    .accounts()
+                    .into_iter()
+                    .filter(|account| {
+                        self.access
+                            .rights_of(&caller.user, &account.access_path)
+                            .contains(&Right::Execute)
+                    })
+                    .collect();
+                return self.panic_close(caller, accounts, &body).await;
+            }
+            Target::Level(_) => return Err(ApiError::not_found("not executable")),
         };
         let account = self.account(&name)?;
         match (body.get("op").and_then(Value::as_str), below) {
+            (Some("panic_close"), Below::Account) => {
+                self.panic_close(caller, vec![account], &body).await
+            }
             (Some("grant"), Below::Account) => self.grant(&account, &body),
             (Some("revoke"), Below::Account) => self.revoke(&account, &body),
             (Some("submit"), Below::Orders) => self.submit(&caller.user, &account, &body),
@@ -857,6 +914,7 @@ mod tests {
             Arc::new(Market::new(hub)),
             EngineLink::detached(),
             Duration::from_secs(3),
+            Duration::from_secs(21),
         );
         let caller = Caller {
             user: "alice".into(),

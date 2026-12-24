@@ -54,8 +54,10 @@ what the engine reported.
   `docs/protocol-v1.md` § Cache database: only type `redis`, a loopback host and a nonzero port are supported.
   The defaults are host `127.0.0.1` and port `6379`. Omitting the object keeps the cache in memory only.
   Invalid values and unknown fields are configuration errors at startup.
-- A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader` and
-  `cache_database`; never users or tokens) to
+- Optional top-level `clx_deadline_ms` (positive integer, default 10000) sets the engine's wait per panic-close
+  phase. The Gateway uses the same value to compute its reply deadline (§ Panic close).
+- A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
+  `cache_database` and `clx_deadline_ms`; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
@@ -130,7 +132,9 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
 ### Listing levels
 - read `adapter:/`, `adapter:/sim`, `adapter:/sim/TickBrew`, `adapter:/sim/TickBrew/sim` →
   `{"path":"adapter:/sim","children":[{"name":"TickBrew","path":"adapter:/sim/TickBrew"}]}`, children sorted by name
-  and limited to those leading to an account the caller can read. An unknown level lists `[]`. `exec` is `404`.
+  and limited to those leading to an account the caller can read. An unknown level lists `[]`.
+- exec `{"op":"panic_close","command_id":"<uuid>"}` at `adapter:/` closes all accounts the caller may trade
+  (§ Panic close). Every other listing-level exec is `404`.
 
 ### Account `adapter:/<adapter>/<broker>/<environment>/<account>`
 - read → `{"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim",
@@ -138,6 +142,8 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
   (`account` is the number the broker shows; `grants` only for the owner).
 - exec `{"op":"grant","user":"bob","rights":["read"]}` → `200 {"path":...,"grants":[...]}` (owner only).
 - exec `{"op":"revoke","user":"bob"}` → `200 {"path":...,"grants":[...]}` (owner only).
+- exec `{"op":"panic_close","command_id":"<uuid>"}` → `200` with the actions and their outcomes (§ Panic close).
+  Requires `execute` on the account.
 
 ### `<account>/balance`
 - read → `{"path":<account name>,"currency":"USD","balance":"1000000.00","ts_event":…}` from NautilusTrader's
@@ -352,6 +358,50 @@ data about the other command, and is not forwarded.
   (`not_owned`, `unknown_position`, `invalid_state`) leaves the order `refused` with that code in its `reason`, as
   for a submit.
 
+### Panic close (CLX)
+
+`exec` at an account path or at `adapter:/` with
+`{"op":"panic_close","command_id":"<uuid>"}` cancels the working orders, then closes the open positions of the
+selected accounts, including orders and positions opened elsewhere. The account path requires `execute`;
+the root selects every account on which the authenticated caller holds `execute`, in directory order.
+With no eligible account, the root returns `200` with empty `accounts` and `results` and sends no engine command.
+A malformed UUID is `400 invalid`. On an order or position path the operation is `400 invalid`.
+
+The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` § `panic_close`). Reply `200`:
+
+```json
+{"command_id":"<uuid>","accounts":["adapter:/sim/TickBrew/sim/SIM-001"],"complete":true,"results":[
+  {"account":"adapter:/sim/TickBrew/sim/SIM-001","target":"order","target_id":"O-1","symbol":"SYN",
+   "child_command_id":"<uuid>.1","order_command_id":"<order uuid>","outcome":"canceled"},
+  {"account":"adapter:/sim/TickBrew/sim/SIM-001","target":"position","target_id":"P-1","symbol":"SYN",
+   "child_command_id":"<uuid>.2","outcome":"unknown","reason":"no terminal answer by the deadline"}]}
+```
+
+- `accounts` and result `account` are canonical account paths. Results follow the order of the engine's summary
+  lines. `target` is `order` (its client order id) or `position` (its position id).
+- `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown` or `not_closed`. `complete: true`
+  means the final summary arrived or there were no eligible accounts. Some actions can still be unknown or
+  refused. `reason` and `order_command_id` in an engine result are present only when the engine sent them,
+  with their values unchanged.
+- The reply deadline is twice the engine's `clx_deadline_ms` (cancel and close phases) plus 1000 ms, normally
+  21000 ms. If it expires or the link is lost after the command was queued, the reply is `200` with
+  `complete: false`, a top-level `reason`, the received results and each still-unanswered planned action as
+  `unknown`. A re-announced plan replaces the earlier announcement of that target. The action's reason says
+  nothing was resent. A protocol-level engine refusal also returns `complete: false` with the engine's code
+  and message in `reason`. If the line could not be queued, the reply is `503 engine_unavailable`.
+- Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command
+  registry, every reserved CLX id keeps its original caller and account selection. An in-flight id or a conflicting
+  reuse (including a different caller or account selection) returns `409 conflict` without sending a command or
+  changing a stored reply. The last 64 finished replies are replayed for the same caller and account selection.
+  If a reply was evicted, a repeat returns `200` with the original `command_id` and `accounts`, `complete: false`,
+  empty `results` and the reason `the reply is no longer kept; nothing was resent` without contacting the engine.
+  Empty-account root calls reserve the id and scope and always return the deterministic empty reply for that scope,
+  without occupying a slot in the reply cache. The Gateway never resends any action automatically.
+- The CLX acknowledgement, plan and summary are not order events. Order and position watches continue to
+  receive the engine's events. A CLX-created closing order appears on its first order event under its
+  `child_command_id`, with the position id from the plan, type `market` and `reduce_only: true`.
+  Side and quantity are empty strings when the Gateway has no corresponding reported value.
+
 ### `search:`
 - read `search:?q=syn&kind=instrument&adapter=sim&environment=sim&instrument_kind=cfd&limit=20` →
   `{"results":[{"path":"adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN","kind":"instrument",
@@ -368,7 +418,7 @@ data about the other command, and is not forwarded.
 
 ## CLI
 
-`tickbrew read|watch|exec` are thin clients of this API (plain `http://` only; TLS is not supported in v1; an
+`tickbrew read|watch|exec|clx` are thin clients of this API (plain `http://` only; TLS is not supported in v1; an
 `https://` URL is a usage error).
 
 - `tickbrew read <path>`: `GET /v1/ns/<path>`; prints the JSON snapshot as one line.
@@ -387,9 +437,27 @@ data about the other command, and is not forwarded.
   engine's `conversion` arrive as separate updates, after a `rejected` stop submit, or a `rejected` modify of a
   `stop`/`stop_limit`, resolved `"market"`, the CLI waits up to 1 s for the conversion before printing the refusal
   (exit `6`). A read failure during that wait is exit `5`; a stop that becomes `unknown` ends the wait with exit `5`.
+- `tickbrew clx [options] <account path>` or `tickbrew clx [options] --all`: cancel every working order,
+  then close every position of one account or every account the caller may trade. Exactly one account path or
+  `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
+  Without `--yes`, confirmation requires terminal stdin: stderr describes the scope and actions, and only a line
+  containing `yes` (trimmed, case-insensitive) proceeds. Other answers or nonterminal stdin exit 7 with a message
+  to pass `--yes`; nothing is sent. `--yes` stands in for disabling warnings until that setting exists.
+  Sends one POST to the account path or `adapter:/`, with
+  `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
+  Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by
+  `{"type":"clx_done","command_id":"…","accounts":[…],"complete":true,"counts":{"canceled":1,"closed":1}}`
+  (counts include only outcomes present; `complete` can be false; `reason` is included when the Gateway sent it).
+  Exit 0 requires `complete: true` and all results `canceled`, `closed` or `filled` (empty results succeed).
+  Any `unknown` result or `complete: false` exits 5, taking precedence over exit 6 for `rejected` or `not_closed`.
+  On exit 5 an `{"state":"unknown","command_id":"…","path":"…"}` line precedes the results and final summary; a lost reply
+  prints only that unknown line. Refusal and transport codes follow `exec` (1/3/4/5).
+  `--timeout <secs>` defaults to 30 seconds: the Gateway's default 21-second wait
+  (two 10-second engine phases plus 1 second) plus a 9-second client allowance. If the server configures a longer
+  `clx_deadline_ms`, set the client timeout above `2 * clx_deadline_ms / 1000 + 1` seconds.
 - `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`) or
   the HTTP form (`adapter/sim/TickBrew/sim/SIM-001/orders`, with or without a leading `/`); both are sent as the
-  HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` does not. A path with
+  HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` and `clx` do not. A path with
   whitespace, a control character or `#`, or an empty path is a usage error (exit 2). Only a lowercase scheme
   followed by `:/`, `:?` or nothing (`adapter:`) is rewritten; any other text with a colon is sent as given. The follow-up reads of an `exec` use the order's path under the same account.
 - Server: `--server <url>` or `TICKBREW_SERVER`, default `http://127.0.0.1:7600`.
@@ -403,15 +471,17 @@ Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection los
 `2` usage error; `3` refused (HTTP 400/401/403/404/409; the contract error JSON is printed on stderr as one line and
 nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
-failure before the request was written); `5` unknown outcome of `exec` (the request was sent and the reply was
-lost, the client deadline expired, or the order or command is `unknown`); `6` the order was denied (engine risk) or
+failure before the request was written); `5` unknown outcome of `exec` or `clx` (the request was sent and the reply was
+lost, the client deadline expired, the order or command is `unknown`, or CLX has an `unknown` result or
+`complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
-an outcome printed with its reason.
+an outcome printed with its reason; also a CLX `rejected` or `not_closed` result when no outcome is unknown.
+`7` CLX not confirmed; nothing was sent (pass `--yes`).
 
 `2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid
 token, all detected before any connection is opened. A `watch` handshake failure after the TCP connection exists,
 including a missing `tickbrew.v1` subprotocol in the 101 reply, is exit `1`. A 503 is `engine_unavailable` (4) only
-with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec`).
+with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec` and `clx`).
 
 On exit `5` the CLI prints `{"state":"unknown","command_id":"<id>","path":"<path>"}` on stdout (`command_id`
 omitted when the body has none). It never resends: query the order, or retry by hand with the same `command_id`

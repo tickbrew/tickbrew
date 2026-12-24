@@ -9,8 +9,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use tickbrew_proto::{
-    AccountInfo, EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, decode_engine,
-    encode_gateway,
+    AccountInfo, EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, PositionSide,
+    decode_engine, encode_gateway,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -21,7 +21,13 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{directory::Directory, market::Market, orders::OrderBook, positions::PositionBook};
+use crate::{
+    clx::ClxBook,
+    directory::Directory,
+    market::Market,
+    orders::{NewOrder, OrderBook},
+    positions::PositionBook,
+};
 
 /// Timing of the link; the defaults match `docs/gateway-api-v1.md`.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +62,7 @@ pub struct EngineInfo {
 #[derive(Clone, Default)]
 pub struct EngineLink {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    clx: Arc<ClxBook>,
 }
 
 impl EngineLink {
@@ -66,6 +73,22 @@ impl EngineLink {
 
     fn attach(&self, tx: mpsc::UnboundedSender<String>) {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_for_test(&self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.attach(tx);
+        rx
+    }
+
+    pub(crate) fn clx(&self) -> &ClxBook {
+        &self.clx
+    }
+
+    fn link_lost(&self) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clx.link_lost();
     }
 
     /// Queues an already encoded command line for the engine. Never retried.
@@ -186,6 +209,8 @@ impl Handshake {
         link.attach(tx.clone());
         orders.set_link_up();
 
+        let writer_link = link.clone();
+        let reader_link = link.clone();
         let writer_orders = Arc::clone(&orders);
         let writer_positions = Arc::clone(&positions);
         let writer = tokio::spawn(async move {
@@ -197,6 +222,7 @@ impl Handshake {
                 {
                     writer_orders.link_lost();
                     writer_positions.link_lost();
+                    writer_link.link_lost();
                     return;
                 }
             }
@@ -284,11 +310,64 @@ impl Handshake {
                         }
                     }
                     Ok(
+                        msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. }),
+                    ) => {
+                        reader_link.clx().apply_engine(&msg);
+                    }
+                    Ok(msg @ EngineMessage::OrderEvent { .. }) => {
+                        if let EngineMessage::OrderEvent {
+                            account,
+                            command_id,
+                            symbol,
+                            custody,
+                            ..
+                        } = &msg
+                        {
+                            let close = reader_link
+                                .clx()
+                                .closing_position(account, command_id)
+                                .and_then(|position_id| {
+                                    let account = directory.by_wire(account)?;
+                                    let side = positions
+                                        .position_of_account(&account.key, &position_id)
+                                        .map(|p| match p.side {
+                                            PositionSide::Long => "sell",
+                                            PositionSide::Short => "buy",
+                                            PositionSide::Flat => "",
+                                        })
+                                        .unwrap_or_default();
+                                    let kind = account
+                                        .instruments
+                                        .iter()
+                                        .find(|i| i.symbol == *symbol)
+                                        .map(|i| i.kind.clone())
+                                        .unwrap_or_default();
+                                    Some(NewOrder {
+                                        command_id: command_id.clone(),
+                                        account: account.key,
+                                        symbol: symbol.clone(),
+                                        kind,
+                                        side: side.to_owned(),
+                                        order_type: "market".into(),
+                                        quantity: String::new(),
+                                        price: None,
+                                        trigger_price: None,
+                                        stop_in_market: None,
+                                        custody: *custody,
+                                        closes_position: Some(position_id),
+                                    })
+                                });
+                            orders.apply_engine_with_close(&msg, close);
+                        }
+                    }
+                    Ok(
                         msg @ (EngineMessage::CommandReceived { .. }
-                        | EngineMessage::OrderEvent { .. }
                         | EngineMessage::Conversion { .. }
                         | EngineMessage::Error { .. }),
                     ) => {
+                        if reader_link.clx().apply_engine(&msg) {
+                            continue;
+                        }
                         for id in orders.apply_engine(&msg) {
                             let orders = Arc::clone(&orders);
                             tokio::spawn(async move {
@@ -302,6 +381,7 @@ impl Handshake {
             }
             orders.link_lost();
             positions.link_lost();
+            reader_link.link_lost();
             pinger.abort();
             writer.abort();
         });

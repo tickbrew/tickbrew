@@ -1197,6 +1197,7 @@ fn help_ends_quietly_with_exit_0_when_stdout_is_closed() {
         vec!["read", "--help"],
         vec!["watch", "--help"],
         vec!["exec", "--help"],
+        vec!["clx", "--help"],
     ] {
         let out = tickbrew(None, None, &args)
             .stdout(closed_stdout())
@@ -2188,4 +2189,685 @@ fn a_submit_answered_released_ends_with_exit_0() {
     assert_eq!(code(&out), 0, "{out:?}");
     assert_eq!(stdout_json(&out)["order"]["state"], "released");
     assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+// ---- panic close (phase 2 T4b: S6, S2) ----
+const CLX_ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+
+fn clx_lines(out: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect()
+}
+
+#[test]
+fn clx_closes_positions_cancels_orders_and_requires_confirmation() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["exec", ORDERS, &market_json("buy", "1")],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    let (status, _) = server.submit(ALICE, "SIM-001", ID_B, "90.00");
+    assert_eq!(status, 202);
+    server.wait_order(ALICE, "SIM-001", ID_B, |o| o["state"] == "accepted");
+    let before = lines_in(&server.command_log());
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", CLX_ACCOUNT],
+    ));
+    assert_eq!(code(&out), 7, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    assert_eq!(lines_in(&server.command_log()), before);
+    let mut child = tickbrew(Some(server.addr), Some(ALICE), &["clx", CLX_ACCOUNT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A nonterminal is refused before stdin is read, so the child may already have exited.
+    if let Err(error) = child.stdin.take().unwrap().write_all(b"yes\n") {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 7, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    assert_eq!(lines_in(&server.command_log()), before);
+    let positions = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["read", POSITIONS],
+    ));
+    assert!(
+        stdout_json(&positions)["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["state"] == "open")
+    );
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", "--yes", CLX_ACCOUNT],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let lines = clx_lines(&out);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["outcome"], "canceled");
+    assert_eq!(lines[1]["outcome"], "closed");
+    for line in &lines[..2] {
+        assert_eq!(line["account"], CLX_ACCOUNT);
+    }
+    let id = lines[2]["command_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    assert_eq!(
+        lines[2],
+        json!({"type":"clx_done", "command_id":id,
+        "accounts":[CLX_ACCOUNT], "complete":true, "counts":{"canceled":1,"closed":1}})
+    );
+    let positions = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["read", POSITIONS],
+    ));
+    assert!(
+        !stdout_json(&positions)["positions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["state"] == "open")
+    );
+}
+
+/// Only stdin is a terminal: stdout and stderr remain separate pipes for exact assertions.
+#[test]
+fn clx_terminal_confirmation_accepts_only_trimmed_case_insensitive_yes() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    for (answer, confirmed) in [
+        ("no\n", false),
+        ("\n", false),
+        ("\x04", false),
+        ("yes\n", true),
+        (" YES \n", true),
+    ] {
+        let out = run(&mut tickbrew(
+            Some(server.addr),
+            Some(ALICE),
+            &["exec", ORDERS, &market_json("buy", "1")],
+        ));
+        assert_eq!(code(&out), 0, "{out:?}");
+        let before = lines_in(&server.command_log());
+        // Python's standard library provides openpty without adding a Cargo dependency.
+        // Canonical-mode Ctrl-D on an empty line produces EOF while the master stays open.
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import os, pty, subprocess, sys
+master, slave = pty.openpty()
+try:
+    assert os.isatty(slave)
+    os.write(master, sys.argv[2].encode())
+    result = subprocess.run([sys.argv[1], "clx", sys.argv[3]], stdin=slave,
+                            capture_output=True, timeout=30)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stderr.buffer.write(result.stderr)
+finally:
+    os.close(slave)
+    os.close(master)
+sys.exit(result.returncode)
+"#,
+                env!("CARGO_BIN_EXE_tickbrew"),
+                answer,
+                CLX_ACCOUNT,
+            ])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", ALICE)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            code(&out),
+            if confirmed { 0 } else { 7 },
+            "{answer:?}: {out:?}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Type yes to confirm:"), "{err}");
+        assert!(err.contains(CLX_ACCOUNT), "{err}");
+        assert!(!err.contains("panicked"), "{err}");
+        if confirmed {
+            let lines = clx_lines(&out);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines[0]["outcome"], "closed");
+            assert_eq!(lines[0]["account"], CLX_ACCOUNT);
+            assert_eq!(lines[1]["type"], "clx_done");
+            assert_eq!(lines[1]["complete"], true);
+            assert_eq!(lines[1]["counts"], json!({"closed":1}));
+            assert!(!err.contains("not confirmed"), "{err}");
+        } else {
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert!(
+                err.contains("nothing was sent") && err.contains("--yes"),
+                "{err}"
+            );
+            assert_eq!(lines_in(&server.command_log()), before);
+        }
+        let log = std::fs::read_to_string(server.command_log()).unwrap();
+        let sent: Vec<Value> = log
+            .lines()
+            .skip(before)
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(
+            sent.iter().filter(|v| v["type"] == "panic_close").count(),
+            usize::from(confirmed),
+            "{sent:?}"
+        );
+        let positions = run(&mut tickbrew(
+            Some(server.addr),
+            Some(ALICE),
+            &["read", POSITIONS],
+        ));
+        assert_eq!(code(&positions), 0, "{positions:?}");
+        assert!(positions.stderr.is_empty(), "{positions:?}");
+        assert_eq!(
+            stdout_json(&positions)["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["state"] == "open"),
+            !confirmed
+        );
+        if !confirmed {
+            let out = run(&mut tickbrew(
+                Some(server.addr),
+                Some(ALICE),
+                &["clx", "--yes", CLX_ACCOUNT],
+            ));
+            assert_eq!(code(&out), 0, "{out:?}");
+        }
+    }
+}
+
+/// Inspect the actual engine process launched by serve; no broker session is needed.
+#[cfg(all(feature = "fault-switches", target_os = "linux"))]
+#[test]
+fn serve_passes_fault_switch_environment_to_the_engine_child() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let child = tickbrew(None, None, &["serve", "--listen", "127.0.0.1:0"])
+        .arg("--runtime-dir")
+        .arg(dir.path().join("rt"))
+        .arg("--engine-log")
+        .arg(dir.path().join("engine.log"))
+        .env("TICKBREW_FAULT_SWITCHES", "1")
+        .env("TICKBREW_FAULT_LINK_DELAY_SECS", "17")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Server's Drop terminates and reaps serve, which also reaps its engine.
+    let mut server = Server {
+        child,
+        addr: closed_port(),
+        dir,
+    };
+    let stdout = server.child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(180))
+        .expect("serve readiness");
+    server.addr = line
+        .strip_prefix("tickbrew: listening on http://")
+        .expect("listening line")
+        .parse()
+        .unwrap();
+    let mut children = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{}/task", server.pid())).unwrap() {
+        let text = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap();
+        children.extend(text.split_whitespace().map(str::to_owned));
+    }
+    assert_eq!(children.len(), 1, "one engine child: {children:?}");
+    let child = &children[0];
+    let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap();
+    assert_eq!(
+        cmdline.split(|b| *b == 0).nth(1),
+        Some(b"engine".as_slice())
+    );
+    let environment = std::fs::read(format!("/proc/{child}/environ")).unwrap();
+    for expected in [
+        b"TICKBREW_FAULT_SWITCHES=1".as_slice(),
+        b"TICKBREW_FAULT_LINK_DELAY_SECS=17".as_slice(),
+    ] {
+        assert!(
+            environment
+                .split(|b| *b == 0)
+                .any(|entry| entry == expected),
+            "missing {}",
+            String::from_utf8_lossy(expected)
+        );
+    }
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["read", POSITIONS],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(stdout_json(&out)["positions"].is_array());
+    server.terminate();
+    reader.join().unwrap();
+}
+
+#[test]
+fn clx_all_selects_only_the_callers_accounts() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", "--yes", "--all"],
+    ));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty());
+    let done = stdout_json(&out);
+    assert_eq!(done["type"], "clx_done");
+    assert_eq!(done["accounts"], json!([CLX_ACCOUNT]));
+    assert_eq!(done["complete"], true);
+    assert_eq!(done["counts"], json!({}));
+}
+
+#[test]
+fn clx_usage_and_help() {
+    for args in [
+        vec!["clx"],
+        vec!["clx", "--all", CLX_ACCOUNT],
+        vec!["clx", "--bogus"],
+        vec!["clx", "--yes=false", CLX_ACCOUNT],
+        vec!["clx", "--yes", "adapter:/"],
+        vec!["clx", "--yes", ORDERS],
+    ] {
+        let out = run(&mut tickbrew(None, None, &args));
+        assert_eq!(code(&out), 2, "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("usage: tickbrew clx"));
+    }
+    let out = run(&mut tickbrew(None, None, &["clx", "--help"]));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for word in [
+        "--all",
+        "--yes",
+        "--timeout",
+        "30",
+        "21",
+        "confirmation",
+        "clx_done",
+        "7 not confirmed",
+        "5 unknown",
+        "6 rejected",
+    ] {
+        assert!(help.contains(word), "missing {word}: {help}");
+    }
+    let exits = help.split_once("exit codes:\n").unwrap().1;
+    assert_eq!(
+        exits
+            .lines()
+            .filter(|line| line.starts_with("  0 "))
+            .count(),
+        1,
+        "{help}"
+    );
+    for n in 3..=7 {
+        assert!(
+            exits
+                .lines()
+                .any(|line| line.starts_with(&format!("  {n} "))),
+            "{help}"
+        );
+    }
+    for option in ["--all", "--yes"] {
+        let line = help
+            .lines()
+            .find(|line| line.trim_start().starts_with(option))
+            .unwrap();
+        assert_eq!(
+            line.find(if option == "--all" {
+                "every account"
+            } else {
+                "skip confirmation"
+            }),
+            Some(24),
+            "{line}"
+        );
+    }
+    assert!(help.contains(r#"{"state":"unknown","command_id":"<id>","path":"<path>"}"#));
+    assert!(help.contains("lost reply prints only that unknown line"));
+    for query in ["?foo=bar", "?foo=a/b"] {
+        let path = format!("{CLX_ACCOUNT}{query}");
+        let out = run(&mut tickbrew(None, None, &["clx", "--yes", &path]));
+        assert_eq!(code(&out), 2);
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("clx takes no query (?...) in its path"),
+            "{out:?}"
+        );
+    }
+    let out = run(&mut tickbrew(None, None, &["--help"]));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("clx"));
+}
+
+#[test]
+fn clx_engine_link_loss_is_unknown_and_sent_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(Some("exit-after-receive"));
+    let out = run(&mut tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", "--yes", CLX_ACCOUNT],
+    ));
+    assert_eq!(code(&out), 5, "{out:?}");
+    let lines = clx_lines(&out);
+    let done = lines.iter().find(|l| l["type"] == "clx_done").unwrap();
+    assert_eq!(done["complete"], false);
+    assert!(done["reason"].is_string());
+    assert_eq!(
+        lines.first().unwrap(),
+        &json!({"state":"unknown","command_id":done["command_id"],
+        "path":"adapter/sim/TickBrew/sim/SIM-001"})
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was resent"));
+    let log = std::fs::read_to_string(server.command_log()).unwrap();
+    let commands: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0]["type"], "panic_close");
+}
+
+#[test]
+fn clx_http_reply_output_and_transport_mapping() {
+    // Each server handles one complete request and is joined before the next case.
+    for (status, complete, outcomes, expected) in [
+        ("200 OK", true, vec!["canceled", "closed", "filled"], 0),
+        ("200 OK", true, vec!["rejected", "not_closed"], 6),
+        ("200 OK", true, vec!["rejected", "unknown"], 5),
+        ("200 OK", false, vec![], 5),
+        ("403 Forbidden", true, vec![], 3),
+        ("503 Unavailable", true, vec![], 4),
+        ("lost", true, vec![], 5),
+        ("timeout", true, vec![], 5),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse::<usize>().unwrap();
+                }
+                head += &line;
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let sent: Value = serde_json::from_slice(&body).unwrap();
+            assert!(head.starts_with("POST /v1/ns/adapter HTTP/1.1"), "{head}");
+            assert!(
+                head.to_lowercase()
+                    .contains("authorization: bearer dev-alice")
+            );
+            assert_eq!(sent["op"], "panic_close");
+            assert_eq!(sent.as_object().unwrap().len(), 2);
+            assert_eq!(
+                uuid::Uuid::parse_str(sent["command_id"].as_str().unwrap())
+                    .unwrap()
+                    .get_version_num(),
+                4
+            );
+            let results: Vec<Value> = outcomes
+                .iter()
+                .map(|o| {
+                    json!({"outcome":o,"target":"position",
+                "target_id":"P-1","reason":"venue's exact reason","extra":{"unchanged":true}})
+                })
+                .collect();
+            let reply = json!({"command_id":sent["command_id"],"accounts":[CLX_ACCOUNT],
+                "complete":complete,"results":results,"reason":"summary reason"});
+            if status == "timeout" {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if status != "lost" && status != "timeout" {
+                let body = if status.starts_with("403") {
+                    json!({"error":{"code":"forbidden"}})
+                } else if status.starts_with("503") {
+                    json!({"error":{"code":"engine_unavailable"}})
+                } else {
+                    reply.clone()
+                }
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            (sent, reply)
+        });
+        let out = run(&mut tickbrew(
+            Some(addr),
+            Some(ALICE),
+            &["clx", "--yes", "--all", "--timeout", "0.1"],
+        ));
+        let (sent, reply) = worker.join().unwrap();
+        assert_eq!(code(&out), expected, "{status}: {out:?}");
+        if expected == 3 || expected == 4 {
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                stderr_json(&out)["error"]["code"],
+                if expected == 3 {
+                    "forbidden"
+                } else {
+                    "engine_unavailable"
+                }
+            );
+            continue;
+        }
+        let mut lines = clx_lines(&out);
+        if expected == 5 {
+            assert_eq!(
+                lines.remove(0),
+                json!({"state":"unknown","command_id":sent["command_id"],"path":"adapter"})
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was resent"));
+        } else {
+            assert!(out.stderr.is_empty());
+        }
+        if status == "lost" || status == "timeout" {
+            assert!(lines.is_empty());
+            continue;
+        }
+        let done = lines.pop().unwrap();
+        assert_eq!(lines, *reply["results"].as_array().unwrap());
+        let mut counts = serde_json::Map::new();
+        for r in &lines {
+            let count = counts
+                .entry(r["outcome"].as_str().unwrap())
+                .or_insert(json!(0));
+            *count = json!(count.as_u64().unwrap() + 1);
+        }
+        assert_eq!(
+            done,
+            json!({"type":"clx_done","command_id":sent["command_id"],
+            "accounts":[CLX_ACCOUNT],"complete":complete,"counts":counts,"reason":"summary reason"})
+        );
+    }
+    let out = run(&mut tickbrew(
+        Some(closed_port()),
+        Some(ALICE),
+        &["clx", "--yes", "--all"],
+    ));
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was sent"));
+}
+
+#[test]
+fn clx_preserves_outcomes_when_stdout_fails() {
+    for (complete, outcome, expected) in [
+        (false, "", 5),
+        (false, "closed", 5),
+        (true, "unknown", 5),
+        (true, "rejected", 6),
+        (true, "not_closed", 6),
+        (true, "closed", 0),
+    ] {
+        for mode in ["closed", "read_all", "full"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let sent: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(sent["op"], "panic_close");
+                // Failure cases use a preclosed pipe or /dev/full, independent of output size.
+                let result = json!({"outcome":outcome,"reason":"fixture reason"});
+                let body = json!({"command_id":sent["command_id"], "accounts":[CLX_ACCOUNT],
+                    "complete":complete,"results":if outcome.is_empty() { vec![] } else { vec![result.clone(),result] }}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                listener
+            });
+            let mut cmd = tickbrew(Some(addr), Some(ALICE), &["clx", "--yes", CLX_ACCOUNT]);
+            cmd.stderr(Stdio::piped());
+            cmd.stdout(match mode {
+                "closed" => closed_stdout(),
+                "full" => Stdio::from(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open("/dev/full")
+                        .unwrap(),
+                ),
+                _ => Stdio::piped(),
+            });
+            let mut child = cmd.spawn().unwrap();
+            if mode == "read_all" {
+                // Control case preserves the first-line assertion without racing a later write.
+                let reader = BufReader::new(child.stdout.take().unwrap());
+                let lines: Vec<Value> = reader
+                    .lines()
+                    .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+                    .collect();
+                let first = &lines[0];
+                assert_eq!(
+                    first[if expected == 5 { "state" } else { "outcome" }],
+                    if expected == 5 { "unknown" } else { outcome }
+                );
+                assert_eq!(lines.last().unwrap()["type"], "clx_done");
+                assert_eq!(lines.last().unwrap()["complete"], complete);
+                let start = usize::from(expected == 5);
+                let results = &lines[start..lines.len() - 1];
+                assert_eq!(results.len(), if outcome.is_empty() { 0 } else { 2 });
+                for result in results {
+                    assert_eq!(
+                        result,
+                        &json!({"outcome":outcome,"reason":"fixture reason"})
+                    );
+                }
+            }
+            let out = child.wait_with_output().unwrap();
+            let listener = worker.join().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+                "nothing was resent"
+            );
+            let expected = if expected == 0 && mode == "full" {
+                1
+            } else {
+                expected
+            };
+            assert_eq!(code(&out), expected, "{complete} {outcome} {mode}: {out:?}");
+            assert!(out.stdout.is_empty());
+            let err = String::from_utf8_lossy(&out.stderr);
+            if expected == 5 {
+                assert!(err.contains("nothing was resent"));
+            }
+            if mode == "full" {
+                assert!(err.contains("cannot write to stdout"));
+            } else if expected != 5 {
+                assert!(err.is_empty(), "{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn clx_engine_link_loss_keeps_exit_5_with_closed_stdout() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(Some("exit-after-receive"));
+    let out = tickbrew(
+        Some(server.addr),
+        Some(ALICE),
+        &["clx", "--yes", CLX_ACCOUNT],
+    )
+    .stdout(closed_stdout())
+    .stderr(Stdio::piped())
+    .output()
+    .unwrap();
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was resent"));
+    let log = std::fs::read_to_string(server.command_log()).unwrap();
+    let commands: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0]["type"], "panic_close");
 }
