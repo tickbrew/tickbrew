@@ -6822,7 +6822,6 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
                 && account.recovery_seen
                 && (reduced || account.planned.get(&id) != Some(&now));
             if !changed
-                || close_in_flight(&run.commands, &account.def.name, id.as_str()).is_some()
                 || account.acts.iter().any(|a| {
                     matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id)
                         && a.result.is_none()
@@ -7260,17 +7259,21 @@ fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let offline = clx_connected(env, &account.def) == Some(false);
     let first = account.acts.len();
     for (id, mut action) in spawned {
-        if !env
+        let position = env
             .cache
             .borrow()
             .position(&id)
-            .is_some_and(|p| p.is_open())
-            || account.acts.iter().any(|a| {
-                matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id) && a.result.is_none()
-            })
-        {
+            .filter(|p| p.is_open())
+            .map(|p| (p.side, p.quantity));
+        let Some(now) = position else {
+            continue;
+        };
+        if account.acts.iter().any(|a| {
+            matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id) && a.result.is_none()
+        }) {
             continue;
         }
+        account.planned.insert(id, now);
         action.child_command_id = run.next_child();
         action.order_command_id = None;
         account.acts.push(ClxAct {
@@ -7279,6 +7282,9 @@ fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
             result: offline.then(clx_not_connected),
             adopted: false,
         });
+    }
+    if account.acts.len() == first {
+        return;
     }
     let announce: Vec<ClxAction> = account.acts[first..]
         .iter()
@@ -12156,6 +12162,199 @@ mod tests {
             assert_eq!(run.accounts[0].acts.len(), 1 + expected, "{found:?}");
             let _ = summary(&mut clx);
         }
+    }
+
+    #[test]
+    fn clx_two_runs_join_the_new_close_after_catch_up() {
+        for client in [false, true] {
+            for filled in [true, false] {
+                let sent = capture_trading_commands();
+                let (cache, target) = cache_with_position(STRATEGY_ID);
+                let mut clx = Clx::new(cache);
+                if client {
+                    registry(&clx.commands).orders.insert(
+                        "client-close".into(),
+                        open_close_record(&target, "client-command"),
+                    );
+                }
+                set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                let mut one = clx.start("one", LONG);
+                let mut two = clx.start("two", LONG);
+                one.accounts[0].since -= LONG;
+                two.accounts[0].since -= LONG;
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)));
+                assert_eq!(sent_closes(&sent).len(), usize::from(!client));
+                if client {
+                    registry(&clx.commands).orders.remove("client-close");
+                } else {
+                    refuse_sent_close(&clx, sent_closes(&sent)[0]);
+                }
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)));
+                clx.plans();
+                set_link(&clx, "SIM-001", LinkState::Current, true);
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)), "the adopter must wait");
+                let closes = sent_closes(&sent);
+                assert_eq!(closes.len(), 1 + usize::from(!client));
+                let c2 = *closes.last().unwrap();
+                let command = registry(&clx.commands).orders[c2.as_str()]
+                    .command_id
+                    .clone();
+                let plans = clx.plans();
+                assert_eq!(plans.len(), 2);
+                assert!(plans.iter().all(|a| a.child_command_id == command));
+                assert_eq!(two.accounts[0].phase, ClxPhase::Close);
+                if filled {
+                    fill_intent_test_close(&clx, c2, &target);
+                } else {
+                    refuse_sent_close(&clx, c2);
+                }
+                let mut done = [false; 2];
+                for _ in 0..10 {
+                    for (i, run) in [&mut one, &mut two].into_iter().enumerate() {
+                        if !done[i] {
+                            done[i] = clx_step(run, &clx.env(LONG));
+                        }
+                        let open = registry(&clx.commands)
+                            .orders
+                            .values()
+                            .filter(|o| !o.closed && o.closes_position.is_some())
+                            .count();
+                        assert!(open <= 1);
+                    }
+                    for id in sent_closes(&sent).into_iter().skip(closes.len()) {
+                        if !registry(&clx.commands).orders[id.as_str()].closed {
+                            refuse_sent_close(&clx, id);
+                        }
+                    }
+                }
+                assert_eq!(done, [true, true]);
+                assert!(sent_closes(&sent).len() <= closes.len() + usize::from(!filled));
+                let mut summaries = HashMap::new();
+                while let Ok(message) = clx.rx.try_recv() {
+                    if let EngineMessage::ClxSummary { .. } = message {
+                        let wire = serde_json::to_value(message).unwrap();
+                        assert!(wire["incomplete_accounts"].is_null());
+                        let id = wire["command_id"].as_str().unwrap().to_string();
+                        assert!(summaries.insert(id, wire).is_none());
+                    }
+                }
+                assert_eq!(summaries.len(), 2);
+                for run in ["one", "two"] {
+                    let results = summaries[run]["results"].as_array().unwrap();
+                    assert!(results.len() >= 2);
+                    assert_eq!(results[0]["outcome"], "rejected");
+                    let c2_result = results
+                        .iter()
+                        .find(|r| r["action"]["child_command_id"] == command)
+                        .unwrap();
+                    assert_eq!(
+                        c2_result["outcome"],
+                        if filled { "closed" } else { "rejected" }
+                    );
+                    assert_eq!(
+                        results.last().unwrap()["outcome"],
+                        if filled { "closed" } else { "rejected" }
+                    );
+                    let further = results
+                        .iter()
+                        .skip(2)
+                        .filter(|r| {
+                            r["action"]["child_command_id"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with(&format!("{run}."))
+                        })
+                        .count();
+                    assert!(further <= 1);
+                    if filled {
+                        assert_eq!(results.len(), 2);
+                    }
+                }
+                assert_eq!(
+                    clx.cache
+                        .borrow()
+                        .position(&PositionId::from(target.as_str()))
+                        .unwrap()
+                        .is_closed(),
+                    filled
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_follow_up_skipped_candidates_announce_nothing() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "client-close".into(),
+            open_close_record(&target, "client-command"),
+        );
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("skipped", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        registry(&clx.commands).orders.remove("client-close");
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        venue_fill(&clx, &target, OrderSide::Sell, "2", 10);
+        clx.plans();
+        let mut account = run.accounts.remove(0);
+        clx_follow_up(&mut run, &mut account, &clx.env(LONG));
+        assert!(clx.rx.try_recv().is_err(), "no empty clx_plan");
+        assert!(sent.borrow().is_empty());
+        assert_eq!(account.acts.len(), 1);
+    }
+
+    #[test]
+    fn clx_offline_follow_up_after_catch_up_has_one_not_closed_action() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "client-close".into(),
+            open_close_record(&target, "client-command"),
+        );
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("offline", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        let clock: Rc<RefCell<dyn nautilus_common::clock::Clock>> =
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let mut engine = nautilus_execution::engine::ExecutionEngine::new(
+            Rc::clone(&clock),
+            Rc::clone(&clx.cache),
+            None,
+        );
+        engine
+            .register_client(Box::new(
+                nautilus_execution::engine::stubs::StubExecutionClient::new(
+                    ClientId::new("SIM1"),
+                    AccountId::from("SIM1-001"),
+                    Venue::new("SIM1"),
+                    OmsType::Hedging,
+                    Some(clock),
+                ),
+            ))
+            .unwrap();
+        clx.exec = Some(Rc::new(RefCell::new(engine)));
+        assert_eq!(clx_connected(&clx.env(LONG), &dev_account()), Some(false));
+        registry(&clx.commands).orders.remove("client-close");
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert!(sent.borrow().is_empty());
+        let (results, incomplete) = summary(&mut clx);
+        assert!(incomplete.is_null());
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["outcome"], "rejected");
+        assert_eq!(results[1]["outcome"], "not_closed");
+        assert_ne!(
+            results[0]["action"]["child_command_id"],
+            results[1]["action"]["child_command_id"]
+        );
     }
 
     #[test]
