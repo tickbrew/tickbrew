@@ -620,8 +620,8 @@ fn clx_exit_code(reply: &Value) -> i32 {
     }
 }
 
-/// Only an explicit warnings=off snapshot skips confirmation; every read failure keeps it enabled.
-pub async fn warnings_off(config: &Config, path: &str, timeout: Duration) -> bool {
+/// Only an explicit warnings_confirm=off snapshot skips confirmation; every read failure keeps it enabled.
+pub async fn warnings_confirm_off(config: &Config, path: &str, timeout: Duration) -> bool {
     let connected = Cell::new(false);
     let settings_uri = uri(&format!("{path}/settings"));
     let request = http::send(
@@ -634,7 +634,7 @@ pub async fn warnings_off(config: &Config, path: &str, timeout: Duration) -> boo
     );
     match tokio::time::timeout(timeout, request).await {
         Ok(Ok(reply)) if reply.status == 200 => serde_json::from_slice::<Value>(&reply.body)
-            .is_ok_and(|v| v["settings"]["warnings"]["value"] == "off"),
+            .is_ok_and(|v| v["settings"]["warnings_confirm"]["value"] == "off"),
         _ => false,
     }
 }

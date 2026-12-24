@@ -11,6 +11,7 @@ pub mod node;
 pub mod server;
 pub mod settings;
 pub mod synth;
+pub mod virtual_position;
 
 use std::time::Duration;
 
@@ -74,6 +75,13 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         args.settings_file.as_deref(),
         node::account_defs(&config).into_iter().map(|a| a.name),
     )?;
+    for account in node::account_defs(&config).iter().filter(|a| !a.ctrader) {
+        node::check_settings_oms(
+            account.oms,
+            settings.get(&account.name).expect("configured account"),
+        )
+        .map_err(|(_, reason)| format!("account {}: {reason}", account.name))?;
+    }
     let mut sources = Vec::new();
     for (i, instrument) in config.instruments.iter().enumerate() {
         let grid = Grid::new(instrument)?;
@@ -133,6 +141,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     let commands = node::Commands::default();
     let mut node = node::spawn(
         node::NodeConfig {
+            settings: settings.snapshot(),
             config: config.clone(),
             ctrader,
             sources,
@@ -142,7 +151,12 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     );
     match (&mut node.ready).await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => anyhow::bail!("node failed to start: {e}"),
+        Ok(Err(node::ReadyError::Configuration(message))) => {
+            eprintln!("tickbrew-engine: {message}");
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut node.finished).await;
+            return Ok(2);
+        }
+        Ok(Err(node::ReadyError::Startup(e))) => anyhow::bail!("node failed to start: {e}"),
         Err(_) => anyhow::bail!("node thread ended before it was ready"),
     }
     // The command log is opened before the socket is bound: an unopenable log path exits with an error and leaves
@@ -176,11 +190,11 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     // What the node announced before it was ready (the cTrader account) is known to the server before the first
     // connection can send a command, whatever order the tasks run in.
     while let Ok(msg) = output.try_recv() {
-        shared.forward(&msg);
+        shared.forward_report(msg);
     }
     let forwarder = tokio::spawn(async move {
         while let Some(msg) = output.recv().await {
-            forward_shared.forward(&msg);
+            forward_shared.forward_report(msg);
         }
     });
     let acceptor = tokio::spawn(server::accept_loop(

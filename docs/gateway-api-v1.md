@@ -391,7 +391,8 @@ follows the account across an `account_update` rename; it never computes or defa
 
   ```json
   {"path":"adapter:/sim/TickBrew/sim/SIM-001","persisted":true,"settings":{
-    "position_mode":{"value":"raw","default":true},"warnings":{"value":"off","default":false},...}}
+    "position_mode":{"value":"raw","default":true},"warnings_popup":{"value":"on","default":true},
+    "warnings_confirm":{"value":"off","default":false},...}}
   ```
 
   `path` is the account's current canonical name. Every key the engine announced, with its value and whether it is
@@ -505,9 +506,9 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
   Without `--yes`, confirmation requires terminal stdin: stderr describes the scope and actions, and only a line
   containing `yes` (trimmed, case-insensitive) proceeds. Other answers or nonterminal stdin exit 7 with a message
-  to pass `--yes`; nothing is sent. For one account the CLI first reads `<account path>/settings`: when `warnings`
+  to pass `--yes`; nothing is sent. For one account the CLI first reads `<account path>/settings`: when `warnings_confirm`
   is `off` (`docs/virtualization-settings.md`) it proceeds without asking. Any failure of that read asks as above.
-  `--all` asks unless `--yes`, since warnings are set per account.
+  `warnings_popup` has no effect in the CLI. `--all` asks unless `--yes`, since warnings are set per account.
   Sends one POST to the account path or `adapter:/`, with
   `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
   Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by

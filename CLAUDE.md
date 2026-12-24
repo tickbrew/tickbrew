@@ -57,7 +57,11 @@ Rules:
    not confine reads. Network is on (L14) so suites can bind local sockets; codex cannot limit it to loopback, so
    outbound access and broker or credential use are forbidden by the preamble only (cargo `--offline`). A Codex unit may run in parallel with one Claude writer
    when their edit surfaces are disjoint; use a separate worktree when the other writer's files could break its
-   build. Check every diff against the declared surfaces, as for agy.
+   build. Check every diff against the declared surfaces, as for agy. Tests that load cTrader credentials
+   (`tickbrew-ctrader`, `tickbrew-ctrader-adapter` integration tests) cannot run inside the Codex sandbox: the
+   credentials loader fails closed when it cannot probe a `.git` entry, and the sandbox masks `.git` under its
+   writable roots (L38 of `odd/tasks/phase2-clx-netting.md`). For those units the orchestrator runs the tests outside
+   the sandbox (RED and GREEN) and the Codex prompt asks only for `--no-run`, clippy and fmt.
 7. **Verification runs on Gemini with executed evidence.** Helium high by default (L28 of
    `odd/tasks/phase1-emulator.md`); the `S#` it marks FAIL, or a
    high-risk `S#` it leaves NOT VERIFIED without a clear cause, is verified again on Neon

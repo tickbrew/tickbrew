@@ -58,12 +58,43 @@ struct Retained {
     /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
+    virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
     settings: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
     fn keep(&mut self, msg: &EngineMessage) {
+        if let EngineMessage::VirtualPosition {
+            account,
+            virtual_id,
+            ts_opened,
+            ..
+        } = msg
+        {
+            let key = (account.clone(), virtual_id.clone(), *ts_opened);
+            match self.virtuals.iter_mut().find(|(k, _)| *k == key) {
+                Some(entry) => entry.1 = msg.clone(),
+                None => self.virtuals.push((key, msg.clone())),
+            }
+            return;
+        }
+        if let EngineMessage::AccountSettings {
+            account, settings, ..
+        } = msg
+            && settings.position_mode == tickbrew_proto::settings::PositionMode::Raw
+        {
+            self.virtuals.retain(|((a, _, _), m)| {
+                a != account
+                    || matches!(
+                        m,
+                        EngineMessage::VirtualPosition {
+                            state: tickbrew_proto::VirtualState::Closed,
+                            ..
+                        }
+                    )
+            });
+        }
         if let EngineMessage::OrderSnapshot {
             client_order_id,
             status,
@@ -91,9 +122,13 @@ impl Retained {
             EngineMessage::AccountSettings { account, .. } => (&mut self.settings, account.clone()),
             _ => return,
         };
+        let mut retained = msg.clone();
+        if let EngineMessage::AccountSettings { command_id, .. } = &mut retained {
+            *command_id = None;
+        }
         match list.iter_mut().find(|(k, _)| *k == id) {
-            Some(entry) => entry.1 = msg.clone(),
-            None => list.push((id, msg.clone())),
+            Some(entry) => entry.1 = retained,
+            None => list.push((id, retained)),
         }
     }
 
@@ -120,6 +155,7 @@ impl Retained {
             .chain(&self.balances)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
     }
@@ -178,13 +214,15 @@ impl Shared {
         *current = settings;
     }
 
-    /// Current settings for an account; changes affect only subsequent intents.
-    pub fn account_settings(&self, account: &str) -> Option<tickbrew_proto::AccountSettings> {
-        self.settings.lock().unwrap().get(account)
-    }
-
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
     /// balances are also kept for a connection that comes later.
+    pub(crate) fn forward_report(&self, mut report: node::NodeReport) {
+        self.forward(&report);
+        if let Some(reply) = report.acknowledgement.take() {
+            let _ = reply.send(());
+        }
+    }
+
     pub fn forward(&self, report: &impl node::ReportView) {
         let (msg, snapshot) = report.parts();
         let client = self.client.lock().unwrap();
@@ -528,13 +566,17 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 }
             }
             Ok(GatewayMessage::Ping { nonce }) => send(&EngineMessage::Pong { nonce }),
+            Ok(msg @ GatewayMessage::SetAccountSettings { .. }) => {
+                if !handle_settings(shared, &line, msg, &send).await {
+                    break;
+                }
+            }
             Ok(
                 msg @ (GatewayMessage::SubmitOrder { .. }
                 | GatewayMessage::CancelOrder { .. }
                 | GatewayMessage::ModifyOrder { .. }
                 | GatewayMessage::ClosePosition { .. }
-                | GatewayMessage::PanicClose { .. }
-                | GatewayMessage::SetAccountSettings { .. }),
+                | GatewayMessage::PanicClose { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
                     return; // fault: the process is exiting, no further answers
@@ -748,33 +790,112 @@ fn handle_command(
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
         GatewayMessage::ClosePosition { .. } => handle_close_position(shared, raw, msg, send),
         GatewayMessage::PanicClose { .. } => handle_panic_close(shared, raw, msg, send),
-        GatewayMessage::SetAccountSettings {
-            command_id,
-            account,
-            settings,
-        } => {
-            if !admit(shared, raw) {
-                return false;
-            }
-            let mut store = shared.settings.lock().unwrap();
-            match store.set(&account, &settings) {
-                Ok(mut reply) => {
-                    shared.retained.lock().unwrap().keep(&reply);
-                    if let EngineMessage::AccountSettings { command_id: id, .. } = &mut reply {
-                        *id = Some(command_id);
-                    }
-                    send(&reply);
-                }
-                Err((code, message)) => send(&EngineMessage::Error {
-                    command_id: Some(command_id),
-                    code,
-                    message,
-                }),
-            }
-            true
+        GatewayMessage::SetAccountSettings { .. } => {
+            unreachable!("settings use the asynchronous path")
         }
         GatewayMessage::Ping { .. } => true,
     }
+}
+
+/// The connection awaits both phases so its next command cannot overtake the committed settings.
+async fn handle_settings(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &(dyn Fn(&EngineMessage) + Sync),
+) -> bool {
+    if !admit(shared, raw) {
+        return false;
+    }
+    let GatewayMessage::SetAccountSettings {
+        command_id,
+        account,
+        settings,
+    } = msg
+    else {
+        unreachable!()
+    };
+    let prepared = shared.settings.lock().unwrap().prepare(&account, &settings);
+    let candidate = match prepared {
+        Ok(candidate) => candidate,
+        Err((code, message)) => {
+            send(&EngineMessage::Error {
+                command_id: Some(command_id),
+                code,
+                message,
+            });
+            return true;
+        }
+    };
+    let (reply, received) = tokio::sync::oneshot::channel();
+    if shared
+        .node
+        .send(NodeCommand::PrepareSettings {
+            account: account.clone(),
+            candidate,
+            reply,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    match received.await {
+        Ok(Ok(())) => {}
+        Ok(Err((code, message))) => {
+            send(&EngineMessage::Error {
+                command_id: Some(command_id),
+                code,
+                message,
+            });
+            return true;
+        }
+        Err(_) => return false,
+    }
+    let saved = shared
+        .settings
+        .lock()
+        .unwrap()
+        .save_and_apply(&account, candidate);
+    let (reply, received) = tokio::sync::oneshot::channel();
+    match saved {
+        Ok(mut message) => {
+            if let EngineMessage::AccountSettings { command_id: id, .. } = &mut message {
+                *id = Some(command_id);
+            }
+            if shared
+                .node
+                .send(NodeCommand::FinishSettings {
+                    committed: Some(message),
+                    reply,
+                })
+                .is_err()
+            {
+                return false;
+            }
+        }
+        Err((code, message)) => {
+            if shared
+                .node
+                .send(NodeCommand::FinishSettings {
+                    committed: None,
+                    reply,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            if received.await.is_err() {
+                return false;
+            }
+            send(&EngineMessage::Error {
+                command_id: Some(command_id),
+                code,
+                message,
+            });
+            return true;
+        }
+    }
+    received.await.is_ok()
 }
 
 /// A price of a modify rewritten to the instrument's precision, as NautilusTrader sees it.
@@ -2040,6 +2161,7 @@ mod replay_tests {
         shared.forward(&node::NodeReport {
             message: event.clone(),
             snapshot: Some(snapshot),
+            acknowledgement: None,
         });
         line.clear();
         reader.read_line(&mut line).await.unwrap();
@@ -2074,6 +2196,7 @@ mod replay_tests {
 
     fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
         EngineMessage::PositionEvent {
+            virtual_id: None,
             event: tickbrew_proto::PositionEventKind::Opened,
             account: account.into(),
             symbol: "EURUSD".into(),
@@ -2168,6 +2291,64 @@ mod replay_tests {
         assert_eq!(lines[1], closed, "the closed cycle comes first");
         assert_eq!(lines[2], reopened, "then the cycle that reopened it");
     }
+    #[tokio::test]
+    async fn virtual_cycles_replay_in_order_for_all_accounts_and_raw_keeps_only_closed() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(tickbrew_proto::config::CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/unused".into(),
+            ctid_trader_account_id: 1,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        });
+        let shared = Shared::new(config, tx, Commands::default(), None, None, exit).unwrap();
+        let cycle = |account: &str, opened: u64, state: &str| {
+            tickbrew_proto::decode_engine(
+            &serde_json::json!({"v":1,"type":"virtual_position","account":account,"symbol":"EURUSD",
+                "virtual_id":"virtual-EURUSD","state":state,"side":"flat","quantity":"0",
+                "avg_px_open":null,"realized_pnl":"0","unrealized_pnl":null,"currency":"USD",
+                "position_ids":["P"],"unknown":false,"ts_opened":opened,
+                "ts_closed":if state=="closed" {Some(5)} else {None},"ts_event":7}).to_string()).unwrap()
+        };
+        shared.forward(&update("1"));
+        shared.forward(&EngineMessage::AccountBalance {
+            account: "CT-1".into(),
+            currency: "USD".into(),
+            balance: "10".into(),
+            ts_event: 1,
+        });
+        shared.forward(&position("CT-1", "P", tickbrew_proto::PositionSide::Long));
+        let closed = cycle("SIM-001", 1, "closed");
+        let open = cycle("SIM-001", 6, "open");
+        let other = cycle("CT-1", 6, "open");
+        for message in [&closed, &open, &other] {
+            shared.forward(message);
+        }
+        let mut latest = other.clone();
+        if let EngineMessage::VirtualPosition { realized_pnl, .. } = &mut latest {
+            *realized_pnl = "3".into();
+        }
+        shared.forward(&latest);
+        let lines = first_lines(&shared, 10).await;
+        assert!(matches!(lines[1], EngineMessage::AccountUpdate { .. }));
+        assert!(matches!(lines[2], EngineMessage::AccountBalance { .. }));
+        assert!(matches!(lines[3], EngineMessage::PositionEvent { .. }));
+        assert_eq!(lines[4], closed);
+        assert_eq!(lines[5], open);
+        assert_eq!(lines[6], latest);
+        assert!(
+            lines[7..]
+                .iter()
+                .all(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+        );
+        shared.forward(&default_settings("SIM-001"));
+        let lines = first_lines(&shared, 9).await;
+        assert_eq!(lines[4], closed);
+        assert_eq!(lines[5], latest);
+        assert!(!lines.contains(&open));
+    }
 }
 
 #[cfg(test)]
@@ -2198,9 +2379,14 @@ mod settings_tests {
     const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
 
     fn shared() -> Arc<Shared> {
-        let (tx, _) = mpsc::unbounded_channel();
+        shared_with_state().0
+    }
+
+    type NodeSettings = Arc<Mutex<BTreeMap<String, tickbrew_proto::AccountSettings>>>;
+    pub(super) fn shared_with_state() -> (Arc<Shared>, NodeSettings) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let (exit, _) = mpsc::unbounded_channel();
-        Shared::new(
+        let shared = Shared::new(
             EngineConfig::dev(),
             tx,
             Commands::default(),
@@ -2208,24 +2394,76 @@ mod settings_tests {
             None,
             exit,
         )
-        .unwrap()
+        .unwrap();
+        let forward = Arc::clone(&shared);
+        let (output, mut reports) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(report) = reports.recv().await {
+                forward.forward_report(report);
+            }
+        });
+        let state = Arc::new(Mutex::new(shared.settings.lock().unwrap().snapshot()));
+        let node_state = state.clone();
+        tokio::spawn(async move {
+            let mut pending = None;
+            while let Some(command) = rx.recv().await {
+                match command {
+                    NodeCommand::PrepareSettings {
+                        account,
+                        candidate,
+                        reply,
+                    } => {
+                        let result = node::check_settings_oms(
+                            tickbrew_proto::config::Oms::Netting,
+                            candidate,
+                        );
+                        if result.is_ok() {
+                            pending = Some((account, candidate));
+                        }
+                        let _ = reply.send(result);
+                    }
+                    NodeCommand::FinishSettings { committed, reply } => {
+                        node::finish_settings(
+                            &mut pending,
+                            committed,
+                            reply,
+                            &node::Output::Node(output.clone()),
+                            |account, candidate| {
+                                node_state.lock().unwrap().insert(account, candidate);
+                            },
+                        );
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+        (shared, state)
     }
-    fn set(shared: &Arc<Shared>, account: &str, values: &[(&str, &str)]) -> Vec<EngineMessage> {
+    pub(super) async fn set(
+        shared: &Arc<Shared>,
+        account: &str,
+        values: &[(&str, &str)],
+    ) -> Vec<EngineMessage> {
         let raw = serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID,"account":account,"settings":values.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect::<BTreeMap<_,_>>()}).to_string();
-        let out = std::cell::RefCell::new(Vec::new());
-        assert!(handle_command(
-            shared,
-            &raw,
-            decode_gateway(&raw).unwrap(),
-            &|m| out.borrow_mut().push(m.clone())
-        ));
-        out.into_inner()
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *shared.client.lock().unwrap() = Some(tx.clone());
+        assert!(
+            handle_settings(shared, &raw, decode_gateway(&raw).unwrap(), &|m| {
+                tx.send(encode_engine(m).unwrap()).unwrap();
+            })
+            .await
+        );
+        let mut out = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            out.push(tickbrew_proto::decode_engine(&line).unwrap());
+        }
+        out
     }
     fn retained(shared: &Shared) -> Vec<EngineMessage> {
         shared.retained.lock().unwrap().replay().cloned().collect()
     }
-    #[test]
-    fn settings_defaults_success_and_retained_answer() {
+    #[tokio::test]
+    async fn settings_defaults_success_and_retained_answer() {
         let s = shared();
         let before = retained(&s);
         assert_eq!(before.len(), s.accounts.len());
@@ -2233,23 +2471,23 @@ mod settings_tests {
             let value = serde_json::to_value(m).unwrap();
             assert_eq!(value["persisted"], false);
             assert!(value["command_id"].is_null());
-            assert_eq!(value["settings"].as_object().unwrap().len(), 7);
-            assert_eq!(value["settings"]["warnings"], "on");
+            assert_eq!(value["settings"].as_object().unwrap().len(), 8);
+            assert_eq!(value["settings"]["warnings_confirm"], "on");
         }
-        let replies = set(&s, "SIM-001", &[("warnings", "off")]);
+        let replies = set(&s, "SIM-001", &[("warnings_confirm", "off")]).await;
         assert_eq!(replies.len(), 1);
         let value = serde_json::to_value(&replies[0]).unwrap();
         assert_eq!(value["type"], "account_settings");
         assert_eq!(value["command_id"], ID);
-        assert_eq!(value["settings"]["warnings"], "off");
-        assert_eq!(value["settings"].as_object().unwrap().len(), 7);
+        assert_eq!(value["settings"]["warnings_confirm"], "off");
+        assert_eq!(value["settings"].as_object().unwrap().len(), 8);
         let replay = retained(&s);
         let value = serde_json::to_value(&replay[0]).unwrap();
         assert!(value["command_id"].is_null());
-        assert_eq!(value["settings"]["warnings"], "off");
+        assert_eq!(value["settings"]["warnings_confirm"], "off");
     }
-    #[test]
-    fn invalid_settings_are_atomic_and_ordered() {
+    #[tokio::test]
+    async fn invalid_settings_are_atomic_and_ordered() {
         let s = shared();
         for (account, values, code, key) in [
             (
@@ -2260,15 +2498,15 @@ mod settings_tests {
             ),
             (
                 "SIM-001",
-                vec![("unknown", "off"), ("warnings", "off")],
+                vec![("unknown", "off"), ("warnings_confirm", "off")],
                 ErrorCode::InvalidValue,
                 "unknown",
             ),
             (
                 "SIM-001",
-                vec![("warnings", "bad")],
+                vec![("warnings_confirm", "bad")],
                 ErrorCode::InvalidValue,
-                "warnings",
+                "warnings_confirm",
             ),
             (
                 "SIM-001",
@@ -2284,19 +2522,19 @@ mod settings_tests {
             ),
             (
                 "SIM-001",
-                vec![("warnings", "bad"), ("external_positions", "bad")],
+                vec![("warnings_confirm", "bad"), ("external_positions", "bad")],
                 ErrorCode::InvalidValue,
                 "external_positions",
             ),
             (
                 "SIM-001",
-                vec![("position_mode", "netting"), ("warnings", "bad")],
+                vec![("position_mode", "netting"), ("warnings_confirm", "bad")],
                 ErrorCode::InvalidValue,
-                "warnings",
+                "warnings_confirm",
             ),
         ] {
             let before = retained(&s);
-            let replies = set(&s, account, &values);
+            let replies = set(&s, account, &values).await;
             assert_eq!(replies.len(), 1);
             assert!(
                 matches!(&replies[0], EngineMessage::Error {command_id: Some(id),code:c,message} if id == ID && *c == code && message.contains(key))
@@ -2309,30 +2547,13 @@ mod settings_tests {
 #[cfg(test)]
 mod settings_save_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    #[test]
-    fn failed_save_answers_once_and_changes_neither_file_nor_memory() {
-        if rustix::process::geteuid().is_root() {
-            eprintln!(
-                "SKIP read-only directory test: running as root bypasses directory permissions"
-            );
-            return;
-        }
+    #[tokio::test]
+    async fn failed_save_answers_once_and_changes_neither_file_nor_memory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, r#"{"v":1,"accounts":{}}"#).unwrap();
         let original = std::fs::read(&path).unwrap();
-        let (node, _) = mpsc::unbounded_channel();
-        let (exit, _) = mpsc::unbounded_channel();
-        let shared = Shared::new(
-            EngineConfig::dev(),
-            node,
-            Commands::default(),
-            None,
-            None,
-            exit,
-        )
-        .unwrap();
+        let (shared, node_state) = super::settings_tests::shared_with_state();
         let store = crate::settings::SettingsStore::load(
             Some(&path),
             shared.accounts.iter().map(|a| a.name.clone()),
@@ -2340,21 +2561,23 @@ mod settings_save_tests {
         .unwrap();
         shared.install_settings(store);
         let before: Vec<_> = shared.retained.lock().unwrap().replay().cloned().collect();
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
-        let raw = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings":"off"}}"#;
-        let replies = std::cell::RefCell::new(Vec::new());
-        let handled = handle_command(&shared, raw, decode_gateway(raw).unwrap(), &|m| {
-            replies.borrow_mut().push(m.clone())
-        });
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let blocked_tmp = dir.path().join("settings.json.tmp");
+        std::fs::create_dir(&blocked_tmp).unwrap();
+        let raw = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
+        let replies = Mutex::new(Vec::new());
+        let handled = handle_settings(&shared, raw, decode_gateway(raw).unwrap(), &|m| {
+            replies.lock().unwrap().push(m.clone())
+        })
+        .await;
+        std::fs::remove_dir(blocked_tmp).unwrap();
         assert!(handled);
-        let replies = replies.into_inner();
+        let replies = replies.into_inner().unwrap();
         assert_eq!(replies.len(), 1);
         assert!(
             matches!(&replies[0], EngineMessage::Error {command_id:Some(id),code:ErrorCode::SettingsNotSaved,message} if id == "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01" && message.contains(&path.display().to_string()))
         );
         assert_eq!(
-            shared.account_settings("SIM-001"),
+            shared.settings.lock().unwrap().get("SIM-001"),
             Some(tickbrew_proto::AccountSettings::default())
         );
         assert_eq!(
@@ -2367,6 +2590,429 @@ mod settings_save_tests {
                 .collect::<Vec<_>>(),
             before
         );
-        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(
+            node_state.lock().unwrap()["SIM-001"],
+            tickbrew_proto::AccountSettings::default()
+        );
+        let replies =
+            super::settings_tests::set(&shared, "SIM-001", &[("warnings_confirm", "off")]).await;
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0], EngineMessage::AccountSettings {command_id:Some(_),settings,persisted:true,..} if settings.warnings_confirm == tickbrew_proto::settings::Warnings::Off)
+        );
+        let applied = shared.settings.lock().unwrap().get("SIM-001").unwrap();
+        assert_eq!(node_state.lock().unwrap()["SIM-001"], applied);
+        assert_ne!(std::fs::read(path).unwrap(), original);
+    }
+}
+
+#[cfg(test)]
+mod settings_order_tests {
+    use super::*;
+    use std::time::Duration;
+    use tickbrew_proto::decode_engine;
+
+    const SET: &str = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
+    const SUBMIT: &str = r#"{"v":1,"type":"submit_order","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"market","quantity":"1","stop_in_market":"reject"}"#;
+
+    async fn line(
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    ) -> Option<EngineMessage> {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        (n != 0).then(|| decode_engine(&line).unwrap())
+    }
+
+    #[tokio::test]
+    async fn settings_dropped_forwarder_ends_connection() {
+        let (node, mut commands) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let owner = shared.clone();
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        for _ in 0..=shared.accounts.len() {
+            assert!(line(&mut read).await.is_some());
+        }
+        write
+            .write_all(format!("{SET}\n").as_bytes())
+            .await
+            .unwrap();
+        let Some(NodeCommand::PrepareSettings {
+            account,
+            candidate,
+            reply,
+        }) = commands.recv().await
+        else {
+            panic!("prepare")
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(NodeCommand::FinishSettings { committed, reply }) = commands.recv().await else {
+            panic!("finish")
+        };
+        let (output, reports) = mpsc::unbounded_channel();
+        node::finish_settings(
+            &mut Some((account, candidate)),
+            committed,
+            reply,
+            &node::Output::Node(output),
+            |_, _| {},
+        );
+        drop(reports);
+        assert_eq!(line(&mut read).await, None);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_save_failure_sends_drop_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (node, mut commands) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        shared.install_settings(
+            crate::settings::SettingsStore::load(
+                Some(&path),
+                shared.accounts.iter().map(|a| a.name.clone()),
+            )
+            .unwrap(),
+        );
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
+        let owner = shared.clone();
+        let task = tokio::spawn(async move {
+            let replies = Mutex::new(Vec::new());
+            assert!(
+                handle_settings(&owner, SET, decode_gateway(SET).unwrap(), &|m| replies
+                    .lock()
+                    .unwrap()
+                    .push(m.clone()))
+                .await
+            );
+            replies.into_inner().unwrap()
+        });
+        let Some(NodeCommand::PrepareSettings { reply, .. }) = commands.recv().await else {
+            panic!("prepare")
+        };
+        reply.send(Ok(())).unwrap();
+        let Some(NodeCommand::FinishSettings { committed, reply }) = commands.recv().await else {
+            panic!("drop command")
+        };
+        assert!(
+            committed.is_none(),
+            "save failure must send the drop command"
+        );
+        reply.send(()).unwrap();
+        let replies = task.await.unwrap();
+        assert!(matches!(
+            replies.as_slice(),
+            [EngineMessage::Error {
+                code: ErrorCode::SettingsNotSaved,
+                ..
+            }]
+        ));
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn settings_real_forwarder_orders_ping_half_close_and_reconnect() {
+        for (half_close, disconnect) in [(false, false), (true, false), (false, true)] {
+            let (node, mut commands) = mpsc::unbounded_channel();
+            let (exit, _) = mpsc::unbounded_channel();
+            let shared = Shared::new(
+                EngineConfig::dev(),
+                node,
+                Commands::default(),
+                None,
+                None,
+                exit,
+            )
+            .unwrap();
+            let owner = shared.clone();
+            let (peer, socket) = UnixStream::pair().unwrap();
+            let connection = tokio::spawn(async move { handle_connection(socket, &owner).await });
+            let (read, mut write) = peer.into_split();
+            let mut read = BufReader::new(read);
+            for _ in 0..=shared.accounts.len() {
+                assert!(line(&mut read).await.is_some());
+            }
+            write
+                .write_all(
+                    format!("{SET}\n{{\"v\":1,\"type\":\"ping\",\"nonce\":88}}\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            if half_close {
+                write.shutdown().await.unwrap();
+            }
+            let Some(NodeCommand::PrepareSettings {
+                account,
+                candidate,
+                reply,
+            }) = commands.recv().await
+            else {
+                panic!("prepare")
+            };
+            reply.send(Ok(())).unwrap();
+            let Some(NodeCommand::FinishSettings {
+                committed: Some(message),
+                reply,
+            }) = commands.recv().await
+            else {
+                panic!("commit")
+            };
+            let (output, mut reports) = mpsc::unbounded_channel();
+            let mut pending = Some((account, candidate));
+            node::finish_settings(
+                &mut pending,
+                Some(message.clone()),
+                reply,
+                &node::Output::Node(output),
+                |_, _| {},
+            );
+            // Hold the real output queue: a direct pong or EOF must not overtake the queued report.
+            tokio::task::yield_now().await;
+            let mut premature = String::new();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), read.read_line(&mut premature))
+                    .await
+                    .is_err(),
+                "overtook settings: {premature:?}"
+            );
+            if disconnect {
+                drop(read);
+                drop(write);
+                shared.forward_report(reports.recv().await.unwrap());
+            } else {
+                shared.forward_report(reports.recv().await.unwrap());
+                assert_eq!(line(&mut read).await, Some(message));
+                assert_eq!(
+                    line(&mut read).await,
+                    Some(EngineMessage::Pong { nonce: 88 })
+                );
+                write.shutdown().await.unwrap();
+                assert_eq!(line(&mut read).await, None);
+            }
+            tokio::time::timeout(Duration::from_secs(3), connection)
+                .await
+                .unwrap()
+                .unwrap();
+            let owner = shared.clone();
+            let (peer, socket) = UnixStream::pair().unwrap();
+            let connection = tokio::spawn(async move { handle_connection(socket, &owner).await });
+            let (read, mut write) = peer.into_split();
+            let mut read = BufReader::new(read);
+            assert!(matches!(
+                line(&mut read).await,
+                Some(EngineMessage::Hello { .. })
+            ));
+            for _ in &shared.accounts {
+                let m = line(&mut read).await.unwrap();
+                assert!(matches!(
+                    m,
+                    EngineMessage::AccountSettings {
+                        command_id: None,
+                        ..
+                    }
+                ));
+                if let EngineMessage::AccountSettings {
+                    account, settings, ..
+                } = m
+                    && account == "SIM-001"
+                {
+                    assert_eq!(settings, candidate);
+                }
+            }
+            write.shutdown().await.unwrap();
+            assert_eq!(line(&mut read).await, None);
+            connection.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_burst_waits_for_commit_and_node_output_precedes_reply() {
+        let (node, mut commands) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let owner = shared.clone();
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move {
+            handle_connection(socket, &owner).await;
+        });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(matches!(
+            line(&mut read).await,
+            Some(EngineMessage::Hello { .. })
+        ));
+        for _ in &shared.accounts {
+            assert!(matches!(
+                line(&mut read).await,
+                Some(EngineMessage::AccountSettings {
+                    command_id: None,
+                    ..
+                })
+            ));
+        }
+        let after = SUBMIT.replace("5b01", "5b03");
+        write
+            .write_all(format!("{SUBMIT}\n{SET}\n{after}\n").as_bytes())
+            .await
+            .unwrap();
+        // A test node handles exactly the same FIFO that the driver drains.
+        assert!(matches!(
+            commands.recv().await,
+            Some(NodeCommand::Submit(_))
+        ));
+        let Some(NodeCommand::PrepareSettings {
+            candidate, reply, ..
+        }) = commands.recv().await
+        else {
+            panic!("candidate after submit")
+        };
+        assert_eq!(
+            candidate.warnings_confirm,
+            tickbrew_proto::settings::Warnings::Off
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "next submit cannot overtake prepare"
+        );
+        let (output, mut reports) = mpsc::unbounded_channel();
+        let forward = shared.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(message) = reports.recv().await {
+                forward.forward_report(message);
+            }
+        });
+        output
+            .send(node::NodeReport {
+                message: EngineMessage::Pong { nonce: 441 },
+                snapshot: None,
+                acknowledgement: None,
+            })
+            .unwrap();
+        reply.send(Ok(())).unwrap();
+        let Some(NodeCommand::FinishSettings {
+            committed: Some(message),
+            reply,
+        }) = commands.recv().await
+        else {
+            panic!("commit")
+        };
+        assert!(
+            commands.try_recv().is_err(),
+            "next submit waits for application acknowledgement"
+        );
+        let EngineMessage::AccountSettings {
+            settings: applied,
+            command_id: Some(_),
+            ..
+        } = &message
+        else {
+            panic!("{message:?}")
+        };
+        assert_eq!(*applied, candidate);
+        node::finish_settings(
+            &mut Some(("SIM-001".into(), candidate)),
+            Some(message.clone()),
+            reply,
+            &node::Output::Node(output.clone()),
+            |_, _| {},
+        );
+        assert!(matches!(
+            commands.recv().await,
+            Some(NodeCommand::Submit(_))
+        ));
+        assert_eq!(
+            line(&mut read).await,
+            Some(EngineMessage::Pong { nonce: 441 })
+        );
+        assert_eq!(line(&mut read).await, Some(message));
+        assert!(shared.retained.lock().unwrap().settings.iter().any(|(_,m)| matches!(m, EngineMessage::AccountSettings {command_id:None,settings,..} if *settings == candidate)));
+        drop(write);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(output);
+        forwarder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_closed_node_ends_connection_without_an_answer() {
+        let (node, commands) = mpsc::unbounded_channel();
+        drop(commands);
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let count = shared.accounts.len();
+        let task = tokio::spawn(async move {
+            handle_connection(socket, &shared).await;
+        });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(matches!(
+            line(&mut read).await,
+            Some(EngineMessage::Hello { .. })
+        ));
+        for _ in 0..count {
+            assert!(matches!(
+                line(&mut read).await,
+                Some(EngineMessage::AccountSettings {
+                    command_id: None,
+                    ..
+                })
+            ));
+        }
+        write
+            .write_all(format!("{SET}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(line(&mut read).await, None);
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

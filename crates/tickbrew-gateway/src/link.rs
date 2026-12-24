@@ -292,6 +292,7 @@ impl Handshake {
                         ts_event,
                     }) => directory.set_balance(&account, &currency, &balance, ts_event),
                     Ok(EngineMessage::PositionEvent {
+                        virtual_id,
                         account: wire_id,
                         event,
                         symbol,
@@ -310,6 +311,7 @@ impl Handshake {
                         // The book files positions by the account's canonical name.
                         if let Some(account) = directory.by_wire(&wire_id) {
                             positions.apply_engine(&EngineMessage::PositionEvent {
+                                virtual_id,
                                 account: account.key,
                                 event,
                                 symbol,

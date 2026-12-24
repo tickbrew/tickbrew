@@ -76,6 +76,8 @@ use crate::synth::QuoteSource;
 /// NautilusTrader version this engine is pinned to.
 pub const NAUTILUS_VERSION: &str = "0.69.0";
 
+pub const NETTING_ALGORITHM_ID: &str = "TICKBREW-NETTING";
+
 const STRATEGY_ID: &str = "TICKBREW-001";
 
 /// A TickBrew account: its own sandbox venue and NautilusTrader account. NautilusTrader 0.69 allows one
@@ -86,7 +88,7 @@ pub struct AccountDef {
     pub name: String,
     pub venue: String,
     /// The account's position handling. A cTrader account's is the venue's, known only after connecting: this
-    /// holds a placeholder there, and nothing reads it for an account that cannot trade.
+    /// holds a placeholder until connecting replaces it with the resolved OMS in the node account table.
     pub oms: Oms,
     /// Served by the cTrader clients instead of a simulated execution client.
     pub ctrader: bool,
@@ -349,9 +351,125 @@ pub struct ModifySpec {
     pub commands: Commands,
 }
 
+/// Validates the account's configured or resolved OMS, never a cTrader placeholder.
+pub fn check_settings_oms(
+    oms: Oms,
+    settings: tickbrew_proto::AccountSettings,
+) -> Result<(), (ErrorCode, String)> {
+    if oms == Oms::Netting
+        && settings.position_mode == tickbrew_proto::settings::PositionMode::Netting
+    {
+        return Err((
+            ErrorCode::UnsupportedSetting,
+            "position_mode: the account is netting natively".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// All nonterminal algorithm orders, including locally emulated orders without an account id.
+/// `orders_open` excludes emulated orders; the complete cache query includes them.
+pub fn netting_open_orders(cache: &nautilus_common::cache::Cache, account: &AccountDef) -> usize {
+    cache
+        .orders(None, None, None, None, None)
+        .iter()
+        .filter(|order| {
+            !order.is_closed()
+                && order
+                    .exec_algorithm_id()
+                    .is_some_and(|id| id.as_str() == NETTING_ALGORITHM_ID)
+                && order.instrument_id().venue == Venue::new(&account.venue)
+        })
+        .count()
+}
+
+fn check_raw_settings(
+    cache: &nautilus_common::cache::Cache,
+    account: &AccountDef,
+    settings: tickbrew_proto::AccountSettings,
+) -> Result<(), (ErrorCode, String)> {
+    if settings.position_mode == tickbrew_proto::settings::PositionMode::Raw {
+        let count = netting_open_orders(cache, account);
+        if count != 0 {
+            return Err((
+                ErrorCode::InvalidState,
+                format!("position_mode: {count} open TICKBREW-NETTING orders"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+type PendingSettings = Option<(String, tickbrew_proto::AccountSettings)>;
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_settings(
+    pending: &mut PendingSettings,
+    stopping: bool,
+    accounts: &[AccountDef],
+    current: &std::collections::BTreeMap<String, tickbrew_proto::AccountSettings>,
+    cache: &nautilus_common::cache::Cache,
+    virtuals: &crate::virtual_position::Tracker,
+    account: String,
+    candidate: tickbrew_proto::AccountSettings,
+    reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
+) {
+    *pending = None;
+    if stopping {
+        return;
+    }
+    let def = accounts
+        .iter()
+        .find(|a| a.name == account)
+        .expect("validated account");
+    let result = check_settings_oms(def.oms, candidate)
+        .and_then(|()| virtuals.check_switch(&account, candidate, &virtual_members(cache, def)))
+        .and_then(|()| {
+            if current[&account].position_mode == tickbrew_proto::settings::PositionMode::Netting {
+                check_raw_settings(cache, def, candidate)
+            } else {
+                Ok(())
+            }
+        });
+    if result.is_ok() {
+        *pending = Some((account, candidate));
+    }
+    let _ = reply.send(result);
+}
+
+pub(crate) fn finish_settings(
+    pending: &mut PendingSettings,
+    committed: Option<EngineMessage>,
+    reply: oneshot::Sender<()>,
+    out: &Output,
+    apply: impl FnOnce(String, tickbrew_proto::AccountSettings),
+) {
+    let candidate = pending.take();
+    match committed {
+        None => {
+            let _ = reply.send(());
+        }
+        Some(message) => {
+            if let Some((account, candidate)) = candidate {
+                apply(account, candidate);
+                let _ = out.deliver_acknowledged(message, reply);
+            }
+        }
+    }
+}
+
 /// Commands accepted by the node thread.
 #[derive(Debug)]
 pub enum NodeCommand {
+    PrepareSettings {
+        account: String,
+        candidate: tickbrew_proto::AccountSettings,
+        reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
+    },
+    FinishSettings {
+        committed: Option<EngineMessage>,
+        reply: oneshot::Sender<()>,
+    },
     Submit(SubmitSpec),
     Cancel(CancelSpec),
     Modify(ModifySpec),
@@ -382,7 +500,6 @@ struct CtraderRuntime {
     account: AccountDef,
     session: Session,
     instruments: Arc<SharedInstruments>,
-    oms: &'static str,
     currency: String,
     trader_login: Option<i64>,
 }
@@ -429,14 +546,15 @@ async fn connect_ctrader(
         session.clone(),
         data.instruments.clone(),
     );
+    let mut account = account;
+    account.oms = match resolved.oms {
+        OmsType::Netting => Oms::Netting,
+        _ => Oms::Hedging,
+    };
     let runtime = CtraderRuntime {
         account,
         session,
         instruments: data.instruments.clone(),
-        oms: match resolved.oms {
-            OmsType::Netting => "netting",
-            _ => "hedging",
-        },
         currency: resolved.currency.code.to_string(),
         trader_login: resolved.trader_login,
     };
@@ -491,7 +609,11 @@ impl CtraderRuntime {
                 broker,
                 environment: environment.into(),
                 number: number.to_string(),
-                oms: self.oms.into(),
+                oms: match self.account.oms {
+                    Oms::Netting => "netting",
+                    Oms::Hedging => "hedging",
+                }
+                .into(),
                 currency: self.currency.clone(),
             },
             instruments,
@@ -530,6 +652,7 @@ impl CtraderRuntime {
 
 /// Configuration of the node thread.
 pub struct NodeConfig {
+    pub settings: std::collections::BTreeMap<String, tickbrew_proto::AccountSettings>,
     pub config: EngineConfig,
     /// The cTrader accounts of `config.ctrader` with their loaded credentials, in the same order.
     pub ctrader: Vec<CtraderStart>,
@@ -1294,6 +1417,7 @@ fn position_message(
         None => (fixed(Decimal::ZERO, currency.precision), currency),
     };
     Ok(Some(EngineMessage::PositionEvent {
+        virtual_id: None,
         event: kind,
         account: account.name.clone(),
         symbol: instrument.symbol.to_string(),
@@ -1309,6 +1433,97 @@ fn position_message(
         ts_event: ts_event.as_u64(),
         ts_init: ts_init.as_u64(),
     }))
+}
+
+type VirtualTracker = Rc<RefCell<crate::virtual_position::Tracker>>;
+type StartupPositions = Rc<RefCell<Option<Vec<EngineMessage>>>>;
+
+fn virtual_pnl(
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    id: &str,
+    price: Decimal,
+) -> Option<Decimal> {
+    let result = (|| {
+        let cache = cache.try_borrow().map_err(|e| e.to_string())?;
+        let position = cache
+            .position(&PositionId::from(id))
+            .ok_or_else(|| format!("missing position {id}"))?;
+        let price = Price::from_str(&price.to_string()).map_err(|e| e.to_string())?;
+        position
+            .try_unrealized_pnl(price)
+            .map(|m| m.as_decimal())
+            .map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(pnl) => Some(pnl),
+        Err(e) => {
+            eprintln!("tickbrew-engine: unrealized PnL for {id}: {e}");
+            None
+        }
+    }
+}
+
+/// Open cache positions used only as tracker inputs, never emitted as synthetic position events.
+fn virtual_members(
+    cache: &nautilus_common::cache::Cache,
+    account: &AccountDef,
+) -> Vec<(EngineMessage, bool)> {
+    let id = AccountId::from(account.nautilus_account().as_str());
+    cache
+        .positions_open(None, None, None, Some(&id), None)
+        .into_iter()
+        .map(|p| {
+            let currency = p.realized_pnl.map_or(p.settlement_currency, |m| m.currency);
+            (
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Opened,
+                    account: account.name.clone(),
+                    symbol: p.instrument_id.symbol.to_string(),
+                    position_id: p.id.to_string(),
+                    virtual_id: None,
+                    side: match p.side {
+                        PositionSide::Long => WireSide::Long,
+                        PositionSide::Short => WireSide::Short,
+                        PositionSide::Flat => WireSide::Flat,
+                    },
+                    quantity: p.quantity.to_string(),
+                    avg_px_open: p.avg_px_open.normalize().to_string(),
+                    avg_px_close: p.avg_px_close.map(|d| d.normalize().to_string()),
+                    realized_pnl: fixed(
+                        p.realized_pnl.map_or(Decimal::ZERO, |m| m.as_decimal()),
+                        currency.precision,
+                    ),
+                    currency: currency.code.to_string(),
+                    ts_opened: p.ts_opened.as_u64(),
+                    ts_closed: None,
+                    ts_event: p.ts_last.as_u64(),
+                    ts_init: p.ts_init.as_u64(),
+                },
+                p.strategy_id == StrategyId::from(STRATEGY_ID),
+            )
+        })
+        .collect()
+}
+
+fn virtual_quote(
+    tracker: &VirtualTracker,
+    cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
+    account: &str,
+    quote: &QuoteTick,
+    out: &Output,
+) {
+    let lines = tracker.borrow_mut().quote(
+        account,
+        quote.instrument_id.symbol.as_str(),
+        quote.bid_price.as_decimal(),
+        quote.ask_price.as_decimal(),
+        quote.ts_event.as_u64(),
+        now_ns(),
+        &mut |id, px| virtual_pnl(cache, id, px),
+    );
+    for line in lines {
+        let _ = out.send(line);
+    }
 }
 
 /// The wire message of a NautilusTrader account state: the account's total in its base currency (the first
@@ -1338,6 +1553,7 @@ fn balance_message(
 pub struct NodeReport {
     pub message: EngineMessage,
     pub snapshot: Option<EngineMessage>,
+    pub acknowledgement: Option<oneshot::Sender<()>>,
 }
 
 pub trait ReportView {
@@ -1366,9 +1582,32 @@ impl Output {
     }
     fn deliver(&self, message: EngineMessage, snapshot: Option<EngineMessage>) -> Result<(), ()> {
         match self {
-            Self::Node(tx) => tx.send(NodeReport { message, snapshot }).map_err(|_| ()),
+            Self::Node(tx) => tx
+                .send(NodeReport {
+                    message,
+                    snapshot,
+                    acknowledgement: None,
+                })
+                .map_err(|_| ()),
             #[cfg(test)]
             Self::Test(tx) => tx.send(message).map_err(|_| ()),
+        }
+    }
+    fn deliver_acknowledged(
+        &self,
+        message: EngineMessage,
+        reply: oneshot::Sender<()>,
+    ) -> Result<(), ()> {
+        match self {
+            Self::Node(tx) => tx
+                .send(NodeReport {
+                    message,
+                    snapshot: None,
+                    acknowledgement: Some(reply),
+                })
+                .map_err(|_| ()),
+            #[cfg(test)]
+            Self::Test(_) => panic!("settings acknowledgements require the node report queue"),
         }
     }
     fn report(
@@ -1389,7 +1628,7 @@ pub struct NodeThread {
     /// Quotes and translated order events, in emission order.
     pub output: mpsc::UnboundedReceiver<NodeReport>,
     /// Resolves when the node is running and the first quote is out, or with the startup error.
-    pub ready: oneshot::Receiver<Result<(), String>>,
+    pub ready: oneshot::Receiver<Result<(), ReadyError>>,
     /// Resolves if the node run loop ends (normally or with an error).
     pub finished: oneshot::Receiver<Result<(), String>>,
 }
@@ -1409,7 +1648,7 @@ pub fn spawn(config: NodeConfig, commands: Commands) -> NodeThread {
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e.to_string()));
+                    let _ = ready_tx.send(Err(ReadyError::Startup(e.to_string())));
                     return;
                 }
             };
@@ -1488,11 +1727,23 @@ fn injected_fault() -> Injected {
 
 type Meta = Rc<RefCell<HashMap<ClientOrderId, OrderMeta>>>;
 /// Answers the engine's wait for the node: once, by whoever knows first (the driver or the run loop).
-type Ready = Rc<RefCell<Option<oneshot::Sender<Result<(), String>>>>>;
+#[derive(Debug)]
+pub enum ReadyError {
+    Configuration(String),
+    Startup(String),
+}
+
+type Ready = Rc<RefCell<Option<oneshot::Sender<Result<(), ReadyError>>>>>;
 
 fn answer(ready: &Ready, result: Result<(), String>) {
     if let Some(tx) = ready.borrow_mut().take() {
-        let _ = tx.send(result);
+        let _ = tx.send(result.map_err(ReadyError::Startup));
+    }
+}
+
+fn configuration_error(ready: &Ready, message: String) {
+    if let Some(tx) = ready.borrow_mut().take() {
+        let _ = tx.send(Err(ReadyError::Configuration(message)));
     }
 }
 /// The `stop_limit` orders whose `triggered` may still have to be reported (see [`flush_triggered`]).
@@ -1648,18 +1899,18 @@ async fn run_node(
     mut config: NodeConfig,
     cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     out: Output,
-    ready: oneshot::Sender<Result<(), String>>,
+    ready: oneshot::Sender<Result<(), ReadyError>>,
     commands: Commands,
 ) -> anyhow::Result<()> {
     let ready: Ready = Rc::new(RefCell::new(Some(ready)));
     let trader_id = TraderId::from("TICKBREW-001");
-    let accounts = account_defs(&config.config);
+    let mut accounts = account_defs(&config.config);
     // The cTrader accounts connect first: the node needs each account's OMS before it is built, and a refusal
     // (live account, bad credentials, unknown symbol) must stop the engine before anything else starts.
     let mut ctrader = Vec::new();
     let mut clients = Vec::new();
     let mut ctrader_instruments = Vec::new();
-    let defs = accounts.iter().filter(|a| a.ctrader).cloned();
+    let defs: Vec<_> = accounts.iter().filter(|a| a.ctrader).cloned().collect();
     for (start, account) in std::mem::take(&mut config.ctrader).into_iter().zip(defs) {
         let connected = connect_ctrader(start, account).await;
         let (runtime, data, exec) = match connected {
@@ -1669,6 +1920,16 @@ async fn run_node(
                 return Err(e);
             }
         };
+        let oms = runtime.account.oms;
+        *accounts
+            .iter_mut()
+            .find(|a| a.name == runtime.account.name)
+            .expect("configured cTrader account") = runtime.account.clone();
+        if let Err((_, reason)) = check_settings_oms(oms, config.settings[&runtime.account.name]) {
+            let message = format!("account {}: {reason}", runtime.account.name);
+            configuration_error(&ready, message.clone());
+            return Err(anyhow::anyhow!(message));
+        }
         match runtime.instruments.get().await {
             Ok(loaded) => {
                 ctrader_instruments.extend(loaded.iter().map(|l| l.instrument.id().to_string()));
@@ -1763,6 +2024,9 @@ async fn run_node(
         handle: handle.clone(),
     };
     let injected = injected_fault();
+    let virtuals: VirtualTracker = Rc::default();
+    let startup_positions: StartupPositions = Rc::new(RefCell::new(Some(Vec::new())));
+    let virtual_changed = Rc::new(tokio::sync::Notify::new());
     let meta: Meta = Rc::default();
     let watch: Watch = Rc::default();
     // Conversion steps queued by the order-event callback, run by the driver.
@@ -1780,6 +2044,10 @@ async fn run_node(
         let out = out.clone();
         let fatal = fatal.clone();
         let accounts = accounts.clone();
+        let virtuals = Rc::clone(&virtuals);
+        let startup_positions = Rc::clone(&startup_positions);
+        let virtual_changed = Rc::clone(&virtual_changed);
+        let cache = node.kernel().cache();
         msgbus::subscribe_position_events(
             "events.position.*".into(),
             TypedHandler::from_with_id("tickbrew-position-events", move |event: &PositionEvent| {
@@ -1788,7 +2056,26 @@ async fn run_node(
                 }
                 match position_message(event, &accounts) {
                     Ok(Some(msg)) => {
-                        let _ = out.send(msg);
+                        let owned = match event {
+                            PositionEvent::PositionOpened(e) => e.strategy_id,
+                            PositionEvent::PositionChanged(e) => e.strategy_id,
+                            PositionEvent::PositionClosed(e) => e.strategy_id,
+                            PositionEvent::PositionAdjusted(_) => unreachable!(),
+                        } == StrategyId::from(STRATEGY_ID);
+                        if let Some(events) = startup_positions.borrow_mut().as_mut() {
+                            events.push(msg);
+                            return;
+                        }
+                        let lines =
+                            virtuals
+                                .borrow_mut()
+                                .position(msg, owned, now_ns(), &mut |id, px| {
+                                    virtual_pnl(&cache, id, px)
+                                });
+                        for line in lines {
+                            let _ = out.send(line);
+                        }
+                        virtual_changed.notify_one();
                     }
                     Ok(None) => {}
                     Err(e) => fatal.raise(e),
@@ -1823,6 +2110,9 @@ async fn run_node(
     for runtime in &ctrader {
         let out = out.clone();
         let name = runtime.account.name.clone();
+        let virtuals = Rc::clone(&virtuals);
+        let virtual_changed = Rc::clone(&virtual_changed);
+        let cache = node.kernel().cache();
         msgbus::subscribe_quotes(
             format!("data.quotes.{}.*", runtime.account.venue)
                 .as_str()
@@ -1832,6 +2122,8 @@ async fn run_node(
                 move |quote: &QuoteTick| {
                     // Every tick the venue sent, in order, scoped to the account that received it.
                     let _ = out.send(quote_message(Some(name.clone()), quote));
+                    virtual_quote(&virtuals, &cache, &name, quote, &out);
+                    virtual_changed.notify_one();
                 },
             ),
             None,
@@ -1843,11 +2135,15 @@ async fn run_node(
         config,
         accounts,
         ctrader,
+        virtuals,
+        virtual_changed,
+        startup_positions,
         cmd_rx,
         jobs_rx,
         out,
         Rc::clone(&ready),
         handle.clone(),
+        node.kernel().clock(),
         cache,
         node.kernel().exec_engine().clone(),
         trader_id,
@@ -1881,11 +2177,15 @@ async fn driver(
     mut config: NodeConfig,
     accounts: Vec<AccountDef>,
     ctrader: Vec<CtraderRuntime>,
+    virtuals: VirtualTracker,
+    virtual_changed: Rc<tokio::sync::Notify>,
+    startup_positions: StartupPositions,
     mut cmd_rx: mpsc::UnboundedReceiver<NodeCommand>,
     mut jobs_rx: mpsc::UnboundedReceiver<Job>,
     out: Output,
     ready: Ready,
     handle: nautilus_live::node::LiveNodeHandle,
+    clock: Rc<RefCell<dyn nautilus_common::clock::Clock>>,
     cache: Rc<RefCell<nautilus_common::cache::Cache>>,
     exec: Rc<RefCell<nautilus_execution::engine::ExecutionEngine>>,
     trader_id: TraderId,
@@ -1908,6 +2208,16 @@ async fn driver(
             return;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for account in &accounts {
+        if let Err((_, reason)) =
+            check_raw_settings(&cache.borrow(), account, config.settings[&account.name])
+        {
+            handle.stop();
+            configuration_error(&ready, format!("account {}: {reason}", account.name));
+            return;
+        }
     }
 
     // The cTrader accounts are announced, and their quotes asked for, before the engine reports ready: the
@@ -1960,6 +2270,7 @@ async fn driver(
                     ts,
                     ts,
                 );
+                virtual_quote(&virtuals, &cache, &account.name, &quote, &out);
                 let _ = sender.send(DataEvent::Data(Data::Quote(quote)));
                 sent.push((instrument_id(symbol, &account.venue), last_ts));
             }
@@ -2038,7 +2349,29 @@ async fn driver(
             return;
         }
     }
+    let mut initial_virtuals = Vec::new();
+    for account in &accounts {
+        let members = virtual_members(&cache.borrow(), account);
+        let lines = virtuals.borrow_mut().apply(
+            &account.name,
+            config.settings[&account.name],
+            members,
+            clock.borrow().timestamp_ns().as_u64(),
+            &mut |id, px| virtual_pnl(&cache, id, px),
+        );
+        initial_virtuals.extend(lines);
+    }
+    // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
+    // then annotate those original events without replaying older quantities into the tracker.
+    for mut message in startup_positions.borrow_mut().take().unwrap_or_default() {
+        virtuals.borrow().annotate(&mut message);
+        let _ = out.send(message);
+    }
+    for line in initial_virtuals {
+        let _ = out.send(line);
+    }
     answer(&ready, Ok(()));
+    let mut pending = None;
 
     let stopping = || fatal.raised() || handle.state() == NodeState::Stopped;
     let mut ticker = tokio::time::interval(config.interval);
@@ -2051,7 +2384,20 @@ async fn driver(
     let clx_deadline = config.config.clx_deadline();
     let external_cancels = RefCell::new(HashMap::new());
     loop {
+        let deadline = virtuals.borrow().next_deadline();
+        let virtual_timer = async {
+            match deadline {
+                Some(end) => {
+                    tokio::time::sleep(Duration::from_nanos(end.saturating_sub(now_ns()))).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
+            _ = virtual_changed.notified() => {},
+            _ = virtual_timer => {
+                for line in virtuals.borrow_mut().flush(now_ns()) {let _=out.send(line);}
+            },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
                 let env = ClxEnv {
                     cache: &cache,
@@ -2086,6 +2432,20 @@ async fn driver(
                         panic!("injected fault: driver panic");
                     }
                     match command {
+                        NodeCommand::PrepareSettings { account, candidate, reply } => {
+                            prepare_settings(&mut pending, stopping(), &accounts, &config.settings, &cache.borrow(), &virtuals.borrow(), account, candidate, reply);
+                        }
+                        NodeCommand::FinishSettings { committed, reply } => {
+                            if stopping() { pending = None; }
+                            finish_settings(&mut pending, committed, reply, &out, |account, candidate| {
+                                let def = accounts.iter().find(|a| a.name == account).expect("validated account");
+                                let members = virtual_members(&cache.borrow(), def);
+                                let lines = virtuals.borrow_mut().apply(&account, candidate, members, clock.borrow().timestamp_ns().as_u64(),
+                                    &mut |id, px| virtual_pnl(&cache, id, px));
+                                config.settings.insert(account, candidate);
+                                for line in lines { let _ = out.send(line); }
+                            });
+                        }
                         NodeCommand::Submit(spec) => submit(&spec, &cache, trader_id, &meta, &watch, &out),
                         NodeCommand::Cancel(spec) => cancel(&spec, &cache, trader_id, &out),
                         NodeCommand::Modify(spec) => modify(&spec, &cache, trader_id, &meta, &out),
@@ -2344,7 +2704,7 @@ impl Env<'_> {
     /// the stop's open quantity is at most the position's. The position is read from NautilusTrader's cache as
     /// of now.
     fn is_pure_exit(&self, account: &AccountDef, order: &OrderAny) -> bool {
-        if account.oms != Oms::Netting {
+        if account.ctrader || account.oms != Oms::Netting {
             return false;
         }
         let Ok(cache) = self.cache.try_borrow() else {
@@ -4571,6 +4931,368 @@ mod tests {
             init_id: UUID4::new(),
             ts_init: UnixNanos::from(1u64),
         }
+    }
+
+    #[test]
+    fn settings_prepare_stopping_drops_reply_and_stale_candidate() {
+        let mut accounts = account_defs(&EngineConfig::dev());
+        accounts[0].oms = Oms::Hedging;
+        let raw = tickbrew_proto::AccountSettings::default();
+        let mut pending = Some((accounts[0].name.clone(), raw));
+        let (tx, mut rx) = oneshot::channel();
+        prepare_settings(
+            &mut pending,
+            true,
+            &accounts,
+            &[(accounts[0].name.clone(), raw)].into(),
+            &Default::default(),
+            &Default::default(),
+            accounts[0].name.clone(),
+            raw,
+            tx,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn settings_refusal_clears_candidate_and_never_acknowledges_unapplied_commit() {
+        let accounts = account_defs(&EngineConfig::dev());
+        let raw = tickbrew_proto::AccountSettings::default();
+        let netting = tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            ..raw
+        };
+        let mut pending = Some((accounts[0].name.clone(), raw));
+        let (tx, mut rx) = oneshot::channel();
+        prepare_settings(
+            &mut pending,
+            false,
+            &accounts,
+            &[(accounts[0].name.clone(), raw)].into(),
+            &Default::default(),
+            &Default::default(),
+            accounts[0].name.clone(),
+            netting,
+            tx,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err((ErrorCode::UnsupportedSetting, _)))
+        ));
+        assert!(pending.is_none());
+        let (tx, mut rx) = oneshot::channel();
+        let (out, mut reports) = mpsc::unbounded_channel();
+        finish_settings(
+            &mut pending,
+            Some(EngineMessage::Pong { nonce: 1 }),
+            tx,
+            &Output::Node(out),
+            |_, _| panic!("stale candidate applied"),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(reports.try_recv().is_err());
+    }
+
+    #[test]
+    fn settings_commit_waits_for_report_forwarding() {
+        let mut pending = Some(("SIM-001".into(), tickbrew_proto::AccountSettings::default()));
+        let (tx, mut rx) = oneshot::channel();
+        let (out, mut reports) = mpsc::unbounded_channel();
+        let applied = std::cell::Cell::new(false);
+        finish_settings(
+            &mut pending,
+            Some(EngineMessage::Pong { nonce: 1 }),
+            tx,
+            &Output::Node(out),
+            |_, _| applied.set(true),
+        );
+        assert!(applied.get());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(reports.try_recv().unwrap());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn ctrader_conversion_never_uses_together_even_with_netting_placeholder() {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let meta = Meta::default();
+        let (out, _) = mpsc::unbounded_channel();
+        let out = Output::Test(out);
+        let env = Env {
+            cache: &cache,
+            trader_id: TraderId::from("TICKBREW-001"),
+            meta: &meta,
+            accounts: &[],
+            out: &out,
+            panic_accounts: &[],
+        };
+        let mut params = test_order_params("stop");
+        params.side = OrderSide::Sell;
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build"));
+        let mut account = account_defs(&EngineConfig::dev()).remove(0);
+        assert!(env.is_pure_exit(&account, &order));
+        account.ctrader = true;
+        assert!(!env.is_pure_exit(&account, &order));
+    }
+
+    #[test]
+    fn resolved_oms_checks_settings_without_a_broker_connection() {
+        let raw = tickbrew_proto::AccountSettings::default();
+        let netting = tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            ..raw
+        };
+        assert_eq!(check_settings_oms(Oms::Hedging, netting), Ok(()));
+        assert_eq!(check_settings_oms(Oms::Netting, raw), Ok(()));
+        assert_eq!(
+            check_settings_oms(Oms::Netting, netting),
+            Err((
+                ErrorCode::UnsupportedSetting,
+                "position_mode: the account is netting natively".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn settings_driver_refuses_raw_for_initialized_released_and_partially_filled_orders() {
+        for status in [
+            OrderStatus::Initialized,
+            OrderStatus::Released,
+            OrderStatus::PartiallyFilled,
+        ] {
+            let mut p = test_order_params("algorithm");
+            p.quantity = Quantity::from("3");
+            let mut order = new_order(&p).unwrap_or_else(|_| panic!("build"));
+            if let OrderAny::Limit(ref mut o) = order {
+                o.exec_algorithm_id = Some(nautilus_model::identifiers::ExecAlgorithmId::from(
+                    NETTING_ALGORITHM_ID,
+                ));
+            }
+            if status == OrderStatus::Released {
+                order
+                    .apply(OrderEventAny::Emulated(
+                        nautilus_model::events::OrderEmulated::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            UUID4::new(),
+                            2u64.into(),
+                            2u64.into(),
+                        ),
+                    ))
+                    .unwrap();
+                order
+                    .apply(OrderEventAny::Released(
+                        nautilus_model::events::OrderReleased::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            Price::from("50.00"),
+                            UUID4::new(),
+                            3u64.into(),
+                            3u64.into(),
+                        ),
+                    ))
+                    .unwrap();
+            }
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            if status == OrderStatus::PartiallyFilled {
+                accepted(&cache, "algorithm");
+                cache
+                    .borrow_mut()
+                    .update_order(&OrderEventAny::Filled(
+                        nautilus_model::events::OrderFilled::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            nautilus_model::identifiers::VenueOrderId::from("V-algorithm"),
+                            AccountId::from("SIM1-001"),
+                            nautilus_model::identifiers::TradeId::from("fill"),
+                            p.side,
+                            nautilus_model::enums::OrderType::Limit,
+                            Quantity::from("1"),
+                            Price::from("50.00"),
+                            currency("USD").unwrap(),
+                            nautilus_model::enums::LiquiditySide::Taker,
+                            UUID4::new(),
+                            4u64.into(),
+                            4u64.into(),
+                            false,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ))
+                    .unwrap();
+            }
+            assert_eq!(
+                cache.borrow().order(&p.client_order_id).unwrap().status(),
+                status
+            );
+            let mut accounts = account_defs(&EngineConfig::dev());
+            accounts[0].oms = Oms::Hedging;
+            let raw = tickbrew_proto::AccountSettings::default();
+            let netting = tickbrew_proto::AccountSettings {
+                position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                ..raw
+            };
+            let mut pending = Some((accounts[0].name.clone(), netting));
+            let (tx, mut rx) = oneshot::channel();
+            prepare_settings(
+                &mut pending,
+                false,
+                &accounts,
+                &[(accounts[0].name.clone(), netting)].into(),
+                &cache.borrow(),
+                &Default::default(),
+                accounts[0].name.clone(),
+                raw,
+                tx,
+            );
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Err((
+                    ErrorCode::InvalidState,
+                    "position_mode: 1 open TICKBREW-NETTING orders".into()
+                ))
+            );
+            assert!(pending.is_none());
+        }
+    }
+
+    #[test]
+    fn raw_guard_counts_open_and_emulated_algorithm_orders_only_on_its_account() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        for id in ["open", "closed", "other", "emulated", "ordinary"] {
+            let mut p = test_order_params(id);
+            if id == "other" {
+                p.instrument_id = instrument_id("SYN", "SIM2");
+                p.account = "SIM-002";
+            }
+            if id == "emulated" {
+                p.emulation_trigger = Some(TriggerType::BidAsk);
+            }
+            let mut order = new_order(&p).unwrap_or_else(|_| panic!("build"));
+            if id != "ordinary"
+                && let OrderAny::Limit(ref mut order) = order
+            {
+                order.exec_algorithm_id = Some(nautilus_model::identifiers::ExecAlgorithmId::from(
+                    NETTING_ALGORITHM_ID,
+                ));
+            }
+            cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            if id == "emulated" {
+                cache
+                    .borrow_mut()
+                    .update_order(&OrderEventAny::Emulated(
+                        nautilus_model::events::OrderEmulated::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            UUID4::new(),
+                            2u64.into(),
+                            2u64.into(),
+                        ),
+                    ))
+                    .unwrap();
+            } else if id == "other" {
+                let account = AccountId::from("SIM2-001");
+                for event in [
+                    OrderEventAny::Submitted(nautilus_model::events::OrderSubmitted::new(
+                        p.trader_id,
+                        p.strategy_id,
+                        p.instrument_id,
+                        p.client_order_id,
+                        account,
+                        UUID4::new(),
+                        2u64.into(),
+                        2u64.into(),
+                    )),
+                    OrderEventAny::Accepted(nautilus_model::events::OrderAccepted::new(
+                        p.trader_id,
+                        p.strategy_id,
+                        p.instrument_id,
+                        p.client_order_id,
+                        nautilus_model::identifiers::VenueOrderId::from("V-other"),
+                        account,
+                        UUID4::new(),
+                        3u64.into(),
+                        3u64.into(),
+                        false,
+                    )),
+                ] {
+                    cache.borrow_mut().update_order(&event).unwrap();
+                }
+            } else {
+                accepted(&cache, id);
+            }
+            if id == "closed" {
+                cache
+                    .borrow_mut()
+                    .update_order(&OrderEventAny::Canceled(
+                        nautilus_model::events::OrderCanceled::new(
+                            p.trader_id,
+                            p.strategy_id,
+                            p.instrument_id,
+                            p.client_order_id,
+                            UUID4::new(),
+                            4u64.into(),
+                            4u64.into(),
+                            false,
+                            None,
+                            None,
+                            None,
+                        ),
+                    ))
+                    .unwrap();
+            }
+        }
+        let account = account_defs(&EngineConfig::dev()).remove(0);
+        let cache = cache.borrow();
+        assert_eq!(netting_open_orders(&cache, &account), 2);
+        assert_eq!(cache.orders_emulated(None, None, None, None, None).len(), 1);
+        assert_eq!(
+            check_raw_settings(&cache, &account, tickbrew_proto::AccountSettings::default()),
+            Err((
+                ErrorCode::InvalidState,
+                "position_mode: 2 open TICKBREW-NETTING orders".into()
+            ))
+        );
+        assert_eq!(
+            check_raw_settings(
+                &cache,
+                &account,
+                tickbrew_proto::AccountSettings {
+                    position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                    ..Default::default()
+                }
+            ),
+            Ok(())
+        );
     }
 
     #[test]

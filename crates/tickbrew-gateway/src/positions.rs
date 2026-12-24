@@ -198,6 +198,7 @@ mod tests {
     ) -> EngineMessage {
         let closed = kind == PositionEventKind::Closed;
         EngineMessage::PositionEvent {
+            virtual_id: None,
             event: kind,
             account: "SIM-001".into(),
             symbol: "SYN".into(),

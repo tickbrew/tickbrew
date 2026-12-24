@@ -66,12 +66,16 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
 
 ## Values accepted in this version
 
-`set` refuses with `unsupported_setting` and a reason, never ignores: `position_mode = netting` on an account that
-cannot honor it (`docs/netting-execution.md` § Settings changes: accepted for a simulated `oms = hedging` account and
-a cTrader account), and `virtual_stops = venue` (S7). Switching `position_mode` back to `raw` is refused with
-`invalid_state` while orders held for netting or intents in progress exist (same section). Every other value of the
-table below is accepted and stored; the netting keys take effect only with `position_mode = netting`. The same
-checks apply to a configured account's values read from the file at startup.
+`position_mode = netting` is accepted for simulated accounts configured with `oms = hedging` and cTrader accounts
+whose OMS resolves to hedging at connect. Native netting accounts refuse it with `unsupported_setting` and
+`position_mode: the account is netting natively`. `virtual_stops = venue` remains `unsupported_setting` (S7).
+Switching from `netting` to `raw` is refused with `invalid_state` while the account has open
+`TICKBREW-NETTING` algorithm orders, including emulated orders; the reason names their count. The node checks these
+conditions in command order before saving, then applies saved settings and sends the reply through its ordered
+output (`docs/netting-execution.md` § Settings). Other table values are accepted and stored.
+
+Persisted `netting` on native netting or persisted `raw` with restored open algorithm orders stops startup with
+exit status `2`, naming the account, before the socket is bound. cTrader checks use its resolved OMS.
 
 ## TickBrew settings (every connector)
 

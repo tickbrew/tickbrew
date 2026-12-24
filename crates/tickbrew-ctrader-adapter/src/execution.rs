@@ -3,7 +3,8 @@
 //! Account state, orders, positions and fills come from the shared session's read-only requests.
 //! The only trading requests this client writes are `ProtoOANewOrderReq` (market, limit, stop and
 //! stop-limit when cTrader can represent it), `ProtoOAAmendOrderReq` and `ProtoOACancelOrderReq`, and
-//! `ProtoOAClosePositionReq` for a reduce-only market order tied to a position; the session's allow-list
+//! `ProtoOAClosePositionReq` for an opposite-side market order tied to an open hedged position. A same-side
+//! market order adds to that position through `ProtoOANewOrderReq.positionId` unless reduce-only; the session's allow-list
 //! refuses every other trading payload type. The close request takes no client order id, so it is sent with the close
 //! order's client order id as its `clientMsgId`, and cTrader copies that into `order.clientOrderId` of the closing
 //! order's events (measured on the demo): they match the close by client order id like any other order. A closing
@@ -1129,7 +1130,7 @@ impl Mapper {
             .ok_or_else(|| format!("position id {raw} is not a cTrader position id"))
     }
 
-    /// The `ProtoOAClosePositionReq` for a reduce-only market order tied to a position, or why cTrader cannot take
+    /// The `ProtoOAClosePositionReq` for an opposite-side market order tied to a position, or why cTrader cannot take
     /// it as given. The request carries the position and the volume only: cTrader closes against the position's
     /// side, and takes no client order id, order side or time in force. The order's client order id travels as the
     /// message's `clientMsgId` (see `close_one`), so it must fit the 50 characters cTrader keeps for a client order id.
@@ -1503,13 +1504,70 @@ impl CtraderExecutionClient {
         if tokio::runtime::Handle::try_current().is_err() {
             return events.denied(&id, "no async runtime to send the request on");
         }
-        if let Some(position_id) = position_id {
-            return self.close_one(events, mapper, strategy_id, init, id, position_id);
+        let mut init = init.clone();
+        let tied_position = (|| -> Result<Option<(i64, bool)>, String> {
+            let cache = self
+                .cache
+                .try_borrow()
+                .map_err(|e| format!("the cache is busy: {e}"))?;
+            let Some(order) = cache.order(&init.client_order_id) else {
+                return Err("the order is not in the cache".into());
+            };
+            // Splitting a primary can reduce its quantity, and emulator release can change its type,
+            // while OrderInitialized still carries the original values.
+            init.quantity = order.quantity();
+            init.order_type = order.order_type();
+            if let Some(position_id) = position_id {
+                if init.order_type != OrderType::Market {
+                    return Err("an order tied to a given position must be a market order".into());
+                }
+                if self.config.oms_type != OmsType::Hedging {
+                    return Err("orders tied to a position require a hedging OMS".into());
+                }
+                let venue_position_id = Mapper::ctrader_position_id(position_id)?;
+                let Some(position) = cache.position(&position_id) else {
+                    return Err("the position was not found in the cache".into());
+                };
+                if position.is_closed() {
+                    return Err("the position is closed".into());
+                }
+                if position.account_id != self.config.account_id {
+                    return Err("the position belongs to another account".into());
+                }
+                if position.instrument_id != init.instrument_id {
+                    return Err("the position belongs to another instrument".into());
+                }
+                let opposite = match (position.side, init.order_side) {
+                    (PositionSide::Long, OrderSide::Sell)
+                    | (PositionSide::Short, OrderSide::Buy) => true,
+                    (PositionSide::Long, OrderSide::Buy)
+                    | (PositionSide::Short, OrderSide::Sell) => false,
+                    _ => return Err("the position has no open side".into()),
+                };
+                if opposite && init.quantity > position.quantity {
+                    return Err("the order exceeds the position's open quantity".into());
+                }
+                if !opposite && init.reduce_only {
+                    return Err("a reduce-only order cannot add to the same side".into());
+                }
+                Ok(Some((venue_position_id, opposite)))
+            } else {
+                Ok(None)
+            }
+        })();
+        // Validation must release the cache before a denial reaches the execution engine.
+        let tied_position = match tied_position {
+            Ok(position) => position,
+            Err(reason) => return events.denied(&id, &reason),
+        };
+        if let (Some(position_id), Some((_, true))) = (position_id, tied_position) {
+            return self.close_one(events, mapper, strategy_id, &init, id, position_id);
         }
-        let req = match mapper.new_order_req(self.config.session.account(), init) {
+        let mut req = match mapper.new_order_req(self.config.session.account(), &init) {
             Ok(r) => r,
             Err(reason) => return events.denied(&id, &reason),
         };
+        req.position_id = tied_position.map(|(venue_position_id, _)| venue_position_id);
         mapper.track(init.client_order_id, strategy_id, init.instrument_id, None);
         if let Err(e) = events.submitted(&id) {
             mapper.untrack(&init.client_order_id);
@@ -1525,8 +1583,10 @@ impl CtraderExecutionClient {
         )
     }
 
-    /// A reduce-only market order tied to a position closes it (`ProtoOAClosePositionReq`); any other order with a
-    /// position is denied. The pending close is registered before the request is sent, because its events can
+    /// An opposite-side market order tied to a validated open hedged position closes it
+    /// (`ProtoOAClosePositionReq`), whether reduce-only or not, for at most its open quantity. Same-side additions
+    /// are routed by `submit_one` through the new-order path; same-side reduce-only orders are denied there.
+    /// The pending close is registered before the request is sent, because its events can
     /// arrive before the request's answer resolves. The request is sent with the close order's client order id as its
     /// `clientMsgId`, which cTrader echoes as `order.clientOrderId` of the closing order's events.
     fn close_one(
@@ -1538,12 +1598,6 @@ impl CtraderExecutionClient {
         id: Ident,
         position_id: PositionId,
     ) -> anyhow::Result<()> {
-        if init.order_type != OrderType::Market || !init.reduce_only {
-            return events.denied(
-                &id,
-                "closing or reducing a given position is supported only for a reduce-only market order",
-            );
-        }
         let req = match mapper.close_position_req(self.config.session.account(), init, position_id)
         {
             Ok(r) => r,

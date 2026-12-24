@@ -125,7 +125,7 @@ per-account position virtualization settings with netting over hedging first, pl
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
-| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), reviews pending | |
+| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 landed, reviewed, batch pending (L42, L43); T7d split in T7d1 and T7d2 (L42), pending; T7e-T7g pending | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc` |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
@@ -659,3 +659,94 @@ strategy applies when the maintainer asks to publish.
   stops paragraph; (m2) `netting_plan` chunked, 200 members per cycle; (m3) timestamps; (m4) T7c/T7d guard split.
   Pre-existing item 1 (`Shared::forward` drops an oversized line) stays as recorded in L11. T7a launched on Codex
   `gpt-6.1-sol` in `../tickbrew-codex61` from `c4bf657` (its scope did not change).
+- **L36 (2026-12-21, orchestrator).** T7a `f417882` (Codex `gpt-6.1-sol`, one run, prompt
+  `/var/tmp/tickbrew-phase2/t7a-prompt.md`): `warnings` split into `warnings_popup` and `warnings_confirm`, `warnings`
+  refused as unknown, `clx` follows `warnings_confirm`; docs `protocol-v1.md` and `gateway-api-v1.md` updated. RED
+  observed by the writer in proto, engine, Gateway and CLI. Diff checked against the 12 declared surfaces. The
+  writer's 12 failures were the cTrader integration harness writing under `/var/tmp`, read-only in the Codex sandbox;
+  the orchestrator's run outside it: workspace 764 passed, 0 failed (38 binaries), clippy `-D warnings` and
+  `cargo fmt --all --check` clean. Writer scratch removed. Inventory: "clx confirmation follows warnings_confirm
+  setting" back to `unverified` (behavior changed, orchestrator checks only). Risk: none. No Neon review for this
+  mechanical rename (CLAUDE.md rule 5 covers new behavior); the T7 feature verifier covers S6 and S7 again.
+- **L37 (2026-12-21, orchestrator).** Neon recheck of the five contract blockers (`review-t7-contract-recheck.md`,
+  commit `2b89084`): B2 and B4 FIXED; B1 PARTIAL (an intent ending `unknown` freed the instrument and a queued held
+  order then ran against an uncertain position), B3 PARTIAL (the `account_settings` reply, written by the connection
+  task, could overtake the node's `virtual_position` lines through the forwarder); one new blocker introduced by the
+  revision: a primary reduced by `spawn_market` keeps its first quantity (and possibly its pre-release type) in
+  `OrderInitialized`, which the cTrader adapter reads (`execution.rs` 1999-2000 passes `cmd.order_init`; spot check
+  confirmed); majors: `link_lost` would flip finished records to `unknown`, and a no-primary market submit's
+  `command_received` was unspecified; minor: `filled_quantity` name and the 200-member bound during a `set`. Second
+  correction batch (the same B1 and B3 still failing earns it; the new blocker is a contract defect fixed in the same
+  batch): unresolved-unknown rule (queued orders denied, triggered orders denied and market intents refused until the
+  leg's outcome arrives or the cycle closes; explicit close, keep and CLX allowed); the `account_settings` reply goes
+  through the node's ordered output after its lines, Gateway stores a `raw` account's `virtual_position` lines silently,
+  replay order puts `virtual_position` between `position_event` and `account_settings`; the adapter takes quantity and
+  type from the cached order for every order (T7b fix unit; T7e pre-flight proof added); `link_lost` wording; empty
+  `client_order_id` `command_received` for every no-primary intent and the Gateway CLX book claiming only its own ids;
+  `filled_quantity`; the bound checked in phase (1). No further contract recheck (correction bounds); the T7c-T7f Neon
+  reviews and the feature verifier check the implementation against it.
+- **L38 (2026-12-21, orchestrator).** T7b on Codex `gpt-6.1-sol`. First run (from `50ba966`): stopped before writing,
+  the cTrader session fixtures create their scratch under `/var/tmp`, read-only in the sandbox. `tools/codex/write.sh`
+  gained `TICKBREW_CODEX_WRITABLE` (extra writable roots; `145f4e9`); the prompt gained L37's cached quantity and type
+  rule. Second run with `/var/tmp` writable: tests written (16 new, fixtures now cache their orders), then stopped
+  again: the credentials loader (`crates/tickbrew-ctrader/src/credentials.rs` 100-125) fails closed when probing
+  `<dir>/.git` fails other than "not found", and the sandbox masks `.git` under its writable roots, so no credential
+  test can run inside it (the loader is a security guard and stays unchanged). Orchestrator RED outside the sandbox:
+  `execution_client` 42 passed, 17 failed (the 16 new tests and
+  `orders_ctrader_cannot_represent_are_rejected_locally_without_a_request`, which now expects the new denial). Third
+  run: implementation only (`--no-run`, clippy, fmt in the sandbox; the orchestrator runs the tests). CLAUDE.md rule 6
+  records the limit.
+- **L39 (2026-12-21, orchestrator).** T7b third run (implementation only): GREEN outside the sandbox after one
+  correction (three failures came from a test factory reusing client order ids, so the cache returned the first order;
+  `new_factory()` now uses UUID ids). Workspace 781 passed, 0 failed; clippy and fmt clean; committed `70414b0`.
+  The diff was checked against the two declared surfaces; `events.denied` sends on a channel (no synchronous cache
+  borrow, `execution.rs` 882-916). Neon on `70414b0` (`review-t7b.md`): NO BLOCKERS; majors: the cache borrow was
+  still alive while denials were emitted, and no `Short` position tests; minors: `market_order()` ids colliding in
+  the cache, no opposite-side released-limit case and no reduce-only excess case. Review batch (Codex, one run plus one
+  test fix: the OCO case had relied on a reused cached order; it now caches a valid order and asserts the
+  "contingent" denial): the tied checks run in a closure returning `Result`, denials emitted after the borrow drops;
+  Short cases and the two missing cases added. Adapter suite 68 passed, 0 failed outside the sandbox. Inventory: new
+  row "orders tied to a position close by side or add" `unverified`; "close position request" and "order submit modify
+  and cancel" back to `unverified` (their code changed). Writer scratch removed after each run. Next: T7c (two-phase
+  `set`, netting acceptance, membership, `virtual_position`), on Codex, with the orchestrator running any cTrader
+  credential tests.
+- **L40 (2026-12-21, orchestrator).** New thread from handoff #85 (Opus 5.6). `../tickbrew-codex61` reset to `d4d682f`
+  after checking its diff was byte-identical to `987a013`. Scout maps `/var/tmp/tickbrew-phase2/scout-t7c-server.md`
+  and `scout-t7c-node.md`; spot checks against `server.rs`, `lib.rs`, `settings.rs`, `node.rs` and the Gateway's
+  `link.rs`. Contract gaps closed before the code (`docs/netting-execution.md`): order of `set` refusals and the
+  retained copy; engine start counts as a switch (membership is not persisted); `netting` → `raw` discards the
+  account's `virtual_position` records that are not `closed`; `realized_pnl` sums the last `position_event` values;
+  the last PnL change of a 500 ms window is emitted; `virtual_position` retained for simulated accounts too. T7c split
+  (rule 9): T7c1 settings, OMS, guard and exit status; T7c2 virtual position and wire. Codex `gpt-6.1-sol`, one after
+  the other (same files).
+- **L41 (2026-12-21, orchestrator).** T7c1 `5147b82` (Codex `gpt-6.1-sol`, one run; RED observed for the proto and
+  acceptance rules only, the guard, ordering and closed-channel tests were written after the code). Diff inside the 8
+  declared surfaces; the orchestrator's run outside the sandbox: workspace 796 passed, 0 failed, 1 ignored, clippy
+  `-D warnings` and fmt clean. Suites now run in parallel processes (`/var/tmp/tickbrew-phase2/bin/suite.sh`; the
+  `protocol` tests are serialized only inside one process and share no state). Neon on `5147b82` (`review-t7c1.md`),
+  T7c1 reopened: blocker, confirmed: the node acknowledges the committed settings when it queues the reply, before the
+  forwarder delivered it, so a direct answer can overtake it, a half-closed client loses it and a fast reconnect
+  replays the old settings; major: tests that pass without the behavior (one stub hid the blocker); minors: a stopping
+  node may allow a candidate, exit 2 does not wait for the node to close. Pre-existing, confirmed by reading and not
+  reproduced: `is_pure_exit` reads the cTrader placeholder OMS (`Netting`), so a hedging cTrader account can take the
+  conversion route `together`, against `docs/protocol-v1.md`; fixed in the same batch. The batch
+  (`t7c1-fix-prompt.md`) runs after T7c2, which edits the same files.
+- **L42 (2026-12-22, orchestrator).** New thread; handoff #85 predated T7c1, so the state was rebuilt from L40, L41 and
+  the Codex worktree. T7c2 (Codex `gpt-6.1-sol`, finished the night before, uncommitted): diff inside its 11 declared
+  surfaces and read in full; workspace 809 passed, 0 failed, 1 ignored, clippy and fmt clean; `0054bde`. T7c1 review
+  batch (`t7c1-fix-prompt.md`, RED observed: the reply overtaken with the real forwarder, plus 4 of the new unit tests):
+  the acknowledgement travels with the node's report and completes after forwarding, a stopping node drops the
+  candidate, exit 2 waits up to 5 s for the node, the account table holds the resolved OMS and a cTrader stop
+  conversion always cancels first; workspace 818 passed, 0 failed, 1 ignored, the scripted cTrader tests run outside
+  the sandbox; `02298dc`. Contract gaps closed before T7d (`docs/netting-execution.md` § Intents, § Gateway): the node
+  decides what is an intent, legs built before anything is sent, progress evaluated after the position event, deadline
+  per leg, late outcomes, CLX over partial legs, `child_command_id` shared by adopted legs. T7d split in T7d1 (market
+  intents) and T7d2 (virtual close, `keep_side`). The full suite runs in 10 parallel processes in about 2 minutes.
+- **L43 (2026-12-22, orchestrator).** Neon on `0054bde` (`review-t7c2.md`), six findings, all confirmed by reading the
+  code, none reproduced yet; T7c2 reopened. Blocker: the engine's retained `position_event` lines keep `virtual_id`
+  after `netting` to `raw`, so a later switch with `apart` hides a live position from a reconnecting Gateway. Majors:
+  a repeated close of an earlier cycle's member enters the current cycle; the PnL throttle mixes the wall clock with a
+  monotonic sleep; tests that pass without the live wiring. Minors: unchecked borrows in message-bus callbacks,
+  averages not rounded like `position_event`, simulated quote sent after the line it causes. The batch
+  (`t7c2-fix-prompt.md`) runs after T7d1, which edits the same files. The contract now says a receiver of `raw` also
+  forgets those `virtual_id`s (the Gateway does it in T7f).

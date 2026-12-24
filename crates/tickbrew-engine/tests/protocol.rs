@@ -5725,7 +5725,7 @@ fn settings_command_log_and_fault_switch() {
         ],
     );
     let mut client = engine.client();
-    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings_confirm":"off"}}).to_string());
     assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(70));
     let lines = std::fs::read_to_string(log).unwrap();
     let lines: Vec<_> = lines.lines().collect();
@@ -5767,7 +5767,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
             matches!(m, EngineMessage::AccountSettings {command_id:None,persisted:false,settings,..} if *settings == tickbrew_proto::AccountSettings::default())
         );
     }
-    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings_confirm":"off"}}).to_string());
     client.send(&GatewayMessage::Ping { nonce: 82 });
     let answers = client.read_until(Duration::from_secs(10), |m| {
         m.contains(&EngineMessage::Pong { nonce: 82 })
@@ -5787,7 +5787,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
         .collect();
     assert_eq!(replies.len(), 1);
     assert!(
-        matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,..} if id == ID1 && settings.warnings == tickbrew_proto::settings::Warnings::Off)
+        matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,..} if id == ID1 && settings.warnings_confirm == tickbrew_proto::settings::Warnings::Off)
     );
     drop(client);
     std::thread::sleep(Duration::from_millis(250));
@@ -5797,7 +5797,7 @@ fn settings_success_is_logged_and_replayed_after_reconnect() {
         m.contains(&EngineMessage::Pong { nonce: 83 })
     });
     assert!(matches!(replay.first(), Some(EngineMessage::Hello { .. })));
-    assert!(replay.iter().any(|m| matches!(m, EngineMessage::AccountSettings {account,command_id:None,settings,..} if account == "SIM-001" && settings.warnings == tickbrew_proto::settings::Warnings::Off)));
+    assert!(replay.iter().any(|m| matches!(m, EngineMessage::AccountSettings {account,command_id:None,settings,..} if account == "SIM-001" && settings.warnings_confirm == tickbrew_proto::settings::Warnings::Off)));
     let lines = std::fs::read_to_string(log).unwrap();
     assert_eq!(lines.lines().count(), 1);
 }
@@ -5810,7 +5810,7 @@ fn settings_near_limit_errors_answer_once_and_fit() {
     for (account, key, value, code) in [
         (
             "SIM-001".to_owned(),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "\"".repeat(32600),
             ErrorCode::InvalidValue,
         ),
@@ -5822,13 +5822,13 @@ fn settings_near_limit_errors_answer_once_and_fit() {
         ),
         (
             "\"".repeat(32600),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "off".to_owned(),
             ErrorCode::UnknownAccount,
         ),
         (
             "SIM-001".to_owned(),
-            "warnings".to_owned(),
+            "warnings_confirm".to_owned(),
             "🦀".repeat(16300),
             ErrorCode::InvalidValue,
         ),
@@ -5928,4 +5928,321 @@ fn settings_invalid_configuration_creates_no_lock() {
         assert!(!path.exists());
         assert!(!dir.path().join("settings.json.lock").exists());
     }
+}
+
+#[test]
+fn settings_netting_acceptance_refusal_order_and_restart() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (oms, expected) in [
+        ("hedging", None),
+        ("netting", Some(ErrorCode::UnsupportedSetting)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let settings = dir.path().join("settings.json");
+        let mut config = tickbrew_proto::config::EngineConfig::dev();
+        config.accounts[0].oms = if oms == "hedging" {
+            tickbrew_proto::config::Oms::Hedging
+        } else {
+            tickbrew_proto::config::Oms::Netting
+        };
+        std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+        let mut engine = Engine::spawn_in(
+            dir,
+            &[
+                "--config",
+                cfg.to_str().unwrap(),
+                "--settings-file",
+                settings.to_str().unwrap(),
+            ],
+        );
+        let mut client = engine.client();
+        for (account, patch, code) in [
+            (
+                "missing",
+                serde_json::json!({"position_mode":"netting","bad":"bad"}),
+                Some(ErrorCode::UnknownAccount),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting","warnings_confirm":"bad","virtual_stops":"venue"}),
+                Some(ErrorCode::InvalidValue),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting","virtual_stops":"venue"}),
+                Some(ErrorCode::UnsupportedSetting),
+            ),
+            (
+                "SIM-001",
+                serde_json::json!({"position_mode":"netting"}),
+                expected,
+            ),
+        ] {
+            client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":account,"settings":patch}).to_string());
+            client.send(&GatewayMessage::Ping { nonce: 929 });
+            let messages = client.read_until(Duration::from_secs(10), |m| {
+                m.contains(&EngineMessage::Pong { nonce: 929 })
+            });
+            let replies: Vec<_> = messages
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m,
+                        EngineMessage::Error { .. }
+                            | EngineMessage::AccountSettings {
+                                command_id: Some(_),
+                                ..
+                            }
+                    )
+                })
+                .collect();
+            assert_eq!(replies.len(), 1, "{messages:?}");
+            match code {
+                Some(code) => {
+                    assert!(
+                        matches!(replies[0], EngineMessage::Error {command_id:Some(id),code:c,message} if id == ID1 && *c == code && (!patch.get("virtual_stops").is_some_and(|v| v == "venue") || code != ErrorCode::UnsupportedSetting || message.starts_with("virtual_stops:"))),
+                        "{replies:?}"
+                    );
+                }
+                None => assert!(
+                    matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,persisted:true,..} if id == ID1 && settings.position_mode == tickbrew_proto::settings::PositionMode::Netting)
+                ),
+            }
+        }
+        drop(client);
+        engine.child.kill().unwrap();
+        engine.child.wait().unwrap();
+        if expected.is_some() {
+            std::fs::write(
+                &settings,
+                r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(&engine.socket);
+        engine.child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .args([
+                "--config",
+                cfg.to_str().unwrap(),
+                "--settings-file",
+                settings.to_str().unwrap(),
+                "--socket",
+                engine.socket.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if expected.is_some() {
+            assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(2));
+            assert!(!engine.socket.exists());
+            let mut error = String::new();
+            std::io::Read::read_to_string(engine.child.stderr.as_mut().unwrap(), &mut error)
+                .unwrap();
+            assert!(
+                error.contains("SIM-001") && error.contains("netting natively"),
+                "{error}"
+            );
+        } else {
+            let mut client = engine.client();
+            client.send(&GatewayMessage::Ping { nonce: 930 });
+            let messages = client.read_until(Duration::from_secs(10), |m| {
+                m.contains(&EngineMessage::Pong { nonce: 930 })
+            });
+            assert!(messages.iter().any(|m| matches!(m, EngineMessage::AccountSettings {command_id:None,settings,persisted:true,..} if settings.position_mode == tickbrew_proto::settings::PositionMode::Netting)));
+        }
+    }
+}
+
+#[test]
+fn virtual_membership_settings_order_and_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    let engine = Engine::spawn_in(dir, &["--config", cfg.to_str().unwrap()]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let market = |id: &str, side: &str| {
+        serde_json::json!({"v":1,"type":"submit_order",
+        "command_id":id,"account":"SIM-001","symbol":"SYN","side":side,"quantity":"1","order_type":"market","stop_in_market":"reject"})
+    };
+    c.send_raw(&market(ID1, "buy").to_string());
+    let raw = c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+    });
+    assert!(
+        raw.iter()
+            .any(|m| matches!(m, EngineMessage::PositionEvent { .. })),
+        "{raw:?}"
+    );
+    assert!(
+        !raw.iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    );
+    assert!(
+        raw.iter()
+            .filter_map(
+                |m| if let EngineMessage::PositionEvent { virtual_id, .. } = m {
+                    Some(virtual_id)
+                } else {
+                    None
+                }
+            )
+            .all(Option::is_none)
+    );
+    let set = |id: &str, mode: &str| {
+        serde_json::json!({"v":1,"type":"set_account_settings",
+        "command_id":id,"account":"SIM-001","settings":{"position_mode":mode}})
+    };
+    c.send_raw(&set(ID2, "netting").to_string());
+    let switched = c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .any(|m| matches!(m,EngineMessage::AccountSettings {command_id:Some(id),..} if id==ID2))
+    });
+    let v = switched
+        .iter()
+        .position(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+        .expect("switch emits virtual position");
+    let reply = switched
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(v < reply);
+    c.send_raw(&market(ID3, "sell").to_string());
+    let mixed = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Mixed,
+                    ..
+                }
+            )
+        })
+    });
+    let p = mixed
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    virtual_id: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("member event");
+    let v = mixed
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Mixed,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(p < v);
+    drop(c);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = engine.client();
+    let replay = c.read_until(Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+    });
+    let v = replay
+        .iter()
+        .position(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+        .expect("retained virtual position");
+    let s = replay
+        .iter()
+        .position(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+        .unwrap();
+    assert!(v < s);
+    c.send_raw(&set(ID2, "raw").to_string());
+    c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    drop(c);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c = engine.client();
+    let replay = c.read_until(Duration::from_secs(5), |m| {
+        m.iter()
+            .any(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+    });
+    assert!(
+        !replay
+            .iter()
+            .any(|m| matches!(m, EngineMessage::VirtualPosition { .. }))
+    );
+    let id = raw
+        .iter()
+        .find_map(|m| {
+            if let EngineMessage::PositionEvent { position_id, .. } = m {
+                Some(position_id.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    c.send(&GatewayMessage::ClosePosition {
+        command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04".into(),
+        account: "SIM-001".into(),
+        position_id: id.clone(),
+    });
+    let closed = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(closed.iter().any(|m| matches!(
+        m,
+        EngineMessage::PositionEvent {
+            event: PositionEventKind::Closed,
+            virtual_id: None,
+            ..
+        }
+    )));
+    c.send_raw(&set(ID2, "netting").to_string());
+    let switched = c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    assert!(switched.iter().any(|m|matches!(m,EngineMessage::VirtualPosition {state:tickbrew_proto::VirtualState::Open,side:PositionSide::Short,position_ids,..} if position_ids.len()==1 && !position_ids.contains(&id))));
 }

@@ -192,6 +192,10 @@ struct Venue {
 
 impl Venue {
     fn start(live: bool) -> Self {
+        Self::start_with_oms(live, ProtoOaAccountType::Hedged)
+    }
+
+    fn start_with_oms(live: bool, oms: ProtoOaAccountType) -> Self {
         let (tx, rx) = mpsc::channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
@@ -201,7 +205,17 @@ impl Venue {
                 .unwrap();
             rt.block_on(async move {
                 let server = Arc::new(spawn(Script::default()).await);
-                server.set_replace(venue(live));
+                let mut responses = venue(live);
+                for (request, response) in &mut responses {
+                    if *request == P::ProtoOaTraderReq as u32 {
+                        let mut trader =
+                            ProtoOaTraderRes::decode(response.payload.as_ref().unwrap().as_slice())
+                                .unwrap();
+                        trader.trader.account_type = Some(oms as i32);
+                        *response = wrap(P::ProtoOaTraderRes as u32, &trader, Some(String::new()));
+                    }
+                }
+                server.set_replace(responses);
                 tx.send(Arc::clone(&server)).unwrap();
                 let ticker = Arc::clone(&server);
                 tokio::spawn(async move {
@@ -1043,4 +1057,130 @@ fn a_credentials_symlink_inside_a_git_working_tree_stops_the_engine_with_status_
     }
     assert!(!socket.exists());
     assert_eq!(venue.server.all_types().len(), 0);
+}
+
+// S7/S8: resolved OMS governs persisted and live settings through the scripted local venue.
+#[test]
+fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (oms, persisted) in [
+        (ProtoOaAccountType::Hedged, true),
+        (ProtoOaAccountType::Netted, true),
+        (ProtoOaAccountType::Netted, false),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let creds = tempfile::Builder::new()
+            .prefix("ctrader-e2e-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let credentials = write_config(&creds, "demo", 0o600);
+        let venue = Venue::start_with_oms(false, oms);
+        let config = scratch.path().join("config.json");
+        std::fs::write(
+            &config,
+            engine_config(credentials.to_str().unwrap(), &venue.url()),
+        )
+        .unwrap();
+        let settings = scratch.path().join("settings.json");
+        if persisted {
+            std::fs::write(
+                &settings,
+                r#"{"v":1,"accounts":{"CT-1":{"position_mode":"netting"}}}"#,
+            )
+            .unwrap();
+        }
+        let socket = scratch.path().join("engine.sock");
+        let engine = Engine::spawn_at(
+            scratch.path(),
+            &config,
+            &socket,
+            &[
+                std::ffi::OsStr::new("--settings-file"),
+                settings.as_os_str(),
+            ],
+        );
+        if oms == ProtoOaAccountType::Netted && persisted {
+            let (status, error) = engine.exit(Duration::from_secs(20));
+            assert_eq!(status, Some(2));
+            assert!(
+                error.contains("CT-1") && error.contains("netting natively"),
+                "{error}"
+            );
+            assert!(!socket.exists());
+            continue;
+        }
+        wait_for_socket(&socket);
+        let connect = || {
+            let stream = UnixStream::connect(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            BufReader::new(stream)
+        };
+        let through_pong = |reader: &mut BufReader<UnixStream>| {
+            let mut messages = Vec::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let done = message["type"] == "pong";
+                messages.push(message);
+                if done {
+                    return messages;
+                }
+            }
+        };
+        let mut client = connect();
+        let id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        writeln!(client.get_mut(), "{}", json!({"v":1,"type":"set_account_settings","command_id":id,"account":"CT-1","settings":{"position_mode":"netting","warnings_confirm":"off"}})).unwrap();
+        writeln!(
+            client.get_mut(),
+            "{}",
+            json!({"v":1,"type":"ping","nonce":1})
+        )
+        .unwrap();
+        let messages = through_pong(&mut client);
+        let answers: Vec<_> = messages.iter().filter(|m| m["command_id"] == id).collect();
+        assert_eq!(answers.len(), 1, "{messages:?}");
+        if oms == ProtoOaAccountType::Netted {
+            assert_eq!(answers[0]["type"], "error");
+            assert_eq!(answers[0]["code"], "unsupported_setting");
+            assert!(!settings.exists());
+        } else {
+            assert_eq!(answers[0]["type"], "account_settings");
+            assert_eq!(answers[0]["settings"]["position_mode"], "netting");
+            assert_eq!(answers[0]["settings"]["warnings_confirm"], "off");
+            client
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut tail = String::new();
+            client.read_to_string(&mut tail).unwrap();
+            drop(client);
+            let mut replay = connect();
+            writeln!(
+                replay.get_mut(),
+                "{}",
+                json!({"v":1,"type":"ping","nonce":2})
+            )
+            .unwrap();
+            let messages = through_pong(&mut replay);
+            assert!(
+                messages.iter().all(|m| m["command_id"].is_null()),
+                "{messages:?}"
+            );
+            assert!(
+                messages.iter().any(|m| m["type"] == "account_settings"
+                    && m["account"] == "CT-1"
+                    && m["settings"]["position_mode"] == "netting"
+                    && m["settings"]["warnings_confirm"] == "off"),
+                "{messages:?}"
+            );
+        }
+        for request in TRADING_TYPES {
+            assert_eq!(venue.count(request), 0);
+        }
+    }
 }

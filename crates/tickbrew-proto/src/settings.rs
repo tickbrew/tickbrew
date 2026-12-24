@@ -34,7 +34,8 @@ pub struct AccountSettings {
     pub netting_entries: NettingEntries,
     pub reduction_order: ReductionOrder,
     pub reversal: Reversal,
-    pub warnings: Warnings,
+    pub warnings_popup: Warnings,
+    pub warnings_confirm: Warnings,
     pub virtual_stops: VirtualStops,
     pub external_positions: ExternalPositions,
 }
@@ -79,8 +80,11 @@ impl AccountSettings {
                 "reversal" => {
                     parse!(reversal);
                 }
-                "warnings" => {
-                    parse!(warnings);
+                "warnings_popup" => {
+                    parse!(warnings_popup);
+                }
+                "warnings_confirm" => {
+                    parse!(warnings_confirm);
                 }
                 "virtual_stops" => {
                     parse!(virtual_stops);
@@ -95,12 +99,6 @@ impl AccountSettings {
                     ));
                 }
             }
-        }
-        if next.position_mode == PositionMode::Netting {
-            return Err((
-                ErrorCode::UnsupportedSetting,
-                "position_mode: netting execution is not supported in this version".into(),
-            ));
         }
         if next.virtual_stops == VirtualStops::Venue {
             return Err((
@@ -130,9 +128,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn netting_is_valid_without_account_context_but_venue_stops_are_not() {
+        let patch = BTreeMap::from([("position_mode".into(), "netting".into())]);
+        let next = AccountSettings::default().patched(&patch).unwrap();
+        assert_eq!(next.position_mode, PositionMode::Netting);
+        assert_eq!(next.non_defaults(), patch);
+        assert_eq!(
+            next.patched(&BTreeMap::from([("virtual_stops".into(), "venue".into())])),
+            Err((
+                ErrorCode::UnsupportedSetting,
+                "virtual_stops: venue stops are not supported in this version".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn warning_settings_are_independent_and_legacy_key_is_unknown() {
+        let defaults = AccountSettings::default();
+        let value = serde_json::to_value(defaults).unwrap();
+        assert_eq!(value["warnings_popup"], "on");
+        assert_eq!(value["warnings_confirm"], "on");
+        assert!(value.get("warnings").is_none());
+        for (key, other) in [
+            ("warnings_popup", "warnings_confirm"),
+            ("warnings_confirm", "warnings_popup"),
+        ] {
+            let patch = BTreeMap::from([(key.to_owned(), "off".to_owned())]);
+            let changed = defaults.patched(&patch).unwrap();
+            let value = serde_json::to_value(changed).unwrap();
+            assert_eq!(value[key], "off");
+            assert_eq!(value[other], "on");
+            assert_eq!(changed.non_defaults(), patch);
+            assert_eq!(
+                changed
+                    .patched(&BTreeMap::from([(key.into(), "on".into())]))
+                    .unwrap(),
+                defaults
+            );
+            assert_eq!(
+                defaults.patched(&BTreeMap::from([(key.into(), "bad".into())])),
+                Err((
+                    ErrorCode::InvalidValue,
+                    format!("{key}: invalid value \"bad\"")
+                ))
+            );
+        }
+        assert_eq!(
+            defaults.patched(&BTreeMap::from([("warnings".into(), "off".into())])),
+            Err((ErrorCode::InvalidValue, "warnings: unknown setting".into()))
+        );
+    }
+
+    #[test]
     fn settings_error_fragments_are_bounded_at_character_boundaries() {
         for (key, value) in [
-            ("warnings".to_owned(), "🦀".repeat(100)),
+            ("warnings_popup".to_owned(), "🦀".repeat(100)),
             ("🦀".repeat(100), "off".to_owned()),
         ] {
             let (_, message) = AccountSettings::default()
