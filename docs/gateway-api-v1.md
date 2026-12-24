@@ -15,6 +15,15 @@ what the engine reported.
   stdout/stderr into a log file, and connects to the socket. `--engine-arg <arg>` (repeatable) passes extra engine
   arguments (for example `--script`, `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine`
   connects to an engine started elsewhere.
+- `--state-dir <dir>`: state that survives a reboot. A spawned engine gets
+  `--settings-file <state-dir>/account-settings.json` (`docs/virtualization-settings.md` § Storage). Default:
+  `$XDG_STATE_HOME/tickbrew` when `XDG_STATE_HOME` is set to an absolute path (an empty or relative value is
+  ignored, per the XDG specification), else `$HOME/.local/state/tickbrew`; with neither, a spawning `serve` exits
+  nonzero naming `--state-dir`. It is created or checked like the runtime directory (mode `0700`, owned by the caller,
+  not a symlink). `--state-dir` with `--no-spawn-engine` is a usage error (that engine has its own command line).
+  Two spawning `serve` processes need distinct state directories as well as distinct runtime directories: the second
+  engine refuses to start on the settings file's lock and names the file. Tests and isolated sessions pass their own
+  `--state-dir`.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
 - A `tickbrew serve` that spawns the engine holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` for its whole life. A second spawning `serve` on the same runtime directory exits
@@ -120,8 +129,9 @@ parameters follow the path.
 Also `GET /v1/whoami` → `{"user":"alice"}` (the same as reading `users:/me`).
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
-`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `engine_unavailable` (503: not
-forwarded, known not to have reached the engine).
+`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `settings_not_saved` (500:
+the engine could not save an account's settings; nothing changed), `engine_unavailable` (503: not forwarded, known not to
+have reached the engine).
 
 ## Namespace
 
@@ -291,6 +301,17 @@ data about the other command, and is not forwarded.
   `unknown` too.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
+- Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
+  (`docs/protocol-v1.md` § `order_snapshot`). Logged and ignored: a snapshot whose `account` is not an account of
+  this Gateway's configuration, or whose `command_id` is already used by a cancel or modify command, by a panic
+  close, or by an order of another account. For a `command_id` the Gateway does not know, it creates the order at
+  its account's path, owned like any order of that account, with the snapshot's fields, `fills` empty,
+  `filled_quantity` and `avg_px` from the snapshot, no `commands`, `late` `false`, and one history entry with the
+  snapshot's state and `ts_event`; from then on it follows its `order_event` lines, it can be canceled or modified by
+  that `command_id`, and a restored close reserves its position like any working close. For a `command_id` the
+  Gateway knows on the same account: a terminal order ignores the snapshot; otherwise every field the snapshot
+  carries replaces the record's, a history entry is added only when the state changes, and `late` becomes `true`
+  when the order was `unknown`. A whole `serve` restart therefore shows the working orders the engine restored.
 
 ### `<command>`
 
@@ -354,9 +375,51 @@ data about the other command, and is not forwarded.
   other orders). From then on it follows its engine events like a submit, with the same 3 s `deadline_expired`
   rule, and can be read and watched at its path.
 - `404` `not_found` for a position the account does not have. `409` `conflict`, not forwarded, when the position
-  is closed or another close of it is `forwarded`, `received`, `submitted` or `accepted`. An engine `error`
+  is closed or another close of the same position in the same account is in any state other than terminal
+  (`filled`, `canceled`, `expired`, `denied`, `rejected`, `refused`) or `unknown`. An `unknown` close remains visible
+  and allows a manual retry; nothing is resent automatically. An engine `error`
   (`not_owned`, `unknown_position`, `invalid_state`) leaves the order `refused` with that code in its `reason`, as
   for a submit.
+
+### `<account>/settings`
+
+The account's position virtualization settings (`docs/virtualization-settings.md`), as the engine announces them
+(`docs/protocol-v1.md` § `account_settings`). The Gateway keeps the last announcement per account wire id, so it
+follows the account across an `account_update` rename; it never computes or defaults a value itself.
+
+- read → `200`:
+
+  ```json
+  {"path":"adapter:/sim/TickBrew/sim/SIM-001","persisted":true,"settings":{
+    "position_mode":{"value":"raw","default":true},"warnings":{"value":"off","default":false},...}}
+  ```
+
+  `path` is the account's current canonical name. Every key the engine announced, with its value and whether it is
+  the key's default (the defaults table of `docs/virtualization-settings.md`; a key the Gateway does not know is
+  listed with `"default":null`). `persisted` is the engine's flag unchanged. `404` `not_found` until the engine has
+  announced the account's settings, like `<account>/balance`. Right: `read` on the account.
+- watch → `{"type":"settings",...}` with the read body when known, then the full body again, with
+  `"type":"settings"`, on every `account_settings` line the engine sends for the account (a set that changes no
+  value still produces one). Right: `read`.
+- exec `{"op":"set","command_id":"<uuid>","settings":{"<key>":"<value>",...}}`: owner only. The owner check runs
+  before the body is parsed: anyone else, a grantee with `read` included, gets `403` `forbidden`. A missing or
+  malformed UUID, a missing, empty or non-object `settings`, a value that is not a string, or a line over the
+  engine protocol's size limit is `400` `invalid`, not forwarded; keys and values are validated by the engine, so one
+  invalid key refuses the whole set and nothing changes. Another `op` is `400` `invalid`.
+  - Command ids: a set's `command_id` joins the Gateway's case-insensitive command-id registry shared with orders,
+    cancels, modifies, closes and CLX (§ Command ids, § Panic close (CLX)) and stays reserved for the registry's
+    lifetime. An id already known there, for anything (another set included, finished or not, on any account), is
+    `409` `conflict`, carries no data about the other command, and is not forwarded. A set is idempotent by value:
+    to repeat one, use a new `command_id`.
+  - The Gateway sends one `set_account_settings` and waits up to 5000 ms for its answer. `account_settings` with the
+    `command_id` → `200` with the read body plus `"command_id"`. Engine `unknown_account` → `404` `not_found`;
+    `settings_not_saved` → `500` `settings_not_saved` (nothing changed); any other engine `error` for the command
+    (`invalid_value`, `unsupported_setting`, or a code this version does not expect) → `400` `invalid` with the
+    engine's message unchanged.
+  - No answer by the deadline, or the link lost after the line was queued → `202`
+    `{"command_id":"<uuid>","state":"unknown","path":"<account>","reason":"no answer from the engine; nothing was
+    resent"}`: read the settings to see whether it applied. Not queued → `503` `engine_unavailable`.
+- `<account>/settings` has no children; deeper paths are `404` `not_found`.
 
 ### Panic close (CLX)
 
@@ -425,7 +488,7 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 - `tickbrew watch <path>`: WebSocket with subprotocols `tickbrew.v1, bearer.<token>`; prints one JSON line per
   message, flushed per line; prints the final `{"type":"closed",...}` message and exits.
 - `tickbrew exec <path> [<json>|-]`: `POST /v1/ns/<path>`; the body is the argument, or stdin for `-` or no argument.
-  A `submit`, `cancel`, `modify` or `close` without `command_id` gets a generated UUID v4. A submit is followed (by
+  A `submit`, `cancel`, `modify`, `close` or settings `set` without `command_id` gets a generated UUID v4. A submit is followed (by
   reading the order) until the order leaves `forwarded`/`received`; the final `{"order":...}` is printed. A close is
   followed the same way, by reading its closing order at `<account>/orders/<command_id>`; a closing order that ends
   `refused` exits `6`. A cancel or
@@ -442,7 +505,9 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
   Without `--yes`, confirmation requires terminal stdin: stderr describes the scope and actions, and only a line
   containing `yes` (trimmed, case-insensitive) proceeds. Other answers or nonterminal stdin exit 7 with a message
-  to pass `--yes`; nothing is sent. `--yes` stands in for disabling warnings until that setting exists.
+  to pass `--yes`; nothing is sent. For one account the CLI first reads `<account path>/settings`: when `warnings`
+  is `off` (`docs/virtualization-settings.md`) it proceeds without asking. Any failure of that read asks as above.
+  `--all` asks unless `--yes`, since warnings are set per account.
   Sends one POST to the account path or `adapter:/`, with
   `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
   Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by
@@ -468,12 +533,12 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 - `exec --timeout <secs>`: client deadline, default 10 (the Gateway's own order deadline is 3 s).
 
 Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection lost mid-stream, unexpected reply);
-`2` usage error; `3` refused (HTTP 400/401/403/404/409; the contract error JSON is printed on stderr as one line and
+`2` usage error; `3` refused (HTTP 400/401/403/404/409, and `500` `settings_not_saved`; the contract error JSON is printed on stderr as one line and
 nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
 failure before the request was written); `5` unknown outcome of `exec` or `clx` (the request was sent and the reply was
-lost, the client deadline expired, the order or command is `unknown`, or CLX has an `unknown` result or
-`complete: false`); `6` the order was denied (engine risk) or
+lost, the client deadline expired, the order or command is `unknown`, a settings `set` answered `202` with
+`"state":"unknown"`, or CLX has an `unknown` result or `complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
 an outcome printed with its reason; also a CLX `rejected` or `not_closed` result when no outcome is unknown.
 `7` CLX not confirmed; nothing was sent (pass `--yes`).
@@ -490,5 +555,5 @@ omitted when the body has none). It never resends: query the order, or retry by 
 
 ## Non-goals in v1
 
-TLS, real identities, persistence, Gateway restart recovery, CORS, `execute` grants on accounts, chart gestures
+TLS, real identities, persistence (beyond the orders an engine restores, § `<order>`), Gateway restart recovery of anything else, CORS, `execute` grants on accounts, chart gestures
 for cancel and modify. Namespace v2 non-goals: `docs/namespace-v2.md` § Non-goals in v2.

@@ -57,10 +57,30 @@ struct Retained {
     /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
+    orders: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
     fn keep(&mut self, msg: &EngineMessage) {
+        if let EngineMessage::OrderSnapshot {
+            client_order_id,
+            status,
+            ..
+        } = msg
+        {
+            self.orders.retain(|(id, _)| id != client_order_id);
+            if !matches!(
+                status,
+                tickbrew_proto::OrderStatus::Filled
+                    | tickbrew_proto::OrderStatus::Canceled
+                    | tickbrew_proto::OrderStatus::Denied
+                    | tickbrew_proto::OrderStatus::Rejected
+                    | tickbrew_proto::OrderStatus::Expired
+            ) {
+                self.orders.push((client_order_id.clone(), msg.clone()));
+            }
+            return;
+        }
         let (list, id) = match msg {
             EngineMessage::AccountUpdate { account, .. } => {
                 (&mut self.updates, account.account.clone())
@@ -97,6 +117,7 @@ impl Retained {
             .chain(&self.balances)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.orders.iter().map(|(_, m)| m))
     }
 }
 
@@ -104,6 +125,7 @@ impl Shared {
     pub fn new(
         config: EngineConfig,
         node: mpsc::UnboundedSender<NodeCommand>,
+        commands: Commands,
         command_log: Option<&Path>,
         fault: Option<Fault>,
         exit: mpsc::UnboundedSender<i32>,
@@ -121,7 +143,7 @@ impl Shared {
             accounts: node::account_defs(&config),
             config,
             node,
-            commands: Commands::default(),
+            commands,
             command_log,
             fault,
             fault_fired: AtomicBool::new(false),
@@ -132,18 +154,17 @@ impl Shared {
         }))
     }
 
-    /// Continues the `client_order_id` sequence after the orders restored from the cache database.
-    pub fn seed_sequence(&self, highest: u64) {
-        self.registry().seed_sequence(highest);
-    }
-
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
     /// balances are also kept for a connection that comes later.
-    pub fn forward(&self, msg: &EngineMessage) {
+    pub fn forward(&self, report: &impl node::ReportView) {
+        let (msg, snapshot) = report.parts();
         let client = self.client.lock().unwrap();
         {
             let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
             retained.keep(msg);
+            if let Some(snapshot) = snapshot {
+                retained.keep(snapshot);
+            }
             // Simulated accounts replay nothing: their positions come from orders the connected Gateway saw.
             if let EngineMessage::PositionEvent { account, .. } = msg
                 && self
@@ -154,7 +175,8 @@ impl Shared {
                 retained.keep_position(msg);
             }
         }
-        if let Some(tx) = client.as_ref()
+        if !matches!(msg, EngineMessage::OrderSnapshot { .. })
+            && let Some(tx) = client.as_ref()
             && let Ok(line) = encode_engine(msg)
         {
             let _ = tx.send(line);
@@ -1313,6 +1335,7 @@ mod tests {
         let shared = Shared::new(
             EngineConfig::dev(),
             node_tx,
+            Commands::default(),
             Some(&log),
             Some(Fault::ExitAfterReceive),
             exit_tx,
@@ -1338,7 +1361,15 @@ mod tests {
     fn shared_with_open_order() -> (Arc<Shared>, mpsc::UnboundedReceiver<NodeCommand>) {
         let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
         {
             let mut registry = shared.registry();
             registry.commands.insert(
@@ -1378,6 +1409,119 @@ mod tests {
             &send
         ));
         replies.into_inner()
+    }
+
+    #[test]
+    fn node_registry_writes_after_startup_are_visible_without_attach() {
+        let commands = Commands::default();
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        {
+            let mut r = commands.lock().unwrap();
+            r.seed_sequence(41);
+            r.commands.insert(
+                node::command_key(ORDER),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: CLIENT_ORDER.into(),
+                },
+            );
+            r.orders.insert(
+                CLIENT_ORDER.into(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: OrderType::Limit,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: None,
+                    command_id: ORDER.into(),
+                },
+            );
+        }
+        let replies = answers(&shared, &decode_gateway(&line(ORDER)).unwrap());
+        assert!(
+            matches!(&replies[..], [EngineMessage::CommandReceived { duplicate: true, client_order_id, .. }] if client_order_id == CLIENT_ORDER)
+        );
+        assert!(node_rx.try_recv().is_err());
+        let replies = answers(
+            &shared,
+            &GatewayMessage::CancelOrder {
+                command_id: ORDER.into(),
+                account: "SIM-001".into(),
+                order_command_id: ORDER.into(),
+            },
+        );
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidValue]);
+        let mut config = EngineConfig::dev();
+        let mut second = config.accounts[0].clone();
+        second.id = "SIM-002".into();
+        config.accounts.push(second);
+        let (tx, _) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let other = Shared::new(config, tx, Arc::clone(&commands), None, None, exit).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&line(ORDER)).unwrap();
+        value["account"] = "SIM-002".into();
+        let replies = answers(&other, &decode_gateway(&value.to_string()).unwrap());
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidValue]);
+        let replies = answers(&shared, &decode_gateway(&line(ID1)).unwrap());
+        assert!(replies.is_empty(), "the node acknowledges a fresh submit");
+        let NodeCommand::Submit(spec) = node_rx.try_recv().unwrap() else {
+            panic!("submit dispatched");
+        };
+        assert!(spec.client_order_id.ends_with("-000042"));
+        assert!(node_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_restored_close_refuses_a_second_close_of_its_position() {
+        let (shared, mut node_rx) = shared_with_open_order();
+        let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"restored-close","account":"SIM-001","symbol":"SYN","client_order_id":"O-restored","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"submitted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":true,"closes_position":"P-1","ts_event":1,"ts_init":2}"#).unwrap();
+        shared.forward(&snapshot);
+        {
+            let mut r = shared.registry();
+            r.orders.insert(
+                "O-restored".into(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: OrderType::Market,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: Some("P-1".into()),
+                    command_id: "restored-close".into(),
+                },
+            );
+        }
+        let replies = answers(
+            &shared,
+            &GatewayMessage::ClosePosition {
+                command_id: ID1.into(),
+                account: "SIM-001".into(),
+                position_id: "P-1".into(),
+            },
+        );
+        assert_eq!(code_of(&replies), [ErrorCode::InvalidState]);
+        assert!(
+            matches!(&replies[0], EngineMessage::Error { command_id: Some(id), message, .. } if id == ID1 && message.contains("P-1"))
+        );
+        assert!(
+            node_rx.try_recv().is_err(),
+            "no second close was dispatched"
+        );
     }
 
     #[test]
@@ -1585,7 +1729,15 @@ mod tests {
         let (node_tx, node_rx) = mpsc::unbounded_channel();
         drop(node_rx);
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
         let replies = std::cell::RefCell::new(Vec::new());
         let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
         for _ in 0..2 {
@@ -1615,7 +1767,15 @@ mod tests {
         let (node_tx, node_rx) = mpsc::unbounded_channel();
         drop(node_rx);
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
         let replies = std::cell::RefCell::new(Vec::new());
         let send = |m: &EngineMessage| replies.borrow_mut().push(m.clone());
         let raw = format!(
@@ -1687,7 +1847,15 @@ mod replay_tests {
     async fn a_retained_account_update_is_sent_again_right_after_hello_on_a_new_connection() {
         let (node_tx, _node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
-        let shared = Shared::new(EngineConfig::dev(), node_tx, None, None, exit_tx).unwrap();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
         // Announced while nobody is connected, then updated: only the last announcement of the id is kept.
         shared.forward(&update("1"));
         shared.forward(&update("10161651"));
@@ -1704,6 +1872,129 @@ mod replay_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn open_order_snapshots_follow_retained_messages_and_closed_orders_disappear() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::dev();
+        config.ctrader.push(tickbrew_proto::config::CtraderConfig {
+            id: "CT-1".into(),
+            credentials: "/unused".into(),
+            ctid_trader_account_id: 1,
+            symbols: vec!["EURUSD".into()],
+            url: None,
+        });
+        let shared =
+            Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
+        let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"50.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":2}"#).unwrap();
+        shared.forward(&snapshot);
+        let mut other = snapshot.clone();
+        if let EngineMessage::OrderSnapshot {
+            command_id,
+            client_order_id,
+            ..
+        } = &mut other
+        {
+            *command_id = "cmd2".into();
+            *client_order_id = "O-2".into();
+        }
+        shared.forward(&other);
+        shared.forward(&update("10161651"));
+        let balance = EngineMessage::AccountBalance {
+            account: "CT-1".into(),
+            currency: "USD".into(),
+            balance: "10.00".into(),
+            ts_event: 7,
+        };
+        let pos = position("CT-1", "P-1", tickbrew_proto::PositionSide::Long);
+        shared.forward(&balance);
+        shared.forward(&pos);
+        for _ in 0..2 {
+            let lines = first_lines(&shared, 6).await;
+            assert!(matches!(lines[0], EngineMessage::Hello { .. }));
+            assert_eq!(lines[1], update("10161651"));
+            assert_eq!(lines[2], balance);
+            assert_eq!(lines[3], pos);
+            assert_eq!(lines[5], other);
+            assert_eq!(lines[4], snapshot);
+        }
+        let mut closed = snapshot;
+        if let EngineMessage::OrderSnapshot { status, .. } = &mut closed {
+            *status = tickbrew_proto::OrderStatus::Canceled;
+        }
+        shared.forward(&closed);
+        let lines = first_lines(&shared, 5).await;
+        assert!(
+            matches!(&lines[4], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                first_lines(&shared, 6)
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_order_report_delivers_one_live_event_and_replays_only_its_latest_state() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"51.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":2,"ts_init":2}"#).unwrap();
+        let event = decode_engine(r#"{"v":1,"type":"order_event","event":"updated","status":"accepted","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","quantity":"1","price":"51.00","ts_event":2,"ts_init":2}"#).unwrap();
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let owner = Arc::clone(&shared);
+        let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(matches!(
+            decode_engine(&line).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        shared.forward(&node::NodeReport {
+            message: event.clone(),
+            snapshot: Some(snapshot),
+        });
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(decode_engine(&line).unwrap(), event);
+        line.clear();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                reader.read_line(&mut line)
+            )
+            .await
+            .is_err(),
+            "no live snapshot or duplicate event"
+        );
+        task.abort();
+        let lines = first_lines(&shared, 2).await;
+        assert!(
+            matches!(&lines[1], EngineMessage::OrderSnapshot { price, ts_event: 2, ts_init: 2, .. } if price.as_deref() == Some("51.00"))
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                first_lines(&shared, 3)
+            )
+            .await
+            .is_err(),
+            "the historical event is not replayed"
+        );
+    }
+
     fn position(account: &str, id: &str, side: tickbrew_proto::PositionSide) -> EngineMessage {
         EngineMessage::PositionEvent {
             event: tickbrew_proto::PositionEventKind::Opened,
@@ -1736,7 +2027,8 @@ mod replay_tests {
             symbols: vec!["EURUSD".into()],
             url: None,
         });
-        let shared = Shared::new(config, node_tx, None, None, exit_tx).unwrap();
+        let shared =
+            Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
         use tickbrew_proto::PositionSide::{Long, Short};
         shared.forward(&position("CT-1", "701", Long));
         shared.forward(&position("CT-1", "702", Short));
@@ -1772,7 +2064,8 @@ mod replay_tests {
             symbols: vec!["EURUSD".into()],
             url: None,
         });
-        let shared = Shared::new(config, node_tx, None, None, exit_tx).unwrap();
+        let shared =
+            Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
         let cycle = |event, ts_opened, ts_closed| {
             let mut msg = position("CT-1", "701", Long);
             if let EngineMessage::PositionEvent {

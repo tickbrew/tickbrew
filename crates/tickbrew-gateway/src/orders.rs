@@ -41,6 +41,11 @@ pub enum State {
 }
 
 impl State {
+    /// A working close reserves its position; an unknown outcome allows a manual retry.
+    fn is_working(self) -> bool {
+        !self.is_terminal() && self != Self::Unknown
+    }
+
     /// No further engine event is expected for the order.
     pub fn is_terminal(self) -> bool {
         matches!(
@@ -340,6 +345,13 @@ fn key(command_id: &str) -> String {
 }
 
 impl Inner {
+    fn insert_order(&mut self, order: Order) -> usize {
+        let idx = self.orders.len();
+        self.by_command.insert(key(&order.command_id), idx);
+        self.orders.push(order);
+        idx
+    }
+
     /// Applies an engine-sourced state. A terminal order ignores it; an `unknown` order takes it and is
     /// marked late. Returns the changed order.
     fn resolve(&mut self, idx: usize, state: State, ts_event: Option<u64>) -> Option<&mut Order> {
@@ -599,10 +611,7 @@ impl OrderBook {
             && inner.orders.iter().any(|order| {
                 order.account == new.account
                     && order.closes_position.as_ref() == Some(position_id)
-                    && matches!(
-                        order.state,
-                        State::Forwarded | State::Received | State::Submitted | State::Accepted
-                    )
+                    && order.state.is_working()
             })
         {
             return Submitted::CloseInFlight;
@@ -615,9 +624,7 @@ impl OrderBook {
             ts_gateway: Some(now_ns()),
             ts_event: None,
         });
-        let idx = inner.orders.len();
-        inner.by_command.insert(key, idx);
-        inner.orders.push(order.clone());
+        inner.insert_order(order.clone());
         self.publish(&order);
         Submitted::New(Box::new(order))
     }
@@ -834,15 +841,98 @@ impl OrderBook {
         self.apply_engine_with_close(msg, None)
     }
 
-    /// An engine-created CLX closing order is first recorded on an actual order event. Its plan
-    /// supplies the target and the close contract supplies the order type and reduce-only property.
+    /// A reported order supplies the canonical account and instrument kind for a restored snapshot,
+    /// or the target and close parameters for an engine-created CLX order's first event.
     pub(crate) fn apply_engine_with_close(
         &self,
         msg: &EngineMessage,
-        close: Option<NewOrder>,
+        reported_order: Option<NewOrder>,
     ) -> Vec<String> {
         let mut inner = self.lock();
         let changed = match msg {
+            EngineMessage::OrderSnapshot {
+                command_id,
+                symbol,
+                client_order_id,
+                venue_order_id,
+                side,
+                order_type,
+                quantity,
+                price,
+                trigger_price,
+                status,
+                filled_qty,
+                avg_px,
+                custody,
+                stop_in_market,
+                reduce_only,
+                closes_position,
+                ts_event,
+                ..
+            } => {
+                let Some(seed) = reported_order else {
+                    eprintln!("ignored order_snapshot {command_id}: account is not configured");
+                    return Vec::new();
+                };
+                let id = key(command_id);
+                if inner.by_sub_command.contains_key(&id) || inner.clx_ids.contains(&id) {
+                    eprintln!("ignored order_snapshot {command_id}: command id is reserved");
+                    return Vec::new();
+                }
+                let state = State::from(*status);
+                let idx = if let Some(&idx) = inner.by_command.get(&id) {
+                    if inner.orders[idx].account != seed.account {
+                        eprintln!(
+                            "ignored order_snapshot {command_id}: order belongs to another account"
+                        );
+                        return Vec::new();
+                    }
+                    if inner.orders[idx].state.is_terminal() {
+                        return Vec::new();
+                    }
+                    if inner.orders[idx].state != state {
+                        inner.resolve(idx, state, Some(*ts_event));
+                    }
+                    if inner.orders[idx].state.is_terminal() {
+                        inner.supersede_open_commands(idx, Some(*ts_event));
+                    }
+                    idx
+                } else {
+                    inner.insert_order(
+                        NewOrder {
+                            command_id: command_id.clone(),
+                            ..seed.clone()
+                        }
+                        .into_order(HistoryEntry {
+                            state,
+                            ts_gateway: None,
+                            ts_event: Some(*ts_event),
+                        }),
+                    )
+                };
+                let order = &mut inner.orders[idx];
+                order.command_id = command_id.clone();
+                order.kind = seed.kind;
+                order.symbol = symbol.clone();
+                order.client_order_id = Some(client_order_id.clone());
+                order.venue_order_id = venue_order_id.clone();
+                order.side = match side {
+                    tickbrew_proto::Side::Buy => "buy",
+                    tickbrew_proto::Side::Sell => "sell",
+                }
+                .into();
+                order.order_type = order_type.as_str().into();
+                order.quantity = quantity.clone();
+                order.price = price.clone();
+                order.trigger_price = trigger_price.clone();
+                order.filled_quantity = Some(filled_qty.clone());
+                order.avg_px = avg_px.clone();
+                order.custody = *custody;
+                order.stop_in_market = *stop_in_market;
+                order.reduce_only = *reduce_only;
+                order.closes_position = closes_position.clone();
+                Some(order.clone())
+            }
             EngineMessage::CommandReceived {
                 command_id,
                 client_order_id,
@@ -895,7 +985,7 @@ impl OrderBook {
                         return Vec::new();
                     }
                     idx
-                } else if let Some(close) = close {
+                } else if let Some(close) = reported_order {
                     let idx = inner.orders.len();
                     let order = close.into_order(HistoryEntry {
                         state,
@@ -1129,6 +1219,294 @@ mod tests {
         }
     }
 
+    fn restored_snapshot(id: &str) -> EngineMessage {
+        serde_json::from_value(json!({
+            "v":1,"type":"order_snapshot","command_id":id,"account":"SIM-001",
+            "symbol":"RESTORED","client_order_id":"O-restored","venue_order_id":"V-restored",
+            "side":"sell","order_type":"stop_limit","quantity":"10","price":"102",
+            "trigger_price":"101","status":"partially_filled","filled_qty":"2","avg_px":"100",
+            "custody":"local","stop_in_market":null,"reduce_only":true,"closes_position":"P-1",
+            "ts_event":42,"ts_init":43
+        }))
+        .unwrap()
+    }
+
+    fn restore(book: &OrderBook, msg: &EngineMessage, account: Option<&str>) {
+        book.apply_engine_with_close(
+            msg,
+            account.map(|account| NewOrder {
+                account: account.into(),
+                ..new_order("unused")
+            }),
+        );
+    }
+
+    #[test]
+    fn restored_order_is_published_followed_and_cancelable() {
+        let hub = Hub::default();
+        let book = OrderBook::new(hub.clone());
+        book.set_link_up();
+        let (_, mut account_rx) = book.snapshot_and_subscribe("SIM-001");
+        let mut order_rx = hub.subscribe(&order_topic("SIM-001", "aa"));
+        restore(&book, &restored_snapshot("AA"), Some("SIM-001"));
+        let order = book.order_of_account("SIM-001", "aa").unwrap();
+        let value = serde_json::to_value(&order).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "command_id":"AA","path":"SIM-001","symbol":"RESTORED","side":"sell",
+                "order_type":"stop_limit","quantity":"10","price":"102","trigger_price":"101",
+                "state":"partially_filled","client_order_id":"O-restored","venue_order_id":"V-restored",
+                "filled_quantity":"2","avg_px":"100","fills":[],"reason":null,"unknown_reason":null,
+                "late":false,"stop_in_market":null,"reduce_only":true,"closes_position":"P-1",
+                "converted_from":null,"converted_to":null,"custody":"local","commands":[],
+                "history":[{"state":"partially_filled","ts_event":42}]
+            })
+        );
+        assert_eq!(order.kind, "cfd");
+        assert_eq!(*account_rx.try_recv().unwrap(), update_message(&order));
+        assert_eq!(*order_rx.try_recv().unwrap(), update_message(&order));
+        assert!(account_rx.try_recv().is_err());
+        assert!(order_rx.try_recv().is_err());
+        assert!(matches!(
+            book.dispatch("SIM-001", "aa", CommandOp::Cancel, "cancel", None),
+            Dispatched::New(_, _)
+        ));
+        assert_eq!(
+            book.order_of_account("SIM-001", "aa")
+                .unwrap()
+                .commands
+                .len(),
+            1
+        );
+        book.apply_engine(&event(
+            OrderEventKind::Canceled,
+            OrderStatus::Canceled,
+            "aa",
+        ));
+        assert_eq!(
+            book.order_of_account("SIM-001", "aa").unwrap().state,
+            State::Canceled
+        );
+        book.apply_engine(&event(
+            OrderEventKind::Accepted,
+            OrderStatus::Accepted,
+            "unknown",
+        ));
+        assert_eq!(book.orders_of("SIM-001").len(), 1);
+    }
+
+    #[test]
+    fn terminal_restored_snapshot_supersedes_open_commands() {
+        for state in [
+            CommandState::Forwarded,
+            CommandState::Received,
+            CommandState::Pending,
+        ] {
+            let hub = Hub::default();
+            let book = OrderBook::new(hub.clone());
+            working(&book);
+            assert!(matches!(cancel(&book, "c1"), Dispatched::New(..)));
+            assert!(matches!(modify(&book, "m1"), Dispatched::New(..)));
+            for id in ["c1", "m1"] {
+                if state == CommandState::Received {
+                    book.apply_engine(&EngineMessage::CommandReceived {
+                        command_id: id.into(),
+                        client_order_id: "O-1".into(),
+                        duplicate: false,
+                    });
+                } else if state == CommandState::Pending {
+                    let (kind, status) = if id == "c1" {
+                        (OrderEventKind::PendingCancel, OrderStatus::PendingCancel)
+                    } else {
+                        (OrderEventKind::PendingUpdate, OrderStatus::PendingUpdate)
+                    };
+                    book.apply_engine(&cause(kind, status, id, None));
+                }
+            }
+            let before = book.order_of_account("SIM-001", "aa").unwrap();
+            assert!(before.commands.iter().all(|c| c.state == state));
+            let (_, mut rx) = book.order_snapshot_and_subscribe("SIM-001", "aa").unwrap();
+            let mut value = serde_json::to_value(restored_snapshot("aa")).unwrap();
+            value["status"] = json!("filled");
+            let snapshot = serde_json::from_value(value).unwrap();
+            restore(&book, &snapshot, Some("SIM-001"));
+            let order = book.order_of_account("SIM-001", "aa").unwrap();
+            assert_eq!(order.state, State::Filled);
+            assert!(!order.late);
+            assert_eq!(order.history.len(), before.history.len() + 1);
+            for (command, old) in order.commands.iter().zip(&before.commands) {
+                assert_eq!(command.state, CommandState::Superseded);
+                assert_eq!(command.history.len(), old.history.len() + 1);
+                assert_eq!(
+                    command.history.last().unwrap().state,
+                    CommandState::Superseded
+                );
+                assert_eq!(command.history.last().unwrap().ts_event, Some(42));
+                assert!(!command.late);
+                assert!(command.reason.is_none());
+                assert!(command.unknown_reason.is_none());
+            }
+            assert_eq!(*rx.try_recv().unwrap(), update_message(&order));
+            assert!(rx.try_recv().is_err());
+            restore(&book, &snapshot, Some("SIM-001"));
+            assert!(rx.try_recv().is_err());
+            assert_eq!(
+                serde_json::to_value(book.order_of_account("SIM-001", "aa").unwrap()).unwrap(),
+                serde_json::to_value(order).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn restored_snapshot_updates_working_order_and_notifies_watchers() {
+        let hub = Hub::default();
+        let book = OrderBook::new(hub.clone());
+        working(&book);
+        let before = book.order_of_account("SIM-001", "aa").unwrap();
+        assert_eq!(before.state, State::Accepted);
+        let (_, mut account_rx) = book.snapshot_and_subscribe("SIM-001");
+        let (_, mut order_rx) = book.order_snapshot_and_subscribe("SIM-001", "aa").unwrap();
+        restore(&book, &restored_snapshot("aa"), Some("SIM-001"));
+        let order = book.order_of_account("SIM-001", "aa").unwrap();
+        assert_eq!(order.state, State::PartiallyFilled);
+        assert!(!order.late);
+        assert_eq!(order.history.len(), before.history.len() + 1);
+        assert_eq!(order.history.last().unwrap().state, State::PartiallyFilled);
+        assert_eq!(order.history.last().unwrap().ts_event, Some(42));
+        assert_eq!(*account_rx.try_recv().unwrap(), update_message(&order));
+        assert_eq!(*order_rx.try_recv().unwrap(), update_message(&order));
+        assert!(account_rx.try_recv().is_err());
+        assert!(order_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn restored_snapshot_preserves_stop_in_market() {
+        for policy in ["reject", "market"] {
+            let book = OrderBook::new(Hub::default());
+            let mut value = serde_json::to_value(restored_snapshot("aa")).unwrap();
+            value["stop_in_market"] = json!(policy);
+            value["custody"] = json!("venue");
+            value["closes_position"] = Value::Null;
+            restore(
+                &book,
+                &serde_json::from_value(value).unwrap(),
+                Some("SIM-001"),
+            );
+            let order = book.order_of_account("SIM-001", "aa").unwrap();
+            assert_eq!(
+                serde_json::to_value(order).unwrap()["stop_in_market"],
+                policy
+            );
+        }
+    }
+
+    #[test]
+    fn restored_snapshot_replaces_fields_and_resolves_unknown_only_once() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        book.submit(new_order("aa"));
+        book.link_lost();
+        let before = book.order_of_account("SIM-001", "aa").unwrap();
+        restore(&book, &restored_snapshot("AA"), Some("SIM-001"));
+        let order = book.order_of_account("SIM-001", "aa").unwrap();
+        assert!(order.late);
+        assert_eq!(order.history.len(), before.history.len() + 1);
+        assert_eq!(order.history.last().unwrap().ts_event, Some(42));
+        assert_eq!(order.state, State::PartiallyFilled);
+        assert_eq!(order.symbol, "RESTORED");
+        assert_eq!(order.side, "sell");
+        assert_eq!(order.order_type, "stop_limit");
+        assert_eq!(order.quantity, "10");
+        assert_eq!(order.price.as_deref(), Some("102"));
+        assert_eq!(order.trigger_price.as_deref(), Some("101"));
+        assert_eq!(order.client_order_id.as_deref(), Some("O-restored"));
+        assert_eq!(order.venue_order_id.as_deref(), Some("V-restored"));
+        assert_eq!(order.filled_quantity.as_deref(), Some("2"));
+        assert_eq!(order.avg_px.as_deref(), Some("100"));
+        assert_eq!(order.custody, Custody::Local);
+        assert_eq!(order.stop_in_market, None);
+        assert!(order.reduce_only);
+        assert_eq!(order.closes_position.as_deref(), Some("P-1"));
+        let mut value = serde_json::to_value(restored_snapshot("aa")).unwrap();
+        value["price"] = Value::Null;
+        value["trigger_price"] = Value::Null;
+        value["venue_order_id"] = Value::Null;
+        value["avg_px"] = Value::Null;
+        value["closes_position"] = Value::Null;
+        value["reduce_only"] = json!(false);
+        restore(
+            &book,
+            &serde_json::from_value(value).unwrap(),
+            Some("SIM-001"),
+        );
+        let repeated = book.order_of_account("SIM-001", "AA").unwrap();
+        assert_eq!(repeated.history.len(), order.history.len());
+        assert!(repeated.price.is_none());
+        assert!(repeated.trigger_price.is_none());
+        assert!(repeated.venue_order_id.is_none());
+        assert!(repeated.avg_px.is_none());
+        assert!(repeated.closes_position.is_none());
+        assert!(!repeated.reduce_only);
+        assert!(repeated.late);
+    }
+
+    #[test]
+    fn restored_snapshots_ignore_terminal_unknown_account_and_id_collisions() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        book.submit(new_order("aa"));
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "aa"));
+        book.submit(new_order("bb"));
+        assert!(matches!(
+            book.dispatch("SIM-001", "bb", CommandOp::Cancel, "cancel", None),
+            Dispatched::New(_, _)
+        ));
+        assert!(matches!(
+            book.dispatch(
+                "SIM-001",
+                "bb",
+                CommandOp::Modify,
+                "modify",
+                Some(Requested {
+                    quantity: None,
+                    price: Some("99".into()),
+                    trigger_price: None,
+                    stop_in_market: StopInMarket::Reject,
+                })
+            ),
+            Dispatched::New(_, _)
+        ));
+        assert!(book.reserve_clx("panic"));
+        let before = serde_json::to_value(book.orders_of("SIM-001")).unwrap();
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        for id in ["AA", "CANCEL", "MODIFY", "PANIC"] {
+            restore(&book, &restored_snapshot(id), Some("SIM-001"));
+        }
+        restore(&book, &restored_snapshot("new"), None);
+        restore(&book, &restored_snapshot("BB"), Some("OTHER"));
+        assert_eq!(
+            serde_json::to_value(book.orders_of("SIM-001")).unwrap(),
+            before
+        );
+        assert!(book.orders_of("OTHER").is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn restored_close_reserves_its_position() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        restore(&book, &restored_snapshot("aa"), Some("SIM-001"));
+        assert!(matches!(
+            book.submit(NewOrder {
+                closes_position: Some("P-1".into()),
+                ..new_order("bb")
+            }),
+            Submitted::CloseInFlight
+        ));
+    }
+
     #[test]
     fn closing_orders_reserve_the_position_while_in_flight() {
         let book = OrderBook::new(Hub::default());
@@ -1192,6 +1570,46 @@ mod tests {
         };
         let plain = serde_json::to_value(&*plain).unwrap();
         assert_eq!(plain.get("closes_position"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn closing_orders_keep_the_reservation_until_filled_but_allow_unknown_retries() {
+        let book = OrderBook::new(Hub::default());
+        book.set_link_up();
+        let close = |id: &str| NewOrder {
+            closes_position: Some("P-1".into()),
+            order_type: "market".into(),
+            price: None,
+            stop_in_market: None,
+            ..new_order(id)
+        };
+        assert!(matches!(book.submit(close("aa")), Submitted::New(_)));
+        for (kind, status) in [
+            (
+                OrderEventKind::PartiallyFilled,
+                OrderStatus::PartiallyFilled,
+            ),
+            (OrderEventKind::PendingCancel, OrderStatus::PendingCancel),
+        ] {
+            book.apply_engine(&event(kind, status, "aa"));
+            assert!(
+                matches!(book.submit(close("bb")), Submitted::CloseInFlight),
+                "a close in {status:?} must reserve the position"
+            );
+            assert!(matches!(book.submit(close("aa")), Submitted::Duplicate(_)));
+            assert!(book.order_of_account("SIM-001", "bb").is_none());
+        }
+        book.apply_engine(&event(OrderEventKind::Filled, OrderStatus::Filled, "aa"));
+        assert!(matches!(book.submit(close("bb")), Submitted::New(_)));
+        book.deadline_expired("bb");
+        let unknown = book.order_of_account("SIM-001", "bb").unwrap();
+        assert_eq!(unknown.state, State::Unknown);
+        assert_eq!(unknown.unknown_reason, Some(UnknownReason::DeadlineExpired));
+        assert!(matches!(book.submit(close("cc")), Submitted::New(_)));
+        assert_eq!(
+            serde_json::to_value(book.order_of_account("SIM-001", "bb").unwrap()).unwrap(),
+            serde_json::to_value(unknown).unwrap()
+        );
     }
 
     fn event(kind: OrderEventKind, status: OrderStatus, id: &str) -> EngineMessage {

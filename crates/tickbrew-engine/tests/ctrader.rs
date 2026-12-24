@@ -723,7 +723,19 @@ fn an_order_for_the_ctrader_account_reaches_the_venue_and_its_refusal_comes_back
         |_, b| {
             b["orders"].as_array().is_some_and(|o| {
                 o.iter().any(|o| {
-                    o["command_id"] == id && o["state"] != "forwarded" && o["state"] != "received"
+                    o["command_id"] == id
+                        && matches!(
+                            o["state"].as_str(),
+                            Some(
+                                "filled"
+                                    | "canceled"
+                                    | "expired"
+                                    | "denied"
+                                    | "rejected"
+                                    | "refused"
+                                    | "unknown"
+                            )
+                        )
                 })
             })
         },

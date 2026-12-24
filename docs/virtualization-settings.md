@@ -22,10 +22,54 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
   rights).
 - `read` and `watch` with the `read` right: the current settings, every key with its value and whether it is the
   default.
-- `exec {"op":"set","settings":{...}}`: owner only (like `grant`), partial update, validated as a whole: if one key is
-  invalid, nothing changes and the reply names the key and the reason. The reply is the full new settings.
+- `exec {"op":"set","command_id":"<uuid>","settings":{...}}`: owner only (like `grant`), partial update, validated
+  as a whole: if one key is invalid, nothing changes and the reply names the key and the reason. The reply is the read
+  body plus the `command_id` (`docs/gateway-api-v1.md` § `<account>/settings`).
 - A change applies to intents received after it; working orders and open positions are not touched by a change.
-- Persisted by the engine with its account configuration, so they survive a restart.
+- Persisted by the engine in its own settings file, so they survive a restart (§ Storage). The engine's account
+  configuration is not the place: `tickbrew serve` writes `engine-config.json` again at every start, in the runtime
+  directory, which does not survive a reboot.
+- Not the Gateway's per-user `settings` (`docs/gateway-api-v1.md` § Configuration, for example `stop_in_market`): those
+  are one user's preferences, read from the Gateway configuration; these are the account's, set by its owner and
+  enforced by the engine for everyone who trades it.
+
+## Storage
+
+- File: given to the engine with `--settings-file <path>` (`docs/protocol-v1.md` § Engine command line).
+  `tickbrew serve` passes `<state-dir>/account-settings.json` (`docs/gateway-api-v1.md` § Process and topology,
+  `--state-dir`).
+- Format (JSON, mode `0600`): `{"v":1,"accounts":{"<account wire id>":{"<key>":"<value>",...}}}`, no other top-level
+  field. Only keys set to a value other than their default are written; a key that is absent has its default; an
+  account whose keys are all at their defaults is omitted. Accounts are written in sorted order.
+- Startup, before NautilusTrader starts and before the socket is bound:
+  1. Open (creating if needed, mode `0600`, close-on-exec) `<path>.lock` and take a non-blocking exclusive `flock`
+     on it, retrying on `EINTR`, held for the engine's whole life. `<path>.lock` is never removed. If another process
+     holds it, the engine refuses to start and names the file.
+  2. Read `<path>`. Only "file not found" means every account has its defaults; any other error opening or reading
+     it stops the engine.
+  3. The file must parse, have `"v":1` and no other top-level field. For each configured account in it, every key
+     must be known and every value valid, and the support checks of `set` (§ Values accepted in this version) apply:
+     a persisted value the account cannot honor stops the engine, never silently falls back. An account in the file
+     that is not configured must be an object of string values; it is kept verbatim (no key or value check) and
+     written back unchanged by later saves, with one log line at startup.
+  4. A failure in any step stops the engine with exit status `2` (as an invalid `--config`) and a message naming the
+     file and the problem: settings are never silently reset to their defaults, since that would change how orders
+     execute.
+- A `set` saves the whole file before it takes effect: remove a leftover `<path>.tmp` (unlink, never following a
+  symlink), create `<path>.tmp` new (`create_new`, mode `0600`), write the content, `sync_all` it, then rename it over
+  `<path>`. Any failure up to and including the rename removes `<path>.tmp` when it exists, leaves the file and the
+  settings in memory unchanged, and refuses the set (`settings_not_saved`). The rename is the commit point: after it
+  the engine fsyncs the directory (a failure there is logged as a warning, never reported as "nothing changed"), then
+  applies the new settings in memory and answers with them.
+- Without `--settings-file` (tests, a manually started engine) settings are kept in memory only and every
+  `account_settings` line says `"persisted": false`; they are lost at restart.
+
+## Values accepted in this version
+
+`set` refuses with `unsupported_setting` and a reason, never ignores: `position_mode = netting` until the netting
+execution (T7 of `odd/tasks/phase2-clx-netting.md`) exists for the account's connector, and `virtual_stops = venue`
+(S7). Every other value of the table below is accepted and stored; the netting keys take effect only with
+`position_mode = netting`. The same checks apply to a configured account's values read from the file at startup.
 
 ## TickBrew settings (every connector)
 

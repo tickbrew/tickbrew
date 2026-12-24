@@ -105,9 +105,9 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a pending | `0d1e08c` |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) CLI probes done (L19, Codex `gpt-6.1-sol`, Risk: none); (a), (e), (f) Gateway probes pending | `114a62c`, `411bb23` |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -385,3 +385,128 @@ strategy applies when the maintainer asks to publish.
   loads only BTCUSD), no other error or warning. Observation: an `exec` submit returned exit 0 with the order still
   `submitted` (the contract follows it only until it leaves `forwarded`/`received`), and it was `filled` or `accepted`
   seconds later. Session stopped; no TickBrew process left.
+- **L21 (2026-12-20, maintainer choice and note, verbatim).** Question: which Codex model is the auxiliary writer's
+  default. Choice: "6.1 por defecto (Recomendado)". Note: "Usa 6.1, no hay razón de seguir evaluando 6.2 dado que
+  Codex no nos servirá mas al acabar su ciclo de suscripción mensual.  Cuando este termine, lo recomendable será mas
+  bien evaluar como podemos usar Gemini (agy) para intercalar trabajos de escritura/revisión.  A mi entender
+  tendriamos que desarrollar un modelo en el que cuando a Claude le toque ser el escritor, Gemini sea el revisor y
+  cuando Gemini escriba (tendremos que evaluar que modelo y esfuerzo nos conviene en su propio entorno agy) sea Claude
+  el revisor., pero este flujo de trabajo lo evaluaremos hasta que ya no tengamos a Codex de soporte." Orchestrator:
+  `tools/codex/write.sh` defaults to `gpt-6.1-sol`; `CLAUDE.md` role chain updated (6.2 only when a 6.1 unit fails).
+  Figures (`/var/tmp/tickbrew-phase2/codex/metrics.md`): per changed line the two models are equal on large units;
+  6.1's floor per run is about 0.8-1 M tokens against 3-5 M for 6.2, which dominates small units. The writer/reviewer
+  alternation (Claude writes and Gemini reviews; Gemini writes and Claude reviews) is deferred until Codex ends.
+- **L22 (2026-12-20, orchestrator).** T8 (f) closed. CLI correction batch `bd94a6c` (Codex `gpt-6.1-sol`, 0.95 M
+  tokens): the serve environment test runs without `fault-switches` (RED: 0 tests listed without the feature), the
+  PTY test waits for the open position, `python3` `expect`, `children_of`. Gateway and engine unit `9f7a8f0` (Codex
+  `gpt-6.2-sol`, 4.99 M tokens, launched before L21): e2e `panic_close_requires_authentication_at_root_and_account`
+  (401 at `adapter:/` and the account path, no token and invalid token, nothing sent) and
+  `panic_close_evicted_id_conflicts_with_every_order_command` (65 CLX runs evict the id; `submit`, `cancel`,
+  `modify`, `close` in other letter cases are 409, nothing sent) passed on the base; engine fix, RED "left: clx.1,
+  right: client-cancel": in `clx_send_cancels` the `PendingCancel` branch now adopts the registry's recorded client
+  cancel id (announced, `adopted`), and without one keeps its own child id. Risk: none (reporting of an adopted id;
+  no send path changes). Orchestrator at `9f7a8f0`: workspace 690 passed, 0 failed; cli `fault-switches` 56 passed;
+  clippy `-D warnings` clean (`t8f-gw-suite.log`). Neon `review-t8f-gw.md`: NO BLOCKERS, no findings; recheck
+  `review-t8f-cli-recheck.md`: 4/4 FIXED, NO BLOCKERS. T8 (e) mapped (`scout-t8ae.md`): on reconnect the engine
+  replays account updates, balances and positions after `hello` but no orders, and the Gateway drops order events
+  whose `command_id` it does not know (`orders.rs` `apply_engine_with_close`), so restored orders are invisible:
+  it needs a protocol design (orchestrator) before a writer. T8 (a) launched on Codex `gpt-6.1-sol`
+  (`t8a-prompt.md`): a close is in flight while another closing order is neither terminal nor `unknown`.
+- **L23 (2026-12-20, orchestrator).** T8 (a) `ceb0660` (Codex `gpt-6.1-sol`, 0.77 M tokens; RED unit "a close in
+  PartiallyFilled must reserve the position", e2e `(202, None)` against `(409, Some("conflict"))`): a close is in
+  flight while another closing order of the same account and position is neither terminal nor `unknown`
+  (`State::is_working`); `unknown` allows a manual retry; `docs/gateway-api-v1.md` updated. Orchestrator: workspace
+  692 passed, 0 failed; clippy clean (`t8a-suite.log`). Neon (`review-t8a.md`): no defect in the guard. Risk: item 2
+  → the feature's independent verifier. T8 (e): contract `a2728c7` (`docs/protocol-v1.md` § Restored orders and
+  § `order_snapshot`, `docs/gateway-api-v1.md` restored orders): the engine tags each order it creates with
+  NautilusTrader tags (NautilusTrader 0.69's Redis cache saves `OrderInitialized` with its tags and restores the
+  order from it), rebuilds its order table at startup from them, and announces open orders with `order_snapshot`
+  after `hello`; the Gateway creates unknown ones. Neon on the contract: blocker (an order held by the
+  `OrderEmulator` has no NautilusTrader account id) and 7 majors and minors (close by `command_id` does not exist,
+  snapshot nullability, `initialized` status, released order type, Gateway conflict and update rules, `ts_init`,
+  stale lines), all applied in `e0481b8` (`tickbrew.account` tag, `initialized` excluded, submitted order type).
+  Engine unit e1 (Codex `gpt-6.1-sol`, 4.31 M tokens, about 25 min, +746 -41) ran on `a2728c7` and reported the same
+  two gaps independently; correction batch on `e0481b8` running (`t8e1-fix-prompt.md`). The writer's sandbox cannot
+  create the cTrader fixtures in `/var/tmp` (12 `ctrader.rs` tests); the orchestrator runs that suite. Risk for T8
+  (e): item 1 escalated (adds content NautilusTrader persists; a new engine message) → the feature's independent
+  verifier.
+- **L24 (2026-12-20, orchestrator).** T8 (e) built. Engine `47cf183` (Codex `gpt-6.1-sol`, e1 plus its contract
+  correction, 7.1 M tokens): tags `tickbrew.command`, `tickbrew.account`, `tickbrew.closes`,
+  `tickbrew.stop_in_market`; startup rebuild (untagged, unknown-account and `initialized` orders logged and
+  skipped); `order_snapshot` kept in the engine's retained state and replayed after `hello`, each live event sent with
+  its updated snapshot under the replay locks. Orchestrator: workspace 701/0, `fault-switches` cli 56/0, Valkey
+  restart test (`TICKBREW_TEST_VALKEY`, throwaway `valkey-server`) 1/0, clippy clean. Neon (`review-t8e1.md`): 2
+  blockers confirmed in the code (a private startup registry synced late by `AttachRegistry`: a conversion could
+  mint `O-<date>-000001` from sequence 0, a restored close ending before the attach left a stale reservation;
+  `handle_connection` overwrote the snapshot's `ts_init` with the engine clock), a major (tests) and a minor (a
+  released local `stop_limit` in the venue trigger watch); fixed `dbc4b7c` (Codex, 5.1 M tokens: one registry created
+  before the node starts and seeded before ready, `AttachRegistry` removed, snapshots verbatim). Its hunk in
+  `tests/protocol.rs` was rejected: it made the CLX adoption assertions of
+  `panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position` conditional; the original test
+  passed 10/10 with the fix. Gateway `8862d17` (Codex, 1.37 M tokens): adoption per `docs/gateway-api-v1.md`; Neon
+  (`review-t8e2.md`) NO BLOCKERS, 2 majors (a `403 | 404` assertion, `modify` of a restored order untested) and 2
+  minors (a terminal snapshot did not supersede open commands; coverage), fixed `cec1ece` (RED `Forwarded` against
+  `Superseded`). Orchestrator at `cec1ece`: workspace 714 passed, 0 failed (`--no-fail-fast`); Valkey test 1/0;
+  clippy clean. Flaky pre-existing test, follow-up for a writer: `ctrader.rs`
+  `an_order_for_the_ctrader_account_reaches_the_venue_and_its_refusal_comes_back` failed once ("left: submitted,
+  right: rejected"): it waits for the first state after `received` and then expects `rejected`; 5/5 passes with
+  the fixes and 5/5 on `8862d17`; it should wait for a terminal state. Neon recheck (`review-t8e-recheck.md`):
+  registry FIXED, `ts_init` FIXED, released `stop_limit` FIXED, tests PARTIAL (`cause_command_id` of a cancel of a
+  restored order is asserted only in the ignored Valkey test, which the orchestrator ran: 1/0; follow-up minor: an
+  always-run test), Gateway fixes NO BLOCKERS. Next: the feature's independent verifier for T8 (a) and (e) (Risk items 2 and 1) with
+  executed evidence, then T6, T7, T9. Claude session quota at 34%: handoff (rule 9).
+- **L25 (2026-12-20, orchestrator).** New thread from handoff #85. Codex worktrees reset to `a79159d` after checking
+  their diffs were landed (only the L24-rejected `tests/protocol.rs` hunk differed; patches kept in
+  `/var/tmp/tickbrew-phase2/codex/`). Evidence for the feature verifier of T8 (a) and (e) generated at `a79159d`
+  (`/var/tmp/tickbrew-phase2/t8v/`): Gateway 84 + 2 passed, e2e `close_` 18/0, e2e `restored` 1/0, engine `restored`
+  9/0, Valkey restart 1/0. Follow-ups of L24 on Codex `gpt-6.1-sol` (tests only, Risk: none; inside `#[cfg(test)]` and
+  `tests/ctrader.rs`): the cTrader refusal test now waits for a terminal state (`filled`, `canceled`, `expired`,
+  `denied`, `rejected`, `refused`, `unknown`); new always-run
+  `restored_modify_and_cancel_events_keep_their_cause_command_ids` (through the Unix server and the node's event
+  conversion, no Valkey; RED shown as a negative control); two restored fixtures serialized (one `LiveNode` per
+  process). T6 design: the scout found that `tickbrew serve` writes `engine-config.json` again at every start in the
+  runtime directory, so "persisted with its account configuration" (T2 contract) would not survive a reboot. Decision
+  (technical, inside S7): the engine keeps the settings in its own file, `--settings-file` (`serve --state-dir`,
+  default `$XDG_STATE_HOME/tickbrew`), written atomically under an exclusive lock; an unreadable file stops the engine
+  (never a silent reset to defaults); without the flag settings are in memory and say `persisted: false`. Wire:
+  `account_settings` (retained, replayed after `hello`, the answer to a set) and `set_account_settings` (validated as a
+  whole; new codes `unsupported_setting`, `settings_not_saved`); Gateway `<account>/settings` read/watch with `read`,
+  `exec set` owner only before the body is parsed, 5000 ms answer deadline, `202 unknown` on a lost answer, never
+  resent. In this version `position_mode = netting` (until T7) and `virtual_stops = venue` are `unsupported_setting`.
+  The CLI's `clx` skips its confirmation only for one account whose `warnings` is `off` (a failed read asks);
+  `clx --all` asks unless `--yes`. Contracts: `docs/virtualization-settings.md` § Storage and § Values accepted in this
+  version, `docs/protocol-v1.md` § `account_settings`, § `set_account_settings`, § Engine command line,
+  `docs/gateway-api-v1.md` § `<account>/settings`, § Process and topology.
+- **L26 (2026-12-20, orchestrator).** Feature verifier for T8 (a) and (e) (`tools/agy/verify.sh`, Gemini Helium high,
+  base `688d573`, `/var/tmp/tickbrew-phase2/verify-t8ae.md`) with executed evidence (`/var/tmp/tickbrew-phase2/t8v/`:
+  Gateway 84 + 2, e2e `close_` 18, e2e `restored` 1, engine lib 82 and `restored` 10 at `fa3369a`, `snapshot` 5,
+  `pending_cancel` 2, Valkey restart 1, cTrader 13 and the refusal test 5/5 at `fa3369a`, workspace 714 passed 0
+  failed at `a79159d`): S2 PASS, S11 (a) PASS, S11 (e) PASS; other `S#` out of this run's scope. Minors, not fixed:
+  (1) confirmed in `node.rs` `order_snapshot`: a released local `stop` or `stop_limit` (custody `venue` after release)
+  is snapshotted with `stop_in_market: "reject"` while the Gateway's record of a local order says `null`
+  (`docs/gateway-api-v1.md` § Local custody), so a reconnect changes that field; (2) a modify after release is not in
+  the snapshot's `quantity`/`price` (the contract says "before any release"); (3) the Gateway accepts a terminal
+  snapshot for an unknown `command_id` (unreachable from a conforming engine). Regression probes for a later tests
+  unit: every working state reserves the position (`Submitted::CloseInFlight`) and every terminal state and `unknown`
+  does not; a same-state snapshot adds no history and keeps `late`; a terminal snapshot for an unknown id; an
+  ignored e2e restart through `tickbrew serve` with `cache_database`. Inventory: `gateway,orders,restored orders after
+  engine restart` and `gateway,positions,second close refused while one is working` added as `verified`.
+- **L27 (2026-12-20, orchestrator).** Neon on the T6 contract `0d1e08c` (`/var/tmp/tickbrew-phase2/review-t6-contract.md`):
+  4 blockers, 4 majors, 4 minors; the load-bearing claims checked in the code (`link.rs` hands every engine `error`
+  to CLX, then to orders, by `command_id` alone; tests start `serve` with `--runtime-dir` only; `exec` exits 0 on a
+  `202` without `order` or `command`). All applied: (B1) a set's `command_id` joins the Gateway's shared
+  case-insensitive registry and stays reserved, any reuse is `409`; (B2) the save uses `create_new` for `<path>.tmp`,
+  `sync_all`, and the rename as the commit point (a directory fsync failure after it is a warning, never "nothing
+  changed"); (B3) `--state-dir` follows XDG (empty or relative `XDG_STATE_HOME` ignored, neither variable is an error),
+  gets the runtime directory's checks, is a usage error with `--no-spawn-engine`, and every serve test harness passes
+  its own (T6b); (B4) CLI: a set's `202 unknown` exits 5, `500 settings_not_saved` exits 3, `exec` generates a missing
+  set `command_id` (T6c); (M1) startup locks and loads before NautilusTrader and the socket, applies `set`'s support
+  checks to configured accounts, keeps unconfigured ones verbatim, only "not found" means defaults, exit 2; (M2)
+  read is `404` until announced, settings keyed by wire id, watch emits on every announcement; (M3) the lock is
+  non-blocking, `0600`, close-on-exec, never removed; (M4) every other engine error on a set is `400`, an oversized
+  line is `400`; minors: request and reply in `docs/virtualization-settings.md`, one replay order (`account_update`,
+  `account_balance`, `position_event`, `account_settings`, `order_snapshot`), the guarantees line, UUID and validation
+  order and command log, `path` instead of `account`, all-default accounts omitted and no other top-level field.
+  Neon recheck (`review-t6-contract-recheck.md`): all 12 FIXED, NO BLOCKERS; its two new minors applied (the first
+  invalid key in sorted key order, since `serde_json` maps are sorted here; the directory fsync before the answer).
+  Pre-existing note for T6b: the Gateway's `order_snapshot` reserved-id check must include settings ids.

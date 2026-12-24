@@ -143,6 +143,28 @@ it stops and loads it when it starts, so held orders survive a restart.
 - If the database cannot be reached at startup the engine exits nonzero with a message naming the host and port;
   there is no fallback to memory.
 
+#### Restored orders
+
+- Every order the engine creates (submit, close, conversion market order) carries NautilusTrader order tags that
+  NautilusTrader saves with the order (`OrderInitialized.tags`): always `tickbrew.command=<command_id>` and
+  `tickbrew.account=<account id>` (the wire account id: an order held by the `OrderEmulator` has no NautilusTrader
+  account id yet); `tickbrew.closes=<position_id>` for a close; `tickbrew.stop_in_market=market` when the order's
+  policy is `market`. Tags never reach a venue. They are the only TickBrew data kept with an order; nothing else is
+  persisted.
+- At startup, after NautilusTrader loads its state, the engine rebuilds its order table for every restored order that
+  carries `tickbrew.command`, is not closed and has left `initialized` (it has an `order_event` status): account from
+  `tickbrew.account`; symbol from the order; order type is the submitted type (the order's first
+  `OrderInitialized`, also after the `OrderEmulator` released it as another type); custody `local` when the order
+  was held by the `OrderEmulator`; `stop_in_market` and `closes_position` from the tags. From then on its events are
+  reported as `order_event` with that `command_id`, like any other order; events loaded from the database are not
+  reported again. Its `command_id` stays reserved (a new command reusing it is a duplicate or a conflict, as for a
+  live order); a cancel or modify may address it by that `command_id`; a restored close keeps its position's close
+  reservation; `panic_close` treats it like any other working order.
+- Logged once at startup with its `client_order_id`, and not reported: a restored order that is not closed and has
+  no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
+  that is still `initialized`. `panic_close` still cancels the ones on configured accounts.
+- Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
+
 ## Engine → Gateway
 
 ### `hello`
@@ -316,6 +338,52 @@ becomes a market order:
   check is made when the command is handled, not only when it is received, so a `modify_order` already queued when
   the conversion starts is also refused and never reaches NautilusTrader.
 
+### `order_snapshot`
+
+After `hello` (and the retained `account_update`, `account_balance`, `position_event` and `account_settings`
+messages), on every
+connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
+(not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
+the wire; none is lost or sent twice between them. An engine with no such order sends none.
+
+```json
+{"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
+ "client_order_id":"O-20261209-000001","venue_order_id":"SIM1-0-1","side":"buy","order_type":"stop",
+ "quantity":"10","price":null,"trigger_price":"101.25","status":"accepted","filled_qty":"0",
+ "avg_px":null,"custody":"venue","stop_in_market":"reject","reduce_only":false,"closes_position":null,
+ "ts_event":1765000001000000000,"ts_init":1765000001000100000}
+```
+
+- `status` uses the `order_event` status values. `ts_event` and `ts_init` are those of the order's last event (§ Value
+  rules: the engine adds no clock of its own).
+- `order_type` is the submitted type (as in the rebuilt order table). `quantity`, `price` and `trigger_price` are
+  the values of the last submit or modify, before any release by the `OrderEmulator`; `price` or `trigger_price` is
+  `null` when the submitted type has none.
+- `filled_qty` is `"0"` before the first fill; `avg_px` is `null` before the first fill. The snapshot carries no list
+  of earlier fills.
+- `venue_order_id` is `null` before the venue acknowledged the order. `closes_position` is the position a close
+  targets, else `null`. `stop_in_market` is `reject` or `market` for a `stop` or `stop_limit` with `venue` custody
+  that is not a close, else `null`. `reduce_only` is `true` for a close and for a `together` conversion's market
+  order.
+
+### `account_settings`
+
+The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
+connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
+retained `account_update`, every `account_balance`, every retained `position_event`, every `account_settings`, then
+every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
+command's `command_id`: it is the answer to the command.
+
+```json
+{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
+ "settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off",
+ "warnings":"on","virtual_stops":"emulated","external_positions":"apart"}}
+```
+
+- `settings` always holds every key with its current value, defaults included, so a key added later reaches an older
+  reader as an extra key.
+- `persisted` is `false` when the engine runs without `--settings-file`: the settings are lost at restart.
+
 ### `conversion`
 
 One per conversion step, after the event that caused it:
@@ -442,7 +510,9 @@ Codes: `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `u
 `unknown_position`, `not_owned` (`close_position`),
 `invalid_value` (also an empty, blank or repeated `panic_close` account list), `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
-market order), `busy` (second connection).
+market order), `busy` (second connection), `unsupported_setting` (`set_account_settings`: a valid value the
+account's connector or this version cannot honor; the message names the key and the reason), `settings_not_saved`
+(`set_account_settings`: the settings file could not be written; nothing changed).
 
 ### `pong`
 
@@ -529,8 +599,28 @@ closed twice, and a cancel in flight (a client's, or an earlier panic close's) i
 reported `not_closed` and nothing is sent. Nothing is ever resent: an action without a terminal answer by the
 deadline is `unknown` and stays so.
 
-Every command is answered with exactly one `command_received` or `error`. Then NautilusTrader's events follow as
-`order_event` and `position_event` lines.
+Every command is answered with exactly one `command_received` or `error` (`set_account_settings`: exactly one
+`account_settings` or `error`). Then NautilusTrader's events follow as `order_event` and `position_event` lines.
+
+### `set_account_settings`
+
+```json
+{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings":"off"}}
+```
+
+Changes some of an account's settings (`docs/virtualization-settings.md`). The Gateway sends it only for the
+account's owner. `command_id` is a UUID as for every command; `settings` is a non-empty object of string values;
+keys absent from it keep their current value. A malformed `command_id`, an empty or non-object `settings` or a
+non-string value is refused at decoding (`malformed` or `invalid_value`, as for the other commands' field rules). The
+engine then validates the whole command before changing anything, in this order, answering with the first failure:
+an unknown account is `unknown_account`; an unknown key or a value outside the key's values is `invalid_value`, with
+a message naming the first such key in sorted key order; a valid value the account's connector or this
+version cannot honor is `unsupported_setting`, with the key and the reason. Like every command it is written to the
+`--command-log` before it is handled, and `--fault exit-after-receive` fires on it as on any first command. On
+success the engine saves the file (§ Storage of that document), applies the settings and answers with
+`account_settings` carrying the `command_id`; if saving fails the answer is `settings_not_saved` and nothing changed.
+A change applies to commands received after it; working orders and open positions are not touched. A set is
+idempotent by value: the engine does not track its command ids.
 
 ### `ping`
 
@@ -541,10 +631,12 @@ Every command is answered with exactly one `command_received` or `error`. Then N
 ```text
 tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]
                 [--script <symbol>=<file>]... [--command-log <file>] [--fault exit-after-receive]
-                [--exit-on-stdin-eof]
+                [--exit-on-stdin-eof] [--settings-file <file>]
 ```
 
 - `--config <file>`: accounts and instruments (see above).
+- `--settings-file <file>`: where the accounts' position virtualization settings are kept across restarts
+  (`docs/virtualization-settings.md` § Storage). Without it they are kept in memory only.
 - `--seed`: seed of the synthetic random walks (default 42). Instrument number `i` (from 0, in configuration order)
   uses seed `seed + i`. Same seed and configuration, same series.
 - `--interval-ms`: generator step (default 250).
@@ -560,9 +652,13 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
 
 ## Guarantees and non-goals
 
-- No persistence: restarting the engine loses orders and positions; nothing is reconciled or resent.
-- Idempotency holds for the lifetime of one engine process.
-- A command gets exactly one of `command_received` or `error`. `command_received` for a submit is sent only after
+- Without `cache_database`, restarting the engine loses orders and positions. With it, orders held by the engine and
+  orders TickBrew created survive a restart (§ Restored orders) and are announced with `order_snapshot`; nothing is
+  resent.
+- Idempotency holds for the lifetime of one engine process; with `cache_database`, the `command_id` of a restored
+  order that is not closed stays reserved across restarts (§ Restored orders); other ids do not.
+- A command gets exactly one of `command_received` or `error` (`set_account_settings`: `account_settings` or
+  `error`). `command_received` for a submit is sent only after
   NautilusTrader accepted the order into its cache, so it precedes that order's first `order_event`.
 - A duplicate is answered by the connection handler and may arrive before the original's `command_received`.
 - At most one cancel and one modify are in flight per order; that is what makes `cause_command_id` unambiguous.

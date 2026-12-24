@@ -2304,6 +2304,29 @@ fn clx_terminal_confirmation_accepts_only_trimmed_case_insensitive_yes() {
             &["exec", ORDERS, &market_json("buy", "1")],
         ));
         assert_eq!(code(&out), 0, "{out:?}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let positions = run(&mut tickbrew(
+                Some(server.addr),
+                Some(ALICE),
+                &["read", POSITIONS],
+            ));
+            assert_eq!(code(&positions), 0, "{positions:?}");
+            assert!(positions.stderr.is_empty(), "{positions:?}");
+            if stdout_json(&positions)["positions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["state"] == "open")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for an open position: {positions:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let before = lines_in(&server.command_log());
         // Python's standard library provides openpty without adding a Cargo dependency.
         // Canonical-mode Ctrl-D on an empty line produces EOF while the master stays open.
@@ -2333,7 +2356,7 @@ sys.exit(result.returncode)
             .env("TICKBREW_TOKEN", ALICE)
             .stdin(Stdio::null())
             .output()
-            .unwrap();
+            .expect("python3 with the pty module is required for the PTY confirmation test");
         assert_eq!(
             code(&out),
             if confirmed { 0 } else { 7 },
@@ -2398,7 +2421,7 @@ sys.exit(result.returncode)
 }
 
 /// Inspect the actual engine process launched by serve; no broker session is needed.
-#[cfg(all(feature = "fault-switches", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_passes_fault_switch_environment_to_the_engine_child() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2435,11 +2458,7 @@ fn serve_passes_fault_switch_environment_to_the_engine_child() {
         .expect("listening line")
         .parse()
         .unwrap();
-    let mut children = Vec::new();
-    for task in std::fs::read_dir(format!("/proc/{}/task", server.pid())).unwrap() {
-        let text = std::fs::read_to_string(task.unwrap().path().join("children")).unwrap();
-        children.extend(text.split_whitespace().map(str::to_owned));
-    }
+    let children = children_of(server.pid());
     assert_eq!(children.len(), 1, "one engine child: {children:?}");
     let child = &children[0];
     let cmdline = std::fs::read(format!("/proc/{child}/cmdline")).unwrap();

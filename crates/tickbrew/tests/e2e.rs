@@ -3008,6 +3008,56 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
 }
 
 #[test]
+fn close_position_partially_filled_blocks_a_second_command_but_allows_the_same_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    let path = format!("{POSITIONS}/P%2F1");
+    let close = |id: &str| json!({"op":"close","command_id":id});
+    stub.send(&stub_position(PositionEventKind::Opened, "P/1", "4"));
+    wait_positions(&server, POSITIONS, alice, |l| l.len() == 1);
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        json!({"v":1,"type":"close_position","account":"SIM-001","position_id":"P/1","command_id":ID_A})
+    );
+    let mut watch = server.ws(&order_url(ID_A), alice);
+    assert_eq!(
+        watch.next_of_type("snapshot", Duration::from_secs(5))["order"],
+        body["order"]
+    );
+    stub.send(&stub_event(
+        OrderEventKind::PartiallyFilled,
+        OrderStatus::PartiallyFilled,
+        ID_A,
+        None,
+    ));
+    let order = server.wait_order(alice, "SIM-001", ID_A, |o| o["state"] == "partially_filled");
+    assert_eq!(
+        watch.next_of_type("order_update", Duration::from_secs(5))["order"],
+        order
+    );
+    let (status, body) = server.post(&path, alice, &close(ID_B));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (409, Some("conflict"))
+    );
+    assert_eq!(
+        body["error"]["message"],
+        "another close of this position is in flight"
+    );
+    assert_eq!(server.get(&order_url(ID_B), Some(alice)).0, 404);
+    let (status, body) = server.post(&path, alice, &close(ID_A));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["order"], order);
+    assert!(matches!(
+        stub.commands.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+}
+
+#[test]
 fn the_latest_event_of_a_cycle_wins_in_opening_order_and_link_loss_makes_open_positions_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut stub, _listener) = stub_server(dir.path());
@@ -3893,6 +3943,28 @@ fn panic_close_denies_read_grantee_and_stranger() {
 }
 
 #[test]
+fn panic_close_requires_authentication_at_root_and_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    let request = panic_body(ID_A).to_string();
+    for path in [CLX_ROOT, CLX_ACCOUNT] {
+        for token in [None, Some("invalid-token")] {
+            let (status, body) = http(server.addr, "POST", path, token, Some(&request));
+            assert_eq!(
+                (status, body["error"]["code"].as_str()),
+                (401, Some("unauthenticated")),
+                "{path} with token {token:?}: {body}"
+            );
+            assert_eq!(
+                stub.commands.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "an unauthenticated request sent an engine command"
+            );
+        }
+    }
+}
+
+#[test]
 fn panic_close_collects_chunked_plans_and_summaries() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut stub, _listener) = stub_server(dir.path());
@@ -4600,4 +4672,184 @@ fn panic_close_conflicts_with_cancel_modify_and_single_close_ids() {
         (409, Some("conflict"))
     );
     assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn panic_close_evicted_id_conflicts_with_every_order_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let alice = "dev-alice";
+    // Finish one CLX and 64 more so the first reply leaves the cache.
+    for n in 0..65 {
+        let id = uuid(n);
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| server.post(CLX_ACCOUNT, alice, &panic_body(&id)));
+            expect_clx(&stub, &id, &["SIM-001"]);
+            clx_ack(&mut stub, &id, false);
+            clx_summary(&mut stub, &id, vec![], true);
+            assert_eq!(
+                request.join().unwrap(),
+                (
+                    200,
+                    json!({"command_id":id,"accounts":[CLX_PATH],"complete":true,"results":[]})
+                )
+            );
+        });
+    }
+    let evicted = uuid(0);
+    let evicted_reply = (
+        200,
+        json!({"command_id":evicted,"accounts":[CLX_PATH],"complete":false,"results":[],
+            "reason":"the reply is no longer kept; nothing was resent"}),
+    );
+    assert_eq!(
+        server.post(CLX_ACCOUNT, alice, &panic_body(&evicted)),
+        evicted_reply
+    );
+    assert!(stub.commands.try_recv().is_err());
+
+    // Both targets would otherwise accept a command.
+    stub_accepted(&server, &mut stub, ID_A);
+    stub.send(&stub_position(PositionEventKind::Opened, "P-1", "4"));
+    wait_positions(&server, POSITIONS, alice, |p| p.len() == 1);
+    let orders = server.get(ORDERS, Some(alice));
+    let positions = server.get(POSITIONS, Some(alice));
+    let order_path = order_url(ID_A);
+    let position_path = format!("{POSITIONS}/P-1");
+    for (path, body) in [
+        (
+            ORDERS,
+            json!({"op":"submit","command_id":"0B9c3f2e-5d4a-4e1b-9c7a-000000000000",
+            "instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}),
+        ),
+        (
+            order_path.as_str(),
+            json!({"op":"cancel","command_id":"0b9C3f2e-5d4a-4e1b-9c7a-000000000000"}),
+        ),
+        (
+            order_path.as_str(),
+            json!({"op":"modify","command_id":"0b9c3F2e-5d4a-4e1b-9c7a-000000000000","price":"99.50"}),
+        ),
+        (
+            position_path.as_str(),
+            json!({"op":"close","command_id":"0b9c3f2E-5d4a-4e1b-9c7a-000000000000"}),
+        ),
+    ] {
+        assert_eq!(
+            body["command_id"].as_str().unwrap().to_ascii_lowercase(),
+            evicted
+        );
+        assert_eq!(
+            server.post(path, alice, &body),
+            (
+                409,
+                json!({"error":{"code":"conflict","message":"command_id is already in use for another command"}})
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            stub.commands.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "{body} reached the engine"
+        );
+        assert_eq!(server.get(ORDERS, Some(alice)), orders);
+        assert_eq!(server.get(POSITIONS, Some(alice)), positions);
+    }
+    assert_eq!(
+        server.post(CLX_ACCOUNT, alice, &panic_body(&evicted)),
+        evicted_reply
+    );
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+}
+
+#[test]
+fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    stub.send(&stub_event(
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        ID_B,
+        None,
+    ));
+    let snapshot_value = json!({
+        "v":1,"type":"order_snapshot","command_id":ID_A,"account":"SIM-001","symbol":"SYN",
+        "client_order_id":"O-restored","venue_order_id":"V-restored","side":"buy","order_type":"limit",
+        "quantity":"10","price":"99.75","trigger_price":null,"status":"partially_filled",
+        "filled_qty":"2","avg_px":"99.75","custody":"venue","stop_in_market":null,
+        "reduce_only":false,"closes_position":null,"ts_event":42,"ts_init":43
+    });
+    let mut unconfigured = snapshot_value.clone();
+    unconfigured["account"] = json!("SIM-999");
+    unconfigured["command_id"] = json!(ID_D);
+    stub.send(&serde_json::from_value(unconfigured).unwrap());
+    let snapshot = serde_json::from_value(snapshot_value).unwrap();
+    stub.send(&snapshot);
+    server.wait_order("dev-alice", "SIM-001", ID_A, |o| {
+        o["state"] == "partially_filled"
+    });
+    let (status, list) = server.get(&orders_path("SIM-001"), Some("dev-alice"));
+    assert_eq!(status, 200);
+    assert_eq!(list["orders"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["orders"][0]["command_id"], ID_A);
+    assert_eq!(list["orders"][0]["state"], "partially_filled");
+    assert_eq!(list["orders"][0]["filled_quantity"], "2");
+    assert_eq!(
+        list["orders"][0]["path"],
+        "adapter:/sim/TickBrew/sim/SIM-001"
+    );
+    assert_eq!(
+        server.get(&orders_path("SIM-002"), Some("dev-bob")),
+        (200, json!({"orders":[]}))
+    );
+    let (status, body) = server.get(&order_url(ID_D), Some("dev-alice"));
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (404, Some("not_found"))
+    );
+    // The valid snapshot follows the unconfigured snapshot on the same socket, so it is a processing barrier.
+    for path in [
+        order_url(ID_A),
+        format!("{}/{}", orders_path("SIM-002"), ID_A),
+    ] {
+        let expected = if path == order_url(ID_A) {
+            (403, Some("forbidden"))
+        } else {
+            (404, Some("not_found"))
+        };
+        let (status, body) = server.get(&path, Some("dev-bob"));
+        assert_eq!((status, body["error"]["code"].as_str()), expected);
+        for body in [
+            json!({"op":"cancel","command_id":ID_C}),
+            json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
+        ] {
+            let (status, reply) = server.post(&path, "dev-bob", &body);
+            assert_eq!((status, reply["error"]["code"].as_str()), expected);
+        }
+    }
+    assert!(stub.commands.try_recv().is_err());
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        "dev-alice",
+        &json!({"op":"modify","command_id":ID_B,"price":"99.50"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "modify_order");
+    assert_eq!(sent["command_id"], ID_B);
+    assert_eq!(sent["order_command_id"], ID_A);
+    assert_eq!(sent["price"], "99.50");
+    let (status, body) = server.post(
+        &order_url(ID_A),
+        "dev-alice",
+        &json!({"op":"cancel","command_id":ID_C}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let sent = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(sent["type"], "cancel_order");
+    assert_eq!(sent["command_id"], ID_C);
+    assert_eq!(sent["order_command_id"], ID_A);
 }
