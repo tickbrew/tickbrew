@@ -177,6 +177,9 @@ venue link has one; a simulated account never does.
   `<account>/raw_positions` carry `"link":{"state","connected","ts_event"}`; they omit it otherwise. Their watch
   messages do not.
 - It is information only: no operation is refused or allowed because of it.
+- A command that meets the engine link between its failed write and its declared loss (at most 1 s) is `503`
+  `engine_unavailable`: it was not forwarded. Its record already exists, ends `unknown` with the others, and a retry with the
+  same `command_id` returns that record; nothing is sent again.
 
 ### `<account>/instruments`
 - read → `{"instruments":[<entry>...]}` in the order the engine announced them.

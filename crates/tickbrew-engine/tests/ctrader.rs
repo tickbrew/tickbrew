@@ -2170,6 +2170,11 @@ fn a_cut_link_and_its_recovery_are_announced_without_any_trading_command() {
     assert!(is_link(links[0], "current", true), "{replay:?}");
     let position = |kind: &str| replay.iter().position(|m| m["type"] == kind).unwrap();
     assert!(position("account_update") < position("account_link"));
+    // Part of the replay, in its place: not a line that happens to arrive after it.
+    assert!(
+        position("account_link") < position("account_settings"),
+        "{replay:?}"
+    );
 
     d.venue.server.kick();
     let mut messages = line.read_until(|m| is_link(m, "current", true));

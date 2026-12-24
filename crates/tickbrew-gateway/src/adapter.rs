@@ -552,17 +552,16 @@ impl Adapter {
             Submitted::CloseInFlight => Err(ApiError::conflict(
                 "another close of this position is in flight",
             )),
-            Submitted::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            Submitted::LinkDown => Err(link_down()),
             Submitted::New(order) => {
                 // One write, never repeated: a failed or lost write ends as `unknown`.
-                self.engine.send_line(line);
+                let queued = self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let id = order.command_id.clone();
                 schedule_deadline(self.deadline, move || {
                     orders.deadline_expired(&id);
                 });
+                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order}),
@@ -651,16 +650,15 @@ impl Adapter {
                 "unknown order {order_command_id}"
             ))),
             Dispatched::Refused(why) => Err(ApiError::conflict(why)),
-            Dispatched::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            Dispatched::LinkDown => Err(link_down()),
             Dispatched::New(order, command) => {
-                self.engine.send_line(line);
+                let queued = self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
                     orders.command_deadline_expired(&id);
                 });
+                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order, "command": command}),
@@ -700,16 +698,15 @@ impl Adapter {
                 "unknown external order {order_id}"
             ))),
             CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
-            CancelDispatched::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            CancelDispatched::LinkDown => Err(link_down()),
             CancelDispatched::New(record) => {
-                self.engine.send_line(line);
+                let queued = self.engine.send_line(line);
                 let external_orders = Arc::clone(&self.external_orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
                     external_orders.deadline_expired(&id);
                 });
+                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"external_order": record}),
@@ -717,6 +714,16 @@ impl Adapter {
             }
         }
     }
+}
+
+fn link_down() -> ApiError {
+    ApiError::engine_unavailable("the engine link is down; the command was not forwarded")
+}
+
+/// The books accepted the command, but the link did not take its line: between a failed write and the lost link
+/// they do not know yet. The record ends `unknown` with the others; the reply must not look as if it was sent.
+fn check_queued(queued: bool) -> Result<(), ApiError> {
+    if queued { Ok(()) } else { Err(link_down()) }
 }
 
 /// `<kind>/<symbol>` of a submit's `"instrument"`, relative to the account: the symbol is one percent-encoded
@@ -1211,6 +1218,8 @@ mod tests {
         orders.set_link_up();
         let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
         let positions = Arc::new(PositionBook::new(hub.clone()));
+        let link = EngineLink::detached();
+        let _sent = link.attach_for_test();
         let adapter = Adapter::new(
             vec!["alice".into()],
             HashMap::new(),
@@ -1220,7 +1229,7 @@ mod tests {
             external_orders,
             positions.clone(),
             Arc::new(Market::new(hub)),
-            EngineLink::detached(),
+            link,
             Duration::from_secs(3),
             Duration::from_secs(21),
         );
@@ -4324,6 +4333,167 @@ mod netting_tests {
             link_message("current", true, 5)
         );
         assert_eq!(f.read("link").await["state"], "current");
+    }
+
+    /// The engine's side of the socket under a second handle: it writes without yielding to the Gateway's
+    /// tasks, and `shutdown(Read)` on it makes the Gateway's next write fail while the engine can still write.
+    fn peer_socket(
+        from_gateway: &mut Lines<BufReader<OwnedReadHalf>>,
+    ) -> std::os::unix::net::UnixStream {
+        use std::os::fd::AsFd;
+        let half = from_gateway.get_mut().get_mut();
+        let socket: &tokio::net::UnixStream = half.as_ref();
+        socket.as_fd().try_clone_to_owned().unwrap().into()
+    }
+
+    /// Writes `line(n)` every few milliseconds until the Gateway closes its side.
+    async fn keep_sending(mut peer: std::os::unix::net::UnixStream, line: impl Fn(u64) -> Value) {
+        use std::io::Write;
+        for n in 0.. {
+            if peer.write_all(format!("{}\n", line(n)).as_bytes()).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_declares_the_loss_once_after_the_last_line_of_the_engine() {
+        use std::io::Write;
+        for round in 0..30 {
+            let mut f = Fixture::new().await;
+            f.engine(&[link_line("current", true, 5)]).await;
+            let mut watch = f.watch("link").await;
+            let Fixture {
+                link,
+                directory,
+                to_gateway,
+                mut from_gateway,
+                ..
+            } = f;
+            let mut peer = peer_socket(&mut from_gateway);
+            // Nothing yields between these writes and the failing one: the Gateway has not read them yet.
+            let last = format!(
+                "{}\n{}\n",
+                link_line("incomplete", true, 6),
+                link_line("catching_up", true, 7)
+            );
+            peer.write_all(last.as_bytes()).unwrap();
+            // Either the engine is gone, or it only stopped reading and keeps its write side open.
+            let _open = if round % 2 == 0 {
+                drop((to_gateway, from_gateway, peer));
+                None
+            } else {
+                peer.shutdown(std::net::Shutdown::Read).unwrap();
+                Some((to_gateway, from_gateway, peer))
+            };
+            assert!(link.send_line("{}".into()), "round {round}");
+
+            for expected in [
+                link_message("incomplete", true, 6),
+                link_message("catching_up", true, 7),
+                link_message("unknown", false, 7),
+            ] {
+                let got = tokio::time::timeout(Duration::from_secs(2), watch.rx.recv())
+                    .await
+                    .expect("a link message")
+                    .unwrap();
+                assert_eq!(*got, expected, "round {round}");
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), watch.rx.recv())
+                    .await
+                    .is_err(),
+                "nothing after unknown, round {round}"
+            );
+            assert_eq!(
+                directory.link("SIM-001"),
+                Some(json!({"state":"unknown","connected":false,"ts_event":7})),
+                "round {round}"
+            );
+            assert!(!link.send_line("{}".into()), "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_reading_but_keeps_sending_loses_the_link_within_the_bound() {
+        let mut f = Fixture::new().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let mut watch = f.watch("link").await;
+        let peer = peer_socket(&mut f.from_gateway);
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(f.link.send_line("{}".into()));
+        // The send returns only when the Gateway has closed the socket: it stopped reading.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            keep_sending(peer, |n| link_line("current", true, 10 + n)),
+        )
+        .await
+        .expect("the link is still read");
+
+        assert_eq!(f.read("link").await["state"], "unknown");
+        assert!(!f.orders.link_is_up());
+        let mut last = None;
+        while let Ok(message) = watch.rx.try_recv() {
+            last = Some(message);
+        }
+        assert_eq!(last.expect("link messages")["state"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_command_after_a_failed_write_is_refused_before_the_loss_is_declared() {
+        let mut f = Fixture::new().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+        f.exec("orders", submit(&id(1), "1")).await.unwrap();
+        f.sent().await;
+        f.engine(&[
+            json!({"v":1,"type":"order_event","event":"accepted","status":"accepted",
+            "command_id":id(1),"account":"SIM-001","symbol":"SYN","client_order_id":"O-1",
+            "filled_qty":"0","ts_event":20,"ts_init":20}),
+        ])
+        .await;
+        let peer = peer_socket(&mut f.from_gateway);
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        // The engine keeps sending, so the Gateway is still reading its last lines.
+        let engine = tokio::spawn(keep_sending(
+            peer,
+            |n| json!({"v":1,"type":"pong","nonce":n}),
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while f.link.send_line("{}".into()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write fails");
+        assert!(f.orders.link_is_up(), "the loss is not declared yet");
+
+        let refused = Err((503, "engine_unavailable".to_owned()));
+        assert_eq!(f.exec("orders", submit(&id(2), "1")).await, refused);
+        assert_eq!(
+            f.exec(
+                &format!("orders/{}", id(1)),
+                json!({"op":"cancel","command_id":id(3)})
+            )
+            .await,
+            refused
+        );
+        assert_eq!(
+            f.exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(4)})
+            )
+            .await,
+            refused
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), engine)
+            .await
+            .expect("the link is lost")
+            .unwrap();
+        assert_eq!(f.order(&id(1)).await["state"], "unknown");
+        assert_eq!(f.order(&id(2)).await["state"], "unknown");
     }
 
     #[tokio::test]

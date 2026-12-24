@@ -3085,6 +3085,8 @@ async fn driver(
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // The first link state goes out before the engine reports ready: it is then part of the first replay.
+    sample_recovery(&commands, &ctrader, &out);
     answer(&ready, Ok(()));
     let mut pending = None;
 
