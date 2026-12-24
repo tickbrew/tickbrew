@@ -1149,6 +1149,12 @@ impl OrderBook {
         self.lock().link_up = true;
     }
 
+    /// From here new commands are refused as with the link down. Nothing is marked or published: that is
+    /// [`OrderBook::link_lost`]. Calling it again changes nothing.
+    pub fn set_link_down(&self) {
+        self.lock().link_up = false;
+    }
+
     pub fn link_is_up(&self) -> bool {
         self.lock().link_up
     }

@@ -241,8 +241,8 @@ impl Handshake {
     /// `order_event`, `position_event` and `error` messages are applied to `market`, `orders` and `positions`
     /// (the books file by the account's canonical name); when the connection ends every non-terminal order and
     /// every open position becomes `unknown`. The reader task alone declares that loss, once, after the last line
-    /// it applied; a failed write only stops further sends and tells the reader to finish. A market order a
-    /// conversion creates gets the same `order_deadline` as a submit, counted from its creation.
+    /// it applied; a failed write only makes new commands be refused and tells the reader to finish. A market
+    /// order a conversion creates gets the same `order_deadline` as a submit, counted from its creation.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         self,
@@ -272,6 +272,8 @@ impl Handshake {
         let reader_link = link.clone();
         let write_failed = Arc::new(Notify::new());
         let report_failure = Arc::clone(&write_failed);
+        let writer_orders = Arc::clone(&orders);
+        let writer_external_orders = Arc::clone(&external_orders);
         let writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if write_half
@@ -279,7 +281,10 @@ impl Handshake {
                     .await
                     .is_err()
                 {
-                    // Closed before the reader hears of it: from here every send reports the failure.
+                    // The books first, so that no command is recorded that cannot be sent; then the queue,
+                    // closed before the reader hears of it: from there every send reports the failure.
+                    writer_orders.set_link_down();
+                    writer_external_orders.set_link_down();
                     rx.close();
                     report_failure.notify_one();
                     return;
@@ -569,6 +574,9 @@ impl Handshake {
                     Ok(_) | Err(_) => {}
                 }
             }
+            // Both books refuse before either marks anything: no command is recorded in between.
+            orders.set_link_down();
+            external_orders.set_link_down();
             orders.link_lost();
             external_orders.link_lost();
             positions.link_lost();

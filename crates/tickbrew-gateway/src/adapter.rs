@@ -554,14 +554,15 @@ impl Adapter {
             )),
             Submitted::LinkDown => Err(link_down()),
             Submitted::New(order) => {
-                // One write, never repeated: a failed or lost write ends as `unknown`.
-                let queued = self.engine.send_line(line);
+                // One write, never repeated: a failed or lost write ends as `unknown`. The books refuse from the
+                // moment a write fails; a record taken just before may find its line not queued, and ends
+                // `unknown` too, as its 202 allows. The same holds for the commands and cancels below.
+                self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let id = order.command_id.clone();
                 schedule_deadline(self.deadline, move || {
                     orders.deadline_expired(&id);
                 });
-                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order}),
@@ -652,13 +653,12 @@ impl Adapter {
             Dispatched::Refused(why) => Err(ApiError::conflict(why)),
             Dispatched::LinkDown => Err(link_down()),
             Dispatched::New(order, command) => {
-                let queued = self.engine.send_line(line);
+                self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
                     orders.command_deadline_expired(&id);
                 });
-                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"order": order, "command": command}),
@@ -700,13 +700,12 @@ impl Adapter {
             CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
             CancelDispatched::LinkDown => Err(link_down()),
             CancelDispatched::New(record) => {
-                let queued = self.engine.send_line(line);
+                self.engine.send_line(line);
                 let external_orders = Arc::clone(&self.external_orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
                     external_orders.deadline_expired(&id);
                 });
-                check_queued(queued)?;
                 Ok(ExecReply {
                     status: StatusCode::ACCEPTED,
                     body: json!({"external_order": record}),
@@ -718,12 +717,6 @@ impl Adapter {
 
 fn link_down() -> ApiError {
     ApiError::engine_unavailable("the engine link is down; the command was not forwarded")
-}
-
-/// The books accepted the command, but the link did not take its line: between a failed write and the lost link
-/// they do not know yet. The record ends `unknown` with the others; the reply must not look as if it was sent.
-fn check_queued(queued: bool) -> Result<(), ApiError> {
-    if queued { Ok(()) } else { Err(link_down()) }
 }
 
 /// `<kind>/<symbol>` of a submit's `"instrument"`, relative to the account: the symbol is one percent-encoded
@@ -1218,8 +1211,6 @@ mod tests {
         orders.set_link_up();
         let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
         let positions = Arc::new(PositionBook::new(hub.clone()));
-        let link = EngineLink::detached();
-        let _sent = link.attach_for_test();
         let adapter = Adapter::new(
             vec!["alice".into()],
             HashMap::new(),
@@ -1229,7 +1220,7 @@ mod tests {
             external_orders,
             positions.clone(),
             Arc::new(Market::new(hub)),
-            link,
+            EngineLink::detached(),
             Duration::from_secs(3),
             Duration::from_secs(21),
         );
@@ -4442,10 +4433,30 @@ mod netting_tests {
 
     #[tokio::test]
     async fn a_command_after_a_failed_write_is_refused_before_the_loss_is_declared() {
+        const WATCHED: [&str; 5] = [
+            "orders",
+            "orders/0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c0001",
+            "external_orders",
+            "external_orders/E1",
+            "positions",
+        ];
         let mut f = Fixture::new().await;
-        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
-            .await;
-        f.exec("orders", submit(&id(1), "1")).await.unwrap();
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            position("opened", "P1", "2", 10, None),
+        ])
+        .await;
+        f.exec(
+            "external_orders/E1",
+            json!({"op":"cancel","command_id":id(9)}),
+        )
+        .await
+        .unwrap();
+        f.sent().await;
+        f.engine_refuses(&id(9)).await;
+        let limit = json!({"op":"submit","command_id":id(1),"instrument":"cfd/SYN","side":"sell",
+            "order_type":"limit","quantity":"2","price":"101.00"});
+        f.exec("orders", limit).await.unwrap();
         f.sent().await;
         f.engine(&[
             json!({"v":1,"type":"order_event","event":"accepted","status":"accepted",
@@ -4453,6 +4464,18 @@ mod netting_tests {
             "filled_qty":"0","ts_event":20,"ts_init":20}),
         ])
         .await;
+
+        let mut watches = Vec::new();
+        let mut before = Vec::new();
+        for tail in WATCHED {
+            watches.push(f.watch(tail).await);
+            before.push(f.read(tail).await);
+        }
+        assert_eq!(
+            before[3]["external_order"]["cancel"]["state"],
+            json!("refused")
+        );
+
         let peer = peer_socket(&mut f.from_gateway);
         peer.shutdown(std::net::Shutdown::Read).unwrap();
         // The engine keeps sending, so the Gateway is still reading its last lines.
@@ -4467,33 +4490,61 @@ mod netting_tests {
         })
         .await
         .expect("the write fails");
-        assert!(f.orders.link_is_up(), "the loss is not declared yet");
 
+        let order = format!("orders/{}", id(1));
+        let commands = [
+            (
+                "orders".to_owned(),
+                json!({"op":"submit","command_id":id(2),"instrument":"cfd/SYN","side":"sell",
+                    "order_type":"market","quantity":"1"}),
+            ),
+            ("positions/P1".to_owned(), close(&id(3))),
+            (order.clone(), json!({"op":"cancel","command_id":id(4)})),
+            (
+                order,
+                json!({"op":"modify","command_id":id(5),"price":"102.00"}),
+            ),
+            (
+                "external_orders/E1".to_owned(),
+                json!({"op":"cancel","command_id":id(6)}),
+            ),
+        ];
         let refused = Err((503, "engine_unavailable".to_owned()));
-        assert_eq!(f.exec("orders", submit(&id(2), "1")).await, refused);
-        assert_eq!(
-            f.exec(
-                &format!("orders/{}", id(1)),
-                json!({"op":"cancel","command_id":id(3)})
-            )
-            .await,
-            refused
-        );
-        assert_eq!(
-            f.exec(
-                "external_orders/E1",
-                json!({"op":"cancel","command_id":id(4)})
-            )
-            .await,
-            refused
-        );
+        // The second round is the retry: the same answer, as nothing was recorded the first time.
+        for round in 0..2 {
+            for (tail, body) in &commands {
+                assert_eq!(
+                    f.exec(tail, body.clone()).await,
+                    refused,
+                    "{tail} {body} round {round}"
+                );
+            }
+        }
+        for ((tail, before), watch) in WATCHED.iter().zip(&before).zip(&mut watches) {
+            // The loss is not declared yet: every record still reads as it did.
+            assert_eq!(&f.read(tail).await, before, "{tail}");
+            assert!(watch.rx.try_recv().is_err(), "{tail}: nothing published");
+        }
+        for n in 2..=6 {
+            assert!(f.orders.reserve_clx(&id(n)), "{n} is not reserved");
+        }
 
         tokio::time::timeout(Duration::from_secs(2), engine)
             .await
             .expect("the link is lost")
             .unwrap();
         assert_eq!(f.order(&id(1)).await["state"], "unknown");
-        assert_eq!(f.order(&id(2)).await["state"], "unknown");
+        assert_eq!(f.order(&id(1)).await["commands"], json!([]));
+        let external = f.read("external_orders/E1").await;
+        assert_eq!(external["external_order"]["state"], "unknown");
+        assert_eq!(
+            external["external_order"]["cancel"],
+            before[3]["external_order"]["cancel"]
+        );
+        assert_eq!(
+            f.read("orders").await["orders"].as_array().unwrap().len(),
+            1
+        );
     }
 
     #[tokio::test]

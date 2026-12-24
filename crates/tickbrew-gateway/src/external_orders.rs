@@ -344,6 +344,12 @@ impl ExternalOrderBook {
         }
     }
 
+    /// From here new cancels are refused as with the link down. Nothing is marked or published: that is
+    /// [`ExternalOrderBook::link_lost`]. Calling it again changes nothing.
+    pub fn set_link_down(&self) {
+        self.lock().link_up = false;
+    }
+
     /// The engine connection closed: every listed external order becomes `unknown`, and any `pending` cancel
     /// becomes `unknown`.
     pub fn link_lost(&self) {
