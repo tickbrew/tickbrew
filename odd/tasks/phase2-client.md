@@ -26,7 +26,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | pending |
+| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), in review |
 | K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | pending |
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | pending |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | pending |
@@ -51,3 +51,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
     reset (its Claude quota moved from 09:27 local on 12-11 to 14:40 on 12-25). Check on 2026-12-25 after 14:40, before any use of agy: if its Claude week already counts down without use, the premise is false and Gemini returns on Monday 12-28 at 16:11.
   - **Phase 2 in three deliveries**, each tested by the maintainer before the next: (1) this feature; (2) brackets and the crossed-stop policy, Claude and Gemini in turns; (3) range, tick and volume bars, custody and portfolio overlays, automated control
     of the client. Deliveries 2 and 3 get their own feature documents.
+- **L4 (2026-12-24).** Gemini's weekly quota was filled again before its date: at 17:23 `tokscale` and `agy usage` both showed 100% left, with the same reset (12-28 16:11). The turns resume until that reset, since the pause of L3 is the time between it and
+  12-31 17:00. K2 goes to Gemini Neon (the Claude session had 28% left, below the 35% floor).
+- **L5 (2026-12-24), K1.** `7c9c641`, Sonnet high, 29 min, about 1,200 new lines and 1,740 ported from the spike. Observed by the orchestrator: 11 + 26 + 17 tests passed, clippy and fmt clean. Writer: 3 tests with the real Gateway, 20 runs in a row; 22 of the
+  26 supervisor tests failed first against a supervisor that only forwarded. The real Gateway answers a watcher's pings. Decided by the writer, accepted: a `4410` whose new path cannot be composed is `Failed`; a rename before any message waits first.
