@@ -17,11 +17,10 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | Orchestrator / architect | Claude Opus (this session) | Orchestration artifacts only: `odd/tasks/*.md`, `docs/*.md` design contracts, `CLAUDE.md`, `.claude/**`, `tools/agy/**`, git commits |
 | Explorer / context scout | `tools/agy/scout.sh` (Gemini Hydrogen low, plan mode, read-only; `TICKBREW_SCOUT_MODEL=gemini-4-hydrogen-medium` when an answer comes back incomplete) | Nothing; returns a compact summary |
 | Digest | `tools/agy/digest.sh FILE... -- QUESTION` (Gemini Hydrogen low through the scout, read-only) | Nothing; returns a short table of counts and values from long outputs |
-| Code writer (primary) | `tools/agy/write.sh` (Claude Sonnet via agy, accept-edits, command allow-list) | Source code and tests inside its allowed edit surfaces |
-| Code writer (fallback) | `tickbrew-writer` sub-agent (Claude Sonnet in Claude Code) | Same, when the agy writer fails or its quota is spent |
-| Code writer (auxiliary, temporary) | `tools/codex/write.sh` (OpenAI `gpt-6.1-sol` by default, `gpt-6.2-sol` only when a 6.1 unit fails, effort high, `codex exec` workspace-write sandbox with local sockets, cargo offline) while the Codex subscription lasts | Same surfaces and prompt as `tickbrew-writer`; trial closed: 6.1 by default (L13, L21 of `odd/tasks/phase2-clx-netting.md`) |
+| Code writer, turn A | Claude Sonnet: `tools/agy/write.sh` while agy has Claude quota, else the `tickbrew-writer` sub-agent | Source code and tests inside its allowed edit surfaces |
+| Code writer, turn B | Gemini Neon high: `TICKBREW_WRITER_MODEL=gemini-4-neon-high tools/agy/write.sh` | Same surfaces and prompt |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
-| Reviewer / cross auditor | `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) | Nothing; returns findings on a diff |
+| Reviewer / cross auditor | The other provider: `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) for turn A; a fresh Claude Sonnet sub-agent told to edit nothing for turn B | Nothing; returns findings on a diff |
 | Independent verifier | `tools/agy/verify.sh` (Gemini Helium high, escalating to Neon; plan mode, read-only), once per feature that has units naming a high-risk item; fallback: Claude Code sub-agent (Claude Sonnet) | Nothing; returns a verdict per `S#` and probes |
 
 Rules:
@@ -43,25 +42,20 @@ Rules:
    reads committed changes only), then run `tools/agy/review.sh <base-ref> [focus...]` before closing any
    substantial task (new behavior, security, concurrency, protocol). Save the full output. Fix every confirmed
    blocker in one batch, commit, then re-check only those blockers by passing them as `focus`.
-6. **Writer order: agy first.** Launch every code unit with `tools/agy/write.sh <prompt-file>` (the same prompt a
-   `tickbrew-writer` launch gets, with its `## Allowed edit surfaces`). It spends the agy Claude quota before the Claude
-   Pro window. If it exits nonzero (no answer, no `## Report`, quota spent), check the diff it left, then relaunch the
-   unit, or its remainder, on the `tickbrew-writer` sub-agent. agy is opportunistic: its small Google quota is
-   used so it does not sit idle. When its Claude quota resets in less than about 2 hours, do the work that spends no
-   Claude Pro quota first (specs, scout, Neon reviews, test runs) and launch the code unit on agy after the reset;
-   otherwise launch on `tickbrew-writer` directly. agy's `--sandbox` does not confine writes: check every
-   diff against the declared surfaces. Do not use agy Claude for review or verification of code a Claude model wrote
-   (same model family, little independent signal; L22).
-   Codex (temporary, L13 of `odd/tasks/phase2-clx-netting.md`): `tools/codex/write.sh <prompt-file>` runs the same
-   prompt from the worktree it must edit; its sandbox confines writes to that worktree and `CARGO_TARGET_DIR` and does
-   not confine reads. Network is on (L14) so suites can bind local sockets; codex cannot limit it to loopback, so
-   outbound access and broker or credential use are forbidden by the preamble only (cargo `--offline`). A Codex unit may run in parallel with one Claude writer
-   when their edit surfaces are disjoint; use a separate worktree when the other writer's files could break its
-   build. Check every diff against the declared surfaces, as for agy. Tests that load cTrader credentials
-   (`tickbrew-ctrader`, `tickbrew-ctrader-adapter` integration tests) cannot run inside the Codex sandbox: the
-   credentials loader fails closed when it cannot probe a `.git` entry, and the sandbox masks `.git` under its
-   writable roots (L38 of `odd/tasks/phase2-clx-netting.md`). For those units the orchestrator runs the tests outside
-   the sandbox (RED and GREEN) and the Codex prompt asks only for `--no-run`, clippy and fmt.
+6. **Two writers in turns, Claude and Gemini** (L82, L86 and L106 of `odd/tasks/phase2-clx-netting.md`). The unit's prompt is the same for both,
+   with its `## Allowed edit surfaces`.
+   - Units take turns A and B within their class: `bounded` (Gateway, CLI, docs, tests) and `delicate` (engine, adapter, concurrency, panic close,
+     authority, custody, reconnect, permissions, persisted formats). Taking turns keeps the difficulty of the units from deciding the comparison. A
+     turn is skipped only for quota (rule 9); the reason goes in `note` of the ledger.
+   - The other provider reviews, never the one that wrote. A correction batch goes back to the unit's writer; after two failed attempts with the same
+     cause (not a wrong prompt or environment) the unit goes to the other writer, with the original prompt, the present diff, the failing
+     command with its output and the hypotheses already discarded.
+   - One row per unit and per correction batch in `docs/progress/writer-units.csv`, in the commit that records the task. Only observed values; what was
+     not measured stays empty. No conclusion before 10 units per writer, and never across classes.
+   - Turn A runs on agy first: it spends the agy Claude quota before the Claude Pro window. If it exits nonzero (no answer, no `## Report`, quota
+     spent), check the diff it left, then relaunch the unit, or its remainder, on `tickbrew-writer`. agy's `--sandbox` does not confine writes:
+     check every diff against the declared surfaces.
+   - Codex is retired (2026-12-24, L106): its sign-in no longer works. `tools/codex/` stays only as a record.
    Sonnet writes at **medium** effort by default (L83 of `odd/tasks/phase2-clx-netting.md`), in `tickbrew-writer` and in
    `tools/agy/write.sh`. Raise one launch to high (`effort: high` on the Agent call, or
    `TICKBREW_WRITER_MODEL=claude-sonnet-5-5-high`) for concurrency and event ordering, the panic close, account authority,
@@ -70,7 +64,8 @@ Rules:
 7. **Verification runs on Gemini with executed evidence.** Helium high by default (L28 of
    `odd/tasks/phase1-emulator.md`); the `S#` it marks FAIL, or a
    high-risk `S#` it leaves NOT VERIFIED without a clear cause, is verified again on Neon
-   (`TICKBREW_VERIFY_MODEL=gemini-4-neon-high`) before acting. The verifier cannot build in plan mode (every directory is
+   (`TICKBREW_VERIFY_MODEL=gemini-4-neon-high`) before acting. A high-risk `S#` whose code Gemini wrote is verified by the Claude Sonnet
+   sub-agent instead. The verifier cannot build in plan mode (every directory is
    mounted read-only), so the orchestrator runs the builds and tests the specs need and passes each full output with
    `--evidence` (first line `$ <command>`); commands the verifier lists under "Commands needed" are run and the
    verification repeated once. It is not switched to a writing mode. The Claude Sonnet sub-agent is the fallback
@@ -80,7 +75,7 @@ Rules:
    can read files there.
 9. **Claude Pro quota is the scarce resource** (L16 in `odd/tasks/phase1-emulator.md`; two parallel
    `tickbrew-writer` runs spent about 60% of a 5-hour window in under 30 minutes):
-   - At most one Claude writer at a time on the Pro quota. Parallel units run only when one of them is on agy.
+   - At most one Claude writer at a time on the Pro quota. Parallel units run only when one of them is on agy or Gemini.
    - Small sequential units: split a task that spans several crates (for example engine plus Gateway plus CLI) into
      units of one or two crates, each committed before the next starts.
    - Line maps in prompts: the scout returns exact line ranges, and the writer prompt names them; writers read those

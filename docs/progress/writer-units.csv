@@ -1,0 +1,9 @@
+date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,reviewer,blockers,majors,minors,commit,note
+2026-12-23,T10d2,bounded,unit,gemini-neon,high,1865,13.9,,pass,claude-sonnet,0,1,4,3b8b492,3.2% of the weekly Gemini quota; the major came from the prompt; a first start denied by agy is not counted
+2026-12-23,T10d4,bounded,correction,gemini-neon,high,668,11.5,,pass,claude-sonnet,0,0,1,16326e9,five of five findings fixed
+2026-12-23,T11c,bounded,unit,gemini-neon,high,680,,,pass,claude-sonnet,0,,,db4fde5,three missing tests; a first start denied by agy is not counted
+2026-12-23,T11c tests,bounded,correction,gemini-neon,high,305,,,pass,,,,,22912e5,
+2026-12-24,T11f1,delicate,unit,claude-sonnet,medium,254,8.6,111,pass,gemini-neon,0,1,0,e1eace6,
+2026-12-24,T11f2,bounded,unit,claude-sonnet,medium,414,3.0,118,pass,gemini-neon,1,0,0,413a4dc,the double path behind the blocker was older
+2026-12-24,T11f batch 1,delicate,correction,claude-sonnet,high,284,6.3,152,pass,gemini-neon,1,0,0,61b0b58,both findings fixed; the new blocker was a deviation the orchestrator accepted
+2026-12-24,T11f batch 2,delicate,correction,claude-sonnet,high,156,2.1,,pass,gemini-neon,0,0,0,7199f92,same agent resumed so its tokens are not separable
