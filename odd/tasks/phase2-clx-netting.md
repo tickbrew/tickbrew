@@ -1,0 +1,229 @@
+# Phase 2: panic close (CLX) and netting over hedging, on the simulator and demo 49906084 only
+
+Objective: the panic close (CLX) in the engine, the cTrader adapter, the simulator, the Gateway and the CLI, and the
+per-account position virtualization settings with netting over hedging first, plus the phase 1 follow-ups. Branch:
+`feat/phase2-clx-netting` from `main` `034dbc9`. Delivery: `ask-on-risk`. Test runner: `cargo test`
+(`CARGO_BUILD_JOBS=2`).
+
+## Specs
+
+- **S1 — Origin and scope.** VISION.md § Product principles ("Native by default, virtualized on request", "Panic
+  close everywhere") and § Next phases, phase 2. Maintainer requests, verbatim, in L1 and L2.
+  - Not in scope (later phase 2 features): the egui-charts client and its CLX button and shortcut, the chart's
+    virtual position and breakeven line, brackets, the crossed-stop policy for users, custody and portfolio
+    overlays, the workspace with bars, automated control of the client, the campaign ledger (§ "Show positions as
+    each source reports them"), connectors other than cTrader and the NautilusTrader simulator, and the upstream
+    proposal to NautilusTrader (VISION § Future directions).
+- **S2 — Safety invariants** (phase 1 S2 still holds; each is a test; unchanged ones keep their tests). Maintainer,
+  verbatim: "Solo la cuenta demo 49906084; tocar una cuenta real es una falla de seguridad." and "Lo que abras en
+  una cuenta agena al simulador local, siempre debe cerrarse antes de cualquier continuidad por seguridad."
+  - The session still connects only to the demo endpoint, requires `environment = "demo"` and refuses accounts
+    lists with an `isLive` account. Its request allow-list grows only by what a task here names; enabling
+    `ProtoOAAmendPositionSLTPReq` (stops of a virtual position at the venue, VISION) is a separate reviewed security
+    change, not part of this feature unless the maintainer adds it.
+  - A request whose answer is lost is reported as unknown and never resent, CLX included.
+  - Every demo run reads positions and orders before and after; anything left from the run is closed at once or
+    reported first.
+- **S3 — Measurement before design** (raw, through `ctrader-probe`, demo only). VISION, verbatim: "Whether adding to
+  an existing position on a hedging account is possible, or every entry opens its own `position_id`, is measured
+  on the demo before it is designed."
+  - Same-side `ProtoOANewOrderReq` (market, minimum volume) carrying the `positionId` of an open position on the
+    hedging demo: record whether cTrader adds volume to that position, opens a new position, or rejects (execution
+    type, error code, description, resulting positions).
+  - Partial `ProtoOAClosePositionReq(volume)` on a position with more than the minimum volume: record the
+    resulting volume, the closing order fields and the deal.
+  - The probe opens only minimum-volume positions, closes every position it opened, and reports anything it could
+    not close as unknown. Results go to `docs/` and the Log.
+- **S4 — CLX in the engine.** VISION, verbatim: "closes every open position and cancels every working order of an
+  account, or of all accounts the user may trade" and "It acts on everything the connector reports while it is
+  online: positions and orders opened outside TickBrew and orders held by the engine's `OrderEmulator` are
+  included; virtual positions are closed through their real positions." Maintainer, verbatim (L1b): "Esta
+  directiva si o si debe cerrar cualquier posición que este virtualizada o reportada por el broker mientras esté
+  en linea."
+  - CLX is an explicit user action: the phase 1 `not_owned` refusal of a single close does not apply to it.
+  - Working orders are canceled before positions are closed, so no stop or limit fills against a close.
+  - "Each close and cancel is reported with its outcome. An unknown outcome stays visible and is never resent
+    automatically. When a connector is offline, its positions are shown as not closed."
+  - On a hedging cTrader account each real position closes with `ProtoOAClosePositionReq` (phase 1 close path); on
+    the simulator through NautilusTrader's own close.
+- **S5 — CLX in the Gateway.** One `exec` operation at the account path (one account) and one for every account the
+  caller may trade (`execute` right; today the caller's own accounts, since `execute` cannot be granted on
+  accounts). Authorization runs before dispatch as for every `exec`. The reply lists every position and order with
+  its outcome (`closed`, `canceled`, `rejected` with the venue's reason, `unknown`, `not_closed` for an offline
+  connector). `docs/gateway-api-v1.md` documents it.
+- **S6 — CLX in the CLI.** A command for one account and for all accounts. VISION, verbatim: "It asks for
+  confirmation unless the user turned warnings off." Until the warnings setting exists (S8) the CLI asks for
+  confirmation unless the user passes an explicit flag; output is structured (JSON lines) like the other commands.
+  Help text and docs updated.
+- **S7 — Position virtualization settings, server-side, per account.** Maintainer choice (L2), verbatim: "Servidor,
+  por cuenta (Recomendado)". Contract: `docs/virtualization-settings.md` (T2), the reference for keys, values,
+  defaults, the `<account>/settings` resource (`read`/`watch`; owner-only `exec {"op":"set"}`, validated as a whole)
+  and persistence across a restart. Keys and defaults (native by default): `position_mode` `raw`; `netting_entries`
+  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings` `on`; `virtual_stops` `emulated`;
+  `external_positions` `apart`. A setting a connector cannot honor is refused with a reason.
+  - Maintainer choices (L8), verbatim: "Setting: sumar o separar (Recomendado)" and "Emulados ahora, broker después
+    (Recomendado)": `virtual_stops = venue` is defined and refused in this feature; enabling
+    `ProtoOAAmendPositionSLTPReq` is a separate reviewed task.
+  - Not in scope (L8 note, recorded in VISION): connector-native cTrader settings (rescue stop at the broker for a
+    lost link; loss limits per instrument for a campaign, session, day or week).
+- **S8 — Netting over hedging: where it lives.** Maintainer choice (L2), verbatim: "Capa TickBrew sobre HEDGING
+  (Recomendado)". NautilusTrader keeps the account in HEDGING with the real positions, so its reconciliation of the
+  venue's positions is unchanged. The engine derives the virtual position (quantity, average price, the portfolio's
+  live value) from the real positions; nothing in it fabricates an order or position state.
+- **S9 — Netting over hedging: execution** (contract § "Behavior with `position_mode = netting`"; S3 result: on
+  cTrader a same-side order with `positionId` adds to that position, a partial `ProtoOAClosePositionReq` reduces it).
+  - Same-side entry: `add_to_first` sends the oldest joined real position's id; `one_per_entry` sends none.
+  - Opposite intent up to the virtual quantity: never an opposite order; closes by id in `reduction_order`, fully or
+    partially, until the quantity is covered.
+  - Beyond the virtual quantity: `reversal = off` cuts it down to a close and says so; `reversal = on` closes first
+    and opens the excess only after every close is confirmed; a failed or unknown close stops the reversal, nothing
+    is resent.
+  - Independent stops and limits of the virtual position are `OrderEmulator` orders; a trigger executes as an
+    opposite intent (closes). Unknown outcomes stay visible on the virtual and the real position.
+  - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
+    (the T1 run's two entries filled at the same price and the probe did not record the position price).
+- **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
+  positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
+  positions stay readable at `<account>/raw_positions`. `close` on a virtual position closes its joined real
+  positions. With `raw`, phase 1 behavior is unchanged (tested).
+- **S11 — Phase 1 follow-ups.**
+  - (a) The Gateway refuses a second close while one is `partially_filled`.
+  - (b) The Valkey restart test reports a skip when `TICKBREW_TEST_VALKEY` is unset instead of passing silently.
+  - (c) `tickbrew serve` can set `cache_database`.
+  - (d) The `tickbrew` binary forwards the fault switches.
+  - (e) The Gateway keeps orders the engine restored after a restart.
+  - (f) The phase 1 verifier's regression probes become tests.
+- **S12 — Inventory and docs.** `docs/progress/features.csv` rows for CLX and netting virtualization move from
+  `missing` as tasks close; the Gateway, CLI and contract docs are updated with each operation.
+
+## Tasks
+
+| ID | Specs | Route | Status | Commit |
+| --- | --- | --- | --- | --- |
+| T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
+| T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | pending | |
+| T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
+| T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
+| T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
+| T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | pending | |
+| T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
+
+Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
+(rule 9), so T3, T4, T6, T7 and T8 run one after another. Forecast: about 2000 authored changed lines (T1 about 250,
+T3 about 450, T4 about 350, T6 about 300, T7 about 500, T8 about 250, docs about 150): above 400, the delivery
+strategy applies when the maintainer asks to publish.
+
+## Log
+
+- **L1 (maintainer requests, verbatim).**
+  - L1a (2026-12-18): "Excelente!  Vamos muy bien, esta fase en práctica fue la operatividad del core con el
+    simulador y el primer adaptador (cTrader).   Las capacidades de los stops que habiamos platicado ya están
+    aparentemente soportadas por el engine de TickBrew, la idea es que el usuario pueda seleccionar por sus propios
+    settings si opera de modo "RAW" tal como el adaptador pasa y limita sus ordenes en su servidor/exchange o si
+    TickBrew se encarga de "Emular" un cierto comportamiento no importando la verdaded del lado del adaptador.,
+    ejemplo: La mayoriá de CFD providers bajo cTrader corren sus cuentas por default en modo Hedging, si el usuario
+    de TickBrew elige que la virtualización operativa sea modo "Netting", allí es donde TickBrew hará la magia de
+    mostrar o no las posiciones reales o RAW reportadas por el adaptador o simplemente esconderlas y simular en el
+    gráfico la posición virtual "Netting" en función al reporte del valor en tiempo real reportado por el
+    portafolio. (Lo que ya habiamos comentado y dejado claro en VISION).  Este tipo de feature le ayudaría a un
+    scalping discrecional sobre el gráfico de no cargarlo con cada positioin_Id reporado por cTrader en su Hedgin
+    mode y en su defecto le mostraría al usuario una sola Average Position breakeven line, emulando stops y limits
+    como si fueran una "Netting" account,  si el setting del usuario permite no bloquear los stops con warnings,
+    pues activariamos la función que acabamos de implementar.  Solo falta detallar en el caso de cTrader, si el
+    usuario está virtualizando una netting account sobre una heading real (en el caso de nuestra demo), como
+    debería tickBrew internamente tratar el position-size, si haciendo add/reduce lot sobre la primera posicion
+    abierta o llevar internamente el conteo de todas las position_id' que integren la campaña.  A mi juicio usar
+    add/reduce sobre la primera posicion abierta sería la opción mas limpia si se está emulando una Netting account
+    sobre una Headgin Account.  Incluso de esta forma, TickBrew podria también emular a discrecionalidad selectiva
+    del usuario si opera esta emulación en modo FIFO o LIFO.  En resumen:  TickBrew deberá poder virtualizar
+    (emular) en su gráfico en vivo al cliente cualquier comportamiento que este le pida, mientras las limitaciones o
+    extensiones del adaptador de la cuenta/exchange seleccionado lo permitan.  Si no fui explícito, por favor
+    indicame en que te haría falta hacer aclaración sobre estas ideas."
+  - L1b (2026-12-19): "Antes de registrar, me parece jamás platicamos sobre tener siemrpe presente en el diseño un
+    CLX o cierre total de toda posición activa y/u ordenes pendientes.  El panic close en todo adaptador, sim, venue
+    siempre debe estar incorporado y en el UX/UI tendrá su propia asignación, botón, etc...  Esta directiva si o si
+    debe cerrar cualquier posición que este virtualizada o reportada por el broker mientras esté en linea.  Dicho
+    esto, si ya no te queda duda ni exiten controversias sobre lo platicado, registra VISION y lanza el scout para el
+    punto 2 o cualquier otro pendiente que tengas en cola."
+- **L2 (2026-12-19, maintainer choices, verbatim).**
+  - Netting location, option chosen: "Capa TickBrew sobre HEDGING (Recomendado)". Note: "Si es mas robusto que
+    TickBrew desarrolle su propia implentación de "OMS NETTING", parece que es mas robusto nuestro esquema
+    propuesto que el que usa actualmente NautilusTrader, no sería mala idea que tras experimentar en live con nuestro
+    adaptador, propongamos lo que hicimos a los mismos desarrolladores de Nautilus en su momento con un PR para su
+    propia implementación."
+  - Settings location, option chosen: "Servidor, por cuenta (Recomendado)". Note: "Así es, hay que ver en que nos
+    parecemos en estas settins en las que usa de forma similar terminales como QuanTower donde ellos simplemente le
+    explican a su usuario el usar Brackets locales y/o las del broker., practicamente hacemos lo mismo que ellos
+    aquí.."
+- **L3 (2026-12-19, orchestrator).** Phase 1 PRs #45-#56 merged; merged branches (local and remote), the
+  `docs/ui-radar` worktree and `/var/tmp/tickbrew-phase1` removed with the maintainer's approval. Scout (Hydrogen
+  low, `/var/tmp/tickbrew-phase2/scout-a1.md`), spot-checked: `close_refusal` at
+  `crates/tickbrew-engine/src/node.rs:2895` refuses `not_owned` for strategies other than `TICKBREW-001`;
+  `nautilus-live-0.69.0/src/execution/manager.rs:4269` `reconcile_position_report_hedging` looks up
+  `cache.position_owned(&venue_position_id)`, which a strategy OMS NETTING cache no longer holds, so the #146 idea of
+  the virtual position living in NautilusTrader breaks reconciliation (hence L2). Other scout facts: the adapter
+  sets `venue_position_id` only on hedged accounts (`crates/tickbrew-ctrader-adapter/src/execution.rs:265`); no
+  production code sets position SL/TP at the broker; the Gateway's `exec` ops are `grant`, `revoke`, `submit`,
+  `close`, `cancel`, `modify` (`crates/tickbrew-gateway/src/adapter.rs:733-757`); the engine has no close-all or
+  cancel-all wrapper; the simulator is `nautilus-sandbox` per account (`node.rs:1538`). VISION § Future directions
+  gains the upstream proposal (L2 note). Next: T1 writer prompt.
+- **L4 (2026-12-19, orchestrator).** T1 launched on `tickbrew-writer` (prompt `/var/tmp/tickbrew-phase2/t1-prompt.md`;
+  scout map of the probe `/var/tmp/tickbrew-phase2/scout-a2.md`, `positionId = 17` on `ProtoOANewOrderReq`
+  confirmed in the proto). T2 research, first pass (Quantower help, "Local SL/TP",
+  https://help.quantower.com/quantower/trading-panels/order-entry/order-placing-strategies/local-sl-tp): Quantower's
+  local SL/TP is an order placing strategy chosen in the order entry panel before the order is placed; local orders
+  are handled only on the platform side; options are stop or limit closing orders, simple SL/TP or up to 3 bracket
+  tiers, closing quantity and trailing; when the platform loses the connection it deletes every local SL/TP of that
+  connection permanently; Quantower recommends not mixing them with the broker's native SL/TP. Server-side brackets
+  (Rithmic, CQG) are a connection capability, not documented on that page. Comparison with S7: TickBrew's emulated
+  stops are NautilusTrader `OrderEmulator` orders that survive a restart through the cache database (phase 1 S5) and
+  are released or kept as phase 1 measured, instead of being deleted on disconnect; the warning "act only while
+  TickBrew and its venue link are up" (VISION) matches Quantower's caveat.
+- **L5 (2026-12-19, orchestrator).** T1 code `77d2ffe` (`tickbrew-writer`; RED: `hedging` tests failed to compile on
+  the missing option, then 1 failure for the unknown-add skip the orchestrator asked for; GREEN 1 + 8 + 22 + 7 + 11;
+  clippy and fmt clean). Neon review (`/var/tmp/tickbrew-phase2/review-t1.md`): 3 blockers (error paths skip cleanup
+  and the summary; an `ORDER_ACCEPTED`-only answer counts as known and lets the flow open more or close twice; an
+  unknown initial reconcile still sends orders), 2 majors (cleanup treats any fill as closed; missing tests), 2
+  minors (unchecked `2 * v`; `executionPrice` as f64). Spot-checked against `conn.rs` (`exchange` returns `Some` after
+  the settle window with only `ORDER_ACCEPTED`; `Remote` errors propagate with `?`). One correction batch sent to the
+  same writer (`/var/tmp/tickbrew-phase2/t1-fix-prompt.md`). Pre-existing (stops flow `?` after opening; `session`
+  continues after an unknown reconcile) recorded, not fixed here.
+- **L6 (2026-12-19, maintainer choice, verbatim).** Demo run of T1, option chosen: "Sí, corre en la demo
+  (Recomendado)" for `ctrader-probe --account 49906084 --symbol BTCUSD --hedging-volume`, launched only once the Neon
+  review leaves no blocker.
+- **L7 (2026-12-19, orchestrator).** T1 correction batch `09e8d99` (RED 8 failures, GREEN hedging 16); Neon recheck
+  (`/var/tmp/tickbrew-phase2/review-t1-recheck.md`): B1-B3, M4, M5 FIXED; one new blocker from the M4 fix: cleanup
+  judged the first event of a position, so cTrader's real two-event close (`ORDER_ACCEPTED` with the position still
+  open, then `ORDER_FILLED` closed) would land in `left_open` in both probe flows. Confirmed in `src/stops.rs`; fixed
+  in `cd90cbe` (last event judged; RED 2 failures; GREEN 1 + 8 + 22 + 18 + 12; clippy, fmt clean; orchestrator read the
+  fix). Demo run (L6 authorization): `ctrader-probe --account 49906084 --symbol BTCUSD --seconds 5 --hedging-volume`
+  (`/var/tmp/tickbrew-phase2/t1-run/`), exit 0, positions and orders before and after both empty, `left_open` empty.
+  S3 result: the same-side market BUY carrying `positionId` 55735306 was classified `added_to_position` (volume 1 to
+  2, no new position); the partial `ProtoOAClosePositionReq(volume 1)` left it at volume 1 (closing order
+  `closingOrder: true`, `MARKET`, `clientOrderId` = request `clientMsgId`); cleanup closed it (`CLOSED`). Recorded in
+  `docs/ctrader-adapter-eval.md` § 15. The maintainer's "add/reduce sobre la primera posicion abierta" (L1a) is
+  possible on cTrader. Next: T2 (settings contract, rewrite S9/S10).
+- **L8 (2026-12-19, maintainer choices, verbatim).**
+  - Entries of the virtual netting position, option chosen: "Setting: sumar o separar (Recomendado)". Note: "No
+    entendí muy bien tu explicación, pero asumo que lo que me quieres decir es que si cTrader permite añadir y
+    reducir lotaje sobre una misma positionID única sin necesidad de abrir otra, esto no mueve en absoluto el
+    breakeven en caso de reducción como si lo haría FIFO/LIFO y no necesitamos así de hacer el recalculo del
+    breakeven neto sobre el portafolio que ejecuta.  ¿Cierto..?  Si es así, sería la opción menos costosa para el
+    motor de TickBrew, solo cuando tenemos multiples position_ID de las cuales derivar nuestros calculos reales PnL
+    netos sobre el portafolio ejecutor, allí si TickBrew invertiría en sus propios mecanísmos."
+  - Stops of the virtual position, option chosen: "Emulados ahora, broker después (Recomendado)". Note: "Recomiendo
+    que TickBrew tenga una serie de settings globales para este tipo de virtualización y settings, pero que cada
+    integrador tamibén cuente con settings que dependan y/o modifiquen alcances unicamente nativos al adaptador.  En
+    este caso, cTrader tiene sus peculiaridades como esta, y una setting deseable podría ser que el usuario defina que
+    si existe alguna desconexión, en el server viva siempre un stop de rescate para un incidente por perdida de
+    comunicación.  Esto podría ir de la mano con Stops predefinidos para una campaña, sesión, día, semana, etc..
+    donde el usuario predefina para cierto ticker por ejemplo, que en una campaña abierta la perdida no rebase mas
+    allá de x ticks, rango o valor monetario predefinido como threshold."
+  - Orchestrator answer in chat: yes for the position's own average entry price (a partial close realizes PnL and
+    leaves the average unchanged, unlike FIFO/LIFO across positions; the virtual position is the real one, the
+    cheapest path); the campaign breakeven (realized plus unrealized PnL at zero) still moves with each partial and
+    stays the later campaign ledger. T2 closed: `docs/virtualization-settings.md` (keys, resource, behavior, Gateway
+    representation, Quantower comparison); S7, S9, S10 rewritten; VISION gains "Entries" and "Settings in layers"
+    (rescue stop and loss limits as cTrader-native examples). Next: T3 (CLX in the engine).

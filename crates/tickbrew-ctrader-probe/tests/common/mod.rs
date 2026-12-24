@@ -37,6 +37,32 @@ pub enum SlAnswer {
     OrderError,
 }
 
+/// A stateful hedging-account model for the `--hedging-volume` flow. Without it the mock keeps its
+/// stateless behavior (every market order fills position 77).
+#[derive(Clone, Copy, Default)]
+pub struct Hedge {
+    /// A same-side market order carrying the `positionId` of an open position grows it; otherwise
+    /// it opens a new position.
+    pub add_grows: bool,
+    /// A close for less than the position's volume is never answered.
+    pub silent_partial_close: bool,
+    /// A market order carrying a `positionId` is never answered (and changes nothing).
+    pub silent_add: bool,
+    /// A market order carrying a `positionId` is rejected (`ORDER_REJECTED`).
+    pub reject_add: bool,
+    /// A market order carrying a `positionId` is answered with a `ProtoErrorRes`.
+    pub error_on_add: bool,
+    /// The market order with this 0-based index is answered `ORDER_ACCEPTED` only (position
+    /// `CREATED`, volume 0) and changes nothing.
+    pub accepted_only_order: Option<u32>,
+    /// A partial close is answered `ORDER_ACCEPTED` only and changes nothing.
+    pub accepted_only_partial_close: bool,
+    /// A full close is filled but its position event still reports `POSITION_STATUS_OPEN`.
+    pub close_reports_open: bool,
+    /// Reconcile requests with this 0-based index or later are never answered.
+    pub silent_reconcile_from: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct Mock {
     /// `(ctidTraderAccountId, isLive)`
@@ -61,7 +87,11 @@ pub struct Mock {
     pub cancel_fills: Option<i64>,
     /// Answer a close with an order error instead of a fill.
     pub close_error: bool,
+    /// Answer a close as cTrader does: `ORDER_ACCEPTED` (position still open at its current
+    /// volume), then `ORDER_FILLED` (closed, or open with the remaining volume).
+    pub close_two_events: bool,
     pub sl: SlAnswer,
+    pub hedge: Option<Hedge>,
     pub bid: u64,
     pub digits: i32,
     pub min_volume: i64,
@@ -81,7 +111,9 @@ impl Default for Mock {
             stop_new: StopNew::Accept,
             cancel_fills: None,
             close_error: false,
+            close_two_events: false,
             sl: SlAnswer::Replaced,
+            hedge: None,
             bid: 110_000,
             digits: 5,
             min_volume: 100_000,
@@ -213,7 +245,184 @@ fn order_events(
     v
 }
 
-fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
+/// Open positions of the hedging model: `(position id, volume)`.
+#[derive(Default)]
+struct Sim {
+    orders: u32,
+    reconciles: u32,
+    next: i64,
+    positions: Vec<(i64, i64)>,
+}
+
+fn open_position(sim: &mut Sim, volume: i64) -> i64 {
+    sim.next += 1;
+    let id = 1000 + sim.next;
+    sim.positions.push((id, volume));
+    id
+}
+
+/// Answers `ReconcileReq`, market `NewOrderReq` and `ClosePositionReq` from the hedging model.
+fn hedge_script(m: &ProtoMessage, h: Hedge, two: bool, sim: &mut Sim) -> Option<Vec<ProtoMessage>> {
+    let id = &m.client_msg_id;
+    let t = m.payload_type;
+    if t == P::ProtoOaReconcileReq as u32 {
+        sim.reconciles += 1;
+        if h.silent_reconcile_from.is_some_and(|n| sim.reconciles > n) {
+            return Some(vec![]);
+        }
+        let r = ProtoOaReconcileRes {
+            ctid_trader_account_id: 1,
+            position: sim
+                .positions
+                .iter()
+                .map(|&(p, v)| position(p, v, false))
+                .collect(),
+            ..Default::default()
+        };
+        return Some(vec![msg(P::ProtoOaReconcileRes, &r, id)]);
+    }
+    if t == P::ProtoOaNewOrderReq as u32 {
+        let r = ProtoOaNewOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        if r.order_type != ProtoOaOrderType::Market as i32 {
+            return None;
+        }
+        let index = sim.orders;
+        sim.orders += 1;
+        if h.accepted_only_order == Some(index) {
+            let mut p = position(0, 0, false);
+            p.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                60,
+                r.client_order_id,
+                Some(p),
+                None,
+            )]);
+        }
+        if h.silent_add && r.position_id.is_some() {
+            return Some(vec![]);
+        }
+        if h.error_on_add && r.position_id.is_some() {
+            let e = ProtoErrorRes {
+                error_code: "BAD_ADD".into(),
+                description: Some("scripted".into()),
+                ..Default::default()
+            };
+            return Some(vec![wrap(
+                ProtoPayloadType::ErrorRes as u32,
+                &e,
+                id.clone(),
+            )]);
+        }
+        if h.reject_add && r.position_id.is_some() {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderRejected,
+                60,
+                r.client_order_id,
+                None,
+                Some("TRADING_BAD_VOLUME"),
+            )]);
+        }
+        let grown = r
+            .position_id
+            .filter(|_| h.add_grows)
+            .and_then(|p| sim.positions.iter_mut().find(|(x, _)| *x == p));
+        let (pid, vol) = match grown {
+            Some(e) => {
+                e.1 += r.volume;
+                *e
+            }
+            None => (open_position(sim, r.volume), r.volume),
+        };
+        return Some(vec![
+            exec(
+                ProtoOaExecutionType::OrderAccepted,
+                60,
+                r.client_order_id.clone(),
+            ),
+            exec_pos(
+                ProtoOaExecutionType::OrderFilled,
+                60,
+                r.client_order_id,
+                Some(position(pid, vol, false)),
+                None,
+            ),
+        ]);
+    }
+    if t == P::ProtoOaClosePositionReq as u32 {
+        let r = ProtoOaClosePositionReq::decode(m.payload.as_deref().unwrap()).unwrap();
+        let idx = sim
+            .positions
+            .iter()
+            .position(|(x, _)| *x == r.position_id)?;
+        let have = sim.positions[idx].1;
+        if r.volume < have && h.silent_partial_close {
+            return Some(vec![]);
+        }
+        if r.volume < have && h.accepted_only_partial_close {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            )]);
+        }
+        if r.volume >= have && h.close_reports_open {
+            return Some(vec![exec_pos(
+                ProtoOaExecutionType::OrderFilled,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            )]);
+        }
+        let left = (have - r.volume).max(0);
+        if left == 0 {
+            sim.positions.remove(idx);
+        } else {
+            sim.positions[idx].1 = left;
+        }
+        let e = ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: ProtoOaExecutionType::OrderFilled as i32,
+            order: Some(ProtoOaOrder {
+                order_id: 62,
+                client_order_id: Some("closing-cid".into()),
+                closing_order: Some(true),
+                position_id: Some(r.position_id),
+                ..Default::default()
+            }),
+            position: Some(position(r.position_id, left, left == 0)),
+            deal: Some(ProtoOaDeal {
+                deal_id: 900,
+                order_id: 62,
+                position_id: r.position_id,
+                volume: r.volume,
+                filled_volume: r.volume,
+                execution_price: Some(1.10005),
+                symbol_id: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let filled = wrap(P::ProtoOaExecutionEvent as u32, &e, id.clone());
+        if two {
+            let accepted = exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, have, false)),
+                None,
+            );
+            return Some(vec![accepted, filled]);
+        }
+        return Some(vec![filled]);
+    }
+    None
+}
+
+fn script(m: &ProtoMessage, cfg: &Mock, sim: &mut Sim) -> Vec<ProtoMessage> {
     let id = &m.client_msg_id;
     let a = 1;
     let t = m.payload_type;
@@ -239,6 +448,11 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
             &ProtoOaReconcileRes::default(),
             id,
         )];
+    }
+    if let Some(h) = cfg.hedge
+        && let Some(v) = hedge_script(m, h, cfg.close_two_events, sim)
+    {
+        return v;
     }
     let spot = |bid, ask| {
         let e = ProtoOaSpotEvent {
@@ -505,13 +719,24 @@ fn script(m: &ProtoMessage, cfg: &Mock) -> Vec<ProtoMessage> {
         if cfg.close_error {
             return vec![order_error(None, Some(r.position_id), id)];
         }
-        vec![exec_pos(
+        let filled = exec_pos(
             ProtoOaExecutionType::OrderFilled,
             62,
             None,
             Some(position(r.position_id, r.volume, true)),
             None,
-        )]
+        );
+        if cfg.close_two_events {
+            let accepted = exec_pos(
+                ProtoOaExecutionType::OrderAccepted,
+                62,
+                None,
+                Some(position(r.position_id, r.volume, false)),
+                None,
+            );
+            return vec![accepted, filled];
+        }
+        vec![filled]
     } else if is(P::ProtoOaCancelOrderReq) {
         let r = ProtoOaCancelOrderReq::decode(m.payload.as_deref().unwrap()).unwrap();
         if let Some(v) = cfg.cancel_fills {
@@ -537,13 +762,14 @@ pub async fn spawn(cfg: Mock) -> Server {
     tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut ws = accept_async(tcp).await.unwrap();
+        let mut sim = Sim::default();
         while let Some(Ok(Ws::Binary(b))) = ws.next().await {
             let m = decode_ws(&b).unwrap();
             l.lock().unwrap().push(m.clone());
             if cfg.silent.contains(&m.payload_type) {
                 continue;
             }
-            for r in script(&m, &cfg) {
+            for r in script(&m, &cfg, &mut sim) {
                 if ws.send(Ws::Binary(encode_ws(&r).into())).await.is_err() {
                     return;
                 }

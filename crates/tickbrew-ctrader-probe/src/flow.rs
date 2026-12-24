@@ -24,6 +24,8 @@ pub struct Options {
     pub trade: bool,
     /// Demo only: measure cTrader's answers to stops already beyond the market.
     pub stops_beyond_market: bool,
+    /// Demo only: measure adding to a hedged position and a partial close.
+    pub hedging_volume: bool,
     /// Per-request timeout before an outcome is reported as unknown.
     pub timeout: Duration,
     pub heartbeat: Duration,
@@ -38,6 +40,7 @@ impl Default for Options {
             spot_window: Duration::from_secs(60),
             trade: false,
             stops_beyond_market: false,
+            hedging_volume: false,
             timeout: Duration::from_secs(10),
             heartbeat: Duration::from_secs(10),
         }
@@ -150,9 +153,11 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
             "account {id} is live or not in the token's account list"
         )));
     };
-    if (opts.trade || opts.stops_beyond_market) && acct.is_live != Some(false) {
+    if (opts.trade || opts.stops_beyond_market || opts.hedging_volume)
+        && acct.is_live != Some(false)
+    {
         return Err(ProbeError::Refused(
-            "--trade and --stops-beyond-market need an account the server reports as demo (isLive = false)"
+            "--trade, --stops-beyond-market and --hedging-volume need an account the server reports as demo (isLive = false)"
                 .into(),
         ));
     }
@@ -237,6 +242,9 @@ async fn session(c: &mut Conn<'_>, opts: &Options, creds: &Credentials) -> Resul
     }
     if opts.stops_beyond_market {
         crate::stops::run(c, id, &sym).await?;
+    }
+    if opts.hedging_volume {
+        crate::hedging::run(c, id, &sym).await?;
     }
     Ok(())
 }
@@ -354,6 +362,45 @@ async fn reconcile(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
         "limitPrice":o.limit_price.zip(d).and_then(|(p, d)| convert::price_from_f64(p, d)).map(|p| p.to_string())})
     }).collect();
     c.emit(json!({"event":"reconcile","positions":r.position.len(),"orders":orders}))
+}
+
+/// The account's open positions and pending orders as JSON, or `None` when the reconcile
+/// answer is missing (reported as unknown by `request`).
+pub(crate) async fn reconcile_state(
+    c: &mut Conn<'_>,
+    id: i64,
+) -> Result<Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)>, ProbeError> {
+    let Some(r) = call!(
+        c,
+        "Reconcile",
+        ProtoOaReconcileReq,
+        ProtoOaReconcileReq {
+            ctid_trader_account_id: id,
+            ..Default::default()
+        },
+        ProtoOaReconcileRes,
+        ProtoOaReconcileRes
+    ) else {
+        return Ok(None);
+    };
+    let side = |s: i32| ProtoOaTradeSide::try_from(s).map_or("UNKNOWN", |x| x.as_str_name());
+    let positions = r
+        .position
+        .iter()
+        .map(|p| {
+            json!({"positionId":p.position_id,"symbolId":p.trade_data.symbol_id,
+            "side":side(p.trade_data.trade_side),"volume":p.trade_data.volume})
+        })
+        .collect();
+    let orders = r
+        .order
+        .iter()
+        .map(|o| {
+            json!({"orderId":o.order_id,"orderType":ProtoOaOrderType::try_from(o.order_type)
+            .map_or("UNKNOWN", |x| x.as_str_name())})
+        })
+        .collect();
+    Ok(Some((positions, orders)))
 }
 
 async fn deals(c: &mut Conn<'_>, id: i64) -> Result<(), ProbeError> {
