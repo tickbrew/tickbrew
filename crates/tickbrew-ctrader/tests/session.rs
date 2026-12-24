@@ -45,6 +45,17 @@ async fn wait_for<T>(
     .expect("timed out waiting for an event")
 }
 
+/// Waits until `done` holds, failing after three seconds.
+async fn wait_until(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the server");
+}
+
 // S3: application auth, account list, demo guard, account auth, in that order.
 #[tokio::test]
 async fn startup_runs_in_order_and_carries_the_credentials() {
@@ -1861,6 +1872,95 @@ async fn silence_probe_answers_keep_the_link_alive_and_are_consumed() {
         ));
         assert_eq!(session.trader().await.unwrap().trader.balance, 12_345);
     }
+}
+
+// S2: a write that blocks until the silence deadline loses the connection; nothing is sent again.
+#[tokio::test]
+async fn blocked_write_ends_the_connection_and_is_never_resent() {
+    const TRADER: u32 = P::ProtoOaTraderReq as u32;
+    const RECONCILE: u32 = P::ProtoOaReconcileReq as u32;
+    let s = spawn(Script {
+        silent: vec![TRADER],
+        stall: Some(RECONCILE),
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let session = Session::connect(
+        SessionConfig {
+            silence_timeout: Duration::from_millis(1500),
+            request_timeout: Duration::from_secs(10),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    let mut events = session.subscribe_events();
+    // Far more than the two socket buffers hold, and under the largest frame the server reads (16 MiB), so
+    // an order written whole would be logged.
+    let order = ProtoOaNewOrderReq {
+        comment: Some("x".repeat(15 << 20)),
+        ..new_order("O-big")
+    };
+    // Two requests in flight: one the server read and left unanswered, one that stops it reading.
+    let trader = tokio::spawn({
+        let session = session.clone();
+        async move { session.trader().await }
+    });
+    wait_until(|| s.count(TRADER) == 1).await;
+    let reconcile = tokio::spawn({
+        let session = session.clone();
+        async move { session.reconcile().await }
+    });
+    wait_until(|| s.count(RECONCILE) == 1).await;
+    let big = tokio::spawn({
+        let session = session.clone();
+        async move { session.request_with_id("O-big", T_NEW_ORDER, &order).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Behind the blocked write: the connection never takes it, so it is not written either.
+    let queued = tokio::spawn({
+        let session = session.clone();
+        async move { session.symbols_list().await }
+    });
+
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Disconnected).then_some(())
+    })
+    .await;
+    let unknown = |r: Result<(), SessionError>| match r {
+        Err(SessionError::UnknownOutcome {
+            reason: UnknownReason::ConnectionLost,
+            client_msg_id,
+        }) => client_msg_id,
+        other => panic!("{other:?}"),
+    };
+    assert!(!unknown(trader.await.unwrap().map(drop)).is_empty());
+    assert!(!unknown(reconcile.await.unwrap().map(drop)).is_empty());
+    assert_eq!(unknown(big.await.unwrap().map(drop)), "O-big");
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Connected).then_some(())
+    })
+    .await;
+
+    // The stalled connection now reads all that reached the server: the order is not there whole.
+    s.resume();
+    wait_until(|| s.active_connections() == 1).await;
+    assert_eq!(s.count(T_NEW_ORDER), 0, "the write did not block");
+    assert_eq!(queued.await.unwrap(), Err(SessionError::Disconnected));
+
+    // Its answer proves that anything written before it on the new connection is in the log.
+    session.symbols_list().await.unwrap();
+    assert_eq!(
+        s.types_on(1),
+        vec![
+            P::ProtoOaApplicationAuthReq as u32,
+            P::ProtoOaGetAccountsByAccessTokenReq as u32,
+            P::ProtoOaAccountAuthReq as u32,
+            P::ProtoOaSymbolsListReq as u32,
+        ]
+    );
 }
 
 #[tokio::test]

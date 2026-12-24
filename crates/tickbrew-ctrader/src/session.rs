@@ -791,7 +791,6 @@ async fn serve(
     const PROBE_ID: &str = "tb-silence";
     loop {
         tokio::select! {
-            _ = sleep_until(received_at + cfg.silence_timeout) => return End::Lost,
             _ = sleep_until(received_at + cfg.silence_timeout / 2), if !probed => {
                 probed = true;
                 let probe = wrap(P::ProtoOaVersionReq as u32, &ProtoOaVersionReq::default(), Some(PROBE_ID.into()));
@@ -852,7 +851,11 @@ async fn serve(
                     }
                 }
             }
-            frame = ws.next() => {
+            // The silence deadline shares this branch with the read: `timeout_at` polls the read first, so a frame
+            // already there wins over the deadline. The branches stay unordered among themselves, so a flood of
+            // frames starves none of them.
+            frame = tokio::time::timeout_at(received_at + cfg.silence_timeout, ws.next()) => {
+                let Ok(frame) = frame else { return End::Lost };
                 received_at = Instant::now();
                 probed = false;
                 match frame {
@@ -1740,6 +1743,148 @@ refresh_token = "test"
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+    use std::future::{Future, poll_fn};
+    use std::pin::{Pin, pin};
+    use std::task::Poll;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    type Venue = WebSocketStream<TcpStream>;
+
+    async fn link() -> (Socket, Venue) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, venue) = tokio::join!(connect_async(url), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Each frame leaves at once: none waits for the acknowledgement of the one before it.
+            tcp.set_nodelay(true).unwrap();
+            accept_async(tcp).await.unwrap()
+        });
+        (client.unwrap().0, venue)
+    }
+
+    fn shared() -> (Shared, broadcast::Receiver<SessionEvent>) {
+        let (events, received) = broadcast::channel(256);
+        let shared = Shared {
+            state: watch::channel(ConnState::Connected).0,
+            events,
+            feeds: Mutex::new(Vec::new()),
+            entry: Mutex::new(None),
+            #[cfg(feature = "fault-switches")]
+            fault: Arc::new(crate::fault::Faults::new(
+                crate::fault::FaultConfig::parse(None, None).0,
+                1,
+            )),
+        };
+        (shared, received)
+    }
+
+    fn config(silence_timeout: Duration) -> SessionConfig {
+        SessionConfig {
+            silence_timeout,
+            heartbeat_interval: Duration::from_secs(3600),
+            ..SessionConfig::new("", 1)
+        }
+    }
+
+    async fn venue_sends(venue: &mut Venue, id: Option<&str>) {
+        let m = wrap(
+            P::ProtoOaVersionRes as u32,
+            &ProtoOaVersionRes::default(),
+            id.map(str::to_string),
+        );
+        venue.send(Ws::Binary(encode_ws(&m).into())).await.unwrap();
+    }
+
+    /// Lets `time` and some more go by with nothing polled, then lets the runtime see its sockets and timers.
+    async fn pass(time: Duration) {
+        std::thread::sleep(time + Duration::from_millis(10));
+        tokio::task::yield_now().await;
+    }
+
+    async fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let mut future = future;
+        poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    // S2: a frame that is there when the silence deadline passes is read; silence alone still ends the link.
+    #[tokio::test]
+    async fn frame_already_there_wins_over_the_silence_deadline() {
+        let silence = Duration::from_millis(50);
+        let (mut ws, mut venue) = link().await;
+        let (shared, mut events) = shared();
+        let cfg = config(silence);
+        let (_tx, mut rx) = mpsc::channel(1);
+        let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+        let mut serving = pin!(serve(
+            &mut ws,
+            &mut rx,
+            &mut pending,
+            &mut spots,
+            &shared,
+            &cfg
+        ));
+        assert!(poll_once(serving.as_mut()).await.is_pending());
+        // A random choice between the two would pass all the rounds about once in 2^30 runs.
+        for round in 0..30 {
+            venue_sends(&mut venue, None).await;
+            pass(silence).await;
+            assert!(
+                poll_once(serving.as_mut()).await.is_pending(),
+                "round {round}: the link was lost with a frame there"
+            );
+            assert!(
+                matches!(events.try_recv(), Ok(SessionEvent::Other(_))),
+                "round {round}: the frame was not read"
+            );
+        }
+        pass(silence).await;
+        assert!(matches!(
+            poll_once(serving.as_mut()).await,
+            Poll::Ready(End::Lost)
+        ));
+    }
+
+    // S2: frames that keep coming do not keep the other branches waiting.
+    #[tokio::test]
+    async fn flood_of_frames_does_not_keep_a_request_waiting() {
+        let (mut ws, mut venue) = link().await;
+        for _ in 0..100 {
+            venue_sends(&mut venue, None).await;
+        }
+        // The answer to the request is the last of the flood: it is matched only if the request was taken first.
+        venue_sends(&mut venue, Some("tb-1")).await;
+        pass(Duration::ZERO).await;
+        let (shared, _events) = shared();
+        let cfg = config(Duration::from_secs(30));
+        let (tx, mut rx) = mpsc::channel(1);
+        let (reply, answer) = oneshot::channel();
+        let cmd = Cmd {
+            id: "tb-1".into(),
+            msg: wrap(
+                P::ProtoOaVersionReq as u32,
+                &ProtoOaVersionReq::default(),
+                Some("tb-1".into()),
+            ),
+            reply,
+            effect: Effect::None,
+        };
+        assert!(tx.send(cmd).await.is_ok());
+        let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+        tokio::select! {
+            _ = serve(&mut ws, &mut rx, &mut pending, &mut spots, &shared, &cfg) => {
+                panic!("the link ended")
+            }
+            r = timeout(Duration::from_secs(2), answer) => {
+                r.expect("the request waited for the whole flood").unwrap().unwrap();
+            }
         }
     }
 }
