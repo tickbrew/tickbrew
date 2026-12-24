@@ -237,6 +237,23 @@ NautilusTrader's account state, translated: the account's total balance in its b
 - Sent when NautilusTrader reports it and on every change; nothing before the first report. The engine sends the
   last one of each account right after `hello` on every new connection.
 
+### `account_link`
+
+The venue link of an account that has one, so that a reader knows how old its picture can be. Simulated accounts
+have no link and never appear.
+
+```json
+{"v":1,"type":"account_link","account":"CT-1","state":"current","connected":true,"ts_event":1765000000000000000}
+```
+
+- `state`: `current` (the engine knows what the venue knows), `catching_up` (something may be missing; with the link up,
+  a catch-up is running or being retried) or `incomplete` (a difference is known and logged, and retrying cannot fix
+  it). `connected`: whether the venue link is up. `ts_event`: when the engine saw the change.
+- Sent when the engine first knows both values and when either one changes, never repeated without a change; a link
+  that goes down is announced at once. The engine sends the last one of each account after `hello` and the account's
+  `account_update` on every new connection.
+- Information only: it does not change which commands are refused.
+
 ### `quote`
 
 Top of book. Simulated quotes come one per generator step, per symbol, and all simulated accounts share the series
@@ -367,7 +384,7 @@ becomes a market order:
 
 ### `order_snapshot`
 
-After `hello` (and the retained `account_update`, `account_balance`, `position_event`, `virtual_position` and `account_settings`
+After `hello` (and the retained `account_update`, `account_balance`, `account_link`, `position_event`, `virtual_position` and `account_settings`
 messages), on every
 connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
 (not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
@@ -403,7 +420,7 @@ keep their own snapshots. Other terminal orders and historical events are not re
 
 The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
 connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
-retained `account_update`, every `account_balance`, every retained `position_event`, every retained `virtual_position`, every `account_settings`, then
+retained `account_update`, every `account_balance`, every `account_link`, every retained `position_event`, every retained `virtual_position`, every `account_settings`, then
 every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
 command's `command_id`: it is the answer to the command.
 

@@ -329,16 +329,44 @@ fn account_unchecked(commands: &Commands, account: &str) -> Option<&'static str>
     }
 }
 
-fn sample_recovery(commands: &Commands, runtimes: &[CtraderRuntime]) {
+/// Runs after every turn of the node thread, which the 10 ms catch-up tick wakes while there is a cTrader
+/// account: a lost link is announced without waiting for any order or position.
+fn sample_recovery(commands: &Commands, runtimes: &[CtraderRuntime], out: &Output) {
+    let links = runtimes.iter().map(|runtime| {
+        (
+            runtime.account.name.as_str(),
+            runtime.catch_up.state(),
+            runtime.session.state() == tickbrew_ctrader::session::ConnState::Connected,
+        )
+    });
+    announce_links(commands, links, out);
+}
+
+/// Records the sampled link of each account and sends `account_link` for those whose state or connection changed.
+fn announce_links<'a>(
+    commands: &Commands,
+    links: impl Iterator<Item = (&'a str, tickbrew_ctrader_adapter::AccountLinkState, bool)>,
+    out: &Output,
+) {
+    use tickbrew_ctrader_adapter::AccountLinkState;
     let mut registry = registry(commands);
-    for runtime in runtimes {
-        registry.recovery.insert(
-            runtime.account.name.clone(),
-            (
-                runtime.catch_up.state(),
-                runtime.session.state() == tickbrew_ctrader::session::ConnState::Connected,
-            ),
-        );
+    for (account, state, connected) in links {
+        if registry.recovery.get(account) == Some(&(state, connected)) {
+            continue;
+        }
+        registry
+            .recovery
+            .insert(account.to_owned(), (state, connected));
+        let _ = out.send(EngineMessage::AccountLink {
+            account: account.to_owned(),
+            state: match state {
+                AccountLinkState::Current => tickbrew_proto::LinkState::Current,
+                AccountLinkState::CatchingUp => tickbrew_proto::LinkState::CatchingUp,
+                AccountLinkState::Incomplete => tickbrew_proto::LinkState::Incomplete,
+            },
+            connected,
+            ts_event: now_ns(),
+        });
     }
 }
 
@@ -3098,7 +3126,7 @@ async fn driver(
                 for line in lines { let _ = out.send(line); }
             },
             _ = clx_ticker.tick(), if !clx_runs.is_empty() => {
-                sample_recovery(&commands, &ctrader);
+                sample_recovery(&commands, &ctrader, &out);
                 let env = ClxEnv {
                     settings: Some(&config.settings),
                     cache: &cache,
@@ -3129,7 +3157,7 @@ async fn driver(
             }
             cmd = cmd_rx.recv() => match cmd {
                 Some(command) => {
-                    sample_recovery(&commands, &ctrader);
+                    sample_recovery(&commands, &ctrader, &out);
                     if injected == Injected::DriverPanic {
                         panic!("injected fault: driver panic");
                     }
@@ -3208,7 +3236,7 @@ async fn driver(
         if stopping() {
             return;
         }
-        sample_recovery(&commands, &ctrader);
+        sample_recovery(&commands, &ctrader, &out);
         refresh_intents(
             &mut intents,
             &virtuals,
@@ -7690,6 +7718,56 @@ mod tests {
 
     // NautilusTrader permits only one LiveNode in a process, including these report fixtures.
     static REPORT_NODE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn a_change_of_link_state_or_connection_is_announced_once() {
+        use tickbrew_ctrader_adapter::AccountLinkState as Adapter;
+        use tickbrew_proto::LinkState as Wire;
+        let commands = Commands::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = Output::Test(tx);
+        let mut sample = |links: &[(&str, Adapter, bool)]| {
+            announce_links(&commands, links.iter().copied(), &out);
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|message| match message {
+                    EngineMessage::AccountLink {
+                        account,
+                        state,
+                        connected,
+                        ts_event,
+                    } => {
+                        assert!(ts_event > 0);
+                        (account, state, connected)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let line = |account: &str, state, connected| (account.to_owned(), state, connected);
+        // An engine with simulated accounts only has no link to sample.
+        assert!(sample(&[]).is_empty());
+        assert_eq!(
+            sample(&[("CT-1", Adapter::Current, true)]),
+            [line("CT-1", Wire::Current, true)]
+        );
+        assert!(sample(&[("CT-1", Adapter::Current, true)]).is_empty());
+        assert_eq!(
+            sample(&[("CT-1", Adapter::Current, false)]),
+            [line("CT-1", Wire::Current, false)]
+        );
+        assert_eq!(
+            sample(&[("CT-1", Adapter::CatchingUp, false)]),
+            [line("CT-1", Wire::CatchingUp, false)]
+        );
+        // Each account is compared with its own last value.
+        assert_eq!(
+            sample(&[
+                ("CT-1", Adapter::CatchingUp, false),
+                ("CT-2", Adapter::Incomplete, true)
+            ]),
+            [line("CT-2", Wire::Incomplete, true)]
+        );
+    }
 
     #[test]
     fn restored_order_tags_cover_submit_close_and_market_policy() {

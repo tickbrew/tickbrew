@@ -551,6 +551,15 @@ pub struct VirtualSides {
     pub short: VirtualSide,
 }
 
+/// The account link state of `account_link`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    Current,
+    CatchingUp,
+    Incomplete,
+}
+
 /// Messages sent by the engine to the Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -616,6 +625,15 @@ pub enum EngineMessage {
         account: String,
         currency: String,
         balance: String,
+        ts_event: u64,
+    },
+    /// The venue link of an account that has one (never a simulated account): how much of what the venue knows the
+    /// engine knows, and whether the link is up. Sent when either value changes, never repeated without a change.
+    AccountLink {
+        /// The account id of the wire.
+        account: String,
+        state: LinkState,
+        connected: bool,
         ts_event: u64,
     },
     Quote {
@@ -1319,6 +1337,29 @@ mod tests {
     use super::*;
 
     const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+
+    #[test]
+    fn account_link_round_trips_with_its_exact_wire_form() {
+        for (state, wire) in [
+            (LinkState::Current, "current"),
+            (LinkState::CatchingUp, "catching_up"),
+            (LinkState::Incomplete, "incomplete"),
+        ] {
+            let message = EngineMessage::AccountLink {
+                account: "CT-1".into(),
+                state,
+                connected: true,
+                ts_event: 7,
+            };
+            let line = encode_engine(&message).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                serde_json::json!({"v":1,"type":"account_link","account":"CT-1","state":wire,
+                    "connected":true,"ts_event":7})
+            );
+            assert_eq!(decode_engine(&line).unwrap(), message);
+        }
+    }
 
     #[test]
     fn external_cancel_decodes_nautilus_id_and_validates_values() {
