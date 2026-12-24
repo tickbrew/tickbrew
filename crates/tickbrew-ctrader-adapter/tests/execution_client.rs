@@ -3685,15 +3685,7 @@ async fn catch_up_wait(mut predicate: impl FnMut() -> bool) {
 
 async fn catch_up_cut(fx: &Fx, venue: &Venue_, history: Vec<ProtoOaOrder>) {
     let mut events = fx.config.session.subscribe_events();
-    fx.server.kick();
-    tokio::time::timeout(WAIT, async {
-        while !matches!(
-            events.recv().await.unwrap(),
-            tickbrew_ctrader::session::SessionEvent::Disconnected
-        ) {}
-    })
-    .await
-    .unwrap();
+    // Answers go in before the cut: the reconnection must not be served the old ones.
     let mut script = venue_script(venue);
     script.push(reply(
         P::ProtoOaOrderListReq,
@@ -3706,6 +3698,15 @@ async fn catch_up_cut(fx: &Fx, venue: &Venue_, history: Vec<ProtoOaOrder>) {
         },
     ));
     fx.server.set_replace(script);
+    fx.server.kick();
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            tickbrew_ctrader::session::SessionEvent::Disconnected
+        ) {}
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -5809,5 +5810,300 @@ async fn correction4_comparison_after_a_fill_never_turns_incomplete_into_current
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fx.server.count(reads()), 2);
     assert!(fx.config.catch_up.comparison().is_none());
+    fx.client.disconnect().await.unwrap();
+}
+
+/// A fill of TickBrew's own tracked order, dated now, that adds to position 701.
+fn tracked_fill(mut filled: ProtoOaOrder, deal_id: i64) -> ProtoMessage {
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    let mut fill = recent_deal(deal_id, ProtoOaDealStatus::Filled);
+    fill.order_id = filled.order_id;
+    fill.position_id = 701;
+    execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        None,
+        Some(fill),
+    )
+}
+
+/// Sends a market order of TickBrew's and returns the venue's record of it.
+async fn accepted_on_701(fx: &mut Fx) -> ProtoOaOrder {
+    let order = market_order();
+    let mut venue = venue_order(501, order.client_order_id(), ProtoOaOrderType::Market);
+    venue.position_id = Some(701);
+    // Its date moves the point the account is known to be complete at.
+    venue.trade_data.open_timestamp = Some(present_ms());
+    venue.utc_last_update_timestamp = Some(present_ms());
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        venue.clone(),
+    )]);
+    fx.submit(submit_cmd(&order)).unwrap();
+    assert!(matches!(order_event(fx).await, OrderEventAny::Submitted(_)));
+    assert!(matches!(order_event(fx).await, OrderEventAny::Accepted(_)));
+    venue
+}
+
+/// The node left position 701 out of `first`, so it agrees there; the comparison that follows must
+/// see the position again, and finds the difference.
+async fn difference_found_by_the_next_comparison(fx: &Fx, first: u64) {
+    agree_on(fx, first);
+    difference_in_the_comparison_after(fx, first).await;
+}
+
+fn agree_on(fx: &Fx, generation: u64) {
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(generation, true),
+        Some(tickbrew_ctrader_adapter::AccountLinkState::Current)
+    );
+}
+
+async fn difference_in_the_comparison_after(fx: &Fx, first: u64) {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    catch_up_wait(|| {
+        fx.config
+            .catch_up
+            .comparison()
+            .is_some_and(|c| c.generation > first)
+    })
+    .await;
+    let next = fx.config.catch_up.comparison().unwrap();
+    assert!(next.touched_positions.is_empty(), "{next:?}");
+    assert!(next.touched_symbols.is_empty(), "{next:?}");
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(next.generation, false),
+        Some(State::Incomplete)
+    );
+    // A verdict already given, or superseded, is no verdict.
+    assert_eq!(
+        fx.config.catch_up.finish_comparison(next.generation, true),
+        None
+    );
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+}
+
+/// Another's fill that adds to position 701: it asks for a comparison.
+fn external_fill() -> ProtoMessage {
+    let mut other = recent_order(502, "external");
+    other.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    other.executed_volume = Some(100_000);
+    execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(other),
+        None,
+        Some(opening_of(8_502, 502, 100_000)),
+    )
+}
+
+/// Answers the last reconcile request, which the silenced server left open, with an empty account.
+fn release_snapshot(fx: &Fx) {
+    let id = fx
+        .server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, m)| m.payload_type == P::ProtoOaReconcileReq as u32)
+        .expect("no reconcile request to answer")
+        .1
+        .client_msg_id
+        .clone();
+    let snapshot = ProtoOaReconcileRes {
+        ctid_trader_account_id: 1,
+        ..Default::default()
+    };
+    fx.server
+        .push(wrap(P::ProtoOaReconcileRes as u32, &snapshot, id));
+}
+
+/// Pushes an execution event and waits until the session has handed it to its subscribers, the
+/// pump among them.
+async fn push_and_see(fx: &Fx, event: ProtoMessage) {
+    let mut events = fx.config.session.subscribe_events();
+    fx.server.push(event);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            tickbrew_ctrader::session::SessionEvent::Execution(_)
+        ) {}
+    })
+    .await
+    .expect("the event did not reach the session's subscribers");
+}
+
+/// A fill on symbol 99, which is not configured.
+fn unconfigured_fill() -> ProtoMessage {
+    let mut order = recent_order(599, "other-symbol");
+    order.trade_data.symbol_id = 99;
+    order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    order.executed_volume = Some(100_000);
+    order.position_id = Some(799);
+    let mut position = recent_position(799, 100_000, ProtoOaTradeSide::Buy, 1.1);
+    position.trade_data.symbol_id = 99;
+    let mut fill = recent_deal(9_099, ProtoOaDealStatus::Filled);
+    fill.order_id = 599;
+    fill.position_id = 799;
+    fill.symbol_id = 99;
+    execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(order),
+        Some(position),
+        Some(fill),
+    )
+}
+
+/// Nothing is delivered for it; the drop counter shows that the pump processed it.
+async fn drop_of_unconfigured_fill(fx: &Fx) {
+    let before = fx.client.stats().events_dropped;
+    fx.server.push(unconfigured_fill());
+    catch_up_wait(|| fx.client.stats().events_dropped > before).await;
+}
+
+/// `generation` stays the pending comparison, it touched nothing, and no snapshot is asked for.
+async fn assert_no_other_comparison(fx: &mut Fx, generation: u64, reads: usize) {
+    no_event(fx).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads);
+    let pending = fx.config.catch_up.comparison().unwrap();
+    assert_eq!(pending.generation, generation, "{pending:?}");
+    assert!(pending.touched_positions.is_empty(), "{pending:?}");
+    assert!(pending.touched_symbols.is_empty(), "{pending:?}");
+}
+
+// S13: records of symbols that are not configured are out of scope, so their fills do not restart
+// the node's two seconds for a real difference.
+#[tokio::test]
+async fn catch_up_unconfigured_fill_leaves_a_pending_comparison_alone() {
+    let mut fx = connected().await;
+    fx.server.push(external_fill());
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    let reads = fx.server.count(P::ProtoOaReconcileReq as u32);
+    drop_of_unconfigured_fill(&fx).await;
+    assert_no_other_comparison(&mut fx, first, reads).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_unconfigured_fill_while_a_comparison_is_read_asks_for_no_other() {
+    let mut fx = connected().await;
+    fx.server.set_silent(vec![P::ProtoOaReconcileReq as u32]);
+    fx.server.push(external_fill());
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    drop_of_unconfigured_fill(&fx).await;
+    release_snapshot(&fx);
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    assert_no_other_comparison(&mut fx, first, 1).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_unconfigured_fill_held_during_the_reads_asks_for_no_other_comparison() {
+    let mut fx = connected().await;
+    fx.config.catch_up.attach_node();
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    let mut orders = None;
+    catch_up_wait(|| {
+        orders = fx.config.catch_up.take_order_request();
+        orders.is_some()
+    })
+    .await;
+    // The read waits for the node, so the fill can only be held.
+    push_and_see(&fx, unconfigured_fill()).await;
+    orders.unwrap().send(vec![]).unwrap();
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap();
+    assert!(first.touched_positions.is_empty(), "{first:?}");
+    assert!(first.touched_symbols.is_empty(), "{first:?}");
+    let reads = fx.server.count(P::ProtoOaReconcileReq as u32);
+    agree_on(&fx, first.generation);
+    no_event(&mut fx).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads);
+    assert!(fx.config.catch_up.comparison().is_none());
+    fx.client.disconnect().await.unwrap();
+}
+
+// S13: what a tracked order's fill leaves out of a comparison is compared again.
+#[tokio::test]
+async fn catch_up_tracked_fill_while_a_comparison_is_read_asks_for_another() {
+    let mut fx = connected().await;
+    let venue = accepted_on_701(&mut fx).await;
+    // From here the test answers each snapshot, so the order of the steps does not depend on time.
+    fx.server.set_silent(vec![P::ProtoOaReconcileReq as u32]);
+    // Another's fill starts a comparison.
+    fx.server.push(external_fill());
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    fx.server.push(tracked_fill(venue, 9001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    release_snapshot(&fx);
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap();
+    assert!(first.touched_positions.contains(&701), "{first:?}");
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    agree_on(&fx, first.generation);
+    release_snapshot(&fx);
+    difference_in_the_comparison_after(&fx, first.generation).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_tracked_fill_on_a_pending_comparison_asks_for_another_once_current() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = connected().await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    let venue = accepted_on_701(&mut fx).await;
+    let reads = fx.server.count(P::ProtoOaReconcileReq as u32);
+    fx.server.push(tracked_fill(venue, 9001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    // Nothing more is read while the account is still catching up.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads);
+    assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+    difference_found_by_the_next_comparison(&fx, first).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), reads + 1);
+    fx.client.disconnect().await.unwrap();
+}
+
+// S13: a fill held during the catch-up's own reads is left out of its comparison, so another follows.
+#[tokio::test]
+async fn catch_up_tracked_fill_held_during_the_reads_asks_for_another_comparison() {
+    let mut fx = connected().await;
+    let venue = accepted_on_701(&mut fx).await;
+    fx.config.catch_up.attach_node();
+    catch_up_cut(&fx, &Venue_::default(), vec![venue.clone()]).await;
+    let mut orders = None;
+    catch_up_wait(|| {
+        orders = fx.config.catch_up.take_order_request();
+        orders.is_some()
+    })
+    .await;
+    // The read waits for the node, so the fill can only be held.
+    push_and_see(&fx, tracked_fill(venue, 9001)).await;
+    assert!(fx.config.catch_up.comparison().is_none());
+    orders.unwrap().send(vec![]).unwrap();
+    // The hand-over's report of the order comes first.
+    while !matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Order(OrderEventAny::Filled(_))
+    ) {}
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap();
+    assert!(first.touched_positions.contains(&701), "{first:?}");
+    difference_found_by_the_next_comparison(&fx, first.generation).await;
     fx.client.disconnect().await.unwrap();
 }

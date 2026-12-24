@@ -82,6 +82,10 @@ node thread), so steps 3 and 6 use the node thread.
    account, net volume per instrument), leaving out positions that a later event touched. Reports are applied asynchronously, so it
    compares again until both agree (`current`) or 2 s pass (`incomplete`, and the log names what differs).
 
+   Only positions the venue reports open are compared: the empty placeholder of a pending order and a closed position are none, and one in error
+   or with an unknown status or a negative volume is a difference. Only an executed deal touches a position (or its instrument): an accepted,
+   replaced or canceled order changes none, whatever ids it carries. What was left out because a deal touched it is not proven, so another comparison follows.
+
 ### The same comparison without a lost link
 
 NautilusTrader 0.69.0 dates the synthetic opening of a position found at the venue with the local clock, not with the
@@ -151,11 +155,18 @@ proves it with a test and turns it off (`0`).
   catch-up, within its existing deadline. When it ends, the orders are planned again (an order already in the plan is not repeated), the
   new ones are canceled, and the close phase starts with the venue's real volumes. If the deadline passes first, the
   closes go out with what is known. The total stays within the two phases the Gateway already waits for.
+- A catch-up has ended only when the link is up and the state is not `catching_up`. A link that drops again during the panic close ends nothing: no
+  plan runs for it and nothing is sent to it; what was not sent is `not_closed`.
+- An order found when the deadline of the cancel phase passes is not given up: it is canceled in the close phase, within that phase's deadline.
 - If the closes went out on the old picture, the close phase does not end before the catch-up does, within its own deadline. Then
-  the account is planned again: every working order without an action is canceled, and every position that is still open and has no
-  close in flight for its present volume gets a close with a new `child_command_id`: a position just learned, or a volume just
-  learned, is a new action, not a resend.
-- An account with its link up or down that is not `current` when the panic close ends is listed in
+  the account is planned again: every working order without an action is canceled, and every position that is still open gets a close with a new
+  `child_command_id`, unless a close of it is in flight: the adapter allows one at a time, because it could not tell their events apart, and a request without
+  an answer is never sent twice. When that close ends and the position is still open (it grew, or it filled in part), the position is planned again for what remains; that is a new
+  action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
+  opened again, or turned out to be TickBrew's own, and it gets its one new close too. After that one, only a change (side, volume, or a close that
+  filled in part) asks for another, so a venue that refuses is not asked again and again. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
+  is never reported as `closed`.
+- An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
   `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
   texts, so a line always fits its frame. The Gateway translates the account to its path, copies the list to its reply and answers
   `complete: false`; the CLI prints it in `clx_done` and exits 5. "Everything known was closed, but the account could not be checked"
@@ -166,6 +177,9 @@ proves it with a test and turns it off (`0`).
 - Simulated accounts have no link and are always `current`.
 - On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
   live and opens the opposite side. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
+- An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
+  pause. During a catch-up the account says `catching_up` until then; in the comparison without a lost link it keeps saying `current`, so a difference
+  shows only after the pause.
 - History older than the window is not searched: a position it would explain ends as `incomplete`, which is what it is.
 
 ## Units

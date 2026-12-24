@@ -40,6 +40,8 @@ mktemp, cp, curl, kill, ps, pgrep, sleep, ls, cat, head, tail, wc, grep, rg, fin
 echo, pwd, which, realpath, du, df, date, rustc, git status, git diff. Never cd, never chain or pipe commands
 (no &&, no semicolons, no pipes), no shell (bash/sh), no env prefixes, no git stash/checkout/commit: a command
 outside this list cancels the whole run. To show RED, write the test first and run it before implementing.
+Read files (read_file, list and search tools) only inside $repo_root and the cargo registry sources: any other path,
+/tmp, a scratch directory, ../ or the home directory included, cancels the whole run. Show a scratch file with cat.
 Build and test commands already run with CARGO_BUILD_JOBS=2 from the environment.
 Start your final report with the line: ## Report"
 

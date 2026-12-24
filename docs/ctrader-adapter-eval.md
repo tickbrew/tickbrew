@@ -129,6 +129,8 @@ unrounded `f64` into a Nautilus `Price`.
 
 ## 6. Reconciliation after reconnect
 
+The authoritative implementation contract is [reconnect reconciliation](reconnect-reconciliation.md).
+
 cTrader sources:
 
 - `ProtoOAReconcileReq` → open positions and pending orders (`proto:OpenApiMessages.proto:304-317`).
@@ -146,13 +148,8 @@ Mapping to the NautilusTrader 0.69.0 report flow (from the Hydrogen scout, spot-
 | `generate_position_status_reports` | reconcile positions, one report per `positionId` on hedged accounts |
 | `generate_mass_status` | default implementation joins the three above |
 
-Startup reconciliation calls `generate_mass_status`; NautilusTrader has no reconnect hook that calls it again
-(scout, `nt:nautilus-live/src/node/mod.rs:919-1009`, not spot-checked). The adapter must therefore, on every
-reconnect, re-authenticate, send a reconcile request, fetch deals and orders (`ProtoOAOrderListReq`) since the last
-seen execution time, query `ProtoOAOrderDetailsReq` for every locally open order missing from the reconcile
-response (it was filled, canceled or expired while disconnected), and push the resulting reports through the
-execution event emitter. TickBrew's engine runs with `with_reconciliation(false)`
-today (`crates/tickbrew-engine/src/node.rs:329`); a live adapter needs it on.
+Startup reconciliation uses `generate_mass_status`. Recovery after reconnect is owned by the adapter and the
+node-thread responder, following the contract linked above.
 
 ## 7. NautilusTrader integration
 

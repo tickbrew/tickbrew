@@ -29,6 +29,8 @@ pub struct CatchUpComparison {
     pub generation: u64,
     pub snapshot: ProtoOaReconcileRes,
     pub touched_positions: HashSet<i64>,
+    /// Native netting cache ids need not be venue position ids.
+    pub touched_symbols: HashSet<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -79,19 +81,22 @@ impl SharedCatchUp {
     }
     /// Stale verdicts cannot make a later disconnection current. `agrees = false` is the
     /// node's final verdict after allowing asynchronous reports two seconds to settle.
-    pub fn finish_comparison(&self, generation: u64, agrees: bool) {
+    /// Returns the state the verdict left, `None` when `generation` was no longer the pending one.
+    pub fn finish_comparison(&self, generation: u64, agrees: bool) -> Option<AccountLinkState> {
         let mut s = self.lock();
         if s.comparison
             .as_ref()
-            .is_some_and(|c| c.generation == generation)
+            .is_none_or(|c| c.generation != generation)
         {
-            s.state = if agrees && !s.permanent {
-                AccountLinkState::Current
-            } else {
-                AccountLinkState::Incomplete
-            };
-            s.comparison = None;
+            return None;
         }
+        s.state = if agrees && !s.permanent {
+            AccountLinkState::Current
+        } else {
+            AccountLinkState::Incomplete
+        };
+        s.comparison = None;
+        Some(s.state)
     }
     pub(super) fn start_pump(&self) -> bool {
         let mut s = self.lock();
@@ -110,20 +115,39 @@ impl SharedCatchUp {
         &self,
         snapshot: ProtoOaReconcileRes,
         touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
         permanent: bool,
     ) {
-        Self::post(&mut self.lock(), snapshot, touched_positions, permanent);
+        Self::post(
+            &mut self.lock(),
+            snapshot,
+            touched_positions,
+            touched_symbols,
+            permanent,
+        );
     }
     /// A comparison that is not a catch-up's: it never turns `incomplete` into `current`.
-    fn compare_again(&self, snapshot: ProtoOaReconcileRes, touched_positions: HashSet<i64>) {
+    fn compare_again(
+        &self,
+        snapshot: ProtoOaReconcileRes,
+        touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
+    ) {
         let mut s = self.lock();
         let permanent = s.permanent || s.state == AccountLinkState::Incomplete;
-        Self::post(&mut s, snapshot, touched_positions, permanent);
+        Self::post(
+            &mut s,
+            snapshot,
+            touched_positions,
+            touched_symbols,
+            permanent,
+        );
     }
     fn post(
         s: &mut Shared,
         snapshot: ProtoOaReconcileRes,
         touched_positions: HashSet<i64>,
+        touched_symbols: HashSet<i64>,
         permanent: bool,
     ) {
         s.generation += 1;
@@ -132,6 +156,7 @@ impl SharedCatchUp {
             generation: s.generation,
             snapshot,
             touched_positions,
+            touched_symbols,
         });
         if permanent {
             s.state = AccountLinkState::Incomplete;
@@ -144,11 +169,17 @@ impl SharedCatchUp {
         seen.extend(std::mem::take(&mut s.startup_deals));
         s.window_from_ms
     }
-    fn touch(&self, ev: &ProtoOaExecutionEvent) {
+    /// True when a pending comparison now leaves something out, which is then not proven.
+    fn touch(&self, ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> bool {
+        let positions = touched(ev, mapper);
         let mut s = self.lock();
-        if let Some(c) = &mut s.comparison {
-            c.touched_positions.extend(touched(ev));
-        }
+        let Some(c) = &mut s.comparison else {
+            return false;
+        };
+        let left_out = !positions.is_empty();
+        c.touched_positions.extend(positions);
+        c.touched_symbols.extend(touched_symbols(ev, mapper));
+        left_out
     }
     pub(crate) fn startup_complete(
         &self,
@@ -508,7 +539,35 @@ fn advance(shared: &SharedCatchUp, mapper: &Mapper, ev: &ProtoOaExecutionEvent) 
     }
 }
 
-fn touched(ev: &ProtoOaExecutionEvent) -> HashSet<i64> {
+/// Only an executed deal of a configured symbol changes a position in scope: the ids an event
+/// carries without one touch nothing.
+fn dealt(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> bool {
+    ev.deal
+        .as_ref()
+        .is_some_and(|d| executed(d) && mapper.symbols.contains_key(&d.symbol_id))
+}
+
+fn touched_symbols(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> HashSet<i64> {
+    if !dealt(ev, mapper) {
+        return HashSet::new();
+    }
+    ev.position
+        .iter()
+        .map(|p| p.trade_data.symbol_id)
+        .chain(
+            ev.order
+                .iter()
+                .filter(|o| o.position_id.is_some())
+                .map(|o| o.trade_data.symbol_id),
+        )
+        .chain(ev.deal.iter().map(|d| d.symbol_id))
+        .collect()
+}
+
+fn touched(ev: &ProtoOaExecutionEvent, mapper: &Mapper) -> HashSet<i64> {
+    if !dealt(ev, mapper) {
+        return HashSet::new();
+    }
     ev.position
         .iter()
         .map(|p| p.position_id)
@@ -854,6 +913,7 @@ pub(super) async fn pump(
                     );
                     shared.lock().delivered_deals.extend(seen.iter().copied());
                     let mut later = HashSet::new();
+                    let mut later_symbols = HashSet::new();
                     for (ev, refusal) in held {
                         if let Some((events, dropped)) = refusal {
                             mapper.record_owners(&ev.order, &ev.position);
@@ -883,7 +943,8 @@ pub(super) async fn pump(
                             }),
                         );
                         if !drop {
-                            later.extend(touched(&ev));
+                            later.extend(touched(&ev, &mapper));
+                            later_symbols.extend(touched_symbols(&ev, &mapper));
                             live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                         }
                     }
@@ -915,10 +976,11 @@ pub(super) async fn pump(
                         let mut s = shared.lock();
                         s.complete_ms = Some(s.complete_ms.unwrap_or(ms).max(ms));
                     }
-                    shared.compare(read.snapshot, later, applied.permanent);
+                    // What a held deal left out is compared again, once the account is current.
+                    compare_live = !later.is_empty();
+                    shared.compare(read.snapshot, later, later_symbols, applied.permanent);
                     pending = false;
                     compare_startup = false;
-                    compare_live = false;
                     delay = Duration::from_secs(1);
                 }
                 Err(e) => {
@@ -945,6 +1007,7 @@ pub(super) async fn pump(
             let snapshot = session.reconcile();
             tokio::pin!(snapshot);
             let mut later = HashSet::new();
+            let mut later_symbols = HashSet::new();
             let mut again = false;
             loop {
                 tokio::select! {
@@ -952,14 +1015,16 @@ pub(super) async fn pump(
                         if sender.is_closed() { log::error!("execution channel closed; stopping cTrader pump"); return; }
                     }
                     result = &mut snapshot => {
+                        // What a deal left out of this comparison is compared again.
+                        again |= !later.is_empty();
                         match result {
-                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later); }
+                            Ok(mut snapshot) => { snapshot.order.retain(|o| mapper.symbols.contains_key(&o.trade_data.symbol_id)); snapshot.position.retain(|p| mapper.symbols.contains_key(&p.trade_data.symbol_id)); mapper.record_owners(&snapshot.order, &snapshot.position); shared.compare_again(snapshot, later, later_symbols); }
                             Err(e) => { log::warn!("live comparison read failed: {e}"); shared.lost(); pending = true; }
                         }
                         break;
                     }
                     event = events.recv() => match event {
-                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev)); shared.touch(&ev); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
+                        Ok(SessionEvent::Execution(ev)) => { later.extend(touched(&ev, &mapper)); later_symbols.extend(touched_symbols(&ev, &mapper)); shared.touch(&ev, &mapper); advance(&shared, &mapper, &ev); again |= live(&shared, &ev, &mapper, &sender, &counters, &mut seen); }
                         Ok(SessionEvent::Disconnected) => { shared.lost(); break; }
                         Err(broadcast::error::RecvError::Lagged(n)) => { counters.events_lagged.fetch_add(n, Ordering::Relaxed); shared.lost(); pending = true; break; }
                         Ok(SessionEvent::Fatal(_)) | Err(broadcast::error::RecvError::Closed) => return,
@@ -980,7 +1045,8 @@ pub(super) async fn pump(
             _ = tokio::time::sleep_until(retry), if pending && session.state() == ConnState::Connected => {},
             event = events.recv() => match event {
                 Ok(SessionEvent::Execution(ev)) => {
-                    shared.touch(&ev);
+                    // Also a tracked order's fill, which `live` does not count.
+                    compare_live |= shared.touch(&ev, &mapper);
                     let fill = live(&shared, &ev, &mapper, &sender, &counters, &mut seen);
                     if shared.state() == AccountLinkState::Current {
                         advance(&shared, &mapper, &ev);
@@ -1005,9 +1071,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_executed_deal_touches_positions_and_symbols() {
+        let data = ProtoOaTradeData {
+            symbol_id: 1,
+            ..Default::default()
+        };
+        let mut ev = ProtoOaExecutionEvent {
+            order: Some(ProtoOaOrder {
+                position_id: Some(701),
+                trade_data: data.clone(),
+                ..Default::default()
+            }),
+            position: Some(ProtoOaPosition {
+                position_id: 701,
+                trade_data: data,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mapper = mapper();
+        let untouched = |ev: &ProtoOaExecutionEvent| {
+            assert_eq!(touched(ev, &mapper), HashSet::new(), "{ev:?}");
+            assert_eq!(touched_symbols(ev, &mapper), HashSet::new(), "{ev:?}");
+        };
+        untouched(&ev);
+        ev.deal = Some(ProtoOaDeal {
+            position_id: 701,
+            symbol_id: 1,
+            filled_volume: 100_000,
+            deal_status: ProtoOaDealStatus::Rejected as i32,
+            ..Default::default()
+        });
+        untouched(&ev);
+        ev.deal.as_mut().unwrap().deal_status = ProtoOaDealStatus::Filled as i32;
+        assert_eq!(touched(&ev, &mapper), HashSet::from([701]));
+        assert_eq!(touched_symbols(&ev, &mapper), HashSet::from([1]));
+        // Symbol 99 is not configured.
+        ev.deal.as_mut().unwrap().symbol_id = 99;
+        untouched(&ev);
+    }
+
+    #[test]
     fn stopped_pump_invalidates_current_state_and_pending_comparison() {
         let shared = SharedCatchUp::default();
-        shared.compare(ProtoOaReconcileRes::default(), HashSet::new(), false);
+        shared.compare(
+            ProtoOaReconcileRes::default(),
+            HashSet::new(),
+            HashSet::new(),
+            false,
+        );
         let generation = shared.comparison().unwrap().generation;
         assert_eq!(shared.state(), AccountLinkState::Current);
         {
@@ -1266,17 +1378,17 @@ mod tests {
             shared.state()
         };
         let empty = ProtoOaReconcileRes::default;
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         assert_eq!(agree(), AccountLinkState::Current);
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         let generation = shared.comparison().unwrap().generation;
         shared.finish_comparison(generation, false);
-        shared.compare_again(empty(), HashSet::new());
+        shared.compare_again(empty(), HashSet::new(), HashSet::new());
         assert_eq!(agree(), AccountLinkState::Incomplete);
-        shared.compare(empty(), HashSet::new(), false);
+        shared.compare(empty(), HashSet::new(), HashSet::new(), false);
         assert_eq!(agree(), AccountLinkState::Current);
         // A startup that finishes while a comparison waits does not clear its difference.
-        shared.compare(empty(), HashSet::new(), true);
+        shared.compare(empty(), HashSet::new(), HashSet::new(), true);
         shared.startup_complete(empty(), 1_000, 2_000, vec![], false);
         assert_eq!(agree(), AccountLinkState::Incomplete);
     }
