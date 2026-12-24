@@ -1,0 +1,90 @@
+# Account authority (design draft, phase 2, T10)
+
+Status: **draft for the maintainer; no code is written from it before their approval.** Source: L58 and L59 of
+`odd/tasks/phase2-clx-netting.md`. Once approved it amends `docs/virtualization-settings.md`,
+`docs/netting-execution.md`, `docs/protocol-v1.md`, `docs/gateway-api-v1.md` and VISION.md.
+
+## The setting
+
+One per-account key, `authority`, set by the account's owner like every other account setting:
+
+| Value | Meaning |
+| --- | --- |
+| `full` (default; recommended by the installation interview) | TickBrew is the highest authority on the account: it controls everything the connector reports, whoever opened it |
+| `own` | TickBrew controls only what it opened. What it finds outside its registry is reported and never touched |
+
+It replaces `external_positions`, which is removed: one decision, not two that can contradict each other.
+
+`full` never makes TickBrew act by itself. It widens what a user's action reaches; no position or order is closed,
+canceled or changed without a user's command.
+
+| Action | `full` | `own` |
+| --- | --- | --- |
+| CLX | every open position and working order of the account (as today) | only TickBrew's; each external one is listed with the outcome `left_external` |
+| `close` of one external position | allowed | refused with `not_owned` (as today) |
+| `position_mode = netting` | external positions join the virtual position | external positions stay apart |
+| External working orders | canceled by CLX | listed by CLX as `left_external` |
+
+A user needs the `execute` right for every action, as today; `authority` never widens a user's rights.
+
+## Who opened a position
+
+Today the only proof is the strategy id in NautilusTrader's cache. Without the cache database an engine restart loses
+it, and TickBrew's own positions come back as external. With `own`, a CLX would then leave them open. So ownership
+has three values, shown as `owner` on every position:
+
+- `tickbrew`: the cache says so, or the venue's label does (below).
+- `external`: TickBrew saw it open without having sent its order, or its complete registry does not contain it.
+- `unknown`: it existed when the engine started and nothing proves either answer.
+
+To make `unknown` rare, the cTrader adapter sends a fixed `label` (`tickbrew`) with every new order and reads it back
+from positions and orders at reconciliation. It adds no request type. To measure on the demo before relying on it:
+that a position keeps the label of its first order. A label is evidence, not security: another program could write it.
+
+With `own`, an `unknown` position is not touched and is reported first, with the outcome `left_unknown_owner`, and
+the result of the CLX is not a success. With `full` ownership changes nothing.
+
+## Accounts that net natively
+
+There the venue keeps one position per instrument, and orders from inside and outside TickBrew merge in it, so "only
+what TickBrew opened" does not exist. `own` is refused with `unsupported_setting` and that reason. `full` applies.
+
+## Changing it
+
+- Refused with `invalid_state` while a CLX is active on the account.
+- With `netting`, refused with `invalid_state` while the account has open positions whose owner is not `tickbrew`:
+  otherwise a position would enter or leave a virtual position without a trade.
+- Otherwise it applies to the actions received after it.
+
+## Existing accounts
+
+No existing account changes silently. When the engine reads a settings file without `authority`:
+
+- `raw` accounts, and `netting` accounts with `external_positions = join`: `full`. CLX is the same as today; the only
+  difference is that closing an external position by hand stops being refused. The engine logs one line per account.
+- `netting` accounts with `external_positions = apart` (also when it was only the default): neither value keeps today's
+  behavior (positions apart, CLX over everything). The engine stops with exit status 2 and names the account and the
+  line to write. The owner chooses.
+
+## Reporting
+
+- `position_event` and the Gateway's position records gain `owner`; a virtual position lists the owner per member.
+- With `own`, a CLX report names every position and order it left. The CLI prints them and exits 0 only when nothing of
+  TickBrew's, and nothing of unknown owner, is left open.
+- External working orders are not shown by the Gateway today; only CLX sees them. This design adds them to the CLX
+  report. A list of them with a cancel for each one is a separate unit (question 2).
+
+## Questions for the maintainer
+
+1. With `own`, a CLX meets a position of unknown owner: leave it and report it first (recommended), or close it?
+2. A list of external working orders, each cancelable with `full`: in this phase (recommended, since `full` promises
+   control of what is found), or later with the client?
+
+## Units, after approval
+
+| Unit | Crates | Risk |
+| --- | --- | --- |
+| T10a | ctrader-adapter: label sent and read; demo measurement | items 1, 2 |
+| T10b | proto, engine: `authority`, `owner`, CLX, single close, membership, settings migration | items 1, 2, 3 |
+| T10c | gateway, CLI: records, CLX report, exit codes, docs, VISION | item 2 |
+| T10d | external working orders: list and cancel, if approved | item 2 |

@@ -1,12 +1,17 @@
 //! Position tracking. The book holds what the engine reported in `position_event` and nothing else: the
 //! Gateway computes no position value. The only state it adds is `unknown`, for a position that was open when
 //! the engine link was lost; a later engine event restores the engine's state (`docs/gateway-api-v1.md`).
+//! With `position_mode = netting` an account also lists the engine's `virtual_position` records in place of
+//! their members (`docs/netting-execution.md` § Gateway).
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, PositionEventKind, PositionSide};
+use tickbrew_proto::{EngineMessage, PositionEventKind, PositionSide, VirtualSides, VirtualState};
 
 use crate::module::Hub;
 
@@ -38,12 +43,118 @@ pub struct Position {
     pub ts_event: u64,
 }
 
+/// `open`, `mixed` or `closed` from the engine; `unknown` from the Gateway when the link was lost before it
+/// closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualRecordState {
+    Open,
+    Mixed,
+    Closed,
+    Unknown,
+}
+
+/// One cycle of a virtual position, as the engine's last `virtual_position` line reported it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VirtualRecord {
+    /// The `virtual_id`, which names the record wherever a `position_id` does.
+    #[serde(rename = "position_id")]
+    pub virtual_id: String,
+    #[serde(rename = "path")]
+    pub account: String,
+    pub symbol: String,
+    pub state: VirtualRecordState,
+    pub side: PositionSide,
+    pub quantity: String,
+    pub avg_px_open: Option<String>,
+    pub realized_pnl: String,
+    pub unrealized_pnl: Option<String>,
+    pub currency: String,
+    pub position_ids: Vec<String>,
+    pub unknown: bool,
+    pub ts_opened: u64,
+    pub ts_closed: Option<u64>,
+    pub ts_event: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides: Option<VirtualSides>,
+}
+
+impl VirtualRecord {
+    fn body(&self) -> Value {
+        let mut body = json!(self);
+        body["virtual"] = json!(true);
+        body
+    }
+}
+
+/// A real position as a netting account lists it.
+fn real_body(position: &Position) -> Value {
+    let mut body = json!(position);
+    body["virtual"] = json!(false);
+    body
+}
+
 #[derive(Default)]
 struct Inner {
     /// One record per position cycle, in the order each cycle was first seen.
     positions: Vec<Position>,
+    /// The `virtual_id` of each record of `positions`, from its latest event.
+    members: Vec<Option<String>>,
     /// `(account, position_id, ts_opened)` to the record's place in `positions`.
     index: HashMap<(String, String, u64), usize>,
+    virtuals: Vec<VirtualRecord>,
+    /// The engine account ids whose `position_mode` is `netting`: the name of an account may change.
+    netting: HashSet<String>,
+    /// The engine account id of each canonical name the accounts have had.
+    wire_ids: HashMap<String, String>,
+}
+
+impl Inner {
+    /// Whether the account of this canonical name has `position_mode = netting`.
+    fn is_netting(&self, account: &str) -> bool {
+        self.wire_ids
+            .get(account)
+            .is_some_and(|wire| self.netting.contains(wire))
+    }
+
+    /// Whether a netting account lists the real position at `at`: it belongs to no virtual position.
+    fn apart(&self, at: usize) -> bool {
+        let position = &self.positions[at];
+        self.members[at].is_none()
+            && !self.virtuals.iter().any(|v| {
+                v.account == position.account && v.position_ids.contains(&position.position_id)
+            })
+    }
+
+    fn apart_of(&self, account: &str) -> Vec<usize> {
+        (0..self.positions.len())
+            .filter(|&at| self.positions[at].account == account && self.apart(at))
+            .collect()
+    }
+
+    /// What `<account>/positions` lists: phase 1 records, or with `netting` the virtual records and the
+    /// positions apart from them, in opening order.
+    fn list(&self, account: &str) -> Vec<Value> {
+        if !self.is_netting(account) {
+            return self.real(account).map(|p| json!(p)).collect();
+        }
+        let mut list: Vec<(u64, Value)> = self
+            .virtuals
+            .iter()
+            .filter(|v| v.account == account)
+            .map(|v| (v.ts_opened, v.body()))
+            .chain(self.apart_of(account).into_iter().map(|at| {
+                let position = &self.positions[at];
+                (position.ts_opened, real_body(position))
+            }))
+            .collect();
+        list.sort_by_key(|(ts_opened, _)| *ts_opened);
+        list.into_iter().map(|(_, body)| body).collect()
+    }
+
+    fn real<'a>(&'a self, account: &'a str) -> impl Iterator<Item = &'a Position> {
+        self.positions.iter().filter(move |p| p.account == account)
+    }
 }
 
 pub struct PositionBook {
@@ -55,7 +166,11 @@ fn topic(account: &str) -> String {
     format!("positions:{account}")
 }
 
-fn update_message(position: &Position) -> Value {
+fn raw_topic(account: &str) -> String {
+    format!("raw_positions:{account}")
+}
+
+fn update_message(position: impl Serialize) -> Value {
     json!({"type": "position_update", "position": position})
 }
 
@@ -71,14 +186,28 @@ impl PositionBook {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Positions of `account` in opening order, open and closed.
+    /// The real positions of `account` in opening order, open and closed: `<account>/raw_positions`.
     pub fn positions_of(&self, account: &str) -> Vec<Position> {
+        self.lock().real(account).cloned().collect()
+    }
+
+    /// What `<account>/positions` lists.
+    pub fn list_of(&self, account: &str) -> Vec<Value> {
+        self.lock().list(account)
+    }
+
+    pub fn is_netting(&self, account: &str) -> bool {
+        self.lock().is_netting(account)
+    }
+
+    /// The latest cycle of this virtual position.
+    pub fn virtual_of_account(&self, account: &str, virtual_id: &str) -> Option<VirtualRecord> {
         self.lock()
-            .positions
+            .virtuals
             .iter()
-            .filter(|p| p.account == account)
+            .filter(|v| v.account == account && v.virtual_id == virtual_id)
+            .max_by_key(|v| v.ts_opened)
             .cloned()
-            .collect()
     }
 
     /// The latest cycle of this position id in the account. Netting accounts reuse ids when reopened.
@@ -96,18 +225,156 @@ impl PositionBook {
         &self,
         account: &str,
     ) -> (
-        Vec<Position>,
+        Vec<Value>,
         tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
     ) {
         let inner = self.lock();
         let rx = self.hub.subscribe(&topic(account));
-        let positions = inner
-            .positions
-            .iter()
-            .filter(|p| p.account == account)
-            .cloned()
-            .collect();
-        (positions, rx)
+        (inner.list(account), rx)
+    }
+
+    /// As [`PositionBook::snapshot_and_subscribe`], for the real positions.
+    pub fn snapshot_and_subscribe_raw(
+        &self,
+        account: &str,
+    ) -> (
+        Vec<Position>,
+        tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
+    ) {
+        let inner = self.lock();
+        let rx = self.hub.subscribe(&raw_topic(account));
+        (inner.real(account).cloned().collect(), rx)
+    }
+
+    fn publish_snapshot(&self, inner: &Inner, account: &str) {
+        self.hub.publish(
+            &topic(account),
+            json!({"type": "snapshot", "positions": inner.list(account)}),
+        );
+    }
+
+    /// Applies the account's `position_mode`. `raw` discards the virtual records that are not closed and
+    /// forgets the membership of their positions; a change of mode sends watchers a new snapshot.
+    pub fn set_netting(&self, account: &str, wire_id: &str, netting: bool) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        inner
+            .wire_ids
+            .insert(account.to_owned(), wire_id.to_owned());
+        let changed = if netting {
+            inner.netting.insert(wire_id.to_owned())
+        } else {
+            // Under this name and any earlier one.
+            let same = |name: &String| inner.wire_ids.get(name).is_some_and(|w| w == wire_id);
+            inner
+                .virtuals
+                .retain(|v| !same(&v.account) || v.state == VirtualRecordState::Closed);
+            for at in 0..inner.positions.len() {
+                if same(&inner.positions[at].account) {
+                    inner.members[at] = None;
+                }
+            }
+            inner.netting.remove(wire_id)
+        };
+        if changed {
+            self.publish_snapshot(inner, account);
+        }
+    }
+
+    /// The engine account `wire_id` goes by the canonical name `account`, from its announcement on.
+    pub fn name_account(&self, account: &str, wire_id: &str) {
+        self.lock()
+            .wire_ids
+            .insert(account.to_owned(), wire_id.to_owned());
+    }
+
+    /// Maps a `virtual_position`: one record per `(virtual_id, ts_opened)`. An open cycle replaces any other
+    /// unclosed one of its id, which the engine no longer has; a closed cycle replaces the older unclosed ones.
+    /// The real positions it lists are its members from then on.
+    pub fn apply_virtual(&self, msg: &EngineMessage) {
+        let EngineMessage::VirtualPosition {
+            account,
+            symbol,
+            virtual_id,
+            state,
+            side,
+            quantity,
+            avg_px_open,
+            realized_pnl,
+            unrealized_pnl,
+            currency,
+            position_ids,
+            unknown,
+            ts_opened,
+            ts_closed,
+            ts_event,
+            sides,
+        } = msg
+        else {
+            return;
+        };
+        let record = VirtualRecord {
+            virtual_id: virtual_id.clone(),
+            account: account.clone(),
+            symbol: symbol.clone(),
+            state: match state {
+                VirtualState::Open => VirtualRecordState::Open,
+                VirtualState::Mixed => VirtualRecordState::Mixed,
+                VirtualState::Closed => VirtualRecordState::Closed,
+            },
+            side: *side,
+            quantity: quantity.clone(),
+            avg_px_open: avg_px_open.clone(),
+            realized_pnl: realized_pnl.clone(),
+            unrealized_pnl: unrealized_pnl.clone(),
+            currency: currency.clone(),
+            position_ids: position_ids.clone(),
+            unknown: *unknown,
+            ts_opened: *ts_opened,
+            ts_closed: *ts_closed,
+            ts_event: *ts_event,
+            sides: sides.clone(),
+        };
+        let mut inner = self.lock();
+        if inner.virtuals.contains(&record) {
+            return;
+        }
+        let listed = inner.apart_of(account);
+        let before = inner.virtuals.len();
+        inner.virtuals.retain(|v| {
+            v.account != record.account
+                || v.virtual_id != record.virtual_id
+                || v.ts_opened == record.ts_opened
+                || v.state == VirtualRecordState::Closed
+                || (record.state == VirtualRecordState::Closed && v.ts_opened > record.ts_opened)
+        });
+        for at in 0..inner.positions.len() {
+            let position = &inner.positions[at];
+            if position.account == record.account
+                && record.position_ids.contains(&position.position_id)
+            {
+                inner.members[at] = Some(record.virtual_id.clone());
+            }
+        }
+        let replaced = inner.virtuals.len() != before;
+        match inner.virtuals.iter().position(|v| {
+            v.account == record.account
+                && v.virtual_id == record.virtual_id
+                && v.ts_opened == record.ts_opened
+        }) {
+            Some(at) => inner.virtuals[at] = record.clone(),
+            None => inner.virtuals.push(record.clone()),
+        }
+        if !inner.is_netting(account) {
+            return;
+        }
+        // A record that leaves the list has no update message: only a snapshot takes it away.
+        if replaced || listed.iter().any(|&at| !inner.apart(at)) {
+            self.publish_snapshot(&inner, account);
+        } else {
+            self.hub
+                .publish(&topic(account), update_message(record.body()));
+        }
     }
 
     /// Maps a `position_event`. A cycle is one `(position_id, ts_opened)`: `opened` starts a record, `changed`
@@ -117,6 +384,7 @@ impl PositionBook {
     /// published.
     pub fn apply_engine(&self, msg: &EngineMessage) {
         let EngineMessage::PositionEvent {
+            virtual_id,
             event,
             account,
             symbol,
@@ -155,28 +423,76 @@ impl PositionBook {
         };
         let mut inner = self.lock();
         let key = (account.clone(), position_id.clone(), *ts_opened);
-        match inner.index.get(&key).copied() {
-            Some(at) if inner.positions[at] == position => return,
-            Some(at) => inner.positions[at] = position.clone(),
+        let found = inner.index.get(&key).copied();
+        let was_listed = found.is_some_and(|at| inner.apart(at));
+        let changed = found.is_none_or(|at| inner.positions[at] != position);
+        let at = match found {
+            Some(at) => {
+                inner.positions[at] = position.clone();
+                inner.members[at] = virtual_id.clone();
+                at
+            }
             None => {
                 let at = inner.positions.len();
                 inner.positions.push(position.clone());
+                inner.members.push(virtual_id.clone());
                 inner.index.insert(key, at);
+                at
             }
+        };
+        if changed {
+            self.hub
+                .publish(&raw_topic(&position.account), update_message(&position));
         }
-        self.hub
-            .publish(&topic(&position.account), update_message(&position));
+        if !inner.is_netting(&position.account) {
+            if changed {
+                self.hub
+                    .publish(&topic(&position.account), update_message(&position));
+            }
+        } else if inner.apart(at) {
+            if changed || !was_listed {
+                self.hub.publish(
+                    &topic(&position.account),
+                    update_message(real_body(&position)),
+                );
+            }
+        } else if was_listed {
+            self.publish_snapshot(&inner, &position.account);
+        }
     }
 
-    /// The engine connection closed: every open position becomes unknown, with the values the engine last
-    /// reported. Closed positions stay closed.
+    /// The engine connection closed: every open position, real or virtual, becomes unknown, with the values the
+    /// engine last reported. Closed ones stay closed.
     pub fn link_lost(&self) {
         let mut inner = self.lock();
-        for position in &mut inner.positions {
-            if position.state == PositionState::Open {
-                position.state = PositionState::Unknown;
+        for at in 0..inner.positions.len() {
+            if inner.positions[at].state != PositionState::Open {
+                continue;
+            }
+            inner.positions[at].state = PositionState::Unknown;
+            let position = &inner.positions[at];
+            let topic = topic(&position.account);
+            self.hub
+                .publish(&raw_topic(&position.account), update_message(position));
+            if !inner.is_netting(&position.account) {
+                self.hub.publish(&topic, update_message(position));
+            } else if inner.apart(at) {
                 self.hub
-                    .publish(&topic(&position.account), update_message(position));
+                    .publish(&topic, update_message(real_body(position)));
+            }
+        }
+        for at in 0..inner.virtuals.len() {
+            if !matches!(
+                inner.virtuals[at].state,
+                VirtualRecordState::Open | VirtualRecordState::Mixed
+            ) {
+                continue;
+            }
+            inner.virtuals[at].state = VirtualRecordState::Unknown;
+            let record = &inner.virtuals[at];
+            if inner.is_netting(&record.account) {
+                self.hub
+                    .publish(&topic(&record.account), update_message(record.body()));
             }
         }
     }

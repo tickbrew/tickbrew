@@ -6973,3 +6973,294 @@ fn member_close_during_virtual_close_keeps_the_membership_refusal() {
         1
     );
 }
+
+#[test]
+fn pending_netting_stop_limit_is_refused() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c) = netting_fixture("add_to_first", "off");
+    c.send_raw(&serde_json::json!({"v":1,"type":"submit_order","command_id":ID1,"account":"SIM-001","symbol":"SYN","side":"sell","quantity":"1","order_type":"stop_limit","price":"1.00","trigger_price":"1.25","custody":"venue","stop_in_market":"reject"}).to_string());
+    let ms = c.read_until(Duration::from_secs(3), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::Error { .. } | EngineMessage::CommandReceived { .. }
+            )
+        })
+    });
+    assert!(ms.iter().any(|m| matches!(m, EngineMessage::Error{message,..} if message == "stop_limit is not supported with position_mode = netting")), "{ms:?}");
+}
+
+fn pending_execution_case(
+    kind: &str,
+    initial: &[&str],
+    quantity: &str,
+    reversal: &str,
+    remaining: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    let script = dir.path().join("quotes.txt");
+    let mut config = tickbrew_proto::config::EngineConfig::dev();
+    config.accounts[0].oms = tickbrew_proto::config::Oms::Hedging;
+    std::fs::write(&cfg, serde_json::to_vec(&config).unwrap()).unwrap();
+    std::fs::write(&script, format!("{}48.00\n", "50.00\n".repeat(80))).unwrap();
+    let _engine = Engine::spawn_in(
+        dir,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--interval-ms",
+            "30",
+            "--script",
+            &format!("SYN={}", script.display()),
+        ],
+    );
+    let mut c = _engine.client();
+    c.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID3,"account":"SIM-001","settings":{"position_mode":"netting","netting_entries":"one_per_entry","reversal":reversal}}).to_string());
+    c.read_until(Duration::from_secs(5), |ms| {
+        ms.iter().any(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                }
+            )
+        })
+    });
+    for (n, q) in initial.iter().enumerate() {
+        let id = if n == 0 { ID1 } else { ID2 };
+        netting_market(&mut c, id, "buy", q);
+        let ms = c.read_until(Duration::from_secs(5), |ms| {
+            ms.iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        });
+        assert!(
+            !ms.iter().any(|m| matches!(m, EngineMessage::Error { .. })),
+            "{ms:?}"
+        );
+    }
+    let order_kind = if matches!(kind, "queue" | "cancel" | "modify") {
+        "stop"
+    } else {
+        kind
+    };
+    let id = "55555555-5555-4555-8555-555555555555";
+    let mut order = serde_json::json!({"v":1,"type":"submit_order","command_id":id,"account":"SIM-001","symbol":"SYN","side":if order_kind == "limit" {"buy"} else {"sell"},"quantity":quantity,"order_type":order_kind,"custody":"venue","stop_in_market":"reject"});
+    order[if order_kind == "limit" {
+        "price"
+    } else {
+        "trigger_price"
+    }] = "49.00".into();
+    c.send_raw(&order.to_string());
+    if matches!(kind, "queue" | "cancel" | "modify") {
+        let held = c.read_until(Duration::from_secs(2), |ms| {
+            ms.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Emulated,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            held.iter().any(|m| matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    custody: Custody::Local,
+                    event: OrderEventKind::Emulated,
+                    ..
+                }
+            )),
+            "{held:?}"
+        );
+        if kind == "queue" {
+            order["command_id"] = "66666666-6666-4666-8666-666666666666".into();
+            c.send_raw(&order.to_string());
+        } else {
+            let op = if kind == "cancel" {
+                "cancel_order"
+            } else {
+                "modify_order"
+            };
+            let mut change = serde_json::json!({"v":1,"type":op,"command_id":"66666666-6666-4666-8666-666666666666","account":"SIM-001","order_command_id":id,"stop_in_market":"reject"});
+            if kind == "modify" {
+                change["quantity"] = "1".into();
+            }
+            c.send_raw(&change.to_string());
+            let changed = c.read_until(Duration::from_secs(2), |ms| {
+                ms.iter().any(|m| {
+                    matches!(
+                        m,
+                        EngineMessage::OrderEvent {
+                            event: OrderEventKind::Canceled | OrderEventKind::Updated,
+                            ..
+                        }
+                    ) | matches!(m, EngineMessage::Error { .. })
+                })
+            });
+            assert!(
+                changed.iter().any(|m| matches!(
+                    m,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Canceled | OrderEventKind::Updated,
+                        ..
+                    }
+                )),
+                "{changed:?}"
+            );
+            if kind == "cancel" {
+                let later = c.read_until(Duration::from_secs(4), |ms| {
+                    ms.iter()
+                        .any(|m| matches!(m,EngineMessage::Quote{bid,..} if bid.starts_with("47")))
+                });
+                assert!(
+                    !later.iter().any(|m| matches!(
+                        m,
+                        EngineMessage::NettingPlan { .. } | EngineMessage::PositionEvent { .. }
+                    )),
+                    "{later:?}"
+                );
+                return;
+            }
+        }
+    }
+    let ms = c.read_until(Duration::from_secs(8), |ms| {
+        ms.iter()
+            .any(|m| matches!(m,EngineMessage::VirtualPosition{quantity:q,..} if q == remaining))
+            && ms
+                .iter()
+                .any(|m| matches!(m,EngineMessage::NettingPlan{command_id,..} if command_id == id))
+    });
+    assert!(ms.iter().any(|m| matches!(m,EngineMessage::NettingPlan{command_id,origin,..} if command_id==id && origin=="trigger")), "{ms:?}");
+    if !matches!(kind, "queue" | "modify") {
+        assert!(ms.iter().any(|m| matches!(m,EngineMessage::OrderEvent{command_id,custody:Custody::Local,..} if command_id==id)), "{ms:?}");
+    }
+    if order_kind == "limit" {
+        assert!(ms.iter().any(|m| matches!(m,EngineMessage::OrderEvent{command_id,event:OrderEventKind::Filled,last_px:Some(px),..} if command_id==id && px != "49.00")), "limit must fill at market: {ms:?}");
+    }
+    if kind == "queue" {
+        let plans: Vec<_> = ms
+            .iter()
+            .filter_map(|m| match m {
+                EngineMessage::NettingPlan {
+                    command_id,
+                    legs,
+                    cut,
+                    ..
+                } => Some((command_id.as_str(), legs, cut)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 2, "{ms:?}");
+        assert_eq!(plans[0].0, id);
+        assert_eq!(plans[1].0, "66666666-6666-4666-8666-666666666666");
+        assert_eq!(plans[1].1[0].quantity, "1");
+        assert_eq!(plans[1].2.as_deref(), Some("1"));
+    }
+    assert!(
+        !ms.iter().any(|m| matches!(
+            m,
+            EngineMessage::VirtualPosition {
+                state: tickbrew_proto::VirtualState::Mixed,
+                ..
+            }
+        )),
+        "{ms:?}"
+    );
+    assert!(
+        ms.iter()
+            .any(|m| matches!(m,EngineMessage::VirtualPosition{quantity:q,..} if q==remaining)),
+        "{ms:?}"
+    );
+    assert!(
+        !ms.iter().any(|m| matches!(m, EngineMessage::Error { .. })),
+        "{ms:?}"
+    );
+    if matches!(kind, "limit" | "stop") {
+        let primary = ms
+            .iter()
+            .find_map(|m| match m {
+                EngineMessage::CommandReceived {
+                    command_id,
+                    client_order_id,
+                    duplicate: false,
+                } if command_id == id => Some(client_order_id.clone()),
+                _ => None,
+            })
+            .expect("primary acknowledgment");
+        c.send_raw(&order.to_string());
+        let repeated = c.read_until(Duration::from_secs(2), |ms| {
+            ms.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::CommandReceived {
+                        duplicate: true,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(repeated.iter().any(|m| matches!(m, EngineMessage::CommandReceived { client_order_id, duplicate: true, .. } if client_order_id == &primary)), "{repeated:?}");
+        assert!(
+            !repeated
+                .iter()
+                .any(|m| matches!(m, EngineMessage::NettingPlan { .. })),
+            "{repeated:?}"
+        );
+    }
+}
+
+#[test]
+fn pending_netting_stop_closes_whole_position() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("stop", &["2"], "2", "off", "0");
+}
+#[test]
+fn pending_netting_stop_partial() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("stop", &["3"], "1", "off", "2");
+}
+#[test]
+fn pending_netting_stop_two_members() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("stop", &["2", "3"], "4", "off", "1");
+}
+#[test]
+fn pending_netting_stop_cut() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("stop", &["2"], "3", "off", "0");
+}
+#[test]
+fn pending_netting_stop_reversal() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("stop", &["2"], "3", "on", "1");
+}
+#[test]
+fn pending_netting_limit_entry_at_market() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("limit", &[], "2", "off", "2");
+}
+#[test]
+fn pending_netting_limit_add_at_market() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("limit", &["1"], "2", "off", "3");
+}
+
+#[test]
+fn pending_netting_same_quote_triggers_plan_in_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("queue", &["3"], "2", "off", "0");
+}
+#[test]
+fn pending_netting_cancel_before_trigger() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("cancel", &["3"], "2", "off", "3");
+}
+#[test]
+fn pending_netting_modify_before_trigger() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pending_execution_case("modify", &["3"], "2", "off", "2");
+}

@@ -502,7 +502,36 @@ before `command_received`. A reserved cancel or modify still answers repeats wit
 command becomes an intent while that action is in flight.
 A new member beyond the 200-member cycle bound is refused; adding to an existing member remains allowed.
 `mixed_position` refuses a market intent before any order exists, names both side quantities and asks the user to
-keep a side or close the position. The Gateway currently ignores the plan and status lines.
+keep a side or close the position. The Gateway records the plan and its
+status in the intent's order record (`docs/gateway-api-v1.md`).
+
+### Pending orders on netting accounts
+
+Every new `limit` and `stop` on a netting account is held by NautilusTrader's `OrderEmulator`, even when the
+request specifies `custody: venue`. Its snapshot reports `custody: local` and `stop_in_market: null`.
+`stop_limit` is refused before an order exists with `unsupported_order` and
+`stop_limit is not supported with position_mode = netting`.
+
+At the trigger, a limit or stop becomes a market order. The driver plans it against the current virtual position
+using the same planner as market intents, then emits `netting_plan` with `origin: trigger` before submitting any
+leg. The initial submit already received its acknowledgment; triggering does not send another `command_received`.
+Orders triggered while the instrument has an active intent wait in trigger order. The next plan uses the position
+left by the preceding intent. An unresolved unknown denies queued or newly triggered orders with reason
+`intent_unknown:` followed by the unresolved intent's command id. A mixed position denies with `mixed_position:`.
+The member bound and close-in-flight guard also apply at the trigger.
+
+For an entry the released primary is submitted, tied to the oldest member when `netting_entries = add_to_first`.
+For a reduction, reduce-only market close legs are spawned and tied to their members. With no excess, the primary
+is the last close; it is submitted only while its member's open quantity is at least the primary quantity, otherwise
+it is denied with `position_changed:`. When reversal is off, the primary's excess becomes a `cut` leg and is denied
+with `cut:`. When reversal is on, the primary waits as the entry until all closes fill and the virtual position is flat.
+A failed or unknown close stops it with `stopped:` and the primary is denied. A primary whose cached quantity
+differs from its planned quantity is also denied with `stopped:`; no leg is resent.
+NautilusTrader's quantity changes produce ordinary `updated` events with no client modify cause.
+
+Cancel and modify work while the emulator holds an order. Once it is queued or planned they return `invalid_state`.
+Panic close denies released primaries and stops waiting reversals before canceling orders still in the emulator.
+Raw accounts retain their existing custody and execution behavior.
 
 ### `clx_plan`
 

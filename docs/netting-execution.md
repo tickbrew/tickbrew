@@ -136,7 +136,9 @@ position, or a `keep_side`, on a `netting` account.
   `unknown`, and a reversal's entry leg was sent or stopped. While one is in progress, a new market `submit_order`, a
   virtual `close_position` or a `keep_side` on that instrument is refused with `invalid_state` ("an intent on
   <symbol> is in progress"), and a held order that triggers waits in a queue (in trigger order) until the instrument is
-  free, then is planned against the virtual position of that moment. CLX on the account denies every queued order.
+  free, then is planned against the virtual position of that moment. CLX on the account denies every queued order,
+  and every held order that triggers while the CLX is active (`stopped: panic close`). When the instrument becomes free, the queued
+  orders are planned before any command that arrived later.
 - Unresolved unknown. An instrument has an unresolved unknown while a leg of one of its intents is `unknown` (its
   outcome has not arrived). When an intent ends with an `unknown` leg, every order queued behind it is denied
   (`deny_order`, reason `intent_unknown:` and that command id). While the unknown is unresolved, a held order that
@@ -170,7 +172,11 @@ Plan of an order intent of side `S` and quantity `Q` against the virtual positio
   mixed (also when balanced). `invalid_state` when no member is open.
 - `keep_side`: only when mixed (`invalid_state` otherwise); one reduce-only close leg per open member of the other
   side, for its whole open quantity.
-- CLX is unchanged: it closes every real position and cancels every working order, including the held netting
+- CLX outranks every order registered before it (maintainer, L58). While a CLX is active on an account, in both position
+  modes, every new `submit_order` for it is refused before an order exists: `invalid_state`, "a panic close is in
+  progress on <account>". The account accepts orders again when its CLX has ended (every action terminal or `unknown`
+  by the deadline). Closes and cancels stay allowed: they only reduce, and CLX adopts them.
+- Otherwise CLX is unchanged: it closes every real position and cancels every working order, including the held netting
   orders; it adopts in-flight close legs by `closes_position`; it stops every reversal of the account whose entry leg
   was not sent and denies every queued order.
 - The node decides, with the settings it holds, whether a market `submit_order` is an intent. The client order id the
@@ -276,6 +282,8 @@ Gateway → engine:
 {"v":1,"type":"keep_side","command_id":"9b1e...","account":"CT-1","virtual_id":"virtual-EURUSD","side":"long"}
 ```
 
+- `order_event` gains the optional `closes_position`: the position a closing order closes, on every event of that order
+  (omitted otherwise), so nobody infers it from the order of the lines.
 - `close_position` accepts a `virtual_id` as `position_id`. New error codes: `mixed_position`, `unsupported_order`.
 - `command_received` for an intent with no primary (a market `submit_order` on a `netting` account, a virtual
   `close_position`, a `keep_side`) has an empty `client_order_id`.
@@ -313,6 +321,11 @@ Gateway → engine:
 - `virtual_position` lines of a `raw` account are stored without notifying `<account>/positions` watchers; the
   `account_settings` line that switches the account to `netting` then sends one snapshot.
 - Refusals arrive as an `error` and leave the record `refused` with that code, as today.
+- Several child orders of one `command_id` without a plan (the plan is not replayed after a Gateway or engine restart):
+  from the second distinct `client_order_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`
+  with one leg per child order (`close` when its snapshot names `closes_position`, else `entry`). `<s>` follows the
+  rule above, and every open child keeps its position's close reservation.
+- `position_mode` is looked up by the engine's account id, so a later change of the canonical name keeps it.
 
 ## CLI
 

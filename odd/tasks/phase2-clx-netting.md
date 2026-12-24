@@ -125,8 +125,9 @@ per-account position virtualization settings with netting over hedging first, pl
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
-| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 done, reviewed, batch landed (L42, L43, L46); T7d split in T7d1 and T7d2 (L42): T7d1 done, reviewed, batch landed (L44, L45, L47), reopened and fixed: panic close against a waiting reversal (L48, L50); T7d2 landed, reviewed, batch pending (L49, L51); T7e split in T7e1 and T7e2 (L46), T7e1 in progress; T7f split in T7f1 and T7f2, T7f1 in progress (L49); T7g pending | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc`, `5579247`, `9c0af52`, `d05687a`, `88cb085`, `cf6d53d` |
+| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 done, reviewed, batch landed (L42, L43, L46); T7d split in T7d1 and T7d2 (L42): T7d1 done, reviewed, batch landed (L44, L45, L47), reopened and fixed: panic close against a waiting reversal (L48, L50); T7d2 landed, reviewed, batch pending (L49, L51); T7e split in T7e1 and T7e2 (L46): T7e1 landed, reviewed, batch pending (L54, L56), T7e2 pending; T7f split in T7f1 and T7f2 (L49): T7f1 landed, reviewed, batch landed, one blocker pending (L53, L55, L57), T7f2 pending; the three pending batches are one prompt, `t7engine-fix-prompt.md`; T7g pending, demo run authorized (L52) | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc`, `5579247`, `9c0af52`, `d05687a`, `88cb085`, `cf6d53d`, `d0aaa3b`, `248268f`, `b65765a` |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
+| T10 | S7, S9 (L58, L59) | orchestrator: design of the per-account authority setting (maximum authority by default), shown to the maintainer before any code; then writer units; Risk: items 1 and 2 | pending, after T7 and before T9 | |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -802,3 +803,72 @@ strategy applies when the maintainer asks to publish.
   about 10:00, verbatim: "Si autorizo la corrida en la demo." Scope: that run, on that demo account only, as
   `docs/netting-execution.md` § Demo run describes; positions and orders read before and after, everything the run
   opened closed at once (S2).
+- **L53 (2026-12-22, orchestrator).** T7f1 `d0aaa3b` (`tickbrew-writer`; RED observed by the writer: 10 failed; one later
+  test without a RED): diff inside its declared surfaces, production code read; Neon review running. Workspace: 754
+  passed, 1 ignored, and 144 failures in 8 cTrader test targets, all environmental: a running Codex sandbox with
+  `/var/tmp` writable puts an empty `.git` there and the credentials loader fails closed. The same targets with a private
+  `/var/tmp`: all pass (268 passed, 0 failed with the other targets of those crates); clippy and fmt clean. The suite
+  script now runs with a private `/var/tmp`. Accepted where the contract was silent: the virtual record names its id
+  `position_id`; an unclosed virtual record becomes `unknown` on link loss; a new cycle replaces an unclosed one of the
+  same id; `closes_position` is null for `keep`; a closed virtual position answers `409`. Known limits: a virtual record
+  left `unknown` could hide a real position after an engine restart with `external_positions = apart` (needs a Gateway
+  that reconnects to the engine, which it does not do today; settle it before adding that); after a Gateway restart the
+  snapshots of several legs with one `command_id` overwrite one record (to check with T7e2).
+- **L54 (2026-12-22, orchestrator).** T7e1 `248268f` (Codex `gpt-6.1-sol`; RED observed for the protocol tests, the queue
+  and node regression tests were added after the code): diff inside its declared surfaces and read; workspace on top of
+  T7f1 920 passed, 0 failed, 1 ignored, clippy and fmt clean; Neon review running. Seen on reading, not reproduced:
+  `drive_releases` plans a released order without looking at an active panic close of its account. Neon on T7f1
+  (`review-t7f1.md`): two blockers (`invalid_state` of a settings `set` answered `400`; child orders of one command
+  without a plan overwrite one record), four majors, four minors; the first blocker confirmed by reading, the writer
+  confirms the others before changing code. T7f1 reopened; its batch (`t7f1-fix-prompt.md`) runs on `tickbrew-writer`.
+  The contract gained the rule for child orders without a plan and the mode lookup by the engine's account id.
+- **L55 (2026-12-22, orchestrator).** T7f1 review batch `b65765a` (`tickbrew-writer`): the nine code findings reproduced
+  (RED observed, 13 failing tests; two later tests without one), diff inside its declared surfaces and read; workspace
+  935 passed, 0 failed, 1 ignored, clippy and fmt clean. The restored-snapshot fixture now uses one `client_order_id`
+  for its single order, because two ids mean two child orders under the new rule. Known limit: with several closes
+  adopted from a command the Gateway does not know, an event that names no position is dropped while more than one
+  close is possible. Neon rechecks only the two blockers. Maintainer, verbatim: "no tengo prisa alguna por acelerar el
+  desarrollo, recuerda que la prioridad primaria es la calidad de TickBrew eficientando el uso de tokens con nuestros
+  agentes disponibles y sus proveedores." So the engine batch (T7e1 findings with T7d2's) waits for the Codex reset
+  (about 12:25) instead of starting on the 12% left of its window.
+- **L56 (2026-12-22, orchestrator).** Neon on T7e1 (`review-t7e1.md`): three blockers (a held order that triggers during
+  a panic close can open a position; a failed submit leaves the primary released and an unknown nobody can resolve; a
+  guard's denial is repeated and reported with a false reason), three majors, three minors, confirmed by reading, none
+  reproduced yet; T7e1 reopened. One batch with T7d2's findings: `t7engine-fix-prompt.md`, on Codex after its reset.
+  Decision in the contract: a held order that triggers while a CLX is active is denied; a market submit sent meanwhile is
+  an explicit user action and runs, as on a `raw` account; queued orders go before commands that arrived later.
+- **L57 (2026-12-22, orchestrator).** Neon recheck of T7f1 (`recheck-t7f1.md`): blocker 1 FIXED; blocker 2 fixed for
+  snapshots, NOT FIXED for closes a panic close adopts from a command the Gateway does not know: only a fill names its
+  position, so with several candidates the Gateway drops the event or loses the reservation (the engine still refuses a
+  second close). This is the limit accepted in L55, now closed at its root instead of by more inference: `order_event`
+  gains an optional `closes_position`. Part C of `t7engine-fix-prompt.md`; it is this blocker's second and last batch.
+- **L58 (2026-12-22, maintainer).** On L56's decision, verbatim: "CLX es autoridad de cierre por sobre cualquier otra
+  operación mietnras su registro en tiempo haya sido despues de cualquier otra orden cualesquiera que sea, dentro o
+  fuera de TickBrew.  Es orden de pánico CLX por algo, su cierre y ejecución total es autoridad superior salvo que
+  TickBrew esté configurado o declarado por el usuario a no ser la autoridad superior sobre la cuenta correspondiente en
+  ordenes fuera de su propio dominio." Two questions followed. A new order sent through TickBrew after a CLX and before
+  it ends: "Rechazarla hasta que CLX termine (Recomendado)". It replaces L56's "a market submit runs"; in the contract
+  and in the engine batch. CLX scope over what is foreign: "Ajuste por cuenta, al final de la fase 2 (Recomendado)",
+  with the note, verbatim: "Esto no lo habíamos discutido, pero TickBrew por si solo debe tener conocimiento sobre su
+  alcance y autoridad sobre las cuentas a las que será conectado por sus disferentes adaptadores, esto debe ser setting
+  completamente configurable por el usuario/cuenta.  Si TickBrew es declarado como autoridad máxima, entonces en los
+  engines virtuales que estámos construyendo TickBrew asume el control total de lo que encuentre fuera de su registro
+  interno y lo administrará, cuando no sea el caso, tickBrew tiene solo que reportarlo y notificarlo por los canales
+  contractuales pertinentes.  ¿Que opinas al respecto..?" Consequence: a new unit after T7 (account authority), designed
+  before any code: one per-account setting that decides CLX, the `not_owned` refusal of a single close and whether
+  external positions join the virtual position (today `external_positions`). Its design goes to the maintainer first.
+- **L59 (2026-12-22, maintainer).** On the account authority setting (L58), verbatim: "Si, autoridad máxima deberá ser el
+  default y lo recomendado como setting para la entrevista de instalación al usuario." So: default maximum authority,
+  asked per account in the installation interview with that value recommended. The design must say what changes for
+  existing accounts, whose `external_positions` defaults to `apart` today.
+- **L60 (2026-12-22, orchestrator).** Thread closed at the maintainer's request with nothing running: no writer, no
+  review, no TickBrew session, no broker account touched. Both writer worktrees are clean at the branch head. Next:
+  the engine batch on Codex after its reset (about 12:25), suite, Neon recheck of its blockers only, then T7e2 with the
+  Valkey tests, T7f2, T7g, the follow-up tests, T10, the feature verifier and T9.
+- **L61 (2026-12-22, orchestrator).** New thread from handoff #85. The engine batch (`t7engine-fix-prompt.md`) runs on
+  Codex `gpt-6.1-sol`. Meanwhile, without writer quota: the T7e2 and T7f2 prompts re-read against L53-L59 (restored
+  legs name `closes_position`, a CLX over restored orders, records whose plan is `null`), the L26 and L31 follow-ups
+  gathered in `t8-followup2-prompt.md`, and the T10 draft written in `docs/account-authority.md` for the maintainer; no
+  code follows from it before their approval. Found for T10: ownership of a position rests only on the strategy id in
+  the cache (`close_refusal_for`, checked in the source), and the cTrader adapter sends no label, so an engine restart
+  without the cache database sees TickBrew's own positions as external.
