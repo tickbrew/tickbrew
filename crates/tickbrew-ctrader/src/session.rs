@@ -2063,61 +2063,88 @@ mod silence_tests {
         assert!(matches!(ended, Poll::Ready(End::Lost)));
     }
 
-    // S2: a ping that is there when the deadline passes is a frame like any other: the silence counts from it.
+    /// The next frame of the venue's side that is not a heartbeat, which is what the client has sent.
+    async fn venue_receives<S: AsyncRead + AsyncWrite + Unpin>(
+        venue: &mut WebSocketStream<S>,
+    ) -> Ws {
+        timeout(Duration::from_secs(2), venue.next())
+            .await
+            .expect("the venue received nothing")
+            .unwrap()
+            .unwrap()
+    }
+
+    fn is_probe(frame: &Ws) -> bool {
+        matches!(frame, Ws::Binary(b)
+            if decode_ws(b).is_ok_and(|m| m.payload_type == P::ProtoOaVersionReq as u32))
+    }
+
+    // S2: a ping that is there when the deadline passes is a frame like any other: the silence and its probe
+    // start again from it. The loop comes upon the ping in its `select!` or past the deadline, at random, so
+    // twenty links go in step: all of them take the same one of the two about once in 500,000 runs.
     #[tokio::test]
     async fn ping_already_there_keeps_the_link_and_restarts_the_silence() {
-        let silence = Duration::from_millis(400);
-        let (client, venue) = duplex(1 << 20);
-        let (mut ws, mut venue) = pipe(client, venue, 128 << 10).await;
-        let (shared, _events) = shared();
-        let cfg = config(silence);
-        let (_tx, mut rx) = mpsc::channel(1);
-        let (mut pending, mut spots) = (HashMap::new(), Spots::new());
-        let mut serving = pin!(serve(
-            &mut ws,
-            &mut rx,
-            &mut pending,
-            &mut spots,
-            &shared,
-            &cfg
-        ));
-        assert!(poll_once(serving.as_mut()).await.is_pending());
-        venue.send(Ws::Ping(Vec::new().into())).await.unwrap();
-        pass(silence).await;
-        for _ in 0..5 {
-            assert!(
-                poll_once(serving.as_mut()).await.is_pending(),
-                "the link was lost with a ping there"
-            );
-            yield_now().await;
+        // Every check before a deadline has half of this to spare.
+        let silence = Duration::from_secs(1);
+        let mut links = Vec::new();
+        for _ in 0..20 {
+            let (client, venue) = duplex(1 << 20);
+            let (mut ws, venue) = pipe(client, venue, 128 << 10).await;
+            let (tx, mut rx) = mpsc::channel(1);
+            let (shared, _events) = shared();
+            let cfg = config(silence);
+            let serving = Box::pin(async move {
+                let _tx = tx;
+                let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+                serve(&mut ws, &mut rx, &mut pending, &mut spots, &shared, &cfg).await
+            });
+            links.push((serving, venue));
         }
-        // Its answer shows that the ping was read.
-        let answered = timeout(Duration::from_secs(2), async {
-            while let Some(Ok(frame)) = venue.next().await {
-                if matches!(frame, Ws::Pong(_)) {
-                    return true;
-                }
+        for (serving, _) in &mut links {
+            assert!(poll_once(serving.as_mut()).await.is_pending());
+        }
+        pass(silence / 2).await;
+        for (serving, venue) in &mut links {
+            assert!(poll_once(serving.as_mut()).await.is_pending());
+            assert!(is_probe(&venue_receives(venue).await), "no probe");
+            venue.send(Ws::Ping(Vec::new().into())).await.unwrap();
+        }
+        // Past the deadline, the ping there.
+        pass(silence / 2).await;
+        for (link, (serving, venue)) in links.iter_mut().enumerate() {
+            for _ in 0..3 {
+                assert!(
+                    poll_once(serving.as_mut()).await.is_pending(),
+                    "link {link}: lost with a ping there"
+                );
+                yield_now().await;
             }
-            false
-        });
-        assert!(answered.await.expect("no answer to the ping"));
-        // Well within a timeout counted from the ping.
-        pass(silence / 4).await;
-        for _ in 0..3 {
+            // Its answer shows that the ping was read.
+            let frame = venue_receives(venue).await;
+            assert!(matches!(frame, Ws::Pong(_)), "link {link}: {frame:?}");
+        }
+        // Within a timeout counted from the ping, past its half.
+        pass(silence / 2).await;
+        for (link, (serving, venue)) in links.iter_mut().enumerate() {
             assert!(
                 poll_once(serving.as_mut()).await.is_pending(),
-                "the silence did not count from the ping"
+                "link {link}: the silence did not count from the ping"
             );
-            yield_now().await;
+            assert!(
+                is_probe(&venue_receives(venue).await),
+                "link {link}: no probe after the ping"
+            );
         }
         // Silence after it still ends the link.
-        pass(silence).await;
-        let mut ended = poll_once(serving.as_mut()).await;
-        if ended.is_pending() {
-            yield_now().await;
-            ended = poll_once(serving.as_mut()).await;
+        pass(silence / 2).await;
+        for (link, (serving, _)) in links.iter_mut().enumerate() {
+            let mut ended = poll_once(serving.as_mut()).await;
+            if ended.is_pending() {
+                yield_now().await;
+                ended = poll_once(serving.as_mut()).await;
+            }
+            assert!(matches!(ended, Poll::Ready(End::Lost)), "link {link}");
         }
-        assert!(matches!(ended, Poll::Ready(End::Lost)));
     }
 
     // S2: frames that keep coming do not keep the other branches waiting.

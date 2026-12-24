@@ -6393,6 +6393,11 @@ fn cli_reads_and_watches_venue_link_after_an_account_rename() {
 
     writeln!(stub.writer, "{}", link_line("catching_up", 5)).unwrap();
     wait_for_200(old_http_path);
+    let mut old_watch = CliWatch::start(server.addr, "dev-alice", old_cli_path);
+    assert_eq!(
+        old_watch.next(),
+        json!({"type":"link","path":"adapter:/sim/TickBrew/sim/SIM-001","state":"catching_up","connected":true,"ts_event":5})
+    );
     let mut renamed = EngineConfig::dev().account_infos().remove(0);
     renamed.broker = "Renamed".into();
     stub.send(&EngineMessage::AccountUpdate {
@@ -6400,6 +6405,28 @@ fn cli_reads_and_watches_venue_link_after_an_account_rename() {
         instruments: EngineConfig::dev().instrument_infos(),
     });
     wait_for_200(http_path);
+
+    // The watch that was open on the old name is told the new one, and ends well.
+    assert_eq!(
+        old_watch.next(),
+        json!({"type":"closed","reason":"renamed","path":account})
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = old_watch.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the old watch did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(0));
+    assert!(
+        old_watch
+            .lines
+            .recv_timeout(Duration::from_secs(5))
+            .is_err(),
+        "a line after the closing message"
+    );
 
     let kept = cli_run(server.addr, "dev-alice", &["read", cli_path]);
     assert_eq!(kept.status.code(), Some(0), "{kept:?}");
@@ -6435,6 +6462,13 @@ fn cli_reads_and_watches_venue_link_after_an_account_rename() {
     assert_eq!(
         watch.next(),
         json!({"type":"link","path":account,"state":"unknown","connected":false,"ts_event":6})
+    );
+    let lost = cli_run(server.addr, "dev-alice", &["read", cli_path]);
+    assert_eq!(lost.status.code(), Some(0), "{lost:?}");
+    assert!(lost.stderr.is_empty(), "{lost:?}");
+    assert_eq!(
+        one_json_line(&lost.stdout, "stdout"),
+        json!({"path":account,"state":"unknown","connected":false,"ts_event":6})
     );
     assert!(
         watch.child.try_wait().unwrap().is_none(),

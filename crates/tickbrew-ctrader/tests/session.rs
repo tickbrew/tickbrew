@@ -1982,7 +1982,7 @@ async fn blocked_write_ends_the_connection_and_is_never_resent() {
 #[tokio::test]
 async fn blocked_write_started_late_ends_at_the_silence_deadline() {
     const RECONCILE: u32 = P::ProtoOaReconcileReq as u32;
-    let silence = Duration::from_secs(4);
+    let silence = Duration::from_secs(6);
     let order = ProtoOaNewOrderReq {
         comment: Some("x".repeat(15 << 20)),
         ..new_order("O-late")
@@ -2005,7 +2005,8 @@ async fn blocked_write_started_late_ends_at_the_silence_deadline() {
     .await
     .unwrap();
     let mut events = session.subscribe_events();
-    // The last frame of the connection: an unsolicited one, so its time is known here.
+    // The last frame of the connection is an unsolicited one. The session cannot have it before this instant.
+    let before_frame = Instant::now();
     s.push(wrap(
         P::ProtoOaVersionRes as u32,
         &ProtoOaVersionRes::default(),
@@ -2015,28 +2016,32 @@ async fn blocked_write_started_late_ends_at_the_silence_deadline() {
         matches!(e, SessionEvent::Other(_)).then_some(())
     })
     .await;
-    let last_frame = Instant::now();
     // The server stops reading, and so sends nothing more.
     let reconcile = tokio::spawn({
         let session = session.clone();
         async move { session.reconcile().await }
     });
     wait_until(|| s.count(RECONCILE) == 1).await;
-    // The time itself is what is tested: the write starts after three quarters of the timeout.
-    tokio::time::sleep((silence * 3 / 4).saturating_sub(last_frame.elapsed())).await;
+    // The time itself is what is tested: the write starts a little past the middle of the timeout.
+    let late = silence / 2 + Duration::from_millis(500);
+    tokio::time::sleep(late.saturating_sub(before_frame.elapsed())).await;
     let write_started = Instant::now();
     let mut big = pin!(session.request_with_id("O-late", T_NEW_ORDER, &order));
     hand_over(big.as_mut()).await;
 
-    wait_for(&mut events, |e| {
-        matches!(e, SessionEvent::Disconnected).then_some(())
+    // Longer than the bounds below, so that a late loss is measured and not only waited out.
+    tokio::time::timeout(silence * 2, async {
+        while !matches!(
+            events.recv().await.expect("event channel"),
+            SessionEvent::Disconnected
+        ) {}
     })
-    .await;
-    let (since_frame, since_write) = (last_frame.elapsed(), write_started.elapsed());
-    // Counted from the write, the link would be lost about seven seconds after the last frame.
+    .await
+    .expect("the link was not lost");
+    let (since_frame, since_write) = (before_frame.elapsed(), write_started.elapsed());
+    // Counted from the write, the link would be lost 9.5 s after the last frame.
     assert!(
-        since_frame >= silence - Duration::from_millis(500)
-            && since_frame < silence + Duration::from_millis(1500),
+        since_frame >= silence && since_frame < silence + Duration::from_millis(2500),
         "lost {since_frame:?} after the last frame"
     );
     assert!(
