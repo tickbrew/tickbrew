@@ -6,7 +6,8 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use tickbrew_proto::config::{
-    AccountConfig, CtraderConfig, EngineConfig, InstrumentConfig, Oms, UserSettings,
+    AccountConfig, CacheDatabaseConfig, CtraderConfig, EngineConfig, InstrumentConfig, Oms,
+    UserSettings,
 };
 
 use crate::{adapter::Account, link::LinkTiming};
@@ -50,6 +51,8 @@ struct ConfigFile {
     instruments: Vec<InstrumentConfig>,
     #[serde(default)]
     ctrader: Vec<CtraderConfig>,
+    #[serde(default)]
+    cache_database: Option<CacheDatabaseConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +177,8 @@ impl Config {
             accounts: simulated,
             instruments: file.instruments,
             ctrader: file.ctrader,
-            cache_database: None,
+            cache_database: file.cache_database,
+            clx_deadline_ms: None,
         };
         engine.validate().map_err(anyhow::Error::msg)?;
         for user in &file.users {
@@ -299,6 +303,65 @@ mod tests {
         let engine: EngineConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(engine, config.engine);
         engine.validate().unwrap();
+    }
+
+    fn with_cache_database(cache: &str) -> String {
+        let text = file(r#"{"name":"a","token":"t"}"#, &acc("X", "a"));
+        format!(
+            r#"{},"cache_database":{cache}}}"#,
+            text.strip_suffix('}').unwrap()
+        )
+    }
+
+    #[test]
+    fn cache_database_is_optional_and_serialized_for_the_engine() {
+        let text = file(r#"{"name":"a","token":"t"}"#, &acc("X", "a"));
+        let plain = load(&text).unwrap();
+        assert_eq!(plain.engine.cache_database, None);
+        assert!(!plain.engine_config_json().contains("cache_database"));
+
+        for (input, host, port) in [
+            (
+                r#"{"type":"redis","host":"127.0.0.1","port":6390}"#,
+                "127.0.0.1",
+                6390,
+            ),
+            (r#"{"type":"redis"}"#, "127.0.0.1", 6379),
+        ] {
+            let config = load(&with_cache_database(input)).unwrap();
+            let cache = config.engine.cache_database.as_ref().unwrap();
+            assert_eq!(cache.kind, "redis");
+            assert_eq!(cache.host, host);
+            assert_eq!(cache.port, port);
+            let json: serde_json::Value =
+                serde_json::from_str(&config.engine_config_json()).unwrap();
+            assert_eq!(
+                json["cache_database"],
+                serde_json::json!({"type":"redis","host":host,"port":port})
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_cache_database_is_a_configuration_error_naming_the_problem() {
+        for (input, needle) in [
+            (
+                r#"{"type":"redis","host":"10.1.2.3"}"#,
+                "cache_database.host \"10.1.2.3\": only a loopback cache database is supported",
+            ),
+            (
+                r#"{"type":"redis","port":0}"#,
+                "cache_database.port must not be 0",
+            ),
+            (r#"{"type":"valkey"}"#, "cache_database.type"),
+            (
+                r#"{"type":"redis","password":"unused"}"#,
+                "unknown field `password`",
+            ),
+        ] {
+            let err = load(&with_cache_database(input)).unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{input}: {err:#}");
+        }
     }
 
     #[test]

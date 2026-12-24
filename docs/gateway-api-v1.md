@@ -49,7 +49,13 @@ what the engine reported.
   The Gateway never reads the credentials file. The account's name comes from the venue when the engine announces
   it. Since phase 1 its orders follow the minimal cTrader order path of `docs/protocol-v1.md` § cTrader account
   (demo only).
-- A spawning `serve` writes the engine's part (accounts without `owner`, instruments; never users or tokens) to
+- An optional top-level `cache_database` object configures NautilusTrader's cache for the engine, for example
+  `{"type":"redis","host":"127.0.0.1","port":6390}` for a local Valkey or Redis server. It follows
+  `docs/protocol-v1.md` § Cache database: only type `redis`, a loopback host and a nonzero port are supported.
+  The defaults are host `127.0.0.1` and port `6379`. Omitting the object keeps the cache in memory only.
+  Invalid values and unknown fields are configuration errors at startup.
+- A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader` and
+  `cache_database`; never users or tokens) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and

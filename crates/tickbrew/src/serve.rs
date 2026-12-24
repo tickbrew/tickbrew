@@ -21,7 +21,8 @@ const USAGE: &str =
   --static-dir <dir>      serve the built web client at /
   --config <file>         JSON users, accounts and instruments instead of the built-in development setup
                           (alice and bob, SIM-001 and SIM-002, SYN); the engine is started with the
-                          accounts and instruments only (<runtime-dir>/engine-config.json, never users)
+                          accounts, instruments and optional ctrader and cache_database settings
+                          (<runtime-dir>/engine-config.json, never users)
   --engine-arg <arg>      extra argument for the engine child (repeatable)
   --runtime-dir <dir>     private directory for the engine socket and log
   --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log)
@@ -244,7 +245,7 @@ impl Drop for EngineChild {
     }
 }
 
-/// Writes the engine's part of the configuration (accounts and instruments; never users or tokens) to
+/// Writes the engine's part of the configuration (never users or tokens) to
 /// `<runtime-dir>/engine-config.json` with mode 0600, whatever the file's previous mode was.
 fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
@@ -441,5 +442,29 @@ mod tests {
             panic!("--engine-arg --help must pass the value through");
         };
         assert_eq!(o.engine_args, [OsString::from("--help")]);
+    }
+
+    #[test]
+    fn serve_writes_the_configured_cache_database_to_the_engine_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let engine_path = dir.path().join("engine-config.json");
+        let cache = serde_json::json!({"type":"redis","host":"127.0.0.1","port":6390});
+        let config_file = serde_json::json!({
+            "users": [{"name":"alice","token":"dev-alice"}],
+            "accounts": [{"id":"SIM-001","owner":"alice","currency":"USD","starting_balance":"1000000"}],
+            "instruments": [{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}],
+            "cache_database": cache,
+        });
+        std::fs::write(&path, config_file.to_string()).unwrap();
+        let mut config = Config::dev(dir.path().join("engine.sock"));
+        config.load_file(&path).unwrap();
+        write_engine_config(&engine_path, &config).unwrap();
+
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&engine_path).unwrap()).unwrap();
+        assert_eq!(written["cache_database"], cache);
+        assert!(written.get("users").is_none());
+        assert!(written["accounts"][0].get("owner").is_none());
     }
 }

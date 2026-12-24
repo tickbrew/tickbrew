@@ -515,7 +515,14 @@ pub struct EngineConfig {
     /// The database behind NautilusTrader's cache (`docs/protocol-v1.md` § Cache database). Absent: memory only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_database: Option<CacheDatabaseConfig>,
+    /// How long the panic close (CLX) waits for each of its two phases (the cancels, then the closes) before an
+    /// action without an answer is reported `unknown`, in milliseconds. Absent: 10 000 (`CLX_DEADLINE_MS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clx_deadline_ms: Option<u64>,
 }
+
+/// The default of `clx_deadline_ms`: ten seconds per phase.
+pub const CLX_DEADLINE_MS: u64 = 10_000;
 
 /// `cache_database`: the upstream Redis cache adapter, used with a Valkey or Redis server on this host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -598,7 +605,13 @@ impl EngineConfig {
             }],
             ctrader: Vec::new(),
             cache_database: None,
+            clx_deadline_ms: None,
         }
+    }
+
+    /// The panic close's wait per phase.
+    pub fn clx_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.clx_deadline_ms.unwrap_or(CLX_DEADLINE_MS))
     }
 
     pub fn instrument(&self, symbol: &str) -> Option<&InstrumentConfig> {
@@ -636,6 +649,9 @@ impl EngineConfig {
         self.validate_ctrader(&ids)?;
         if let Some(cache) = &self.cache_database {
             cache.validate()?;
+        }
+        if self.clx_deadline_ms == Some(0) {
+            return Err("clx_deadline_ms must be positive".into());
         }
         let mut symbols = std::collections::HashSet::new();
         for i in &self.instruments {
@@ -856,6 +872,24 @@ mod tests {
         let config: EngineConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
         config.validate()?;
         Ok(config)
+    }
+
+    #[test]
+    fn clx_deadline_defaults_to_ten_seconds_and_must_be_positive() {
+        let dev = EngineConfig::dev();
+        assert_eq!(dev.clx_deadline_ms, None);
+        assert_eq!(dev.clx_deadline(), std::time::Duration::from_secs(10));
+        let back = serde_json::to_value(&dev).unwrap();
+        assert!(back.get("clx_deadline_ms").is_none(), "absent when unset");
+        let mut value = back;
+        value["clx_deadline_ms"] = serde_json::json!(250);
+        let config: EngineConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(config.validate(), Ok(()));
+        assert_eq!(config.clx_deadline(), std::time::Duration::from_millis(250));
+        value["clx_deadline_ms"] = serde_json::json!(0);
+        let zero: EngineConfig = serde_json::from_value(value).unwrap();
+        let err = zero.validate().unwrap_err();
+        assert!(err.contains("clx_deadline_ms"), "{err}");
     }
 
     #[test]

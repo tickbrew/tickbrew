@@ -13,9 +13,9 @@ use std::{
 };
 
 use tickbrew_proto::{
-    AccountInfo, ConversionRoute, ConversionStage, Custody, EngineMessage, ErrorCode,
-    GatewayMessage, InstrumentInfo, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
-    StopInMarket, decode_engine, encode_gateway,
+    AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage,
+    Custody, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind, OrderStatus,
+    PositionEventKind, PositionSide, StopInMarket, decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -3029,7 +3029,7 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
             | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
-            GatewayMessage::Ping { .. } => unreachable!(),
+            GatewayMessage::PanicClose { .. } | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
         let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
@@ -3099,7 +3099,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
             | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
-            GatewayMessage::Ping { .. } => unreachable!(),
+            GatewayMessage::PanicClose { .. } | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
         let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
@@ -5136,4 +5136,542 @@ fn submit_order_still_carries_no_position_id_to_the_risk_engine() {
         unreachable!()
     };
     assert_eq!(position_id.as_deref(), Some(first.as_str()), "{msgs:?}");
+}
+
+// ---- panic_close (phase 2, T3: S4) ----------------------------------------------------------------
+
+const CLX_ID1: &str = "c1c10000-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+const CLX_ID2: &str = "c1c10000-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+const CLX_ID3: &str = "c1c10000-5d4a-4e1b-9c7a-1f2e3d4c5b03";
+
+/// The same submit for another account.
+fn on_account(mut msg: GatewayMessage, name: &str) -> GatewayMessage {
+    if let GatewayMessage::SubmitOrder { account, .. } = &mut msg {
+        *account = name.into();
+    }
+    msg
+}
+
+fn clx_msg(command_id: &str, accounts: &[&str]) -> GatewayMessage {
+    GatewayMessage::PanicClose {
+        command_id: command_id.into(),
+        accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
+    }
+}
+
+/// Every action of every `clx_plan` of `command_id`, in the order sent.
+fn clx_actions(msgs: &[EngineMessage], command_id: &str) -> Vec<ClxAction> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::ClxPlan {
+                command_id: id,
+                actions,
+            } if id == command_id => Some(actions.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn clx_summaries(msgs: &[EngineMessage], command_id: &str) -> Vec<Vec<ClxResult>> {
+    msgs.iter()
+        .filter_map(|m| match m {
+            EngineMessage::ClxSummary {
+                command_id: id,
+                results,
+                ..
+            } if id == command_id => Some(results.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the final `clx_summary` of `command_id` arrived.
+fn has_clx_summary(msgs: &[EngineMessage], command_id: &str) -> bool {
+    msgs.iter().any(|m| {
+        matches!(m, EngineMessage::ClxSummary { command_id: id, last: true, .. } if id == command_id)
+    })
+}
+
+/// The `(event, command_id, cause_command_id)` of every order event, in order.
+fn event_causes(msgs: &[EngineMessage]) -> Vec<(OrderEventKind, String, Option<String>)> {
+    order_events(msgs)
+        .into_iter()
+        .map(|m| match m {
+            EngineMessage::OrderEvent {
+                event,
+                command_id,
+                cause_command_id,
+                ..
+            } => (*event, command_id.clone(), cause_command_id.clone()),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+fn index_of(msgs: &[EngineMessage], find: impl Fn(&EngineMessage) -> bool) -> usize {
+    msgs.iter()
+        .position(find)
+        .unwrap_or_else(|| panic!("message not found in {msgs:?}"))
+}
+
+#[test]
+fn panic_close_cancels_every_working_order_then_closes_every_position_and_reports_each_outcome() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "2");
+    // A resting venue limit and a stop the OrderEmulator holds (the ask stays below its trigger).
+    c.send(&typed(ID2, "buy", "1", "limit", Some("99.00"), None));
+    c.send(&local(typed(ID3, "buy", "1", "stop", None, Some("101.00"))));
+    let resting = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted) && kinds(m).contains(&OrderEventKind::Emulated)
+    });
+    assert!(error_codes(&resting).is_empty(), "{resting:?}");
+
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let msgs = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID1));
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    // Acknowledged first, then the plan, then the orders' own events.
+    let received = index_of(&msgs, |m| {
+        matches!(m, EngineMessage::CommandReceived { command_id, client_order_id, duplicate: false }
+            if command_id == CLX_ID1 && client_order_id.is_empty())
+    });
+    let plan_at = index_of(&msgs, |m| matches!(m, EngineMessage::ClxPlan { .. }));
+    let first_event = index_of(&msgs, |m| matches!(m, EngineMessage::OrderEvent { .. }));
+    assert!(received < plan_at && plan_at < first_event, "{msgs:?}");
+
+    let actions = clx_actions(&msgs, CLX_ID1);
+    assert_eq!(actions.len(), 3, "{actions:?}");
+    let orders: Vec<&ClxAction> = actions
+        .iter()
+        .filter(|a| a.target == ClxTarget::Order)
+        .collect();
+    let positions: Vec<&ClxAction> = actions
+        .iter()
+        .filter(|a| a.target == ClxTarget::Position)
+        .collect();
+    assert_eq!(orders.len(), 2, "{actions:?}");
+    assert_eq!(positions.len(), 1, "{actions:?}");
+    assert_eq!(positions[0].target_id, position_id);
+    assert!(
+        actions
+            .iter()
+            .all(|a| a.account == "SIM-001" && a.symbol == "SYN")
+    );
+    let mut order_commands: Vec<_> = orders
+        .iter()
+        .map(|a| a.order_command_id.clone().unwrap())
+        .collect();
+    order_commands.sort();
+    assert_eq!(order_commands, vec![ID2.to_string(), ID3.to_string()]);
+    let mut children: Vec<_> = actions.iter().map(|a| a.child_command_id.clone()).collect();
+    children.sort();
+    children.dedup();
+    assert_eq!(children.len(), 3, "one command id per action: {actions:?}");
+
+    // Each cancel's events carry its child command id; both orders end canceled.
+    let causes = event_causes(&msgs);
+    for order in &orders {
+        let canceled: Vec<_> = causes
+            .iter()
+            .filter(|(kind, command, cause)| {
+                *kind == OrderEventKind::Canceled
+                    && Some(command) == order.order_command_id.as_ref()
+                    && cause.as_deref() == Some(order.child_command_id.as_str())
+            })
+            .collect();
+        assert_eq!(canceled.len(), 1, "{order:?}: {causes:?}");
+    }
+    // Nothing is closed before both orders are canceled.
+    let last_canceled = msgs
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Canceled,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let close_child = &positions[0].child_command_id;
+    let first_close_event = index_of(
+        &msgs,
+        |m| matches!(m, EngineMessage::OrderEvent { command_id, .. } if command_id == close_child),
+    );
+    assert!(last_canceled < first_close_event, "{msgs:?}");
+    // The close is a TickBrew close: its fill and the position's closing carry the child command id.
+    let close_kinds: Vec<_> = causes
+        .iter()
+        .filter(|(_, command, _)| command == close_child)
+        .map(|(kind, _, _)| *kind)
+        .collect();
+    assert_eq!(
+        close_kinds.last(),
+        Some(&OrderEventKind::Filled),
+        "{close_kinds:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::PositionEvent { event: PositionEventKind::Closed, position_id: p, .. }
+                if *p == position_id
+        )),
+        "{msgs:?}"
+    );
+
+    let summaries = clx_summaries(&msgs, CLX_ID1);
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    let by_target: Vec<_> = summaries[0]
+        .iter()
+        .map(|r| (r.action.target, r.outcome, r.reason.clone()))
+        .collect();
+    assert_eq!(
+        by_target,
+        vec![
+            (ClxTarget::Order, ClxOutcome::Canceled, None),
+            (ClxTarget::Order, ClxOutcome::Canceled, None),
+            (ClxTarget::Position, ClxOutcome::Closed, None),
+        ],
+        "{summaries:?}"
+    );
+    let summarized: Vec<_> = summaries[0].iter().map(|r| r.action.clone()).collect();
+    assert_eq!(summarized, actions, "the summary lists the planned actions");
+
+    // Afterwards the account holds nothing: a second panic close has nothing to do.
+    c.send(&clx_msg(CLX_ID2, &["SIM-001"]));
+    let again = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID2));
+    assert!(clx_actions(&again, CLX_ID2).is_empty(), "{again:?}");
+    assert_eq!(
+        clx_summaries(&again, CLX_ID2),
+        vec![Vec::<ClxResult>::new()]
+    );
+    assert!(order_events(&again).is_empty(), "{again:?}");
+}
+
+#[test]
+fn panic_close_for_two_accounts_empties_both_and_an_unknown_account_refuses_the_whole_command() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let first = open_long(&mut c, "1");
+    c.send(&on_account(
+        typed(ID2, "buy", "1", "market", None, None),
+        "SIM-002",
+    ));
+    c.send(&submit(ID3, "SIM-002", "buy", "1", "99.00"));
+    let opened = c.read_until(Duration::from_secs(30), |m| {
+        m.iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    EngineMessage::PositionEvent {
+                        event: PositionEventKind::Opened,
+                        ..
+                    }
+                )
+            })
+            .count()
+            == 1
+            && kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(error_codes(&opened).is_empty(), "{opened:?}");
+
+    // One unknown account refuses the whole command before anything is sent.
+    c.send(&clx_msg(CLX_ID1, &["SIM-001", "SIM-009"]));
+    let refused = read_settled(
+        &mut c,
+        Duration::from_secs(5),
+        |m| !error_codes(m).is_empty(),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        error_codes(&refused),
+        vec![(Some(CLX_ID1.to_string()), ErrorCode::UnknownAccount)],
+        "{refused:?}"
+    );
+    assert!(order_events(&refused).is_empty(), "{refused:?}");
+    assert!(
+        !refused.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { .. }
+                | EngineMessage::ClxPlan { .. }
+                | EngineMessage::ClxSummary { .. }
+        )),
+        "{refused:?}"
+    );
+
+    c.send(&clx_msg(CLX_ID2, &["SIM-001", "SIM-002"]));
+    let msgs = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID2));
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    let actions = clx_actions(&msgs, CLX_ID2);
+    assert_eq!(actions.len(), 3, "{actions:?}");
+    let mut by_account: Vec<(String, ClxTarget)> = actions
+        .iter()
+        .map(|a| (a.account.clone(), a.target))
+        .collect();
+    by_account.sort_by_key(|(a, t)| (a.clone(), *t as u8));
+    assert_eq!(
+        by_account,
+        vec![
+            ("SIM-001".to_string(), ClxTarget::Position),
+            ("SIM-002".to_string(), ClxTarget::Order),
+            ("SIM-002".to_string(), ClxTarget::Position),
+        ]
+    );
+    assert!(actions.iter().any(|a| a.target == ClxTarget::Position
+        && a.target_id == first
+        && a.account == "SIM-001"));
+    let results = &clx_summaries(&msgs, CLX_ID2)[0];
+    let outcomes: Vec<_> = results
+        .iter()
+        .map(|r| (r.action.account.as_str(), r.action.target, r.outcome))
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            ("SIM-001", ClxTarget::Position, ClxOutcome::Closed),
+            ("SIM-002", ClxTarget::Order, ClxOutcome::Canceled),
+            ("SIM-002", ClxTarget::Position, ClxOutcome::Closed),
+        ],
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_repeated_panic_close_command_id_is_a_duplicate_with_no_second_round() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&typed(ID2, "buy", "1", "limit", Some("99.00"), None));
+    let rested = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(error_codes(&rested).is_empty(), "{rested:?}");
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let first = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| has_clx_summary(m, CLX_ID1),
+        Duration::from_secs(1),
+    );
+    assert_eq!(clx_actions(&first, CLX_ID1).len(), 1, "{first:?}");
+    assert_eq!(count_of(&first, OrderEventKind::Canceled), 1, "{first:?}");
+    // The same id again.
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let second = c.read_until(Duration::from_secs(2), |_| false);
+    assert!(
+        second.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: true, .. } if command_id == CLX_ID1
+        )),
+        "{second:?}"
+    );
+    assert!(order_events(&second).is_empty(), "{second:?}");
+    assert!(clx_actions(&second, CLX_ID1).is_empty(), "{second:?}");
+    assert!(clx_summaries(&second, CLX_ID1).is_empty(), "{second:?}");
+    // Another account list under the same id is a reuse of the id.
+    c.send(&clx_msg(CLX_ID1, &["SIM-001", "SIM-002"]));
+    let reused = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&reused),
+        vec![(Some(CLX_ID1.to_string()), ErrorCode::InvalidValue)],
+        "{reused:?}"
+    );
+}
+
+#[test]
+fn a_repeated_panic_close_with_the_same_accounts_in_another_order_is_a_duplicate_and_its_id_is_not_reusable()
+ {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&clx_msg(CLX_ID1, &["SIM-001", "SIM-002"]));
+    let first = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID1));
+    assert!(error_codes(&first).is_empty(), "{first:?}");
+    c.send(&clx_msg(CLX_ID1, &["SIM-002", "SIM-001"]));
+    let second = c.read_until(Duration::from_secs(2), |_| false);
+    assert!(
+        second.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: true, .. } if command_id == CLX_ID1
+        )),
+        "{second:?}"
+    );
+    assert!(error_codes(&second).is_empty(), "{second:?}");
+    assert!(clx_summaries(&second, CLX_ID1).is_empty(), "{second:?}");
+    // The id of a panic close is not reusable by another command, and the reverse.
+    c.send(&typed(CLX_ID1, "buy", "1", "limit", Some("99.00"), None));
+    let reused = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&reused),
+        vec![(Some(CLX_ID1.to_string()), ErrorCode::InvalidValue)],
+        "{reused:?}"
+    );
+    c.send(&typed(ID2, "buy", "1", "limit", Some("99.00"), None));
+    let rested = c.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(error_codes(&rested).is_empty(), "{rested:?}");
+    c.send(&clx_msg(ID2, &["SIM-001"]));
+    let clash = c.read_until(Duration::from_secs(5), |m| !error_codes(m).is_empty());
+    assert_eq!(
+        error_codes(&clash),
+        vec![(Some(ID2.to_string()), ErrorCode::InvalidValue)],
+        "{clash:?}"
+    );
+}
+
+#[test]
+fn a_panic_close_of_many_orders_is_split_into_lines_that_fit_and_loses_no_action_or_result() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    const ORDERS: usize = 600;
+    // NautilusTrader's risk engine throttles submits (100 a second), so they go in batches.
+    for batch in 0..ORDERS / 80 + 1 {
+        let ids = (batch * 80..ORDERS.min(batch * 80 + 80)).collect::<Vec<_>>();
+        for n in &ids {
+            c.send(&typed(
+                &format!("c1c10000-5d4a-4e1b-9c7a-{:012}", 1000 + n),
+                "buy",
+                "1",
+                "limit",
+                Some("99.00"),
+                None,
+            ));
+        }
+        let rested = c.read_until(Duration::from_secs(60), |m| {
+            count_of(m, OrderEventKind::Accepted) == ids.len() || !error_codes(m).is_empty()
+        });
+        assert!(
+            error_codes(&rested).is_empty(),
+            "{:?}",
+            error_codes(&rested)
+        );
+        assert_eq!(count_of(&rested, OrderEventKind::Accepted), ids.len());
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let msgs = c.read_until(Duration::from_secs(120), |m| has_clx_summary(m, CLX_ID1));
+    assert!(error_codes(&msgs).is_empty(), "{:?}", error_codes(&msgs));
+    // The client decodes every line with the protocol's own limit: a line over it would have been dropped.
+    let plans = msgs
+        .iter()
+        .filter(|m| matches!(m, EngineMessage::ClxPlan { command_id, .. } if command_id == CLX_ID1))
+        .count();
+    assert!(plans > 1, "{plans} plan lines for {ORDERS} actions");
+    assert_eq!(clx_actions(&msgs, CLX_ID1).len(), ORDERS);
+    let summaries: Vec<bool> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            EngineMessage::ClxSummary {
+                command_id, last, ..
+            } if command_id == CLX_ID1 => Some(*last),
+            _ => None,
+        })
+        .collect();
+    assert!(summaries.len() > 1, "{summaries:?}");
+    assert_eq!(
+        summaries.iter().filter(|last| **last).count(),
+        1,
+        "only the final summary line is last: {summaries:?}"
+    );
+    assert_eq!(summaries.last(), Some(&true));
+    let results: Vec<ClxResult> = clx_summaries(&msgs, CLX_ID1)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(results.len(), ORDERS);
+    assert!(
+        results.iter().all(|r| r.outcome == ClxOutcome::Canceled),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn panic_close_with_a_close_in_flight_never_sends_a_second_close_of_the_position() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = engine_with_script(&script_text(&[("100.00", 4000)]));
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    let position_id = open_long(&mut c, "3");
+    // Back to back: the single close may still be in flight when the panic close looks, or already filled.
+    c.send(&close_msg(CLOSE_ID1, &position_id));
+    c.send(&clx_msg(CLX_ID1, &["SIM-001"]));
+    let msgs = read_settled(
+        &mut c,
+        Duration::from_secs(30),
+        |m| has_clx_summary(m, CLX_ID1),
+        Duration::from_secs(1),
+    );
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+    let closing_orders: std::collections::HashSet<String> = order_events(&msgs)
+        .into_iter()
+        .filter_map(|m| match m {
+            EngineMessage::OrderEvent {
+                event: OrderEventKind::Submitted,
+                client_order_id,
+                ..
+            } => Some(client_order_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        closing_orders.len(),
+        1,
+        "exactly one closing order: {msgs:?}"
+    );
+    assert_eq!(count_of(&msgs, OrderEventKind::Filled), 1, "{msgs:?}");
+    // The position is closed once, by the single close.
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| matches!(
+                m,
+                EngineMessage::PositionEvent {
+                    event: PositionEventKind::Closed,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "{msgs:?}"
+    );
+    // The single close is still in flight when the panic close looks (both commands were sent back to back), so
+    // the panic close adopts it: one action for the position under the single close's command id, no close of its
+    // own (one closing order above), and the position reported closed.
+    let actions = clx_actions(&msgs, CLX_ID1);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    assert_eq!(actions[0].target, ClxTarget::Position, "{actions:?}");
+    assert_eq!(actions[0].child_command_id, CLOSE_ID1, "{actions:?}");
+    let results: Vec<ClxResult> = clx_summaries(&msgs, CLX_ID1)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].outcome, ClxOutcome::Closed, "{results:?}");
+}
+
+#[test]
+fn the_panic_close_deadline_is_an_engine_setting() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = config_engine(
+        r#"{"accounts":[{"id":"ONE","currency":"USD","starting_balance":"1000000"}],
+ "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}],
+ "clx_deadline_ms":250}"#,
+        &[("SYN", &script_text(&[("100.00", 4000)]))],
+        &[],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+    c.send(&clx_msg(CLX_ID3, &["ONE"]));
+    let msgs = c.read_until(Duration::from_secs(30), |m| has_clx_summary(m, CLX_ID3));
+    assert_eq!(clx_summaries(&msgs, CLX_ID3), vec![Vec::<ClxResult>::new()]);
 }

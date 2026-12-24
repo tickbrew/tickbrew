@@ -102,12 +102,12 @@ per-account position virtualization settings with netting over hedging first, pl
 | --- | --- | --- | --- | --- |
 | T1 | S2, S3 | writer `tickbrew-writer` (agy Claude quota spent until about 2026-12-25) extends `tickbrew-ctrader-probe`; orchestrator runs it on demo 49906084 with before/after state; Risk: item 2 (probe sends orders on the demo) | done: Neon 3 blockers + 2 majors + 2 minors fixed, recheck 5/5 FIXED, the recheck's new blocker fixed (L7); demo run L7: same-side add with `positionId` grows the position | `77d2ffe`, `09e8d99`, `cd90cbe` |
 | T2 | S7, S9, S10 | orchestrator: Quantower comparison (research), settings design contract in `docs/`, rewrite S9/S10 with S3's results; Risk: none (docs) | done (L8): `docs/virtualization-settings.md`, S7, S9, S10 rewritten | `7c50a76` |
-| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | pending | |
+| T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done (L16): Neon NO BLOCKERS after T3c; independent verifier pending with T4 | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | pending | |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | pending | |
 | T6 | S7 | writer: settings storage in the engine, Gateway read and owner-only exec, CLI; Risk: none (operations added) unless T2 changes a contract | pending | |
 | T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
-| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | pending | |
+| T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (a), (e), (f) pending | `114a62c` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
@@ -227,3 +227,100 @@ strategy applies when the maintainer asks to publish.
     stays the later campaign ledger. T2 closed: `docs/virtualization-settings.md` (keys, resource, behavior, Gateway
     representation, Quantower comparison); S7, S9, S10 rewritten; VISION gains "Entries" and "Settings in layers"
     (rescue stop and loss limits as cTrader-native examples). Next: T3 (CLX in the engine).
+- **L9 (2026-12-19, orchestrator).** T3 launched on `tickbrew-writer` (prompt `/var/tmp/tickbrew-phase2/t3-prompt.md`;
+  engine map `/var/tmp/tickbrew-phase2/scout-a3.md`). Spot-checked: `dispatch_cancel` (`node.rs:2555-2577`) routes an
+  emulator-held order's cancel to the `OrderEmulator`; the engine has no link-state tracking (a cTrader connect
+  failure fails startup), so `not_closed` depends on whether NautilusTrader's execution client exposes its
+  connection state. Design given to the writer: `PanicClose { command_id, accounts }` with the Gateway resolving the
+  accounts; per account cancel every open order, wait for terminal cancels or a deadline, then close every open
+  position read fresh (no `not_owned`; no second close of one in flight); a plan message with child command ids at
+  once and a summary with every outcome at the end; never resent.
+- **L10 (2026-12-19, orchestrator).** T3 code `0b68201` (`tickbrew-writer`; about 1750 changed lines against a 450
+  forecast: the CLX driver, plan/summary messages and 9 new tests). The writer worked in a scratch copy and needed one
+  line outside its surface (`crates/tickbrew-gateway/src/config.rs`, the new `clx_deadline_ms` in an `EngineConfig`
+  literal): surface extended by the orchestrator, line added by the writer. Proto RED observed; engine tests were
+  written after the code, their failure shown by mutation (the writer's admission). `not_closed` comes from
+  NautilusTrader's `ExecutionEngine::client_connection_status()` (cTrader disconnected path not tested). Orchestrator:
+  workspace clippy clean, `cargo test --workspace` 626 passed, 0 failed. Neon review
+  (`/var/tmp/tickbrew-phase2/review-t3.md`): blockers: plan/summary can exceed the 64 KiB `MAX_LINE_BYTES` frame;
+  orders without a venue id or `Initialized`/`Released` not canceled before closes; a pending `stop_in_market`
+  conversion can submit a market order during CLX; a netting position reopened during the cancel phase is left open;
+  a `close_in_flight` race can duplicate a close or collide on `command_id`. Majors: no in-flight tracking for
+  external cancels and `dispatch_cancel` signs every cancel `TICKBREW-001`; plan `child_command_id` mismatches the
+  events when a client command is in flight; a vacuous test. Minor: `CancelDenied` ignored. Spot-checked
+  (`MAX_LINE_BYTES` at `crates/tickbrew-proto/src/lib.rs:16`; `dispatch_cancel` strategy id). Claude quota at 26% of
+  the 5-hour window; the maintainer asked to continue ("Con 26% de la cuota creo que todavía puedes seguir."): one
+  correction batch on a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix-prompt.md`).
+- **L11 (2026-12-19, orchestrator).** T3 correction batch `9f7e122` (fresh `tickbrew-writer`, prompt
+  `/var/tmp/tickbrew-phase2/t3-fix-prompt.md`): the writer confirmed and fixed all 9 Neon findings of L10; it reported
+  `tickbrew-proto` 53, engine lib 52, `cache_database` 3, `ctrader` 13 and `protocol` 89 passed, clippy clean.
+  Partial: finding 3 (a `Job::Canceled` already queued may still run one loop after the CLX ends); finding 8
+  (`not_closed` and the connected-path CLX are not tested: the sandbox cannot hold a close in flight). Pre-existing,
+  not fixed here: `Shared::forward` ignores an `encode_engine` error. The thread closed at 1% of the Claude window
+  (CLAUDE.md rule 9) before the orchestrator's own checks; the next thread runs `cargo test --workspace` and clippy at
+  `9f7e122`, then a Neon recheck limited to findings 1-9.
+- **L12 (2026-12-19, orchestrator).** Checks at `9f7e122`: `cargo test --workspace` 638 passed, 0 failed; workspace
+  clippy (`-D warnings`) clean. Neon recheck of findings 1-9 (`/var/tmp/tickbrew-phase2/review-t3-recheck.md`): 1, 2,
+  4, 6, 7, 9 FIXED; 3 and 5 still failing (blockers: a `Conversion::Waiting`/`Queued` stop is not aborted when CLX
+  starts and can place a market order after it ends; the `close_in_flight` check and the CLX close reservation take
+  the registry lock separately, and `clx_follow_up` never checks, so duplicate closes remain); 8 partial (the
+  in-flight close socket test is still vacuous; `not_closed`, reopen during cancel, `Job::Start { submit: false }`
+  and `Job::Canceled` untested). New blocker from the finding 3 fix, confirmed in `node.rs`: `abort_for_panic_close`
+  only marks the conversion done and leaves `record.converting = true`, so `settle` drops the CLX cancel's cause and a
+  rejected CLX cancel leaves `record.cancel` stuck. Second and last correction batch for 3, 5, 8 and the new blocker on
+  a fresh `tickbrew-writer` (`/var/tmp/tickbrew-phase2/t3-fix2-prompt.md`). T4 split by crate (rule 9): T4a Gateway
+  plus `docs/gateway-api-v1.md` (prompt `/var/tmp/tickbrew-phase2/t4a-prompt.md`, scout map
+  `/var/tmp/tickbrew-phase2/scout-t4.md`), then T4b CLI.
+- **L13 (2026-12-19, maintainer proposal and choice, verbatim).** Proposal: "¿Crees que sea buena idea usar a Codex
+  como escritor auxiliar en lo que se acaba su suscripción de este mes, o cambiaría mucho el estilo, sintáxis y
+  capacidad del producto final si no lo hacemos con Sonnet como está definido por contrato..?  Te lo pregunto porque
+  te dejaría demasiada cuota libre para orquestación y lograr mas avance, Códex no quedaría tan ocioso en un mes que
+  ya se pagó y puede ser conejillo de índias para ver si cuando no lo tengamos, podamos delegarle mas tarea a algún
+  modelo de Gemini.  El simil mas natural de Sonnet para execución o escritura para nuestro proyecto en Códex me
+  parece sería GPT-6.2 Sol en esfuerzo "high".  Analiza mi propuesta y si es viable podemos trabjar temporalmente
+  iterando entre ejecutores mientras Codex finaliza su mensualidad de pago." Option chosen: "Probar con T8 (b)-(d)
+  (Recomendado)". Note: "Analiza también GPT-6.1 Sol esfuerzo high en tu test, este lo llegamos a usar antes y tenía
+  muy buen rendimiento de su propia cuota.." Orchestrator: `tools/codex/write.sh` (same prompt contract as
+  `tools/agy/write.sh`; `codex exec` in the workspace-write sandbox, writes confined to the worktree and the target
+  directory, no network, cargo `--offline`; probe: `cargo test -p tickbrew-proto --offline` passed inside it in 22 s).
+  A/B trial: T8 (b)-(d) (prompt `/var/tmp/tickbrew-phase2/codex/t8bcd-prompt.md`) written by `gpt-6.2-sol` and
+  `gpt-6.1-sol` (effort high), each in its own worktree (`../tickbrew-codex62`, `../tickbrew-codex61`, sharing a
+  reflink copy of the target directory), in parallel with the Sonnet T3 correction (rule 9: one writer off the Pro
+  quota). Criteria: surfaces respected, honest RED/GREEN, orchestrator checks, Neon findings, report quality, time.
+- **L14 (2026-12-19, maintainer, verbatim).** "Para darle libertad de sockets y accesos a codex, ¿se pueden modificar
+  sus permisos..?  Si es así y tu puedes cambiarlos, te concedo el permiso para hacerlo" Trial results so far (metrics
+  `/var/tmp/tickbrew-phase2/codex/metrics.md`): both Codex runs of T8 (b)-(d) stayed in their surfaces and showed RED;
+  `gpt-6.2-sol` 5.6 min, 3.81 M tokens (65 k uncached input, 12.8 k output), Codex 5-hour quota +7%; `gpt-6.1-sol`
+  4.75 min, 1.88 M tokens (64 k, 10.5 k), +5%; Sonnet's T3 second batch (a larger unit) 17.8 min, 4.97 M tokens
+  (155 k uncached input and cache writes, 43.8 k output). The 6.2 diff is accepted (it also updated the `serve` help
+  text; 6.1 wrote broader tests but missed it). Both found that the workspace-write sandbox refuses local TCP and Unix
+  socket binds, so the cli, e2e and part of the gateway suites could not run. Probe: with
+  `sandbox_workspace_write.network_access=true` both binds work and writes stay confined to the worktree, but outbound
+  HTTPS also works (codex 0.166 cannot limit it to loopback; its `[permissions]` profiles, including a read deny list,
+  are not documented for this version and a guessed schema was refused). `tools/codex/write.sh` now runs with network
+  by default (`TICKBREW_CODEX_NETWORK=0` turns it off); the preamble forbids outside hosts, reading
+  `~/.config/tickbrew` or credentials, broker connections and the cTrader probe. The global Codex configuration is
+  unchanged.
+- **L15 (2026-12-19, orchestrator).** T3 second batch `f0e15ed` (`tickbrew-writer`; RED 7 tests; engine lib 62,
+  protocol 89 passed, clippy clean). Orchestrator: `cargo test --workspace` 648 passed, 0 failed; workspace clippy clean.
+  Neon recheck 2 (`/var/tmp/tickbrew-phase2/review-t3-recheck2.md`): `converting` flag and duplicate closes FIXED;
+  conversion abort PARTIAL: a `Job::Canceled` queued before the panic close on an offline account still places a
+  market order (`clx_abort_conversions` skips `Conversion::Done`; the drain after `clx_start` uses only active runs);
+  confirmed at `node.rs:2011-2016`, `3322-3326`, `3441`. Tests: `Job::Canceled` during CLX untested. The two
+  correction batches are spent, so T3 is partial; the confirmed cause goes to one bounded unit T3c (new route: Codex
+  `gpt-6.1-sol`, prompt `/var/tmp/tickbrew-phase2/codex/t3c-prompt.md`). T8 (b)-(d): the `gpt-6.2-sol` diff applied and
+  committed `114a62c`; outside the sandbox `tickbrew-gateway` 67 + 2, `tickbrew` 8 + 47 + 47 + 21 + 11 passed,
+  `cache_database` reports the Valkey test `ignored` and `--ignored` without the variable fails with its message,
+  `cargo build -p tickbrew --features fault-switches` ok, clippy clean (workspace and with the feature). Risk: none
+  (optional config field and an off-by-default feature).
+- **L16 (2026-12-19, orchestrator).** T3c `588e37d` (Codex `gpt-6.1-sol` with network, 6.3 min; RED 4 tests:
+  offline, online and finished-before-drain queued cancel steps, and a replayed step after the abort; engine lib 66
+  and `protocol panic_close` 7 passed inside its sandbox): a canceled stop's queued market step is a visible
+  `Conversion::MarketQueued` that `clx_abort_conversions` aborts; the drain after `clx_start` covers every account of
+  the command; the abort stays `PanicAborted`. Orchestrator: `cargo test --workspace` 654 passed, 0 failed; workspace
+  clippy clean. Neon recheck (`/var/tmp/tickbrew-phase2/review-t3c.md`): blocker and test gap FIXED, NO BLOCKERS. T3
+  closed (code); left as recorded: the minor `PendingCancel` edge of finding 7 and the pre-existing
+  `Shared::forward` issue. Inventory: engine panic close `unverified` (the verifier runs after T4). Maintainer
+  (verbatim): "Excelente, si noto bastante que la cuota de Claude bajó en velocidad de consumo; nos va a ayudar mucho
+  este ajuste y podemos avanzar mas con TickBrew.  En tokscale - Agentes se ve claramente que el mayor consumo
+  agéntico se lo ha llevado Tickbrew Writer..   Continúa..." Next: T4a (Gateway) on Codex.

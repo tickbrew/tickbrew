@@ -386,9 +386,12 @@ with the same answers (`odd/tasks/phase1-emulator.md` S4, L7, L8):
 
 ### Phase 1 fault switches (T6)
 
-Build the engine with `cargo build -p tickbrew-engine --features fault-switches`. The feature forwards to
-`tickbrew-ctrader` and is off by default. Start the demo engine with `TICKBREW_FAULT_SWITCHES=1` to arm the
-switches. Without that setting the session installs no signal handler, and the OS retains its usual signal actions.
+Build the `tickbrew` binary with `cargo build -p tickbrew --features fault-switches`. The feature forwards through
+`tickbrew-engine` to `tickbrew-ctrader` and is off by default. Set `TICKBREW_FAULT_SWITCHES=1` in the environment
+of `tickbrew serve` or `tickbrew engine` to arm the switches. A spawning `serve` passes its environment to the
+engine child, including `TICKBREW_FAULT_LINK_DELAY_SECS` when set. For a standalone engine, the build command is
+`cargo build -p tickbrew-engine --features fault-switches`. Without the arming setting the session installs no
+signal handler, and the OS retains its usual signal actions. Send signals to the engine process.
 
 - `kill -USR1 <engine-pid>` toggles a data cut. The session unsubscribes every currently subscribed spot symbol,
   keeps the authorized connection open, drops late spots for the cut symbols and skips them during reconnect.
