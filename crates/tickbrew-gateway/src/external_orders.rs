@@ -13,7 +13,8 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use tickbrew_proto::{
-    EngineMessage, ExternalCancel, ExternalCancelState, ExternalOrderState, Owner, Side,
+    EngineMessage, ErrorCode, ExternalCancel, ExternalCancelState, ExternalOrderState, Owner, Side,
+    config::Dec,
 };
 use tokio::sync::broadcast;
 
@@ -85,16 +86,29 @@ pub struct ExternalCancelRecord {
     pub reason: Option<String>,
 }
 
-impl From<&ExternalCancel> for ExternalCancelRecord {
-    fn from(cancel: &ExternalCancel) -> Self {
+impl ExternalCancelRecord {
+    /// Converts an engine cancel not dispatched by this Gateway (for example first seen after a
+    /// Gateway restart): a `pending` cancel has no timer here, so it is shown as `unknown` at once.
+    fn from_untracked(cancel: &ExternalCancel) -> Self {
         Self {
             command_id: cancel.command_id.clone(),
             state: match cancel.state {
-                ExternalCancelState::Pending => ExternalCancelRecordState::Pending,
+                ExternalCancelState::Pending => ExternalCancelRecordState::Unknown,
                 ExternalCancelState::Rejected => ExternalCancelRecordState::Rejected,
             },
             reason: cancel.reason.clone(),
         }
+    }
+}
+
+fn decimal_gt(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (Dec::parse(a), Dec::parse(b)) else {
+        return false;
+    };
+    let scale = a.scale.max(b.scale);
+    match (a.at_scale(scale), b.at_scale(scale)) {
+        (Some(ma), Some(mb)) => ma > mb,
+        _ => false,
     }
 }
 
@@ -148,6 +162,9 @@ struct Entry {
     dropped: bool,
     /// Lower-case `command_id`s of earlier cancels replaced by a newer cancel on this order.
     superseded_cancels: HashSet<String>,
+    /// `command_id` of an `unknown` cancel replaced by the current cancel, restored if the engine
+    /// refuses the retry with `invalid_state` while the first cancel still has no answer.
+    prior_unknown_cancel: Option<String>,
 }
 
 #[derive(Default)]
@@ -304,6 +321,7 @@ impl ExternalOrderBook {
             return;
         };
         let mut affected: HashSet<String> = HashSet::new();
+        let mut dropped = Vec::new();
         for (key, entry) in &mut inner.entries {
             if entry.listed
                 && entry.record.state == ExternalOrderRecordState::Unknown
@@ -312,7 +330,14 @@ impl ExternalOrderBook {
                 entry.listed = false;
                 entry.dropped = true;
                 affected.insert(entry.record.account.clone());
+                dropped.push(entry.record.clone());
             }
+        }
+        for record in &dropped {
+            self.hub.publish(
+                &single_topic(&record.account, &record.order_id),
+                update_message(record),
+            );
         }
         for account in affected {
             self.publish_snapshot(inner, &account);
@@ -382,8 +407,34 @@ impl ExternalOrderBook {
         let new_listed = !incoming_state.is_terminal();
 
         if let Some(entry) = inner.entries.get_mut(&entry_key) {
-            if entry.record.state.is_terminal() {
-                return;
+            let (next_state, next_listed) = if entry.record.state.is_terminal() {
+                let late_fill = matches!(
+                    entry.record.state,
+                    ExternalOrderRecordState::Canceled | ExternalOrderRecordState::Expired
+                ) && (incoming_state == ExternalOrderRecordState::Filled
+                    || decimal_gt(filled_qty, &entry.record.filled_qty));
+                if !late_fill {
+                    return;
+                }
+                let state = if incoming_state == ExternalOrderRecordState::Filled {
+                    ExternalOrderRecordState::Filled
+                } else {
+                    entry.record.state
+                };
+                (state, false)
+            } else {
+                (incoming_state, new_listed)
+            };
+            if next_state.is_terminal()
+                || cancel.as_ref().is_some_and(|eng| {
+                    entry
+                        .record
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|cur| cur.command_id.eq_ignore_ascii_case(&eng.command_id))
+                })
+            {
+                entry.prior_unknown_cancel = None;
             }
             let merged_cancel = merge_cancel(
                 entry.record.cancel.as_ref(),
@@ -402,14 +453,14 @@ impl ExternalOrderBook {
                 filled_qty: filled_qty.clone(),
                 price: price.clone(),
                 trigger_price: trigger_price.clone(),
-                state: incoming_state,
+                state: next_state,
                 reduce_only: *reduce_only,
                 cancel: merged_cancel,
                 ts_event: *ts_event,
             };
-            let changed = entry.record != record || entry.listed != new_listed || entry.dropped;
+            let changed = entry.record != record || entry.listed != next_listed || entry.dropped;
             entry.record = record;
-            entry.listed = new_listed;
+            entry.listed = next_listed;
             entry.dropped = false;
             if changed {
                 let published = entry.record.clone();
@@ -432,7 +483,7 @@ impl ExternalOrderBook {
                 trigger_price: trigger_price.clone(),
                 state: incoming_state,
                 reduce_only: *reduce_only,
-                cancel: cancel.as_ref().map(ExternalCancelRecord::from),
+                cancel: cancel.as_ref().map(ExternalCancelRecord::from_untracked),
                 ts_event: *ts_event,
             };
             inner.entries.insert(
@@ -444,6 +495,7 @@ impl ExternalOrderBook {
                     listed: new_listed,
                     dropped: false,
                     superseded_cancels: HashSet::new(),
+                    prior_unknown_cancel: None,
                 },
             );
             self.publish(&record);
@@ -465,12 +517,13 @@ impl ExternalOrderBook {
         let Some(entry_key) = inner.by_cancel.get(&cmd_key(command_id)).cloned() else {
             return false;
         };
-        let code = serde_json::to_value(code)
+        let code_text = serde_json::to_value(code)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_default();
-        let reason = format!("{code}: {message}");
+        let reason = format!("{code_text}: {message}");
         if let Some(entry) = inner.entries.get_mut(&entry_key)
+            && !entry.dropped
             && !entry.record.state.is_terminal()
             && let Some(cancel) = entry.record.cancel.as_mut()
             && cancel.command_id.eq_ignore_ascii_case(command_id)
@@ -479,8 +532,21 @@ impl ExternalOrderBook {
                 ExternalCancelRecordState::Pending | ExternalCancelRecordState::Unknown
             )
         {
-            cancel.state = ExternalCancelRecordState::Refused;
-            cancel.reason = Some(reason);
+            if *code == ErrorCode::InvalidState
+                && let Some(prev_id) = entry.prior_unknown_cancel.take()
+            {
+                entry.superseded_cancels.remove(&cmd_key(&prev_id));
+                entry.superseded_cancels.insert(cmd_key(command_id));
+                entry.record.cancel = Some(ExternalCancelRecord {
+                    command_id: prev_id,
+                    state: ExternalCancelRecordState::Unknown,
+                    reason: Some(reason),
+                });
+            } else {
+                entry.prior_unknown_cancel = None;
+                cancel.state = ExternalCancelRecordState::Refused;
+                cancel.reason = Some(reason);
+            }
             let record = entry.record.clone();
             self.publish(&record);
         }
@@ -540,6 +606,10 @@ impl ExternalOrderBook {
                     .expect("checked entry exists");
                 if let Some(prev) = entry.record.cancel.as_ref() {
                     entry.superseded_cancels.insert(cmd_key(&prev.command_id));
+                    entry.prior_unknown_cancel = (prev.state == ExternalCancelRecordState::Unknown)
+                        .then(|| prev.command_id.clone());
+                } else {
+                    entry.prior_unknown_cancel = None;
                 }
                 entry.record.cancel = Some(ExternalCancelRecord {
                     command_id: command_id.to_owned(),
@@ -561,6 +631,7 @@ impl ExternalOrderBook {
             return;
         };
         if let Some(entry) = inner.entries.get_mut(&entry_key)
+            && !entry.dropped
             && !entry.record.state.is_terminal()
             && let Some(cancel) = entry.record.cancel.as_mut()
             && cancel.command_id.eq_ignore_ascii_case(command_id)
@@ -580,7 +651,7 @@ fn merge_cancel(
 ) -> Option<ExternalCancelRecord> {
     match (existing, incoming) {
         (None, None) => None,
-        (None, Some(eng)) => Some(ExternalCancelRecord::from(eng)),
+        (None, Some(eng)) => Some(ExternalCancelRecord::from_untracked(eng)),
         (Some(cur), None) => Some(cur.clone()),
         (Some(cur), Some(eng)) if cur.command_id.eq_ignore_ascii_case(&eng.command_id) => {
             match (cur.state, eng.state) {
@@ -607,6 +678,6 @@ fn merge_cancel(
         (Some(cur), Some(eng)) if superseded.contains(&cmd_key(&eng.command_id)) => {
             Some(cur.clone())
         }
-        (Some(_), Some(eng)) => Some(ExternalCancelRecord::from(eng)),
+        (Some(_), Some(eng)) => Some(ExternalCancelRecord::from_untracked(eng)),
     }
 }

@@ -14,3 +14,5 @@ pub use execution::{
 };
 pub use instruments::{CatalogEntry, LoadedInstrument, SharedInstruments};
 pub use owners::{ORDER_LABEL, SharedOwners};
+
+pub use execution::catch_up::{AccountLinkState, CatchUpComparison, CatchUpOrder, SharedCatchUp};

@@ -253,14 +253,22 @@ into the market describes. The Gateway never checks a trigger against quotes.
 - watch → first `{"type":"snapshot","external_orders":[...]}`, then
   `{"type":"external_order_update","external_order":<external_order>}` on every change. An order that ends
   (`canceled`, `filled`, `expired`, `rejected`) is sent once with its final state and leaves the list. Right: `read`.
+- An ended order can still fill (NautilusTrader allows `Canceled -> Filled` and `Expired -> Filled`): a `canceled` or
+  `expired` record accepts a later line with `state: "filled"` or a larger `filled_qty`, publishing
+  `external_order_update` on both `<account>/external_orders` and `<account>/external_orders/<order_id>`, without
+  returning to the list. Any other later line for an ended order is ignored.
 - Record: the engine's `external_order` fields (`docs/protocol-v1.md` § `external_order`) with `path` as the
   account's canonical name (replacing `account`): `path`, `symbol`, `order_id`, `venue_order_id`, `owner`, `side`,
   `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
 - `<account>/orders` does not list external orders and is unchanged.
 - When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
-  `cancel.state: "unknown"`). After a reconnect, the engine's replay settles them: a replayed order returns to its
-  reported state, and any order the engine no longer reports leaves the list (list watchers receive a fresh
-  `snapshot`).
+  `cancel.state: "unknown"`). A lost link after a matching `hello` is not reconnected (§ Configuration): a Gateway
+  connects to the engine again only after a restart, when its book starts empty and the engine replays its current
+  working orders. A record first seen with `cancel.state = "pending"` (for example after a Gateway restart) has no
+  deadline timer in this Gateway and is shown as `cancel.state = "unknown"` at once. When a replay runs over an
+  existing book, a replayed order returns to its reported state, and any order the engine no longer reports leaves the
+  list: list watchers receive a fresh `snapshot`, and the dropped order's own watchers receive one last
+  `external_order_update` with `state: "unknown"`, then nothing.
 
 ### `<account>/external_orders/<order_id>`
 - read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
@@ -274,10 +282,13 @@ into the market describes. The Gateway never checks a trigger against quotes.
   whose cancel is already `pending`; `400` `invalid` for another `op` or a missing/malformed `command_id`; `503`
   `engine_unavailable` when the engine link is down.
 - An engine `error` (such as `not_owned` under `authority = own` or `invalid_state`) leaves `cancel.state = "refused"`
-  with `<code>: <message>` in `cancel.reason`.
+  with `<code>: <message>` in `cancel.reason`, except for a second cancel after an `unknown` cancel below.
 - If no terminal answer arrives within the 3 s deadline (neither a terminal order state nor `rejected`/`refused`),
-  `cancel.state` becomes `"unknown"`. Nothing is resent automatically; a new cancel with a fresh `command_id` is then
-  allowed by hand.
+  `cancel.state` becomes `"unknown"`. Nothing is resent automatically; a second cancel B with a fresh `command_id` is
+  then allowed by hand. While the first cancel A still has no answer, the engine never sends a second cancel and
+  refuses B with `invalid_state`: the Gateway then restores `cancel` to A (`command_id` of A, `state: "unknown"`,
+  `reason` with the engine's `<code>: <message>` text). Any other refusal of B stays `cancel.state = "refused"`. If
+  the venue answers A later, that answer wins. A CLI that sent B exits `5` (unknown), never `6`.
 
 ### Command ids
 

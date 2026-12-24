@@ -349,6 +349,26 @@ fn script(m: &ProtoMessage, cfg: &Script) -> Vec<ProtoMessage> {
             },
             id,
         )]
+    } else if is(P::ProtoOaOrderListReq) {
+        vec![msg(
+            P::ProtoOaOrderListRes,
+            &ProtoOaOrderListRes {
+                ctid_trader_account_id: a,
+                has_more: false,
+                ..Default::default()
+            },
+            id,
+        )]
+    } else if is(P::ProtoOaOrderDetailsReq) {
+        vec![msg(
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                ctid_trader_account_id: Some(a),
+                error_code: "ORDER_NOT_FOUND".into(),
+                ..Default::default()
+            },
+            id,
+        )]
     } else if is(P::ProtoOaDealListReq) {
         vec![msg(
             P::ProtoOaDealListRes,

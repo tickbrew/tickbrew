@@ -647,13 +647,13 @@ async fn mass_status_combines_orders_positions_and_fills() {
             .map(Vec::len),
         Some(1)
     );
-    // The deal window is the lookback: the last 60 minutes, in milliseconds.
+    // The deal window includes the lookback and sixty seconds ahead of the local clock.
     let req = fx
         .server
         .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
     assert_eq!(req.len(), 1);
     let (from, to) = (req[0].from_timestamp.unwrap(), req[0].to_timestamp.unwrap());
-    assert_eq!(to - from, 60 * 60 * 1000);
+    assert_eq!(to - from, 61 * 60 * 1000);
     assert_no_trading_on_the_wire(&fx.server);
 }
 
@@ -2291,7 +2291,9 @@ async fn a_close_with_a_lost_answer_is_unknown_and_not_resent() {
         order_event(&mut fx).await,
         OrderEventAny::Submitted(_)
     ));
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    catch_up_wait(|| close_requests(&fx).len() == 1).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
     no_event(&mut fx).await;
     assert_eq!(close_requests(&fx).len(), 1, "the close was resent");
     assert!(new_orders(&fx).is_empty());
@@ -3607,4 +3609,2205 @@ async fn an_execution_event_records_the_owners_before_it_reaches_the_receiver() 
         assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
     }
     assert_eq!(position_owner(&fx, "703"), Some(true));
+}
+
+#[tokio::test]
+async fn catch_up_requires_venue_deals_and_rejects_truncated_history() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    assert!(fx.client.requires_authoritative_fills());
+    fx.server.set_queue(vec![deal_page(vec![], true)]);
+    assert!(fx.client.generate_fill_reports(fills_cmd()).await.is_err());
+}
+
+#[tokio::test]
+async fn catch_up_reconnect_reads_history_before_snapshot_and_never_trades() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    assert!(matches!(next(&mut fx).await, ExecutionEvent::Account(_)));
+    let order = recent_order(501, "external");
+    let mut script = venue_script(&Venue_ {
+        orders: vec![order.clone()],
+        ..Default::default()
+    });
+    script.push(reply(
+        P::ProtoOaOrderListReq,
+        P::ProtoOaOrderListRes,
+        &ProtoOaOrderListRes {
+            ctid_trader_account_id: 1,
+            order: vec![order],
+            has_more: false,
+            ..Default::default()
+        },
+    ));
+    fx.server.set_replace(script);
+    fx.server.kick();
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) = next(&mut fx).await
+    else {
+        panic!("reconnect must hand over the venue order");
+    };
+    assert_eq!(order.venue_order_id, VenueOrderId::from("501"));
+    assert!(fills.is_empty());
+    let types = fx.server.types_on(1);
+    let deals = types
+        .iter()
+        .position(|&t| t == P::ProtoOaDealListReq as u32)
+        .unwrap();
+    let orders = types
+        .iter()
+        .position(|&t| t == P::ProtoOaOrderListReq as u32)
+        .unwrap();
+    let snapshot = types
+        .iter()
+        .position(|&t| t == P::ProtoOaReconcileReq as u32)
+        .unwrap();
+    assert!(deals < orders && orders < snapshot);
+    for request in [
+        P::ProtoOaNewOrderReq,
+        P::ProtoOaClosePositionReq,
+        P::ProtoOaCancelOrderReq,
+        P::ProtoOaAmendOrderReq,
+    ] {
+        assert_eq!(fx.server.count(request as u32), 0);
+    }
+    fx.client.disconnect().await.unwrap();
+}
+
+async fn catch_up_wait(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("catch-up condition did not become true");
+}
+
+async fn catch_up_cut(fx: &Fx, venue: &Venue_, history: Vec<ProtoOaOrder>) {
+    let mut events = fx.config.session.subscribe_events();
+    fx.server.kick();
+    tokio::time::timeout(WAIT, async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            tickbrew_ctrader::session::SessionEvent::Disconnected
+        ) {}
+    })
+    .await
+    .unwrap();
+    let mut script = venue_script(venue);
+    script.push(reply(
+        P::ProtoOaOrderListReq,
+        P::ProtoOaOrderListRes,
+        &ProtoOaOrderListRes {
+            ctid_trader_account_id: 1,
+            order: history,
+            has_more: false,
+            ..Default::default()
+        },
+    ));
+    fx.server.set_replace(script);
+}
+
+#[tokio::test]
+async fn catch_up_orders_and_positions_from_the_lost_interval_are_handed_to_the_node() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    // Filled, partial, canceled and expired resting orders, an external entry and an entry/exit.
+    for status in [
+        ProtoOaOrderStatus::OrderStatusFilled,
+        ProtoOaOrderStatus::OrderStatusAccepted,
+        ProtoOaOrderStatus::OrderStatusCancelled,
+        ProtoOaOrderStatus::OrderStatusExpired,
+    ] {
+        let mut fx = fixture(Venue_::default()).await;
+        fx.config.catch_up.attach_node();
+        fx.client.connect().await.unwrap();
+        let _ = next(&mut fx).await;
+        let mut order = recent_order(501, "restored-tickbrew");
+        order.trade_data.label = Some(ORDER_LABEL.into());
+        order.order_status = status as i32;
+        order.executed_volume = Some(if status == ProtoOaOrderStatus::OrderStatusAccepted {
+            50_000
+        } else {
+            100_000
+        });
+        let mut fill = recent_deal(9001, ProtoOaDealStatus::Filled);
+        fill.filled_volume = order.executed_volume.unwrap();
+        let open = status == ProtoOaOrderStatus::OrderStatusAccepted;
+        let venue = Venue_ {
+            deals: vec![fill],
+            orders: if open { vec![order.clone()] } else { vec![] },
+            positions: vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+            ..Default::default()
+        };
+        catch_up_cut(&fx, &venue, vec![order]).await;
+        catch_up_wait(|| {
+            fx.config.catch_up.take_order_request().is_some_and(|tx| {
+                tx.send(vec![tickbrew_ctrader_adapter::CatchUpOrder {
+                    venue_order_id: Some(501),
+                    client_order_id: ClientOrderId::from("restored-tickbrew"),
+                    close_position_id: None,
+                }])
+                .unwrap();
+                true
+            })
+        })
+        .await;
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) =
+            next(&mut fx).await
+        else {
+            panic!("missing order and deals");
+        };
+        assert_eq!(
+            order.client_order_id,
+            Some(ClientOrderId::from("restored-tickbrew"))
+        );
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, order.client_order_id);
+        assert_eq!(fills[0].trade_id, TradeId::from("9001"));
+        catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+        let compare = fx.config.catch_up.comparison().unwrap();
+        assert_eq!(compare.snapshot.position.len(), 1);
+        assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+        fx.config
+            .catch_up
+            .finish_comparison(compare.generation, true);
+        assert_eq!(fx.config.catch_up.state(), State::Current);
+        for request in [
+            P::ProtoOaNewOrderReq,
+            P::ProtoOaClosePositionReq,
+            P::ProtoOaCancelOrderReq,
+            P::ProtoOaAmendOrderReq,
+        ] {
+            assert_eq!(fx.server.count(request as u32), 0);
+        }
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catch_up_without_a_node_keeps_processing_events_and_ignores_unconfigured_symbols() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut other = recent_order(999, "unconfigured");
+    other.trade_data.symbol_id = 99;
+    catch_up_cut(&fx, &Venue_::default(), vec![other]).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(recent_order(502, "later")),
+        None,
+        None,
+    ));
+    let ExecutionEvent::Report(ExecutionReport::Order(order)) = next(&mut fx).await else {
+        panic!("events blocked waiting for node");
+    };
+    assert_eq!(order.venue_order_id, VenueOrderId::from("502"));
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_permanent_conversion_failure_applies_the_other_orders() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut broken = recent_order(502, "broken");
+    broken.order_type = ProtoOaOrderType::StopLimit as i32;
+    broken.limit_price = None;
+    catch_up_cut(
+        &fx,
+        &Venue_::default(),
+        vec![recent_order(501, "valid"), broken],
+    )
+    .await;
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    let compare = fx.config.catch_up.comparison().unwrap();
+    fx.config
+        .catch_up
+        .finish_comparison(compare.generation, true);
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_read_failure_and_truncated_page_retry_without_partial_handover() {
+    let mut fx = fixture_with(Venue_::default(), Duration::from_millis(200)).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.set_queue(vec![
+        reply(
+            P::ProtoOaDealListReq,
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                error_code: "TEMPORARY".into(),
+                ..Default::default()
+            },
+        ),
+        deal_page(vec![], true),
+    ]);
+    catch_up_cut(&fx, &Venue_::default(), vec![recent_order(501, "valid")]).await;
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    assert!(fx.server.count(P::ProtoOaDealListReq as u32) >= 3);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_targeted_fills_include_deals_older_than_the_startup_window() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let mut order = recent_order(501, "old-filled");
+    order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    order.executed_volume = Some(100_000);
+    fx.server.set_queue(vec![
+        reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaOrderDetailsRes,
+            &ProtoOaOrderDetailsRes {
+                ctid_trader_account_id: 1,
+                order: order.clone(),
+                deal: vec![deal(9001, ProtoOaDealStatus::Filled)],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaOrderDetailsRes,
+            &ProtoOaOrderDetailsRes {
+                ctid_trader_account_id: 1,
+                order,
+                deal: vec![deal(9001, ProtoOaDealStatus::Filled)],
+                ..Default::default()
+            },
+        ),
+    ]);
+    let cmd = GenerateOrderStatusReportBuilder::default()
+        .ts_init(ts())
+        .venue_order_id(Some(VenueOrderId::from("501")))
+        .build()
+        .unwrap();
+    let status = fx
+        .client
+        .generate_order_status_report(&cmd)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.order_status, OrderStatus::Filled);
+    let cmd = GenerateFillReportsBuilder::default()
+        .ts_init(ts())
+        .venue_order_id(Some(VenueOrderId::from("501")))
+        .build()
+        .unwrap();
+    let fills = fx.client.generate_fill_reports(cmd).await.unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].last_qty, status.filled_qty);
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 2);
+    assert_eq!(fx.server.count(P::ProtoOaDealListReq as u32), 0);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_startup_and_report_fills_request_fresh_comparisons() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_eq!(
+        fx.server.count(P::ProtoOaReconcileReq as u32),
+        2,
+        "startup comparison needs a fresh snapshot"
+    );
+    let compare = fx.config.catch_up.comparison().unwrap();
+    fx.config
+        .catch_up
+        .finish_comparison(compare.generation, true);
+    let mut order = recent_order(501, "restored-tickbrew");
+    order.trade_data.label = Some(ORDER_LABEL.into());
+    order.executed_volume = Some(100_000);
+    order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(order),
+        Some(recent_position(701, 100_000, ProtoOaTradeSide::Buy, 1.1)),
+        Some(recent_deal(9001, ProtoOaDealStatus::Filled)),
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::Position(_))
+    ));
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), 3);
+    assert_eq!(fx.config.catch_up.state(), State::Current);
+    let compare = fx.config.catch_up.comparison().unwrap();
+    // The node double's final verdict stands for a difference remaining after two seconds.
+    fx.config
+        .catch_up
+        .finish_comparison(compare.generation, false);
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_holds_repeated_and_new_deals_during_the_reads() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut order = recent_order(501, "external");
+    order.executed_volume = Some(50_000);
+    let mut listed = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    listed.filled_volume = 50_000;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
+    catch_up_cut(
+        &fx,
+        &Venue_ {
+            deals: vec![listed.clone()],
+            orders: vec![order.clone()],
+            ..Default::default()
+        },
+        vec![order.clone()],
+    )
+    .await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > 0).await;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderPartialFill,
+        Some(order.clone()),
+        None,
+        Some(listed),
+    ));
+    let mut new_deal = recent_deal(9002, ProtoOaDealStatus::Filled);
+    new_deal.execution_timestamp += 1;
+    new_deal.filled_volume = 50_000;
+    order.executed_volume = Some(100_000);
+    order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(order),
+        None,
+        Some(new_deal),
+    ));
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) = next(&mut fx).await
+    else {
+        panic!("listed deal missing");
+    };
+    assert_eq!(
+        fills.iter().map(|f| f.trade_id).collect::<Vec<_>>(),
+        vec![TradeId::from("9001")]
+    );
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) = next(&mut fx).await
+    else {
+        panic!("new deal missing");
+    };
+    assert_eq!(
+        fills.iter().map(|f| f.trade_id).collect::<Vec<_>>(),
+        vec![TradeId::from("9002")]
+    );
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert!(
+        fx.config
+            .catch_up
+            .comparison()
+            .unwrap()
+            .touched_positions
+            .contains(&701)
+    );
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_lost_close_answer_matches_with_or_without_client_order_id_and_unlocks() {
+    for echoes_id in [true, false] {
+        let mut fx = connected().await;
+        let id = pending_close(&mut fx).await;
+        catch_up_wait(|| close_requests(&fx).len() == 1).await;
+        let mut order = closing_order(501, 701);
+        if echoes_id {
+            order.client_order_id = Some(id.to_string());
+        }
+        order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        order.executed_volume = Some(100_000);
+        let mut fill = recent_deal(9001, ProtoOaDealStatus::Filled);
+        fill.trade_side = ProtoOaTradeSide::Sell as i32;
+        fill.close_position_detail = Some(ProtoOaClosePositionDetail::default());
+        catch_up_cut(
+            &fx,
+            &Venue_ {
+                deals: vec![fill],
+                ..Default::default()
+            },
+            vec![order],
+        )
+        .await;
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) =
+            next(&mut fx).await
+        else {
+            panic!("close was not reconciled");
+        };
+        assert_eq!(order.client_order_id, Some(id));
+        assert_eq!(fills[0].client_order_id, Some(id));
+        assert_eq!(order.order_status, OrderStatus::Filled);
+        assert_eq!(
+            close_requests(&fx).len(),
+            1,
+            "catch-up never resends the close"
+        );
+        // The original position is deliberately still in this adapter-only cache. A new explicit
+        // close proves the adapter released its lock when it handed over the terminal order.
+        let second = reducing_market(OrderSide::Sell, true);
+        fx.submit(close_cmd(&second, "701")).unwrap();
+        assert!(matches!(
+            order_event(&mut fx).await,
+            OrderEventAny::Submitted(_)
+        ));
+        catch_up_wait(|| close_requests(&fx).len() == 2).await;
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catch_up_external_round_trip_and_stop_loss_preserve_the_openers_owner() {
+    for stop_loss in [false, true] {
+        let mut fx = fixture(Venue_::default()).await;
+        fx.client.connect().await.unwrap();
+        let _ = next(&mut fx).await;
+        let mut opening = recent_order(501, "external-opener");
+        opening.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        opening.executed_volume = Some(100_000);
+        let mut add = recent_order(502, "tickbrew-add");
+        add.position_id = Some(701);
+        add.trade_data.label = Some(ORDER_LABEL.into());
+        add.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        add.executed_volume = Some(100_000);
+        let mut close = if stop_loss {
+            sltp_closing_order(503, 701)
+        } else {
+            closing_order(503, 701)
+        };
+        close.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        close.executed_volume = Some(200_000);
+        close.trade_data.volume = 200_000;
+        let a = recent_deal(9001, ProtoOaDealStatus::Filled);
+        let mut b = recent_deal(9002, ProtoOaDealStatus::Filled);
+        b.order_id = 502;
+        b.execution_timestamp += 1;
+        let mut c = recent_deal(9003, ProtoOaDealStatus::Filled);
+        c.order_id = 503;
+        c.execution_timestamp += 2;
+        c.volume = 200_000;
+        c.filled_volume = 200_000;
+        c.trade_side = ProtoOaTradeSide::Sell as i32;
+        c.close_position_detail = Some(ProtoOaClosePositionDetail::default());
+        catch_up_cut(
+            &fx,
+            &Venue_ {
+                deals: vec![c, b, a],
+                ..Default::default()
+            },
+            vec![close, add, opening],
+        )
+        .await;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            match next(&mut fx).await {
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) => {
+                    ids.extend(fills.into_iter().map(|f| f.trade_id))
+                }
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) if stop_loss => {
+                    ids.push(fill.trade_id)
+                }
+                other => panic!("unexpected report: {other:?}"),
+            }
+        }
+        assert_eq!(
+            ids,
+            [
+                TradeId::from("9001"),
+                TradeId::from("9002"),
+                TradeId::from("9003")
+            ]
+        );
+        assert_eq!(
+            position_owner(&fx, "701"),
+            Some(false),
+            "the later TickBrew add is no proof of ownership"
+        );
+        catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+        assert!(
+            fx.config
+                .catch_up
+                .comparison()
+                .unwrap()
+                .snapshot
+                .position
+                .is_empty()
+        );
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn catch_up_tracked_live_fill_does_not_request_a_comparison() {
+    let mut fx = connected().await;
+    let order = market_order();
+    let mut venue = venue_order(501, order.client_order_id(), ProtoOaOrderType::Market);
+    venue.position_id = Some(701);
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        venue.clone(),
+    )]);
+    fx.submit(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Accepted(_)
+    ));
+    fx.server.push(fill_of(venue, 9001));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    no_event(&mut fx).await;
+    assert!(fx.config.catch_up.comparison().is_none());
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), 0);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_lagged_events_trigger_reads_without_a_disconnected_message() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    let before = fx.server.count(P::ProtoOaTraderReq as u32);
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaTraderReq as u32, Duration::from_millis(500))];
+    let server = &fx.server;
+    let (result, ()) = tokio::join!(fx.client.connect(), async {
+        catch_up_wait(|| server.count(P::ProtoOaTraderReq as u32) > before).await;
+        // The pump subscribed before this delayed account read but is not running yet.
+        for _ in 0..1200 {
+            server.push(execution_event(
+                ProtoOaExecutionType::OrderAccepted,
+                Some(recent_order(501, "burst")),
+                None,
+                None,
+            ));
+        }
+    });
+    result.unwrap();
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert!(fx.client.stats().events_lagged > 0);
+    assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+    assert!(fx.server.count(P::ProtoOaDealListReq as u32) > 0);
+    assert!(fx.server.count(P::ProtoOaOrderListReq as u32) > 0);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_same_millisecond_accept_is_suppressed_but_refused_cancel_is_delivered() {
+    let mut fx = connected().await;
+    let order = limit_nt(OrderSide::Buy, "1.09500", None);
+    let id = order.client_order_id();
+    let mut accepted = venue_order(501, id, ProtoOaOrderType::Limit);
+    let venue_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    accepted.trade_data.open_timestamp = Some(venue_ms);
+    accepted.utc_last_update_timestamp = Some(venue_ms);
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        accepted.clone(),
+    )]);
+    fx.submit(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Accepted(_)
+    ));
+    let mut canceled = accepted.clone();
+    canceled.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
+    catch_up_cut(&fx, &Venue_::default(), vec![canceled]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > 0).await;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(accepted.clone()),
+        None,
+        None,
+    ));
+    fx.server.push(wrap(
+        P::ProtoOaExecutionEvent as u32,
+        &ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: ProtoOaExecutionType::OrderCancelRejected as i32,
+            order: Some(accepted),
+            error_code: Some("CANNOT_CANCEL".into()),
+            ..Default::default()
+        },
+        None,
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    let OrderEventAny::CancelRejected(event) = order_event(&mut fx).await else {
+        panic!("refused cancel was lost");
+    };
+    assert_eq!(event.client_order_id, id);
+    assert_eq!(event.reason.as_str(), "CANNOT_CANCEL");
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+fn present_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test]
+async fn correction_startup_uses_venue_watermark_and_reads_sixty_seconds_ahead() {
+    let venue_ms = present_ms() + 30_000;
+    let mut o = recent_order(501, "resting");
+    o.utc_last_update_timestamp = Some(venue_ms);
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert!(pages[0].to_timestamp.unwrap() >= venue_ms + 29_000);
+    catch_up_cut(&fx, &Venue_::default(), vec![o]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(
+        pages.last().unwrap().from_timestamp,
+        Some(venue_ms - 60_000)
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_startup_fetches_missing_snapshot_deals() {
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    let mut d = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    d.filled_volume = 50_000;
+    d.execution_timestamp = present_ms();
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order: o,
+            deal: vec![d],
+            ..Default::default()
+        },
+    )]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 1);
+    assert_eq!(
+        status.fill_reports().values().map(Vec::len).sum::<usize>(),
+        1
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_fill_during_comparison_requests_another_snapshot() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    let mut o = recent_order(501, "external");
+    o.executed_volume = Some(100_000);
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    o.utc_last_update_timestamp = Some(present_ms());
+    let mut d = recent_deal(9001, ProtoOaDealStatus::Filled);
+    d.execution_timestamp = present_ms() + 20_000;
+    let venue_ms = d.execution_timestamp;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) >= 3).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(
+        pages.last().unwrap().from_timestamp,
+        Some(venue_ms - 60_000)
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_order_history_uses_weekly_windows() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client
+        .generate_mass_status(Some(8 * 24 * 60))
+        .await
+        .unwrap();
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| {
+        fx.config.catch_up.comparison().is_some()
+            && fx.server.count(P::ProtoOaOrderListReq as u32) > 0
+    })
+    .await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaOrderListReq>(P::ProtoOaOrderListReq);
+    assert!(pages.len() >= 2);
+    assert!(pages.iter().all(|p| p.to_timestamp.unwrap() - p.from_timestamp.unwrap() <= 7 * 24 * 60 * 60 * 1000));
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_second_connect_catches_up_on_an_already_connected_session() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    assert_eq!(fx.server.count(P::ProtoOaDealListReq as u32), 0);
+    fx.client.disconnect().await.unwrap();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaDealListReq as u32) > 0).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_catch_up_fetches_missing_list_deals_and_deduplicates_live_delivery() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    o.utc_last_update_timestamp = Some(present_ms());
+    let mut d = recent_deal(9001, ProtoOaDealStatus::PartiallyFilled);
+    d.filled_volume = 50_000;
+    d.execution_timestamp = present_ms();
+    fx.server.set_queue(vec![reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order: o.clone(),
+            deal: vec![d.clone()],
+            ..Default::default()
+        },
+    )]);
+    catch_up_cut(&fx, &Venue_::default(), vec![o.clone()]).await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+        next(&mut fx).await
+    else {
+        panic!("missing recovered fill")
+    };
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+    assert_eq!(
+        fills.iter().map(|f| f.trade_id).collect::<Vec<_>>(),
+        vec![TradeId::from("9001")]
+    );
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 1);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderPartialFill,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction_node_timeout_delivers_held_events_in_order_before_retry() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.config.catch_up.attach_node();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > 0).await;
+    for id in [501, 502] {
+        let mut o = recent_order(id, "external");
+        o.utc_last_update_timestamp = Some(present_ms());
+        fx.server.push(execution_event(
+            ProtoOaExecutionType::OrderAccepted,
+            Some(o),
+            None,
+            None,
+        ));
+    }
+    for id in [501, 502] {
+        let ExecutionEvent::Report(ExecutionReport::Order(r)) = next(&mut fx).await else {
+            panic!("held order missing")
+        };
+        assert_eq!(r.venue_order_id, VenueOrderId::from(id.to_string()));
+    }
+    assert!(fx.config.catch_up.comparison().is_none());
+    catch_up_wait(|| {
+        fx.config
+            .catch_up
+            .take_order_request()
+            .is_some_and(|tx| tx.send(vec![]).is_ok())
+    })
+    .await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+fn recent_order(id: i64, client: &str) -> ProtoOaOrder {
+    let mut order = limit_order(id, client);
+    let ms = present_ms();
+    order.trade_data.open_timestamp = Some(ms);
+    order.utc_last_update_timestamp = Some(ms);
+    order
+}
+
+fn recent_deal(id: i64, status: ProtoOaDealStatus) -> ProtoOaDeal {
+    let mut fill = deal(id, status);
+    let ms = present_ms();
+    fill.create_timestamp = ms;
+    fill.execution_timestamp = ms;
+    fill
+}
+
+fn recent_position(id: i64, volume: i64, side: ProtoOaTradeSide, price: f64) -> ProtoOaPosition {
+    let mut p = position(id, volume, side, price);
+    let ms = present_ms();
+    p.trade_data.open_timestamp = Some(ms);
+    p.utc_last_update_timestamp = Some(ms);
+    p
+}
+
+// T11a1 second correction: the startup snapshot is the authority for partial fills.
+async fn correction2_startup_case(case: &str) {
+    use tickbrew_ctrader_adapter::AccountLinkState;
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    o.trade_data.volume = 200_000;
+    let mut first = recent_deal(9002, ProtoOaDealStatus::PartiallyFilled);
+    first.filled_volume = 50_000;
+    if matches!(case, "open" | "closed" | "netted" | "reported_closed") {
+        first.execution_timestamp -= 120_000;
+    }
+    let mut details_order = o.clone();
+    let mut details_deals = vec![first.clone()];
+    if case == "later" {
+        details_order.executed_volume = Some(100_000);
+        details_order.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        let mut later = first.clone();
+        later.deal_id = 9003;
+        later.execution_timestamp += 1;
+        details_deals.push(later);
+    }
+    if case == "same_ms" {
+        o.executed_volume = Some(100_000);
+        details_order = o.clone();
+        let mut earlier = first.clone();
+        earlier.deal_id = 9001;
+        details_deals.push(earlier);
+    }
+    let mut fx = fixture(Venue_ {
+        account_type: Some(if case == "netted" {
+            ProtoOaAccountType::Netted
+        } else {
+            ProtoOaAccountType::Hedged
+        }),
+        orders: vec![o],
+        positions: if case == "closed" {
+            vec![]
+        } else if case == "reported_closed" {
+            let mut p = recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1);
+            p.position_status = ProtoOaPositionStatus::PositionStatusClosed as i32;
+            vec![p]
+        } else {
+            vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)]
+        },
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.set_queue(vec![if case == "not_found" {
+        reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                error_code: "ORDER_NOT_FOUND".into(),
+                ..Default::default()
+            },
+        )
+    } else {
+        reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaOrderDetailsRes,
+            &ProtoOaOrderDetailsRes {
+                ctid_trader_account_id: 1,
+                order: details_order,
+                deal: details_deals,
+                ..Default::default()
+            },
+        )
+    }]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let report = &status.order_reports()[&VenueOrderId::from("501")];
+    assert_eq!(
+        report.filled_qty,
+        Quantity::from(if case == "same_ms" { "1000" } else { "500" })
+    );
+    assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+    let ids: Vec<_> = status
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|f| f.trade_id)
+        .collect();
+    let omitted = matches!(case, "closed" | "netted" | "reported_closed");
+    assert_eq!(
+        ids,
+        if omitted || case == "not_found" {
+            vec![]
+        } else if case == "same_ms" {
+            vec![TradeId::from("9001"), TradeId::from("9002")]
+        } else {
+            vec![TradeId::from("9002")]
+        }
+    );
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let comparison = fx.config.catch_up.comparison().unwrap();
+    fx.config
+        .catch_up
+        .finish_comparison(comparison.generation, true);
+    assert_eq!(
+        fx.config.catch_up.state(),
+        if omitted {
+            AccountLinkState::Incomplete
+        } else {
+            AccountLinkState::Current
+        }
+    );
+    assert_no_trading_on_the_wire(&fx.server);
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_startup_pre_window_open_position() {
+    correction2_startup_case("open").await;
+}
+#[tokio::test]
+async fn correction2_startup_pre_window_closed_position() {
+    correction2_startup_case("closed").await;
+}
+#[tokio::test]
+async fn correction3_startup_pre_window_position_reported_closed() {
+    correction2_startup_case("reported_closed").await;
+}
+#[tokio::test]
+async fn correction2_startup_pre_window_netted_position() {
+    correction2_startup_case("netted").await;
+}
+#[tokio::test]
+async fn correction2_startup_fill_after_snapshot() {
+    correction2_startup_case("later").await;
+}
+#[tokio::test]
+async fn correction2_startup_order_not_found() {
+    correction2_startup_case("not_found").await;
+}
+#[tokio::test]
+async fn correction2_startup_same_millisecond_sorted() {
+    correction2_startup_case("same_ms").await;
+}
+
+#[tokio::test]
+async fn correction2_details_refresh_snapshot_and_replace_open_orders() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut old = recent_order(501, "partial");
+    old.executed_volume = Some(50_000);
+    let mut newer = old.clone();
+    newer.executed_volume = Some(100_000);
+    let fresh_position = recent_position(701, 100_000, ProtoOaTradeSide::Buy, 1.1);
+    fx.server.set_queue(vec![
+        reply(
+            P::ProtoOaReconcileReq,
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes {
+                order: vec![old.clone()],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaOrderDetailsRes,
+            &ProtoOaOrderDetailsRes {
+                order: old.clone(),
+                deal: vec![recent_deal(9001, ProtoOaDealStatus::Filled)],
+                ..Default::default()
+            },
+        ),
+        reply(
+            P::ProtoOaReconcileReq,
+            P::ProtoOaReconcileRes,
+            &ProtoOaReconcileRes {
+                order: vec![newer],
+                position: vec![fresh_position],
+                ..Default::default()
+            },
+        ),
+    ]);
+    catch_up_cut(&fx, &Venue_::default(), vec![old]).await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) = next(&mut fx).await
+    else {
+        panic!("missing report")
+    };
+    assert_eq!(order.filled_qty, Quantity::from("1000"));
+    assert_eq!(fills.len(), 1);
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    assert_eq!(
+        fx.config.catch_up.comparison().unwrap().snapshot.position[0]
+            .trade_data
+            .volume,
+        100_000
+    );
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), 2);
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_second_pump_does_not_deliver_or_match_an_old_deal() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut o = recent_order(501, "");
+    o.client_order_id = None;
+    o.closing_order = Some(true);
+    o.position_id = Some(701);
+    o.executed_volume = Some(100_000);
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    let mut d = recent_deal(9001, ProtoOaDealStatus::Filled);
+    d.close_position_detail = Some(ProtoOaClosePositionDetail::default());
+    d.trade_side = ProtoOaTradeSide::Sell as i32;
+    o.trade_data.trade_side = d.trade_side;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o.clone()),
+        None,
+        Some(d.clone()),
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let c = fx.config.catch_up.comparison().unwrap();
+    fx.config.catch_up.finish_comparison(c.generation, true);
+    fx.client.disconnect().await.unwrap();
+    fx.config.catch_up.attach_node();
+    let mut script = venue_script(&Venue_ {
+        deals: vec![d.clone()],
+        ..Default::default()
+    });
+    script.push(reply(
+        P::ProtoOaOrderListReq,
+        P::ProtoOaOrderListRes,
+        &ProtoOaOrderListRes {
+            order: vec![o.clone()],
+            has_more: false,
+            ..Default::default()
+        },
+    ));
+    fx.server.set_replace(script);
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| {
+        fx.config.catch_up.take_order_request().is_some_and(|tx| {
+            tx.send(vec![tickbrew_ctrader_adapter::CatchUpOrder {
+                venue_order_id: None,
+                client_order_id: ClientOrderId::from("new-close"),
+                close_position_id: Some(701),
+            }])
+            .unwrap();
+            true
+        })
+    })
+    .await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    no_event(&mut fx).await;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_old_venue_records_never_extend_startup_window_backwards() {
+    let mut fx = fixture(Venue_ {
+        orders: vec![limit_order(501, "old")],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    let start = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq)[0]
+        .from_timestamp;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    assert_eq!(
+        fx.server
+            .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq)
+            .last()
+            .unwrap()
+            .from_timestamp,
+        start
+    );
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_watermarks_ignore_unconfigured_symbols_at_startup_and_catch_up() {
+    for foreign_at_startup in [true, false] {
+        let mut other = recent_order(999, "other");
+        other.trade_data.symbol_id = 99;
+        let mut d = recent_deal(9999, ProtoOaDealStatus::Filled);
+        d.symbol_id = 99;
+        let foreign = Venue_ {
+            orders: vec![other.clone()],
+            deals: vec![d.clone()],
+            ..Default::default()
+        };
+        let mut fx = fixture(if foreign_at_startup {
+            foreign
+        } else {
+            Venue_::default()
+        })
+        .await;
+        fx.client.connect().await.unwrap();
+        let _ = next(&mut fx).await;
+        fx.client.generate_mass_status(Some(120)).await.unwrap();
+        let start = fx
+            .server
+            .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq)[0]
+            .from_timestamp;
+        // Even after the 60-second overlap, a foreign watermark would skip history.
+        assert!(other.utc_last_update_timestamp.unwrap() - 60_000 > start.unwrap());
+        assert!(d.execution_timestamp - 60_000 > start.unwrap());
+        for attempt in 0..2 {
+            let before = fx.server.count(P::ProtoOaDealListReq as u32);
+            // Isolate startup from catch-up: only the latter case introduces foreign
+            // records on its first catch-up, then measures their effect on the next.
+            let foreign_on_this_cut = !foreign_at_startup && attempt == 0;
+            catch_up_cut(
+                &fx,
+                &Venue_ {
+                    deals: if foreign_on_this_cut {
+                        vec![d.clone()]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                },
+                if foreign_on_this_cut {
+                    vec![other.clone()]
+                } else {
+                    vec![]
+                },
+            )
+            .await;
+            catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+            let c = fx.config.catch_up.comparison().unwrap();
+            fx.config.catch_up.finish_comparison(c.generation, true);
+            let pages = fx
+                .server
+                .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+            assert!(
+                pages.len() > before,
+                "no new deal page: foreign_at_startup={foreign_at_startup}, attempt={attempt}"
+            );
+            assert_eq!(
+                pages[before].from_timestamp, start,
+                "wrong first page: foreign_at_startup={foreign_at_startup}, attempt={attempt}"
+            );
+        }
+        no_event(&mut fx).await;
+        assert_no_trading_on_the_wire(&fx.server);
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn correction2_closed_execution_channel_stops_pump() {
+    use tickbrew_ctrader_adapter::AccountLinkState;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.rx.close();
+    catch_up_wait(|| fx.config.catch_up.state() == AccountLinkState::CatchingUp).await;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(recent_order(501, "later")),
+        None,
+        None,
+    ));
+    assert!(fx.rx.recv().await.is_none());
+    assert_eq!(fx.server.count(P::ProtoOaDealListReq as u32), 0);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_pending_add_is_not_matched_to_a_venue_close() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.config.catch_up.attach_node();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut close = closing_order(501, 701);
+    close.utc_last_update_timestamp = Some(present_ms());
+    catch_up_cut(&fx, &Venue_::default(), vec![close]).await;
+    catch_up_wait(|| {
+        fx.config.catch_up.take_order_request().is_some_and(|tx| {
+            tx.send(vec![tickbrew_ctrader_adapter::CatchUpOrder {
+                venue_order_id: None,
+                client_order_id: ClientOrderId::from("same-side-add"),
+                close_position_id: None,
+            }])
+            .unwrap();
+            true
+        })
+    })
+    .await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) = next(&mut fx).await
+    else {
+        panic!("missing venue close")
+    };
+    assert_eq!(order.client_order_id, None);
+    assert!(fills.is_empty());
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_zero_volume_opening_does_not_decide_owner() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let mut zero_order = recent_order(501, "zero");
+    zero_order.trade_data.label = Some(ORDER_LABEL.into());
+    let mut actual_order = recent_order(502, "external");
+    actual_order.executed_volume = Some(50_000);
+    let mut zero = recent_deal(9001, ProtoOaDealStatus::Filled);
+    zero.filled_volume = 0;
+    let mut actual = recent_deal(9002, ProtoOaDealStatus::PartiallyFilled);
+    actual.order_id = 502;
+    actual.filled_volume = 50_000;
+    actual.execution_timestamp = zero.execution_timestamp + 1;
+    catch_up_cut(
+        &fx,
+        &Venue_ {
+            deals: vec![actual, zero],
+            ..Default::default()
+        },
+        vec![zero_order, actual_order],
+    )
+    .await;
+    for _ in 0..2 {
+        assert!(matches!(
+            next(&mut fx).await,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ));
+    }
+    assert_eq!(position_owner(&fx, "701"), Some(false));
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction2_missing_deals_allow_held_cancellation_and_fill() {
+    for fill in [false, true] {
+        let mut fx = connected().await;
+        let id = pending_close(&mut fx).await;
+        catch_up_wait(|| close_requests(&fx).len() == 1).await;
+        let mut ended = closing_order_of(id, 501, 701);
+        ended.utc_last_update_timestamp = Some(present_ms());
+        ended.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+        ended.executed_volume = Some(100_000);
+        let before = fx.server.count(P::ProtoOaReconcileReq as u32);
+        fx.server.script.lock().unwrap().delay =
+            vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(200))];
+        fx.server.set_queue(vec![reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                error_code: "ORDER_NOT_FOUND".into(),
+                ..Default::default()
+            },
+        )]);
+        catch_up_cut(&fx, &Venue_::default(), vec![ended.clone()]).await;
+        catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > before).await;
+        let mut d = recent_deal(9001, ProtoOaDealStatus::Filled);
+        d.trade_side = ProtoOaTradeSide::Sell as i32;
+        d.close_position_detail = Some(ProtoOaClosePositionDetail::default());
+        fx.server.push(execution_event(
+            if fill {
+                ProtoOaExecutionType::OrderFilled
+            } else {
+                ProtoOaExecutionType::OrderCancelled
+            },
+            Some(ended),
+            None,
+            if fill { Some(d) } else { None },
+        ));
+        assert!(matches!(
+            next(&mut fx).await,
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+        ));
+        let event = order_event(&mut fx).await;
+        if fill {
+            let OrderEventAny::Filled(event) = event else {
+                panic!("held fill lost")
+            };
+            assert_eq!(event.client_order_id, id);
+            assert_eq!(event.trade_id, TradeId::from("9001"));
+        } else {
+            let OrderEventAny::Canceled(event) = event else {
+                panic!("held cancellation lost")
+            };
+            assert_eq!(event.client_order_id, id);
+        }
+        no_event(&mut fx).await;
+        assert_eq!(close_requests(&fx).len(), 1);
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+// T11a1 third correction: only the startup decides about deals older than its window.
+fn partial_order() -> ProtoOaOrder {
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    o.trade_data.volume = 200_000;
+    o
+}
+
+fn pre_window_deal() -> ProtoOaDeal {
+    let mut d = recent_deal(9002, ProtoOaDealStatus::PartiallyFilled);
+    d.filled_volume = 50_000;
+    d.execution_timestamp -= 120_000;
+    d
+}
+
+fn details_reply(order: ProtoOaOrder, deal: Vec<ProtoOaDeal>) -> (u32, ProtoMessage) {
+    reply(
+        P::ProtoOaOrderDetailsReq,
+        P::ProtoOaOrderDetailsRes,
+        &ProtoOaOrderDetailsRes {
+            ctid_trader_account_id: 1,
+            order,
+            deal,
+            ..Default::default()
+        },
+    )
+}
+
+fn startup_fill_ids(status: &nautilus_model::reports::ExecutionMassStatus) -> Vec<TradeId> {
+    status
+        .fill_reports()
+        .values()
+        .flatten()
+        .map(|f| f.trade_id)
+        .collect()
+}
+
+async fn answer_open_orders(fx: &Fx) {
+    catch_up_wait(|| {
+        fx.config.catch_up.take_order_request().is_some_and(|tx| {
+            tx.send(vec![tickbrew_ctrader_adapter::CatchUpOrder {
+                venue_order_id: Some(501),
+                client_order_id: ClientOrderId::from("partial"),
+                close_position_id: None,
+            }])
+            .is_ok()
+        })
+    })
+    .await;
+}
+
+async fn finish_next_comparison(fx: &Fx) {
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let c = fx.config.catch_up.comparison().unwrap();
+    fx.config.catch_up.finish_comparison(c.generation, true);
+}
+
+async fn correction3_reconnect_case(netted: bool, ended: bool) {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let o = partial_order();
+    let account_type = Some(if netted {
+        ProtoOaAccountType::Netted
+    } else {
+        ProtoOaAccountType::Hedged
+    });
+    // Natively netted: the position is open. Hedged: it was closed before the startup.
+    let positions = if netted {
+        vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)]
+    } else {
+        vec![]
+    };
+    let mut fx = fixture(Venue_ {
+        account_type,
+        orders: vec![o.clone()],
+        positions: positions.clone(),
+        ..Default::default()
+    })
+    .await;
+    fx.config.catch_up.attach_node();
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server
+        .set_queue(vec![details_reply(o.clone(), vec![pre_window_deal()])]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(startup_fill_ids(&status).is_empty());
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+
+    let mut later = o.clone();
+    later.utc_last_update_timestamp = Some(present_ms());
+    let mut deals = vec![pre_window_deal()];
+    if ended {
+        later.order_status = ProtoOaOrderStatus::OrderStatusCancelled as i32;
+    } else {
+        // A deal of the startup's window or later is handed over as before.
+        later.executed_volume = Some(100_000);
+        let mut new = recent_deal(9003, ProtoOaDealStatus::PartiallyFilled);
+        new.filled_volume = 50_000;
+        deals.push(new);
+    }
+    fx.server
+        .set_queue(vec![details_reply(later.clone(), deals)]);
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(300))];
+    let before = fx.server.count(P::ProtoOaReconcileReq as u32);
+    catch_up_cut(
+        &fx,
+        &Venue_ {
+            account_type,
+            orders: if ended { vec![] } else { vec![later.clone()] },
+            positions,
+            ..Default::default()
+        },
+        vec![later.clone()],
+    )
+    .await;
+    if ended {
+        catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) > before).await;
+        // Held during the reads: dropped only because the order is taken as ended.
+        fx.server.push(execution_event(
+            ProtoOaExecutionType::OrderCancelled,
+            Some(later),
+            None,
+            None,
+        ));
+    }
+    answer_open_orders(&fx).await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) =
+        next(&mut fx).await
+    else {
+        panic!("missing order report")
+    };
+    assert_eq!(report.client_order_id, Some(ClientOrderId::from("partial")));
+    assert_eq!(
+        report.order_status,
+        if ended {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::PartiallyFilled
+        }
+    );
+    assert_eq!(
+        report.filled_qty,
+        Quantity::from(if ended { "500" } else { "1000" })
+    );
+    assert_eq!(
+        fills.iter().map(|f| f.trade_id).collect::<Vec<_>>(),
+        if ended {
+            vec![]
+        } else {
+            vec![TradeId::from("9003")]
+        }
+    );
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    no_event(&mut fx).await;
+    assert_no_trading_on_the_wire(&fx.server);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction3_netted_reconnect_leaves_out_a_pre_window_deal_of_an_open_order() {
+    correction3_reconnect_case(true, false).await;
+}
+#[tokio::test]
+async fn correction3_netted_reconnect_leaves_out_a_pre_window_deal_of_an_ended_order() {
+    correction3_reconnect_case(true, true).await;
+}
+#[tokio::test]
+async fn correction3_hedged_reconnect_leaves_out_a_pre_window_deal_of_an_open_order() {
+    correction3_reconnect_case(false, false).await;
+}
+#[tokio::test]
+async fn correction3_hedged_reconnect_leaves_out_a_pre_window_deal_of_an_ended_order() {
+    correction3_reconnect_case(false, true).await;
+}
+
+#[tokio::test]
+async fn correction3_pre_window_deal_the_startup_handed_over_ends_current() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let o = partial_order();
+    let venue = Venue_ {
+        orders: vec![o.clone()],
+        positions: vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+        ..Default::default()
+    };
+    let mut fx = fixture(venue.clone()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server
+        .set_queue(vec![details_reply(o.clone(), vec![pre_window_deal()])]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(startup_fill_ids(&status), vec![TradeId::from("9002")]);
+    finish_next_comparison(&fx).await;
+    fx.server
+        .set_queue(vec![details_reply(o.clone(), vec![pre_window_deal()])]);
+    catch_up_cut(&fx, &venue, vec![o]).await;
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, fills)) = next(&mut fx).await
+    else {
+        panic!("missing order report")
+    };
+    assert!(fills.is_empty());
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), State::Current);
+    assert_eq!(fx.server.count(P::ProtoOaOrderDetailsReq as u32), 2);
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction3_startup_left_out_deal_is_incomplete_at_once() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let o = partial_order();
+    let start_ms = present_ms();
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(500))];
+    fx.server
+        .set_queue(vec![details_reply(o, vec![pre_window_deal()])]);
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    // The comparison after the startup still runs; an event meanwhile moves no watermark.
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    let mut other = recent_order(502, "external");
+    other.utc_last_update_timestamp = Some(start_ms + 30_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(other),
+        None,
+        None,
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::Order(_))
+    ));
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    fx.server.script.lock().unwrap().delay.clear();
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert!(pages.last().unwrap().from_timestamp.unwrap() < start_ms - 45_000);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction3_startup_does_not_compare_while_catching_up() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let comparison = fx.config.catch_up.comparison().unwrap();
+    let o = partial_order();
+    fx.server.set_replace(venue_script(&Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    }));
+    fx.server
+        .set_queue(vec![details_reply(o, vec![pre_window_deal()])]);
+    let before = fx.server.count(P::ProtoOaReconcileReq as u32);
+    fx.client.generate_mass_status(Some(1)).await.unwrap();
+    assert_eq!(fx.config.catch_up.state(), State::CatchingUp);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.server.count(P::ProtoOaReconcileReq as u32), before + 1);
+    fx.config
+        .catch_up
+        .finish_comparison(comparison.generation, true);
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction3_deals_not_executed_do_not_move_the_startup_watermark() {
+    for from_details in [false, true] {
+        let start_ms = present_ms();
+        let mut rejected = recent_deal(9003, ProtoOaDealStatus::Rejected);
+        rejected.execution_timestamp = start_ms + 30_000;
+        let o = partial_order();
+        let mut executed = recent_deal(9002, ProtoOaDealStatus::PartiallyFilled);
+        executed.filled_volume = 50_000;
+        let mut fx = fixture(if from_details {
+            Venue_ {
+                orders: vec![o.clone()],
+                ..Default::default()
+            }
+        } else {
+            Venue_ {
+                deals: vec![rejected.clone()],
+                ..Default::default()
+            }
+        })
+        .await;
+        fx.client.connect().await.unwrap();
+        let _ = next(&mut fx).await;
+        if from_details {
+            fx.server
+                .set_queue(vec![details_reply(o, vec![executed, rejected])]);
+        }
+        let status = fx
+            .client
+            .generate_mass_status(Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            startup_fill_ids(&status),
+            if from_details {
+                vec![TradeId::from("9002")]
+            } else {
+                vec![]
+            }
+        );
+        finish_next_comparison(&fx).await;
+        catch_up_cut(&fx, &Venue_::default(), vec![]).await;
+        catch_up_wait(|| fx.server.count(P::ProtoOaOrderListReq as u32) > 0).await;
+        let pages = fx
+            .server
+            .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+        assert!(
+            pages.last().unwrap().from_timestamp.unwrap() < start_ms - 45_000,
+            "details route: {from_details}"
+        );
+        fx.client.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn correction3_startup_keeps_the_deals_of_a_filled_order_without_executed_volume() {
+    let mut o = recent_order(501, "filled");
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    o.executed_volume = None;
+    let mut fx = fixture(Venue_ {
+        orders: vec![o.clone()],
+        ..Default::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.set_queue(vec![details_reply(
+        o,
+        vec![recent_deal(9001, ProtoOaDealStatus::Filled)],
+    )]);
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(startup_fill_ids(&status), vec![TradeId::from("9001")]);
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction3_live_drops_a_deal_of_a_startup_that_finished_while_the_pump_waits() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    // A live fill report keeps the pump waiting for its comparison snapshot.
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_secs(2))];
+    let mut other = recent_order(500, "other");
+    other.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    other.executed_volume = Some(100_000);
+    let mut other_deal = recent_deal(8001, ProtoOaDealStatus::Filled);
+    other_deal.order_id = 500;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(other),
+        None,
+        Some(other_deal),
+    ));
+    assert!(matches!(
+        next(&mut fx).await,
+        ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+    ));
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    fx.server.script.lock().unwrap().delay.clear();
+    let d = recent_deal(9001, ProtoOaDealStatus::Filled);
+    fx.server.set_replace(venue_script(&Venue_ {
+        deals: vec![d.clone()],
+        ..Default::default()
+    }));
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(startup_fill_ids(&status), vec![TradeId::from("9001")]);
+    let mut o = recent_order(501, "external");
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    o.executed_volume = Some(100_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+// T11a1 fourth correction: deals that do not explain their position are left to the snapshot.
+fn opening_of(id: i64, order: i64, volume: i64) -> ProtoOaDeal {
+    let mut d = recent_deal(id, ProtoOaDealStatus::Filled);
+    d.order_id = order;
+    d.volume = volume;
+    d.filled_volume = volume;
+    d
+}
+
+fn closing_of(id: i64, order: i64, volume: i64) -> ProtoOaDeal {
+    let mut d = opening_of(id, order, volume);
+    d.trade_side = ProtoOaTradeSide::Sell as i32;
+    d.close_position_detail = Some(ProtoOaClosePositionDetail::default());
+    d
+}
+
+/// Runs the startup over `venue` and its comparison; returns the handed-over deal ids, sorted.
+async fn correction4_startup(
+    venue: Venue_,
+    state: tickbrew_ctrader_adapter::AccountLinkState,
+) -> (
+    Fx,
+    nautilus_model::reports::ExecutionMassStatus,
+    Vec<String>,
+) {
+    let mut fx = fixture(venue).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    let status = fx
+        .client
+        .generate_mass_status(Some(1))
+        .await
+        .unwrap()
+        .unwrap();
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), state);
+    let mut ids: Vec<_> = startup_fill_ids(&status)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ids.sort();
+    (fx, status, ids)
+}
+
+async fn correction4_case(
+    netted: bool,
+    positions: Vec<ProtoOaPosition>,
+    deals: Vec<ProtoOaDeal>,
+    handed_over: &[&str],
+) {
+    let reports = positions
+        .iter()
+        .filter(|p| p.position_status == ProtoOaPositionStatus::PositionStatusOpen as i32)
+        .count();
+    let (mut fx, status, ids) = correction4_startup(
+        Venue_ {
+            account_type: Some(if netted {
+                ProtoOaAccountType::Netted
+            } else {
+                ProtoOaAccountType::Hedged
+            }),
+            positions,
+            deals,
+            ..Default::default()
+        },
+        tickbrew_ctrader_adapter::AccountLinkState::Current,
+    )
+    .await;
+    assert_eq!(ids, handed_over);
+    let open: Vec<_> = status
+        .position_reports()
+        .values()
+        .flatten()
+        .filter(|p| p.quantity != Quantity::from("0"))
+        .cloned()
+        .collect();
+    assert_eq!(open.len(), reports);
+    assert_no_trading_on_the_wire(&fx.server);
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction4_hedged_close_without_its_opening_is_left_out() {
+    correction4_case(false, vec![], vec![closing_of(9002, 501, 100_000)], &[]).await;
+}
+
+#[tokio::test]
+async fn correction4_hedged_add_and_close_without_the_opening_are_left_out() {
+    let mut close = closing_of(9002, 501, 200_000);
+    close.execution_timestamp += 1;
+    correction4_case(
+        false,
+        vec![],
+        vec![opening_of(9001, 500, 100_000), close],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_hedged_partial_close_of_an_open_position_leaves_the_snapshot_alone() {
+    correction4_case(
+        false,
+        vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+        vec![closing_of(9002, 501, 50_000)],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_hedged_left_out_position_does_not_take_another_with_it() {
+    let mut other = opening_of(9003, 502, 100_000);
+    other.position_id = 702;
+    correction4_case(
+        false,
+        vec![recent_position(702, 100_000, ProtoOaTradeSide::Buy, 1.1)],
+        vec![closing_of(9002, 501, 100_000), other],
+        &["9003"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_hedged_round_trip_inside_the_window_is_handed_over() {
+    let open = opening_of(9002, 500, 100_000);
+    let mut close = closing_of(9001, 501, 100_000);
+    // The same millisecond, and the close has the lower deal id.
+    close.execution_timestamp = open.execution_timestamp;
+    correction4_case(false, vec![], vec![close, open], &["9001", "9002"]).await;
+}
+
+#[tokio::test]
+async fn correction4_netted_close_without_an_open_position_is_left_out() {
+    correction4_case(true, vec![], vec![closing_of(9002, 501, 100_000)], &[]).await;
+}
+
+#[tokio::test]
+async fn correction4_netted_position_reported_closed_does_not_count() {
+    let mut closed = recent_position(701, 100_000, ProtoOaTradeSide::Buy, 1.1);
+    closed.position_status = ProtoOaPositionStatus::PositionStatusClosed as i32;
+    correction4_case(
+        true,
+        vec![closed],
+        vec![closing_of(9002, 501, 100_000)],
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_netted_close_of_an_open_position_is_handed_over() {
+    correction4_case(
+        true,
+        vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+        vec![closing_of(9002, 501, 50_000)],
+        &["9002"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_netted_round_trip_without_an_open_position_is_handed_over() {
+    let mut close = closing_of(9002, 501, 100_000);
+    close.execution_timestamp += 1;
+    correction4_case(
+        true,
+        vec![],
+        vec![opening_of(9001, 500, 100_000), close],
+        &["9001", "9002"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn correction4_left_out_deal_of_an_open_order_is_incomplete() {
+    let mut o = recent_order(501, "partial");
+    o.executed_volume = Some(50_000);
+    o.trade_data.volume = 100_000;
+    o.trade_data.trade_side = ProtoOaTradeSide::Sell as i32;
+    o.position_id = Some(701);
+    let (mut fx, status, ids) = correction4_startup(
+        Venue_ {
+            orders: vec![o],
+            positions: vec![recent_position(701, 50_000, ProtoOaTradeSide::Buy, 1.1)],
+            deals: vec![closing_of(9002, 501, 50_000)],
+            ..Default::default()
+        },
+        tickbrew_ctrader_adapter::AccountLinkState::Incomplete,
+    )
+    .await;
+    assert!(ids.is_empty());
+    assert_eq!(
+        status.order_reports()[&VenueOrderId::from("501")].filled_qty,
+        Quantity::from("500")
+    );
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+async fn correction4_reconnect_case(netted: bool, order_known: bool) {
+    let account_type = Some(if netted {
+        ProtoOaAccountType::Netted
+    } else {
+        ProtoOaAccountType::Hedged
+    });
+    let mut d = closing_of(9002, 501, 100_000);
+    // The venue clock is ahead: the left-out deal is the newest thing the startup read.
+    d.execution_timestamp += 30_000;
+    let venue = Venue_ {
+        account_type,
+        deals: vec![d.clone()],
+        ..Default::default()
+    };
+    let (mut fx, _, ids) = correction4_startup(
+        venue.clone(),
+        tickbrew_ctrader_adapter::AccountLinkState::Current,
+    )
+    .await;
+    assert!(ids.is_empty());
+    let mut history = vec![];
+    if order_known {
+        let mut o = recent_order(501, "external");
+        o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        o.executed_volume = Some(100_000);
+        history.push(o);
+    } else {
+        fx.server.set_queue(vec![reply(
+            P::ProtoOaOrderDetailsReq,
+            P::ProtoOaErrorRes,
+            &ProtoOaErrorRes {
+                error_code: "ORDER_NOT_FOUND".into(),
+                ..Default::default()
+            },
+        )]);
+    }
+    catch_up_cut(&fx, &venue, history).await;
+    finish_next_comparison(&fx).await;
+    assert_eq!(
+        fx.config.catch_up.state(),
+        tickbrew_ctrader_adapter::AccountLinkState::Current
+    );
+    let pages = fx
+        .server
+        .requests::<ProtoOaDealListReq>(P::ProtoOaDealListReq);
+    assert_eq!(
+        pages.last().unwrap().from_timestamp.unwrap(),
+        d.execution_timestamp - 60_000
+    );
+    assert_no_trading_on_the_wire(&fx.server);
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction4_reconnect_does_not_hand_over_a_left_out_deal() {
+    for netted in [false, true] {
+        correction4_reconnect_case(netted, true).await;
+    }
+}
+
+#[tokio::test]
+async fn correction4_reconnect_does_not_need_the_order_of_a_left_out_deal() {
+    correction4_reconnect_case(false, false).await;
+}
+
+#[tokio::test]
+async fn correction4_live_event_of_a_left_out_deal_is_dropped() {
+    let d = closing_of(9002, 501, 100_000);
+    let (mut fx, _, ids) = correction4_startup(
+        Venue_ {
+            deals: vec![d.clone()],
+            ..Default::default()
+        },
+        tickbrew_ctrader_adapter::AccountLinkState::Current,
+    )
+    .await;
+    assert!(ids.is_empty());
+    let mut o = recent_order(501, "external");
+    o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    o.executed_volume = Some(100_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(o),
+        None,
+        Some(d),
+    ));
+    no_event(&mut fx).await;
+    fx.client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn correction4_comparison_after_a_fill_never_turns_incomplete_into_current() {
+    use tickbrew_ctrader_adapter::AccountLinkState as State;
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    let _ = next(&mut fx).await;
+    fx.server.script.lock().unwrap().delay =
+        vec![(P::ProtoOaReconcileReq as u32, Duration::from_millis(500))];
+    let fill = |fx: &Fx, order: i64| {
+        let mut o = recent_order(order, "external");
+        o.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+        o.executed_volume = Some(100_000);
+        fx.server.push(execution_event(
+            ProtoOaExecutionType::OrderFilled,
+            Some(o),
+            None,
+            Some(opening_of(order + 8_000, order, 100_000)),
+        ));
+    };
+    let reads = || P::ProtoOaReconcileReq as u32;
+    fill(&fx, 501);
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 1).await;
+    // Arrives while the first snapshot is read: asks for another.
+    fill(&fx, 502);
+    let _ = next(&mut fx).await;
+    catch_up_wait(|| fx.config.catch_up.comparison().is_some()).await;
+    let first = fx.config.catch_up.comparison().unwrap().generation;
+    catch_up_wait(|| fx.server.count(P::ProtoOaReconcileReq as u32) == 2).await;
+    fill(&fx, 503);
+    let _ = next(&mut fx).await;
+    fx.config.catch_up.finish_comparison(first, false);
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    finish_next_comparison(&fx).await;
+    assert_eq!(fx.config.catch_up.state(), State::Incomplete);
+    // The third fill asked for one more, which does not run while not current.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.server.count(reads()), 2);
+    assert!(fx.config.catch_up.comparison().is_none());
+    fx.client.disconnect().await.unwrap();
 }

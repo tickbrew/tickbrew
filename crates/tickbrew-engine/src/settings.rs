@@ -278,8 +278,14 @@ impl SettingsStore {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A child inherits lock descriptors between fork and exec. Serialize spawning
+    // with tests that release and reacquire a file lock, including failed loads.
+    static SPAWN_AND_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn startup_diagnostic_truncates_unconfigured_account() {
+        let _guard = SPAWN_AND_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
         const MARKER: &str = "TICKBREW_DIAGNOSTIC_CHILD";
         let account = "x".repeat(1000);
         if std::env::var_os(MARKER).is_some() {
@@ -325,6 +331,7 @@ mod tests {
     }
     #[test]
     fn a_migrated_netting_account_is_saved_with_its_authority() {
+        let _guard = SPAWN_AND_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(
@@ -353,6 +360,7 @@ mod tests {
 
     #[test]
     fn legacy_warnings_is_unknown_in_patch_and_file() {
+        let _guard = SPAWN_AND_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut store = load(&path).unwrap();
@@ -379,6 +387,7 @@ mod tests {
 
     #[test]
     fn missing_restart_sparse_private_and_lock() {
+        let _guard = SPAWN_AND_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         let mut store = load(&path).unwrap();
@@ -442,6 +451,7 @@ mod tests {
     }
     #[test]
     fn corrupt_version_keys_support_and_extra_fields_name_file() {
+        let _guard = SPAWN_AND_RELOAD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         for content in [
