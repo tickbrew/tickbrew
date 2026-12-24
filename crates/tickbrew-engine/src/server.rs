@@ -25,8 +25,8 @@ use tokio::{
 use crate::{
     args::Fault,
     node::{
-        self, AccountDef, CancelSpec, CloseSpec, CommandEntry, CommandKind, Commands, ModifySpec,
-        NAUTILUS_VERSION, NodeCommand, OrderRecord, PanicSpec, SubmitSpec,
+        self, AccountDef, CancelSpec, CloseOrigin, CloseSpec, CommandEntry, CommandKind, Commands,
+        ModifySpec, NAUTILUS_VERSION, NodeCommand, OrderRecord, PanicSpec, SubmitSpec,
     },
 };
 
@@ -791,6 +791,7 @@ fn handle_submit(
                 modify: None,
                 converting: false,
                 closes_position: None,
+                close_origin: CloseOrigin::Client,
                 command_id: command_id.clone(),
             },
         );
@@ -1441,6 +1442,7 @@ fn handle_close_position(
                     && keep.is_none()
                     && !position_id.starts_with("virtual-"))
                 .then(|| position_id.clone()),
+                close_origin: CloseOrigin::Client,
                 command_id: command_id.clone(),
             },
         );
@@ -1786,6 +1788,7 @@ mod tests {
                     modify: None,
                     converting: false,
                     closes_position: None,
+                    close_origin: CloseOrigin::Client,
                     command_id: ORDER.into(),
                 },
             );
@@ -1842,6 +1845,7 @@ mod tests {
                     modify: None,
                     converting: false,
                     closes_position: None,
+                    close_origin: CloseOrigin::Client,
                     command_id: ORDER.into(),
                 },
             );
@@ -1898,6 +1902,7 @@ mod tests {
                     modify: None,
                     converting: false,
                     closes_position: Some("P-1".into()),
+                    close_origin: CloseOrigin::Client,
                     command_id: "restored-close".into(),
                 },
             );
