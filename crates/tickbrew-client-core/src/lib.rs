@@ -1,6 +1,6 @@
 //! The client core of TickBrew, without any UI (`docs/client-core-contract.md`): canonical names, `read` over HTTP and
-//! `watch` over WebSocket (`docs/gateway-api-v1.md`), pure stores, and background account/quote feeds. There is no
-//! `exec` and no POST: nothing here can place, cancel or modify anything.
+//! `watch` over WebSocket (`docs/gateway-api-v1.md`), pure stores, background account/quote feeds, and the workspace
+//! document with its local file. There is no `exec` and no POST: nothing here can place, cancel or modify anything.
 //! [`follow`] keeps a watch open and says what happened to its link.
 
 mod account;
@@ -14,6 +14,8 @@ mod quotes;
 mod store;
 mod transport;
 pub mod types;
+mod workspace;
+mod workspace_file;
 
 pub use account::AccountFeed;
 pub use client::{ANSWER_LIMIT, Client, Watch};
@@ -26,3 +28,8 @@ pub use store::{
     StreamStatus, ValueView,
 };
 pub use transport::{HttpReply, MessageStream, Target, Transport};
+pub use workspace::{
+    ArrangementNode, Layout, LinkGroup, Live, Privacy, SplitAxis, View, ViewLive, VisibleRange,
+    WORKSPACE_SCHEMA, Window, Workspace, WorkspaceError, WorkspaceOp,
+};
+pub use workspace_file::{WorkspaceFile, WorkspaceFileError, WorkspaceLoad};
