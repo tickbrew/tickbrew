@@ -39,8 +39,9 @@ A link can die without a close or a reset (network gone, suspended router). A wr
 so the session measures what it receives. `SessionConfig::silence_timeout` (default 30 s) counts from the last frame of any
 kind received on the connection: after half of it the session sends one `ProtoOAVersionReq` (read only, no account), and when
 the whole of it passes with nothing received the connection is lost and takes the ordinary path (`Disconnected`, then the backoff). A write
-that does not finish within the same time is a lost connection too. Until then the last known state is shown as current: at most
-the silence timeout.
+that does not finish within the same time is a lost connection too: its deadline is that of the silence, counted from the last frame and not
+from the start of the write, so a blocked write never postpones the notice. A frame that is already there when the time passes proves the link
+alive and wins over the deadline. Until then the last known state is shown as current: at most the silence timeout.
 
 ## Window
 
@@ -180,7 +181,8 @@ proves it with a test and turns it off (`0`).
   action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
   opened again, or turned out to be TickBrew's own, and it gets its one new close too. A close adopted from a client that was refused meanwhile adds no second one. An
   order that was left because its owner was unknown is canceled if the catch-up brings TickBrew's label. After that one, only a change (side, volume, or a close that
-  filled in part) asks for another, so a venue that refuses is not asked again and again. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
+  filled in part) asks for another, so a venue that refuses is not asked again and again; this holds too for a panic close that adopted the new close of another
+  panic close: when the venue refuses it, neither sends a second one. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
   is never reported as `closed`.
 - An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
   `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
@@ -223,7 +225,7 @@ Positions keep their last known state while the cTrader link is down, so the pic
 | T11b | proto, engine: what waits or is refused while catching up; panic close, `incomplete_accounts` | items 1, 4 |
 | T11c | gateway, CLI: `incomplete_accounts`, docs | item 2 |
 | T11d | ctrader: a link lost in silence (§ Noticing a silent loss) | item 4 |
-| T11e | engine: client order ids that two programs never share | item 3 |
+| T11e | engine: client order ids that two programs do not share: a random tag of 24 bits per engine start, so two starts on one day coincide about 6 times in 100 million, and NautilusTrader then refuses the repeated id and nothing is sent | item 3 |
 | T11f1, T11f2 | proto and engine, then gateway: § Showing it | none |
 
 Each unit is tested against the fake server, with the link cut by its fault switches. A run on demo 49906084 with a cut
