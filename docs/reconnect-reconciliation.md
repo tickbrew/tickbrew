@@ -188,6 +188,20 @@ proves it with a test and turns it off (`0`).
   `complete: false`; the CLI prints it in `clx_done` and exits 5. "Everything known was closed, but the account could not be checked"
   is never shown as success.
 
+## Showing it
+
+Positions keep their last known state while the cTrader link is down, so the picture says how old it can be (L100):
+
+- Engine line `account_link`: `{"v":1,"type":"account_link","account":"CT-1","state":"current","connected":true,"ts_event":<ns>}`. `state` is the account link
+  state above, `connected` whether the venue link is up. Only accounts with a venue link have one: simulated accounts never do. Sent when either value changes,
+  never repeated without a change; the engine keeps the last one of each account and sends it after `hello` and the `account_update` on every new connection.
+  A link that goes down is announced at once: it does not wait for a position, an order or a comparison.
+- Gateway: `<account>/link`, read and watch like `<account>/balance` (right `read`; `404` until reported, so also for a simulated account):
+  `{"path":"<account>","state":"current","connected":true,"ts_event":<ns>}`; the watch message has `"type":"link"`. The read bodies of the account,
+  `positions`, `raw_positions` and `orders` carry the same `"link":{"state","connected","ts_event"}` when the account has one, and omit it otherwise.
+- With the engine link lost the Gateway knows nothing: `state` becomes `unknown` and `connected` false.
+- It is information: what is refused while catching up does not change.
+
 ## Limits
 
 - Simulated accounts have no link and are always `current`.
@@ -208,6 +222,9 @@ proves it with a test and turns it off (`0`).
 | T11a2 | engine: the open orders and the comparison on the node thread, in-flight check, end-to-end test with a cut link | items 1, 4 |
 | T11b | proto, engine: what waits or is refused while catching up; panic close, `incomplete_accounts` | items 1, 4 |
 | T11c | gateway, CLI: `incomplete_accounts`, docs | item 2 |
+| T11d | ctrader: a link lost in silence (§ Noticing a silent loss) | item 4 |
+| T11e | engine: client order ids that two programs never share | item 3 |
+| T11f1, T11f2 | proto and engine, then gateway: § Showing it | none |
 
 Each unit is tested against the fake server, with the link cut by its fault switches. A run on demo 49906084 with a cut
 link needs the maintainer's authorization.

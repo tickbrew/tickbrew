@@ -1117,3 +1117,5 @@ strategy applies when the maintainer asks to publish.
   F1, a lost cTrader link is not visible outside the engine log: `read positions` shows `open` and nothing says that the picture is old.
   F2, two TickBrew programs on one account on the same day give the same client order ids (`O-<date>-<sequence>`): the second one's order, close or panic close is refused by NautilusTrader ("already in the 'orders' map"), nothing is sent. A restart is not affected (it reads the used ids).
   A second demo run needs a new permission.
+- **L101 (2026-12-23, maintainer, by choice of options).** A second demo run is authorized, the same as the first with the script corrected, once the fixes are in ("Sí, una más (Recomendado)"); both findings are fixed before publishing ("Los dos (Recomendado)"). T11e: the client order id gets a random part per engine start
+  (`O-<date>-<sequence>-<tag>`; the sequence still follows the highest one of the day). T11f1/T11f2: the cTrader link state is shown (`docs/reconnect-reconciliation.md` § Showing it).
