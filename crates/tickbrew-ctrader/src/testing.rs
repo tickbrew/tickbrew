@@ -38,6 +38,10 @@ pub struct Script {
     /// request of that type (an empty `client_msg_id` is filled in with the request's id). When no
     /// entry is left the usual answer applies.
     pub queue: Vec<(u32, ProtoMessage)>,
+    /// One-shot: the first request of this payload type stalls its connection. It is logged and not answered,
+    /// and the server reads and sends nothing more on that connection until a later [`Server::resume`];
+    /// [`Server::kick`] still drops it. Off by default.
+    pub stall: Option<u32>,
 }
 
 impl Default for Script {
@@ -50,6 +54,7 @@ impl Default for Script {
             refuse_spots: vec![],
             already_subscribed: vec![],
             queue: vec![],
+            stall: None,
         }
     }
 }
@@ -62,12 +67,19 @@ pub struct Server {
     kick: watch::Sender<u64>,
     push: broadcast::Sender<ProtoMessage>,
     accepted: Arc<Mutex<Vec<Instant>>>,
+    resume: watch::Sender<u64>,
 }
 
 impl Server {
     /// Drops the current connection without a close handshake.
     pub fn kick(&self) {
         self.kick.send_modify(|n| *n += 1);
+    }
+
+    /// Lets the connection stalled by [`Script::stall`] read again what had reached the server. Called before a
+    /// stall, it does nothing to it.
+    pub fn resume(&self) {
+        self.resume.send_modify(|n| *n += 1);
     }
 
     /// Sends a message to the client on the current connection(s), uncorrelated.
@@ -391,6 +403,7 @@ async fn handle(
     cfg: Arc<Mutex<Script>>,
     mut kick: watch::Receiver<u64>,
     mut push: broadcast::Receiver<ProtoMessage>,
+    mut resume: watch::Receiver<u64>,
 ) {
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ProtoMessage>();
@@ -399,7 +412,16 @@ async fn handle(
             frame = stream.next() => {
                 let Some(Ok(Ws::Binary(b))) = frame else { break };
                 let m = decode_ws(&b).unwrap();
+                // Seen before the message can be observed in the log: only a later resume ends its stall.
+                resume.borrow_and_update();
                 log.lock().unwrap().push((idx, m.clone()));
+                let stalls = cfg.lock().unwrap().stall.take_if(|t| *t == m.payload_type).is_some();
+                if stalls {
+                    tokio::select! {
+                        _ = resume.changed() => continue,
+                        _ = kick.changed() => break,
+                    }
+                }
                 let queued = {
                     let mut g = cfg.lock().unwrap();
                     g.queue.iter().position(|(t, _)| *t == m.payload_type).map(|i| g.queue.remove(i).1)
@@ -465,6 +487,7 @@ pub async fn spawn(cfg: Script) -> Server {
     let push_tx = push.clone();
     let accepted = Arc::new(Mutex::new(Vec::new()));
     let accepted_log = accepted.clone();
+    let (resume, resume_rx) = watch::channel(0u64);
     let (l, s) = (log.clone(), script.clone());
     tokio::spawn(async move {
         let mut idx = 0;
@@ -483,6 +506,7 @@ pub async fn spawn(cfg: Script) -> Server {
                 s.clone(),
                 rx,
                 push_tx.subscribe(),
+                resume_rx.clone(),
             ));
             idx += 1;
         }
@@ -494,6 +518,7 @@ pub async fn spawn(cfg: Script) -> Server {
         kick,
         push,
         accepted,
+        resume,
     }
 }
 

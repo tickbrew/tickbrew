@@ -1,5 +1,8 @@
 mod common;
 
+use std::future::{Future, poll_fn};
+use std::pin::{Pin, pin};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -43,6 +46,31 @@ async fn wait_for<T>(
     })
     .await
     .expect("timed out waiting for an event")
+}
+
+/// Waits until `done` holds, failing after three seconds.
+async fn wait_until(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the server");
+}
+
+/// Polls a request until it has been handed to the connection task and waits for its answer. A request first
+/// waits on the rate limiter's timer, due at once here: a later, longer timer cannot fire before it, so the
+/// poll after the sleep hands the request over.
+async fn hand_over<F: Future>(mut request: Pin<&mut F>) {
+    for _ in 0..2 {
+        assert!(
+            poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 // S3: application auth, account list, demo guard, account auth, in that order.
@@ -1861,6 +1889,209 @@ async fn silence_probe_answers_keep_the_link_alive_and_are_consumed() {
         ));
         assert_eq!(session.trader().await.unwrap().trader.balance, 12_345);
     }
+}
+
+// S2: a write that blocks until the silence deadline loses the connection; nothing is sent again.
+#[tokio::test]
+async fn blocked_write_ends_the_connection_and_is_never_resent() {
+    const TRADER: u32 = P::ProtoOaTraderReq as u32;
+    const RECONCILE: u32 = P::ProtoOaReconcileReq as u32;
+    // Built before the connection, so none of it counts against the silence deadline. Far more than the two
+    // socket buffers hold, and under the largest frame the server reads (16 MiB), so an order written whole
+    // would be logged.
+    let order = ProtoOaNewOrderReq {
+        comment: Some("x".repeat(15 << 20)),
+        ..new_order("O-big")
+    };
+    // The probe is never answered: the deadline counts from the handshake.
+    let s = spawn(Script {
+        silent: vec![TRADER, P::ProtoOaVersionReq as u32],
+        stall: Some(RECONCILE),
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let session = Session::connect(
+        SessionConfig {
+            silence_timeout: Duration::from_millis(2500),
+            request_timeout: Duration::from_secs(10),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    let mut events = session.subscribe_events();
+    // Two requests in flight: one the server read and left unanswered, one that stops it reading.
+    let trader = tokio::spawn({
+        let session = session.clone();
+        async move { session.trader().await }
+    });
+    wait_until(|| s.count(TRADER) == 1).await;
+    let reconcile = tokio::spawn({
+        let session = session.clone();
+        async move { session.reconcile().await }
+    });
+    wait_until(|| s.count(RECONCILE) == 1).await;
+    // Each is polled by hand until it waits for its answer, so the queue holds them in this order.
+    let mut big = pin!(session.request_with_id("O-big", T_NEW_ORDER, &order));
+    hand_over(big.as_mut()).await;
+    // Behind the blocked write: the connection never takes it, so it is not written either.
+    let mut queued = pin!(session.symbols_list());
+    hand_over(queued.as_mut()).await;
+
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Disconnected).then_some(())
+    })
+    .await;
+    let unknown = |r: Result<(), SessionError>| match r {
+        Err(SessionError::UnknownOutcome {
+            reason: UnknownReason::ConnectionLost,
+            client_msg_id,
+        }) => client_msg_id,
+        other => panic!("{other:?}"),
+    };
+    assert!(!unknown(trader.await.unwrap().map(drop)).is_empty());
+    assert!(!unknown(reconcile.await.unwrap().map(drop)).is_empty());
+    assert_eq!(unknown(big.await.map(drop)), "O-big");
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Connected).then_some(())
+    })
+    .await;
+
+    // The stalled connection now reads all that reached the server: the order is not there whole.
+    s.resume();
+    wait_until(|| s.active_connections() == 1).await;
+    assert_eq!(s.count(T_NEW_ORDER), 0, "the write did not block");
+    assert_eq!(queued.await, Err(SessionError::Disconnected));
+
+    // Its answer proves that anything written before it on the new connection is in the log.
+    session.symbols_list().await.unwrap();
+    assert_eq!(
+        s.types_on(1),
+        vec![
+            P::ProtoOaApplicationAuthReq as u32,
+            P::ProtoOaGetAccountsByAccessTokenReq as u32,
+            P::ProtoOaAccountAuthReq as u32,
+            P::ProtoOaSymbolsListReq as u32,
+        ]
+    );
+}
+
+// S2: a write that starts late in the silence timeout and blocks does not extend the deadline.
+#[tokio::test]
+async fn blocked_write_started_late_ends_at_the_silence_deadline() {
+    const RECONCILE: u32 = P::ProtoOaReconcileReq as u32;
+    let silence = Duration::from_secs(6);
+    let order = ProtoOaNewOrderReq {
+        comment: Some("x".repeat(15 << 20)),
+        ..new_order("O-late")
+    };
+    let s = spawn(Script {
+        silent: vec![P::ProtoOaVersionReq as u32],
+        stall: Some(RECONCILE),
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let session = Session::connect(
+        SessionConfig {
+            silence_timeout: silence,
+            request_timeout: Duration::from_secs(20),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    let mut events = session.subscribe_events();
+    // The last frame of the connection is an unsolicited one. The session cannot have it before this instant.
+    let before_frame = Instant::now();
+    s.push(wrap(
+        P::ProtoOaVersionRes as u32,
+        &ProtoOaVersionRes::default(),
+        None,
+    ));
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Other(_)).then_some(())
+    })
+    .await;
+    // The server stops reading, and so sends nothing more.
+    let reconcile = tokio::spawn({
+        let session = session.clone();
+        async move { session.reconcile().await }
+    });
+    wait_until(|| s.count(RECONCILE) == 1).await;
+    // The time itself is what is tested: the write starts a little past the middle of the timeout.
+    let late = silence / 2 + Duration::from_millis(500);
+    tokio::time::sleep(late.saturating_sub(before_frame.elapsed())).await;
+    let write_started = Instant::now();
+    let mut big = pin!(session.request_with_id("O-late", T_NEW_ORDER, &order));
+    hand_over(big.as_mut()).await;
+
+    // Longer than the bounds below, so that a late loss is measured and not only waited out.
+    tokio::time::timeout(silence * 2, async {
+        while !matches!(
+            events.recv().await.expect("event channel"),
+            SessionEvent::Disconnected
+        ) {}
+    })
+    .await
+    .expect("the link was not lost");
+    let (since_frame, since_write) = (before_frame.elapsed(), write_started.elapsed());
+    // Counted from the write, the link would be lost 9.5 s after the last frame.
+    assert!(
+        since_frame >= silence && since_frame < silence + Duration::from_millis(2500),
+        "lost {since_frame:?} after the last frame"
+    );
+    assert!(
+        since_write < silence - Duration::from_secs(1),
+        "lost {since_write:?} after the write started"
+    );
+    // The order was taken and written in part: its outcome is unknown, and the server never has it whole.
+    assert!(matches!(
+        big.await,
+        Err(SessionError::UnknownOutcome {
+            reason: UnknownReason::ConnectionLost,
+            ..
+        })
+    ));
+    assert!(reconcile.await.unwrap().is_err());
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Connected).then_some(())
+    })
+    .await;
+    s.resume();
+    wait_until(|| s.active_connections() == 1).await;
+    assert_eq!(s.count(T_NEW_ORDER), 0, "the write did not block");
+}
+
+// The fake server's stall: a resume called before it cancels nothing, and a kick still ends the connection.
+#[tokio::test]
+async fn a_stall_outlives_an_earlier_resume_and_heeds_a_kick() {
+    let s = spawn(Script {
+        stall: Some(P::ProtoOaTraderReq as u32),
+        ..Script::default()
+    })
+    .await;
+    let session = connect(&s).await;
+    let mut events = session.subscribe_events();
+    s.resume();
+    assert!(matches!(
+        session.trader().await,
+        Err(SessionError::UnknownOutcome {
+            reason: UnknownReason::Timeout,
+            ..
+        })
+    ));
+    // Still stalled: the next request is not read.
+    assert!(session.symbols_list().await.is_err());
+    assert_eq!(s.count(P::ProtoOaSymbolsListReq as u32), 0);
+    s.kick();
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Disconnected).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
