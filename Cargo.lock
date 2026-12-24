@@ -2873,6 +2873,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tempfile",
+ "tickbrew-client-core",
  "tickbrew-engine",
  "tickbrew-gateway",
  "tickbrew-proto",
@@ -2880,6 +2881,22 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tungstenite 0.30.0",
  "uuid",
+]
+
+[[package]]
+name = "tickbrew-client-core"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tickbrew-proto",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
 ]
 
 [[package]]
