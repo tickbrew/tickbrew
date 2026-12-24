@@ -27,8 +27,8 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
 | F2 | S2 | delicate; writer A (Claude Sonnet high), reviewer Gemini Neon | item 4 | done: `0ad470f`, `3f375aa` |
 | F3 | S4 | bounded; writer B (Gemini Neon high), reviewer Claude Sonnet | none | done: `2763785` |
 | F4 | S3 | orchestrator, contract text | none | done with this document |
-| F5 | S1 | delicate; writer Claude Sonnet high (turn skipped for quota, L5), reviewer Gemini Neon | item 4 | in progress |
-| F6 | S2, S4 | bounded; writer Claude Sonnet (turn skipped for quota, L5), reviewer Gemini Neon | none | pending: three probes of the verifier |
+| F5 | S1 | delicate; writer Claude Sonnet high (turn skipped for quota, L5), reviewer Gemini Neon | item 4 | done: `99f336c`, `68bd8b8` |
+| F6 | S2, S4 | bounded; writer Claude Sonnet (turn skipped for quota, L5), reviewer Gemini Neon | none | done: `b0fa03b`, `c1044ff` |
 
 ## Log
 
@@ -48,3 +48,12 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
 - **L5 (2026-12-24, maintainer, verbatim).** "Usa Sonnet lo mas que puedas para escribir, ya que es la cuota mas próxima a vencer semenal..  cuando se refresque, vuelve a usar el modelo de intercambio entre Gemini / Claude
   recurrente..." Until the weekly Claude quota resets (about 17:00 today) the writer is Sonnet; then the turns of rule 6 of `CLAUDE.md` continue. First use: F5, the first two open cases of L4.
 - **L6 (2026-12-24, orchestrator).** Recheck of F2 by Neon: the four findings fixed, no blockers. Verifier (`verify.sh`, Helium high, `8cdf2f2...224baba`, evidence of the suite at `3f375aa`): S2, S3 and S4 PASS. Three of its regression probes become F6, tests only.
+- **L7 (2026-12-24, maintainer, verbatim).** "Hasta que no haga reset la cuota Claude semanal en 45 mins, no le des tareas a Gemini para escritura/ejecución.  Así aprovechamos lo poco que le queda a dicha cuota." Gemini only reviewed (read only).
+- **L8 (2026-12-24, orchestrator).** F5 `99f336c` (Sonnet): the first case as traced in L4 cannot happen (the end of the catch-up clears what was planned), a variant in the close phase can and is fixed. Review by Neon: an already refused close was taken as if
+  in flight and could end as `unknown`, `closed` or `not_closed`; plus an older case that left a position of TickBrew without a close. Corrected in `68bd8b8`. F6 `b0fa03b` (Sonnet), tests; margins and missing effects in `c1044ff`; the old path of a renamed
+  account answers `403` through HTTP by contract, no defect found. Recheck by Neon: no blockers. Suite at `68bd8b8`: 1264 passed, 0 failed, 7 of 7 Valkey, clippy and fmt clean; `c1044ff` changes only tests, run 20 times each.
+  Left open, rare: a refused close still counts when the position grew and came back to the same volume through a partial close that TickBrew did not send (or with the clock set back), so the panic close shows `rejected` and sends no other. A new panic close sends one.
+- **L9 (2026-12-24, orchestrator).** Demo run on 49906084, authorized by the maintainer by choice of options ("Sí, una corrida (Recomendado)"), binary of `68bd8b8`, one run. Flat before. Program A opened two positions of 0.01 BTCUSD (56416116, 56416117) and a limit 30% below the price;
+  the link of A only was cut in silence and noticed; program B closed 56416117; 4.3 s after the link came back A was `catching_up` with the link up and the panic close went out: the limit `canceled`, 56416116 `closed`, 56416117 `closed` ("the position was
+  already closed when the closes began"), `complete: true`, exit 0, in under a second. A and B show the same prices and results (-0.89 and -0.83 USD). Nothing left: no positions, no working orders. The script printed one FAIL, "nothing else opened", which was an error of the
+  script: it counted the 25 closed positions of earlier days; its log shows that the only new ids are the two of the run. Not covered: a close refused by the venue during the catch-up, which the demo cannot be made to do; the tests cover it.

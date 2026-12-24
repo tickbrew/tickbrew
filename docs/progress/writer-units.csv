@@ -12,3 +12,7 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-24,F3,bounded,unit,gemini-neon,high,372,5.8,,pass,claude-sonnet,0,0,1,2763785,tests only
 2026-12-24,F1 batch 1,delicate,correction,gemini-neon,high,618,10.0,,pass,claude-sonnet,0,0,3,d8a4f53,three of three findings fixed; design given by the orchestrator
 2026-12-24,F2 batch 1,delicate,correction,claude-sonnet,high,551,8.9,,pass,gemini-neon,0,0,0,3f375aa,four of four findings fixed; same agent resumed so its tokens are not separable
+2026-12-24,F5,delicate,unit,claude-sonnet,high,261,4.8,150,pass,gemini-neon,0,3,0,99f336c,turn skipped for quota
+2026-12-24,F6,bounded,unit,claude-sonnet,high,209,5.7,,pass,gemini-neon,0,3,2,b0fa03b,tests only; turn skipped for quota; same agent resumed so its tokens are not separable
+2026-12-24,F5 batch 1,delicate,correction,claude-sonnet,high,471,6.2,,pass,gemini-neon,0,0,1,68bd8b8,same agent resumed so its tokens are not separable
+2026-12-24,F6 batch 1,bounded,correction,claude-sonnet,high,180,6.7,,pass,gemini-neon,0,0,0,c1044ff,five of five findings fixed; same agent resumed so its tokens are not separable
