@@ -169,7 +169,8 @@ proves it with a test and turns it off (`0`).
   `child_command_id`, unless a close of it is in flight: the adapter allows one at a time, because it could not tell their events apart, and a request without
   an answer is never sent twice. When that close ends and the position is still open (it grew, or it filled in part), the position is planned again for what remains; that is a new
   action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
-  opened again, or turned out to be TickBrew's own, and it gets its one new close too. After that one, only a change (side, volume, or a close that
+  opened again, or turned out to be TickBrew's own, and it gets its one new close too. A close adopted from a client that was refused meanwhile adds no second one. An
+  order that was left because its owner was unknown is canceled if the catch-up brings TickBrew's label. After that one, only a change (side, volume, or a close that
   filled in part) asks for another, so a venue that refuses is not asked again and again. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
   is never reported as `closed`.
 - An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
