@@ -24,10 +24,11 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
 | Task | Specs | Class, route and turn | Risk | Status |
 | --- | --- | --- | --- | --- |
 | F1 | S1 | delicate; writer B (Gemini Neon high), reviewer Claude Sonnet | item 4 | done: `514517e`, `d8a4f53` |
-| F2 | S2 | delicate; writer A (Claude Sonnet high), reviewer Gemini Neon | item 4 | in progress |
+| F2 | S2 | delicate; writer A (Claude Sonnet high), reviewer Gemini Neon | item 4 | done: `0ad470f`, `3f375aa` |
 | F3 | S4 | bounded; writer B (Gemini Neon high), reviewer Claude Sonnet | none | done: `2763785` |
 | F4 | S3 | orchestrator, contract text | none | done with this document |
 | F5 | S1 | delicate; writer Claude Sonnet high (turn skipped for quota, L5), reviewer Gemini Neon | item 4 | in progress |
+| F6 | S2, S4 | bounded; writer Claude Sonnet (turn skipped for quota, L5), reviewer Gemini Neon | none | pending: three probes of the verifier |
 
 ## Log
 
@@ -46,3 +47,4 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
   `left_unknown_owner` does not show the refusal another one got; a write that starts before the silence deadline and is still blocked when it passes loses the link even with a frame there.
 - **L5 (2026-12-24, maintainer, verbatim).** "Usa Sonnet lo mas que puedas para escribir, ya que es la cuota mas próxima a vencer semenal..  cuando se refresque, vuelve a usar el modelo de intercambio entre Gemini / Claude
   recurrente..." Until the weekly Claude quota resets (about 17:00 today) the writer is Sonnet; then the turns of rule 6 of `CLAUDE.md` continue. First use: F5, the first two open cases of L4.
+- **L6 (2026-12-24, orchestrator).** Recheck of F2 by Neon: the four findings fixed, no blockers. Verifier (`verify.sh`, Helium high, `8cdf2f2...224baba`, evidence of the suite at `3f375aa`): S2, S3 and S4 PASS. Three of its regression probes become F6, tests only.
