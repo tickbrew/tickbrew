@@ -56,6 +56,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/external_orders            external working orders (watch: snapshot, then external_order_update)
   adapter:/<account>/external_orders/<order_id> one external order (watch: snapshot, then external_order_update; exec cancel)
   adapter:/<account>/positions                  positions, open and closed; virtual with netting (watch: snapshot, then position_update)
+  adapter:/<account>/raw_positions              the broker's own positions, also with netting (watch: as positions)
   adapter:/<account>/positions/<position_id>    close a position or keep a virtual side (exec only)
   adapter:/<account>/instruments                the instruments the account trades (read only)
   adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
@@ -475,13 +476,16 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
 }
 
 fn clx_confirmation(scope: &str, authority: Option<&str>) -> String {
-    let actions = format!("Cancel every working order, then close every position of {scope}.");
-    if authority == Some("full") {
-        format!("{actions} Type yes to confirm: ")
-    } else {
-        format!(
-            "{actions} With authority = own, close and cancel only what TickBrew opened. Type yes to confirm: "
-        )
+    match authority {
+        Some("full") => format!(
+            "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
+        ),
+        Some("own") => format!(
+            "Cancel only working orders TickBrew opened, then close only positions TickBrew opened, of {scope}. Type yes to confirm: "
+        ),
+        _ => format!(
+            "Panic close of {scope}: with authority = own, cancel and close only what TickBrew opened; with authority = full, cancel every working order, then close every position. Type yes to confirm: "
+        ),
     }
 }
 
@@ -681,9 +685,14 @@ mod authority_tests {
             super::clx_confirmation("ACC-1", Some("full")),
             "Cancel every working order, then close every position of ACC-1. Type yes to confirm: "
         );
-        for authority in [Some("own"), Some("future"), None] {
-            assert!(
-                super::clx_confirmation("ACC-1", authority).contains("only what TickBrew opened")
+        assert_eq!(
+            super::clx_confirmation("ACC-1", Some("own")),
+            "Cancel only working orders TickBrew opened, then close only positions TickBrew opened, of ACC-1. Type yes to confirm: "
+        );
+        for authority in [Some("future"), None] {
+            assert_eq!(
+                super::clx_confirmation("ACC-1", authority),
+                "Panic close of ACC-1: with authority = own, cancel and close only what TickBrew opened; with authority = full, cancel every working order, then close every position. Type yes to confirm: "
             );
         }
     }

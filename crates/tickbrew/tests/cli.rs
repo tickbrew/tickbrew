@@ -1735,11 +1735,13 @@ fn read_and_watch_help_list_the_resources_including_positions() {
     for command in ["read", "watch"] {
         let out = run(&mut tickbrew(None, None, &[command, "--help"]));
         assert_eq!(code(&out), 0);
+        assert!(out.stderr.is_empty(), "{out:?}");
         let text = String::from_utf8_lossy(&out.stdout);
         for path in [
             "adapter:/",
             "adapter:/<account>/orders",
             "adapter:/<account>/positions",
+            "adapter:/<account>/raw_positions",
             "adapter:/<account>/positions/<position_id>",
             "adapter:/<account>/balance",
             "adapter:/<account>/instruments/<kind>/<symbol>/quotes",
@@ -1748,6 +1750,14 @@ fn read_and_watch_help_list_the_resources_including_positions() {
         ] {
             assert!(text.contains(path), "{command} help lacks {path}: {text}");
         }
+        assert!(
+            text.lines().any(|line| {
+                line.contains("adapter:/<account>/raw_positions")
+                    && line.contains("the broker's own positions, also with netting")
+                    && line.contains("watch: as positions")
+            }),
+            "{command} help: {text}"
+        );
         assert!(
             text.lines().any(
                 |line| line.contains("adapter:/<account>/positions/<position_id>")

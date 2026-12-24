@@ -6441,6 +6441,11 @@ impl ClxAccount {
         } else if self.awaiting_catch_up {
             self.awaiting_catch_up = false;
             self.planned.clear();
+            for act in &mut self.acts {
+                if act.result.is_some() && matches!(act.watch, ClxWatch::Position { .. }) {
+                    act.adopted = false;
+                }
+            }
         }
     }
 
@@ -6708,11 +6713,12 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         })
         .collect();
     for (id, symbol, rejects, owner) in found {
-        if account
-            .acts
-            .iter()
-            .any(|a| a.action.target == ClxTarget::Order && a.action.target_id == id.as_str())
-        {
+        if account.acts.iter().any(|a| {
+            a.action.target == ClxTarget::Order
+                && a.action.target_id == id.as_str()
+                && !(owner == Owner::Tickbrew
+                    && matches!(a.result, Some((ClxOutcome::LeftUnknownOwner, _))))
+        }) {
             continue;
         }
         let left = clx_left(account.authority, owner);
@@ -7254,6 +7260,17 @@ fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let offline = clx_connected(env, &account.def) == Some(false);
     let first = account.acts.len();
     for (id, mut action) in spawned {
+        if !env
+            .cache
+            .borrow()
+            .position(&id)
+            .is_some_and(|p| p.is_open())
+            || account.acts.iter().any(|a| {
+                matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id) && a.result.is_none()
+            })
+        {
+            continue;
+        }
         action.child_command_id = run.next_child();
         action.order_command_id = None;
         account.acts.push(ClxAct {
@@ -12138,6 +12155,167 @@ mod tests {
             assert_eq!(sent_closes(&sent).len(), expected, "{found:?}");
             assert_eq!(run.accounts[0].acts.len(), 1 + expected, "{found:?}");
             let _ = summary(&mut clx);
+        }
+    }
+
+    #[test]
+    fn clx_adopted_refusal_during_catch_up_is_handed_to_the_final_plan() {
+        for ending in [
+            "filled",
+            "refused",
+            "refused_later",
+            "submit_failed",
+            "already_closed",
+        ] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            registry(&clx.commands).orders.insert(
+                "client-close".into(),
+                open_close_record(&target, "client-command"),
+            );
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let mut run = clx.start("handover", LONG);
+            run.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            if ending != "refused_later" {
+                registry(&clx.commands).orders.remove("client-close");
+            }
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert!(sent.borrow().is_empty());
+            if ending == "already_closed" {
+                venue_fill(&clx, &target, OrderSide::Sell, "2", 10);
+            }
+            if ending == "submit_failed" {
+                registry(&clx.commands).commands.insert(
+                    command_key("handover.1"),
+                    CommandEntry {
+                        kind: CommandKind::ClosePosition,
+                        client_order_id: "collision".into(),
+                    },
+                );
+            }
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            let mut done = clx_step(&mut run, &clx.env(LONG));
+            if ending == "refused_later" {
+                assert!(!done);
+                assert!(sent.borrow().is_empty());
+                registry(&clx.commands).orders.remove("client-close");
+                done = clx_step(&mut run, &clx.env(LONG));
+            }
+            let closes = sent_closes(&sent);
+            assert_eq!(
+                closes.len(),
+                usize::from(matches!(ending, "filled" | "refused" | "refused_later")),
+                "{ending}"
+            );
+            if ending == "filled" {
+                fill_intent_test_close_quantity(&clx, closes[0], &target, Quantity::from("2"));
+            } else if matches!(ending, "refused" | "refused_later") {
+                refuse_sent_close(&clx, closes[0]);
+            }
+            for _ in 0..20 {
+                if !done {
+                    done = clx_step(&mut run, &clx.env(LONG));
+                }
+            }
+            assert!(done, "{ending}");
+            assert_eq!(sent_closes(&sent), closes, "{ending}");
+            let (results, incomplete) = summary(&mut clx);
+            assert!(incomplete.is_null());
+            assert_eq!(
+                results.len(),
+                if ending == "already_closed" { 1 } else { 2 },
+                "{ending}"
+            );
+            let ids: std::collections::HashSet<_> = results
+                .iter()
+                .map(|r| r["action"]["child_command_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids.len(), results.len(), "{ending}");
+            assert_eq!(results[0]["outcome"], "rejected");
+            if ending != "already_closed" {
+                assert_eq!(
+                    results[1]["outcome"],
+                    if ending == "filled" {
+                        "closed"
+                    } else {
+                        "rejected"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_unknown_order_is_replanned_once_when_its_owner_is_recovered() {
+        for label in [Some("tickbrew"), Some("external"), None] {
+            let sent = capture_trading_commands();
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            add_limit(&cache, "unknown-order", "EXTERNAL");
+            accepted(&cache, "unknown-order");
+            let mut clx = Clx::new(cache);
+            let labels = Arc::new(SharedOwners::default());
+            registry(&clx.commands)
+                .ownership
+                .labels
+                .insert("SIM-001".into(), Arc::clone(&labels));
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let settings = own_settings(Authority::Own);
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "order-label".into(),
+                    accounts: vec![dev_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &env,
+            );
+            assert!(!clx_step(&mut run, &env));
+            assert!(sent.borrow().is_empty());
+            if label == Some("tickbrew") {
+                let mut init = clx
+                    .cache
+                    .borrow()
+                    .order(&ClientOrderId::from("unknown-order"))
+                    .unwrap()
+                    .init_event()
+                    .clone();
+                init.strategy_id = StrategyId::from(STRATEGY_ID);
+                let order =
+                    OrderAny::Limit(nautilus_model::orders::LimitOrder::try_from(init).unwrap());
+                clx.cache
+                    .borrow_mut()
+                    .add_order(order, None, Some(ClientId::new("SIM1")), true)
+                    .unwrap();
+                accepted(&clx.cache, "unknown-order");
+            } else if label == Some("external") {
+                registry(&clx.commands).ownership.started = true;
+            }
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            assert!(!clx_step(&mut run, &env));
+            let expected = usize::from(label == Some("tickbrew"));
+            assert_eq!(sent.borrow().len(), expected, "{label:?}");
+            if expected == 1 {
+                cancel_denied(&clx.cache, "unknown-order", "venue refusal");
+            }
+            let mut done = false;
+            for _ in 0..20 {
+                if !done {
+                    done = clx_step(&mut run, &env);
+                }
+            }
+            assert!(done, "{label:?}");
+            assert_eq!(sent.borrow().len(), expected);
+            let (results, incomplete) = summary(&mut clx);
+            assert!(incomplete.is_null());
+            assert_eq!(results.len(), 1 + expected);
+            assert_eq!(results[0]["outcome"], "left_unknown_owner");
+            if expected == 1 {
+                assert_eq!(results[1]["outcome"], "rejected");
+                assert_ne!(results[1]["action"]["child_command_id"], "");
+            }
         }
     }
 
