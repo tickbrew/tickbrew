@@ -1,6 +1,7 @@
 //! Shared black-box helpers: a real `tickbrew serve` (real engine or stub socket), a minimal HTTP client and a WebSocket client.
 #![allow(dead_code)]
 use std::{
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
@@ -33,6 +34,14 @@ impl Server {
     }
 
     pub fn start_in(dir: tempfile::TempDir, extra: &[String]) -> Self {
+        let state_args: Vec<OsString> = if extra.iter().any(|arg| arg == "--no-spawn-engine") {
+            vec![]
+        } else {
+            vec![
+                "--state-dir".into(),
+                dir.path().join("state").into_os_string(),
+            ]
+        };
         let mut child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
             .arg("serve")
             .args(["--listen", "127.0.0.1:0"])
@@ -40,6 +49,7 @@ impl Server {
             .arg(dir.path().join("rt"))
             .arg("--engine-log")
             .arg(dir.path().join("engine.log"))
+            .args(state_args)
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

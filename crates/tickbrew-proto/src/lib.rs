@@ -5,6 +5,8 @@
 //! nanoseconds. This crate has no NautilusTrader dependency.
 
 pub mod config;
+pub mod settings;
+pub use settings::AccountSettings;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,6 +34,8 @@ pub enum ErrorCode {
     InvalidValue,
     InvalidState,
     Busy,
+    UnsupportedSetting,
+    SettingsNotSaved,
 }
 
 /// The NautilusTrader order events the engine translates.
@@ -414,6 +418,12 @@ pub fn clx_summary_lines(command_id: &str, results: Vec<ClxResult>) -> Vec<Engin
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineMessage {
+    AccountSettings {
+        account: String,
+        command_id: Option<String>,
+        persisted: bool,
+        settings: AccountSettings,
+    },
     Hello {
         engine: String,
         version: String,
@@ -592,6 +602,11 @@ pub enum EngineMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GatewayMessage {
+    SetAccountSettings {
+        command_id: String,
+        account: String,
+        settings: std::collections::BTreeMap<String, String>,
+    },
     SubmitOrder {
         command_id: String,
         account: String,
@@ -807,6 +822,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             | "modify_order"
             | "close_position"
             | "panic_close"
+            | "set_account_settings"
             | "ping"
     ) {
         return Err(DecodeError {
@@ -850,6 +866,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         }
         GatewayMessage::ClosePosition { .. } => validate_close_position(&msg),
         GatewayMessage::PanicClose { .. } => validate_panic_close(&msg),
+        GatewayMessage::SetAccountSettings { .. } => validate_set_account_settings(&msg),
         GatewayMessage::Ping { .. } => Ok(()),
     }
     .and_then(|()| match bad_stop_in_market {
@@ -2316,4 +2333,51 @@ mod tests {
         };
         assert_eq!(custody, Custody::Venue);
     }
+}
+
+#[cfg(test)]
+mod account_settings_tests {
+    use super::*;
+    #[test]
+    fn settings_messages_and_codes_round_trip() {
+        let line = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings":"off"}}"#;
+        let msg = decode_gateway(line).unwrap();
+        assert_eq!(decode_gateway(&encode_gateway(&msg).unwrap()).unwrap(), msg);
+        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings":"on","virtual_stops":"emulated","external_positions":"apart"}}"#;
+        let msg = decode_engine(line).unwrap();
+        assert_eq!(decode_engine(&encode_engine(&msg).unwrap()).unwrap(), msg);
+        for code in ["unsupported_setting", "settings_not_saved"] {
+            let line = format!(r#"{{"v":1,"type":"error","code":"{code}","message":"reason"}}"#);
+            let msg = decode_engine(&line).unwrap();
+            assert_eq!(decode_engine(&encode_engine(&msg).unwrap()).unwrap(), msg);
+        }
+    }
+    #[test]
+    fn settings_decode_rejects_bad_shapes_and_ids() {
+        for settings in [r#"{}"#, r#"{"warnings":false}"#, "[]", "null"] {
+            let line = format!(
+                r#"{{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{settings}}}"#
+            );
+            assert!(decode_gateway(&line).is_err());
+        }
+        assert!(decode_gateway(r#"{"v":1,"type":"set_account_settings","command_id":"bad","account":"SIM-001","settings":{"warnings":"off"}}"#).is_err());
+    }
+}
+
+fn validate_set_account_settings(msg: &GatewayMessage) -> Result<(), String> {
+    let GatewayMessage::SetAccountSettings {
+        command_id,
+        settings,
+        ..
+    } = msg
+    else {
+        return Ok(());
+    };
+    if !is_uuid(command_id) {
+        return Err(format!("command_id {command_id:?} is not a UUID"));
+    }
+    if settings.is_empty() {
+        return Err("settings must not be empty".into());
+    }
+    Ok(())
 }

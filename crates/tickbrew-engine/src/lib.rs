@@ -9,6 +9,7 @@ compile_error!("tickbrew-engine v1 requires a Unix target (Unix domain sockets)"
 pub mod args;
 pub mod node;
 pub mod server;
+pub mod settings;
 pub mod synth;
 
 use std::time::Duration;
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 /// Everything the engine derives from its command line before it opens the socket.
 struct Setup {
     config: EngineConfig,
+    settings: settings::SettingsStore,
     sources: Vec<QuoteSource>,
     ctrader: Vec<node::CtraderStart>,
 }
@@ -68,6 +70,10 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
             return Err(format!("--script: unknown symbol {symbol:?}"));
         }
     }
+    let settings = settings::SettingsStore::load(
+        args.settings_file.as_deref(),
+        node::account_defs(&config).into_iter().map(|a| a.name),
+    )?;
     let mut sources = Vec::new();
     for (i, instrument) in config.instruments.iter().enumerate() {
         let grid = Grid::new(instrument)?;
@@ -98,6 +104,7 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         sources.push(source);
     }
     Ok(Ok(Setup {
+        settings,
         config,
         sources,
         ctrader,
@@ -107,6 +114,7 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
     let Setup {
+        settings,
         config,
         sources,
         ctrader,
@@ -149,6 +157,7 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         exit_tx.clone(),
     )
     .context("opening the command log")?;
+    shared.install_settings(settings);
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
 
@@ -174,7 +183,10 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             forward_shared.forward(&msg);
         }
     });
-    let acceptor = tokio::spawn(server::accept_loop(listener, shared));
+    let acceptor = tokio::spawn(server::accept_loop(
+        listener,
+        std::sync::Arc::clone(&shared),
+    ));
 
     // A stop the operator asked for (ctrl-c, stdin EOF) lets the node stop itself: state saved, cache database
     // closed. A failure or an injected fault does not wait.
@@ -202,6 +214,8 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         let _ = node.commands.send(node::NodeCommand::Shutdown);
         let _ = tokio::time::timeout(Duration::from_secs(10), &mut node.finished).await;
     }
+    // Keep the settings file lock through the node's graceful shutdown wait.
+    drop(shared);
     result
 }
 

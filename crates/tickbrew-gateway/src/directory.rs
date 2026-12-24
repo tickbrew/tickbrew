@@ -91,6 +91,7 @@ struct Inner {
     accounts: Vec<DirAccount>,
     /// Last balance message by account key.
     balances: HashMap<String, Value>,
+    settings: HashMap<String, Value>,
 }
 
 pub struct Directory {
@@ -222,6 +223,61 @@ impl Directory {
             .iter()
             .find(|a| a.wire_id == id)
             .cloned()
+    }
+
+    /// Retain exactly the engine's values by wire id; canonical names can change.
+    pub(crate) fn set_settings(
+        &self,
+        wire_id: &str,
+        persisted: bool,
+        settings: &Value,
+    ) -> Option<Value> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let account = inner.accounts.iter().find(|a| a.wire_id == wire_id)?;
+        let defaults = serde_json::to_value(tickbrew_proto::AccountSettings::default()).ok()?;
+        let values: serde_json::Map<String, Value> = settings
+            .as_object()?
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    json!({"value":value,"default":defaults.get(key).map(|d| d == value)}),
+                )
+            })
+            .collect();
+        let body = json!({"persisted":persisted,"settings":values});
+        let mut result = body.clone();
+        result["path"] = json!(account.key);
+        inner.settings.insert(wire_id.to_owned(), body);
+        let mut message = result.clone();
+        message["type"] = json!("settings");
+        self.hub.publish(&format!("settings:{wire_id}"), message);
+        Some(result)
+    }
+
+    pub(crate) fn settings(&self, wire_id: &str) -> Option<Value> {
+        let inner = self.read();
+        Self::settings_body(&inner, wire_id)
+    }
+
+    fn settings_body(inner: &Inner, wire_id: &str) -> Option<Value> {
+        let account = inner.accounts.iter().find(|a| a.wire_id == wire_id)?;
+        let mut body = inner.settings.get(wire_id)?.clone();
+        body["path"] = json!(account.key);
+        Some(body)
+    }
+
+    pub(crate) fn settings_and_subscribe(
+        &self,
+        wire_id: &str,
+    ) -> (Option<Value>, broadcast::Receiver<Arc<Value>>) {
+        let inner = self.read();
+        let rx = self.hub.subscribe(&format!("settings:{wire_id}"));
+        let last = Self::settings_body(&inner, wire_id).map(|mut body| {
+            body["type"] = json!("settings");
+            body
+        });
+        (last, rx)
     }
 
     /// Stores and publishes the balance NautilusTrader reported for the account `wire_id`.

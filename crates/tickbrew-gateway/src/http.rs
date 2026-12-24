@@ -170,7 +170,7 @@ async fn ns_post(
     State(gw): State<Arc<Gateway>>,
     headers: HeaderMap,
     uri: Uri,
-    body: Bytes,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Response, ApiError> {
     let caller = gw.authenticate(&headers, &uri, false)?;
     let (module, sub, full) = gw.route(&uri)?;
@@ -179,6 +179,13 @@ async fn ns_post(
     if let Some(pre) = module.exec_precheck(&sub) {
         gw.access.authorize(&caller.user, &full, pre)?;
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(error) if module.exec_body_rejection_is_invalid(&sub) => {
+            return Err(ApiError::invalid(error.to_string()));
+        }
+        Err(error) => return Ok(error.into_response()),
+    };
     let body: Value = serde_json::from_slice(&body)
         .ok()
         .filter(|v: &Value| v.get("op").is_some_and(Value::is_string))

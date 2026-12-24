@@ -63,6 +63,7 @@ pub struct EngineInfo {
 pub struct EngineLink {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     clx: Arc<ClxBook>,
+    settings: Arc<crate::settings::SettingsBook>,
 }
 
 impl EngineLink {
@@ -86,8 +87,13 @@ impl EngineLink {
         &self.clx
     }
 
+    pub(crate) fn settings(&self) -> &crate::settings::SettingsBook {
+        &self.settings
+    }
+
     fn link_lost(&self) {
         *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.settings.link_lost();
         self.clx.link_lost();
     }
 
@@ -261,7 +267,19 @@ impl Handshake {
                 if line.trim().is_empty() {
                     continue;
                 }
-                match decode_engine(&line) {
+                // Decode the wire JSON once. Settings inspect the same value before typed routing,
+                // so future setting keys and error codes survive without reparsing quote traffic.
+                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if !value.is_object() || value["v"].as_u64() != Some(1) {
+                    continue;
+                }
+                if reader_link.settings().apply_value(&value, &directory) {
+                    continue;
+                }
+                value.as_object_mut().expect("checked object").remove("v");
+                match serde_json::from_value::<EngineMessage>(value) {
                     Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg, &directory),
                     Ok(EngineMessage::AccountUpdate {
                         account,

@@ -14,7 +14,7 @@ use tickbrew_gateway::config::Config;
 
 const USAGE: &str =
     "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
-                      [--engine-arg <arg>]... [--runtime-dir <dir>] [--engine-log <file>]
+                      [--engine-arg <arg>]... [--runtime-dir <dir>] [--state-dir <dir>] [--engine-log <file>]
                       [--engine-socket <path> [--no-spawn-engine]]
 
   --listen <addr>         address to bind (default 127.0.0.1:7600)
@@ -24,6 +24,7 @@ const USAGE: &str =
                           accounts, instruments and optional ctrader and cache_database settings
                           (<runtime-dir>/engine-config.json, never users)
   --engine-arg <arg>      extra argument for the engine child (repeatable)
+  --state-dir <dir>       persistent engine state (default $XDG_STATE_HOME/tickbrew or $HOME/.local/state/tickbrew)
   --runtime-dir <dir>     private directory for the engine socket and log
   --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log)
   --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
@@ -36,6 +37,7 @@ struct Options {
     config: Option<PathBuf>,
     engine_args: Vec<OsString>,
     runtime_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     engine_log: Option<PathBuf>,
     engine_socket: Option<PathBuf>,
     spawn_engine: bool,
@@ -44,7 +46,7 @@ struct Options {
 /// What the command line asks for.
 enum Parsed {
     Help,
-    Run(Options),
+    Run(Box<Options>),
 }
 
 fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
@@ -54,6 +56,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         config: None,
         engine_args: Vec::new(),
         runtime_dir: None,
+        state_dir: None,
         engine_log: None,
         engine_socket: None,
         spawn_engine: true,
@@ -74,6 +77,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--static-dir" => out.static_dir = Some(value()?.into()),
             "--config" => out.config = Some(value()?.into()),
             "--engine-arg" => out.engine_args.push(value()?),
+            "--state-dir" => out.state_dir = Some(value()?.into()),
             "--runtime-dir" => out.runtime_dir = Some(value()?.into()),
             "--engine-log" => out.engine_log = Some(value()?.into()),
             "--engine-socket" => out.engine_socket = Some(value()?.into()),
@@ -81,15 +85,18 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
+    if !out.spawn_engine && out.state_dir.is_some() {
+        return Err("--state-dir cannot be used with --no-spawn-engine".into());
+    }
     if !out.spawn_engine && out.engine_socket.is_none() {
         return Err("--no-spawn-engine needs --engine-socket".into());
     }
-    Ok(Parsed::Run(out))
+    Ok(Parsed::Run(Box::new(out)))
 }
 
 pub fn main(args: Vec<OsString>) -> i32 {
     let options = match parse(args) {
-        Ok(Parsed::Run(o)) => o,
+        Ok(Parsed::Run(o)) => *o,
         Ok(Parsed::Help) => {
             // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
             return crate::client::out_line(USAGE).err().unwrap_or(0);
@@ -120,6 +127,14 @@ pub fn main(args: Vec<OsString>) -> i32 {
 
 /// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
 fn private_dir(path: &Path) -> anyhow::Result<()> {
+    // lstat follows a symlink with a trailing slash. Preserve non-UTF-8 paths and root.
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]));
     match std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
@@ -145,6 +160,17 @@ fn default_runtime_dir() -> anyhow::Result<PathBuf> {
     }
     let uid = rustix::process::geteuid().as_raw();
     Ok(std::env::temp_dir().join(format!("tickbrew-{uid}")))
+}
+
+/// Resolve from supplied values, so tests never consult or mutate the user's environment.
+fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Result<PathBuf> {
+    if let Some(base) = xdg.filter(|base| Path::new(base).is_absolute()) {
+        return Ok(PathBuf::from(base).join("tickbrew"));
+    }
+    if let Some(base) = home.filter(|base| !base.is_empty()) {
+        return Ok(PathBuf::from(base).join(".local/state/tickbrew"));
+    }
+    bail!("cannot determine persistent state directory; pass --state-dir")
 }
 
 /// Takes an exclusive non-blocking advisory lock on `path` for the life of the returned file (std opens it
@@ -264,6 +290,7 @@ fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
 fn spawn_engine(
     socket: &Path,
     engine_config: &Path,
+    settings_file: &Path,
     extra: &[OsString],
     log: &Path,
 ) -> anyhow::Result<EngineChild> {
@@ -285,6 +312,8 @@ fn spawn_engine(
             .arg(socket)
             .arg("--config")
             .arg(engine_config)
+            .arg("--settings-file")
+            .arg(settings_file)
             .arg("--exit-on-stdin-eof")
             .args(extra)
             .stdin(Stdio::piped())
@@ -353,13 +382,28 @@ async fn run(options: Options) -> anyhow::Result<()> {
     }
     config.static_dir = options.static_dir.clone();
 
-    let mut child = if options.spawn_engine {
+    let settings_file = if options.spawn_engine {
+        let state_dir = match &options.state_dir {
+            Some(dir) => dir.clone(),
+            None => {
+                resolve_state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))?
+            }
+        };
+        private_dir(&state_dir)?;
+        let settings_file = state_dir.join("account-settings.json");
+        Some(settings_file)
+    } else {
+        None
+    };
+
+    let mut child = if let Some(settings_file) = &settings_file {
         let engine_config = runtime_dir.join("engine-config.json");
         write_engine_config(&engine_config, &config)?;
         eprintln!("tickbrew: engine log: {}", log.display());
         Some(spawn_engine(
             &socket,
             &engine_config,
+            settings_file,
             &options.engine_args,
             &log,
         )?)
@@ -433,6 +477,41 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Parsed, String> {
         parse(args.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn state_directory_resolution_ignores_empty_and_relative_xdg() {
+        for xdg in [None, Some(""), Some("relative")] {
+            assert_eq!(
+                resolve_state_dir(xdg.map(OsString::from), Some(OsString::from("/fake-home")))
+                    .unwrap(),
+                PathBuf::from("/fake-home/.local/state/tickbrew")
+            );
+        }
+        assert_eq!(
+            resolve_state_dir(Some(OsString::from("/state")), None).unwrap(),
+            PathBuf::from("/state/tickbrew")
+        );
+        assert!(
+            resolve_state_dir(None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("--state-dir")
+        );
+    }
+
+    #[test]
+    fn state_directory_is_invalid_with_external_engine() {
+        let Err(error) = parse_args(&[
+            "--state-dir",
+            "/unused",
+            "--no-spawn-engine",
+            "--engine-socket",
+            "/unused.sock",
+        ]) else {
+            panic!("expected usage error")
+        };
+        assert!(error.contains("--state-dir"), "{error}");
     }
 
     #[test]

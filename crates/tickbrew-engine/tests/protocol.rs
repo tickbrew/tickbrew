@@ -3029,7 +3029,9 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
             | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
-            GatewayMessage::PanicClose { .. } | GatewayMessage::Ping { .. } => unreachable!(),
+            GatewayMessage::SetAccountSettings { .. }
+            | GatewayMessage::PanicClose { .. }
+            | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
         let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
@@ -3099,7 +3101,9 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             | GatewayMessage::ModifyOrder { command_id, .. }
             | GatewayMessage::SubmitOrder { command_id, .. }
             | GatewayMessage::ClosePosition { command_id, .. } => command_id.clone(),
-            GatewayMessage::PanicClose { .. } | GatewayMessage::Ping { .. } => unreachable!(),
+            GatewayMessage::SetAccountSettings { .. }
+            | GatewayMessage::PanicClose { .. }
+            | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
         let msgs = c.read_until(Duration::from_secs(5), |m| !errors_for(m, &id).is_empty());
@@ -5686,4 +5690,242 @@ fn order_snapshot_round_trips_with_decimal_strings() {
         serde_json::from_str::<serde_json::Value>(json).unwrap()
     );
     assert!(matches!(msg, EngineMessage::OrderSnapshot { .. }));
+}
+
+#[test]
+fn corrupt_settings_exit_2_before_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let socket = dir.path().join("engine.sock");
+    std::fs::write(&settings, "{").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--settings-file")
+        .arg(&settings)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!socket.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&settings.display().to_string()));
+}
+
+#[test]
+fn settings_command_log_and_fault_switch() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("commands.ndjson");
+    let mut engine = Engine::spawn_in(
+        dir,
+        &[
+            "--command-log",
+            log.to_str().unwrap(),
+            "--fault",
+            "exit-after-receive",
+        ],
+    );
+    let mut client = engine.client();
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(70));
+    let lines = std::fs::read_to_string(log).unwrap();
+    let lines: Vec<_> = lines.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(value["type"], "set_account_settings");
+    assert_eq!(value["command_id"], ID1);
+    let messages = client.read_until(Duration::from_millis(300), |_| false);
+    assert!(!messages.iter().any(|m| matches!(
+        m,
+        EngineMessage::AccountSettings {
+            command_id: Some(_),
+            ..
+        } | EngineMessage::Error { .. }
+    )));
+}
+
+#[test]
+fn settings_success_is_logged_and_replayed_after_reconnect() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("commands.ndjson");
+    let engine = Engine::spawn_in(dir, &["--command-log", log.to_str().unwrap()]);
+    let mut client = engine.client();
+    client.send(&GatewayMessage::Ping { nonce: 81 });
+    let replay = client.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 81 })
+    });
+    let settings: Vec<_> = replay
+        .iter()
+        .filter(|m| matches!(m, EngineMessage::AccountSettings { .. }))
+        .collect();
+    let Some(EngineMessage::Hello { accounts, .. }) = replay.first() else {
+        panic!("{replay:?}")
+    };
+    assert_eq!(settings.len(), accounts.len());
+    for m in settings {
+        assert!(
+            matches!(m, EngineMessage::AccountSettings {command_id:None,persisted:false,settings,..} if *settings == tickbrew_proto::AccountSettings::default())
+        );
+    }
+    client.send_raw(&serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":"SIM-001","settings":{"warnings":"off"}}).to_string());
+    client.send(&GatewayMessage::Ping { nonce: 82 });
+    let answers = client.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 82 })
+    });
+    let replies: Vec<_> = answers
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                EngineMessage::AccountSettings {
+                    command_id: Some(_),
+                    ..
+                } | EngineMessage::Error { .. }
+                    | EngineMessage::CommandReceived { .. }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1);
+    assert!(
+        matches!(replies[0], EngineMessage::AccountSettings {command_id:Some(id),settings,..} if id == ID1 && settings.warnings == tickbrew_proto::settings::Warnings::Off)
+    );
+    drop(client);
+    std::thread::sleep(Duration::from_millis(250));
+    let mut client = engine.client();
+    client.send(&GatewayMessage::Ping { nonce: 83 });
+    let replay = client.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 83 })
+    });
+    assert!(matches!(replay.first(), Some(EngineMessage::Hello { .. })));
+    assert!(replay.iter().any(|m| matches!(m, EngineMessage::AccountSettings {account,command_id:None,settings,..} if account == "SIM-001" && settings.warnings == tickbrew_proto::settings::Warnings::Off)));
+    let lines = std::fs::read_to_string(log).unwrap();
+    assert_eq!(lines.lines().count(), 1);
+}
+
+#[test]
+fn settings_near_limit_errors_answer_once_and_fit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &[]);
+    let mut client = engine.client();
+    for (account, key, value, code) in [
+        (
+            "SIM-001".to_owned(),
+            "warnings".to_owned(),
+            "\"".repeat(32600),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            "SIM-001".to_owned(),
+            "\"".repeat(32600),
+            "off".to_owned(),
+            ErrorCode::InvalidValue,
+        ),
+        (
+            "\"".repeat(32600),
+            "warnings".to_owned(),
+            "off".to_owned(),
+            ErrorCode::UnknownAccount,
+        ),
+        (
+            "SIM-001".to_owned(),
+            "warnings".to_owned(),
+            "🦀".repeat(16300),
+            ErrorCode::InvalidValue,
+        ),
+    ] {
+        let request = serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID1,"account":account,"settings":{key.clone():value}}).to_string();
+        assert!(request.len() < tickbrew_proto::MAX_LINE_BYTES);
+        assert!(request.len() > 65000);
+        client.send_raw(&request);
+        client.send(&GatewayMessage::Ping { nonce: 901 });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut replies = Vec::new();
+        loop {
+            assert!(Instant::now() < deadline, "no pong after settings");
+            let mut line = String::new();
+            client.reader.read_line(&mut line).unwrap();
+            assert!(line.len() <= tickbrew_proto::MAX_LINE_BYTES);
+            let message = decode_engine(&line).expect("valid reply line");
+            if message == (EngineMessage::Pong { nonce: 901 }) {
+                break;
+            }
+            if matches!(
+                message,
+                EngineMessage::Error { .. }
+                    | EngineMessage::AccountSettings {
+                        command_id: Some(_),
+                        ..
+                    }
+                    | EngineMessage::CommandReceived { .. }
+            ) {
+                replies.push(message);
+            }
+        }
+        assert_eq!(replies.len(), 1, "exactly one settings answer");
+        assert!(
+            matches!(&replies[0], EngineMessage::Error {command_id:Some(id),code:c,message} if id == ID1 && *c == code && (code == ErrorCode::UnknownAccount || message.starts_with(&key.chars().take(64).collect::<String>())))
+        );
+    }
+}
+
+#[test]
+fn settings_empty_or_nameless_path_exits_2_without_files() {
+    for path in ["", "."] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .current_dir(dir.path())
+            .args([
+                "--socket",
+                "engine.sock",
+                "--settings-file",
+                path,
+                "--exit-on-stdin-eof",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "path {path:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("settings"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn settings_invalid_configuration_creates_no_lock() {
+    for unknown_script in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.json");
+        let mut config = serde_json::to_value(tickbrew_proto::config::EngineConfig::dev()).unwrap();
+        if !unknown_script {
+            config["accounts"][0]["currency"] = serde_json::json!("NO_SUCH_CURRENCY");
+        }
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let path = dir.path().join("settings.json");
+        let socket = dir.path().join("engine.sock");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"));
+        command
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--config")
+            .arg(config_path)
+            .arg("--settings-file")
+            .arg(&path);
+        if unknown_script {
+            command.args(["--script", "UNKNOWN=/nonexistent/script"]);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(if unknown_script {
+                "unknown symbol"
+            } else {
+                "currency"
+            }),
+            "{stderr}"
+        );
+        assert!(!socket.exists());
+        assert!(!path.exists());
+        assert!(!dir.path().join("settings.json.lock").exists());
+    }
 }

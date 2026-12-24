@@ -33,6 +33,7 @@ use crate::{
 /// State shared by every connection for the lifetime of the process.
 pub struct Shared {
     config: EngineConfig,
+    settings: Mutex<crate::settings::SettingsStore>,
     accounts: Vec<AccountDef>,
     node: mpsc::UnboundedSender<NodeCommand>,
     /// Idempotency table and order records (for the process lifetime).
@@ -58,6 +59,7 @@ struct Retained {
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
+    settings: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
@@ -86,6 +88,7 @@ impl Retained {
                 (&mut self.updates, account.account.clone())
             }
             EngineMessage::AccountBalance { account, .. } => (&mut self.balances, account.clone()),
+            EngineMessage::AccountSettings { account, .. } => (&mut self.settings, account.clone()),
             _ => return,
         };
         match list.iter_mut().find(|(k, _)| *k == id) {
@@ -117,6 +120,7 @@ impl Retained {
             .chain(&self.balances)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
     }
 }
@@ -139,7 +143,17 @@ impl Shared {
                     .map(Mutex::new)
             })
             .transpose()?;
+        let settings = crate::settings::SettingsStore::load(
+            None,
+            node::account_defs(&config).into_iter().map(|a| a.name),
+        )
+        .expect("in-memory defaults");
+        let mut retained = Retained::default();
+        for msg in settings.messages() {
+            retained.keep(&msg);
+        }
         Ok(Arc::new(Self {
+            settings: Mutex::new(settings),
             accounts: node::account_defs(&config),
             config,
             node,
@@ -149,9 +163,24 @@ impl Shared {
             fault_fired: AtomicBool::new(false),
             exit,
             client: Mutex::new(None),
-            retained: Mutex::default(),
+            retained: Mutex::new(retained),
             busy: AtomicBool::new(false),
         }))
+    }
+
+    /// Installs settings loaded before the node started, before binding the server.
+    pub(crate) fn install_settings(&self, settings: crate::settings::SettingsStore) {
+        let mut current = self.settings.lock().unwrap();
+        let mut retained = self.retained.lock().unwrap();
+        for msg in settings.messages() {
+            retained.keep(&msg);
+        }
+        *current = settings;
+    }
+
+    /// Current settings for an account; changes affect only subsequent intents.
+    pub fn account_settings(&self, account: &str) -> Option<tickbrew_proto::AccountSettings> {
+        self.settings.lock().unwrap().get(account)
     }
 
     /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
@@ -504,7 +533,8 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                 | GatewayMessage::CancelOrder { .. }
                 | GatewayMessage::ModifyOrder { .. }
                 | GatewayMessage::ClosePosition { .. }
-                | GatewayMessage::PanicClose { .. }),
+                | GatewayMessage::PanicClose { .. }
+                | GatewayMessage::SetAccountSettings { .. }),
             ) => {
                 if !handle_command(shared, &line, msg, &send) {
                     return; // fault: the process is exiting, no further answers
@@ -718,6 +748,31 @@ fn handle_command(
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
         GatewayMessage::ClosePosition { .. } => handle_close_position(shared, raw, msg, send),
         GatewayMessage::PanicClose { .. } => handle_panic_close(shared, raw, msg, send),
+        GatewayMessage::SetAccountSettings {
+            command_id,
+            account,
+            settings,
+        } => {
+            if !admit(shared, raw) {
+                return false;
+            }
+            let mut store = shared.settings.lock().unwrap();
+            match store.set(&account, &settings) {
+                Ok(mut reply) => {
+                    shared.retained.lock().unwrap().keep(&reply);
+                    if let EngineMessage::AccountSettings { command_id: id, .. } = &mut reply {
+                        *id = Some(command_id);
+                    }
+                    send(&reply);
+                }
+                Err((code, message)) => send(&EngineMessage::Error {
+                    command_id: Some(command_id),
+                    code,
+                    message,
+                }),
+            }
+            true
+        }
         GatewayMessage::Ping { .. } => true,
     }
 }
@@ -1821,6 +1876,15 @@ mod replay_tests {
         }
     }
 
+    fn default_settings(account: &str) -> EngineMessage {
+        EngineMessage::AccountSettings {
+            account: account.into(),
+            command_id: None,
+            persisted: false,
+            settings: tickbrew_proto::AccountSettings::default(),
+        }
+    }
+
     /// The messages a new connection receives before it sends anything: `n` lines.
     async fn first_lines(shared: &Arc<Shared>, n: usize) -> Vec<EngineMessage> {
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -1910,27 +1974,33 @@ mod replay_tests {
         shared.forward(&balance);
         shared.forward(&pos);
         for _ in 0..2 {
-            let lines = first_lines(&shared, 6).await;
+            let lines = first_lines(&shared, 9).await;
             assert!(matches!(lines[0], EngineMessage::Hello { .. }));
             assert_eq!(lines[1], update("10161651"));
             assert_eq!(lines[2], balance);
             assert_eq!(lines[3], pos);
-            assert_eq!(lines[5], other);
-            assert_eq!(lines[4], snapshot);
+            assert_eq!(lines[4], default_settings("CT-1"));
+            assert_eq!(lines[5], default_settings("SIM-001"));
+            assert_eq!(lines[6], default_settings("SIM-002"));
+            assert_eq!(lines[8], other);
+            assert_eq!(lines[7], snapshot);
         }
         let mut closed = snapshot;
         if let EngineMessage::OrderSnapshot { status, .. } = &mut closed {
             *status = tickbrew_proto::OrderStatus::Canceled;
         }
         shared.forward(&closed);
-        let lines = first_lines(&shared, 5).await;
+        let lines = first_lines(&shared, 8).await;
+        assert_eq!(lines[4], default_settings("CT-1"));
+        assert_eq!(lines[5], default_settings("SIM-001"));
+        assert_eq!(lines[6], default_settings("SIM-002"));
         assert!(
-            matches!(&lines[4], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
+            matches!(&lines[7], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
         );
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                first_lines(&shared, 6)
+                first_lines(&shared, 9)
             )
             .await
             .is_err()
@@ -1962,6 +2032,11 @@ mod replay_tests {
             decode_engine(&line).unwrap(),
             EngineMessage::Hello { .. }
         ));
+        for account in ["SIM-001", "SIM-002"] {
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(decode_engine(&line).unwrap(), default_settings(account));
+        }
         shared.forward(&node::NodeReport {
             message: event.clone(),
             snapshot: Some(snapshot),
@@ -1980,14 +2055,16 @@ mod replay_tests {
             "no live snapshot or duplicate event"
         );
         task.abort();
-        let lines = first_lines(&shared, 2).await;
+        let lines = first_lines(&shared, 4).await;
+        assert_eq!(lines[1], default_settings("SIM-001"));
+        assert_eq!(lines[2], default_settings("SIM-002"));
         assert!(
-            matches!(&lines[1], EngineMessage::OrderSnapshot { price, ts_event: 2, ts_init: 2, .. } if price.as_deref() == Some("51.00"))
+            matches!(&lines[3], EngineMessage::OrderSnapshot { price, ts_event: 2, ts_init: 2, .. } if price.as_deref() == Some("51.00"))
         );
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                first_lines(&shared, 3)
+                first_lines(&shared, 5)
             )
             .await
             .is_err(),
@@ -2034,7 +2111,7 @@ mod replay_tests {
         shared.forward(&position("CT-1", "702", Short));
         shared.forward(&position("CT-1", "701", Short));
         shared.forward(&position("SIM-001", "SYN.SIM1", Long));
-        let lines = first_lines(&shared, 3).await;
+        let lines = first_lines(&shared, 6).await;
         assert!(matches!(lines[0], EngineMessage::Hello { .. }));
         assert_eq!(
             lines[1],
@@ -2042,10 +2119,13 @@ mod replay_tests {
             "the last event of each position"
         );
         assert_eq!(lines[2], position("CT-1", "702", Short));
+        assert_eq!(lines[3], default_settings("CT-1"));
+        assert_eq!(lines[4], default_settings("SIM-001"));
+        assert_eq!(lines[5], default_settings("SIM-002"));
         // The simulated position is not among them: the next line would never come.
         let more = tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            first_lines(&shared, 4),
+            first_lines(&shared, 7),
         )
         .await;
         assert!(more.is_err(), "a simulated position was replayed");
@@ -2108,5 +2188,185 @@ mod bind_tests {
             .filter(|n| n.to_string_lossy().starts_with(".tb-"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+
+    fn shared() -> Arc<Shared> {
+        let (tx, _) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        Shared::new(
+            EngineConfig::dev(),
+            tx,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap()
+    }
+    fn set(shared: &Arc<Shared>, account: &str, values: &[(&str, &str)]) -> Vec<EngineMessage> {
+        let raw = serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID,"account":account,"settings":values.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect::<BTreeMap<_,_>>()}).to_string();
+        let out = std::cell::RefCell::new(Vec::new());
+        assert!(handle_command(
+            shared,
+            &raw,
+            decode_gateway(&raw).unwrap(),
+            &|m| out.borrow_mut().push(m.clone())
+        ));
+        out.into_inner()
+    }
+    fn retained(shared: &Shared) -> Vec<EngineMessage> {
+        shared.retained.lock().unwrap().replay().cloned().collect()
+    }
+    #[test]
+    fn settings_defaults_success_and_retained_answer() {
+        let s = shared();
+        let before = retained(&s);
+        assert_eq!(before.len(), s.accounts.len());
+        for m in &before {
+            let value = serde_json::to_value(m).unwrap();
+            assert_eq!(value["persisted"], false);
+            assert!(value["command_id"].is_null());
+            assert_eq!(value["settings"].as_object().unwrap().len(), 7);
+            assert_eq!(value["settings"]["warnings"], "on");
+        }
+        let replies = set(&s, "SIM-001", &[("warnings", "off")]);
+        assert_eq!(replies.len(), 1);
+        let value = serde_json::to_value(&replies[0]).unwrap();
+        assert_eq!(value["type"], "account_settings");
+        assert_eq!(value["command_id"], ID);
+        assert_eq!(value["settings"]["warnings"], "off");
+        assert_eq!(value["settings"].as_object().unwrap().len(), 7);
+        let replay = retained(&s);
+        let value = serde_json::to_value(&replay[0]).unwrap();
+        assert!(value["command_id"].is_null());
+        assert_eq!(value["settings"]["warnings"], "off");
+    }
+    #[test]
+    fn invalid_settings_are_atomic_and_ordered() {
+        let s = shared();
+        for (account, values, code, key) in [
+            (
+                "missing",
+                vec![("bad", "bad")],
+                ErrorCode::UnknownAccount,
+                "missing",
+            ),
+            (
+                "SIM-001",
+                vec![("unknown", "off"), ("warnings", "off")],
+                ErrorCode::InvalidValue,
+                "unknown",
+            ),
+            (
+                "SIM-001",
+                vec![("warnings", "bad")],
+                ErrorCode::InvalidValue,
+                "warnings",
+            ),
+            (
+                "SIM-001",
+                vec![("position_mode", "netting")],
+                ErrorCode::UnsupportedSetting,
+                "position_mode",
+            ),
+            (
+                "SIM-001",
+                vec![("virtual_stops", "venue")],
+                ErrorCode::UnsupportedSetting,
+                "virtual_stops",
+            ),
+            (
+                "SIM-001",
+                vec![("warnings", "bad"), ("external_positions", "bad")],
+                ErrorCode::InvalidValue,
+                "external_positions",
+            ),
+            (
+                "SIM-001",
+                vec![("position_mode", "netting"), ("warnings", "bad")],
+                ErrorCode::InvalidValue,
+                "warnings",
+            ),
+        ] {
+            let before = retained(&s);
+            let replies = set(&s, account, &values);
+            assert_eq!(replies.len(), 1);
+            assert!(
+                matches!(&replies[0], EngineMessage::Error {command_id: Some(id),code:c,message} if id == ID && *c == code && message.contains(key))
+            );
+            assert_eq!(retained(&s), before);
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_save_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn failed_save_answers_once_and_changes_neither_file_nor_memory() {
+        if rustix::process::geteuid().is_root() {
+            eprintln!(
+                "SKIP read-only directory test: running as root bypasses directory permissions"
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"v":1,"accounts":{}}"#).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let (node, _) = mpsc::unbounded_channel();
+        let (exit, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node,
+            Commands::default(),
+            None,
+            None,
+            exit,
+        )
+        .unwrap();
+        let store = crate::settings::SettingsStore::load(
+            Some(&path),
+            shared.accounts.iter().map(|a| a.name.clone()),
+        )
+        .unwrap();
+        shared.install_settings(store);
+        let before: Vec<_> = shared.retained.lock().unwrap().replay().cloned().collect();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let raw = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings":"off"}}"#;
+        let replies = std::cell::RefCell::new(Vec::new());
+        let handled = handle_command(&shared, raw, decode_gateway(raw).unwrap(), &|m| {
+            replies.borrow_mut().push(m.clone())
+        });
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(handled);
+        let replies = replies.into_inner();
+        assert_eq!(replies.len(), 1);
+        assert!(
+            matches!(&replies[0], EngineMessage::Error {command_id:Some(id),code:ErrorCode::SettingsNotSaved,message} if id == "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01" && message.contains(&path.display().to_string()))
+        );
+        assert_eq!(
+            shared.account_settings("SIM-001"),
+            Some(tickbrew_proto::AccountSettings::default())
+        );
+        assert_eq!(
+            shared
+                .retained
+                .lock()
+                .unwrap()
+                .replay()
+                .cloned()
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 }

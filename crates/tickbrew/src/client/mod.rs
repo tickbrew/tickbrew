@@ -41,7 +41,7 @@ sent anonymously and the Gateway answers 401.
 
 exit codes:
   0 success    1 transport failure    2 usage error
-  3 refused by the Gateway (401, 403, 404, 400, 409; error JSON on stderr)
+  3 refused by the Gateway (401, 403, 404, 400, 409, 500 settings_not_saved; error JSON on stderr, stdout empty)
   4 engine_unavailable, or the Gateway could not be reached (nothing was forwarded)";
 
 /// The namespace paths (`docs/namespace-v2.md`); `<account>` stands for
@@ -49,6 +49,7 @@ exit codes:
 const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/...`):
   adapter:/                                     the adapters you can read (read only), each level lists its children
   adapter:/<account>                            one account (read only)
+  adapter:/<account>/settings                   account settings (watch: every change; owner-only set)
   adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (watch: snapshot, then order_update)
@@ -61,7 +62,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   users:/me                                     who you are";
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
-const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, or the order or command is unknown)
+const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, the order or command is unknown, or a settings set answered 202 with state unknown)
   6 the order was denied (engine risk), rejected (venue) or refused by the engine, or a cancel or modify was\n    rejected, superseded or refused by the engine, or a conversion to a market order was aborted; the outcome\n    is still printed, with its reason";
 
 pub fn help(command: &str) -> String {
@@ -69,7 +70,10 @@ pub fn help(command: &str) -> String {
         "clx" => format!(
             "usage: tickbrew clx [options] <account path> | --all\n\n\
              Cancel every working order, then close every position of the account, or every account you may trade.\n\
-             Exactly one account path or --all is required. Unless --yes is passed, confirmation requires terminal\n\
+             Exactly one account path or --all is required. --yes skips both the settings read and confirmation.\n\
+             For one account without --yes, read <account path>/settings first (at most 2 seconds):\n\
+             warnings off skips confirmation. If the read fails, ask as usual. --all asks unless --yes.\n\
+             Otherwise, unless --yes is passed, confirmation requires terminal\n\
              stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
              POST panic_close once with a new UUID v4; nothing is ever resent.\n\
              Output: JSON lines, flushed per line: each Gateway result unchanged, then clx_done with command_id,\n\
@@ -94,7 +98,8 @@ pub fn help(command: &str) -> String {
         ),
         _ => format!(
             "usage: tickbrew exec [options] <path> [<json>|-]\n\nPOST a JSON operation. The body is the argument, or stdin\n\
-             when the argument is - or absent. A submit, cancel, modify or close without command_id gets a fresh UUID v4.\n\
+             when the argument is - or absent. A submit, cancel, modify, close or settings set without command_id gets a fresh UUID v4.\n\
+             A settings set uses adapter:/<account>/settings with {{\"op\":\"set\",\"settings\":{{...}}}}.\n\
              A submit or close is followed until the order leaves forwarded/received. A close ({{\"op\":\"close\",...}})\n\
              operates on adapter:/<account>/positions/<position_id> and follows the closing order at its order path.\n\
              A cancel or modify is followed until its command\n\
@@ -118,7 +123,7 @@ pub fn help(command: &str) -> String {
 fn clx_common_options() -> String {
     let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
     format!(
-        "{options}\n  --all                 every account you may trade\n  --yes                 skip confirmation\n  \
+        "{options}\n  --all                 every account you may trade\n  --yes                 skip both the settings read and confirmation\n  \
         --timeout <secs>      client deadline (default {CLX_TIMEOUT_SECS:.0} s)\n\n\
         Default: Gateway 21 s (2 x 10 s phases + 1 s) plus 9 s client allowance.\n\
         For a longer Gateway configuration, set --timeout above 2 x clx_deadline_ms / 1000 + 1.\n\n{rest}"
@@ -470,28 +475,6 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         Ok(s) => s,
         Err(m) => return usage_error(command, &m),
     };
-    if command == "clx" && !parsed.yes {
-        let scope = if parsed.all {
-            "every account you may trade"
-        } else {
-            &parsed.positional[0]
-        };
-        let mut answer = String::new();
-        let confirmed = if std::io::stdin().is_terminal() {
-            eprint!(
-                "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
-            );
-            let _ = std::io::stderr().flush();
-            std::io::stdin().read_line(&mut answer).is_ok()
-                && answer.trim().eq_ignore_ascii_case("yes")
-        } else {
-            false
-        };
-        if !confirmed {
-            eprintln!("tickbrew clx: not confirmed; nothing was sent; pass --yes to confirm");
-            return NOT_CONFIRMED;
-        }
-    }
     let body = if command == "exec" {
         match commands::exec_body(parsed.positional.get(1).map(String::as_str)) {
             Ok(b) => Some(b),
@@ -511,6 +494,31 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         }
     };
     runtime.block_on(async {
+        if command == "clx"
+            && !parsed.yes
+            && (parsed.all || !commands::warnings_off(&config, &path, timeout.min(Duration::from_secs(2))).await)
+        {
+            let scope = if parsed.all {
+                "every account you may trade"
+            } else {
+                &parsed.positional[0]
+            };
+            let mut answer = String::new();
+            let confirmed = if std::io::stdin().is_terminal() {
+                eprint!(
+                    "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
+                );
+                let _ = std::io::stderr().flush();
+                std::io::stdin().read_line(&mut answer).is_ok()
+                    && answer.trim().eq_ignore_ascii_case("yes")
+            } else {
+                false
+            };
+            if !confirmed {
+                eprintln!("tickbrew clx: not confirmed; nothing was sent; pass --yes to confirm");
+                return NOT_CONFIRMED;
+            }
+        }
         match (command, body) {
             ("clx", _) => commands::clx(&config, &path, timeout).await,
             ("read", _) => commands::read(&config, &path).await,
@@ -550,6 +558,11 @@ pub fn err_line(body: &[u8], status: u16) {
 pub fn refusal(status: u16, body: &[u8]) -> Option<i32> {
     let code = match status {
         400 | 401 | 403 | 404 | 409 => REFUSED,
+        500 if serde_json::from_slice::<Value>(body)
+            .is_ok_and(|v| v["error"]["code"] == "settings_not_saved") =>
+        {
+            REFUSED
+        }
         503 if serde_json::from_slice::<Value>(body)
             .is_ok_and(|v| v["error"]["code"] == "engine_unavailable") =>
         {

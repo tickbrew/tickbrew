@@ -66,10 +66,12 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
 
 ## Values accepted in this version
 
-`set` refuses with `unsupported_setting` and a reason, never ignores: `position_mode = netting` until the netting
-execution (T7 of `odd/tasks/phase2-clx-netting.md`) exists for the account's connector, and `virtual_stops = venue`
-(S7). Every other value of the table below is accepted and stored; the netting keys take effect only with
-`position_mode = netting`. The same checks apply to a configured account's values read from the file at startup.
+`set` refuses with `unsupported_setting` and a reason, never ignores: `position_mode = netting` on an account that
+cannot honor it (`docs/netting-execution.md` § Settings changes: accepted for a simulated `oms = hedging` account and
+a cTrader account), and `virtual_stops = venue` (S7). Switching `position_mode` back to `raw` is refused with
+`invalid_state` while orders held for netting or intents in progress exist (same section). Every other value of the
+table below is accepted and stored; the netting keys take effect only with `position_mode = netting`. The same
+checks apply to a configured account's values read from the file at startup.
 
 ## TickBrew settings (every connector)
 
@@ -79,11 +81,14 @@ execution (T7 of `odd/tasks/phase2-clx-netting.md`) exists for the account's con
 | `netting_entries` | `add_to_first`, `one_per_entry` | `add_to_first` | With `netting`: a new same-side entry adds to the oldest real position of the instrument (one real position, the broker's average entry price), or opens its own real position. `add_to_first` requires a connector that can add to a position (cTrader: measured) |
 | `reduction_order` | `fifo`, `lifo` | `fifo` | With `netting`, when the instrument has several real positions (`one_per_entry`, positions that existed before `netting` was turned on, or joined external positions): which real position a reduction closes first |
 | `reversal` | `off`, `on` | `off` | With `netting`: an opposite intent larger than the virtual position is cut down to a close (`off`) or reverses it (`on`): close first, open the excess only after the close is confirmed |
-| `warnings` | `on`, `off` | `on` | Clients ask for confirmation before every execution and before CLX. `off` only by an explicit change |
+| `warnings_popup` | `on`, `off` | `on` | Clients show warnings as pop-ups. Every warning is recorded in the logs whatever this says (VISION § Configurable warnings; the master warnings log is a later feature) |
+| `warnings_confirm` | `on`, `off` | `on` | Clients stop and ask for confirmation before every execution and before CLX. `off` only by an explicit change (L32 of `odd/tasks/phase2-clx-netting.md`; it replaces T6's `warnings`) |
 | `virtual_stops` | `emulated`, `venue` | `emulated` | Where the stops and limits of a virtual position live. `emulated`: NautilusTrader's `OrderEmulator` in the engine; they act only while TickBrew and its venue link are up (the reply and the client say so). `venue`: defined, refused until a connector supports it (cTrader needs `ProtoOAAmendPositionSLTPReq`, a separate reviewed security change) |
 | `external_positions` | `apart`, `join` | `apart` | With `netting`: positions opened outside TickBrew stay apart (shown raw) or join the virtual position |
 
 ## Behavior with `position_mode = netting`
+
+Implementation contract: `docs/netting-execution.md` (pending orders, mixed positions, wire, units).
 
 - **Virtual position.** Per instrument: signed quantity = sum of the joined real positions; average entry price =
   volume-weighted average of their entry prices as the broker reports them; unrealized PnL from the portfolio's live
@@ -98,9 +103,10 @@ execution (T7 of `odd/tasks/phase2-clx-netting.md`) exists for the account's con
   reply says so. `reversal = on`: close everything first; only after every close is confirmed, open the excess as a
   new position. A close that fails or whose outcome is unknown stops the reversal: the excess is not sent, the state
   stays visible and nothing is resent.
-- **Stops and limits.** Independent stops and limits of the virtual position are orders with their own ids, held by
-  the `OrderEmulator` (`virtual_stops = emulated`); when one triggers it is executed as an opposite intent (closes, as
-  above). Brackets tied to a position id stay a later feature.
+- **Stops and limits.** Every limit and stop order of a `netting` account is held by the `OrderEmulator`
+  (`virtual_stops = emulated`) with its own id; when one triggers it is evaluated against the virtual position of that
+  moment, as any intent (close, add or reverse); a limit then executes at market; `stop_limit` is refused (L32,
+  `docs/netting-execution.md` § Pending orders). Brackets tied to a position id stay a later feature.
 - **Unknown outcomes.** Any close or entry with an unknown outcome is shown as unknown on the virtual position and
   on the real position concerned; nothing is resent automatically.
 

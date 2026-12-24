@@ -70,6 +70,7 @@ enum Target {
 enum Below {
     Account,
     Balance,
+    Settings,
     Orders,
     Order(String),
     Positions,
@@ -140,6 +141,7 @@ impl Adapter {
         let below = match tail {
             [] => Below::Account,
             [g] if g == "balance" => Below::Balance,
+            [g] if g == "settings" => Below::Settings,
             [g] if g == "orders" => Below::Orders,
             [g, id] if g == "orders" => Below::Order(id.clone()),
             [g] if g == "positions" => Below::Positions,
@@ -622,13 +624,15 @@ impl Module for Adapter {
                 | Below::Order(_)
                 | Below::Positions
                 | Below::Balance
+                | Below::Settings
                 | Below::Quotes(..),
             ) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found(
-                "only orders, positions, balance and quotes can be watched",
+                "only orders, positions, balance, settings and quotes can be watched",
             )),
             // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
             // the path is rejected by `exec`, after authorization.
+            (Op::Exec, Below::Settings) => Ok(Requirement::Owner),
             (Op::Exec, _) => match body.and_then(|b| b.get("op")).and_then(Value::as_str) {
                 Some("grant" | "revoke") => Ok(Requirement::Owner),
                 Some("submit" | "cancel" | "modify" | "close" | "panic_close") => {
@@ -641,10 +645,17 @@ impl Module for Adapter {
         }
     }
 
+    fn exec_body_rejection_is_invalid(&self, sub: &str) -> bool {
+        matches!(Self::split(sub), Ok(Target::Account(_, Below::Settings)))
+    }
+
     fn exec_precheck(&self, sub: &str) -> Option<Requirement> {
         // Every path of an account, known or not; a listing level is not an account.
-        matches!(Self::split(sub), Ok(Target::Account(..)))
-            .then_some(Requirement::Right(Right::Execute))
+        match Self::split(sub) {
+            Ok(Target::Account(_, Below::Settings)) => Some(Requirement::Owner),
+            Ok(Target::Account(..)) => Some(Requirement::Right(Right::Execute)),
+            _ => None,
+        }
     }
 
     async fn read(&self, caller: &Caller, sub: &str, query: &str) -> Result<Value, ApiError> {
@@ -672,6 +683,10 @@ impl Module for Adapter {
                 }
                 Ok(out)
             }
+            Below::Settings => self
+                .directory
+                .settings(&account.wire_id)
+                .ok_or_else(|| ApiError::not_found("no settings reported yet")),
             Below::Balance => self
                 .directory
                 .balance(&account.key)
@@ -751,6 +766,14 @@ impl Module for Adapter {
                     conflate_ms: None,
                 })
             }
+            Below::Settings => {
+                let (last, rx) = self.directory.settings_and_subscribe(&account.wire_id);
+                Ok(WatchSource {
+                    initial: last.into_iter().collect(),
+                    rx,
+                    conflate_ms: None,
+                })
+            }
             Below::Balance => {
                 let (last, rx) = self.directory.balance_and_subscribe(&account.key);
                 Ok(WatchSource {
@@ -793,6 +816,18 @@ impl Module for Adapter {
         match (body.get("op").and_then(Value::as_str), below) {
             (Some("panic_close"), Below::Account) => {
                 self.panic_close(caller, vec![account], &body).await
+            }
+            (Some("set"), Below::Settings) => {
+                self.engine
+                    .settings()
+                    .execute(
+                        &self.engine,
+                        &self.orders,
+                        &account,
+                        &body,
+                        Duration::from_millis(5000),
+                    )
+                    .await
             }
             (Some("grant"), Below::Account) => self.grant(&account, &body),
             (Some("revoke"), Below::Account) => self.revoke(&account, &body),

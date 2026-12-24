@@ -476,6 +476,7 @@ impl Stub {
                             | "modify_order"
                             | "close_position"
                             | "panic_close"
+                            | "set_account_settings"
                     )
                 ) {
                     let _ = ctx.send(value);
@@ -934,6 +935,8 @@ fn supervisor_private_files_no_second_engine_and_no_orphan_after_sigkill() {
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
         .arg(other.path().join("rt2"))
+        .arg("--state-dir")
+        .arg(other.path().join("rt2").join("state"))
         .arg("--engine-socket")
         .arg(&socket)
         .arg("--engine-log")
@@ -1025,6 +1028,8 @@ fn second_serve_on_the_same_runtime_dir_fails_fast_and_the_lock_is_released_on_e
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
         .arg(&runtime)
+        .arg("--state-dir")
+        .arg(runtime.join("state"))
         .arg("--engine-log")
         .arg(other.path().join("engine2.log"))
         .output()
@@ -1050,6 +1055,8 @@ fn second_serve_on_the_same_runtime_dir_fails_fast_and_the_lock_is_released_on_e
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
         .arg(&runtime)
+        .arg("--state-dir")
+        .arg(runtime.join("state"))
         .arg("--engine-log")
         .arg(other.path().join("engine3.log"))
         .stdout(Stdio::piped())
@@ -1213,6 +1220,8 @@ fn serve_on_socket(dir: &Path, socket: &Path) -> std::process::Output {
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
         .arg(dir.join("rt"))
+        .arg("--state-dir")
+        .arg(dir.join("rt").join("state"))
         .arg("--engine-log")
         .arg(dir.join("engine.log"))
         .arg("--engine-socket")
@@ -1395,6 +1404,8 @@ fn serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error() {
         .args(["--listen", "127.0.0.1:0"])
         .arg("--runtime-dir")
         .arg(dir.path().join("rt"))
+        .arg("--state-dir")
+        .arg(dir.path().join("rt").join("state"))
         .arg("--engine-socket")
         .arg(&socket)
         .stdin(Stdio::null())
@@ -1407,6 +1418,7 @@ fn serve_with_a_missing_engine_socket_dir_keeps_the_engine_start_error() {
         "{stderr}"
     );
     assert!(dir.path().join("rt").join("engine.log").exists());
+    assert!(!stderr.contains("settings file"), "{stderr}");
 }
 
 /// `--runtime-dir . --engine-socket serve` run from the runtime dir: relative paths still see the shared lock.
@@ -1421,7 +1433,7 @@ fn relative_engine_socket_named_serve_does_not_clash_with_the_runtime_dir_lock()
             .current_dir(&rt)
             .arg("serve")
             .args(["--listen", "127.0.0.1:0"])
-            .args(["--runtime-dir", "."])
+            .args(["--runtime-dir", ".", "--state-dir", "state"])
             .args(["--engine-socket", "serve"])
             .args(["--engine-log", "engine.log"])
             .stdin(Stdio::null())
@@ -1527,6 +1539,8 @@ fn serve_lock_survives_restart_after_sigkill() {
             .args(["--listen", "127.0.0.1:0"])
             .arg("--runtime-dir")
             .arg(&runtime)
+            .arg("--state-dir")
+            .arg(runtime.join("state"))
             .arg("--engine-log")
             .arg(other.path().join("engine2.log"))
             .stdout(Stdio::piped())
@@ -1869,6 +1883,8 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
             .arg("serve")
             .args(["--listen", "127.0.0.1:0", "--runtime-dir"])
             .arg(dir.path().join("rt"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -3661,6 +3677,8 @@ fn settings_with_unknown_keys_values_or_accounts_stop_serve_before_an_engine_is_
             .arg(&config)
             .arg("--runtime-dir")
             .arg(dir.path().join("rt"))
+            .arg("--state-dir")
+            .arg(dir.path().join("rt").join("state"))
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -4852,4 +4870,483 @@ fn restored_order_snapshot_is_owned_visible_and_cancelable_over_http() {
     assert_eq!(sent["type"], "cancel_order");
     assert_eq!(sent["command_id"], ID_C);
     assert_eq!(sent["order_command_id"], ID_A);
+}
+
+const SETTINGS: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/settings";
+
+fn settings_announcement(stub: &mut Stub, id: Option<&str>) {
+    stub.send(&EngineMessage::AccountSettings {
+        account: "SIM-001".into(),
+        command_id: id.map(str::to_owned),
+        persisted: true,
+        settings: tickbrew_proto::AccountSettings::default(),
+    });
+}
+
+#[test]
+fn settings_read_and_watch_report_engine_values_and_noop_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, None);
+    assert_eq!(server.get(SETTINGS, Some("dev-alice")).0, 404);
+    let mut ws = server.ws(SETTINGS, "dev-alice");
+    settings_announcement(&mut stub, None);
+    let first = ws.next_of_type("settings", Duration::from_secs(2));
+    assert_eq!(first["path"], "adapter:/sim/TickBrew/sim/SIM-001");
+    assert_eq!(first["persisted"], true);
+    let defaults = serde_json::to_value(tickbrew_proto::AccountSettings::default()).unwrap();
+    for (key, value) in defaults.as_object().unwrap() {
+        assert_eq!(
+            first["settings"][key],
+            json!({"value":value,"default":true})
+        );
+    }
+    let mut read = first.clone();
+    read.as_object_mut().unwrap().remove("type");
+    assert_eq!(server.get(SETTINGS, Some("dev-alice")), (200, read.clone()));
+    let mut initial = server.ws(SETTINGS, "dev-alice");
+    assert_eq!(
+        initial.next_of_type("settings", Duration::from_secs(2)),
+        first
+    );
+    settings_announcement(&mut stub, None);
+    assert_eq!(ws.next_of_type("settings", Duration::from_secs(2)), first);
+    assert_eq!(
+        initial.next_of_type("settings", Duration::from_secs(2)),
+        first
+    );
+    assert_eq!(
+        server
+            .get(&format!("{SETTINGS}/child"), Some("dev-alice"))
+            .0,
+        404
+    );
+}
+
+#[test]
+fn settings_owner_guard_precedes_body_parsing_for_read_grantees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    assert_eq!(server.get(SETTINGS, Some("dev-bob")).0, 403);
+    assert_eq!(
+        server
+            .get(
+                "/v1/ns/adapter/sim/TickBrew/sim/missing/settings",
+                Some("dev-bob")
+            )
+            .0,
+        403
+    );
+    assert_eq!(
+        server
+            .post(
+                CLX_ACCOUNT,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    for body in [
+        "not json",
+        r#"{"op":"set","command_id":"bad","settings":{}}"#,
+        r#"{"op":"grant","user":"bob","rights":["read"]}"#,
+    ] {
+        assert_eq!(
+            http(server.addr, "POST", SETTINGS, Some("dev-bob"), Some(body)).0,
+            403
+        );
+    }
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn settings_invalid_requests_are_never_forwarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    for body in [
+        json!({"op":"set","settings":{"warnings":"off"}}),
+        json!({"op":"set","command_id":"bad","settings":{"warnings":"off"}}),
+        json!({"op":"set","command_id":ID_A}),
+        json!({"op":"set","command_id":ID_A,"settings":{}}),
+        json!({"op":"set","command_id":ID_A,"settings":[]}),
+        json!({"op":"set","command_id":ID_A,"settings":{"warnings":false}}),
+        json!({"op":"other","command_id":ID_A,"settings":{"warnings":"off"}}),
+        json!({"op":"set","command_id":ID_A,"settings":{"warnings":"x".repeat(tickbrew_proto::MAX_LINE_BYTES)}}),
+    ] {
+        assert_eq!(server.post(SETTINGS, "dev-alice", &body).0, 400);
+        assert!(stub.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn settings_set_answers_and_reserves_ids_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, None);
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            server.post(
+                SETTINGS,
+                "dev-alice",
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"on"}}),
+            )
+        });
+        assert_eq!(
+            stub.commands.recv_timeout(Duration::from_secs(2)).unwrap(),
+            json!({"v":1,"type":"set_account_settings","account":"SIM-001","command_id":ID_A,"settings":{"warnings":"on"}})
+        );
+        settings_announcement(&mut stub, Some(ID_A));
+        let (status, body) = request.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body["command_id"], ID_A);
+        assert_eq!(
+            body["settings"]["warnings"],
+            json!({"value":"on","default":true})
+        );
+    });
+    for id in [ID_A.to_owned(), ID_A.to_uppercase()] {
+        assert_eq!(
+            server
+                .post(
+                    SETTINGS,
+                    "dev-alice",
+                    &json!({"op":"set","command_id":id,"settings":{"warnings":"off"}})
+                )
+                .0,
+            409
+        );
+        assert_eq!(
+            server.post(CLX_ACCOUNT, "dev-alice", &panic_body(&id)).0,
+            409
+        );
+        assert_eq!(server.submit("dev-alice", "SIM-001", &id, "99.75").0, 409);
+        assert!(stub.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn settings_engine_errors_preserve_messages_and_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, None);
+    for (n, code, status, api_code) in [
+        (1, "invalid_value", 400, "invalid"),
+        (2, "unsupported_setting", 400, "invalid"),
+        (3, "unknown_account", 404, "not_found"),
+        (4, "settings_not_saved", 500, "settings_not_saved"),
+        (5, "future_code", 400, "invalid"),
+    ] {
+        let id = format!("00000000-0000-4000-8000-{n:012}");
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                server.post(
+                    SETTINGS,
+                    "dev-alice",
+                    &json!({"op":"set","command_id":id,"settings":{"warnings":"off"}}),
+                )
+            });
+            let command = stub.commands.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(command["command_id"], id);
+            writeln!(stub.writer, "{}", json!({"v":1,"type":"error","command_id":id,"code":code,"message":"unchanged engine reason"})).unwrap();
+            assert_eq!(
+                request.join().unwrap(),
+                (
+                    status,
+                    json!({"error":{"code":api_code,"message":"unchanged engine reason"}})
+                )
+            );
+        });
+        assert!(stub.commands.try_recv().is_err());
+    }
+}
+
+#[test]
+fn settings_timeout_is_unknown_and_never_resent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    let start = Instant::now();
+    let (status, body) = server.post(
+        SETTINGS,
+        "dev-alice",
+        &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+    );
+    assert_eq!(status, 202);
+    assert!(start.elapsed() >= Duration::from_millis(5000));
+    assert_eq!(
+        body,
+        json!({"command_id":ID_A,"state":"unknown","path":"adapter:/sim/TickBrew/sim/SIM-001","reason":"no answer from the engine; nothing was resent"})
+    );
+    assert_eq!(
+        stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
+        ID_A
+    );
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn settings_read_grantee_and_rename_keep_wire_values_including_future_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, None);
+    assert_eq!(
+        server
+            .post(
+                CLX_ACCOUNT,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    let mut watch = server.ws(SETTINGS, "dev-bob");
+    let settings = json!({"warnings":"off","future_setting":"future_value"});
+    writeln!(stub.writer, "{}", json!({"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":settings})).unwrap();
+    let message = watch.next_of_type("settings", Duration::from_secs(2));
+    assert_eq!(
+        message["settings"],
+        json!({"warnings":{"value":"off","default":false},"future_setting":{"value":"future_value","default":null}})
+    );
+    assert_eq!(server.get(SETTINGS, Some("dev-bob")).0, 200);
+    let mut account = EngineConfig::dev().account_infos().remove(0);
+    account.broker = "Renamed".into();
+    stub.send(&EngineMessage::AccountUpdate {
+        account,
+        instruments: EngineConfig::dev().instrument_infos(),
+    });
+    let new_path = "/v1/ns/adapter/sim/Renamed/sim/SIM-001/settings";
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (status, body) = server.get(new_path, Some("dev-bob"));
+        if status == 200 {
+            assert_eq!(body["path"], "adapter:/sim/Renamed/sim/SIM-001");
+            assert_eq!(body["persisted"], false);
+            assert_eq!(body["settings"], message["settings"]);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn settings_registry_rejects_order_ids_and_pending_sets_on_other_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), true, None);
+    assert_eq!(server.submit("dev-alice", "SIM-001", ID_B, "99.75").0, 202);
+    stub.commands.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (_, before) = server.get(&order_url(ID_B), Some("dev-alice"));
+    assert_eq!(
+        server
+            .post(
+                SETTINGS,
+                "dev-alice",
+                &json!({"op":"set","command_id":ID_B,"settings":{"warnings":"off"}})
+            )
+            .0,
+        409
+    );
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            server.post(
+                SETTINGS,
+                "dev-alice",
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+            )
+        });
+        assert_eq!(
+            stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
+            ID_A
+        );
+        assert_eq!(server.post("/v1/ns/adapter/sim/TickBrew/sim/SIM-002/settings", "dev-alice", &json!({"op":"set","command_id":ID_A.to_uppercase(),"settings":{"warnings":"off"}})).0, 409);
+        stub.send(&EngineMessage::Error {
+            command_id: Some(ID_A.into()),
+            code: tickbrew_proto::ErrorCode::InvalidValue,
+            message: "settings only".into(),
+        });
+        assert_eq!(request.join().unwrap().0, 400);
+    });
+    assert_eq!(
+        server.get(&order_url(ID_B), Some("dev-alice")),
+        (200, before)
+    );
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn settings_link_loss_is_unknown_then_new_sets_are_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = clx_stub_config(dir.path(), false, None);
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            server.post(
+                SETTINGS,
+                "dev-alice",
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+            )
+        });
+        assert_eq!(
+            stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
+            ID_A
+        );
+        stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+        let (status, body) = request.join().unwrap();
+        assert_eq!(status, 202);
+        assert_eq!(
+            body,
+            json!({"command_id":ID_A,"state":"unknown","path":"adapter:/sim/TickBrew/sim/SIM-001","reason":"no answer from the engine; nothing was resent"})
+        );
+    });
+    let (status, body) = server.post(
+        SETTINGS,
+        "dev-alice",
+        &json!({"op":"set","command_id":ID_B,"settings":{"warnings":"off"}}),
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "engine_unavailable");
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn serve_settings_survive_restart_and_state_lock_names_the_file() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let state = tempfile::tempdir().unwrap();
+    let args = vec!["--state-dir".into(), state.path().to_str().unwrap().into()];
+    let mut first = Server::start(&args);
+    let mut watch = first.ws(SETTINGS, "dev-alice");
+    watch.next_of_type("settings", Duration::from_secs(10));
+    let (status, body) = first.post(
+        SETTINGS,
+        "dev-alice",
+        &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["persisted"], true);
+    assert_eq!(
+        body["settings"]["warnings"],
+        json!({"value":"off","default":false})
+    );
+    assert!(state.path().join("account-settings.json").exists());
+    let other = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .args(["serve", "--listen", "127.0.0.1:0", "--runtime-dir"])
+        .arg(other.path().join("rt"))
+        .arg("--state-dir")
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let log = std::fs::read_to_string(other.path().join("rt/engine.log")).unwrap();
+    assert!(
+        log.contains(state.path().join("account-settings.json").to_str().unwrap()),
+        "{log}"
+    );
+    assert!(log.contains("locking:"), "{log}");
+    first.terminate();
+    let second = Server::start(&args);
+    let mut watch = second.ws(SETTINGS, "dev-alice");
+    let message = watch.next_of_type("settings", Duration::from_secs(10));
+    assert_eq!(message["settings"], body["settings"]);
+    assert_eq!(message["persisted"], true);
+}
+
+#[test]
+fn settings_error_does_not_complete_another_pending_clx() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = clx_stub_config(dir.path(), false, None);
+    std::thread::scope(|scope| {
+        let clx = scope.spawn(|| server.post(CLX_ACCOUNT, "dev-alice", &panic_body(ID_C)));
+        expect_clx(&stub, ID_C, &["SIM-001"]);
+        let set = scope.spawn(|| {
+            server.post(
+                SETTINGS,
+                "dev-alice",
+                &json!({"op":"set","command_id":ID_A,"settings":{"warnings":"off"}}),
+            )
+        });
+        assert_eq!(
+            stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
+            ID_A
+        );
+        stub.send(&EngineMessage::Error {
+            command_id: Some(ID_A.into()),
+            code: tickbrew_proto::ErrorCode::InvalidValue,
+            message: "settings refusal".into(),
+        });
+        assert_eq!(
+            set.join().unwrap(),
+            (
+                400,
+                json!({"error":{"code":"invalid","message":"settings refusal"}})
+            )
+        );
+        clx_summary(&mut stub, ID_C, vec![], true);
+        let (status, body) = clx.join().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            json!({"command_id":ID_C,"accounts":["adapter:/sim/TickBrew/sim/SIM-001"],"complete":true,"results":[]})
+        );
+    });
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn settings_body_limit_only_classifies_the_account_settings_resource() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, stub, _listener) = stub_server(dir.path());
+    let body = "x".repeat(70_000);
+    for path in [
+        "/v1/ns/adapter/settings",
+        "/v1/ns/users/settings",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders/settings",
+        "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/positions/settings",
+    ] {
+        assert_eq!(
+            http(server.addr, "POST", path, Some("dev-alice"), Some(&body)).0,
+            413,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        http(
+            server.addr,
+            "POST",
+            SETTINGS,
+            Some("dev-alice"),
+            Some(&body)
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        http(server.addr, "POST", SETTINGS, Some("dev-bob"), Some(&body)).0,
+        403
+    );
+    assert!(stub.commands.try_recv().is_err());
+}
+
+#[test]
+fn serve_refuses_trailing_slash_symlinks_for_private_directories() {
+    for flag in ["--runtime-dir", "--state-dir"] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args(["serve", "--listen", "127.0.0.1:0", "--runtime-dir"])
+            .arg(dir.path().join("rt"))
+            .arg("--state-dir")
+            .arg(dir.path().join("state"))
+            .arg(flag)
+            .arg(format!("{}/", link.display()))
+            .arg("--engine-socket")
+            .arg(dir.path().join("missing/engine.sock"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
+        assert!(
+            stderr.contains("not a directory owned by the current user"),
+            "{flag}: {stderr}"
+        );
+        assert!(!dir.path().join("rt/engine.log").exists());
+    }
 }

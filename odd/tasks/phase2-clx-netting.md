@@ -54,13 +54,20 @@ per-account position virtualization settings with netting over hedging first, pl
 - **S6 — CLX in the CLI.** A command for one account and for all accounts. VISION, verbatim: "It asks for
   confirmation unless the user turned warnings off." Until the warnings setting exists (S8) the CLI asks for
   confirmation unless the user passes an explicit flag; output is structured (JSON lines) like the other commands.
-  Help text and docs updated.
+  Help text and docs updated. Since L32 the CLI skips the question only when the account's `warnings_confirm` is
+  `off` (it was `warnings` in T6).
 - **S7 — Position virtualization settings, server-side, per account.** Maintainer choice (L2), verbatim: "Servidor,
   por cuenta (Recomendado)". Contract: `docs/virtualization-settings.md` (T2), the reference for keys, values,
   defaults, the `<account>/settings` resource (`read`/`watch`; owner-only `exec {"op":"set"}`, validated as a whole)
   and persistence across a restart. Keys and defaults (native by default): `position_mode` `raw`; `netting_entries`
-  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings` `on`; `virtual_stops` `emulated`;
-  `external_positions` `apart`. A setting a connector cannot honor is refused with a reason.
+  `add_to_first`; `reduction_order` `fifo`; `reversal` `off`; `warnings_popup` `on`; `warnings_confirm` `on`;
+  `virtual_stops` `emulated`; `external_positions` `apart`. A setting a connector cannot honor is refused with a
+  reason.
+  - Warnings (L32, maintainer note verbatim there): `warnings` (T6) splits into `warnings_popup` (clients show
+    warnings as pop-ups) and `warnings_confirm` (clients stop and ask for confirmation before an execution and before
+    CLX), both `on` by default. Not in this feature, recorded in VISION: the master warnings log that records every
+    warning whatever these settings say, the pop-ups themselves (egui client), and presetting them in the
+    installation interview.
   - Maintainer choices (L8), verbatim: "Setting: sumar o separar (Recomendado)" and "Emulados ahora, broker después
     (Recomendado)": `virtual_stops = venue` is defined and refused in this feature; enabling
     `ProtoOAAmendPositionSLTPReq` is a separate reviewed task.
@@ -80,12 +87,24 @@ per-account position virtualization settings with netting over hedging first, pl
     is resent.
   - Independent stops and limits of the virtual position are `OrderEmulator` orders; a trigger executes as an
     opposite intent (closes). Unknown outcomes stay visible on the virtual and the real position.
+  - Maintainer choice (L32), verbatim: "Todas locales, evaluadas al disparo (Recomendado)": with `netting` every
+    limit and stop order is held by the `OrderEmulator` and, when it triggers, becomes an intent evaluated against
+    the virtual position of that moment (close, add or reverse); a limit then executes at market; `stop_limit` is
+    refused with a reason.
+  - Maintainer choice (L32), verbatim: "Rechazar hasta cerrar un lado (Recomendado)", with the note there and
+    "Soporte de servidor ahora (Recomendado)": when the joined real positions of an instrument are on both sides, the
+    virtual position is `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL); a new order
+    of that instrument is refused with `mixed_position`; `keep` with a side closes every joined position of the other
+    side; closing the virtual position and CLX still work. The pop-up is the egui client's (later).
   - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
-    (the T1 run's two entries filled at the same price and the probe did not record the position price).
+    (the T1 run's two entries filled at the same price and the probe did not record the position price), and an add
+    at another price yields the volume-weighted average that NautilusTrader computes from the fills.
+  - Implementation contract: `docs/netting-execution.md` (L33).
 - **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
   positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
   positions stay readable at `<account>/raw_positions`. `close` on a virtual position closes its joined real
-  positions. With `raw`, phase 1 behavior is unchanged (tested).
+  positions. With `raw`, phase 1 behavior is unchanged (tested). A virtual position carries its live unrealized PnL
+  (S8) and, when `mixed`, the per-side breakdown and the `keep` operation (S9, L32).
 - **S11 — Phase 1 follow-ups.**
   - (a) The Gateway refuses a second close while one is `partially_filled`.
   - (b) The Valkey restart test reports a skip when `TICKBREW_TEST_VALKEY` is unset instead of passing silently.
@@ -105,8 +124,8 @@ per-account position virtualization settings with netting over hedging first, pl
 | T3 | S4 | writer: `tickbrew-proto` messages plus `tickbrew-engine` CLX (cancel all, then close all, per account and for all accounts; adapter and simulator paths); Risk: item 2 (CLX bypasses the single-close ownership guard) → verifier | done, verified (L16, L18) | `0b68201`, `9f7e122`, `f0e15ed`, `588e37d` |
 | T4 | S5, S6 | writer after T3: `tickbrew-gateway` exec operations plus `tickbrew` CLI command and docs; Risk: item 2 (authorization of new exec operations) → verifier | done, verified (L17, L18) | `790dbf2`, `174860b`, `a183cdb`, `7f84ee7` |
 | T5 | S2, S4-S6 | orchestrator: CLX on the simulator and on demo 49906084 (positions and orders opened by the run, plus one external position opened from the cTrader app by the maintainer if they choose), before/after state | done (L20): simulator and demo PASS, account clean before and after | L20 record |
-| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a pending | `0d1e08c` |
-| T7 | S8-S10 | writer(s), split after T2 by crate; Risk: decided with S9 | pending | |
+| T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
+| T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), reviews pending | |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a` |
 | T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
@@ -510,3 +529,133 @@ strategy applies when the maintainer asks to publish.
   Neon recheck (`review-t6-contract-recheck.md`): all 12 FIXED, NO BLOCKERS; its two new minors applied (the first
   invalid key in sorted key order, since `serde_json` maps are sorted here; the directory fsync before the answer).
   Pre-existing note for T6b: the Gateway's `order_snapshot` reserved-id check must include settings ids.
+- **L28 (2026-12-20, orchestrator).** T6a `93f78a7` (Codex `gpt-6.1-sol`, two runs, 82 k + 76 k "tokens used"): the
+  first run stopped correctly on its surfaces (the new replay line and enum variant broke five existing replay tests
+  and two exhaustive matches, which the prompt said must stay unchanged); orchestrator decision: existing tests may
+  change only by an arm for the new variant and by exact assertions on the `account_settings` replay lines in their
+  fixed place. Changed existing tests (all reported): `restored_conversion_registers_market_before_server_commands_without_attach`,
+  `restored_modify_and_cancel_events_keep_their_cause_command_ids`,
+  `open_order_snapshots_follow_retained_messages_and_closed_orders_disappear`,
+  `an_order_report_delivers_one_live_event_and_replays_only_its_latest_state`,
+  `the_positions_a_venue_reconciled_before_any_connection_are_replayed_and_simulated_ones_are_not` (replay), and
+  `a_command_id_cannot_be_reused_for_another_type_or_target`,
+  `a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal` (match arms). Orchestrator read of
+  `settings.rs`: non-blocking `flock` retried on `EINTR`, lock `0600` never removed, leftover tmp unlinked then
+  `create_new`, rename as commit point, directory fsync before the answer, validation keys/values before support
+  checks in sorted order, load in `setup` before NautilusTrader. Orchestrator at `93f78a7`: workspace 729 passed, 0
+  failed; clippy `-D warnings` and fmt clean (`t6a-suite.log`). Risk: none. Neon review running; T6b launched on
+  Codex `gpt-6.1-sol` (`t6b-prompt.md`).
+- **L29 (2026-12-20, orchestrator).** T6a Neon (`review-t6a.md`): NO BLOCKERS; major (an `error` echoing an untrusted
+  key, value or account unbounded could exceed the line limit and be dropped, leaving the set without its only
+  answer) and 3 minors (lock released before the node's shutdown; `--settings-file ""`; load before the read-only
+  configuration checks), fixed `a5b3680` (Codex `gpt-6.1-sol` in a second worktree, in parallel with T6b; fragments cut
+  at 64 characters); proto and engine 258/0, clippy clean. T6b `504240a` (Codex `gpt-6.1-sol`, 121 k "tokens used"):
+  `SettingsBook` (pending sets, answers routed before CLX and orders), `exec_precheck` owner check on `/settings`
+  before the body, `reserve_settings` in the shared registry, `serve --state-dir`, every serve harness on its own
+  state directory; orchestrator read of the guard order in `ns_post`; workspace 746/0, clippy and fmt clean. Neon
+  (`review-t6b.md`): NO BLOCKERS (guard, registry, routing, rename keying and tests verified); majors: a `503` set
+  burns its id; every engine line parsed twice on the quote path; minors: `ends_with("/settings")` in `http.rs`, a
+  dropped request leaks a pending entry, serve's startup error always names the settings file (and the lock test
+  checks only that); pre-existing: `private_dir` follows a symlink given with a trailing `/`. All six sent to Codex
+  in one batch (`t6b-fix-prompt.md`). T6c `a0015a7` (Codex `gpt-6.1-sol`, 64 k): `exec` set id generation, exit 5 on
+  `202 unknown`, exit 3 on `500 settings_not_saved`, `clx` reads one account's settings and skips the question only
+  on `warnings` `off` (any other answer or failure asks; `--all` asks unless `--yes`); crate `tickbrew` 178/0, clippy
+  and fmt clean. Neon on T6c running.
+- **L30 (2026-12-20, orchestrator).** T6b review batch `e7a1e83` (Codex `gpt-6.1-sol`, 73 k): an unqueued set releases
+  its id (queued ones keep it); each engine line is decoded once (one `Value`, settings first, then the typed
+  message for CLX and orders, same silent drop of undecodable lines as before); the module classifies body
+  rejections (`Module` method) instead of `ends_with("/settings")`; a drop guard removes an abandoned pending set;
+  serve names the settings file only when the engine failed on it, and the lock test reads the engine log;
+  `private_dir` strips trailing slashes before the symlink check. Workspace 758 passed, 0 failed; clippy and fmt
+  clean. Neon recheck (`review-t6b-recheck.md`): 6/6 FIXED, no new defect. T6c Neon (`review-t6c.md`): NO BLOCKERS;
+  major: the `clx` settings read used the whole CLX timeout (30 s or more on a stalled Gateway); minors: help
+  (resource list, set shape, `--yes` skips the read), tests (`--all`/`--yes` send no read, a non-JSON `200`, an
+  end-to-end `warnings off` run on the real server); pre-existing: an unreadable `202` exited 0. Fixed `e6b98f9`
+  (Codex, 64 k; read capped at 2 s: 30.0 s → 2.0 s measured; unreadable `202` exits 5); crate `tickbrew` 183/0,
+  clippy and fmt clean. T7 scout (`scout-t7.md`): the cTrader adapter sends any order carrying a `position_id` as
+  `ProtoOAClosePositionReq` (`execution.rs` `submit_one`) and never sets `ProtoOANewOrderReq.positionId`; the close
+  path has no quantity (`CloseSpec`, `start_close` closes the whole position); `node.rs` cannot reach the server's
+  settings. T7's design contract must cover an adapter rule (a `position_id` on a reduce-only order closes, on a
+  same-side order adds), partial closes by id, and passing settings to the node.
+- **L31 (2026-12-20, orchestrator).** T6 independent verifier (Gemini Helium high, `verify-t6.md`, base `0d1e08c^`,
+  focus T6) with executed evidence (`/var/tmp/tickbrew-phase2/t6v/`: proto 56/0, engine lib 91/0, engine protocol
+  settings 6/0, gateway 90/0 + 2/0, e2e settings 13/0, e2e serve 20/0, cli settings 7/0, cli clx 10/0, bin 11/0,
+  workspace 761/0). Verdicts: S6 PASS (clx reads `<account>/settings` capped at 2 s; skips the question only on 200
+  with `warnings = off`), S7 PASS (schema and validation order, engine storage and lock, replay order, Gateway
+  owner-only guard before body parsing for Risk item 2, CLI set exit codes). Other `S#` out of scope. Four minors,
+  queued with the L26 follow-up unit, none blocking: (1) `POST .../settings/child` with malformed JSON answers
+  `400 invalid` before `404` (same as other unknown paths, no data leak); (2) `resolve_state_dir` accepts a relative
+  `HOME` (orchestrator spot check confirmed `crates/tickbrew/src/serve.rs` 166-174); (3) engine startup logs an
+  unconfigured account key from the settings file without `diagnostic_fragment` truncation; (4) Gateway
+  `apply_value` drops an `account_settings` line carrying a `command_id` for an unannounced wire id, leaving the
+  pending set to time out as `202 unknown` (unreachable from a conforming engine). Inventory: five T6 rows added as
+  `verified`. T6 closed. Next: handoff, then T7 in a new thread starting with its design contract; the maintainer
+  asked whether a more capable model should orchestrate T7 (recommendation: stay on Opus 5.5 at high or xhigh
+  effort in a fresh thread, optional single Fable 5.2 read-only pass over the T7 design contract next to Neon).
+- **L32 (2026-12-21, maintainer choices and notes, verbatim).** New thread from handoff #85.
+  - Model for T7: "Opus 5.5 + Fable 5.2 revisa (Recomendado)" (Opus 5.5 orchestrates; one read-only Fable 5.2 pass
+    over the T7 design contract next to Neon).
+  - Question: with `position_mode = netting` on a hedging account, where do pending orders (limit, stop, stop-limit)
+    live? Choice: "Todas locales, evaluadas al disparo (Recomendado)". Note: "Con tu recomendación está bien,
+    matizando algo que no platicamos:  TickBrew debería poder configurar su estilo de warnings en sus settings: Todos
+    los warnings son parte del log maestro, de usuario, de ejecución o como los lleve el diseño, pero con una setting
+    estos se muestren en pop-ups, con otra frenen la ejecución pidiendo confirmación del usuario.  De esta manera
+    quedan también los warnings 100% configurables por el usuario, si solo los quiere informativos pero que no le
+    frenen la ejecución o si no quiere ver nada pues deshabilita ambos y todo solo se consulta viendo los logs del
+    sistema.  Los defaults siempre apuntan a prendidos y algunos de estos settings podrían ser pre-configurados en la
+    entrevista de instalación de TickBrew."
+  - Question: an account switched to netting with TickBrew positions of one instrument on both sides; what does a
+    new order of that instrument do? Choice: "Rechazar hasta cerrar un lado (Recomendado)". Note: "De acuerdo con tu
+    recomendación pero mas que rechazar sin preguntar,  TickBrew podría avisar con pop-up que existe posición abierta
+    mixta, que en el modo de virtualización netting el usuario deberá en ese mismo acto definir el lado de la misma
+    mostrando en vivo el PnL de cada lado para hacer su elección mas clara (botón o como se diseñe) o cerrarla por
+    completo (CLX)."
+  - Follow-up question on the warnings note: choice "Settings ahora, log y pop-ups después (Recomendado)": in this
+    feature `warnings` splits into `warnings_popup` and `warnings_confirm` (`on`/`off`, default `on`) and the CLI asks
+    for confirmation by `warnings_confirm`; the master warnings log, the pop-ups (egui client) and the installation
+    interview are recorded for later phases.
+  - Follow-up question on the mixed-position note: choice "Soporte de servidor ahora (Recomendado)": the virtual
+    position is marked `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL), a new order
+    is refused with `mixed_position`, an operation `keep` with the chosen side closes the other side; closing all and
+    CLX still work. The pop-up with buttons waits for the egui client.
+- **L33 (2026-12-21, orchestrator).** T7 design evidence. Scout maps `/var/tmp/tickbrew-phase2/scout-t7.md`,
+  `scout-t7b.md` (engine ownership, submit, conversion, CLX machine, wire), `scout-t7c.md` (NautilusTrader 0.69).
+  Spot checks: `crates/tickbrew-ctrader-adapter/src/execution.rs` 1485-1575 (`submit_one` routes any `position_id` to
+  `close_one`, which requires a reduce-only market order and already sends its quantity as the close volume);
+  `nautilus-trading-0.69.0/src/algorithm/mod.rs` 460 (`spawn_market` with `reduce_only`), 688 (`reduce_primary_order`
+  publishes `OrderUpdated`), 1039 (`submit_order(order, position_id, client_id)`); `nautilus-live` `LiveNode::
+  add_exec_algorithm` (`node/mod.rs` 3133). Scout claims, not yet spot-checked: the `OrderEmulator` keeps
+  `reduce_only`, `exec_algorithm_id` and the command's `position_id` on release, turns a released LIMIT into a
+  MARKET (`emulator.rs` 1329-1335) and routes a released order with `exec_algorithm_id` to `"{id}.execute"` instead
+  of the risk engine (1594-1598); the sandbox adds a same-side non-reduce-only fill to the order's cached position id
+  on a hedging account; `Position::apply` leaves `avg_px_open` unchanged on a reducing fill. No unrealized PnL exists
+  on the wire today. Architecture decision: netting execution is a NautilusTrader `ExecutionAlgorithm` registered by
+  the engine, so every leg is a NautilusTrader order and a local stop or limit is evaluated against the virtual
+  position when it triggers (contract `docs/netting-execution.md`). No `account-settings.json` exists on this machine,
+  so renaming `warnings` breaks no persisted state.
+- **L34 (2026-12-21, orchestrator and maintainer choice, verbatim).** The Fable 5.2 read-only pass over the T7
+  contract failed before reading anything: the API answered that Fable 5.2 requires usage credits (HTTP 429), which
+  the Pro plan does not include. Question: what to do with the second reading? Choice: "Solo Neon, sin Fable
+  (Recomendado)". The T7 contract is reviewed by Neon only, as T6's was.
+- **L35 (2026-12-21, orchestrator).** Neon on the T7 contract `c4bf657` (`/var/tmp/tickbrew-phase2/review-t7-contract.md`):
+  5 blockers, 6 majors, 4 minors, 2 pre-existing. Spot checks confirmed B2.3 (`node.rs` 865-882 `wire_status` has no
+  name for `Initialized`; the order report path at 1614-1622 raises a fatal error) and M1 (`crates/tickbrew-engine/src/
+  lib.rs` 129-162: the node connects cTrader and is ready before the socket is bound). All accepted; contract
+  rewritten: (B1) one intent at a time per account and instrument, overlapping user commands refused `invalid_state`,
+  triggered held orders queued, the reversal re-checks a flat position before its entry, close legs registered with
+  `closes_position` for CLX adoption; (B2) every close is a spawned or node-built reduce-only leg, market intents and
+  virtual close/keep have no primary (the node builds the legs as `start_close` does), the algorithm only plans
+  released held orders, cut and stopped excess end with `deny_order` (no `reduce_primary_order`, no update in
+  `Initialized`), the primary as last close only when `E = 0` and bounded by the member's open quantity; (B3) two-phase
+  `set` with the node (check, save, apply and emit, then reply); (B4) membership fixed at opening or at the switch,
+  `position_event.virtual_id`, `virtual_position` retained and replayed, closed cycles keep their ids; (B5)
+  `netting_status` line (`unknown`, `not_sent`, `stopped`), `unknown` wins over `incomplete`, retry after `unknown`,
+  lost link marks legs unknown; (M1) cTrader OMS checked at connect, exit 2 for a persisted mismatch; (M2) record
+  `state` values, `netting` omitted on `raw`, balanced mixed close allowed; (M3) CLI `keep` and exit codes by
+  `netting.status`, `stop_in_market: null` on held orders; (M4) idempotency keys, member close refused, cancel/modify
+  after release refused, `set` `invalid_state` → `409`; (M5) closed/mixed fields, unknown when flat on the record only,
+  restart order (`rebuild_orders` before quotes, also fixing pre-existing item 2), restored raw-account netting order
+  stops startup; (M6) adapter cache, OMS, account, instrument and open checks; (m1) `docs/virtualization-settings.md`
+  stops paragraph; (m2) `netting_plan` chunked, 200 members per cycle; (m3) timestamps; (m4) T7c/T7d guard split.
+  Pre-existing item 1 (`Shared::forward` drops an oversized line) stays as recorded in L11. T7a launched on Codex
+  `gpt-6.1-sol` in `../tickbrew-codex61` from `c4bf657` (its scope did not change).
