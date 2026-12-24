@@ -11,7 +11,7 @@ use crate::pb::*;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
 use tokio::net::TcpListener;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::{accept_async, tungstenite::Message as Ws};
 
 pub type P = ProtoOaPayloadType;
@@ -39,7 +39,8 @@ pub struct Script {
     /// entry is left the usual answer applies.
     pub queue: Vec<(u32, ProtoMessage)>,
     /// One-shot: the first request of this payload type stalls its connection. It is logged and not answered,
-    /// and the server reads and sends nothing more on that connection until [`Server::resume`]. Off by default.
+    /// and the server reads and sends nothing more on that connection until a later [`Server::resume`];
+    /// [`Server::kick`] still drops it. Off by default.
     pub stall: Option<u32>,
 }
 
@@ -66,7 +67,7 @@ pub struct Server {
     kick: watch::Sender<u64>,
     push: broadcast::Sender<ProtoMessage>,
     accepted: Arc<Mutex<Vec<Instant>>>,
-    resume: Arc<Notify>,
+    resume: watch::Sender<u64>,
 }
 
 impl Server {
@@ -75,9 +76,10 @@ impl Server {
         self.kick.send_modify(|n| *n += 1);
     }
 
-    /// Lets the connection stalled by [`Script::stall`] read again what had reached the server.
+    /// Lets the connection stalled by [`Script::stall`] read again what had reached the server. Called before a
+    /// stall, it does nothing to it.
     pub fn resume(&self) {
-        self.resume.notify_one();
+        self.resume.send_modify(|n| *n += 1);
     }
 
     /// Sends a message to the client on the current connection(s), uncorrelated.
@@ -401,7 +403,7 @@ async fn handle(
     cfg: Arc<Mutex<Script>>,
     mut kick: watch::Receiver<u64>,
     mut push: broadcast::Receiver<ProtoMessage>,
-    resume: Arc<Notify>,
+    mut resume: watch::Receiver<u64>,
 ) {
     let (mut sink, mut stream) = ws.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ProtoMessage>();
@@ -410,11 +412,15 @@ async fn handle(
             frame = stream.next() => {
                 let Some(Ok(Ws::Binary(b))) = frame else { break };
                 let m = decode_ws(&b).unwrap();
+                // Seen before the message can be observed in the log: only a later resume ends its stall.
+                resume.borrow_and_update();
                 log.lock().unwrap().push((idx, m.clone()));
                 let stalls = cfg.lock().unwrap().stall.take_if(|t| *t == m.payload_type).is_some();
                 if stalls {
-                    resume.notified().await;
-                    continue;
+                    tokio::select! {
+                        _ = resume.changed() => continue,
+                        _ = kick.changed() => break,
+                    }
                 }
                 let queued = {
                     let mut g = cfg.lock().unwrap();
@@ -481,8 +487,7 @@ pub async fn spawn(cfg: Script) -> Server {
     let push_tx = push.clone();
     let accepted = Arc::new(Mutex::new(Vec::new()));
     let accepted_log = accepted.clone();
-    let resume = Arc::new(Notify::new());
-    let resumed = resume.clone();
+    let (resume, resume_rx) = watch::channel(0u64);
     let (l, s) = (log.clone(), script.clone());
     tokio::spawn(async move {
         let mut idx = 0;
@@ -501,7 +506,7 @@ pub async fn spawn(cfg: Script) -> Server {
                 s.clone(),
                 rx,
                 push_tx.subscribe(),
-                resumed.clone(),
+                resume_rx.clone(),
             ));
             idx += 1;
         }

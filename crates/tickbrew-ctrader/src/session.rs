@@ -10,12 +10,16 @@
 //! written.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use prost::Message;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Instant, interval_at, sleep_until, timeout};
@@ -491,7 +495,10 @@ fn dispatch(shared: &Shared, m: ProtoMessage) {
     }
 }
 
-async fn send(ws: &mut Socket, m: &ProtoMessage) -> Result<(), SessionError> {
+async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    m: &ProtoMessage,
+) -> Result<(), SessionError> {
     ws.send(Ws::Binary(encode_ws(m).into()))
         .await
         .map_err(|_| SessionError::Connect("connection closed".into()))
@@ -762,8 +769,8 @@ fn fail_pending(pending: &mut HashMap<String, Pending>) {
 }
 
 // A canceled write always ends this connection: its partially written socket is never reused.
-async fn send_before(
-    ws: &mut Socket,
+async fn send_before<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     m: &ProtoMessage,
     deadline: Instant,
 ) -> Result<(), SessionError> {
@@ -772,9 +779,23 @@ async fn send_before(
         .map_err(|_| SessionError::Connect("connection write timed out".into()))?
 }
 
+/// `event`, but never once `deadline` has passed, also when it passes while the loop is waiting. For the branches
+/// that write: past the deadline they must not win over a frame, and they take nothing.
+async fn in_time<F: Future>(deadline: Instant, event: F) -> F::Output {
+    let mut event = pin!(event);
+    poll_fn(|cx| {
+        if Instant::now() < deadline {
+            event.as_mut().poll(cx)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
 /// Serves one connection until it is lost or every handle is dropped.
-async fn serve(
-    ws: &mut Socket,
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
     rx: &mut mpsc::Receiver<Cmd>,
     pending: &mut HashMap<String, Pending>,
     spots: &mut Spots,
@@ -790,117 +811,136 @@ async fn serve(
     // This reserved id never enters pending; late answers and errors stay private too.
     const PROBE_ID: &str = "tb-silence";
     loop {
-        tokio::select! {
-            _ = sleep_until(received_at + cfg.silence_timeout / 2), if !probed => {
-                probed = true;
-                let probe = wrap(P::ProtoOaVersionReq as u32, &ProtoOaVersionReq::default(), Some(PROBE_ID.into()));
-                if send_before(ws, &probe, received_at + cfg.silence_timeout).await.is_err() {
-                    return End::Lost;
-                }
-            }
-            cmd = rx.recv() => {
-                let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
-                // A release changes the record at once, whatever happens to the write: a reconnect
-                // must never bring the symbols back.
-                if let Effect::Release(ids) = &effect {
-                    for id in ids {
-                        spots.remove(id);
+        let deadline = received_at + cfg.silence_timeout;
+        let frame = if Instant::now() < deadline {
+            // The branches stay unordered, so a flood of frames starves none of them. Those that write end the
+            // turn themselves; only a read frame goes on past this block.
+            tokio::select! {
+                _ = in_time(deadline, sleep_until(received_at + cfg.silence_timeout / 2)), if !probed => {
+                    probed = true;
+                    let probe = wrap(P::ProtoOaVersionReq as u32, &ProtoOaVersionReq::default(), Some(PROBE_ID.into()));
+                    if send_before(ws, &probe, deadline).await.is_err() {
+                        return End::Lost;
                     }
-                    // A subscribe still in flight must not record what was released after it was sent.
-                    for p in pending.values_mut() {
-                        if let Effect::Subscribe { ids: sent, .. } = &mut p.effect {
-                            sent.retain(|s| !ids.contains(s));
-                        }
-                    }
-                }
-                // The caller already gave up (timeout): the request must not reach the wire, except a
-                // release, whose unsubscribe the venue still needs.
-                if reply.is_closed() && !matches!(effect, Effect::Release(_)) {
                     continue;
                 }
-                pending.insert(id, Pending { reply, effect });
-                if send_before(ws, &msg, received_at + cfg.silence_timeout).await.is_err() {
-                    return End::Lost;
+                cmd = in_time(deadline, rx.recv()) => {
+                    let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
+                    // A release changes the record at once, whatever happens to the write: a reconnect
+                    // must never bring the symbols back.
+                    if let Effect::Release(ids) = &effect {
+                        for id in ids {
+                            spots.remove(id);
+                        }
+                        // A subscribe still in flight must not record what was released after it was sent.
+                        for p in pending.values_mut() {
+                            if let Effect::Subscribe { ids: sent, .. } = &mut p.effect {
+                                sent.retain(|s| !ids.contains(s));
+                            }
+                        }
+                    }
+                    // The caller already gave up (timeout): the request must not reach the wire, except a
+                    // release, whose unsubscribe the venue still needs.
+                    if reply.is_closed() && !matches!(effect, Effect::Release(_)) {
+                        continue;
+                    }
+                    pending.insert(id, Pending { reply, effect });
+                    if send_before(ws, &msg, deadline).await.is_err() {
+                        return End::Lost;
+                    }
+                    continue;
                 }
-            }
-            _ = tick.tick() => {
-                // Callers that timed out dropped their receiver; forget their entries, except
-                // subscription changes, whose late answer still decides the subscription set.
-                pending.retain(|_, p| !p.reply.is_closed() || !matches!(p.effect, Effect::None));
-                let hb = wrap(ProtoPayloadType::HeartbeatEvent as u32, &ProtoHeartbeatEvent::default(), None);
-                if send_before(ws, &hb, received_at + cfg.silence_timeout).await.is_err() {
-                    return End::Lost;
+                _ = in_time(deadline, tick.tick()) => {
+                    // Callers that timed out dropped their receiver; forget their entries, except
+                    // subscription changes, whose late answer still decides the subscription set.
+                    pending.retain(|_, p| !p.reply.is_closed() || !matches!(p.effect, Effect::None));
+                    let hb = wrap(ProtoPayloadType::HeartbeatEvent as u32, &ProtoHeartbeatEvent::default(), None);
+                    if send_before(ws, &hb, deadline).await.is_err() {
+                        return End::Lost;
+                    }
+                    continue;
                 }
-            }
-            () = shared.fault_notification() => {
-                #[cfg(feature = "fault-switches")]
-                while let Some(event) = shared.fault.pop() {
-                    match event {
-                        crate::fault::Event::DataToggle => {
-                            if let Some(wire) = shared.fault.toggle_data_now(spots) {
-                                let m = shared.fault.request(wire);
-                                if send_before(ws, &m, received_at + cfg.silence_timeout).await.is_err() {
-                                    return End::Lost;
+                () = in_time(deadline, shared.fault_notification()) => {
+                    #[cfg(feature = "fault-switches")]
+                    while let Some(event) = shared.fault.pop() {
+                        match event {
+                            crate::fault::Event::DataToggle => {
+                                if let Some(wire) = shared.fault.toggle_data_now(spots) {
+                                    let m = shared.fault.request(wire);
+                                    if send_before(ws, &m, deadline).await.is_err() {
+                                        return End::Lost;
+                                    }
                                 }
                             }
-                        }
-                        crate::fault::Event::LinkCut => {
-                            shared.fault.link_cut_now(spots);
-                            return End::Lost;
+                            crate::fault::Event::LinkCut => {
+                                shared.fault.link_cut_now(spots);
+                                return End::Lost;
+                            }
                         }
                     }
+                    continue;
+                }
+                frame = ws.next() => frame,
+                // Only wakes the loop: the deadline is judged at its top.
+                _ = sleep_until(deadline) => continue,
+            }
+        } else {
+            // Past the deadline only a frame already there keeps the link, and it is looked for before anything is
+            // written. The runtime first gets to see its sockets; the read then runs without the cooperative
+            // budget, which could hide a frame that takes many reads.
+            tokio::task::yield_now().await;
+            let Some(frame) = tokio::task::unconstrained(ws.next()).now_or_never() else {
+                return End::Lost;
+            };
+            frame
+        };
+        received_at = Instant::now();
+        probed = false;
+        match frame {
+            Some(Ok(Ws::Binary(b))) => {
+                let Ok(m) = decode_ws(&b) else {
+                    return End::Lost;
+                };
+                if m.client_msg_id.as_deref() == Some(PROBE_ID) {
+                    continue;
+                }
+                #[cfg(feature = "fault-switches")]
+                if shared.fault.is_armed()
+                    && m.client_msg_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("tb-fault-"))
+                    && (m.payload_type == P::ProtoOaSubscribeSpotsRes as u32
+                        || m.payload_type == P::ProtoOaUnsubscribeSpotsRes as u32)
+                {
+                    // Consume the switch's answer without changing the caller's subscription record.
+                    // Venue errors and spots still go through the normal dispatch path.
+                    continue;
+                }
+                let waiting = m.client_msg_id.as_ref().and_then(|id| pending.remove(id));
+                match waiting {
+                    Some(p) => {
+                        // An execution event that answers a request is also published, before the answer
+                        // resolves, so the subscribers (the one owner of execution events) see every event
+                        // of an order in the venue's order. An order error answers the request only.
+                        if m.payload_type == P::ProtoOaExecutionEvent as u32 {
+                            dispatch(shared, m.clone());
+                        }
+                        let result = as_error(&m).map_or(Ok(m), Err);
+                        // ALREADY_SUBSCRIBED is the state a subscription wants: record it so
+                        // a reconnect re-subscribes it.
+                        // For a batch it says nothing about which symbols are subscribed.
+                        let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
+                            && matches!(&p.effect, Effect::Subscribe { single: true, .. });
+                        if result.is_ok() || already {
+                            shared.apply(spots, p.effect);
+                        }
+                        let _ = p.reply.send(result);
+                    }
+                    None => dispatch(shared, m),
                 }
             }
-            // The silence deadline shares this branch with the read: `timeout_at` polls the read first, so a frame
-            // already there wins over the deadline. The branches stay unordered among themselves, so a flood of
-            // frames starves none of them.
-            frame = tokio::time::timeout_at(received_at + cfg.silence_timeout, ws.next()) => {
-                let Ok(frame) = frame else { return End::Lost };
-                received_at = Instant::now();
-                probed = false;
-                match frame {
-                Some(Ok(Ws::Binary(b))) => {
-                    let Ok(m) = decode_ws(&b) else { return End::Lost };
-                    if m.client_msg_id.as_deref() == Some(PROBE_ID) {
-                        continue;
-                    }
-                    #[cfg(feature = "fault-switches")]
-                    if shared.fault.is_armed()
-                        && m.client_msg_id.as_deref().is_some_and(|id| id.starts_with("tb-fault-"))
-                        && (m.payload_type == P::ProtoOaSubscribeSpotsRes as u32
-                            || m.payload_type == P::ProtoOaUnsubscribeSpotsRes as u32)
-                    {
-                        // Consume the switch's answer without changing the caller's subscription record.
-                        // Venue errors and spots still go through the normal dispatch path.
-                        continue;
-                    }
-                    let waiting = m.client_msg_id.as_ref().and_then(|id| pending.remove(id));
-                    match waiting {
-                        Some(p) => {
-                            // An execution event that answers a request is also published, before the answer
-                            // resolves, so the subscribers (the one owner of execution events) see every event
-                            // of an order in the venue's order. An order error answers the request only.
-                            if m.payload_type == P::ProtoOaExecutionEvent as u32 {
-                                dispatch(shared, m.clone());
-                            }
-                            let result = as_error(&m).map_or(Ok(m), Err);
-                            // ALREADY_SUBSCRIBED is the state a subscription wants: record it so
-                            // a reconnect re-subscribes it.
-                            // For a batch it says nothing about which symbols are subscribed.
-                            let already = matches!(&result, Err(SessionError::Remote { code, .. }) if is_already_subscribed(code))
-                                && matches!(&p.effect, Effect::Subscribe { single: true, .. });
-                            if result.is_ok() || already {
-                                shared.apply(spots, p.effect);
-                            }
-                            let _ = p.reply.send(result);
-                        }
-                        None => dispatch(shared, m),
-                    }
-                }
-                Some(Ok(Ws::Close(_)) | Err(_)) | None => return End::Lost,
-                Some(Ok(_)) => {}
-                }
-            },
+            Some(Ok(Ws::Close(_)) | Err(_)) | None => return End::Lost,
+            Some(Ok(_)) => {}
         }
     }
 }
@@ -1750,11 +1790,12 @@ refresh_token = "test"
 #[cfg(test)]
 mod silence_tests {
     use super::*;
-    use std::future::{Future, poll_fn};
-    use std::pin::{Pin, pin};
-    use std::task::Poll;
+    use std::pin::Pin;
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
     use tokio::net::TcpListener;
+    use tokio::task::yield_now;
     use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
     type Venue = WebSocketStream<TcpStream>;
 
@@ -1768,6 +1809,173 @@ mod silence_tests {
             accept_async(tcp).await.unwrap()
         });
         (client.unwrap().0, venue)
+    }
+
+    type Pipe = WebSocketStream<DuplexStream>;
+
+    /// A link in memory, where all that was written is there to be read, whatever the machine's socket buffers
+    /// hold. The client reads at most `read` bytes at a time.
+    async fn pipe(client: DuplexStream, venue: DuplexStream, read: usize) -> (Pipe, Pipe) {
+        let config = WebSocketConfig::default().read_buffer_size(read);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, Some(config)).await,
+            WebSocketStream::from_raw_socket(venue, Role::Server, None).await,
+        )
+    }
+
+    fn command(id: &str) -> (Cmd, oneshot::Receiver<Result<ProtoMessage, SessionError>>) {
+        let (reply, answer) = oneshot::channel();
+        let cmd = Cmd {
+            id: id.into(),
+            msg: wrap(
+                P::ProtoOaVersionReq as u32,
+                &ProtoOaVersionReq::default(),
+                Some(id.into()),
+            ),
+            reply,
+            effect: Effect::None,
+        };
+        (cmd, answer)
+    }
+
+    /// Polls until the loop publishes an event, a few times at most: the link must hold meanwhile.
+    async fn until_an_event<F: Future<Output = End>>(
+        mut serving: Pin<&mut F>,
+        events: &mut broadcast::Receiver<SessionEvent>,
+    ) -> SessionEvent {
+        for _ in 0..10 {
+            assert!(
+                poll_once(serving.as_mut()).await.is_pending(),
+                "the link was lost with a frame there"
+            );
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            yield_now().await;
+        }
+        panic!("the frame was not read");
+    }
+
+    // S2: a frame that takes more reads than the cooperative budget allows, there when the deadline passes,
+    // is read whole.
+    #[tokio::test]
+    async fn big_frame_already_there_keeps_the_link() {
+        // A deadline that passes while the loop waits, and one already past when the loop comes to its top.
+        for silence in [Duration::from_millis(200), Duration::ZERO] {
+            let (client, venue) = duplex(4 << 20);
+            // 1.5 MiB read 4 KiB at a time: 384 reads, three times the budget.
+            let (mut ws, mut venue) = pipe(client, venue, 4 << 10).await;
+            let (shared, mut events) = shared();
+            let cfg = config(silence);
+            let (_tx, mut rx) = mpsc::channel(1);
+            let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+            let mut serving = pin!(serve(
+                &mut ws,
+                &mut rx,
+                &mut pending,
+                &mut spots,
+                &shared,
+                &cfg
+            ));
+            if !silence.is_zero() {
+                assert!(poll_once(serving.as_mut()).await.is_pending());
+                // The probe goes first, so only the read and the deadline are left to happen.
+                pass(silence / 2).await;
+                assert!(poll_once(serving.as_mut()).await.is_pending());
+            }
+            let big = ProtoOaVersionRes {
+                version: "x".repeat(3 << 19),
+                ..Default::default()
+            };
+            let big = wrap(P::ProtoOaVersionRes as u32, &big, None);
+            venue
+                .send(Ws::Binary(encode_ws(&big).into()))
+                .await
+                .unwrap();
+            pass(silence / 2).await;
+            let event = until_an_event(serving.as_mut(), &mut events).await;
+            assert!(matches!(event, SessionEvent::Other(_)), "{event:?}");
+        }
+    }
+
+    // S2: past the deadline, a frame already there is processed before a queued command is written.
+    #[tokio::test]
+    async fn past_the_deadline_the_frame_is_processed_before_the_command() {
+        let silence = Duration::from_millis(50);
+        let (client, venue) = duplex(1 << 20);
+        let (mut ws, mut venue) = pipe(client, venue, 128 << 10).await;
+        let (shared, mut events) = shared();
+        let cfg = config(silence);
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+        let mut serving = pin!(serve(
+            &mut ws,
+            &mut rx,
+            &mut pending,
+            &mut spots,
+            &shared,
+            &cfg
+        ));
+        assert!(poll_once(serving.as_mut()).await.is_pending());
+        for round in 0..30 {
+            // The frame carries the command's id: had the command been taken first, the frame would answer it
+            // and publish nothing.
+            let id = format!("tb-{round}");
+            let (cmd, mut answer) = command(&id);
+            assert!(tx.send(cmd).await.is_ok());
+            venue_sends(&mut venue, Some(&id)).await;
+            pass(silence).await;
+            let event = until_an_event(serving.as_mut(), &mut events).await;
+            assert!(matches!(event, SessionEvent::Other(_)), "{event:?}");
+            assert!(answer.try_recv().is_err(), "round {round}");
+            // And the command is written afterwards.
+            loop {
+                assert!(poll_once(serving.as_mut()).await.is_pending());
+                let Some(Ok(Ws::Binary(b))) = venue.next().await else {
+                    panic!("round {round}: the link closed");
+                };
+                if decode_ws(&b).unwrap().client_msg_id.as_deref() == Some(id.as_str()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // S2: past the deadline no write goes ahead of the frame: none that has to wait loses a live link.
+    #[tokio::test]
+    async fn past_the_deadline_no_write_that_must_wait_loses_a_link_with_a_frame_there() {
+        let silence = Duration::from_millis(50);
+        for round in 0..30 {
+            let (mut client, venue) = duplex(1024);
+            // Full, and the venue never reads: no write of the client finishes.
+            client.write_all(&[0; 1024]).await.unwrap();
+            let (mut ws, mut venue) = pipe(client, venue, 1024).await;
+            let (shared, mut events) = shared();
+            // The probe, the heartbeat and a command are all due, each with a write.
+            let cfg = SessionConfig {
+                heartbeat_interval: silence,
+                ..config(silence)
+            };
+            let (tx, mut rx) = mpsc::channel(1);
+            let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+            let mut serving = pin!(serve(
+                &mut ws,
+                &mut rx,
+                &mut pending,
+                &mut spots,
+                &shared,
+                &cfg
+            ));
+            assert!(poll_once(serving.as_mut()).await.is_pending());
+            assert!(tx.send(command("tb-1").0).await.is_ok());
+            venue_sends(&mut venue, None).await;
+            pass(silence).await;
+            let event = until_an_event(serving.as_mut(), &mut events).await;
+            assert!(
+                matches!(event, SessionEvent::Other(_)),
+                "round {round}: {event:?}"
+            );
+        }
     }
 
     fn shared() -> (Shared, broadcast::Receiver<SessionEvent>) {
@@ -1794,7 +2002,10 @@ mod silence_tests {
         }
     }
 
-    async fn venue_sends(venue: &mut Venue, id: Option<&str>) {
+    async fn venue_sends<S: AsyncRead + AsyncWrite + Unpin>(
+        venue: &mut WebSocketStream<S>,
+        id: Option<&str>,
+    ) {
         let m = wrap(
             P::ProtoOaVersionRes as u32,
             &ProtoOaVersionRes::default(),
@@ -1806,7 +2017,7 @@ mod silence_tests {
     /// Lets `time` and some more go by with nothing polled, then lets the runtime see its sockets and timers.
     async fn pass(time: Duration) {
         std::thread::sleep(time + Duration::from_millis(10));
-        tokio::task::yield_now().await;
+        yield_now().await;
     }
 
     async fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
@@ -1836,20 +2047,20 @@ mod silence_tests {
         for round in 0..30 {
             venue_sends(&mut venue, None).await;
             pass(silence).await;
+            let event = until_an_event(serving.as_mut(), &mut events).await;
             assert!(
-                poll_once(serving.as_mut()).await.is_pending(),
-                "round {round}: the link was lost with a frame there"
-            );
-            assert!(
-                matches!(events.try_recv(), Ok(SessionEvent::Other(_))),
-                "round {round}: the frame was not read"
+                matches!(event, SessionEvent::Other(_)),
+                "round {round}: {event:?}"
             );
         }
         pass(silence).await;
-        assert!(matches!(
-            poll_once(serving.as_mut()).await,
-            Poll::Ready(End::Lost)
-        ));
+        // With nothing there, the loop gives the sockets one turn and ends.
+        let mut ended = poll_once(serving.as_mut()).await;
+        if ended.is_pending() {
+            yield_now().await;
+            ended = poll_once(serving.as_mut()).await;
+        }
+        assert!(matches!(ended, Poll::Ready(End::Lost)));
     }
 
     // S2: frames that keep coming do not keep the other branches waiting.
