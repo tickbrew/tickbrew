@@ -6660,7 +6660,42 @@ fn refused_panic_close_after(
         order.status(),
         OrderStatus::Rejected | OrderStatus::Denied | OrderStatus::Canceled | OrderStatus::Expired
     ) && order.filled_qty().is_zero();
-    refused.then_some((close_id, command_id))
+    // A close submitted since that filled, even in part, is a change: the same volume again is not the refused one.
+    let filled_since = registry(commands).orders.iter().any(|(id, o)| {
+        o.account == account
+            && o.closes_position.as_deref() == Some(position_id.as_str())
+            && cache
+                .order(&ClientOrderId::from(id.as_str()))
+                .is_some_and(|c| c.ts_init() > order.ts_init() && !c.filled_qty().is_zero())
+    });
+    (refused && !filled_since).then_some((close_id, command_id))
+}
+
+/// Settles `act` with the close the venue already refused for the side and volume the position has now: that is
+/// its answer, so nothing is sent or awaited, and only a change asks for another. Returns the action, to announce
+/// it, when its `child_command_id` changed.
+fn clx_take_refusal(
+    act: &mut ClxAct,
+    planned: &mut HashMap<PositionId, (PositionSide, Quantity)>,
+    (close_id, command_id): (ClientOrderId, String),
+    env: &ClxEnv,
+) -> Option<ClxAction> {
+    let ClxWatch::Position { id, close } = &mut act.watch else {
+        return None;
+    };
+    let cache = env.cache.borrow();
+    if let Some(position) = cache.position(id) {
+        planned.insert(*id, (position.side, position.quantity));
+    }
+    *close = Some(close_id);
+    act.adopted = false;
+    act.result = cache
+        .order(&close_id)
+        .map(|o| (ClxOutcome::Rejected, Some(ended_reason(&o, o.status()))));
+    (act.action.child_command_id != command_id).then(|| {
+        act.action.child_command_id = command_id;
+        act.action.clone()
+    })
 }
 
 /// Sends `actions` as `clx_plan` lines that each fit a frame.
@@ -6965,41 +7000,48 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
             let changed = ours
                 && account.recovery_seen
                 && (reduced || account.planned.get(&id) != Some(&now));
-            // A refusal that stops this run is for the side and volume the position has now: only a change from
-            // them asks for another close.
-            if ours && refused.is_some() {
+            // A refusal this run already shows is what it planned last: only a change asks for another close.
+            // One it does not show is taken below, once no action of the position is unanswered.
+            let shown = refused.as_ref().is_some_and(|(_, command_id)| {
+                account
+                    .acts
+                    .iter()
+                    .any(|a| a.action.child_command_id == *command_id)
+            });
+            if ours && shown {
                 account.planned.insert(id, now);
             }
             if !changed
+                || shown
                 || account.acts.iter().any(|a| {
                     matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id)
                         && a.result.is_none()
-                })
-                // A refused close this run does not show yet is adopted below, to be reported. Nothing is sent.
-                || refused.as_ref().is_some_and(|(_, command_id)| {
-                    account
-                        .acts
-                        .iter()
-                        .any(|a| a.action.child_command_id == *command_id)
                 })
             {
                 continue;
             }
         }
-        account.planned.insert(id, now);
         let left = clx_left(account.authority, owner);
+        // Only a position this run may close takes a place in `planned`: one left for its unknown owner has to
+        // count as new once it is known to be TickBrew's.
+        if left.is_none() {
+            account.planned.insert(id, now);
+        }
         let in_flight = if left.is_none() {
-            close_in_flight(&run.commands, &account.def.name, id.as_str()).or(refused)
+            close_in_flight(&run.commands, &account.def.name, id.as_str())
         } else {
             None
         };
+        let refused = refused.filter(|_| left.is_none() && in_flight.is_none());
         let adopted = in_flight.is_some();
         let child = if left.is_some() {
             String::new()
         } else {
-            in_flight.map_or_else(|| run.next_child(), |(_, command_id)| command_id)
+            in_flight
+                .or_else(|| refused.clone())
+                .map_or_else(|| run.next_child(), |(_, command_id)| command_id)
         };
-        account.acts.push(ClxAct {
+        let mut act = ClxAct {
             action: ClxAction {
                 account: account.def.name.clone(),
                 target: ClxTarget::Position,
@@ -7015,7 +7057,11 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
             },
             result: left,
             adopted,
-        });
+        };
+        if let Some(refusal) = refused {
+            clx_take_refusal(&mut act, &mut account.planned, refusal, env);
+        }
+        account.acts.push(act);
     }
 }
 
@@ -7308,17 +7354,21 @@ fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv, rep
             ));
             continue;
         }
+        let in_flight = close_in_flight(&run.commands, &account.def.name, id.as_str());
+        // A refusal already known is the answer, whether or not the client is connected now.
+        if in_flight.is_none()
+            && let Some(refusal) = catch_up_seq.and_then(|seq| {
+                refused_panic_close_after(&run.commands, &account.def.name, seq, id, env)
+            })
+        {
+            announce.extend(clx_take_refusal(act, &mut account.planned, refusal, env));
+            continue;
+        }
         if offline {
             act.result = Some(clx_not_connected());
             continue;
         }
-        if let Some((close_id, command_id)) =
-            close_in_flight(&run.commands, &account.def.name, id.as_str()).or_else(|| {
-                catch_up_seq.and_then(|seq| {
-                    refused_panic_close_after(&run.commands, &account.def.name, seq, id, env)
-                })
-            })
-        {
+        if let Some((close_id, command_id)) = in_flight {
             *close = Some(close_id);
             act.adopted = true;
             if act.action.child_command_id != command_id {
@@ -13556,48 +13606,6 @@ mod tests {
     }
 
     #[test]
-    fn clx_a_run_adopting_a_refusal_for_a_grown_volume_closes_once_when_it_shrinks() {
-        let sent = capture_trading_commands();
-        let (cache, target) = cache_with_position(STRATEGY_ID);
-        add_limit(&cache, "resting", STRATEGY_ID);
-        accepted(&cache, "resting");
-        let clx = Clx::new(cache);
-        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
-        let mut a = clx.start("a", LONG);
-        let mut b = clx.start("b", LONG);
-        set_link(&clx, "SIM-001", LinkState::Current, true);
-        assert!(!clx_step(&mut b, &clx.env(LONG)));
-        // P grows to 3 while B waits in the cancel phase; A sends C2 for 3 and it is refused.
-        venue_fill(&clx, &target, OrderSide::Buy, "1", 30);
-        a.accounts[0].since -= LONG;
-        assert!(!clx_step(&mut a, &clx.env(LONG)));
-        let closes = closes_for(&sent, &target);
-        assert_eq!(closes.len(), 1);
-        assert_eq!(closes[0].1, Quantity::from("3"));
-        refuse_sent_close(&clx, closes[0].0);
-        // B enters the close phase and adopts C2; A is done.
-        b.accounts[0].since -= LONG;
-        assert!(!clx_step(&mut b, &clx.env(LONG)));
-        assert_eq!(b.accounts[0].phase, ClxPhase::Close);
-        a.accounts[0].since -= LONG;
-        assert!(clx_step(&mut a, &clx.env(LONG)));
-        venue_fill(&clx, &target, OrderSide::Sell, "1", 40);
-        assert!(!clx_step(&mut b, &clx.env(LONG)));
-        let closes = closes_for(&sent, &target);
-        assert_eq!(closes.len(), 2);
-        assert_eq!(closes[1].1, Quantity::from("2"));
-        refuse_sent_close(&clx, closes[1].0);
-        let mut done = false;
-        for _ in 0..5 {
-            if !done {
-                done = clx_step(&mut b, &clx.env(LONG));
-            }
-        }
-        assert!(done);
-        assert_eq!(closes_for(&sent, &target).len(), 2);
-    }
-
-    #[test]
     fn clx_a_run_that_left_a_position_unknown_shows_the_refusal_another_one_got() {
         let sent = capture_trading_commands();
         let (cache, target) = cache_with_position("EXTERNAL");
@@ -13717,6 +13725,339 @@ mod tests {
             assert!(!clx_step(&mut newer, &clx.env(LONG)));
         }
         assert_eq!(closes_for(&sent, &target).len(), 2);
+    }
+
+    /// The close fills `quantity` and the venue cancels the rest of it.
+    fn end_close_partially(clx: &Clx, id: ClientOrderId, target: &str, quantity: &str) {
+        fill_intent_test_close_quantity(clx, id, target, Quantity::from(quantity));
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    id,
+                    UUID4::new(),
+                    31u64.into(),
+                    31u64.into(),
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .unwrap();
+        registry(&clx.commands)
+            .orders
+            .get_mut(id.as_str())
+            .unwrap()
+            .closed = true;
+    }
+
+    /// Registers an execution client of the account that is not connected.
+    fn go_offline(clx: &mut Clx) {
+        let clock: Rc<RefCell<dyn nautilus_common::clock::Clock>> =
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let mut engine = nautilus_execution::engine::ExecutionEngine::new(
+            Rc::clone(&clock),
+            Rc::clone(&clx.cache),
+            None,
+        );
+        engine
+            .register_client(Box::new(
+                nautilus_execution::engine::stubs::StubExecutionClient::new(
+                    ClientId::new("SIM1"),
+                    AccountId::from("SIM1-001"),
+                    Venue::new("SIM1"),
+                    OmsType::Hedging,
+                    Some(clock),
+                ),
+            ))
+            .unwrap();
+        clx.exec = Some(Rc::new(RefCell::new(engine)));
+    }
+
+    /// The results of `target` as `(child_command_id, outcome)`.
+    fn results_of(results: &[serde_json::Value], target: &str) -> Vec<(String, String)> {
+        results
+            .iter()
+            .filter(|r| r["action"]["target_id"] == target)
+            .map(|r| {
+                (
+                    r["action"]["child_command_id"].as_str().unwrap().into(),
+                    r["outcome"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    fn command_of(clx: &Clx, id: ClientOrderId) -> String {
+        registry(&clx.commands).orders[id.as_str()]
+            .command_id
+            .clone()
+    }
+
+    #[test]
+    fn clx_a_refusal_hidden_by_an_unanswered_close_is_shown_after_it() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        clx_test_position(&clx, "unanswered", Owner::Tickbrew, &dev_account());
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut a = clx.start("a", LONG);
+        let mut b = clx.start("b", LONG);
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        b.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        // Before B looks again: its close is refused, P grows, A sends another and it is refused too.
+        let c1 = closes_for(&sent, &target)[0].0;
+        refuse_sent_close(&clx, c1);
+        venue_fill(&clx, &target, OrderSide::Buy, "1", 30);
+        a.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut a, &clx.env(LONG)));
+        let c2 = closes_for(&sent, &target)[1].0;
+        refuse_sent_close(&clx, c2);
+        clx.plans();
+        for _ in 0..5 {
+            assert!(!clx_step(&mut b, &clx.env(LONG)));
+        }
+        let c2_command = command_of(&clx, c2);
+        assert_eq!(
+            clx.plans()
+                .iter()
+                .filter(|a| a.child_command_id == c2_command)
+                .count(),
+            1
+        );
+        assert_eq!(closes_for(&sent, &target).len(), 2);
+        b.accounts[0].since -= LONG;
+        assert!(clx_step(&mut b, &clx.env(LONG)));
+        let (results, _) = summary(&mut clx);
+        assert_eq!(
+            results_of(&results, &target),
+            [
+                (command_of(&clx, c1), "rejected".into()),
+                (c2_command, "rejected".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn clx_a_refused_close_first_seen_late_or_offline_is_rejected() {
+        for ending in ["late", "offline"] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            clx_test_position(&clx, "unanswered", Owner::Tickbrew, &dev_account());
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let mut a = clx.start("a", LONG);
+            let mut b = clx.start("b", LONG);
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            b.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut b, &clx.env(LONG)));
+            // B's close fills in part; A sends one for what remains and it is refused.
+            let c1 = closes_for(&sent, &target)[0].0;
+            end_close_partially(&clx, c1, &target, "1");
+            a.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut a, &clx.env(LONG)));
+            let c2 = closes_for(&sent, &target)[1].0;
+            refuse_sent_close(&clx, c2);
+            clx.plans();
+            if ending == "offline" {
+                go_offline(&mut clx);
+                assert!(!clx_step(&mut b, &clx.env(LONG)));
+            }
+            b.accounts[0].since -= LONG;
+            assert!(clx_step(&mut b, &clx.env(LONG)), "{ending}");
+            let (results, _) = summary(&mut clx);
+            assert_eq!(
+                results_of(&results, &target),
+                [
+                    (command_of(&clx, c1), "rejected".into()),
+                    (command_of(&clx, c2), "rejected".into())
+                ],
+                "{ending}"
+            );
+            assert_eq!(closes_for(&sent, &target).len(), 2, "{ending}");
+        }
+    }
+
+    #[test]
+    fn clx_a_refused_close_taken_entering_the_close_phase_is_settled_at_once() {
+        for ending in ["closed", "offline", "newer"] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            add_limit(&cache, "resting", STRATEGY_ID);
+            accepted(&cache, "resting");
+            let mut clx = Clx::new(cache);
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let mut a = clx.start("a", LONG);
+            let mut b = clx.start("b", LONG);
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            assert!(!clx_step(&mut b, &clx.env(LONG)));
+            a.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut a, &clx.env(LONG)));
+            let c2 = closes_for(&sent, &target)[0].0;
+            refuse_sent_close(&clx, c2);
+            a.accounts[0].since -= LONG;
+            assert!(clx_step(&mut a, &clx.env(LONG)));
+            while clx.rx.try_recv().is_ok() {}
+            if ending == "offline" {
+                go_offline(&mut clx);
+            }
+            b.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut b, &clx.env(LONG)));
+            // What happens next says nothing about the close that was already refused.
+            if ending == "closed" {
+                venue_fill(&clx, &target, OrderSide::Sell, "2", 40);
+            } else if ending == "newer" {
+                let mut newer = clx.start("newer", LONG);
+                newer.accounts[0].since -= LONG;
+                assert!(!clx_step(&mut newer, &clx.env(LONG)));
+                assert_eq!(closes_for(&sent, &target).len(), 2);
+            }
+            assert!(clx_step(&mut b, &clx.env(LONG)), "{ending}");
+            let (results, _) = summary(&mut clx);
+            assert_eq!(
+                results_of(&results, &target),
+                [(command_of(&clx, c2), "rejected".into())],
+                "{ending}"
+            );
+            assert_eq!(
+                closes_for(&sent, &target).len(),
+                1 + usize::from(ending == "newer"),
+                "{ending}"
+            );
+        }
+    }
+
+    #[test]
+    fn clx_a_run_that_saw_its_adopted_close_refused_does_not_take_a_newer_one() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        add_limit(&cache, "resting", STRATEGY_ID);
+        accepted(&cache, "resting");
+        let mut clx = Clx::new(cache);
+        clx_test_position(&clx, "unanswered", Owner::Tickbrew, &dev_account());
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut a = clx.start("a", LONG);
+        let mut b = clx.start("b", LONG);
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        a.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut a, &clx.env(LONG)));
+        // B adopts A's close while it is in flight.
+        b.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        assert_eq!(b.accounts[0].phase, ClxPhase::Close);
+        assert_eq!(closes_for(&sent, &target).len(), 1);
+        let c2 = closes_for(&sent, &target)[0].0;
+        refuse_sent_close(&clx, c2);
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        // A new request sends its own close; the older run has its answer and does not wait on this one.
+        let mut newer = clx.start("newer", LONG);
+        newer.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut newer, &clx.env(LONG)));
+        assert_eq!(closes_for(&sent, &target).len(), 2);
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        clx.plans();
+        b.accounts[0].since -= LONG;
+        assert!(clx_step(&mut b, &clx.env(LONG)));
+        let (results, _) = summary(&mut clx);
+        assert_eq!(
+            results_of(&results, &target),
+            [(command_of(&clx, c2), "rejected".into())]
+        );
+    }
+
+    #[test]
+    fn clx_a_position_of_unknown_owner_after_the_catch_up_gets_its_close_once_known() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let settings = own_settings(Authority::Own);
+        let env = || {
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            env
+        };
+        let mut run = clx_start(
+            &PanicSpec {
+                command_id: "owner".into(),
+                accounts: vec![dev_account()],
+                commands: Arc::clone(&clx.commands),
+            },
+            &env(),
+        );
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &env()));
+        // The position appears after the catch-up, its owner not yet known.
+        clx_test_position(&clx, "late", Owner::Unknown, &dev_account());
+        assert!(!clx_step(&mut run, &env()));
+        assert!(closes_for(&sent, "late").is_empty());
+        registry(&clx.commands)
+            .ownership
+            .decided
+            .insert(("SIM-001".into(), "late".into(), 1), Owner::Tickbrew);
+        for _ in 0..5 {
+            assert!(!clx_step(&mut run, &env()));
+        }
+        assert_eq!(closes_for(&sent, "late").len(), 1);
+    }
+
+    #[test]
+    fn clx_a_close_filled_in_part_after_the_refusal_asks_for_another() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        add_limit(&cache, "resting", STRATEGY_ID);
+        accepted(&cache, "resting");
+        let clx = Clx::new(cache);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut a = clx.start("a", LONG);
+        let mut b = clx.start("b", LONG);
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        a.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut a, &clx.env(LONG)));
+        refuse_sent_close(&clx, closes_for(&sent, &target)[0].0);
+        a.accounts[0].since -= LONG;
+        assert!(clx_step(&mut a, &clx.env(LONG)));
+        // P grows to 3 and a client's close fills 1: it has the refused volume again.
+        venue_fill(&clx, &target, OrderSide::Buy, "1", 30);
+        registry(&clx.commands).orders.insert(
+            "client-close".into(),
+            open_close_record(&target, "client-command"),
+        );
+        start_close(
+            &CloseSpec {
+                command_id: "client-command".into(),
+                client_order_id: "client-close".into(),
+                account: dev_account(),
+                position_id: target.clone(),
+                commands: Arc::clone(&clx.commands),
+            },
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &clx.out,
+            false,
+            false,
+        )
+        .unwrap();
+        end_close_partially(&clx, ClientOrderId::from("client-close"), &target, "1");
+        b.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut b, &clx.env(LONG)));
+        let closes = closes_for(&sent, &target);
+        assert_eq!(closes.len(), 3);
+        assert_eq!(closes[2].1, Quantity::from("2"));
+        refuse_sent_close(&clx, closes[2].0);
+        for _ in 0..5 {
+            clx_step(&mut b, &clx.env(LONG));
+        }
+        assert_eq!(closes_for(&sent, &target).len(), 3);
     }
 
     #[test]
