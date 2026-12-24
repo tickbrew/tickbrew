@@ -6186,3 +6186,189 @@ fn external_orders_cli_and_gateway_outcomes_and_auth() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+fn cli_command(addr: std::net::SocketAddr, token: &str, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_tickbrew"));
+    cmd.args(args)
+        .env_remove("TICKBREW_SERVER")
+        .env_remove("TICKBREW_TOKEN")
+        .env("TICKBREW_SERVER", format!("http://{addr}"))
+        .env("TICKBREW_TOKEN", token)
+        .stdin(std::process::Stdio::null());
+    cmd
+}
+
+fn cli_run(addr: std::net::SocketAddr, token: &str, args: &[&str]) -> std::process::Output {
+    let out = cli_command(addr, token, args)
+        .output()
+        .expect("run tickbrew");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "the CLI panicked: {err}");
+    out
+}
+
+fn one_json_line(bytes: &[u8], stream: &str) -> Value {
+    let text = String::from_utf8_lossy(bytes);
+    assert_eq!(
+        text.lines().count(),
+        1,
+        "one {stream} line expected: {text:?}"
+    );
+    serde_json::from_str(text.trim()).unwrap()
+}
+
+struct CliWatch {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl CliWatch {
+    fn start(addr: std::net::SocketAddr, token: &str, path: &str) -> Self {
+        let mut child = cli_command(addr, token, &["watch", path])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn tickbrew watch");
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let _ = tx.send(line);
+            }
+        });
+        Self { child, lines }
+    }
+
+    fn next(&self) -> Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(10))
+            .expect("watch line within 10 s");
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    }
+}
+
+impl Drop for CliWatch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn cli_read_of_a_simulated_account_link_reports_not_found() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+
+    let link = cli_run(
+        server.addr,
+        "dev-alice",
+        &["read", "adapter:/sim/TickBrew/sim/SIM-001/link"],
+    );
+    let other_404 = cli_run(
+        server.addr,
+        "dev-alice",
+        &[
+            "read",
+            "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/XYZ/quotes",
+        ],
+    );
+
+    assert_eq!(link.status.code(), Some(3), "{link:?}");
+    assert_eq!(link.status.code(), other_404.status.code());
+    assert!(link.stdout.is_empty(), "{link:?}");
+    assert!(other_404.stdout.is_empty(), "{other_404:?}");
+
+    let link_err = one_json_line(&link.stderr, "stderr");
+    let other_err = one_json_line(&other_404.stderr, "stderr");
+    assert_eq!(
+        link_err,
+        json!({"error":{"code":"not_found","message":"no link reported yet"}})
+    );
+    assert_eq!(link_err["error"]["code"], other_err["error"]["code"]);
+    let keys = |v: &Value| {
+        v.as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(keys(&link_err), keys(&other_err));
+    assert_eq!(keys(&link_err["error"]), keys(&other_err["error"]));
+}
+
+#[test]
+fn cli_reads_and_watches_venue_link_and_sees_link_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let account = "adapter:/sim/TickBrew/sim/SIM-001";
+    let cli_path = "adapter:/sim/TickBrew/sim/SIM-001/link";
+    let http_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/link";
+
+    writeln!(
+        stub.writer,
+        "{}",
+        json!({"v":1,"type":"account_link","account":"SIM-001","state":"catching_up","connected":true,"ts_event":5})
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if server.get(http_path, Some("dev-alice")).0 == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial link was not applied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let initial_read = cli_run(server.addr, "dev-alice", &["read", cli_path]);
+    assert_eq!(initial_read.status.code(), Some(0), "{initial_read:?}");
+    assert!(initial_read.stderr.is_empty(), "{initial_read:?}");
+    assert_eq!(
+        one_json_line(&initial_read.stdout, "stdout"),
+        json!({"path":account,"state":"catching_up","connected":true,"ts_event":5})
+    );
+
+    let mut watch = CliWatch::start(server.addr, "dev-alice", cli_path);
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"catching_up","connected":true,"ts_event":5})
+    );
+
+    writeln!(
+        stub.writer,
+        "{}",
+        json!({"v":1,"type":"account_link","account":"SIM-001","state":"current","connected":true,"ts_event":6})
+    )
+    .unwrap();
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"current","connected":true,"ts_event":6})
+    );
+
+    stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stub);
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"unknown","connected":false,"ts_event":6})
+    );
+
+    let lost_read = cli_run(server.addr, "dev-alice", &["read", cli_path]);
+    assert_eq!(lost_read.status.code(), Some(0), "{lost_read:?}");
+    assert!(lost_read.stderr.is_empty(), "{lost_read:?}");
+    assert_eq!(
+        one_json_line(&lost_read.stdout, "stdout"),
+        json!({"path":account,"state":"unknown","connected":false,"ts_event":6})
+    );
+    assert!(
+        watch.child.try_wait().unwrap().is_none(),
+        "watch exited unexpectedly"
+    );
+    assert!(
+        watch.lines.try_recv().is_err(),
+        "expected no extra link message after unknown"
+    );
+}

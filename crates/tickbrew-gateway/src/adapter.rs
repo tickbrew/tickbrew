@@ -4326,6 +4326,192 @@ mod netting_tests {
         assert_eq!(f.read("link").await["state"], "current");
     }
 
+    #[tokio::test]
+    async fn the_link_follows_an_account_rename() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        f.engine(&[link_line("current", true, 5)]).await;
+        let mut old_watch = f.watch("link").await;
+        assert_eq!(old_watch.initial, vec![link_message("current", true, 5)]);
+
+        let new_account = "adapter:/sim/TickBrew/sim/NEW";
+        let new_base = "/sim/TickBrew/sim/NEW";
+        let renamed = json!({"v":1,"type":"account_update","account":{"account":"SIM-001",
+            "adapter":"sim","broker":"TickBrew","environment":"sim","number":"NEW","oms":"hedging",
+            "currency":"USD"},"instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.01",
+            "price_precision":2,"size_increment":"1","size_precision":0,"quote_currency":"USD",
+            "lot_size":null,"description":null,"attributes":{},"accounts":["SIM-001"]}]});
+        let apply_after_rename = |lines: &[Value], seq: u64| {
+            let mut text = String::new();
+            for line in lines {
+                text.push_str(&format!("{line}\n"));
+            }
+            let marker = json!({"v":1,"type":"account_balance","account":"SIM-001",
+                "currency":"USD","balance":"1","ts_event":seq});
+            text.push_str(&format!("{marker}\n"));
+            text
+        };
+
+        let text = apply_after_rename(&[renamed], 999);
+        f.to_gateway.write_all(text.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f
+                .directory
+                .balance(new_account)
+                .is_none_or(|b| b["ts_event"] != 999)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("rename applied");
+        assert!(
+            old_watch.rx.try_recv().is_err(),
+            "rename alone publishes no link change"
+        );
+
+        let expected_link = json!({"state":"current","connected":true,"ts_event":5});
+        assert_eq!(
+            f.adapter
+                .read(&caller, &format!("{new_base}/link"), "")
+                .await
+                .unwrap(),
+            json!({"path":new_account,"state":"current","connected":true,"ts_event":5})
+        );
+        for sub in [
+            new_base.to_owned(),
+            format!("{new_base}/positions"),
+            format!("{new_base}/raw_positions"),
+            format!("{new_base}/orders"),
+        ] {
+            let body = f.adapter.read(&caller, &sub, "").await.unwrap();
+            assert_eq!(body["link"], expected_link, "body for {sub}: {body}");
+        }
+
+        let old_link_err = f
+            .adapter
+            .read(&caller, &format!("{BASE}/link"), "")
+            .await
+            .unwrap_err();
+        let old_balance_err = f
+            .adapter
+            .read(&caller, &format!("{BASE}/balance"), "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                old_link_err.status.as_u16(),
+                old_link_err.code,
+                old_link_err.message.as_str()
+            ),
+            (
+                404,
+                "not_found",
+                format!("unknown account {ACCOUNT}").as_str()
+            )
+        );
+        assert_eq!(
+            (old_link_err.status, old_link_err.code, old_link_err.message),
+            (
+                old_balance_err.status,
+                old_balance_err.code,
+                old_balance_err.message
+            )
+        );
+        let old_watch_err = f
+            .adapter
+            .watch(&caller, &format!("{BASE}/link"))
+            .await
+            .err()
+            .expect("watch on old link path must fail");
+        let old_balance_watch_err = f
+            .adapter
+            .watch(&caller, &format!("{BASE}/balance"))
+            .await
+            .err()
+            .expect("watch on old balance path must fail");
+        assert_eq!(
+            (
+                old_watch_err.status,
+                old_watch_err.code,
+                old_watch_err.message
+            ),
+            (
+                old_balance_watch_err.status,
+                old_balance_watch_err.code,
+                old_balance_watch_err.message
+            )
+        );
+
+        let mut new_watch = f
+            .adapter
+            .watch(&caller, &format!("{new_base}/link"))
+            .await
+            .unwrap();
+        assert_eq!(
+            new_watch.initial,
+            vec![
+                json!({"type":"link","path":new_account,"state":"current","connected":true,"ts_event":5})
+            ]
+        );
+
+        let text = apply_after_rename(&[link_line("incomplete", false, 6)], 1000);
+        f.to_gateway.write_all(text.as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f
+                .directory
+                .balance(new_account)
+                .is_none_or(|b| b["ts_event"] != 1000)
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("post-rename link change applied");
+        let changed = json!({"type":"link","path":new_account,"state":"incomplete","connected":false,"ts_event":6});
+        assert_eq!(*new_watch.rx.try_recv().unwrap(), changed);
+        assert_eq!(*old_watch.rx.try_recv().unwrap(), changed);
+        assert_eq!(
+            f.adapter
+                .read(&caller, &format!("{new_base}/link"), "")
+                .await
+                .unwrap(),
+            json!({"path":new_account,"state":"incomplete","connected":false,"ts_event":6})
+        );
+
+        f.lose_link().await;
+        let lost = json!({"type":"link","path":new_account,"state":"unknown","connected":false,"ts_event":6});
+        assert_eq!(*new_watch.rx.try_recv().unwrap(), lost);
+        assert!(
+            new_watch.rx.try_recv().is_err(),
+            "published once on new watch"
+        );
+        assert_eq!(*old_watch.rx.try_recv().unwrap(), lost);
+        assert!(
+            old_watch.rx.try_recv().is_err(),
+            "published once on old watch"
+        );
+        assert_eq!(
+            f.adapter
+                .read(&caller, &format!("{new_base}/link"), "")
+                .await
+                .unwrap(),
+            json!({"path":new_account,"state":"unknown","connected":false,"ts_event":6})
+        );
+        let lost_link = json!({"state":"unknown","connected":false,"ts_event":6});
+        for sub in [
+            new_base.to_owned(),
+            format!("{new_base}/positions"),
+            format!("{new_base}/raw_positions"),
+            format!("{new_base}/orders"),
+        ] {
+            let body = f.adapter.read(&caller, &sub, "").await.unwrap();
+            assert_eq!(body["link"], lost_link, "lost body for {sub}: {body}");
+        }
+    }
+
     /// The engine's side of the socket under a second handle: it writes without yielding to the Gateway's
     /// tasks, and `shutdown(Read)` on it makes the Gateway's next write fail while the engine can still write.
     fn peer_socket(
