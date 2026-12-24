@@ -33,6 +33,15 @@ A catch-up starts on `Connected` whenever the state is not `current` (a lost `Di
 on `Lagged` with the link up. `Fatal` or a closed session ends the retries. `incomplete` becomes `current` with the next catch-up
 that agrees, except for what the startup left out of an open order (below).
 
+## Noticing a silent loss
+
+A link can die without a close or a reset (network gone, suspended router). A write then still succeeds into the socket's buffer,
+so the session measures what it receives. `SessionConfig::silence_timeout` (default 30 s) counts from the last frame of any
+kind received on the connection: after half of it the session sends one `ProtoOAVersionReq` (read only, no account), and when
+the whole of it passes with nothing received the connection is lost and takes the ordinary path (`Disconnected`, then the backoff). A write
+that does not finish within the same time is a lost connection too. Until then the last known state is shown as current: at most
+the silence timeout.
+
 ## Window
 
 From the last venue time the client is known to be complete at, minus 60 s, to the local time plus 60 s (the local clock may be
