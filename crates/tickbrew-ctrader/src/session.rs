@@ -162,6 +162,8 @@ pub struct SessionConfig {
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub heartbeat_interval: Duration,
+    /// Maximum time without any received frame before the connection is lost.
+    pub silence_timeout: Duration,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
 }
@@ -174,6 +176,7 @@ impl SessionConfig {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_secs(10),
+            silence_timeout: Duration::from_secs(30),
             backoff_initial: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
         }
@@ -758,6 +761,17 @@ fn fail_pending(pending: &mut HashMap<String, Pending>) {
     }
 }
 
+// A canceled write always ends this connection: its partially written socket is never reused.
+async fn send_before(
+    ws: &mut Socket,
+    m: &ProtoMessage,
+    deadline: Instant,
+) -> Result<(), SessionError> {
+    tokio::time::timeout_at(deadline, send(ws, m))
+        .await
+        .map_err(|_| SessionError::Connect("connection write timed out".into()))?
+}
+
 /// Serves one connection until it is lost or every handle is dropped.
 async fn serve(
     ws: &mut Socket,
@@ -765,11 +779,26 @@ async fn serve(
     pending: &mut HashMap<String, Pending>,
     spots: &mut Spots,
     shared: &Shared,
-    heartbeat: Duration,
+    cfg: &SessionConfig,
 ) -> End {
-    let mut tick = interval_at(Instant::now() + heartbeat, heartbeat);
+    let mut tick = interval_at(
+        Instant::now() + cfg.heartbeat_interval,
+        cfg.heartbeat_interval,
+    );
+    let mut received_at = Instant::now();
+    let mut probed = false;
+    // This reserved id never enters pending; late answers and errors stay private too.
+    const PROBE_ID: &str = "tb-silence";
     loop {
         tokio::select! {
+            _ = sleep_until(received_at + cfg.silence_timeout) => return End::Lost,
+            _ = sleep_until(received_at + cfg.silence_timeout / 2), if !probed => {
+                probed = true;
+                let probe = wrap(P::ProtoOaVersionReq as u32, &ProtoOaVersionReq::default(), Some(PROBE_ID.into()));
+                if send_before(ws, &probe, received_at + cfg.silence_timeout).await.is_err() {
+                    return End::Lost;
+                }
+            }
             cmd = rx.recv() => {
                 let Some(Cmd { id, msg, reply, effect }) = cmd else { return End::Dropped };
                 // A release changes the record at once, whatever happens to the write: a reconnect
@@ -791,7 +820,7 @@ async fn serve(
                     continue;
                 }
                 pending.insert(id, Pending { reply, effect });
-                if send(ws, &msg).await.is_err() {
+                if send_before(ws, &msg, received_at + cfg.silence_timeout).await.is_err() {
                     return End::Lost;
                 }
             }
@@ -800,7 +829,7 @@ async fn serve(
                 // subscription changes, whose late answer still decides the subscription set.
                 pending.retain(|_, p| !p.reply.is_closed() || !matches!(p.effect, Effect::None));
                 let hb = wrap(ProtoPayloadType::HeartbeatEvent as u32, &ProtoHeartbeatEvent::default(), None);
-                if send(ws, &hb).await.is_err() {
+                if send_before(ws, &hb, received_at + cfg.silence_timeout).await.is_err() {
                     return End::Lost;
                 }
             }
@@ -811,7 +840,7 @@ async fn serve(
                         crate::fault::Event::DataToggle => {
                             if let Some(wire) = shared.fault.toggle_data_now(spots) {
                                 let m = shared.fault.request(wire);
-                                if send(ws, &m).await.is_err() {
+                                if send_before(ws, &m, received_at + cfg.silence_timeout).await.is_err() {
                                     return End::Lost;
                                 }
                             }
@@ -823,9 +852,15 @@ async fn serve(
                     }
                 }
             }
-            frame = ws.next() => match frame {
+            frame = ws.next() => {
+                received_at = Instant::now();
+                probed = false;
+                match frame {
                 Some(Ok(Ws::Binary(b))) => {
                     let Ok(m) = decode_ws(&b) else { return End::Lost };
+                    if m.client_msg_id.as_deref() == Some(PROBE_ID) {
+                        continue;
+                    }
                     #[cfg(feature = "fault-switches")]
                     if shared.fault.is_armed()
                         && m.client_msg_id.as_deref().is_some_and(|id| id.starts_with("tb-fault-"))
@@ -861,6 +896,7 @@ async fn serve(
                 }
                 Some(Ok(Ws::Close(_)) | Err(_)) | None => return End::Lost,
                 Some(Ok(_)) => {}
+                }
             },
         }
     }
@@ -1032,15 +1068,7 @@ async fn run(
     let mut spots = Spots::new();
     loop {
         if matches!(
-            serve(
-                &mut ws,
-                &mut rx,
-                &mut pending,
-                &mut spots,
-                &shared,
-                cfg.heartbeat_interval
-            )
-            .await,
+            serve(&mut ws, &mut rx, &mut pending, &mut spots, &shared, &cfg).await,
             End::Dropped
         ) {
             close(&shared, &mut rx, &mut pending, None);
@@ -1180,6 +1208,11 @@ impl Session {
         if cfg.heartbeat_interval.is_zero() {
             return Err(SessionError::Refused(
                 "the heartbeat interval must not be zero".into(),
+            ));
+        }
+        if cfg.silence_timeout.is_zero() {
+            return Err(SessionError::Refused(
+                "the silence timeout must not be zero".into(),
             ));
         }
         // A zero backoff would spin; the initial delay never exceeds the maximum.

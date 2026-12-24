@@ -1756,3 +1756,126 @@ async fn a_dropped_request_with_id_keeps_its_id_reserved_and_is_never_resent() {
         vec![Some("O-close-drop".to_string())]
     );
 }
+
+// T11d / S2, S13: silence takes the ordinary lost-link path, without replaying requests.
+#[tokio::test]
+async fn silence_disconnects_reconnects_and_never_resends_an_inflight_request() {
+    let s = spawn(Script {
+        silent: vec![P::ProtoOaTraderReq as u32, P::ProtoOaVersionReq as u32],
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let silence = Duration::from_millis(600);
+    let session = Session::connect(
+        SessionConfig {
+            silence_timeout: silence,
+            heartbeat_interval: Duration::from_millis(80),
+            request_timeout: Duration::from_secs(5),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    let mut events = session.subscribe_events();
+    let started = Instant::now();
+    let pending = tokio::spawn({
+        let session = session.clone();
+        async move { session.trader().await }
+    });
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Disconnected).then_some(())
+    })
+    .await;
+    let elapsed = started.elapsed();
+    eprintln!("silent disconnect after {elapsed:?} (timeout {silence:?})");
+    assert!(
+        elapsed >= silence - Duration::from_millis(100),
+        "{elapsed:?}"
+    );
+    assert!(elapsed < silence + Duration::from_secs(1), "{elapsed:?}");
+    assert!(
+        matches!(pending.await.unwrap(), Err(SessionError::UnknownOutcome {
+        reason: UnknownReason::ConnectionLost, client_msg_id,
+    }) if !client_msg_id.is_empty())
+    );
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Connected).then_some(())
+    })
+    .await;
+    assert_eq!(session.state(), ConnState::Connected);
+    assert_eq!(
+        s.types_on(0)
+            .iter()
+            .filter(|&&t| t == P::ProtoOaVersionReq as u32)
+            .count(),
+        1
+    );
+    assert_eq!(s.count(P::ProtoOaTraderReq as u32), 1);
+    assert!(s.accepted_connections() >= 2);
+}
+
+// T11d / S13: success and error probe answers are private and both prove liveness.
+#[tokio::test]
+async fn silence_probe_answers_keep_the_link_alive_and_are_consumed() {
+    for answer in [
+        wrap(
+            P::ProtoOaVersionRes as u32,
+            &ProtoOaVersionRes::default(),
+            Some(String::new()),
+        ),
+        wrap(
+            P::ProtoOaErrorRes as u32,
+            &ProtoOaErrorRes {
+                error_code: "INVALID_REQUEST".into(),
+                ..Default::default()
+            },
+            Some(String::new()),
+        ),
+    ] {
+        let s = spawn(Script {
+            replace: vec![(P::ProtoOaVersionReq as u32, answer)],
+            ..Script::default()
+        })
+        .await;
+        let dir = scratch();
+        let session = Session::connect(
+            SessionConfig {
+                silence_timeout: Duration::from_millis(600),
+                heartbeat_interval: Duration::from_millis(80),
+                ..cfg(&s)
+            },
+            creds(&dir),
+        )
+        .await
+        .unwrap();
+        let mut events = session.subscribe_events();
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(session.state(), ConnState::Connected);
+        assert_eq!(s.accepted_connections(), 1);
+        assert!(s.count(P::ProtoOaVersionReq as u32) >= 3);
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert_eq!(session.trader().await.unwrap().trader.balance, 12_345);
+    }
+}
+
+#[tokio::test]
+async fn silence_timeout_zero_is_refused() {
+    let s = spawn(Script::default()).await;
+    assert_eq!(cfg(&s).silence_timeout, Duration::from_secs(30));
+    let dir = scratch();
+    let result = Session::connect(
+        SessionConfig {
+            silence_timeout: Duration::ZERO,
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await;
+    assert!(matches!(result, Err(SessionError::Refused(_))));
+    assert_eq!(s.accepted_connections(), 0);
+}
