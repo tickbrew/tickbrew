@@ -36,7 +36,7 @@ use tickbrew_ctrader::session::{Session, SessionConfig};
 use tickbrew_ctrader::testing::{P, Script, Server, creds, scratch, spawn};
 use tickbrew_ctrader_adapter::{
     CtraderDataClientConfig, CtraderExecutionClient, CtraderExecutionClientConfig,
-    CtraderExecutionClientFactory, resolve_oms_type,
+    CtraderExecutionClientFactory, ORDER_LABEL, resolve_oms_type,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -539,6 +539,77 @@ async fn a_hedged_account_reports_its_pending_order_and_both_positions_of_one_sy
     // The instruments were requested once, by whoever connected first.
     assert_eq!(fx.server.count(P::ProtoOaSymbolsListReq as u32), 1);
     assert_eq!(fx.server.count(P::ProtoOaSymbolByIdReq as u32), 1);
+    assert_no_trading_on_the_wire(&fx.server);
+}
+
+#[tokio::test]
+async fn mass_status_reads_labels_after_a_position_opens_between_requests() {
+    let mut fx = fixture(Venue_::default()).await;
+    fx.client.connect().await.unwrap();
+    // Hold either first response until the new position has appeared. Both possible
+    // request orders see the same venue transition, without relying on wall-clock timing.
+    fx.server.set_silent(vec![
+        P::ProtoOaReconcileReq as u32,
+        P::ProtoOaDealListReq as u32,
+    ]);
+    let before = fx.server.all_types().len();
+    let status = tokio::time::timeout(WAIT, async {
+        let (status, ()) = tokio::join!(fx.client.generate_mass_status(None), async {
+            let request = loop {
+                let request = {
+                    let log = fx.server.log.lock().unwrap();
+                    log.iter()
+                        .skip(before)
+                        .find(|(_, m)| {
+                            m.payload_type == P::ProtoOaReconcileReq as u32
+                                || m.payload_type == P::ProtoOaDealListReq as u32
+                        })
+                        .map(|(_, m)| m.clone())
+                };
+                if let Some(request) = request {
+                    break request;
+                }
+                tokio::task::yield_now().await;
+            };
+            fx.server.set_replace(venue_script(&Venue_ {
+                positions: vec![labelled_position(701, Some("tickbrew"))],
+                deals: vec![deal(9001, ProtoOaDealStatus::Filled)],
+                ..Default::default()
+            }));
+            fx.server.set_silent(vec![]);
+            // The first request's snapshot precedes the opening; its response is empty.
+            let response = if request.payload_type == P::ProtoOaReconcileReq as u32 {
+                wrap(
+                    P::ProtoOaReconcileRes as u32,
+                    &ProtoOaReconcileRes {
+                        ctid_trader_account_id: 1,
+                        ..Default::default()
+                    },
+                    request.client_msg_id,
+                )
+            } else {
+                wrap(
+                    P::ProtoOaDealListRes as u32,
+                    &ProtoOaDealListRes {
+                        ctid_trader_account_id: 1,
+                        has_more: false,
+                        ..Default::default()
+                    },
+                    request.client_msg_id,
+                )
+            };
+            fx.server.push(response);
+        });
+        status.unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status.position_reports().get(&eurusd()).map(Vec::len),
+        Some(1)
+    );
+    assert!(status.fill_reports().is_empty());
+    assert_eq!(position_owner(&fx, "701"), Some(true));
     assert_no_trading_on_the_wire(&fx.server);
 }
 
@@ -3274,4 +3345,266 @@ fn market_order_helpers_generate_distinct_client_order_ids() {
     let first = market_order();
     let second = market_order();
     assert_ne!(first.client_order_id(), second.client_order_id());
+}
+
+// T10a, S7/S9 (docs/account-authority.md): every new order carries TickBrew's label, adds included; a close request
+// has no label to carry and stays as it was.
+#[tokio::test]
+async fn every_new_order_carries_the_label_and_a_close_request_is_unchanged() {
+    assert_eq!(ORDER_LABEL, "tickbrew");
+    let mut fx = connected().await;
+    let market = market_order();
+    let limit = limit_nt(OrderSide::Buy, "1.09500", None);
+    let add = market_order();
+    let close = reducing_market(OrderSide::Sell, true);
+    fx.server.set_queue(vec![
+        order_error(P::ProtoOaNewOrderReq, "E1", "market"),
+        order_error(P::ProtoOaNewOrderReq, "E2", "limit"),
+        order_error(P::ProtoOaNewOrderReq, "E3", "add"),
+        order_error(P::ProtoOaClosePositionReq, "E4", "close"),
+    ]);
+    let mut add_cmd = submit_cmd(&add);
+    add_cmd.position_id = Some(PositionId::from("701"));
+    for cmd in [
+        submit_cmd(&market),
+        submit_cmd(&limit),
+        add_cmd,
+        close_cmd(&close, "701"),
+    ] {
+        fx.submit(cmd).unwrap();
+        assert!(matches!(
+            order_event(&mut fx).await,
+            OrderEventAny::Submitted(_)
+        ));
+        assert!(matches!(
+            order_event(&mut fx).await,
+            OrderEventAny::Rejected(_)
+        ));
+    }
+    let sent = new_orders(&fx);
+    assert_eq!(
+        sent.iter()
+            .map(|r| (r.position_id, r.label.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (None, Some("tickbrew")),
+            (None, Some("tickbrew")),
+            (Some(701), Some("tickbrew")),
+        ]
+    );
+    assert_eq!(
+        close_requests(&fx),
+        vec![ProtoOaClosePositionReq {
+            ctid_trader_account_id: 1,
+            position_id: 701,
+            volume: 100_000,
+            ..Default::default()
+        }]
+    );
+}
+
+fn labelled_order(id: i64, label: Option<&str>) -> ProtoOaOrder {
+    let mut o = limit_order(id, &format!("O-{id}"));
+    o.trade_data.label = label.map(Into::into);
+    o
+}
+
+fn labelled_position(id: i64, label: Option<&str>) -> ProtoOaPosition {
+    let mut p = position(id, 100_000, ProtoOaTradeSide::Buy, 1.10123);
+    p.trade_data.label = label.map(Into::into);
+    p
+}
+
+fn position_owner(fx: &Fx, id: &str) -> Option<bool> {
+    fx.config.owners.position(&PositionId::from(id))
+}
+
+fn order_owner(fx: &Fx, id: &str) -> Option<bool> {
+    fx.config.owners.order(&VenueOrderId::from(id))
+}
+
+#[tokio::test]
+async fn a_reconcile_records_who_opened_each_position_and_order() {
+    let mut fx = fixture(Venue_ {
+        orders: vec![
+            labelled_order(501, Some("tickbrew")),
+            labelled_order(502, Some("other")),
+            labelled_order(503, None),
+            labelled_order(504, Some("TickBrew")),
+        ],
+        positions: vec![
+            {
+                let mut p = labelled_position(701, Some("tickbrew"));
+                p.price = Some(1.101234567);
+                p
+            },
+            labelled_position(702, Some("other")),
+            labelled_position(703, None),
+            labelled_position(704, Some("tickbrew ")),
+        ],
+        ..Venue_::default()
+    })
+    .await;
+    fx.client.connect().await.unwrap();
+    assert_eq!(position_owner(&fx, "701"), None);
+    assert_eq!(order_owner(&fx, "501"), None);
+
+    fx.client.generate_mass_status(None).await.unwrap();
+
+    for (id, owner) in [
+        ("701", true),
+        ("702", false),
+        ("703", false),
+        ("704", false),
+    ] {
+        assert_eq!(position_owner(&fx, id), Some(owner), "position {id}");
+    }
+    for (id, owner) in [
+        ("501", true),
+        ("502", false),
+        ("503", false),
+        ("504", false),
+    ] {
+        assert_eq!(order_owner(&fx, id), Some(owner), "order {id}");
+    }
+    assert_eq!(
+        fx.config
+            .owners
+            .venue_avg_px_open(&PositionId::from("701"))
+            .as_deref(),
+        Some("1.101234567")
+    );
+    assert_eq!(position_owner(&fx, "999"), None);
+    assert_eq!(order_owner(&fx, "999"), None);
+}
+
+#[tokio::test]
+async fn the_order_and_position_report_requests_record_owners_too() {
+    let venue = Venue_ {
+        orders: vec![labelled_order(501, Some("tickbrew"))],
+        positions: vec![labelled_position(701, Some("tickbrew"))],
+        ..Venue_::default()
+    };
+    let mut fx = fixture(venue.clone()).await;
+    fx.client.connect().await.unwrap();
+    fx.client
+        .generate_order_status_reports(&orders_cmd())
+        .await
+        .unwrap();
+    assert_eq!(order_owner(&fx, "501"), Some(true));
+    assert_eq!(position_owner(&fx, "701"), Some(true));
+
+    let mut fx = fixture(venue).await;
+    fx.client.connect().await.unwrap();
+    fx.client
+        .generate_position_status_reports(&positions_cmd())
+        .await
+        .unwrap();
+    assert_eq!(position_owner(&fx, "701"), Some(true));
+}
+
+// The owner is readable by whoever handles the event or report; the position's label is the opener's, so a labelled
+// add does not take an unlabelled position over; the entry survives the close; a pending order's empty placeholder
+// position says nothing.
+#[tokio::test]
+async fn an_execution_event_records_the_owners_before_it_reaches_the_receiver() {
+    let mut fx = connected().await;
+
+    // An order this client sent: the order event path.
+    let order = market_order();
+    let coid = order.client_order_id();
+    let mut accepted = venue_order(501, coid, ProtoOaOrderType::Market);
+    accepted.trade_data.label = Some("tickbrew".into());
+    fx.server.set_queue(vec![answer(
+        P::ProtoOaNewOrderReq,
+        ProtoOaExecutionType::OrderAccepted,
+        accepted.clone(),
+    )]);
+    fx.submit(submit_cmd(&order)).unwrap();
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Submitted(_)
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Accepted(_)
+    ));
+    assert_eq!(order_owner(&fx, "501"), Some(true));
+    assert_eq!(position_owner(&fx, "701"), None);
+
+    let mut filled = accepted.clone();
+    filled.order_status = ProtoOaOrderStatus::OrderStatusFilled as i32;
+    filled.executed_volume = Some(100_000);
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderFilled,
+        Some(filled),
+        Some({
+            let mut p = labelled_position(701, None);
+            p.price = Some(1.101234567);
+            p
+        }),
+        Some(deal(8001, ProtoOaDealStatus::Filled)),
+    ));
+    assert!(matches!(
+        order_event(&mut fx).await,
+        OrderEventAny::Filled(_)
+    ));
+    assert_eq!(
+        fx.config
+            .owners
+            .venue_avg_px_open(&PositionId::from("701"))
+            .as_deref(),
+        Some("1.101234567")
+    );
+    assert_eq!(position_owner(&fx, "701"), Some(false));
+    assert_eq!(order_owner(&fx, "501"), Some(true));
+
+    // An order sent elsewhere: the report path.
+    let mut external = labelled_order(502, Some("other"));
+    external.client_order_id = None;
+    fx.server.push(execution_event(
+        ProtoOaExecutionType::OrderAccepted,
+        Some(external),
+        Some({
+            let mut p = labelled_position(702, None);
+            p.position_status = ProtoOaPositionStatus::PositionStatusCreated as i32;
+            p
+        }),
+        None,
+    ));
+    assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
+    assert_eq!(order_owner(&fx, "502"), Some(false));
+    assert_eq!(position_owner(&fx, "702"), None);
+
+    // A position TickBrew opened, then closed.
+    for (status, order_id) in [
+        (ProtoOaPositionStatus::PositionStatusOpen, 503),
+        (ProtoOaPositionStatus::PositionStatusClosed, 504),
+    ] {
+        let mut p = labelled_position(703, Some("tickbrew"));
+        p.position_status = status as i32;
+        let mut o = labelled_order(order_id, Some("tickbrew"));
+        o.client_order_id = None;
+        fx.server.push(execution_event(
+            ProtoOaExecutionType::OrderAccepted,
+            Some(o),
+            Some(p),
+            None,
+        ));
+        assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
+        assert_eq!(
+            fx.config
+                .owners
+                .venue_avg_px_open(&PositionId::from("703"))
+                .as_deref(),
+            if status == ProtoOaPositionStatus::PositionStatusOpen {
+                Some("1.10123")
+            } else {
+                None
+            }
+        );
+        assert_eq!(position_owner(&fx, "703"), Some(true));
+        assert!(matches!(next(&mut fx).await, ExecutionEvent::Report(_)));
+    }
+    assert_eq!(position_owner(&fx, "703"), Some(true));
 }

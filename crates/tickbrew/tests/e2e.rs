@@ -2808,6 +2808,7 @@ fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) ->
         account: "SIM-001".into(),
         symbol: "SYN".into(),
         position_id: position_id.into(),
+        owner: tickbrew_proto::Owner::Tickbrew,
         side: if closed {
             PositionSide::Flat
         } else {
@@ -2815,6 +2816,7 @@ fn stub_position(event: PositionEventKind, position_id: &str, quantity: &str) ->
         },
         quantity: quantity.into(),
         avg_px_open: "99.75".into(),
+        venue_avg_px_open: None,
         avg_px_close: closed.then(|| "100.00".to_owned()),
         realized_pnl: "1.00".into(),
         currency: "USD".into(),

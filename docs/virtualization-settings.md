@@ -55,6 +55,14 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
   4. A failure in any step stops the engine with exit status `2` (as an invalid `--config`) and a message naming the
      file and the problem: settings are never silently reset to their defaults, since that would change how orders
      execute.
+- Files written before `authority` existed (they may carry `external_positions`, which no longer exists). For a
+  configured account without `authority`: `netting` with `external_positions = join`, or a `position_mode` that is not
+  `netting`, means `full`, and the engine prints one line saying so for each account that had the old key or
+  `netting`. `netting` without `external_positions = join` (an absent key counted as `apart`) stops the engine with
+  exit status `2`, naming the file, the account and what to write: `"authority": "full"` or `"authority": "own"`.
+  With `authority` present a leftover `external_positions` is dropped. An invalid old value is an error. The file is
+  rewritten only by the next `set`; a `netting` account is then always written with its `authority`, default
+  included, which is the one exception to the rule above.
 - A `set` saves the whole file before it takes effect: remove a leftover `<path>.tmp` (unlink, never following a
   symlink), create `<path>.tmp` new (`create_new`, mode `0600`), write the content, `sync_all` it, then rename it over
   `<path>`. Any failure up to and including the rename removes `<path>.tmp` when it exists, leaves the file and the
@@ -68,13 +76,16 @@ measurement in `docs/ctrader-adapter-eval.md` § 15.
 
 `position_mode = netting` is accepted for simulated accounts configured with `oms = hedging` and cTrader accounts
 whose OMS resolves to hedging at connect. Native netting accounts refuse it with `unsupported_setting` and
-`position_mode: the account is netting natively`. `virtual_stops = venue` remains `unsupported_setting` (S7).
+`position_mode: the account is netting natively`; they refuse `authority = own` the same way with
+`authority: the venue merges every order into one position`. A change of `authority` is refused with `invalid_state`
+while a panic close is in progress on the account, or, with `netting` before and after, while a position TickBrew did
+not open is open. `virtual_stops = venue` remains `unsupported_setting` (S7).
 Switching from `netting` to `raw` is refused with `invalid_state` while the account has open
 `TICKBREW-NETTING` algorithm orders, including emulated orders; the reason names their count. The node checks these
 conditions in command order before saving, then applies saved settings and sends the reply through its ordered
 output (`docs/netting-execution.md` § Settings). Other table values are accepted and stored.
 
-Persisted `netting` on native netting or persisted `raw` with restored open algorithm orders stops startup with
+Persisted `netting` or `authority = own` on native netting, or persisted `raw` with restored open algorithm orders stops startup with
 exit status `2`, naming the account, before the socket is bound. cTrader checks use its resolved OMS.
 
 ## TickBrew settings (every connector)
@@ -83,12 +94,12 @@ exit status `2`, naming the account, before the socket is bound. cTrader checks 
 | --- | --- | --- | --- |
 | `position_mode` | `raw`, `netting` | `raw` | `raw`: the broker's positions as reported. `netting`: one virtual position per instrument; refused on a connector or account that is netting natively (nothing to virtualize) or cannot close a position by id |
 | `netting_entries` | `add_to_first`, `one_per_entry` | `add_to_first` | With `netting`: a new same-side entry adds to the oldest real position of the instrument (one real position, the broker's average entry price), or opens its own real position. `add_to_first` requires a connector that can add to a position (cTrader: measured) |
-| `reduction_order` | `fifo`, `lifo` | `fifo` | With `netting`, when the instrument has several real positions (`one_per_entry`, positions that existed before `netting` was turned on, or joined external positions): which real position a reduction closes first |
+| `reduction_order` | `fifo`, `lifo` | `fifo` | With `netting`, when the instrument has several real positions (`one_per_entry`, positions that existed before `netting` was turned on, or joined positions TickBrew did not open): which real position a reduction closes first |
 | `reversal` | `off`, `on` | `off` | With `netting`: an opposite intent larger than the virtual position is cut down to a close (`off`) or reverses it (`on`): close first, open the excess only after the close is confirmed |
 | `warnings_popup` | `on`, `off` | `on` | Clients show warnings as pop-ups. Every warning is recorded in the logs whatever this says (VISION § Configurable warnings; the master warnings log is a later feature) |
 | `warnings_confirm` | `on`, `off` | `on` | Clients stop and ask for confirmation before every execution and before CLX. `off` only by an explicit change (L32 of `odd/tasks/phase2-clx-netting.md`; it replaces T6's `warnings`) |
 | `virtual_stops` | `emulated`, `venue` | `emulated` | Where the stops and limits of a virtual position live. `emulated`: NautilusTrader's `OrderEmulator` in the engine; they act only while TickBrew and its venue link are up (the reply and the client say so). `venue`: defined, refused until a connector supports it (cTrader needs `ProtoOAAmendPositionSLTPReq`, a separate reviewed security change) |
-| `external_positions` | `apart`, `join` | `apart` | With `netting`: positions opened outside TickBrew stay apart (shown raw) or join the virtual position |
+| `authority` | `full`, `own` | `full` | `full`: TickBrew controls everything the connector reports: a position of any owner can be closed and, with `netting`, joins the virtual position. `own`: only what TickBrew opened; others stay apart. `own` is refused on a natively netting account (`docs/account-authority.md`) |
 
 ## Behavior with `position_mode = netting`
 
@@ -118,7 +129,7 @@ Implementation contract: `docs/netting-execution.md` (pending orders, mixed posi
 
 - With `raw`: `<account>/positions` as in phase 1.
 - With `netting`: `<account>/positions` lists the virtual positions (one per instrument, `virtual: true`, with the ids
-  of the real positions joined) plus any external position kept `apart`; the broker's real positions stay readable at
+  of the real positions joined) plus any position kept apart (`authority = own`); the broker's real positions stay readable at
   `<account>/raw_positions` (a sibling, so it cannot collide with a position id under `<account>/positions/`). `close` on a virtual position closes its joined real positions; CLX always closes every
   real position.
 

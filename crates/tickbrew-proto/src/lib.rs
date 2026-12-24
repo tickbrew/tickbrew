@@ -29,7 +29,7 @@ pub enum ErrorCode {
     UnknownOrder,
     /// `close_position`: the account has no position with that id.
     UnknownPosition,
-    /// `close_position`: the position was not opened by TickBrew's own orders.
+    /// `close_position` with `authority = own`: the position's owner is not `tickbrew`.
     NotOwned,
     InvalidValue,
     InvalidState,
@@ -38,6 +38,16 @@ pub enum ErrorCode {
     SettingsNotSaved,
     MixedPosition,
     UnsupportedOrder,
+}
+
+/// Who opened a position (`position_event.owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Tickbrew,
+    External,
+    /// Open when the engine started, and nothing proves either answer.
+    Unknown,
 }
 
 /// The NautilusTrader order events the engine translates.
@@ -325,6 +335,10 @@ pub enum ClxOutcome {
     Unknown,
     /// The account's execution client was not connected: nothing was sent.
     NotClosed,
+    /// Authority `own` leaves an external position or order untouched.
+    LeftExternal,
+    /// Authority `own` leaves a position or order whose owner cannot be proven untouched.
+    LeftUnknownOwner,
 }
 
 /// One cancel or close of a panic close.
@@ -336,7 +350,7 @@ pub struct ClxAction {
     pub target_id: String,
     pub symbol: String,
     /// The `command_id` the engine assigned to this action: a cancel's events carry it as `cause_command_id`,
-    /// a close's events as `command_id`.
+    /// a close's events as `command_id`. Empty for a left action: no child command exists.
     pub child_command_id: String,
     /// For an order TickBrew submitted, the `command_id` of its `submit_order`; absent for any other order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,9 +653,14 @@ pub enum EngineMessage {
         position_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         virtual_id: Option<String>,
+        /// Who opened the position; it never changes while the position is open.
+        owner: Owner,
         side: PositionSide,
         quantity: String,
         avg_px_open: String,
+        /// The venue's own average at the last position event; absent when unreported or closed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        venue_avg_px_open: Option<String>,
         /// `null` until NautilusTrader has one.
         avg_px_close: Option<String>,
         realized_pnl: String,
@@ -1573,9 +1592,11 @@ mod tests {
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 position_id: "SYN.SIM1-TICKBREW-001".into(),
+                owner: Owner::Tickbrew,
                 side: PositionSide::Flat,
                 quantity: "0".into(),
                 avg_px_open: "99.75".into(),
+                venue_avg_px_open: None,
                 avg_px_close: Some("100.25".into()),
                 realized_pnl: "2.00".into(),
                 currency: "USD".into(),
@@ -1892,6 +1913,15 @@ mod tests {
     }
 
     #[test]
+    fn clx_left_outcomes_roundtrip() {
+        for value in ["left_external", "left_unknown_owner"] {
+            let json = format!("\"{value}\"");
+            let outcome: ClxOutcome = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&outcome).unwrap(), json);
+        }
+    }
+
+    #[test]
     fn invalid_values_are_invalid_value_with_command_id() {
         let base = encode_gateway(&submit()).unwrap();
         for (from, to) in [
@@ -2181,7 +2211,7 @@ mod tests {
 
     #[test]
     fn position_event_wire_shape_matches_the_contract() {
-        let line = r#"{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN","position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}"#;
+        let line = r#"{"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN","position_id":"SYN.SIM1-TICKBREW-001","owner":"tickbrew","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000,"ts_init":1765000000250000000}"#;
         let msg = decode_engine(line).unwrap();
         assert_eq!(
             msg,
@@ -2191,9 +2221,11 @@ mod tests {
                 account: "SIM-001".into(),
                 symbol: "SYN".into(),
                 position_id: "SYN.SIM1-TICKBREW-001".into(),
+                owner: Owner::Tickbrew,
                 side: PositionSide::Long,
                 quantity: "4".into(),
                 avg_px_open: "99.75".into(),
+                venue_avg_px_open: None,
                 avg_px_close: None,
                 realized_pnl: "0.00".into(),
                 currency: "USD".into(),
@@ -2205,6 +2237,25 @@ mod tests {
         );
         // The nulls are part of the shape: they are sent, not omitted, and the key order is the contract's.
         assert_eq!(encode_engine(&msg).unwrap(), line);
+    }
+
+    #[test]
+    fn position_event_preserves_optional_venue_average() {
+        let base = serde_json::json!({"v":1,"type":"position_event","event":"changed",
+            "account":"CT-1","symbol":"EURUSD","position_id":"701","owner":"external",
+            "side":"long","quantity":"1000","avg_px_open":"1.101234567",
+            "avg_px_close":null,"realized_pnl":"0","currency":"USD",
+            "ts_opened":1,"ts_closed":null,"ts_event":2,"ts_init":2});
+        for venue in [None, Some("1.102345678")] {
+            let mut value = base.clone();
+            if let Some(price) = venue {
+                value["venue_avg_px_open"] = price.into();
+            }
+            let decoded = decode_engine(&value.to_string()).unwrap();
+            let encoded: serde_json::Value =
+                serde_json::from_str(&encode_engine(&decoded).unwrap()).unwrap();
+            assert_eq!(encoded, value);
+        }
     }
 
     #[test]
@@ -2503,7 +2554,7 @@ mod account_settings_tests {
         let line = r#"{"v":1,"type":"set_account_settings","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01","account":"SIM-001","settings":{"warnings_confirm":"off"}}"#;
         let msg = decode_gateway(line).unwrap();
         assert_eq!(decode_gateway(&encode_gateway(&msg).unwrap()).unwrap(), msg);
-        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}"#;
+        let line = r#"{"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":false,"settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off","warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","authority":"full"}}"#;
         let msg = decode_engine(line).unwrap();
         assert_eq!(encode_engine(&msg).unwrap(), line);
         assert_eq!(decode_engine(&encode_engine(&msg).unwrap()).unwrap(), msg);

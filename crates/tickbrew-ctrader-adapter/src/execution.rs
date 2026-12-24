@@ -10,6 +10,9 @@
 //! order's events (measured on the demo): they match the close by client order id like any other order. A closing
 //! order that carries no client order id (`closingOrder` true) is matched to the pending close by position id.
 //!
+//! Ownership: every new order carries the label [`ORDER_LABEL`]; the labels of the positions and orders cTrader reports,
+//! in a reconciliation or an execution event, are kept in [`CtraderExecutionClientConfig::owners`].
+//!
 //! Event ownership: `OrderSubmitted` is emitted when the request is sent. An execution event cTrader
 //! answers with (or pushes later) for an order this client sent or amended is turned into NautilusTrader
 //! order events by the event pump only, in the venue's order; the request's own answer is published by the
@@ -75,6 +78,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 use crate::instruments::{LoadedInstrument, SharedInstruments, call};
+use crate::owners::{ORDER_LABEL, SharedOwners};
 
 /// The venue serves deal history in windows of at most one week.
 const MAX_DEAL_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -94,6 +98,8 @@ pub struct CtraderExecutionClientConfig {
     pub session: Session,
     /// The resolved symbols, shared with the data client (`CtraderDataClientConfig::instruments`).
     pub instruments: Arc<SharedInstruments>,
+    /// Who opened each position and working order; the client fills it from what the venue reports.
+    pub owners: Arc<SharedOwners>,
 }
 
 impl CtraderExecutionClientConfig {
@@ -113,6 +119,7 @@ impl CtraderExecutionClientConfig {
             oms_type,
             session,
             instruments,
+            owners: Arc::default(),
         }
     }
 }
@@ -183,6 +190,8 @@ struct Mapper {
     /// order id, `c:`) in the closing order's events, and a closing order without a client order id maps by position
     /// id (`p:`) as a fallback.
     tracked: Mutex<HashMap<String, Tracked>>,
+    /// Shared with the configuration's holder.
+    owners: Arc<SharedOwners>,
 }
 
 fn ms_to_unix(ms: i64) -> Result<UnixNanos, String> {
@@ -381,6 +390,41 @@ impl Mapper {
             r = r.with_expire_time(ms_to_unix(ms)?);
         }
         Ok(r)
+    }
+
+    /// Records who opened what the venue reports, under the ids the reports use. It is called before the reports or
+    /// events of the same message are sent, so whoever handles one already reads the owner. An entry that maps to no
+    /// report is recorded too.
+    fn record_owners<'a>(
+        &self,
+        orders: impl IntoIterator<Item = &'a ProtoOaOrder>,
+        positions: impl IntoIterator<Item = &'a ProtoOaPosition>,
+    ) {
+        for o in orders {
+            if let Ok(id) = VenueOrderId::new_checked(o.order_id.to_string()) {
+                self.owners.record_order(id, o.trade_data.label.as_deref());
+            }
+        }
+        for p in positions {
+            // The empty placeholder of a pending order is no position yet: nobody opened it.
+            if ProtoOaPositionStatus::try_from(p.position_status)
+                == Ok(ProtoOaPositionStatus::PositionStatusCreated)
+            {
+                continue;
+            }
+            if let Ok(Some(id)) = self.venue_position_id(p.position_id) {
+                self.owners
+                    .record_position(id, p.trade_data.label.as_deref());
+                // Averages need not lie on the instrument's tick grid. Use the wire's nine decimal places.
+                let price = (ProtoOaPositionStatus::try_from(p.position_status)
+                    == Ok(ProtoOaPositionStatus::PositionStatusOpen))
+                .then_some(p.price)
+                .flatten()
+                .and_then(|price| price_from_f64(price, 9))
+                .map(|price| price.normalize().to_string());
+                self.owners.record_venue_price(id, price);
+            }
+        }
     }
 
     /// `None` for the empty placeholder the venue creates for a pending order.
@@ -1201,6 +1245,7 @@ impl Mapper {
             } as i32,
             volume: Self::volume_cents(init.quantity)?,
             client_order_id: Some(client_order_id),
+            label: Some(ORDER_LABEL.into()),
             ..Default::default()
         };
         let order_type = match init.order_type {
@@ -1308,6 +1353,7 @@ async fn pump(
     loop {
         match events.recv().await {
             Ok(SessionEvent::Execution(ev)) => {
+                mapper.record_owners(&ev.order, &ev.position);
                 if let Some((order_events, dropped)) =
                     mapper.tracked_events(&ev, clock.get_time_ns())
                 {
@@ -1712,11 +1758,15 @@ impl CtraderExecutionClient {
 
     /// Pending orders and open positions as the venue reports them now.
     async fn snapshot(&self) -> anyhow::Result<ProtoOaReconcileRes> {
-        self.config
+        let snapshot = self
+            .config
             .session
             .reconcile()
             .await
-            .map_err(|e| anyhow!("{e}"))
+            .map_err(|e| anyhow!("{e}"))?;
+        self.mapper()?
+            .record_owners(&snapshot.order, &snapshot.position);
+        Ok(snapshot)
     }
 
     fn orders_from(
@@ -2012,6 +2062,7 @@ impl ExecutionClient for CtraderExecutionClient {
         let mapper = Arc::new(Mapper {
             trader_id: self.trader_id,
             tracked: Mutex::default(),
+            owners: self.config.owners.clone(),
             account_id: self.config.account_id,
             hedged: oms == OmsType::Hedging,
             currency,
@@ -2167,7 +2218,7 @@ impl ExecutionClient for CtraderExecutionClient {
         Ok(reports)
     }
 
-    /// One snapshot of orders and positions and one deal list, so the three agree.
+    /// Read fills before the snapshot so newly opened positions have their venue labels recorded.
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
@@ -2178,8 +2229,8 @@ impl ExecutionClient for CtraderExecutionClient {
             .map(DurationNanos::try_from_mins)
             .transpose()?
             .map(|d| ts_init.saturating_sub(d));
-        let snapshot = self.snapshot().await?;
         let fills = self.fills_between(start, None, ts_init).await?;
+        let snapshot = self.snapshot().await?;
         let mut status = ExecutionMassStatus::new(
             self.config.client_id,
             self.config.account_id,

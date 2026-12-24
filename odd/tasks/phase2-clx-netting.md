@@ -96,9 +96,10 @@ per-account position virtualization settings with netting over hedging first, pl
     virtual position is `mixed` with a per-side breakdown (quantity, average price, live unrealized PnL); a new order
     of that instrument is refused with `mixed_position`; `keep` with a side closes every joined position of the other
     side; closing the virtual position and CLX still work. The pop-up is the egui client's (later).
-  - Assumption to measure in T7's demo run: cTrader keeps the position's average entry price after a partial close
-    (the T1 run's two entries filled at the same price and the probe did not record the position price), and an add
-    at another price yields the volume-weighted average that NautilusTrader computes from the fills.
+  - Measured (L72, L74): an add at another price yields the volume-weighted average that NautilusTrader computes. A
+    partial close does **not** keep cTrader's price: it removes the first volume first, so after an add the broker's entry
+    price and the engine's weighted average differ until the position closes.
+    Both are shown (L77): the broker's on each real position, the weighted one on the virtual position.
   - Implementation contract: `docs/netting-execution.md` (L33).
 - **S10 — Gateway representation of the virtual position.** With `netting`, `<account>/positions` lists the virtual
   positions (`virtual: true`, with the joined real position ids) and external positions kept `apart`; the broker's
@@ -114,6 +115,10 @@ per-account position virtualization settings with netting over hedging first, pl
   - (f) The phase 1 verifier's regression probes become tests.
 - **S12 — Inventory and docs.** `docs/progress/features.csv` rows for CLX and netting virtualization move from
   `missing` as tasks close; the Gateway, CLI and contract docs are updated with each operation.
+- **S13 — Catching up after a lost link (L77).** After a cTrader reconnect the engine takes from the venue what happened while
+  the link was down, orders, fills and positions, without resending anything; a panic close never reports success for an
+  account that has not caught up. Contract: `docs/reconnect-reconciliation.md`. Assumption (orchestrator): events the
+  adapter lost by falling behind the session (`Lagged`) are the same case.
 
 ## Tasks
 
@@ -127,8 +132,10 @@ per-account position virtualization settings with netting over hedging first, pl
 | T6 | S7 | orchestrator: storage and wire contract (L25); writer units on Codex `gpt-6.1-sol`, one after another: T6a `tickbrew-proto` + `tickbrew-engine` (`account_settings`, `set_account_settings`, `--settings-file`, validation, atomic save, lock; Risk: none), T6b `tickbrew-gateway` + `tickbrew` serve/e2e (`<account>/settings` read/watch, owner-only `set` in the shared command-id registry, `--state-dir`, every existing serve test harness given its own `--state-dir`; Risk: item 2, owner-only guard → verifier), T6c `tickbrew` CLI (`exec` exit codes of a settings `set`, `clx` honors `warnings = off` for one account, help and docs; Risk: none) | contract written (L25), corrected after Neon (L27); T6a done and reviewed (L28, L29); T6b done, reviewed and rechecked (L29, L30); T6c done and reviewed (L29, L30); feature verifier: S6, S7 PASS (L31); four minors queued as follow-ups (L31) | `0d1e08c`, `0b1cd96`, `702de75`, `93f78a7`, `a5b3680`, `504240a`, `a0015a7`, `e7a1e83`, `e6b98f9` |
 | T7 | S6-S10 | orchestrator: implementation contract `docs/netting-execution.md` (L33), Neon and Fable 5.2 reviews; writer units on Codex `gpt-6.1-sol`, one after another, per the contract's § Units: T7a warnings split (Risk: none), T7b cTrader adapter (Risk: item 1), T7c settings to the node and virtual position (Risk: none), T7d netting algorithm and market intents (Risk: items 1, 4), T7e pending orders (Risk: items 1, 4), T7f Gateway and CLI (Risk: item 2); T7g orchestrator simulator and demo run (Risk: item 1) | contract written (L33), Fable pass failed (L34), Neon reviewed and revised twice (L35, L37); T7a done (L36); T7b done, Neon reviewed, review batch landed (L38, L39); T7c split in T7c1 and T7c2 (L40): T7c1 done, reviewed, batch landed (L41, L42); T7c2 done, reviewed, batch landed (L42, L43, L46); T7d split in T7d1 and T7d2 (L42): T7d1 done, reviewed, batch landed (L44, L45, L47), reopened and fixed: panic close against a waiting reversal (L48, L50); T7d2 done, reviewed, batch landed (L49, L51, L62, L63); T7e split in T7e1 and T7e2 (L46): T7e1 done, reviewed, batch landed (L54, L56, L62, L63), T7e2 landed, reviewed, batch landed, last blockers fixed and rechecked (L64, L66, L68-L71); T7f split in T7f1 and T7f2 (L49): T7f1 landed, reviewed, both batches landed (L53, L55, L57, L62, L63), T7f2 landed (L65); T7g simulator PASS (L65, L71), demo PASS 9/9 (L52, L72); **T7 closed** | `c4bf657`, `2b89084`, `c171095`, `f417882`, `70414b0`, `987a013`, `5147b82`, `0054bde`, `02298dc`, `5579247`, `9c0af52`, `d05687a`, `88cb085`, `cf6d53d`, `d0aaa3b`, `248268f`, `b65765a`, `4ce444d`, `be184bc`, `e0406c0`, `6d75209`, `bc2aa9f`, `58c48b3`, `72e4b93` |
 | T8 | S11 | writer: (a)-(f) in units of one or two crates; Risk: (a) item 2 (close guard) | (b)-(d) done (L15, Codex `gpt-6.2-sol`, Risk: none); (f) done (L19, L22; Codex `gpt-6.1-sol` CLI, `gpt-6.2-sol` Gateway and engine; Risk: none); (a) done, verified (L23, L26; Risk: item 2); (e) done, verified (L24, L26; Risk: item 1 escalated); follow-up tests `fa3369a` (L25), verifier follow-ups done (L67) | `114a62c`, `411bb23`, `bd94a6c`, `9f7a8f0`, `ceb0660`, `a2728c7`, `e0481b8`, `47cf183`, `8862d17`, `dbc4b7c`, `cec1ece`, `fa3369a`, `2847102` |
-| T10 | S7, S9 (L58, L59) | orchestrator: design of the per-account authority setting (maximum authority by default), shown to the maintainer before any code; then writer units; Risk: items 1 and 2 | design approved (L73): `docs/account-authority.md`; T10a (label) next | |
-| T9 | S1-S12 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
+| T10 | S7, S9 (L58, L59) | orchestrator: design of the per-account authority setting (maximum authority by default), shown to the maintainer before any code; then writer units; Risk: items 1 and 2 | design approved (L73): `docs/account-authority.md`; T10a done (L74, L75); T10b1 landed, reviewed, batch landed (L75, L76, L78); T10b2 done (L80); T10d1, T10c, T10d2 pending (L77) | `9fbd55c`, `df8bdff`, `5c5e4c5`, `072b0be`, `304b594`, `eaedf7a` |
+| T12 | S8, S9, S10 (L77) | writer on Codex: the broker's own entry price beside the weighted average (adapter, proto, engine); the Gateway shows it with T10c; Risk: none | engine side landed (L81); Neon with T10c | `27e3d8c` |
+| T11 | S2, S4, S13 (L77) | orchestrator: design `docs/reconnect-reconciliation.md`, Neon review before code; writer units T11a1 (adapter), T11a2 and T11b (engine), T11c (Gateway, CLI); Risk: items 1, 2, 4 | design reviewed twice (L78, L79) | |
+| T9 | S1-S13 | orchestrator: Neon cross reviews per slice, one independent verifier for the units naming a high-risk item, maintainer test session (CLI and Gateway), inventory | pending | |
 
 Route evidence: every code unit goes to a writer (CLAUDE.md rule 3); one Claude writer at a time on the Pro quota
 (rule 9), so T3, T4, T6, T7 and T8 run one after another. Forecast: about 2000 authored changed lines (T1 about 250,
@@ -948,3 +955,79 @@ strategy applies when the maintainer asks to publish.
   como lo recomendaste."; external working orders listed and cancelable one by one, "En esta fase (Recomendado)"; and the
   label measurement on demo 49906084, "Sí, autorizo esa corrida (Recomendado)": that run and account only, minimum volume,
   state read before and after, everything opened closed at once. Units in order: T10a, T10b, T10c, T10d.
+- **L74 (2026-12-22, orchestrator).** T10a measurement: `ctrader-probe --label-check` (`tickbrew-writer`, 10 of 11 tests seen RED;
+  read in full before the run) on demo 49906084, authorized in L73: 0 positions and 0 orders before and after, exit 0. A
+  position keeps the label of its opening order whatever is added later; a resting order carries it; results in
+  `docs/ctrader-adapter-eval.md` § 17. **Correction of L72:** a partial close of a position that was added to changes cTrader's
+  entry price (FIFO: what is left keeps the later fill's price, exact in this run). L72's check compared the engine with
+  itself: a restarted session rebuilds the position from the deal list. Positions, volumes and total result agree; the
+  entry price and breakeven shown by TickBrew and by cTrader differ in that case. To the maintainer: whether TickBrew shows
+  the weighted average (today), the broker's price, or both.
+- **L75 (2026-12-22, orchestrator).** T10a adapter `df8bdff` (`tickbrew-writer`; RED observed): every new order carries the label
+  and `SharedOwners` tells the engine who opened each position and order before the event of that message arrives; the
+  closing event carries the label too (seen in the L74 run). Suite 1006 passed, 0 failed, 7 ignored. T10b1 (this commit,
+  `tickbrew-writer`; RED observed for the setting, the migration and the cTrader cases, two unit tests written after the
+  code): `authority`, the migration of older files, `owner`, single close, membership and the refusals of a change. Its edit
+  surfaces were extended once, for two files that stopped compiling with the new field. Suite 1016 passed, 0 failed, 7
+  ignored; the 7 Valkey tests pass, two fixtures of one now name `authority`. T10b2 (the panic close under `own`) waits for
+  the writers' quota, about 23:00; until it lands a panic close still closes everything under `own`.
+- **L76 (2026-12-22, orchestrator).** Neon on T10a and T10b1 (`review-t10ab1.md`), accepted by reading, not reproduced: one
+  blocker (a position TickBrew did not open that appears while an `authority` change is being saved is classified under the
+  old value: it can end up closed under `own`), one major (the reconciliation reads the snapshot before the fills, so a
+  position opened in between keeps the owner `unknown`), three minors (natively netted accounts report `unknown` at startup,
+  a position closed while the engine was stopped reports `unknown`, and the log wording of `raw` accounts): documented in
+  `docs/account-authority.md` or accepted. Batch: `/var/tmp/tickbrew-phase2/t10b1-fix2-prompt.md`. Seen by Neon, older than this
+  feature's diff: after a cTrader reconnect nothing reconciles what happened while the link was down
+  (`docs/ctrader-adapter-eval.md` § 6), which also limits what a panic close sees; to raise with the maintainer.
+  Open with the maintainer: the entry price to show after a partial close (L74; both recommended). Thread closed at the
+  maintainer's request to continue with fresh quotas (about 23:00). Order: the batch, suite, recheck of its two findings;
+  T10b2 (`t10b2-prompt.md`), T10c, T10d; Neon; verifier on S1-S12; T9.
+- **L77 (2026-12-23, maintainer).** Both open questions answered, verbatim. Entry price after a partial close (L74): "Los dos
+  (Recomendado)": the broker's on each real position, the weighted one on the virtual position. What happens at the venue
+  while the cTrader link is down (L76): "En esta fase (Recomendado)": reconcile positions and orders on reconnect, after T10 and before the
+  maintainer's session. Plan (orchestrator): new tasks T12 (price) and T11 (`docs/reconnect-reconciliation.md`, design to Neon before code).
+  T10d split in T10d1 (engine) and T10d2 (Gateway, CLI). Order, engine units first: T10b1 batch, T10b2, T12, T10d1, T10c (also shows T12's
+  price), T10d2, T11a-c. Prompts in `/var/tmp/tickbrew-phase2/`. All on Codex `gpt-6.1-sol` while its weekly quota lasts (41% at the start).
+- **L78 (2026-12-23, orchestrator).** T10b1 batch: `072b0be` (Codex `gpt-6.1-sol`; RED observed, 3 tests plus 1): membership settles when the
+  authority change commits, answers without a label are provisional, netting close legs follow the authority. Suite 1022 passed, 0
+  failed, 7 ignored; the 7 Valkey tests pass; clippy and fmt clean. Neon on the T11 design (`review-t11-design.md`): five blockers, checked in part
+  against the sources (a lone fill report cannot open a position in NautilusTrader 0.69; the pump cannot read the cache; actions on
+  an old picture; regressions by held events; the panic close on old volumes). Design rewritten around one report per order
+  with its deals, a per-account link state that holds new exposure back while catching up, and a comparison on the node thread. Also found:
+  NautilusTrader's in-flight check may invent a rejection for a cancel without an answer after about 25 s; T11a tests it.
+- **L79 (2026-12-23, orchestrator).** Neon recheck of the T10b1 batch (`recheck-t10b1.md`): the major is fixed, and the batch itself brought two
+  defects, confirmed by reading: the lines of an authority commit go out in an order that hides the position from the Gateway's
+  watchers, and a startup position without a label turns from `unknown` to `external` by itself. Second batch on Codex. Neon's
+  second reading of the T11 design (`review-t11-design2.md`): its four claims about NautilusTrader hold; five more blockers, all taken: records that
+  can never be converted no longer retry for ever, the panic close plans again after the catch-up, a deal without its order asks for it, matched
+  reports carry the client order id, and only what is computed from positions waits (orders of `raw` accounts do not). The second reading per
+  position was cut. Prompts: `t11a1-`, `t11a2-`, `t11b-`, `t11c-prompt.md`.
+- **L80 (2026-12-23, orchestrator).** T10b2 `304b594` (Codex; RED observed) and the second T10b1 batch `eaedf7a` (Codex; RED observed, the
+  Gateway's watcher proved with both line orders). Suite 1029 passed, 0 failed, 7 ignored; clippy and fmt clean. **Process mistake:** both were
+  committed with one of the 7 Valkey tests failing, because the checks were read in the same command as the commit. Cause found
+  afterwards: the test, not the engine. It drops its connection and connects again before the engine sees the close, and
+  the engine answers `busy` (35 of 100 runs under load, always at that line; also on the commit before T10b2). The fix goes with T12
+  and is measured 100 times. From now on the checks are read in their own step before any commit. VISION amended: account authority, two
+  entry prices, what a panic close leaves and what it could not check.
+- **L81 (2026-12-23, orchestrator).** T12 `27e3d8c` (Codex, three runs). The first full check was stopped at its 30 min limit: the new
+  cTrader test hung, which the writer could not see because that test does not run in its sandbox. Cause: NautilusTrader dates the synthetic
+  opening of a position found at startup with the local clock and does not apply an older external fill to it; the test's
+  deals were dated 2023. Fixed in the test (deals dated after the start; `read_until` has a 20 s limit). The same rule is a real
+  gap in the product (local clock ahead, or a manual deal during the startup): only an error in the log says that the position is
+  wrong. Contract of T11 extended ("The same comparison without a lost link", `ccf5743`; not yet reviewed by Neon), prompts T11a1 and
+  T11a2 updated. Checks before the commit, read in their own step: suite 1034 passed, 0 failed, 7 ignored; 7 of 7 Valkey; clippy and fmt
+  clean; the reconnect test of L80 100 of 100. T10d1 running on Codex, with the three T10b2 findings first.
+- **L82 (2026-12-23, maintainer, verbatim).** "Cuando acabe la cuota de Códex, considera poner a prueba el modelo de arnés que propusimos con
+  los modelos proveidos por Gemini, solo que seŕia Claude el revisor cuando Gemini escriba." With it, a proposal the maintainer asked Gemini
+  for: turn A, Sonnet 5.6 writes and Neon high reviews (Carbon high on critical milestones); turn B, Neon medium or high writes and Opus or
+  Sonnet 5.6 medium reviews; turn C, Hydrogen writes mechanical work and Sonnet low reviews; flip by quota, after two failed attempts, and never
+  the same provider on both sides of a critical boundary. Choice on when to start: "Ya, con T10d2 (Recomendado)".
+  Taken: the pairs of A and B, the flip after two failed attempts with the same cause (not for a wrong prompt or environment), the cross review at critical
+  boundaries (here the panic close, authority, custody, reconnect; `tickbrew-client-core` does not exist yet). Changed: Neon
+  **high** in the pilot, so that a failure says something about the model and not the effort; the reviewer is Sonnet 5.6 in a fresh context, because the orchestrator (Opus)
+  reads every diff anyway and Claude's quota is the scarce one; Hydrogen gets no tests (both stops of T12 were in tests); Carbon only breaks a tie, since
+  its only measurement here is lookups (8 of 8 like Hydrogen, 203 s against 33 s). No figure exists yet of Gemini writing logic here.
+  Pilot: T10d2 on `TICKBREW_WRITER_MODEL=gemini-4-neon-high tools/agy/write.sh`, same prompt and checks as any writer. Measured: runs until
+  the checks pass, defects found by the checks and by the review, surface respected, share of the weekly quota. It passes with at most one
+  correction batch and no blocker left; then Gemini may take bounded units, and T11 stays on Codex. If it fails twice for the same cause, the unit goes to Codex.
+  Handoff on a flip: the original prompt, the present diff, the failing command with its output, and the hypotheses already discarded; nothing else.

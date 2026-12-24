@@ -157,23 +157,95 @@ impl Drop for Keys<'_> {
     }
 }
 
-fn connect(dir: &Path) -> (UnixStream, BufReader<UnixStream>) {
+type EngineReader = BufReader<std::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<UnixStream>>>;
+
+fn connect(dir: &Path) -> (UnixStream, EngineReader) {
     let socket = dir.join("engine.sock");
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        if let Ok(s) = UnixStream::connect(&socket) {
-            s.set_read_timeout(Some(Duration::from_millis(200)))
-                .unwrap();
-            let r = BufReader::new(s.try_clone().unwrap());
-            return (s, r);
+        assert!(
+            Instant::now() < deadline,
+            "engine did not accept a connection before the deadline"
+        );
+        match UnixStream::connect(&socket) {
+            Ok(s) => {
+                s.set_read_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+                    .unwrap();
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                assert_ne!(
+                    reader.read_line(&mut first).unwrap(),
+                    0,
+                    "engine closed before greeting"
+                );
+                let message: serde_json::Value = serde_json::from_str(&first).unwrap();
+                if message["type"] == "error" && message["code"] == "busy" {
+                    std::thread::yield_now();
+                    continue;
+                }
+                assert_eq!(
+                    message["type"], "hello",
+                    "unexpected engine greeting: {message}"
+                );
+                s.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                return (
+                    s,
+                    BufReader::new(std::io::Cursor::new(first.into_bytes()).chain(reader)),
+                );
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("engine connection failed: {error}"),
         }
-        assert!(Instant::now() < deadline, "engine socket never appeared");
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
+#[test]
+fn reconnect_retries_busy_until_the_engine_accepts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("engine.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for message in [
+            r#"{"v":1,"type":"error","code":"busy","message":"already connected"}"#,
+            r#"{"v":1,"type":"error","code":"busy","message":"already connected"}"#,
+            r#"{"v":1,"type":"hello","accounts":[],"instruments":[]}"#,
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            writeln!(stream, "{message}").unwrap();
+        }
+    });
+    let (_writer, mut reader) = connect(dir.path());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["type"],
+        "hello"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn reconnect_does_not_hide_other_engine_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("engine.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let greeting = r#"{"v":1,"type":"error","code":"invalid_value","message":"bad greeting"}"#;
+        writeln!(stream, "{greeting}").unwrap();
+    });
+    assert!(std::panic::catch_unwind(|| connect(dir.path())).is_err());
+    server.join().unwrap();
+}
+
 fn read_until(
-    r: &mut BufReader<UnixStream>,
+    r: &mut EngineReader,
     timeout: Duration,
     mut done: impl FnMut(&[EngineMessage]) -> bool,
 ) -> Vec<EngineMessage> {
@@ -212,7 +284,7 @@ fn submit(command_id: &str) -> GatewayMessage {
 fn place_resting_order(
     dir: &Path,
     command_id: &str,
-) -> (String, (u64, u64), UnixStream, BufReader<UnixStream>) {
+) -> (String, (u64, u64), UnixStream, EngineReader) {
     let (mut w, mut r) = connect(dir);
     read_until(&mut r, Duration::from_secs(30), |m| {
         m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
@@ -423,7 +495,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
     let script = dir.path().join("quotes.txt");
     std::fs::write(
         &settings,
-        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","authority":"full"}}}"#,
     )
     .unwrap();
     std::fs::write(&script, "100.00\n".repeat(10000)).unwrap();
@@ -506,7 +578,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
     assert!(stderr_of(&mut raw.0).contains("TICKBREW-NETTING"));
     std::fs::write(
         &settings,
-        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting"}}}"#,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","authority":"full"}}}"#,
     )
     .unwrap();
     std::fs::write(

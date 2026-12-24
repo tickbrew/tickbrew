@@ -26,7 +26,7 @@ setting!(ReductionOrder, Fifo, Lifo);
 setting!(Reversal, Off, On);
 setting!(Warnings, On, Off);
 setting!(VirtualStops, Emulated, Venue);
-setting!(ExternalPositions, Apart, Join);
+setting!(Authority, Full, Own);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct AccountSettings {
@@ -37,7 +37,8 @@ pub struct AccountSettings {
     pub warnings_popup: Warnings,
     pub warnings_confirm: Warnings,
     pub virtual_stops: VirtualStops,
-    pub external_positions: ExternalPositions,
+    /// `full`: TickBrew controls everything the venue reports; `own`: only what it opened.
+    pub authority: Authority,
 }
 
 /// Bound an untrusted fragment before debug formatting or JSON escaping expands it.
@@ -89,8 +90,8 @@ impl AccountSettings {
                 "virtual_stops" => {
                     parse!(virtual_stops);
                 }
-                "external_positions" => {
-                    parse!(external_positions);
+                "authority" => {
+                    parse!(authority);
                 }
                 _ => {
                     return Err((
@@ -138,6 +139,28 @@ mod tests {
             Err((
                 ErrorCode::UnsupportedSetting,
                 "virtual_stops: venue stops are not supported in this version".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn authority_defaults_to_full_and_replaces_external_positions() {
+        let defaults = AccountSettings::default();
+        let value = serde_json::to_value(defaults).unwrap();
+        assert_eq!(value["authority"], "full");
+        assert!(value.get("external_positions").is_none());
+        let patch = BTreeMap::from([("authority".to_owned(), "own".to_owned())]);
+        let changed = defaults.patched(&patch).unwrap();
+        assert_eq!(changed.authority, Authority::Own);
+        assert_eq!(changed.non_defaults(), patch);
+        assert_eq!(
+            defaults.patched(&BTreeMap::from([(
+                "external_positions".into(),
+                "join".into()
+            )])),
+            Err((
+                ErrorCode::InvalidValue,
+                "external_positions: unknown setting".into()
             ))
         );
     }

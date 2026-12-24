@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use tickbrew_proto::{
     AccountSettings, EngineMessage, ErrorCode, PositionSide, VirtualSide, VirtualSides,
     VirtualState,
-    settings::{ExternalPositions, PositionMode},
+    settings::{Authority, PositionMode},
 };
 
 const WINDOW: u64 = 500_000_000;
@@ -56,6 +56,7 @@ impl Member {
     }
 }
 struct Cycle {
+    currency: String,
     unknown: bool,
     members: Vec<Member>,
     opened: u64,
@@ -170,14 +171,18 @@ impl Cycle {
             avg_px_open: average,
             realized_pnl: text(self.members.iter().map(|m| m.realized).sum()),
             unrealized_pnl: unrealized,
-            currency: self.members[0].currency.clone(),
+            currency: self.currency.clone(),
             position_ids: self.members.iter().map(|m| m.id.clone()).collect(),
             unknown: self.unknown && open,
             ts_opened: self.opened,
             ts_closed: if open {
                 None
             } else {
-                self.members.iter().filter_map(|m| m.closed).max()
+                self.members
+                    .iter()
+                    .filter_map(|m| m.closed)
+                    .max()
+                    .or_else(|| self.members.is_empty().then_some(ts))
             },
             ts_event: ts,
             sides: mixed.then_some(VirtualSides { long, short }),
@@ -205,8 +210,10 @@ pub struct Tracker {
     settings: BTreeMap<String, AccountSettings>,
     cycles: BTreeMap<(String, String), Cycle>,
     quotes: BTreeMap<(String, String), (Decimal, Decimal)>,
-    // Remember excluded cycles too: later settings changes cannot adopt them.
+    // Remember excluded cycles too; authority commits and late ownership evidence can admit them.
     classified: BTreeMap<(String, String, String, u64), bool>,
+    // Latest actual events, for replaying membership metadata at an authority commit.
+    events: BTreeMap<(String, String, String, u64), EngineMessage>,
 }
 impl Tracker {
     /// Current open members and total cycle size for market-intent planning.
@@ -326,7 +333,7 @@ impl Tracker {
                 account: a, symbol, ..
             } = message
                 && a == account
-                && (*owned || candidate.external_positions == ExternalPositions::Join)
+                && (*owned || candidate.authority == Authority::Full)
                 && Member::from_message(message).is_some_and(|m| m.open())
             {
                 *counts.entry(symbol).or_insert(0) += 1;
@@ -358,14 +365,65 @@ impl Tracker {
         if settings.position_mode == PositionMode::Raw {
             self.cycles.retain(|(a, _), _| a != account);
             self.classified.retain(|(a, _, _, _), _| a != account);
+            self.events.retain(|(a, _, _, _), _| a != account);
             return vec![];
         }
-        if previous.position_mode == PositionMode::Netting {
+        let authority_change = previous.position_mode == PositionMode::Netting
+            && previous.authority != settings.authority;
+        if previous.position_mode == PositionMode::Netting && !authority_change {
             return vec![];
         }
         let mut touched = Vec::new();
-        // Stable opening order fixes the cycle's opening time to the first member's.
+        let mut replay = Vec::new();
         let mut positions = positions;
+        if authority_change {
+            positions.retain(|(message, owned)| {
+                let Some(member) = Member::from_message(message).filter(Member::open) else {
+                    return false;
+                };
+                let EngineMessage::PositionEvent { symbol, .. } = message else {
+                    return false;
+                };
+                let key = (account.into(), symbol.clone(), member.id, member.opened);
+                self.classified.get(&key).copied()
+                    != Some(*owned || settings.authority == Authority::Full)
+            });
+            // PrepareSettings refused pre-existing non-owned open positions. These are
+            // therefore the positions opened during persistence, settled only at commit.
+            for (message, _) in &positions {
+                let Some(member) = Member::from_message(message) else {
+                    continue;
+                };
+                let EngineMessage::PositionEvent { symbol, .. } = message else {
+                    continue;
+                };
+                let key = (
+                    account.into(),
+                    symbol.clone(),
+                    member.id.clone(),
+                    member.opened,
+                );
+                if let Some(event) = self.events.get(&key) {
+                    let mut event = event.clone();
+                    if let (
+                        EngineMessage::PositionEvent { owner, .. },
+                        EngineMessage::PositionEvent { owner: current, .. },
+                    ) = (&mut event, message)
+                    {
+                        *owner = *current;
+                    }
+                    replay.push(event);
+                }
+                self.classified.remove(&key);
+                if let Some(cycle) = self.cycles.get_mut(&(account.into(), symbol.clone())) {
+                    cycle
+                        .members
+                        .retain(|m| m.id != member.id || m.opened != member.opened);
+                    touched.push(symbol.clone());
+                }
+            }
+        }
+        // Stable opening order fixes the cycle's opening time to the first member's.
         positions.sort_by_key(|(m, _)| Member::from_message(m).map(|p| p.opened));
         for (message, owned) in positions {
             if let EngineMessage::PositionEvent { symbol, .. } = &message {
@@ -375,17 +433,28 @@ impl Tracker {
         }
         touched.sort();
         touched.dedup();
-        touched
+        for event in &mut replay {
+            if let EngineMessage::PositionEvent { virtual_id, .. } = event {
+                *virtual_id = None;
+            }
+            self.annotate(event);
+        }
+        let mut projections: Vec<_> = touched
             .into_iter()
             .filter_map(|symbol| {
                 let key = (account.into(), symbol.clone());
                 let cycle = self.cycles.get_mut(&key)?;
                 let message =
                     cycle.project(account, &symbol, ts, self.quotes.get(&key).copied(), pnl);
+                cycle.pending = None;
+                cycle.deadline = None;
                 cycle.emitted = Some(message.clone());
                 Some(message)
             })
-            .collect()
+            .collect();
+        // Install the new virtual membership before replaying real-position annotations.
+        projections.extend(replay);
+        projections
     }
 
     fn update_member(&mut self, message: &EngineMessage, owned: bool) -> Option<(String, String)> {
@@ -408,9 +477,9 @@ impl Tracker {
                 member.id.clone(),
                 member.opened,
             ))
-            .or_insert_with(|| {
-                member.open() && (owned || settings.external_positions == ExternalPositions::Join)
-            });
+            // A late venue label can prove that a previously unresolved opener was ours.
+            .and_modify(|joined| *joined |= owned && member.open())
+            .or_insert_with(|| member.open() && (owned || settings.authority == Authority::Full));
         if !joined {
             return None;
         }
@@ -435,6 +504,7 @@ impl Tracker {
             self.cycles.insert(
                 key.clone(),
                 Cycle {
+                    currency: member.currency.clone(),
                     unknown: false,
                     members: vec![],
                     opened: member.opened,
@@ -464,6 +534,31 @@ impl Tracker {
         _now: u64,
         pnl: &mut Pnl<'_>,
     ) -> Vec<EngineMessage> {
+        if let EngineMessage::PositionEvent {
+            account,
+            symbol,
+            position_id,
+            ts_opened,
+            ts_closed,
+            ..
+        } = &message
+            && self
+                .settings
+                .get(account)
+                .is_some_and(|s| s.position_mode == PositionMode::Netting)
+        {
+            let key = (
+                account.clone(),
+                symbol.clone(),
+                position_id.clone(),
+                *ts_opened,
+            );
+            if ts_closed.is_some() {
+                self.events.remove(&key);
+            } else {
+                self.events.insert(key, message.clone());
+            }
+        }
         let Some(key) = self.update_member(&message, owned) else {
             self.annotate(&mut message);
             return vec![message];
@@ -555,21 +650,22 @@ mod tests {
     use super::*;
     use tickbrew_proto::{
         PositionEventKind,
-        settings::{ExternalPositions, PositionMode},
+        settings::{Authority, PositionMode},
     };
     fn settings(join: bool) -> AccountSettings {
         AccountSettings {
             position_mode: PositionMode::Netting,
-            external_positions: if join {
-                ExternalPositions::Join
+            authority: if join {
+                Authority::Full
             } else {
-                ExternalPositions::Apart
+                Authority::Own
             },
             ..Default::default()
         }
     }
     fn position(id: &str, side: PositionSide, qty: &str, avg: &str) -> EngineMessage {
         EngineMessage::PositionEvent {
+            owner: tickbrew_proto::Owner::Tickbrew,
             event: PositionEventKind::Opened,
             account: "A".into(),
             symbol: "SYN".into(),
@@ -578,6 +674,7 @@ mod tests {
             side,
             quantity: qty.into(),
             avg_px_open: avg.into(),
+            venue_avg_px_open: None,
             avg_px_close: None,
             realized_pnl: "0".into(),
             currency: "USD".into(),
@@ -867,43 +964,100 @@ mod tests {
         assert!(lines.is_empty());
     }
     #[test]
-    fn switch_classifies_external_positions_and_does_not_reclassify_on_set() {
-        for join in [false, true] {
+    fn authority_commit_reclassifies_window_positions_and_clears_pending_projection() {
+        for full in [false, true] {
             let mut t = Tracker::default();
-            let external = position("E", PositionSide::Long, "1", "100");
+            t.apply("A", settings(full), vec![], 0, &mut no_pnl);
             let own = position("P", PositionSide::Long, "1", "200");
+            let external = position("E", PositionSide::Long, "1", "100");
+            t.position(own.clone(), true, 0, &mut no_pnl);
+            t.position(external.clone(), false, 1, &mut no_pnl);
+            t.quote("A", "SYN", Decimal::ONE, Decimal::ONE, 2, 2, &mut |_, _| {
+                Some(Decimal::ONE)
+            });
+            t.quote("A", "SYN", Decimal::ONE, Decimal::ONE, 3, 3, &mut |_, _| {
+                Some(Decimal::from(2))
+            });
             let lines = t.apply(
                 "A",
-                settings(join),
-                vec![(external.clone(), false), (own, true)],
-                42,
+                settings(!full),
+                vec![(own, true), (external.clone(), false)],
+                3,
                 &mut no_pnl,
             );
-            assert_eq!(lines.len(), 1);
+            assert_eq!(lines.len(), 2);
+            assert_eq!(value(&lines[1]).get("virtual_id").is_some(), !full);
             assert_eq!(
-                value(&lines[0])["position_ids"].as_array().unwrap().len(),
-                if join { 2 } else { 1 }
+                value(&lines[0])["position_ids"],
+                if full {
+                    serde_json::json!(["P"])
+                } else {
+                    serde_json::json!(["P", "E"])
+                }
             );
-            assert!(
-                t.apply(
-                    "A",
-                    settings(!join),
-                    vec![(external.clone(), false)],
-                    43,
-                    &mut no_pnl
-                )
-                .is_empty()
-            );
-            let mut external = external;
-            if let EngineMessage::PositionEvent { quantity, .. } = &mut external {
-                *quantity = "2".into();
-            }
-            assert_eq!(
-                t.position(external, false, 0, &mut no_pnl).len(),
-                if join { 2 } else { 1 }
-            );
+            assert_eq!(t.member_virtual_id("A", "E").is_some(), !full);
+            assert!(t.flush(WINDOW * 2).is_empty());
+            let lines = t.position(external, false, 4, &mut no_pnl);
+            assert_eq!(value(&lines[0]).get("virtual_id").is_some(), !full);
         }
     }
+
+    #[test]
+    fn late_owner_evidence_joins_the_position_under_own() {
+        let mut t = Tracker::default();
+        start(&mut t);
+        let mut event = position("P", PositionSide::Long, "1", "100");
+        if let EngineMessage::PositionEvent { owner, .. } = &mut event {
+            *owner = tickbrew_proto::Owner::Unknown;
+        }
+        assert_eq!(t.position(event.clone(), false, 0, &mut no_pnl).len(), 1);
+        if let EngineMessage::PositionEvent { owner, .. } = &mut event {
+            *owner = tickbrew_proto::Owner::Tickbrew;
+        }
+        let lines = t.position(event, true, 1, &mut no_pnl);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(value(&lines[0])["virtual_id"], "virtual-SYN");
+        assert_eq!(value(&lines[1])["position_ids"], serde_json::json!(["P"]));
+    }
+
+    #[test]
+    fn authority_replay_preserves_the_venue_price_at_the_last_event() {
+        let mut t = Tracker::default();
+        t.apply("A", settings(false), vec![], 0, &mut no_pnl);
+        let mut event = position("E", PositionSide::Long, "1", "100");
+        if let EngineMessage::PositionEvent {
+            venue_avg_px_open, ..
+        } = &mut event
+        {
+            *venue_avg_px_open = Some("101.123456789".into());
+        }
+        t.position(event.clone(), false, 1, &mut no_pnl);
+        // A later venue-only price update is present in the cache snapshot, but has no position event.
+        if let EngineMessage::PositionEvent {
+            venue_avg_px_open, ..
+        } = &mut event
+        {
+            *venue_avg_px_open = Some("102".into());
+        }
+        let lines = t.apply("A", settings(true), vec![(event, false)], 2, &mut no_pnl);
+        assert_eq!(value(&lines[1])["venue_avg_px_open"], "101.123456789");
+        assert_eq!(value(&lines[1])["avg_px_open"], "100");
+    }
+
+    #[test]
+    fn authority_window_without_commit_keeps_old_membership() {
+        for full in [false, true] {
+            let mut t = Tracker::default();
+            t.apply("A", settings(full), vec![], 0, &mut no_pnl);
+            let external = position("E", PositionSide::Long, "1", "100");
+            let lines = t.position(external.clone(), false, 1, &mut no_pnl);
+            assert_eq!(lines.len(), if full { 2 } else { 1 });
+            // A failed save never calls apply with the candidate.
+            assert_eq!(t.member_virtual_id("A", "E").is_some(), full);
+            assert_eq!(t.position(external, false, 2, &mut no_pnl).len(), 1);
+        }
+    }
+
     #[test]
     fn uncomputable_member_pnl_makes_the_sum_null() {
         let mut t = Tracker::default();

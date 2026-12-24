@@ -24,6 +24,10 @@ OPTIONS:
                       the position id of an open position (added, new position or rejected) and a partial
                       close by volume (demo only; opens and closes minimum-volume positions, plus at most one
                       double-minimum position; never on a live account). Runs after --trade and --stops-beyond-market
+  --label-check       measure what cTrader does with the order label: which label a position keeps after a
+                      same-side add and a partial close, and whether a resting limit order carries it (demo only;
+                      only on an account with no positions and no orders; opens minimum-volume positions one
+                      case at a time and one limit order 30% below the bid, and closes or cancels them). Runs last
   --timeout <SECS>    per-request and connect timeout; a request without a response is reported as unknown (default 10)
   --url <WS-URL>      WebSocket endpoint (default wss://demo.ctraderapi.com:5035). Only wss://demo.ctraderapi.com[:port]
                       and loopback test servers ws://127.0.0.1:<port> / ws://[::1]:<port> are accepted
@@ -79,6 +83,7 @@ fn main() {
             "--trade" => opts.trade = true,
             "--stops-beyond-market" => opts.stops_beyond_market = true,
             "--hedging-volume" => opts.hedging_volume = true,
+            "--label-check" => opts.label_check = true,
             other => usage(&format!("unknown argument {other}")),
         }
     }

@@ -519,6 +519,7 @@ mod tests {
             account: "SIM-001".into(),
             symbol: "SYN".into(),
             position_id: id.into(),
+            owner: tickbrew_proto::Owner::Tickbrew,
             side: if closed {
                 PositionSide::Flat
             } else {
@@ -526,6 +527,7 @@ mod tests {
             },
             quantity: quantity.into(),
             avg_px_open: "99.75".into(),
+            venue_avg_px_open: None,
             avg_px_close: closed.then(|| "100.00".to_owned()),
             realized_pnl: "0.00".into(),
             currency: "USD".into(),
@@ -533,6 +535,107 @@ mod tests {
             ts_closed: closed.then_some(30),
             ts_event: 20,
             ts_init: 20,
+        }
+    }
+
+    #[test]
+    fn authority_commit_projection_before_replay_keeps_watchers_consistent() {
+        // Exercise the old order too: full -> own loses E, own -> full briefly loses E.
+        for full in [true, false] {
+            for replay_first in [true, false] {
+                for with_owned in [true, false] {
+                    let book = PositionBook::new(Hub::default());
+                    book.set_netting("SIM-001", "SIM-001", true);
+                    let projection = |joined: bool| {
+                        let mut ids = Vec::new();
+                        if with_owned {
+                            ids.push("P".to_owned());
+                        }
+                        if joined {
+                            ids.push("E".to_owned());
+                        }
+                        let closed = ids.is_empty();
+                        serde_json::from_value::<EngineMessage>(json!({
+                            "type": "virtual_position", "account": "SIM-001", "symbol": "SYN",
+                            "virtual_id": "virtual-SYN",
+                            "state": if closed { "closed" } else { "open" },
+                            "side": if closed { "flat" } else { "long" },
+                            "quantity": ids.len().to_string(),
+                            "avg_px_open": if closed { Value::Null } else { json!("99.75") },
+                            "realized_pnl": "0.00", "unrealized_pnl": null, "currency": "USD",
+                            "position_ids": ids, "unknown": false, "ts_opened": 10,
+                            "ts_closed": if closed { json!(20) } else { Value::Null },
+                            "ts_event": 20, "sides": null
+                        }))
+                        .unwrap()
+                    };
+                    let mut external = event(PositionEventKind::Opened, "E", "1");
+                    if let EngineMessage::PositionEvent {
+                        virtual_id, owner, ..
+                    } = &mut external
+                    {
+                        *virtual_id = full.then(|| "virtual-SYN".into());
+                        *owner = tickbrew_proto::Owner::External;
+                    }
+                    if with_owned {
+                        let mut own = event(PositionEventKind::Opened, "P", "1");
+                        if let EngineMessage::PositionEvent { virtual_id, .. } = &mut own {
+                            *virtual_id = Some("virtual-SYN".into());
+                        }
+                        book.apply_engine(&own);
+                    }
+                    book.apply_engine(&external);
+                    book.apply_virtual(&projection(full));
+                    let (mut watched, mut rx) = book.snapshot_and_subscribe("SIM-001");
+                    let (raw_before, mut raw_rx) = book.snapshot_and_subscribe_raw("SIM-001");
+                    if let EngineMessage::PositionEvent { virtual_id, .. } = &mut external {
+                        *virtual_id = (!full).then(|| "virtual-SYN".into());
+                    }
+                    let projected = projection(!full);
+                    let lines = if replay_first {
+                        [&external, &projected]
+                    } else {
+                        [&projected, &external]
+                    };
+                    let mut missing = false;
+                    let mut messages = 0;
+                    for line in lines {
+                        book.apply_engine(line);
+                        book.apply_virtual(line);
+                        while let Ok(update) = rx.try_recv() {
+                            messages += 1;
+                            match update["type"].as_str().unwrap() {
+                                "snapshot" => {
+                                    watched = update["positions"].as_array().unwrap().clone()
+                                }
+                                "position_update" => {
+                                    let row = update["position"].clone();
+                                    if let Some(old) = watched.iter_mut().find(|p| {
+                                        p["position_id"] == row["position_id"]
+                                            && p["ts_opened"] == row["ts_opened"]
+                                    }) {
+                                        *old = row;
+                                    } else {
+                                        watched.push(row);
+                                    }
+                                }
+                                other => panic!("unexpected watcher event: {other}"),
+                            }
+                            missing |= !watched.iter().any(|p| {
+                                p["position_id"] == "E"
+                                    || p["position_ids"]
+                                        .as_array()
+                                        .is_some_and(|ids| ids.contains(&json!("E")))
+                            });
+                        }
+                    }
+                    assert_eq!(watched == book.list_of("SIM-001"), !(replay_first && full));
+                    assert_eq!(missing, full || replay_first);
+                    assert_eq!(messages, if full != replay_first { 2 } else { 1 });
+                    assert_eq!(book.positions_of("SIM-001"), raw_before);
+                    assert!(raw_rx.try_recv().is_err());
+                }
+            }
         }
     }
 

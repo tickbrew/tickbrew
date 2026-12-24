@@ -434,11 +434,36 @@ account held 0 positions and 0 orders before and after the run; at most 0.03 uni
 | --- | --- |
 | Buy 0.02 | one real position at 46825.64 |
 | Buy 0.01 at 46824.74 | the same position, 0.03 at 46825.34, the volume-weighted average |
-| Sell 0.01 (partial close) | 0.02 left, average unchanged at 46825.34 |
+| Sell 0.01 (partial close) | 0.02 left; the engine's average is unchanged at 46825.34 (see the correction below for the broker's) |
 | Sell 0.03 with `reversal = on` | two legs: close 0.02 filled, then entry 0.01 short filled |
-| Add and partial close again, then a restarted session that knows no fills | the broker's average for the position is 46841.14, equal to the engine's before the restart |
+| Add and partial close again, then a restarted session | the average read back is 46841.14, equal to the engine's before the restart |
 
-- cTrader keeps the entry price of a position after a partial close and averages an add by volume, as NautilusTrader
-  computes it from the fills. The two agree to the cent after a reconcile.
+- cTrader averages an add by volume, as NautilusTrader computes it from the fills.
+- **Correction (same day, § 17).** The last row does not show the broker's price: a restarted session rebuilds the position
+  from the venue's deal list, so NautilusTrader computed that average again. Read directly from cTrader, a partial close
+  of a position that was added to **does change** its price: the first volume leaves first (FIFO), and the rest keeps the
+  price of the later fills.
 - A local stop closed the position when it triggered, `keep` left the chosen side of a mixed position, and CLX canceled a
   held limit and closed the position.
+
+## 17. Order label and partial close price: cTrader's answers (measured, phase 2)
+
+Measured on demo 49906084 (hedging account, BTCUSD, minimum volume `1` = 0.01 units) on 2026-12-22 with
+`ctrader-probe --account 49906084 --symbol BTCUSD --label-check` (`odd/tasks/phase2-clx-netting.md` T10a). 0 positions and 0
+orders before and after; `left_open` empty; exit status 0. Each row is what a fresh reconcile showed.
+
+| Request | Position label | Volume | Position price |
+| --- | --- | --- | --- |
+| Market BUY 1, label `tickbrew` | `tickbrew` | 1 | 47304.14 |
+| Market BUY 1 on that position, label `other` (filled at 47303.84) | `tickbrew` | 2 | 47303.99 |
+| Partial close of 1 | `tickbrew` | 1 | 47303.84 |
+| Market BUY 1, no label | none | 1 | 47306.44 |
+| Market BUY 1 on that position, label `tickbrew` (filled at 47297.54) | none | 2 | 47301.99 |
+| Limit BUY 1, label `tickbrew`, resting | the order carries `tickbrew` | 1 | - |
+
+- A position keeps the label of the order that opened it; a later add never changes it. An unlabelled position does not
+  become TickBrew's when TickBrew adds to it. The order of a close carries the position's label.
+- After the partial close the price is exactly the second fill's: cTrader removes the first volume first. NautilusTrader
+  keeps the weighted average (47303.99 here). The total result of the position is the same in both; its split between
+  realized and unrealized, the entry price and the breakeven differ until the position closes. One sample.
+- With `netting_entries = one_per_entry` every entry is its own position, so this difference needs an add.

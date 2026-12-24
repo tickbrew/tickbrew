@@ -406,7 +406,7 @@ command's `command_id`: it is the answer to the command.
 ```json
 {"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
  "settings":{"position_mode":"raw","netting_entries":"add_to_first","reduction_order":"fifo","reversal":"off",
- "warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","external_positions":"apart"}}
+ "warnings_popup":"on","warnings_confirm":"on","virtual_stops":"emulated","authority":"full"}}
 ```
 
 - `settings` always holds every key with its current value, defaults included, so a key added later reaches an older
@@ -439,20 +439,38 @@ One per conversion step, after the event that caused it:
 ### `position_event`
 
 One per NautilusTrader position event (opened, changed, closed), in emission order for that position.
+An authority commit also replays the last real events of positions opened during settings persistence with
+corrected `virtual_id` annotations. The resulting `virtual_position` projections come first, followed by the
+replayed `position_event` lines, then the `account_settings` reply. This order lets Gateway positions watchers
+apply the new membership before the real-position annotations.
 
 ```json
 {"v":1,"type":"position_event","event":"changed","account":"SIM-001","symbol":"SYN",
- "position_id":"SYN.SIM1-TICKBREW-001","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,
+ "position_id":"SYN.SIM1-TICKBREW-001","owner":"tickbrew","side":"long","quantity":"4","avg_px_open":"99.75","avg_px_close":null,
  "realized_pnl":"0.00","currency":"USD","ts_opened":1765000000250000000,"ts_closed":null,
  "ts_event":1765000000250000000,"ts_init":1765000000250000000}
 ```
 
 - `side` is `long`, `short` or `flat` (closed).
+- `owner` says who opened the position (`docs/account-authority.md`): `tickbrew` (its strategy is TickBrew's, or the
+  venue's order label is `tickbrew`), `external` (the venue reports it with another label or none, or the engine saw
+  it open and did not send its order), or `unknown` (it was open when the engine finished its startup reconciliation
+  and nothing proves either answer). On a venue that reports labels, an answer made before the position's
+  label arrives is provisional: `unknown` or `external` may become `tickbrew` or `external` once the label is read.
+  A position first seen during startup without a label stays `unknown` until evidence arrives, including after
+  startup finishes; one first seen after startup without a label stays provisionally `external`.
+  A label-backed answer never changes back. On venues without labels the first answer stays fixed for that
+  position cycle. Replays carry the current answer.
 - On a `netting` account one `position_id` covers every cycle of the instrument: a close then a reopen gives
   `closed` then `opened` with the same id, and a flip (long 4, sell 6) gives `closed` (flat) then `opened` (short 2)
   with no `changed` between them. On a `hedging` account every opening fill gets its own `position_id`, and an
   opposite order without a `position_id` opens a new position instead of reducing one. `ts_opened` tells cycles of
   one id apart.
+- `venue_avg_px_open`, when present, is the venue's own average entry price at the last position event,
+  as a decimal string with up to nine fractional digits, without rounding to the tick grid. It is omitted when
+  unreported (including the simulator and natively netted cTrader accounts) and on `closed`. Retained replay
+  preserves it. A venue-only price change emits no extra event. `avg_px_open` remains NautilusTrader's weighted
+  average; virtual averages and PnL calculations keep using NautilusTrader's values.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
 - For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of
@@ -472,8 +490,10 @@ Fields: `account`, `symbol`, `virtual_id` (`virtual-<symbol>`, opaque to clients
 `ts_closed` and `ts_event`. Quantities, prices and PnL are decimal strings. Absent averages,
 unrealized PnL and closing times are explicit `null`. `unknown` is currently always `false`.
 
-Membership is fixed at opening, activation of netting, or startup. TickBrew positions join;
-external positions join only with `external_positions = join` at that moment. A cycle ends when
+Membership is fixed at opening, activation of netting, or startup, except that an authority change settles
+positions opened during settings persistence when the change commits. A late label proving TickBrew ownership
+also admits a previously unresolved position. TickBrew positions join;
+positions of another `owner` join only with `authority = full` at that moment. A cycle ends when
 its last open member closes. Its opening time never changes, its ids include closed members,
 and realized PnL sums their last position events. The closed cycle keeps its last open average.
 
@@ -606,8 +626,8 @@ The actions of a `panic_close`, sent right after its `command_received` and befo
 
 ### `clx_summary`
 
-The end of a `panic_close`: one result per action of the plans (accounts in the order listed), sent when every action is terminal or
-the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
+The end of a `panic_close`: one result per action of the plans (`left_unknown_owner` first across all accounts
+and chunks, then the remaining results in account and plan order), sent when every action is terminal or the deadline (`clx_deadline_ms`) passed for its phase, whichever comes first. Accounts with nothing to cancel or close
 get an empty plan and an immediate summary.
 
 A summary with many results is sent as several `clx_summary` lines of the same `command_id` (each within the 64 KiB
@@ -627,6 +647,11 @@ has ended when the line with `last: true` arrived.
 terminal answer by the deadline: it stays unknown and nothing is resent) or `not_closed` (the account's execution
 client was not connected, so nothing was sent). A position that was already closed when the closes began is `closed`
 with a `reason` saying so.
+
+With `authority = own`, `left_external` and `left_unknown_owner` report positions and working orders left untouched.
+Their `child_command_id` is the empty string: no child command was reserved, adopted or sent. It is a report entry,
+not an execution correlation id. All other actions keep their existing child-id semantics. Left entries are terminal
+immediately: they never wait, time out or turn into `unknown`. `left_unknown_owner` prevents a successful CLX result.
 
 ### `error`
 
@@ -692,10 +717,11 @@ At least one of `quantity`, `price`, `trigger_price` is present, each valid for 
 {"v":1,"type":"close_position","command_id":"3c7a...","account":"CT-1","position_id":"55709243"}
 ```
 
-Closes the whole open quantity of one position that TickBrew opened. `position_id` is the record's `position_id`
+Closes the whole open quantity of one position. With the account's `authority = full` the position may have any
+`owner`; with `own` only `tickbrew`. The setting is read when the engine handles the command. `position_id` is the record's `position_id`
 from `position_event`. The engine answers `error` `unknown_position` when the account has no such position,
-`invalid_state` when it is closed or a close of it is already in flight, and `not_owned` when the position was not
-opened by TickBrew's own orders (its strategy is not TickBrew's; positions found by reconciliation are external).
+`invalid_state` when it is closed or a close of it is already in flight, and `not_owned` when `authority` is `own` and
+the position's `owner` is not `tickbrew`.
 Otherwise it answers `command_received`, builds a market order (opposite side, the position's open quantity,
 reduce-only, GTC) and submits it through the risk engine tied to that position (`SubmitOrder.position_id`). Its
 `order_event` lines carry this `command_id`, as for `submit_order`. On a cTrader account the order is sent as
@@ -705,7 +731,7 @@ On a `netting` account, `position_id` may be a `virtual_id`. The engine plans on
 its whole open quantity per open member, including mixed and balanced positions. No open member is
 `invalid_state`; on a `raw` account a virtual id remains `unknown_position`. Closing a member's real id is
 `invalid_state`: `position <id> belongs to <virtual_id>; close or reduce the virtual position`.
-External positions kept `apart` use the ordinary close rules above.
+Positions kept apart (`authority = own`) use the ordinary close rules above.
 
 ### `keep_side`
 
@@ -744,15 +770,26 @@ The refused command id is released. Submits are accepted again when every CLX ac
 Other accounts are unaffected. Closes and cancels stay allowed. Held netting orders that trigger during CLX are denied
 with `stopped: panic close` before planning.
 
+Each account uses its own `authority` at acceptance; changing it while CLX runs is refused. `full` keeps the
+existing behavior below, regardless of ownership. With `own`, only TickBrew-owned positions and working orders
+are acted on; others, including those discovered during the run, get `left_external` or `left_unknown_owner`.
+Position ownership uses the same classification as `position_event.owner`. An order belongs to TickBrew if its
+strategy id is TickBrew's or its venue label, looked up by `VenueOrderId`, is `tickbrew`. Another label or no label
+is external. Without a venue answer, an order present at startup is unknown; one seen afterwards is external.
+CLX ends when its actionable orders and positions are settled, irrespective of left entries.
+
+A left external order that could reopen or reduce a TickBrew position is outside this operation's scope: CLX
+neither cancels that order nor coordinates future fills from it.
+
 For each account, independently of the others, the engine:
 
-1. cancels every working order of the account in NautilusTrader's cache, whoever owns it (TickBrew's, from elsewhere,
+1. cancels every working order within its authority in NautilusTrader's cache (TickBrew's, or under `full` from elsewhere,
    or held by the `OrderEmulator`), through the path of `cancel_order`;
 2. waits until each cancel is terminal (canceled, `cancel_rejected`, or the order filled) or the deadline passes (an
    order the venue has not acknowledged yet is canceled once it is, and every `stop_in_market` conversion of the
    account in progress when the command starts is aborted at once and submits no market order, now or later: its
    `conversion` line says `aborted` with the reason `panic_close`);
-3. reads the account's open positions again and closes each, whoever opened it (the `not_owned` refusal of
+3. reads the account's open positions again and closes each within its authority (under `full` the `not_owned` refusal of
    `close_position` does not apply: this is an explicit user action), through the path of `close_position`
    (reduce-only market order tied to the position; on a cTrader account `ProtoOAClosePositionReq`).
 
@@ -780,7 +817,10 @@ an unknown account is `unknown_account`; an unknown key or a value outside the k
 a message naming the first such key in sorted key order; a valid value no account supports (`virtual_stops = venue`)
 is `unsupported_setting`. The node then checks its configured OMS (simulator) or resolved OMS (cTrader):
 `position_mode = netting` on native netting is `unsupported_setting`, with
-`position_mode: the account is netting natively`. Finally, switching from `netting` to `raw` while the account has
+`position_mode: the account is netting natively`, and so is `authority = own`, with
+`authority: the venue merges every order into one position`. A change of `authority` is `invalid_state` while a panic
+close is in progress on the account, and, when `position_mode` is `netting` before and after the change, while a
+position whose `owner` is not `tickbrew` is open; the whole command is refused and nothing is saved. Finally, switching from `netting` to `raw` while the account has
 open `TICKBREW-NETTING` algorithm orders (including emulated orders) is `invalid_state`; the reason names the count.
 Like every command it is written to the `--command-log` before validation, and `--fault exit-after-receive` fires on
 it as on any first command.
@@ -794,7 +834,7 @@ the socket. The connection waits for the node's application acknowledgement befo
 If the node channel closes, the connection ends without inventing an answer. A set is idempotent by value: the
 engine does not track its command ids. Working orders and open positions are not touched.
 
-Persisted `netting` on native netting (including a cTrader account resolved at connect), or persisted `raw` with
+Persisted `netting` or `authority = own` on native netting (including a cTrader account resolved at connect), or persisted `raw` with
 restored open `TICKBREW-NETTING` orders, stops startup with exit status `2` and an account diagnostic before the
 socket is bound.
 

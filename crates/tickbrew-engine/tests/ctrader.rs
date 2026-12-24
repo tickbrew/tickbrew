@@ -6,12 +6,12 @@
 //! session's URL allow-list admits only the demo host and the loopback scripted server.
 
 use std::{
-    io::{Read, Write},
+    io::{BufRead, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use prost::Message;
@@ -1062,7 +1062,7 @@ fn a_credentials_symlink_inside_a_git_working_tree_stops_the_engine_with_status_
 // S7/S8: resolved OMS governs persisted and live settings through the scripted local venue.
 #[test]
 fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     use std::os::unix::net::UnixStream;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for (oms, persisted) in [
@@ -1207,11 +1207,11 @@ fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
         }
         if oms == ProtoOaAccountType::Hedged {
             // Startup joined the external position. Raw must erase that membership on reconnect,
-            // including after a later netting switch which keeps external positions apart.
+            // including after a later netting switch under `own`, which keeps external positions apart.
             for (n, mode) in ["raw", "netting"].into_iter().enumerate() {
                 let mut client = connect();
                 let id = format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b{:02}", n + 10);
-                writeln!(client.get_mut(), "{}", json!({"v":1,"type":"set_account_settings","command_id":id,"account":"CT-1","settings":{"position_mode":mode,"external_positions":"apart"}})).unwrap();
+                writeln!(client.get_mut(), "{}", json!({"v":1,"type":"set_account_settings","command_id":id,"account":"CT-1","settings":{"position_mode":mode,"authority":"own"}})).unwrap();
                 writeln!(
                     client.get_mut(),
                     "{}",
@@ -1254,6 +1254,584 @@ fn settings_use_resolved_ctrader_oms_at_startup_set_and_replay() {
         }
         for request in TRADING_TYPES {
             assert_eq!(venue.count(request), 0);
+        }
+    }
+}
+
+/// An engine over the scripted venue, which reports one open EURUSD position per `(id, label)`.
+struct Direct {
+    venue: Venue,
+    engine: Engine,
+    _scratch: tempfile::TempDir,
+    _credentials: tempfile::TempDir,
+}
+
+fn direct(oms: ProtoOaAccountType, positions: &[(i64, Option<&str>)]) -> Direct {
+    direct_with_orders(oms, positions, Vec::new())
+}
+
+fn direct_with_orders(
+    oms: ProtoOaAccountType,
+    positions: &[(i64, Option<&str>)],
+    orders: Vec<ProtoOaOrder>,
+) -> Direct {
+    let scratch = tempfile::tempdir().unwrap();
+    let credentials_dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&credentials_dir, "demo", 0o600);
+    let venue = Venue::start_with_oms(false, oms);
+    let mut responses = self::venue(false);
+    for (request, response) in &mut responses {
+        if *request == P::ProtoOaTraderReq as u32 {
+            let mut trader =
+                ProtoOaTraderRes::decode(response.payload.as_ref().unwrap().as_slice()).unwrap();
+            trader.trader.account_type = Some(oms as i32);
+            *response = wrap(P::ProtoOaTraderRes as u32, &trader, Some(String::new()));
+        }
+        if *request == P::ProtoOaReconcileReq as u32 {
+            let mut snapshot =
+                ProtoOaReconcileRes::decode(response.payload.as_ref().unwrap().as_slice()).unwrap();
+            snapshot.order = orders.clone();
+            let template = snapshot.position[0].clone();
+            snapshot.position = positions
+                .iter()
+                .map(|(id, label)| {
+                    let mut p = template.clone();
+                    p.position_id = *id;
+                    p.trade_data.label = label.map(str::to_owned);
+                    p.trade_data.open_timestamp = Some(1_700_000_000_000);
+                    p.utc_last_update_timestamp = Some(1_700_000_000_000);
+                    p
+                })
+                .collect();
+            *response = wrap(
+                P::ProtoOaReconcileRes as u32,
+                &snapshot,
+                Some(String::new()),
+            );
+        }
+    }
+    venue.server.set_replace(responses);
+    let config = scratch.path().join("config.json");
+    std::fs::write(
+        &config,
+        engine_config(credentials.to_str().unwrap(), &venue.url()),
+    )
+    .unwrap();
+    let settings = scratch.path().join("settings.json");
+    let engine = Engine::spawn_at(
+        scratch.path(),
+        &config,
+        &scratch.path().join("engine.sock"),
+        &[
+            std::ffi::OsStr::new("--settings-file"),
+            settings.as_os_str(),
+        ],
+    );
+    wait_for_socket(&engine.socket);
+    Direct {
+        venue,
+        engine,
+        _scratch: scratch,
+        _credentials: credentials_dir,
+    }
+}
+
+/// One protocol connection; `send` returns every line up to the answer of a following ping.
+struct Line {
+    stream: std::io::BufReader<std::os::unix::net::UnixStream>,
+    nonce: u64,
+    commands: u32,
+}
+
+impl Line {
+    fn connect(socket: &Path) -> Self {
+        let stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Self {
+            stream: std::io::BufReader::new(stream),
+            nonce: 0,
+            commands: 0,
+        }
+    }
+
+    fn command_id(&mut self) -> String {
+        self.commands += 1;
+        format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4d{:04}", self.commands)
+    }
+
+    fn write(&mut self, message: &Value) {
+        writeln!(self.stream.get_mut(), "{message}").unwrap();
+    }
+
+    fn read_until(&mut self, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut messages = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "read_until exceeded 20 s; last 20 messages: {:?}",
+                &messages[messages.len().saturating_sub(20)..]
+            );
+            self.stream
+                .get_mut()
+                .set_read_timeout(Some(remaining))
+                .unwrap();
+            let mut line = String::new();
+            let read = self.stream.read_line(&mut line).unwrap_or_else(|error| {
+                panic!(
+                    "read_until failed: {error}; last 20 messages: {:?}",
+                    &messages[messages.len().saturating_sub(20)..]
+                )
+            });
+            assert_ne!(read, 0, "{messages:?}");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            let end = done(&message);
+            messages.push(message);
+            assert!(
+                Instant::now() < deadline,
+                "read_until exceeded 20 s; last 20 messages: {:?}",
+                &messages[messages.len().saturating_sub(20)..]
+            );
+            if end {
+                return messages;
+            }
+        }
+    }
+
+    fn settle(&mut self) -> Vec<Value> {
+        self.nonce += 1;
+        let nonce = self.nonce;
+        self.write(&json!({"v":1,"type":"ping","nonce":nonce}));
+        self.read_until(|m| m["type"] == "pong" && m["nonce"] == nonce)
+    }
+
+    /// Sends a command and returns its answer (`account_settings`, `command_received` or `error`) and
+    /// everything read up to the following pong.
+    fn command(&mut self, mut message: Value) -> (Value, Vec<Value>) {
+        let id = self.command_id();
+        message["v"] = json!(1);
+        message["command_id"] = json!(id);
+        self.write(&message);
+        let mut messages = self.settle();
+        let answered = |m: &Value| {
+            m["command_id"] == id.as_str()
+                && ["account_settings", "command_received", "error"]
+                    .iter()
+                    .any(|t| m["type"] == *t)
+        };
+        if !messages.iter().any(answered) {
+            messages.extend(self.read_until(answered));
+        }
+        let answer = messages.iter().find(|m| answered(m)).unwrap().clone();
+        (answer, messages)
+    }
+
+    fn set(&mut self, settings: Value) -> (Value, Vec<Value>) {
+        self.command(json!({"type":"set_account_settings","account":"CT-1","settings":settings}))
+    }
+
+    fn close(&mut self, position: &str) -> Value {
+        self.command(json!({"type":"close_position","account":"CT-1","position_id":position}))
+            .0
+    }
+}
+
+fn owners(messages: &[Value]) -> std::collections::BTreeMap<String, String> {
+    messages
+        .iter()
+        .filter(|m| m["type"] == "position_event")
+        .map(|m| {
+            (
+                m["position_id"].as_str().unwrap().to_owned(),
+                m["owner"].as_str().unwrap_or("missing").to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn members(messages: &[Value]) -> Vec<String> {
+    let line = messages
+        .iter()
+        .rfind(|m| m["type"] == "virtual_position")
+        .expect("a virtual position");
+    let mut ids: Vec<String> = line["position_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn refused(answer: &Value, code: &str, message: &str) {
+    assert_eq!(answer["type"], "error", "{answer}");
+    assert_eq!(answer["code"], code, "{answer}");
+    assert!(
+        answer["message"].as_str().unwrap().contains(message),
+        "{answer}"
+    );
+}
+
+// S9 (T10): the venue's label decides who opened a position the cache does not know, on every line and replay;
+// `own` refuses to close and to adopt what TickBrew did not open, `full` does both.
+#[test]
+fn the_venue_label_decides_the_owner_and_authority_decides_what_is_reached() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(
+        ProtoOaAccountType::Hedged,
+        &[(701, None), (702, Some("tickbrew")), (703, Some("other"))],
+    );
+    let expected: std::collections::BTreeMap<String, String> = [
+        ("701", "external"),
+        ("702", "tickbrew"),
+        ("703", "external"),
+    ]
+    .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    .into();
+    let mut line = Line::connect(&d.engine.socket);
+    assert_eq!(owners(&line.settle()), expected);
+    drop(line);
+    // The replay to a later connection carries the same owners.
+    let mut line = Line::connect(&d.engine.socket);
+    assert_eq!(owners(&line.settle()), expected);
+
+    assert_eq!(
+        line.set(json!({"authority":"own"})).0["settings"]["authority"],
+        "own"
+    );
+    let (answer, messages) = line.set(json!({"position_mode":"netting"}));
+    assert_eq!(answer["type"], "account_settings", "{answer}");
+    assert_eq!(members(&messages), ["702"]);
+    refused(
+        &line.set(json!({"authority":"full"})).0,
+        "invalid_state",
+        "authority",
+    );
+    // A patch that does not change the authority is not affected, and a refused patch saves nothing.
+    refused(
+        &line
+            .set(json!({"authority":"full","warnings_popup":"off"}))
+            .0,
+        "invalid_state",
+        "authority",
+    );
+    let answer = line
+        .set(json!({"authority":"own","warnings_confirm":"off"}))
+        .0;
+    assert_eq!(answer["settings"]["warnings_popup"], "on", "{answer}");
+
+    assert_eq!(
+        line.set(json!({"position_mode":"raw","authority":"full"}))
+            .0["type"],
+        "account_settings"
+    );
+    let (answer, messages) = line.set(json!({"position_mode":"netting"}));
+    assert_eq!(answer["type"], "account_settings", "{answer}");
+    assert_eq!(members(&messages), ["701", "702", "703"]);
+    refused(
+        &line.set(json!({"authority":"own"})).0,
+        "invalid_state",
+        "authority",
+    );
+    assert_eq!(
+        line.set(json!({"position_mode":"raw","authority":"own"})).0["type"],
+        "account_settings"
+    );
+
+    refused(&line.close("701"), "not_owned", "701");
+    refused(&line.close("703"), "not_owned", "703");
+    assert_eq!(d.venue.count(P::ProtoOaClosePositionReq), 0);
+    // TickBrew's own position, known only by its label, can be closed.
+    assert_eq!(line.close("702")["type"], "command_received");
+    assert_eq!(
+        line.set(json!({"authority":"full"})).0["type"],
+        "account_settings"
+    );
+    assert_eq!(line.close("701")["type"], "command_received");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while d.venue.count(P::ProtoOaClosePositionReq) < 2 {
+        assert!(Instant::now() < deadline, "the closes never reached");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// S9 (T10): with `netting` and only TickBrew's positions open, the authority may change.
+#[test]
+fn authority_changes_under_netting_when_every_position_is_tickbrew_s() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Hedged, &[(702, Some("tickbrew"))]);
+    let mut line = Line::connect(&d.engine.socket);
+    for patch in [
+        json!({"position_mode":"netting"}),
+        json!({"authority":"own"}),
+        json!({"authority":"full"}),
+    ] {
+        let answer = line.set(patch).0;
+        assert_eq!(answer["type"], "account_settings", "{answer}");
+    }
+}
+
+// S9 (T10): a natively netting account has no "only what TickBrew opened".
+#[test]
+fn own_is_refused_on_a_natively_netting_ctrader_account() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Netted, &[]);
+    let mut line = Line::connect(&d.engine.socket);
+    refused(
+        &line
+            .set(json!({"authority":"own","warnings_confirm":"off"}))
+            .0,
+        "unsupported_setting",
+        "the venue merges every order into one position",
+    );
+    let answer = line.set(json!({"warnings_popup":"off"})).0;
+    assert_eq!(answer["settings"]["authority"], "full", "{answer}");
+    assert_eq!(answer["settings"]["warnings_confirm"], "on", "{answer}");
+}
+
+// S4 and S9 (T10): the authority does not change under a panic close.
+#[test]
+fn authority_cannot_change_during_a_panic_close() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Hedged, &[(701, None)]);
+    let mut line = Line::connect(&d.engine.socket);
+    line.settle();
+    // The venue never answers the close, so the panic close stays active until its deadline.
+    line.write(
+        &json!({"v":1,"type":"panic_close","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5bff",
+        "accounts":["CT-1"]}),
+    );
+    refused(
+        &line.set(json!({"authority":"own"})).0,
+        "invalid_state",
+        "panic close",
+    );
+    let answer = line.set(json!({"warnings_popup":"off"})).0;
+    assert_eq!(answer["type"], "account_settings", "{answer}");
+    assert_eq!(answer["settings"]["authority"], "full", "{answer}");
+}
+
+// S2, S4, S7: an unlabelled position and working order are external; own never sends venue requests for them.
+#[test]
+fn clx_own_never_closes_or_cancels_unlabelled_venue_items() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let order = ProtoOaOrder {
+        order_id: 801,
+        trade_data: ProtoOaTradeData {
+            symbol_id: 1,
+            volume: 100_000,
+            trade_side: ProtoOaTradeSide::Buy as i32,
+            open_timestamp: Some(1_700_000_000_000),
+            ..Default::default()
+        },
+        order_type: ProtoOaOrderType::Limit as i32,
+        order_status: ProtoOaOrderStatus::OrderStatusAccepted as i32,
+        limit_price: Some(1.095),
+        time_in_force: Some(ProtoOaTimeInForce::GoodTillCancel as i32),
+        utc_last_update_timestamp: Some(1_700_000_100_000),
+        ..Default::default()
+    };
+    let d = direct_with_orders(ProtoOaAccountType::Hedged, &[(701, None)], vec![order]);
+    let mut line = Line::connect(&d.engine.socket);
+    assert_eq!(
+        line.set(json!({"authority":"own"})).0["type"],
+        "account_settings"
+    );
+    let (answer, mut messages) = line.command(json!({"type":"panic_close","accounts":["CT-1"]}));
+    assert_eq!(answer["type"], "command_received");
+    let id = answer["command_id"].clone();
+    let finished =
+        |m: &Value| m["type"] == "clx_summary" && m["command_id"] == id && m["last"] != false;
+    if !messages.iter().any(finished) {
+        messages.extend(line.read_until(finished));
+    }
+    messages.extend(line.settle());
+    let results: Vec<_> = messages
+        .iter()
+        .filter(|m| m["type"] == "clx_summary" && m["command_id"] == id)
+        .flat_map(|m| m["results"].as_array().unwrap())
+        .collect();
+    assert_eq!(results.len(), 2, "{messages:?}");
+    for result in &results {
+        assert_eq!(result["outcome"], "left_external");
+        assert_eq!(result["action"]["child_command_id"], "");
+    }
+    assert!(
+        results
+            .iter()
+            .any(|r| r["action"]["target"] == "position" && r["action"]["target_id"] == "701")
+    );
+    assert!(results.iter().any(|r| r["action"]["target"] == "order"));
+    assert_eq!(d.venue.count(P::ProtoOaClosePositionReq), 0);
+    assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+}
+
+// S8-S10 (T12): the venue's FIFO price and NautilusTrader's weighted average remain distinct.
+#[test]
+fn venue_entry_price_survives_an_add_a_fifo_reduction_and_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let r = direct(ProtoOaAccountType::Hedged, &[(701, Some("tickbrew"))]);
+    let mut line = Line::connect(&r.engine.socket);
+    let initial = line.settle();
+    let first = initial
+        .iter()
+        .find(|m| m["type"] == "position_event")
+        .unwrap();
+    assert_eq!(first["venue_avg_px_open"], "1.10123");
+    assert_eq!(first["avg_px_open"], "1.10123");
+    assert_eq!(
+        line.set(json!({"position_mode":"netting"})).0["type"],
+        "account_settings"
+    );
+    let mut previous_ts = 0_i64;
+    for (n, side, volume, remaining, fill_price, venue_price, event) in [
+        (
+            1,
+            ProtoOaTradeSide::Buy,
+            100_000,
+            200_000,
+            1.10323,
+            1.10223,
+            "changed",
+        ),
+        (
+            2,
+            ProtoOaTradeSide::Sell,
+            100_000,
+            100_000,
+            1.10423,
+            1.10323,
+            "changed",
+        ),
+        (
+            3,
+            ProtoOaTradeSide::Sell,
+            100_000,
+            0,
+            1.10423,
+            1.10323,
+            "closed",
+        ),
+    ] {
+        // Fills must follow NautilusTrader's synthetic opening, which uses the engine's startup clock.
+        let ts = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+        .max(previous_ts + 1);
+        previous_ts = ts;
+        let data = ProtoOaTradeData {
+            symbol_id: 1,
+            volume,
+            trade_side: side as i32,
+            label: Some("tickbrew".into()),
+            open_timestamp: Some(ts),
+            ..Default::default()
+        };
+        r.venue.server.push(wrap(
+            P::ProtoOaExecutionEvent as u32,
+            &ProtoOaExecutionEvent {
+                ctid_trader_account_id: 1,
+                execution_type: ProtoOaExecutionType::OrderFilled as i32,
+                order: Some(ProtoOaOrder {
+                    order_id: 800 + n,
+                    trade_data: data.clone(),
+                    order_type: ProtoOaOrderType::Market as i32,
+                    order_status: ProtoOaOrderStatus::OrderStatusFilled as i32,
+                    execution_price: Some(fill_price),
+                    executed_volume: Some(volume),
+                    position_id: Some(701),
+                    utc_last_update_timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                position: Some(ProtoOaPosition {
+                    position_id: 701,
+                    trade_data: ProtoOaTradeData {
+                        volume: remaining,
+                        trade_side: ProtoOaTradeSide::Buy as i32,
+                        open_timestamp: Some(1_700_000_000_000),
+                        ..data
+                    },
+                    position_status: if remaining == 0 {
+                        ProtoOaPositionStatus::PositionStatusClosed
+                    } else {
+                        ProtoOaPositionStatus::PositionStatusOpen
+                    } as i32,
+                    price: Some(venue_price),
+                    utc_last_update_timestamp: Some(ts),
+                    ..Default::default()
+                }),
+                deal: Some(ProtoOaDeal {
+                    deal_id: 900 + n,
+                    order_id: 800 + n,
+                    position_id: 701,
+                    symbol_id: 1,
+                    volume,
+                    filled_volume: volume,
+                    trade_side: side as i32,
+                    create_timestamp: ts,
+                    execution_timestamp: ts,
+                    execution_price: Some(fill_price),
+                    deal_status: ProtoOaDealStatus::Filled as i32,
+                    commission: Some(0),
+                    money_digits: Some(2),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            None,
+        ));
+        let messages = line.read_until(|m| m["type"] == "position_event" && m["event"] == event);
+        let position = messages.last().unwrap();
+        assert_eq!(position["avg_px_open"], "1.10223", "{messages:?}");
+        if remaining == 0 {
+            assert!(position.get("venue_avg_px_open").is_none(), "{position}");
+        } else {
+            assert_eq!(
+                position["venue_avg_px_open"],
+                venue_price.to_string(),
+                "{position}"
+            );
+        }
+        let projections = line.read_until(|m| {
+            m["type"] == "virtual_position"
+                && m["state"] == if remaining == 0 { "closed" } else { "open" }
+        });
+        let projection = projections.last().unwrap();
+        if remaining != 0 {
+            assert_eq!(projection["avg_px_open"], "1.10223", "{projection}");
+            assert_eq!(projection["quantity"], if n == 1 { "2000" } else { "1000" });
+        }
+        assert!(
+            projection.get("venue_avg_px_open").is_none(),
+            "{projection}"
+        );
+        if n == 2 {
+            line.stream
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+            let mut tail = String::new();
+            line.stream.read_to_string(&mut tail).unwrap();
+            drop(line);
+            line = Line::connect(&r.engine.socket);
+            let replay = line.settle();
+            let p = replay
+                .iter()
+                .find(|m| m["type"] == "position_event" && m["position_id"] == "701")
+                .unwrap();
+            assert_eq!(p["avg_px_open"], "1.10223");
+            assert_eq!(p["venue_avg_px_open"], "1.10323");
         }
     }
 }

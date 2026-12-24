@@ -34,12 +34,16 @@ it, and TickBrew's own positions come back as external. With `own`, a CLX would 
 has three values, shown as `owner` on every position:
 
 - `tickbrew`: the cache says so, or the venue's label does (below).
-- `external`: TickBrew saw it open without having sent its order, or its complete registry does not contain it.
+- `external`: TickBrew saw it open without having sent its order, or the venue reports labels and this one is not
+  TickBrew's (absent included). Missing from the cache database is not proof: its writes are asynchronous.
 - `unknown`: it existed when the engine started and nothing proves either answer.
 
 To make `unknown` rare, the cTrader adapter sends a fixed `label` (`tickbrew`) with every new order and reads it back
-from positions and orders at reconciliation. It adds no request type. To measure on the demo before relying on it:
-that a position keeps the label of its first order. A label is evidence, not security: another program could write it.
+from positions and orders at reconciliation. It adds no request type. Measured on the demo
+(`docs/ctrader-adapter-eval.md` § 17): a position keeps the label of the order that opened it, adds included, and a resting
+order carries it. So the opener owns the position: TickBrew adding to an external position does not take it over. Since
+every TickBrew order is labelled from this feature on, a cTrader position without the label is `external`; `unknown` is
+left for venues that report no label. A label is evidence, not security: another program could write it.
 
 With `own`, an `unknown` position is not touched and is reported first, with the outcome `left_unknown_owner`, and
 the result of the CLX is not a success. With `full` ownership changes nothing.
@@ -47,7 +51,9 @@ the result of the CLX is not a success. With `full` ownership changes nothing.
 ## Accounts that net natively
 
 There the venue keeps one position per instrument, and orders from inside and outside TickBrew merge in it, so "only
-what TickBrew opened" does not exist. `own` is refused with `unsupported_setting` and that reason. `full` applies.
+what TickBrew opened" does not exist. `own` is refused with `unsupported_setting` and that reason. `full` applies. Positions found at
+startup on such an account have the owner `unknown`: the reports carry no venue position id to match a label. It changes
+nothing, because `full` reaches every position.
 
 ## Changing it
 
@@ -61,7 +67,8 @@ what TickBrew opened" does not exist. `own` is refused with `unsupported_setting
 No existing account changes silently. When the engine reads a settings file without `authority`:
 
 - `raw` accounts, and `netting` accounts with `external_positions = join`: `full`. CLX is the same as today; the only
-  difference is that closing an external position by hand stops being refused. The engine logs one line per account.
+  difference is that closing an external position by hand stops being refused. The engine logs one line per
+  account whose file names `netting` or the old key; a `raw` account on defaults has neither, so nothing is logged.
 - `netting` accounts with `external_positions = apart` (also when it was only the default): neither value keeps today's
   behavior (positions apart, CLX over everything). The engine stops with exit status 2 and names the account and the
   line to write. The owner chooses.
@@ -85,6 +92,7 @@ No existing account changes silently. When the engine reads a settings file with
 | Unit | Crates | Risk |
 | --- | --- | --- |
 | T10a | ctrader-adapter: label sent and read; demo measurement | items 1, 2 |
-| T10b | proto, engine: `authority`, `owner`, CLX, single close, membership, settings migration | items 1, 2, 3 |
+| T10b1 | proto, engine: `authority`, settings migration, `owner`, single close, membership | items 1, 2, 3 |
+| T10b2 | proto, engine: the panic close under `own` | items 1, 2, 3 |
 | T10c | gateway, CLI: records, CLX report, exit codes, docs, VISION | item 2 |
 | T10d | external working orders: list and cancel | item 2 |
