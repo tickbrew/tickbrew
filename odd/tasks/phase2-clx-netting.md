@@ -1119,3 +1119,5 @@ strategy applies when the maintainer asks to publish.
   A second demo run needs a new permission.
 - **L101 (2026-12-23, maintainer, by choice of options).** A second demo run is authorized, the same as the first with the script corrected, once the fixes are in ("Sí, una más (Recomendado)"); both findings are fixed before publishing ("Los dos (Recomendado)"). T11e: the client order id gets a random part per engine start
   (`O-<date>-<sequence>-<tag>`; the sequence still follows the highest one of the day). T11f1/T11f2: the cTrader link state is shown (`docs/reconnect-reconciliation.md` § Showing it).
+- **L102 (2026-12-23, orchestrator).** T11e `3b53312` (Codex, two launches: the first stopped at an assertion outside its surfaces): RED observed by the writer, diff read, suite 1221 passed, 0 failed, 7 of 7 Valkey, clippy and fmt clean; no cross review yet (together with T11f). Thread closed by the maintainer until tomorrow. Pending, in
+  order: T11f1, T11f2, one Neon review of T11e and T11f, the second demo run (authorized in L101), records, publishing (`stacked-to-main`).
