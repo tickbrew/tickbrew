@@ -2581,6 +2581,48 @@ fn next_position_update(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
 }
 
 #[test]
+fn a_simulated_account_has_no_venue_link() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let link = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/link";
+    let balance = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/balance";
+
+    let (status, body) = server.get(link, Some(alice));
+    assert_eq!(
+        (status, &body["error"]["code"], &body["error"]["message"]),
+        (404, &json!("not_found"), &json!("no link reported yet")),
+        "{body}"
+    );
+    assert_eq!(
+        server.get(POSITIONS, Some(alice)),
+        (200, json!({"positions": []}))
+    );
+
+    // Bob has no right on SIM-001: the refusal is the one of `balance`, which only names the other path.
+    let as_link =
+        |(status, body): (u16, Value)| (status, body.to_string().replace("/balance", "/link"));
+    let refused = server.get(link, Some(bob));
+    assert_eq!(refused.0, 403);
+    assert_eq!(as_link(refused), as_link(server.get(balance, Some(bob))));
+    assert_eq!(http_status(&Ws::open(server.addr, link, bob)), Some(403));
+
+    let submit = "{\"op\":\"submit\"}";
+    for token in [alice, bob] {
+        assert_eq!(
+            as_link(http(server.addr, "POST", link, Some(token), Some(submit))),
+            as_link(http(
+                server.addr,
+                "POST",
+                balance,
+                Some(token),
+                Some(submit)
+            )),
+        );
+    }
+}
+
+#[test]
 fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::real(None);

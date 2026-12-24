@@ -1744,6 +1744,7 @@ fn read_and_watch_help_list_the_resources_including_positions() {
             "adapter:/<account>/raw_positions",
             "adapter:/<account>/positions/<position_id>",
             "adapter:/<account>/balance",
+            "adapter:/<account>/link",
             "adapter:/<account>/instruments/<kind>/<symbol>/quotes",
             "search:?q=",
             "users:/me",
@@ -1755,6 +1756,15 @@ fn read_and_watch_help_list_the_resources_including_positions() {
                 line.contains("adapter:/<account>/raw_positions")
                     && line.contains("the broker's own positions, also with netting")
                     && line.contains("watch: as positions")
+            }),
+            "{command} help: {text}"
+        );
+        assert!(
+            text.lines().any(|line| {
+                line.contains("adapter:/<account>/link")
+                    && line
+                        .contains("whether the engine's broker link is up and its picture current")
+                    && line.contains("watch: every change")
             }),
             "{command} help: {text}"
         );

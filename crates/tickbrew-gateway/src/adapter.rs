@@ -73,10 +73,11 @@ enum Target {
     Account(Vec<String>, Below),
 }
 
-/// The objects below an account, owned by the kernel (`orders`, `positions`, `instruments`, `balance`).
+/// The objects below an account, owned by the kernel (`orders`, `positions`, `instruments`, `balance`, `link`).
 enum Below {
     Account,
     Balance,
+    Link,
     Settings,
     Orders,
     Order(String),
@@ -154,6 +155,7 @@ impl Adapter {
         let below = match tail {
             [] => Below::Account,
             [g] if g == "balance" => Below::Balance,
+            [g] if g == "link" => Below::Link,
             [g] if g == "settings" => Below::Settings,
             [g] if g == "orders" => Below::Orders,
             [g, id] if g == "orders" => Below::Order(id.clone()),
@@ -808,11 +810,12 @@ impl Module for Adapter {
                 | Below::Positions
                 | Below::RawPositions
                 | Below::Balance
+                | Below::Link
                 | Below::Settings
                 | Below::Quotes(..),
             ) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found(
-                "only orders, external_orders, positions, balance, settings and quotes can be watched",
+                "only orders, external_orders, positions, balance, link, settings and quotes can be watched",
             )),
             // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
             // the path is rejected by `exec`, after authorization.
@@ -855,6 +858,13 @@ impl Module for Adapter {
             Target::Account(name, below) => (name, below),
         };
         let account = self.account(&name)?;
+        // The read bodies that show the account's picture say how old it can be.
+        let with_link = |mut body: Value| {
+            if let Some(link) = self.directory.link(&account.wire_id) {
+                body["link"] = link;
+            }
+            body
+        };
         match below {
             Below::Account => {
                 let mut out = json!({
@@ -865,7 +875,7 @@ impl Module for Adapter {
                 if account.owner == caller.user {
                     out["grants"] = Value::Array(self.grants_json(&account));
                 }
-                Ok(out)
+                Ok(with_link(out))
             }
             Below::Settings => self
                 .directory
@@ -875,7 +885,17 @@ impl Module for Adapter {
                 .directory
                 .balance(&account.key)
                 .ok_or_else(|| ApiError::not_found("no balance reported yet")),
-            Below::Orders => Ok(json!({"orders": self.orders.orders_of(&account.key)})),
+            Below::Link => {
+                let mut body = self
+                    .directory
+                    .link(&account.wire_id)
+                    .ok_or_else(|| ApiError::not_found("no link reported yet"))?;
+                body["path"] = json!(account.key);
+                Ok(body)
+            }
+            Below::Orders => Ok(with_link(
+                json!({"orders": self.orders.orders_of(&account.key)}),
+            )),
             Below::ExternalOrders => Ok(json!({
                 "external_orders": self.external_orders.list_of(&account.key)
             })),
@@ -887,10 +907,12 @@ impl Module for Adapter {
                     ))),
                 }
             }
-            Below::Positions => Ok(json!({"positions": self.positions.list_of(&account.key)})),
-            Below::RawPositions => {
-                Ok(json!({"positions": self.positions.positions_of(&account.key)}))
-            }
+            Below::Positions => Ok(with_link(
+                json!({"positions": self.positions.list_of(&account.key)}),
+            )),
+            Below::RawPositions => Ok(with_link(
+                json!({"positions": self.positions.positions_of(&account.key)}),
+            )),
             Below::Position(_) => Err(ApiError::not_found("not readable")),
             Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
                 Some(order) => Ok(json!({"order": order})),
@@ -1004,6 +1026,16 @@ impl Module for Adapter {
             }
             Below::Balance => {
                 let (last, rx) = self.directory.balance_and_subscribe(&account.key);
+                Ok(WatchSource {
+                    initial: last.into_iter().collect(),
+                    rx,
+                    conflate_ms: None,
+                })
+            }
+            Below::Link => {
+                let (last, rx) = self
+                    .directory
+                    .link_and_subscribe(&account.key, &account.wire_id);
                 Ok(WatchSource {
                     initial: last.into_iter().collect(),
                     rx,
@@ -4177,5 +4209,195 @@ mod netting_tests {
             .await;
         assert!(e2_watch.rx.try_recv().is_err());
         assert!(e2_late_watch.rx.try_recv().is_err());
+    }
+
+    fn link_line(state: &str, connected: bool, ts_event: u64) -> Value {
+        json!({"v":1,"type":"account_link","account":"SIM-001","state":state,
+            "connected":connected,"ts_event":ts_event})
+    }
+
+    fn link_message(state: &str, connected: bool, ts_event: u64) -> Value {
+        json!({"type":"link","path":ACCOUNT,"state":state,"connected":connected,"ts_event":ts_event})
+    }
+
+    impl Fixture {
+        async fn read_account(&self) -> Value {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            self.adapter.read(&caller, BASE, "").await.unwrap()
+        }
+
+        /// The bodies of the account, `positions`, `raw_positions` and `orders`, in that order.
+        async fn bodies_with_link(&self) -> Vec<Value> {
+            vec![
+                self.read_account().await,
+                self.read("positions").await,
+                self.read("raw_positions").await,
+                self.read("orders").await,
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_is_read_as_the_engine_reported_it() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        let missing = f
+            .adapter
+            .read(&caller, &format!("{BASE}/link"), "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                missing.status.as_u16(),
+                missing.code,
+                missing.message.as_str()
+            ),
+            (404, "not_found", "no link reported yet")
+        );
+        f.engine(&[link_line("current", false, 5)]).await;
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"current","connected":false,"ts_event":5})
+        );
+        f.engine(&[link_line("incomplete", true, 6)]).await;
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"incomplete","connected":true,"ts_event":6})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_watch_gets_the_last_value_then_each_change_and_no_repeat() {
+        let mut f = Fixture::new().await;
+        let mut early = f.watch("link").await;
+        assert!(early.initial.is_empty());
+        f.engine(&[link_line("catching_up", true, 5)]).await;
+        assert_eq!(
+            *early.rx.try_recv().unwrap(),
+            link_message("catching_up", true, 5)
+        );
+
+        let mut late = f.watch("link").await;
+        assert_eq!(late.initial, vec![link_message("catching_up", true, 5)]);
+        f.engine(&[link_line("catching_up", true, 5)]).await;
+        assert!(early.rx.try_recv().is_err());
+        assert!(late.rx.try_recv().is_err());
+        f.engine(&[link_line("current", true, 6)]).await;
+        assert_eq!(
+            *early.rx.try_recv().unwrap(),
+            link_message("current", true, 6)
+        );
+        assert_eq!(
+            *late.rx.try_recv().unwrap(),
+            link_message("current", true, 6)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_engine_link_makes_the_venue_link_unknown_once() {
+        let mut f = Fixture::new().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let mut watch = f.watch("link").await;
+        f.lose_link().await;
+        assert_eq!(
+            *watch.rx.try_recv().unwrap(),
+            link_message("unknown", false, 5)
+        );
+        assert!(watch.rx.try_recv().is_err(), "published once");
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"unknown","connected":false,"ts_event":5})
+        );
+        assert_eq!(
+            f.read("positions").await["link"],
+            json!({"state":"unknown","connected":false,"ts_event":5})
+        );
+
+        f.reconnect().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        assert_eq!(
+            *watch.rx.try_recv().unwrap(),
+            link_message("current", true, 5)
+        );
+        assert_eq!(f.read("link").await["state"], "current");
+    }
+
+    #[tokio::test]
+    async fn read_bodies_carry_the_link_only_when_the_account_has_one() {
+        let mut f = Fixture::new().await;
+        let today = vec![
+            json!({"path":ACCOUNT,"adapter":"sim","broker":"TickBrew","environment":"sim",
+                "account":"SIM-001","owner":"alice","oms":"hedging","currency":"USD","grants":[]}),
+            json!({"positions":[]}),
+            json!({"positions":[]}),
+            json!({"orders":[]}),
+        ];
+        assert_eq!(f.bodies_with_link().await, today);
+
+        let mut watches = [
+            f.watch("positions").await,
+            f.watch("raw_positions").await,
+            f.watch("orders").await,
+        ];
+        f.engine(&[link_line("catching_up", false, 7)]).await;
+        let expected: Vec<Value> = today
+            .into_iter()
+            .map(|mut body| {
+                body["link"] = json!({"state":"catching_up","connected":false,"ts_event":7});
+                body
+            })
+            .collect();
+        assert_eq!(f.bodies_with_link().await, expected);
+        for watch in &mut watches {
+            assert!(watch.initial[0].get("link").is_none());
+            assert!(watch.rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_needs_and_refuses_what_the_balance_does() {
+        let f = Fixture::new().await;
+        for op in [Op::Read, Op::Watch] {
+            for tail in ["link", "balance"] {
+                assert!(
+                    matches!(
+                        f.adapter.requirement(&format!("{BASE}/{tail}"), op, None),
+                        Ok(Requirement::Right(Right::Read))
+                    ),
+                    "{tail}"
+                );
+            }
+        }
+        let body = submit(&id(1), "1");
+        for tail in ["link", "balance"] {
+            assert!(matches!(
+                f.adapter
+                    .requirement(&format!("{BASE}/{tail}"), Op::Exec, Some(&body)),
+                Ok(Requirement::Right(Right::Execute))
+            ));
+        }
+        let on_balance = f.exec("balance", body.clone()).await;
+        assert_eq!(on_balance, Err((400, "invalid".to_owned())));
+        assert_eq!(f.exec("link", body).await, on_balance);
+    }
+
+    /// The link line is part of the replay: it must not end it before the external orders arrive.
+    #[tokio::test]
+    async fn a_replayed_link_line_keeps_unknown_external_orders() {
+        let mut f = Fixture::new().await;
+        let external = json!({"v":1,"type":"external_order","account":"SIM-001","symbol":"SYN",
+            "order_id":"E1","venue_order_id":"801","owner":"external","side":"buy",
+            "order_type":"limit","quantity":"1","filled_qty":"0","price":"1","trigger_price":null,
+            "state":"working","reduce_only":false,"cancel":null,"ts_event":1});
+        f.engine(std::slice::from_ref(&external)).await;
+        f.lose_link().await;
+        f.reconnect().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let listed = f.read("external_orders").await;
+        assert_eq!(listed["external_orders"][0]["order_id"], "E1", "{listed}");
     }
 }

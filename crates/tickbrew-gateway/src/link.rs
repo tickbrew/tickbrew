@@ -233,6 +233,7 @@ impl Handshake {
         let writer_orders = Arc::clone(&orders);
         let writer_external_orders = Arc::clone(&external_orders);
         let writer_positions = Arc::clone(&positions);
+        let writer_directory = Arc::clone(&directory);
         let writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if write_half
@@ -243,6 +244,7 @@ impl Handshake {
                     writer_orders.link_lost();
                     writer_external_orders.link_lost();
                     writer_positions.link_lost();
+                    writer_directory.links_lost();
                     writer_link.link_lost();
                     return;
                 }
@@ -328,6 +330,16 @@ impl Handshake {
                     }) => {
                         external_orders.note_other_message(true);
                         directory.set_balance(&account, &currency, &balance, ts_event);
+                    }
+                    Ok(EngineMessage::AccountLink {
+                        account,
+                        state,
+                        connected,
+                        ts_event,
+                    }) => {
+                        // Part of the replay, before the external orders, like the balance.
+                        external_orders.note_other_message(true);
+                        directory.set_link(&account, state, connected, ts_event);
                     }
                     Ok(EngineMessage::PositionEvent {
                         virtual_id,
@@ -520,6 +532,7 @@ impl Handshake {
             orders.link_lost();
             external_orders.link_lost();
             positions.link_lost();
+            directory.links_lost();
             reader_link.link_lost();
             pinger.abort();
             writer.abort();
