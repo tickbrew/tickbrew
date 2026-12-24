@@ -1864,6 +1864,36 @@ fn venue_entry_price_survives_an_add_a_fifo_reduction_and_replay() {
             open_timestamp: Some(ts),
             ..Default::default()
         };
+        let position = ProtoOaPosition {
+            position_id: 701,
+            trade_data: ProtoOaTradeData {
+                volume: remaining,
+                trade_side: ProtoOaTradeSide::Buy as i32,
+                open_timestamp: Some(1_700_000_000_000),
+                ..data.clone()
+            },
+            position_status: if remaining == 0 {
+                ProtoOaPositionStatus::PositionStatusClosed
+            } else {
+                ProtoOaPositionStatus::PositionStatusOpen
+            } as i32,
+            price: Some(venue_price),
+            utc_last_update_timestamp: Some(ts),
+            ..Default::default()
+        };
+        // The venue answers with the position as of this fill from before the fill is pushed.
+        r.venue.server.set_replace(recovery_responses(
+            ProtoOaReconcileRes {
+                ctid_trader_account_id: 1,
+                position: if remaining == 0 {
+                    Vec::new()
+                } else {
+                    vec![position.clone()]
+                },
+                ..Default::default()
+            },
+            &[],
+        ));
         r.venue.server.push(wrap(
             P::ProtoOaExecutionEvent as u32,
             &ProtoOaExecutionEvent {
@@ -1880,23 +1910,7 @@ fn venue_entry_price_survives_an_add_a_fifo_reduction_and_replay() {
                     utc_last_update_timestamp: Some(ts),
                     ..Default::default()
                 }),
-                position: Some(ProtoOaPosition {
-                    position_id: 701,
-                    trade_data: ProtoOaTradeData {
-                        volume: remaining,
-                        trade_side: ProtoOaTradeSide::Buy as i32,
-                        open_timestamp: Some(1_700_000_000_000),
-                        ..data
-                    },
-                    position_status: if remaining == 0 {
-                        ProtoOaPositionStatus::PositionStatusClosed
-                    } else {
-                        ProtoOaPositionStatus::PositionStatusOpen
-                    } as i32,
-                    price: Some(venue_price),
-                    utc_last_update_timestamp: Some(ts),
-                    ..Default::default()
-                }),
+                position: Some(position),
                 deal: Some(ProtoOaDeal {
                     deal_id: 900 + n,
                     order_id: 800 + n,
@@ -2075,6 +2089,32 @@ fn recovery_responses(
         ),
     ]);
     responses
+}
+
+/// Stops holding the order lists and answers the one asked last.
+fn release_order_list(venue: &Venue, order: ProtoOaOrder) {
+    venue.server.set_silent(vec![]);
+    let id = venue
+        .server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(_, m)| m.payload_type == P::ProtoOaOrderListReq as u32)
+        .expect("no order list request to answer")
+        .1
+        .client_msg_id
+        .clone();
+    let answer = ProtoOaOrderListRes {
+        ctid_trader_account_id: 1,
+        order: vec![order],
+        has_more: false,
+        ..Default::default()
+    };
+    venue
+        .server
+        .push(wrap(P::ProtoOaOrderListRes as u32, &answer, id));
 }
 
 fn wait_recovery_log(engine: &Engine, state: &str, previous: usize) {
@@ -2468,6 +2508,11 @@ fn order_events_during_a_comparison_leave_a_real_difference_incomplete() {
                 && m["venue_order_id"] == "805"
                 && m["state"] == "canceled"
         });
+        let log = std::fs::read_to_string(&d.engine.log).unwrap();
+        assert!(
+            !log.contains("account CT-1 reconciliation Incomplete"),
+            "{oms:?}: the comparison ended before the events were processed: {log}"
+        );
         wait_recovery_log(&d.engine, "Incomplete", 0);
         let log = std::fs::read_to_string(&d.engine.log).unwrap();
         assert_eq!(
@@ -2609,11 +2654,12 @@ fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
             position: vec![added.position.clone().unwrap()],
             ..Default::default()
         },
-        &[added],
+        std::slice::from_ref(&added),
     ));
-    // Catch-up reads two one-week ranges; these delays finish it midway through the close phase.
-    d.venue.server.script.lock().unwrap().delay =
-        vec![(P::ProtoOaOrderListReq as u32, Duration::from_millis(1900))];
+    // The catch-up cannot end before its first order list is answered, below.
+    d.venue
+        .server
+        .set_silent(vec![P::ProtoOaOrderListReq as u32]);
     let before = d.venue.count(P::ProtoOaOrderListReq);
     d.venue.server.kick();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2628,6 +2674,7 @@ fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
         assert!(Instant::now() < deadline, "no initial close");
         std::thread::sleep(Duration::from_millis(5));
     }
+    release_order_list(&d.venue, added.order.unwrap());
     wait_recovery_log(&d.engine, "Current", 1);
     let initial = d
         .venue

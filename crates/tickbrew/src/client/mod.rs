@@ -56,6 +56,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/external_orders            external working orders (watch: snapshot, then external_order_update)
   adapter:/<account>/external_orders/<order_id> one external order (watch: snapshot, then external_order_update; exec cancel)
   adapter:/<account>/positions                  positions, open and closed; virtual with netting (watch: snapshot, then position_update)
+  adapter:/<account>/raw_positions              the broker's own positions, also with netting (watch: as positions)
   adapter:/<account>/positions/<position_id>    close a position or keep a virtual side (exec only)
   adapter:/<account>/instruments                the instruments the account trades (read only)
   adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
@@ -80,9 +81,10 @@ pub fn help(command: &str) -> String {
              stdin and a line containing yes (trimmed, case-insensitive). Otherwise nothing is sent; pass --yes.\n\
              POST panic_close once with a new UUID v4; nothing is ever resent.\n\
              Output: JSON lines, flushed per line: each Gateway result unchanged, then clx_done with command_id,\n\
-             accounts, complete, counts by outcome and reason when present. Exit 0 requires every result canceled,\n\
-             closed, filled or left_external, and complete: true.\n\n\
-             {options}\n  5 unknown outcome (any unknown result, complete: false, or reply lost after sending); wins over 6\n  \
+             accounts, complete, counts by outcome, reason when present, and incomplete_accounts when any account\n\
+             could not be checked (also named on stderr). Exit 0 requires every result canceled,\n\
+             closed, filled or left_external, complete: true, and no incomplete_accounts.\n\n\
+             {options}\n  5 unknown outcome (any unknown result, incomplete_accounts, complete: false, or reply lost after sending); wins over 6\n  \
              6 rejected, not_closed or left_unknown_owner result, with no unknown outcome\n  \
              7 not confirmed; nothing was sent (pass --yes)\n\n\
              On exit 5 the line {{\"state\":\"unknown\",\"command_id\":\"<id>\",\"path\":\"<path>\"}} precedes the results and summary.\n\
@@ -474,13 +476,16 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
 }
 
 fn clx_confirmation(scope: &str, authority: Option<&str>) -> String {
-    let actions = format!("Cancel every working order, then close every position of {scope}.");
-    if authority == Some("full") {
-        format!("{actions} Type yes to confirm: ")
-    } else {
-        format!(
-            "{actions} With authority = own, close and cancel only what TickBrew opened. Type yes to confirm: "
-        )
+    match authority {
+        Some("full") => format!(
+            "Cancel every working order, then close every position of {scope}. Type yes to confirm: "
+        ),
+        Some("own") => format!(
+            "Cancel only working orders TickBrew opened, then close only positions TickBrew opened, of {scope}. Type yes to confirm: "
+        ),
+        _ => format!(
+            "Panic close of {scope}: with authority = own, cancel and close only what TickBrew opened; with authority = full, cancel every working order, then close every position. Type yes to confirm: "
+        ),
     }
 }
 
@@ -680,9 +685,14 @@ mod authority_tests {
             super::clx_confirmation("ACC-1", Some("full")),
             "Cancel every working order, then close every position of ACC-1. Type yes to confirm: "
         );
-        for authority in [Some("own"), Some("future"), None] {
-            assert!(
-                super::clx_confirmation("ACC-1", authority).contains("only what TickBrew opened")
+        assert_eq!(
+            super::clx_confirmation("ACC-1", Some("own")),
+            "Cancel only working orders TickBrew opened, then close only positions TickBrew opened, of ACC-1. Type yes to confirm: "
+        );
+        for authority in [Some("future"), None] {
+            assert_eq!(
+                super::clx_confirmation("ACC-1", authority),
+                "Panic close of ACC-1: with authority = own, cancel and close only what TickBrew opened; with authority = full, cancel every working order, then close every position. Type yes to confirm: "
             );
         }
     }
@@ -695,6 +705,7 @@ mod authority_tests {
         assert!(text.contains("filled or left_external"));
         assert!(text.contains("left_unknown_owner"));
         assert!(text.contains("wins over 6"));
+        assert!(text.contains("incomplete_accounts"));
     }
 
     #[test]

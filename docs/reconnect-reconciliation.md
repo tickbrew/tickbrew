@@ -31,7 +31,16 @@ One value per cTrader account, written by the adapter and the node thread, read 
 
 A catch-up starts on `Connected` whenever the state is not `current` (a lost `Disconnected` event does not matter), and at once
 on `Lagged` with the link up. `Fatal` or a closed session ends the retries. `incomplete` becomes `current` with the next catch-up
-that agrees.
+that agrees, except for what the startup left out of an open order (below).
+
+## Noticing a silent loss
+
+A link can die without a close or a reset (network gone, suspended router). A write then still succeeds into the socket's buffer,
+so the session measures what it receives. `SessionConfig::silence_timeout` (default 30 s) counts from the last frame of any
+kind received on the connection: after half of it the session sends one `ProtoOAVersionReq` (read only, no account), and when
+the whole of it passes with nothing received the connection is lost and takes the ordinary path (`Disconnected`, then the backoff). A write
+that does not finish within the same time is a lost connection too. Until then the last known state is shown as current: at most
+the silence timeout.
 
 ## Window
 
@@ -114,7 +123,9 @@ the venue no longer knows keeps the snapshot's record.
 Only the startup decides about deals older than its own window. A later catch-up may read one again, with the details of a partly filled
 order: unless the startup handed it over, it is left out and logged, on every kind of account, because the startup's positions already
 contain it, and that catch-up ends `incomplete`. A deal left out still counts as read when an order is checked for missing deals. When the startup left a deal out, the
-account is `incomplete` from that moment, not only after the comparison that follows, which still runs.
+account is `incomplete` from that moment, not only after the comparison that follows, which still runs. It stays so until the engine restarts: no catch-up
+hands that deal over, so its order keeps showing less than the venue executed, and step 6 compares positions only and would not see it. A catch-up that
+was already reading when the startup finished does not clear it either.
 Only executed deals count anywhere here, and a position counts as present only when the venue reports it open.
 
 ### Positions whose opening is older than the startup's window
@@ -127,7 +138,8 @@ over deals only where they explain the position, and otherwise the snapshot alon
 - Natively netted account: when the snapshot has no open position of an instrument, the net volume of its deals is zero. If it is not, all its deals are left out.
 
 This is no difference with the venue, so the account stays `current`. The exception is a deal of an order that is still open: its order would show less than the
-venue executed, so the account ends `incomplete`. A deal left out here is settled: it is logged once, counts as read, and no later catch-up nor live event hands it over.
+venue executed, so the account ends `incomplete`, until the engine restarts. A deal whose side is unknown explains nothing and is reported as a record that
+cannot be converted. A deal left out here is settled: it is logged once, counts as read, and no later catch-up nor live event hands it over.
 
 ## While an account is not `current`
 
@@ -157,13 +169,17 @@ proves it with a test and turns it off (`0`).
   closes go out with what is known. The total stays within the two phases the Gateway already waits for.
 - A catch-up has ended only when the link is up and the state is not `catching_up`. A link that drops again during the panic close ends nothing: no
   plan runs for it and nothing is sent to it; what was not sent is `not_closed`.
+- While a catch-up runs nothing new is planned, with either authority: its reports arrive one by one, and a position seen halfway may already be closed. What the
+  panic close already knew is still sent. The one plan with what is known is the start of the close phase when the cancel deadline passes first.
+- An order the venue has not acknowledged when the cancel deadline passes during a catch-up waits in the close phase: the catch-up may bring its id, and then it is canceled.
 - An order found when the deadline of the cancel phase passes is not given up: it is canceled in the close phase, within that phase's deadline.
 - If the closes went out on the old picture, the close phase does not end before the catch-up does, within its own deadline. Then
   the account is planned again: every working order without an action is canceled, and every position that is still open gets a close with a new
   `child_command_id`, unless a close of it is in flight: the adapter allows one at a time, because it could not tell their events apart, and a request without
   an answer is never sent twice. When that close ends and the position is still open (it grew, or it filled in part), the position is planned again for what remains; that is a new
   action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
-  opened again, or turned out to be TickBrew's own, and it gets its one new close too. After that one, only a change (side, volume, or a close that
+  opened again, or turned out to be TickBrew's own, and it gets its one new close too. A close adopted from a client that was refused meanwhile adds no second one. An
+  order that was left because its owner was unknown is canceled if the catch-up brings TickBrew's label. After that one, only a change (side, volume, or a close that
   filled in part) asks for another, so a venue that refuses is not asked again and again. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
   is never reported as `closed`.
 - An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
@@ -172,14 +188,30 @@ proves it with a test and turns it off (`0`).
   `complete: false`; the CLI prints it in `clx_done` and exits 5. "Everything known was closed, but the account could not be checked"
   is never shown as success.
 
+## Showing it
+
+Positions keep their last known state while the cTrader link is down, so the picture says how old it can be (L100):
+
+- Engine line `account_link`: `{"v":1,"type":"account_link","account":"CT-1","state":"current","connected":true,"ts_event":<ns>}`. `state` is the account link
+  state above, `connected` whether the venue link is up. Only accounts with a venue link have one: simulated accounts never do. Sent when either value changes,
+  never repeated without a change; the engine keeps the last one of each account and sends it after `hello` and the `account_update` on every new connection.
+  A link that goes down is announced at once: it does not wait for a position, an order or a comparison.
+- Gateway: `<account>/link`, read and watch like `<account>/balance` (right `read`; `404` until reported, so also for a simulated account):
+  `{"path":"<account>","state":"current","connected":true,"ts_event":<ns>}`; the watch message has `"type":"link"`. The read bodies of the account,
+  `positions`, `raw_positions` and `orders` carry the same `"link":{"state","connected","ts_event"}` when the account has one, and omit it otherwise.
+- With the engine link lost the Gateway knows nothing: `state` becomes `unknown` and `connected` false.
+- It is information: what is refused while catching up does not change.
+
 ## Limits
 
 - Simulated accounts have no link and are always `current`.
 - On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
-  live and opens the opposite side. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
+  live and opens the opposite side. On any account, a position opened before the window and closed while the startup reads does the same. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
 - An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
   pause. During a catch-up the account says `catching_up` until then; in the comparison without a lost link it keeps saying `current`, so a difference
   shows only after the pause.
+- The broker's entry price shown on a position can go back to an older value when a deal arrives while the startup, or a targeted report, reads its snapshot. The
+  next event or snapshot corrects it. It is display only: volumes, orders and closes never use it.
 - History older than the window is not searched: a position it would explain ends as `incomplete`, which is what it is.
 
 ## Units
@@ -190,6 +222,9 @@ proves it with a test and turns it off (`0`).
 | T11a2 | engine: the open orders and the comparison on the node thread, in-flight check, end-to-end test with a cut link | items 1, 4 |
 | T11b | proto, engine: what waits or is refused while catching up; panic close, `incomplete_accounts` | items 1, 4 |
 | T11c | gateway, CLI: `incomplete_accounts`, docs | item 2 |
+| T11d | ctrader: a link lost in silence (§ Noticing a silent loss) | item 4 |
+| T11e | engine: client order ids that two programs never share | item 3 |
+| T11f1, T11f2 | proto and engine, then gateway: § Showing it | none |
 
 Each unit is tested against the fake server, with the link cut by its fault switches. A run on demo 49906084 with a cut
 link needs the maintainer's authorization.

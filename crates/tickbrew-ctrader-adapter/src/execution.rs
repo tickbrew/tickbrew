@@ -405,6 +405,17 @@ impl Mapper {
         orders: impl IntoIterator<Item = &'a ProtoOaOrder>,
         positions: impl IntoIterator<Item = &'a ProtoOaPosition>,
     ) {
+        self.record_owners_except(orders, positions, &Default::default());
+    }
+
+    /// `newer` are positions that an event changed while this was being read: their price stays
+    /// the event's.
+    fn record_owners_except<'a>(
+        &self,
+        orders: impl IntoIterator<Item = &'a ProtoOaOrder>,
+        positions: impl IntoIterator<Item = &'a ProtoOaPosition>,
+        newer: &std::collections::HashSet<i64>,
+    ) {
         for o in orders {
             if let Ok(id) = VenueOrderId::new_checked(o.order_id.to_string()) {
                 self.owners.record_order(id, o.trade_data.label.as_deref());
@@ -420,6 +431,9 @@ impl Mapper {
             if let Ok(Some(id)) = self.venue_position_id(p.position_id) {
                 self.owners
                     .record_position(id, p.trade_data.label.as_deref());
+                if newer.contains(&p.position_id) {
+                    continue;
+                }
                 // Averages need not lie on the instrument's tick grid. Use the wire's nine decimal places.
                 let price = (ProtoOaPositionStatus::try_from(p.position_status)
                     == Ok(ProtoOaPositionStatus::PositionStatusOpen))
@@ -2235,7 +2249,7 @@ impl ExecutionClient for CtraderExecutionClient {
         let mut deals = catch_up::deals_between(&self.config.session, from, to).await?;
         let snapshot = self.snapshot().await?;
         let mapper = self.mapper()?;
-        let mut permanent = false;
+        let mut left_out = false;
         for o in &snapshot.order {
             if mapper.symbols.contains_key(&o.trade_data.symbol_id)
                 && catch_up::missing_deals(o, &deals)
@@ -2283,7 +2297,7 @@ impl ExecutionClient for CtraderExecutionClient {
                                         == ProtoOaPositionStatus::PositionStatusOpen as i32
                             }))
                     {
-                        permanent = true;
+                        left_out = true;
                         log::warn!(
                             "startup: leaving out pre-window deal {} whose closing history is unavailable",
                             d.deal_id
@@ -2301,7 +2315,6 @@ impl ExecutionClient for CtraderExecutionClient {
                 d.deal_id,
             )
         });
-        mapper.record_owners(&snapshot.order, &snapshot.position);
         let settled = unexplained_deals(&deals, mapper, &snapshot);
         let mut seen = std::collections::HashSet::new();
         let mut fills = Vec::new();
@@ -2315,7 +2328,7 @@ impl ExecutionClient for CtraderExecutionClient {
                     d.deal_id
                 );
                 // Its open order now shows less than the venue executed.
-                permanent |= snapshot.order.iter().any(|o| o.order_id == d.order_id);
+                left_out |= snapshot.order.iter().any(|o| o.order_id == d.order_id);
                 continue;
             }
             match mapper.fill_report(d, ts_init) {
@@ -2371,7 +2384,7 @@ impl ExecutionClient for CtraderExecutionClient {
         status.add_position_reports(self.positions_from(&snapshot, ts_init));
         self.config
             .catch_up
-            .startup_complete(snapshot, from, complete_ms, deal_ids, permanent);
+            .startup_complete(snapshot, from, complete_ms, deal_ids, left_out);
         Ok(Some(status))
     }
 }
@@ -2394,9 +2407,11 @@ fn unexplained_deals(
     let mut seen = std::collections::HashSet::new();
     let executed: Vec<_> = deals
         .iter()
+        // A deal whose side is unknown explains nothing; it is left to `fill_report` to report.
         .filter(|d| {
             mapper.symbols.contains_key(&d.symbol_id)
                 && catch_up::executed(d)
+                && side_of(d.trade_side).is_ok()
                 && seen.insert(d.deal_id)
         })
         .collect();

@@ -3602,6 +3602,349 @@ mod netting_tests {
     }
 
     #[tokio::test]
+    async fn external_order_unconfirmed_retry_never_replaces_prior_unknown_cancel() {
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            ext_order("E2", "working", 105, Value::Null),
+        ])
+        .await;
+
+        // E1: cancel A is confirmed pending and times out -> unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            110,
+            json!({"command_id":id(1),"state":"pending","reason":null}),
+        )])
+        .await;
+        f.external_orders.deadline_expired(&id(1));
+
+        // Retry B passes its deadline unanswered (engine never confirmed B) -> unknown too.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.external_orders.deadline_expired(&id(2));
+
+        let mut list_watch = f.watch("external_orders").await;
+        let mut single_watch = f.watch("external_orders/E1").await;
+
+        // Retry C replaces B.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(3)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        let _ = list_watch.rx.try_recv().unwrap();
+        let _ = single_watch.rx.try_recv().unwrap();
+
+        // Engine refuses B and C with invalid_state -> record must restore A, never unconfirmed B.
+        f.engine(&[
+            json!({
+                "v": 1,
+                "type": "error",
+                "command_id": id(2),
+                "code": "invalid_state",
+                "message": "order E1 already has a cancel in flight"
+            }),
+            json!({
+                "v": 1,
+                "type": "error",
+                "command_id": id(3),
+                "code": "invalid_state",
+                "message": "order E1 already has a cancel in flight"
+            }),
+        ])
+        .await;
+        let rec = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(rec["cancel"]["command_id"], id(1));
+        assert_eq!(rec["cancel"]["state"], "unknown");
+        assert_eq!(
+            rec["cancel"]["reason"],
+            "invalid_state: order E1 already has a cancel in flight"
+        );
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], rec);
+        assert_eq!(single_watch.rx.try_recv().unwrap()["external_order"], rec);
+
+        // Venue answers A later -> A's answer must win.
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            120,
+            json!({"command_id":id(1),"state":"rejected","reason":"venue rejected A"}),
+        )])
+        .await;
+        let answered = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(answered["cancel"]["command_id"], id(1));
+        assert_eq!(answered["cancel"]["state"], "rejected");
+        assert_eq!(answered["cancel"]["reason"], "venue rejected A");
+        assert_eq!(
+            list_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+        assert_eq!(
+            single_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+
+        // E2: if the engine DID confirm retry B as pending before B timed out, C's invalid_state restores B.
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(4)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.external_orders.deadline_expired(&id(4));
+
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(5)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[ext_order(
+            "E2",
+            "working",
+            130,
+            json!({"command_id":id(5),"state":"pending","reason":null}),
+        )])
+        .await;
+        f.external_orders.deadline_expired(&id(5));
+
+        let (status, _) = f
+            .exec(
+                "external_orders/E2",
+                json!({"op":"cancel","command_id":id(6)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(6),
+            "code": "invalid_state",
+            "message": "order E2 already has a cancel in flight"
+        })])
+        .await;
+        let rec2 = f.read("external_orders/E2").await["external_order"].clone();
+        assert_eq!(rec2["cancel"]["command_id"], id(5));
+        assert_eq!(rec2["cancel"]["state"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn external_order_late_pending_for_superseded_retry_becomes_restored_cancel() {
+        let mut f = Fixture::new().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+
+        // Cancel A is confirmed pending and times out -> unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            110,
+            json!({"command_id":id(1),"state":"pending","reason":null}),
+        )])
+        .await;
+        f.external_orders.deadline_expired(&id(1));
+
+        // Retry B passes its deadline unconfirmed -> unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.external_orders.deadline_expired(&id(2));
+
+        let mut list_watch = f.watch("external_orders").await;
+        let mut single_watch = f.watch("external_orders/E1").await;
+
+        // Retry C replaces B.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(3)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        let _ = list_watch.rx.try_recv().unwrap();
+        let _ = single_watch.rx.try_recv().unwrap();
+
+        // Engine's late pending for B arrives while C is waiting.
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            120,
+            json!({"command_id":id(2),"state":"pending","reason":null}),
+        )])
+        .await;
+        let waiting = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(waiting["cancel"]["command_id"], id(3));
+        assert_eq!(waiting["cancel"]["state"], "pending");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], waiting);
+        assert_eq!(
+            single_watch.rx.try_recv().unwrap()["external_order"],
+            waiting
+        );
+
+        // Engine refuses C with invalid_state -> record goes back to B as unknown.
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(3),
+            "code": "invalid_state",
+            "message": "order E1 already has a cancel in flight"
+        })])
+        .await;
+        let rec = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(rec["cancel"]["command_id"], id(2));
+        assert_eq!(rec["cancel"]["state"], "unknown");
+        assert_eq!(
+            rec["cancel"]["reason"],
+            "invalid_state: order E1 already has a cancel in flight"
+        );
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], rec);
+        assert_eq!(single_watch.rx.try_recv().unwrap()["external_order"], rec);
+
+        // B's later answer arrives and wins.
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            130,
+            json!({"command_id":id(2),"state":"rejected","reason":"venue rejected B"}),
+        )])
+        .await;
+        let answered = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(answered["cancel"]["command_id"], id(2));
+        assert_eq!(answered["cancel"]["state"], "rejected");
+        assert_eq!(answered["cancel"]["reason"], "venue rejected B");
+        assert_eq!(
+            list_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+        assert_eq!(
+            single_watch.rx.try_recv().unwrap()["external_order"],
+            answered
+        );
+    }
+
+    #[tokio::test]
+    async fn external_order_answered_prior_cancel_is_not_restored_on_retry_invalid_state() {
+        let mut f = Fixture::new().await;
+        f.engine(&[ext_order("E1", "working", 100, Value::Null)])
+            .await;
+
+        // Cancel A is confirmed pending and times out -> unknown.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(1)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            110,
+            json!({"command_id":id(1),"state":"pending","reason":null}),
+        )])
+        .await;
+        f.external_orders.deadline_expired(&id(1));
+
+        let mut list_watch = f.watch("external_orders").await;
+        let mut single_watch = f.watch("external_orders/E1").await;
+
+        // Retry B is waiting.
+        let (status, _) = f
+            .exec(
+                "external_orders/E1",
+                json!({"op":"cancel","command_id":id(2)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 202);
+        let _ = f.sent().await;
+        let _ = list_watch.rx.try_recv().unwrap();
+        let _ = single_watch.rx.try_recv().unwrap();
+
+        // Engine answers A with rejected while B is waiting.
+        f.engine(&[ext_order(
+            "E1",
+            "working",
+            120,
+            json!({"command_id":id(1),"state":"rejected","reason":"venue rejected A"}),
+        )])
+        .await;
+        let waiting = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(waiting["cancel"]["command_id"], id(2));
+        assert_eq!(waiting["cancel"]["state"], "pending");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], waiting);
+        assert_eq!(
+            single_watch.rx.try_recv().unwrap()["external_order"],
+            waiting
+        );
+
+        // Engine refuses B with invalid_state -> A was already answered, so record stays refused on B.
+        f.engine(&[json!({
+            "v": 1,
+            "type": "error",
+            "command_id": id(2),
+            "code": "invalid_state",
+            "message": "order E1 is closed"
+        })])
+        .await;
+        let rec = f.read("external_orders/E1").await["external_order"].clone();
+        assert_eq!(rec["cancel"]["command_id"], id(2));
+        assert_eq!(rec["cancel"]["state"], "refused");
+        assert_eq!(rec["cancel"]["reason"], "invalid_state: order E1 is closed");
+        assert_eq!(list_watch.rx.try_recv().unwrap()["external_order"], rec);
+        assert_eq!(single_watch.rx.try_recv().unwrap()["external_order"], rec);
+    }
+
+    #[tokio::test]
     async fn external_order_canceled_and_expired_accept_late_fills_without_relisting() {
         let mut f = Fixture::new().await;
         f.engine(&[

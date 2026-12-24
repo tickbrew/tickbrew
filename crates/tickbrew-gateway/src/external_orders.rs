@@ -425,16 +425,33 @@ impl ExternalOrderBook {
             } else {
                 (incoming_state, new_listed)
             };
-            if next_state.is_terminal()
-                || cancel.as_ref().is_some_and(|eng| {
-                    entry
-                        .record
-                        .cancel
-                        .as_ref()
-                        .is_some_and(|cur| cur.command_id.eq_ignore_ascii_case(&eng.command_id))
-                })
-            {
+            if next_state.is_terminal() {
                 entry.prior_unknown_cancel = None;
+            } else if let Some(eng) = cancel.as_ref() {
+                if entry
+                    .record
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cur| cur.command_id.eq_ignore_ascii_case(&eng.command_id))
+                {
+                    entry.prior_unknown_cancel = None;
+                } else if eng.state == ExternalCancelState::Pending
+                    && entry.record.cancel.as_ref().is_some_and(|cur| {
+                        matches!(
+                            cur.state,
+                            ExternalCancelRecordState::Pending | ExternalCancelRecordState::Unknown
+                        )
+                    })
+                {
+                    entry.prior_unknown_cancel = Some(eng.command_id.clone());
+                } else if eng.state == ExternalCancelState::Rejected
+                    && entry
+                        .prior_unknown_cancel
+                        .as_ref()
+                        .is_some_and(|prev| prev.eq_ignore_ascii_case(&eng.command_id))
+                {
+                    entry.prior_unknown_cancel = None;
+                }
             }
             let merged_cancel = merge_cancel(
                 entry.record.cancel.as_ref(),
@@ -606,8 +623,16 @@ impl ExternalOrderBook {
                     .expect("checked entry exists");
                 if let Some(prev) = entry.record.cancel.as_ref() {
                     entry.superseded_cancels.insert(cmd_key(&prev.command_id));
-                    entry.prior_unknown_cancel = (prev.state == ExternalCancelRecordState::Unknown)
-                        .then(|| prev.command_id.clone());
+                    if prev.state == ExternalCancelRecordState::Unknown {
+                        // Keep an already-tracked prior cancel if the retry being replaced was
+                        // never confirmed by the engine; an unconfirmed retry never becomes the
+                        // cancel to restore.
+                        entry
+                            .prior_unknown_cancel
+                            .get_or_insert_with(|| prev.command_id.clone());
+                    } else {
+                        entry.prior_unknown_cancel = None;
+                    }
                 } else {
                     entry.prior_unknown_cancel = None;
                 }

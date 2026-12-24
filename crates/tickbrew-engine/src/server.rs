@@ -1872,7 +1872,7 @@ mod tests {
         let NodeCommand::Submit(spec) = node_rx.try_recv().unwrap() else {
             panic!("submit dispatched");
         };
-        assert!(spec.client_order_id.ends_with("-000042"));
+        assert_eq!(spec.client_order_id.split('-').nth(2), Some("000042"));
         assert!(node_rx.try_recv().is_err());
     }
 

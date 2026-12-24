@@ -613,9 +613,14 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   lines, with `left_unknown_owner` first across all accounts and chunks. `target` is `order` (its client order id) or `position` (its position id).
 - `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown`, `not_closed`, `left_external` or `left_unknown_owner`. Left entries have an empty
   `child_command_id`: no execution was sent. `complete: true`
-  means the final summary arrived or there were no eligible accounts. Some actions can still be unknown or
+  means the final summary arrived with no `incomplete_accounts`, or there were no eligible accounts. Some actions can still be unknown or
   refused. `reason` and `order_command_id` in an engine result are present only when the engine sent them,
   with their values unchanged.
+- When the engine's final `clx_summary` carries `incomplete_accounts` (`docs/protocol-v1.md` § `clx_summary`,
+  accounts that were not `current` when the panic close ended), the Gateway translates each `account` to its
+  canonical path, includes `incomplete_accounts: [{"account":"<path>","reason":"<reason>"}]` in the reply
+  (absent when empty), and answers `complete: false` with a top-level `reason` naming those accounts. A replayed
+  reply from the cache keeps `incomplete_accounts`, `complete: false`, and `reason`.
 - The reply deadline is twice the engine's `clx_deadline_ms` (cancel and close phases) plus 1000 ms, normally
   21000 ms. If it expires or the link is lost after the command was queued, the reply is `200` with
   `complete: false`, a top-level `reason`, the received results and each still-unanswered planned action as
@@ -700,11 +705,13 @@ tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"ke
   `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
   Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by
   `{"type":"clx_done","command_id":"…","accounts":[…],"complete":true,"counts":{"canceled":1,"closed":1}}`
-  (counts include only outcomes present; `complete` can be false; `reason` is included when the Gateway sent it).
-  Exit 0 requires `complete: true` and all results `canceled`, `closed`, `filled` or `left_external` (empty results succeed).
-  Any `unknown` result or `complete: false` exits 5, taking precedence over exit 6 for `rejected`, `not_closed` or `left_unknown_owner`.
+  (counts include only outcomes present; `complete` can be false; `reason` is included when the Gateway sent it;
+  `incomplete_accounts` is copied from the Gateway reply when non-empty and omitted otherwise).
+  Exit 0 requires `complete: true`, no `incomplete_accounts`, and all results `canceled`, `closed`, `filled` or `left_external` (empty results succeed).
+  Any `unknown` result, `incomplete_accounts`, or `complete: false` exits 5, taking precedence over exit 6 for `rejected`, `not_closed` or `left_unknown_owner`.
   Unrecognized outcomes never count as success and exit 5. When items are left, stderr reports the number of
-  positions and orders of each kind still open, `left_unknown_owner` first; stdout remains JSON lines.
+  positions and orders of each kind still open, `left_unknown_owner` first; when `incomplete_accounts` is present,
+  stderr names each account that could not be checked and its reason; stdout remains JSON lines.
   On exit 5 an `{"state":"unknown","command_id":"…","path":"…"}` line precedes the results and final summary; a lost reply
   prints only that unknown line. Refusal and transport codes follow `exec` (1/3/4/5).
   `--timeout <secs>` defaults to 30 seconds: the Gateway's default 21-second wait
@@ -728,7 +735,7 @@ nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
 failure before the request was written); `5` unknown outcome of `exec` or `clx` (the request was sent and the reply was
 lost, the client deadline expired, the order or command is `unknown`, a settings `set` answered `202` with
-`"state":"unknown"`, or CLX has an `unknown` result or `complete: false`); `6` the order was denied (engine risk) or
+`"state":"unknown"`, or CLX has an `unknown` result, `incomplete_accounts`, or `complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
 an outcome printed with its reason; also a CLX `rejected`, `not_closed` or `left_unknown_owner` result when no outcome is unknown.
 `7` CLX not confirmed; nothing was sent (pass `--yes`).

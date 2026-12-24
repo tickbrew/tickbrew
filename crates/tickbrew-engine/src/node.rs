@@ -287,6 +287,17 @@ pub struct Registry {
     external_cancel: HashMap<ClientOrderId, (tickbrew_proto::ExternalCancel, usize)>,
     /// Orders numbered so far (submits and the market orders of conversions share one sequence).
     sequence: u64,
+    start_tag: OrderIdTag,
+}
+
+/// A random namespace shared by all orders allocated during one engine start.
+#[derive(Debug)]
+struct OrderIdTag(String);
+
+impl Default for OrderIdTag {
+    fn default() -> Self {
+        Self(UUID4::new().to_string()[..6].to_owned())
+    }
 }
 
 const CATCHING_UP: &str = "the account is catching up after a lost link";
@@ -298,6 +309,24 @@ fn account_catching_up(commands: &Commands, account: &str) -> bool {
         .is_some_and(|(state, online)| {
             *online && *state == tickbrew_ctrader_adapter::AccountLinkState::CatchingUp
         })
+}
+
+/// Whether the account has a link and it was down when last sampled. Simulated accounts have none.
+fn account_link_down(commands: &Commands, account: &str) -> bool {
+    registry(commands)
+        .recovery
+        .get(account)
+        .is_some_and(|(_, online)| !*online)
+}
+
+/// Why the account cannot be taken as checked; `None` when it is `current` with its link up, or has no link.
+fn account_unchecked(commands: &Commands, account: &str) -> Option<&'static str> {
+    use tickbrew_ctrader_adapter::AccountLinkState;
+    match registry(commands).recovery.get(account)? {
+        (AccountLinkState::Incomplete, _) => Some("reconciliation incomplete"),
+        (AccountLinkState::Current, true) => None,
+        _ => Some("catching up after a lost link"),
+    }
 }
 
 fn sample_recovery(commands: &Commands, runtimes: &[CtraderRuntime]) {
@@ -369,10 +398,10 @@ fn position_owner(
 }
 
 impl Registry {
-    /// The next `client_order_id` (`O-YYYYMMDD-NNNNNN`).
+    /// The next `client_order_id` (`O-YYYYMMDD-NNNNNN-TTTTTT`).
     pub fn next_client_order_id(&mut self) -> String {
         self.sequence += 1;
-        format!("O-{}-{:06}", utc_date(), self.sequence)
+        format!("O-{}-{:06}-{}", utc_date(), self.sequence, self.start_tag.0)
     }
 
     /// Makes the next id follow `highest`, the highest sequence number of today's ids restored from the cache
@@ -396,12 +425,31 @@ impl Registry {
     }
 }
 
-/// The highest `NNNNNN` among today's `O-YYYYMMDD-NNNNNN` ids in `ids` (0 when there is none).
+/// The highest sequence among today's ids, with or without a start tag (0 when there is none).
 fn highest_sequence<'a>(ids: impl Iterator<Item = &'a str>) -> u64 {
     let prefix = format!("O-{}-", utc_date());
-    ids.filter_map(|id| id.strip_prefix(prefix.as_str())?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
+    ids.filter_map(|id| {
+        let suffix = id.strip_prefix(prefix.as_str())?;
+        let sequence = match suffix.split_once('-') {
+            Some((sequence, tag)) => {
+                if tag.len() != 6
+                    || !tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return None;
+                }
+                sequence
+            }
+            None => suffix,
+        };
+        if sequence.is_empty() || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        sequence.parse::<u64>().ok()
+    })
+    .max()
+    .unwrap_or(0)
 }
 
 /// `YYYYMMDD` of the current UTC day.
@@ -6405,8 +6453,54 @@ struct ClxAccount {
     acts: Vec<ClxAct>,
     /// Recovery observed during this CLX; continue discovering its newly learned actions.
     recovery_seen: bool,
-    /// Last volume planned or sent, so a new volume is a new action, never a resend.
-    position_volumes: HashMap<PositionId, Quantity>,
+    /// A catch-up seen during this CLX has not ended yet.
+    awaiting_catch_up: bool,
+    /// Side and volume last planned or sent since the last catch-up ended: only a change is a new action.
+    planned: HashMap<PositionId, (PositionSide, Quantity)>,
+    /// Why the account was unchecked when its own part ended.
+    unchecked: Option<&'static str>,
+}
+
+impl ClxAccount {
+    /// Follows the account's catch-up as last sampled. A catch-up ends here only: with the link up and the
+    /// account not `catching_up`. What was planned before it then decides nothing.
+    fn follow_catch_up(&mut self, catching_up: bool, link_down: bool) {
+        if catching_up || (self.recovery_seen && link_down) {
+            self.recovery_seen = true;
+            self.awaiting_catch_up = true;
+        } else if self.awaiting_catch_up {
+            self.awaiting_catch_up = false;
+            self.planned.clear();
+            for act in &mut self.acts {
+                if act.result.is_some() && matches!(act.watch, ClxWatch::Position { .. }) {
+                    act.adopted = false;
+                }
+            }
+        }
+    }
+
+    /// Whether an action still waits to be sent.
+    fn has_unsent(&self) -> bool {
+        self.acts.iter().any(|a| {
+            a.result.is_none()
+                && matches!(
+                    a.watch,
+                    ClxWatch::Order { sent: false, .. } | ClxWatch::Position { close: None, .. }
+                )
+        })
+    }
+}
+
+fn clx_not_connected() -> (ClxOutcome, Option<String>) {
+    (
+        ClxOutcome::NotClosed,
+        Some("the account's execution client is not connected".into()),
+    )
+}
+
+/// cTrader cannot cancel what it has no id for; the `OrderEmulator` holds its orders itself.
+fn clx_cancelable(order: &OrderAny) -> bool {
+    order.venue_order_id().is_some() || held_by_emulator(order)
 }
 
 /// A panic close in progress: each account runs its two phases independently of the others.
@@ -6488,6 +6582,7 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
         clx_abort_conversions(&def.name, None, env);
     }
     for def in &spec.accounts {
+        let catching_up = account_catching_up(&spec.commands, &def.name);
         let mut account = ClxAccount {
             authority: env
                 .settings
@@ -6496,8 +6591,10 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
             def: def.clone(),
             phase: ClxPhase::Cancel,
             since: std::time::Instant::now(),
-            recovery_seen: account_catching_up(&spec.commands, &def.name),
-            position_volumes: HashMap::new(),
+            recovery_seen: catching_up,
+            awaiting_catch_up: catching_up,
+            planned: HashMap::new(),
+            unchecked: None,
             acts: Vec::new(),
         };
         clx_plan_orders(&mut run, &mut account, env);
@@ -6509,12 +6606,10 @@ fn clx_start(spec: &PanicSpec, env: &ClxEnv) -> ClxRun {
                     continue;
                 }
                 act.watch = ClxWatch::None;
-                act.result = Some((
-                    ClxOutcome::NotClosed,
-                    Some("the account's execution client is not connected".into()),
-                ));
+                act.result = Some(clx_not_connected());
             }
             account.phase = ClxPhase::Done;
+            account.unchecked = account_unchecked(&spec.commands, &def.name);
         }
         plan.extend(account.acts.iter().map(|a| a.action.clone()));
         run.accounts.push(account);
@@ -6648,11 +6743,12 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         })
         .collect();
     for (id, symbol, rejects, owner) in found {
-        if account
-            .acts
-            .iter()
-            .any(|a| a.action.target == ClxTarget::Order && a.action.target_id == id.as_str())
-        {
+        if account.acts.iter().any(|a| {
+            a.action.target == ClxTarget::Order
+                && a.action.target_id == id.as_str()
+                && !(owner == Owner::Tickbrew
+                    && matches!(a.result, Some((ClxOutcome::LeftUnknownOwner, _))))
+        }) {
             continue;
         }
         let left = clx_left(account.authority, owner);
@@ -6703,7 +6799,7 @@ fn clx_plan_orders(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
 /// whose single close is in flight keeps that close's `command_id`.
 fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let nautilus_account = AccountId::from(account.def.nautilus_account().as_str());
-    let found: Vec<(PositionId, String, Owner, Quantity)> = env
+    let found: Vec<(PositionId, String, Owner, (PositionSide, Quantity))> = env
         .cache
         .borrow()
         .positions_open(None, None, None, Some(&nautilus_account), None)
@@ -6723,18 +6819,18 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
                 } else {
                     Owner::Tickbrew
                 },
-                p.quantity,
+                (p.side, p.quantity),
             )
         })
         .collect();
-    for (id, symbol, owner, quantity) in found {
+    for (id, symbol, owner, now) in found {
         if account
             .acts
             .iter()
             .any(|a| a.action.target == ClxTarget::Position && a.action.target_id == id.as_str())
         {
             // A completed close may leave exactly the original volume after a concurrent add.
-            // Compare the last action as well as the volume; an unanswered close is never repeated.
+            // Compare the last action as well as side and volume; an unanswered close is never repeated.
             let reduced = account
                 .acts
                 .iter()
@@ -6754,22 +6850,17 @@ fn clx_plan_positions(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) 
                 .unwrap_or(false);
             let changed = (account.authority == Authority::Full || owner == Owner::Tickbrew)
                 && account.recovery_seen
-                && (reduced
-                    || account
-                        .position_volumes
-                        .get(&id)
-                        .is_some_and(|old| *old != quantity));
+                && (reduced || account.planned.get(&id) != Some(&now));
             if !changed
-                || close_in_flight(&run.commands, &account.def.name, id.as_str()).is_some()
                 || account.acts.iter().any(|a| {
-                    matches!(a.watch, ClxWatch::Position { id: p, close: None } if p == id)
+                    matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id)
                         && a.result.is_none()
                 })
             {
                 continue;
             }
         }
-        account.position_volumes.insert(id, quantity);
+        account.planned.insert(id, now);
         let left = clx_left(account.authority, owner);
         let in_flight = if left.is_none() {
             close_in_flight(&run.commands, &account.def.name, id.as_str())
@@ -6874,11 +6965,14 @@ fn clx_send_cancels(run: &ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
         if order.is_closed() {
             continue; // its terminal state is the answer
         }
-        if order.venue_order_id().is_none() && !held_by_emulator(&order) {
-            continue; // not acknowledged yet: cTrader cannot cancel what it has no id for
+        if !clx_cancelable(&order) {
+            continue; // not acknowledged yet
         }
         let expired = (account.authority == Authority::Own || account.recovery_seen)
             && account.since.elapsed() >= env.deadline;
+        if expired && account.phase == ClxPhase::Cancel {
+            continue; // canceled in the close phase, under its deadline
+        }
         let step = if expired {
             let existing = cancel_in_flight(&registry(&run.commands), id);
             if order.status() == OrderStatus::PendingCancel
@@ -7056,7 +7150,9 @@ fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv, rep
         account.since = std::time::Instant::now();
     }
     let before = account.acts.len();
-    clx_plan_positions(run, account, env);
+    if !replanning || !account.awaiting_catch_up {
+        clx_plan_positions(run, account, env);
+    }
     let mut announce: Vec<ClxAction> = account.acts[before..]
         .iter()
         .map(|a| a.action.clone())
@@ -7086,10 +7182,7 @@ fn clx_begin_close(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv, rep
             continue;
         }
         if offline {
-            act.result = Some((
-                ClxOutcome::NotClosed,
-                Some("the account's execution client is not connected".into()),
-            ));
+            act.result = Some(clx_not_connected());
             continue;
         }
         if let Some((close_id, command_id)) =
@@ -7144,7 +7237,9 @@ fn clx_close_act(
     if let ClxWatch::Position { id, .. } = account.acts[index].watch
         && let Some(position) = env.cache.borrow().position(&id)
     {
-        account.position_volumes.insert(id, position.quantity);
+        account
+            .planned
+            .insert(id, (position.side, position.quantity));
     }
     let act = &mut account.acts[index];
     let ClxWatch::Position { id, close } = &mut act.watch else {
@@ -7194,19 +7289,32 @@ fn clx_follow_up(run: &mut ClxRun, account: &mut ClxAccount, env: &ClxEnv) {
     let offline = clx_connected(env, &account.def) == Some(false);
     let first = account.acts.len();
     for (id, mut action) in spawned {
+        let position = env
+            .cache
+            .borrow()
+            .position(&id)
+            .filter(|p| p.is_open())
+            .map(|p| (p.side, p.quantity));
+        let Some(now) = position else {
+            continue;
+        };
+        if account.acts.iter().any(|a| {
+            matches!(a.watch, ClxWatch::Position { id: p, .. } if p == id) && a.result.is_none()
+        }) {
+            continue;
+        }
+        account.planned.insert(id, now);
         action.child_command_id = run.next_child();
         action.order_command_id = None;
         account.acts.push(ClxAct {
             action,
             watch: ClxWatch::Position { id, close: None },
-            result: offline.then(|| {
-                (
-                    ClxOutcome::NotClosed,
-                    Some("the account's execution client is not connected".into()),
-                )
-            }),
+            result: offline.then(clx_not_connected),
             adopted: false,
         });
+    }
+    if account.acts.len() == first {
+        return;
     }
     let announce: Vec<ClxAction> = account.acts[first..]
         .iter()
@@ -7328,30 +7436,42 @@ fn clx_phase_act(act: &ClxAct, phase: ClxPhase) -> bool {
 fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
     let mut accounts = std::mem::take(&mut run.accounts);
     for account in &mut accounts {
-        let catching_up = account_catching_up(&run.commands, &account.def.name);
-        if catching_up && account.phase != ClxPhase::Done {
-            account.recovery_seen = true;
+        let link_down = account_link_down(&run.commands, &account.def.name);
+        if account.phase != ClxPhase::Done {
+            account.follow_catch_up(
+                account_catching_up(&run.commands, &account.def.name),
+                link_down,
+            );
         }
-        let recovered = account.recovery_seen && !catching_up;
-        if (account.authority == Authority::Own || recovered) && account.phase != ClxPhase::Done {
-            let before = account.acts.len();
-            clx_plan_orders(run, account, env);
-            if account.acts.len() > before {
-                clx_announce(
-                    &run.command_id,
-                    account.acts[before..]
-                        .iter()
-                        .map(|a| a.action.clone())
-                        .collect(),
-                    env,
-                );
+        // A link that dropped again ends no catch-up: nothing is planned for the account or sent to it.
+        let held = account.recovery_seen && link_down;
+        let recovered = account.recovery_seen && !account.awaiting_catch_up;
+        if !held && account.phase != ClxPhase::Done {
+            let replan =
+                !account.awaiting_catch_up && (account.authority == Authority::Own || recovered);
+            if replan {
+                let before = account.acts.len();
+                clx_plan_orders(run, account, env);
+                if account.acts.len() > before {
+                    clx_announce(
+                        &run.command_id,
+                        account.acts[before..]
+                            .iter()
+                            .map(|a| a.action.clone())
+                            .collect(),
+                        env,
+                    );
+                }
             }
-            if account.phase == ClxPhase::Close {
+            // With the link back after the cancel deadline, what it held back goes out with what is known.
+            if account.phase == ClxPhase::Close
+                && (replan || (account.recovery_seen && account.has_unsent()))
+            {
                 clx_send_cancels(run, account, env);
                 clx_begin_close(run, account, env, true);
             }
         }
-        if account.phase == ClxPhase::Cancel {
+        if account.phase == ClxPhase::Cancel && !held {
             // An order acknowledged since the last step can be canceled now.
             clx_send_cancels(run, account, env);
         }
@@ -7372,7 +7492,7 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
                 ClxWatch::None => None,
             };
         }
-        if phase == ClxPhase::Close {
+        if phase == ClxPhase::Close && !held && !account.awaiting_catch_up {
             clx_follow_up(run, account, env);
             if recovered {
                 // Polling the final close can make the remaining volume actionable in this step.
@@ -7388,24 +7508,36 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
         });
         let late = account.since.elapsed() >= env.deadline;
         match account.phase {
-            ClxPhase::Cancel if (!waiting && !catching_up) || late => {
+            ClxPhase::Cancel if (!waiting && !account.awaiting_catch_up) || late => {
                 for act in &mut account.acts {
                     if act.result.is_none() && clx_phase_act(act, ClxPhase::Cancel) {
-                        act.result = Some(match act.watch {
-                            ClxWatch::Order { sent: false, .. } => (
-                                ClxOutcome::Unknown,
-                                Some(
-                                    "the venue had not acknowledged the order by the deadline, so no cancel was sent"
-                                        .into(),
-                                ),
-                            ),
-                            _ => clx_unknown(),
-                        });
+                        act.result = match &act.watch {
+                            // Not sent, and it still can be: the close phase sends it.
+                            ClxWatch::Order {
+                                id, sent: false, ..
+                            } if account.awaiting_catch_up
+                                || held
+                                || env
+                                    .cache
+                                    .borrow()
+                                    .order(id)
+                                    .is_some_and(|o| clx_cancelable(&o)) =>
+                            {
+                                None
+                            }
+                            ClxWatch::Order { sent: false, .. } => Some(clx_unacknowledged()),
+                            _ => Some(clx_unknown()),
+                        };
                     }
                 }
-                clx_begin_close(run, account, env, false);
+                account.phase = ClxPhase::Close;
+                account.since = std::time::Instant::now();
+                if !held {
+                    clx_send_cancels(run, account, env);
+                    clx_begin_close(run, account, env, false);
+                }
             }
-            ClxPhase::Close if (!waiting && !catching_up) || late => {
+            ClxPhase::Close if (!waiting && !account.awaiting_catch_up) || late => {
                 for act in &mut account.acts {
                     // A previously flat position can reopen during recovery. Report the final picture,
                     // even when its earlier close succeeded and no time remains for another action.
@@ -7423,18 +7555,25 @@ fn clx_step(run: &mut ClxRun, env: &ClxEnv) -> bool {
                         ));
                     }
                     if act.result.is_none() {
-                        act.result = Some(
-                            if (account.authority == Authority::Own || account.recovery_seen)
-                                && matches!(act.watch, ClxWatch::Order { sent: false, .. })
-                            {
-                                (ClxOutcome::Unknown, Some("the venue had not acknowledged the order by the deadline, so no cancel was sent".into()))
-                            } else {
-                                clx_unknown()
-                            },
-                        );
+                        let unsent = !act.adopted
+                            && matches!(
+                                act.watch,
+                                ClxWatch::Order { sent: false, .. }
+                                    | ClxWatch::Position { close: None, .. }
+                            );
+                        act.result = Some(if held && unsent {
+                            clx_not_connected()
+                        } else if (account.authority == Authority::Own || account.recovery_seen)
+                            && matches!(act.watch, ClxWatch::Order { sent: false, .. })
+                        {
+                            clx_unacknowledged()
+                        } else {
+                            clx_unknown()
+                        });
                     }
                 }
                 account.phase = ClxPhase::Done;
+                account.unchecked = account_unchecked(&run.commands, &account.def.name);
             }
             _ => {}
         }
@@ -7456,6 +7595,16 @@ fn clx_unknown() -> (ClxOutcome, Option<String>) {
     )
 }
 
+fn clx_unacknowledged() -> (ClxOutcome, Option<String>) {
+    (
+        ClxOutcome::Unknown,
+        Some(
+            "the venue had not acknowledged the order by the deadline, so no cancel was sent"
+                .into(),
+        ),
+    )
+}
+
 /// The summary of a finished panic close: every action with its outcome, accounts in the order listed, as
 /// `clx_summary` lines that each fit a frame (the final one is marked `last`).
 fn clx_summary(run: &ClxRun) -> Vec<EngineMessage> {
@@ -7473,28 +7622,18 @@ fn clx_summary(run: &ClxRun) -> Vec<EngineMessage> {
         })
         .collect();
     results.sort_by_key(|result| result.outcome != ClxOutcome::LeftUnknownOwner);
-    let incomplete = {
-        let registry = registry(&run.commands);
-        run.accounts
-            .iter()
-            .filter_map(|account| {
-                let (state, _) = registry.recovery.get(&account.def.name)?;
-                let reason = match state {
-                    tickbrew_ctrader_adapter::AccountLinkState::Current => return None,
-                    tickbrew_ctrader_adapter::AccountLinkState::CatchingUp => {
-                        "catching up after a lost link"
-                    }
-                    tickbrew_ctrader_adapter::AccountLinkState::Incomplete => {
-                        "reconciliation incomplete"
-                    }
-                };
-                Some(tickbrew_proto::IncompleteAccount {
-                    account: account.def.name.clone(),
-                    reason: reason.into(),
-                })
+    let incomplete = run
+        .accounts
+        .iter()
+        .filter_map(|account| {
+            let reason =
+                account_unchecked(&run.commands, &account.def.name).or(account.unchecked)?;
+            Some(tickbrew_proto::IncompleteAccount {
+                account: account.def.name.clone(),
+                reason: reason.into(),
             })
-            .collect()
-    };
+        })
+        .collect();
     tickbrew_proto::clx_summary_with_incomplete(&run.command_id, results, incomplete)
 }
 
@@ -9063,7 +9202,7 @@ mod tests {
             stop_in_market: StopInMarket::Reject,
             custody: Custody::Venue,
         };
-        for (msg, suffix) in [(cancel, "-000042"), (submit, "-000043")] {
+        for (msg, sequence) in [(cancel, "000042"), (submit, "000043")] {
             write
                 .write_all(
                     format!("{}\n", tickbrew_proto::encode_gateway(&msg).unwrap()).as_bytes(),
@@ -9076,13 +9215,13 @@ mod tests {
                 .unwrap();
             match command {
                 NodeCommand::Cancel(spec) => {
-                    assert_eq!(suffix, "-000042");
-                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert_eq!(sequence, "000042");
+                    assert_eq!(spec.client_order_id.split('-').nth(2), Some(sequence));
                     assert!(Arc::ptr_eq(&spec.commands, &commands));
                 }
                 NodeCommand::Submit(spec) => {
-                    assert_eq!(suffix, "-000043");
-                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert_eq!(sequence, "000043");
+                    assert_eq!(spec.client_order_id.split('-').nth(2), Some(sequence));
                     assert!(Arc::ptr_eq(&spec.commands, &commands));
                 }
                 other => panic!("unexpected command: {other:?}"),
@@ -9716,19 +9855,93 @@ mod tests {
     }
 
     #[test]
-    fn restored_ids_move_the_sequence_past_todays_highest() {
+    fn t11e_registries_have_distinct_ids_and_a_stable_start_tag() {
+        let mut first = Registry::default();
+        let mut second = Registry::default();
+        let first_id = first.next_client_order_id();
+        let second_id = second.next_client_order_id();
+        assert_ne!(first_id, second_id);
+        let parts: Vec<_> = first_id.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(&parts[..3], &["O", utc_date().as_str(), "000001"]);
+        let tag = parts[3];
+        assert_eq!(tag.len(), 6);
+        assert!(
+            tag.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        for sequence in 2..=4 {
+            assert_eq!(
+                first.next_client_order_id(),
+                format!("O-{}-{sequence:06}-{tag}", utc_date())
+            );
+        }
+        assert_eq!(second_id.split('-').nth(2), Some("000001"));
+    }
+
+    #[test]
+    fn t11e_restored_ids_move_the_sequence_past_todays_highest() {
         let today = utc_date();
         let ids = [
             format!("O-{today}-000007"),
-            format!("O-{today}-000012"),
+            format!("O-{today}-000012-abcdef"),
+            format!("O-{today}-000009-012345"),
+            "O-19990101-000099-abcdef".to_owned(),
             "O-19990101-000099".to_owned(),
             "not-an-id".to_owned(),
+            format!("O-{today}-000099-"),
+            format!("O-{today}-000099-ABCDE0"),
+            format!("O-{today}-000099-abcde"),
+            format!("O-{today}-000099-abcdef0"),
+            format!("O-{today}-000099-abcdeg"),
+            format!("O-{today}-000099-abcdef-extra"),
+            format!("O-{today}-+000099"),
+            format!("O-{today}-bad-abcdef"),
+            format!("O-{today}-18446744073709551616-abcdef"),
         ];
-        assert_eq!(highest_sequence(ids.iter().map(String::as_str)), 12);
+        let highest = highest_sequence(ids.iter().map(String::as_str));
+        assert_eq!(highest, 12);
         assert_eq!(highest_sequence(std::iter::empty()), 0);
+        assert_eq!(highest_sequence(std::iter::once(ids[0].as_str())), 7);
         let mut registry = Registry::default();
-        registry.seed_sequence(12);
-        assert_eq!(registry.next_client_order_id(), format!("O-{today}-000013"));
+        registry.seed_sequence(highest);
+        registry.seed_sequence(3);
+        let id = registry.next_client_order_id();
+        let parts: Vec<_> = id.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(&parts[..3], &["O", today.as_str(), "000013"]);
+    }
+
+    // Cache-level regression: the foreign order arrives after startup, without reseeding this engine.
+    #[test]
+    fn t11e_live_foreign_sequence_one_allows_our_first_order_in_nautilus_cache() {
+        let mut foreign = Registry::default();
+        let mut ours = Registry::default();
+        let foreign_id = foreign.next_client_order_id();
+        let our_id = ours.next_client_order_id();
+        let mut cache = nautilus_common::cache::Cache::default();
+        let mut params = test_order_params(&foreign_id);
+        params.strategy_id = StrategyId::from("EXTERNAL");
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build foreign order"));
+        cache.add_order(order, None, None, false).unwrap();
+        let order =
+            new_order(&test_order_params(&our_id)).unwrap_or_else(|_| panic!("build our order"));
+        cache.add_order(order, None, None, false).unwrap();
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 2);
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from(foreign_id.as_str()))
+                .unwrap()
+                .strategy_id(),
+            StrategyId::from("EXTERNAL")
+        );
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from(our_id.as_str()))
+                .unwrap()
+                .strategy_id(),
+            StrategyId::from(STRATEGY_ID)
+        );
     }
 
     #[test]
@@ -10644,7 +10857,9 @@ mod tests {
             commands: Commands::default(),
             accounts: vec![ClxAccount {
                 recovery_seen: false,
-                position_volumes: HashMap::new(),
+                awaiting_catch_up: false,
+                planned: HashMap::new(),
+                unchecked: None,
                 authority: Authority::Full,
                 def: account_defs(&EngineConfig::dev()).remove(0),
                 phase: ClxPhase::Cancel,
@@ -11024,6 +11239,10 @@ mod tests {
                             0
                         } else if phase == "cancel" && change == "new_position" {
                             2
+                        } else if phase == "close" && matches!(change, "new_position" | "new_order")
+                        {
+                            // The close refused before the catch-up ended gets its one new close too.
+                            2
                         } else if change == "closed" {
                             0
                         } else {
@@ -11082,27 +11301,102 @@ mod tests {
         }
     }
 
+    /// What the server reserves for a submit before the node thread sees it.
+    fn reserved_submit(clx: &Clx, kind: OrderType) -> SubmitSpec {
+        let mut spec = intent_test_spec(clx, "submit");
+        spec.order_type = kind;
+        registry(&clx.commands).orders.insert(
+            spec.client_order_id.clone(),
+            OrderRecord {
+                account: "SIM-001".into(),
+                symbol: "SYN".into(),
+                order_type: kind,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+                closes_position: None,
+                command_id: spec.command_id.clone(),
+            },
+        );
+        spec
+    }
+
+    /// What the server reserves for a `close`, or a `keep` of one side, of `target`.
+    fn reserved_close(
+        clx: &Clx,
+        target: &str,
+        keep: Option<tickbrew_proto::PositionSide>,
+    ) -> CloseSpec {
+        let mut spec = close_spec_for(target);
+        spec.commands = Arc::clone(&clx.commands);
+        let mut r = registry(&clx.commands);
+        r.commands.insert(
+            command_key(&spec.command_id),
+            CommandEntry {
+                kind: CommandKind::ClosePosition,
+                client_order_id: spec.client_order_id.clone(),
+            },
+        );
+        r.close_keys.insert(
+            command_key(&spec.command_id),
+            ("SIM-001".into(), target.into(), keep),
+        );
+        r.orders.insert(
+            spec.client_order_id.clone(),
+            OrderRecord {
+                account: "SIM-001".into(),
+                symbol: String::new(),
+                order_type: OrderType::Market,
+                closed: false,
+                cancel: None,
+                modify: None,
+                converting: false,
+                closes_position: Some(target.into()),
+                command_id: spec.command_id.clone(),
+            },
+        );
+        drop(r);
+        spec
+    }
+
+    fn netting_settings() -> tickbrew_proto::AccountSettings {
+        tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            ..Default::default()
+        }
+    }
+
+    fn assert_refused_and_released(clx: &mut Clx) {
+        assert!(
+            matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == CATCHING_UP)
+        );
+        assert!(clx.rx.try_recv().is_err());
+        let r = registry(&clx.commands);
+        assert!(r.commands.is_empty());
+        assert!(r.orders.is_empty());
+        assert!(r.close_keys.is_empty());
+        assert!(clx.meta.borrow().is_empty());
+    }
+
     #[test]
     fn catching_up_refuses_netting_orders_and_closes_and_releases_reservations() {
         use tickbrew_ctrader_adapter::AccountLinkState as State;
         let sent = capture_trading_commands();
-        for kind in [OrderType::Market, OrderType::Limit, OrderType::Stop] {
+        for kind in [
+            OrderType::Market,
+            OrderType::Limit,
+            OrderType::Stop,
+            OrderType::StopLimit,
+        ] {
             let (cache, position) = cache_with_position(STRATEGY_ID);
             let mut clx = Clx::new(cache);
-            registry(&clx.commands)
-                .recovery
-                .insert("SIM-001".into(), (State::CatchingUp, true));
+            set_link(&clx, "SIM-001", State::CatchingUp, true);
             let virtuals = intent_test_virtuals(&clx);
-            let settings = tickbrew_proto::AccountSettings {
-                position_mode: tickbrew_proto::settings::PositionMode::Netting,
-                ..Default::default()
-            };
-            let mut spec = intent_test_spec(&clx, "submit");
-            spec.order_type = kind;
             let mut intents = vec![];
             handle_submit(
-                &spec,
-                settings,
+                &reserved_submit(&clx, kind),
+                netting_settings(),
                 &mut intents,
                 &virtuals,
                 &clx.cache,
@@ -11114,16 +11408,20 @@ mod tests {
                 false,
                 &|| 1,
             );
-            assert!(
-                matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == CATCHING_UP)
-            );
-            assert!(clx.rx.try_recv().is_err());
-            assert!(registry(&clx.commands).commands.is_empty());
-            for target in [position.as_str(), "virtual-SYN"] {
-                let mut close = close_spec_for(target);
-                close.commands = Arc::clone(&clx.commands);
+            assert_refused_and_released(&mut clx);
+            // `close` on a netting and on a raw account, and `keep`.
+            for (target, settings, keep) in [
+                (position.as_str(), netting_settings(), None),
+                ("virtual-SYN", netting_settings(), None),
+                (position.as_str(), Default::default(), None),
+                (
+                    "virtual-SYN",
+                    netting_settings(),
+                    Some(tickbrew_proto::PositionSide::Long),
+                ),
+            ] {
                 handle_close(
-                    &close,
+                    &reserved_close(&clx, target, keep),
                     settings,
                     &mut intents,
                     &virtuals,
@@ -11134,13 +11432,9 @@ mod tests {
                     &|| 1,
                     &|| 1,
                 );
-                assert!(
-                    matches!(clx.rx.try_recv().unwrap(), EngineMessage::Error { code: ErrorCode::InvalidState, message, .. } if message == CATCHING_UP)
-                );
-                assert!(clx.rx.try_recv().is_err());
+                assert_refused_and_released(&mut clx);
             }
             assert!(intents.is_empty());
-            assert!(clx.meta.borrow().is_empty());
             assert_eq!(
                 clx.cache
                     .borrow()
@@ -11150,6 +11444,62 @@ mod tests {
             );
         }
         assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn incomplete_lets_netting_orders_and_closes_through() {
+        use tickbrew_ctrader_adapter::AccountLinkState as State;
+        for case in ["submit", "close virtual", "close raw"] {
+            let sent = capture_trading_commands();
+            let (cache, position) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            set_link(&clx, "SIM-001", State::Incomplete, true);
+            let virtuals = intent_test_virtuals(&clx);
+            let mut intents = vec![];
+            if case == "submit" {
+                handle_submit(
+                    &reserved_submit(&clx, OrderType::Market),
+                    netting_settings(),
+                    &mut intents,
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &Watch::default(),
+                    &clx.out,
+                    &|| 1,
+                    false,
+                    &|| 1,
+                );
+            } else {
+                let (target, settings) = if case == "close raw" {
+                    (position.as_str(), Default::default())
+                } else {
+                    ("virtual-SYN", netting_settings())
+                };
+                handle_close(
+                    &reserved_close(&clx, target, None),
+                    settings,
+                    &mut intents,
+                    &virtuals,
+                    &clx.cache,
+                    TraderId::from("TICKBREW-001"),
+                    &clx.meta,
+                    &clx.out,
+                    &|| 1,
+                    &|| 1,
+                );
+            }
+            let lines: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+            assert!(
+                !lines.is_empty()
+                    && !lines
+                        .iter()
+                        .any(|m| matches!(m, EngineMessage::Error { .. })),
+                "{case}: {lines:?}"
+            );
+            assert_eq!(sent.borrow().len(), 1, "{case}");
+        }
     }
 
     #[test]
@@ -11548,6 +11898,1154 @@ mod tests {
             assert_eq!(results[0].outcome, ClxOutcome::Rejected);
             assert_eq!(results[1].outcome, ClxOutcome::Closed);
             assert_eq!(sent.borrow().len(), 2);
+        }
+    }
+
+    // ---- panic close and catch-up: the correction batch of T11b -------------------------------------
+
+    use tickbrew_ctrader_adapter::AccountLinkState as LinkState;
+
+    fn set_link(clx: &Clx, account: &str, state: LinkState, online: bool) {
+        registry(&clx.commands)
+            .recovery
+            .insert(account.into(), (state, online));
+    }
+
+    fn second_account() -> AccountDef {
+        AccountDef {
+            name: "SIM-002".into(),
+            venue: "SIM2".into(),
+            ..dev_account()
+        }
+    }
+
+    /// Applies a venue fill to a position in the cache, as a catch-up does.
+    fn venue_fill(clx: &Clx, target: &str, side: OrderSide, quantity: &str, ts: u64) {
+        let id = PositionId::from(target);
+        let mut position = clx.cache.borrow().position(&id).unwrap().clone();
+        let fill = nautilus_model::events::OrderFilled::new(
+            TraderId::from("TICKBREW-001"),
+            position.strategy_id,
+            position.instrument_id,
+            ClientOrderId::from(format!("venue-{ts}").as_str()),
+            nautilus_model::identifiers::VenueOrderId::from(format!("venue-{ts}").as_str()),
+            position.account_id,
+            nautilus_model::identifiers::TradeId::from(format!("venue-{ts}").as_str()),
+            side,
+            nautilus_model::enums::OrderType::Market,
+            Quantity::from(quantity),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            ts.into(),
+            ts.into(),
+            false,
+            Some(id),
+            None,
+            None,
+        );
+        position.apply(&fill);
+        clx.cache.borrow_mut().update_position(&position).unwrap();
+    }
+
+    fn sent_closes(sent: &RefCell<Vec<TradingCommand>>) -> Vec<ClientOrderId> {
+        sent.borrow()
+            .iter()
+            .filter_map(|c| match c {
+                TradingCommand::SubmitOrder(c) => Some(c.client_order_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The venue refuses a close, and the registry learns that it ended.
+    fn refuse_sent_close(clx: &Clx, id: ClientOrderId) {
+        deny_intent_close(clx, id);
+        registry(&clx.commands)
+            .orders
+            .get_mut(id.as_str())
+            .unwrap()
+            .closed = true;
+    }
+
+    fn own_settings(
+        authority: Authority,
+    ) -> std::collections::BTreeMap<String, tickbrew_proto::AccountSettings> {
+        [(
+            "SIM-001".into(),
+            tickbrew_proto::AccountSettings {
+                authority,
+                ..Default::default()
+            },
+        )]
+        .into()
+    }
+
+    /// Every result and the `incomplete_accounts` of the `clx_summary` lines sent.
+    fn summary(clx: &mut Clx) -> (Vec<serde_json::Value>, serde_json::Value) {
+        let mut results = Vec::new();
+        let mut incomplete = serde_json::Value::Null;
+        while let Ok(message) = clx.rx.try_recv() {
+            if matches!(message, EngineMessage::ClxSummary { .. }) {
+                let wire = serde_json::to_value(message).unwrap();
+                results.extend(wire["results"].as_array().unwrap().clone());
+                incomplete = wire["incomplete_accounts"].clone();
+            }
+        }
+        (results, incomplete)
+    }
+
+    #[test]
+    fn clx_lists_an_account_whose_own_part_ended_unchecked_though_current_at_the_end() {
+        for (state, reason) in [
+            (LinkState::Incomplete, "reconciliation incomplete"),
+            (LinkState::CatchingUp, "catching up after a lost link"),
+        ] {
+            let mut clx = Clx::new(Rc::new(RefCell::new(
+                nautilus_common::cache::Cache::default(),
+            )));
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            set_link(&clx, "SIM-002", state, true);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "two".into(),
+                    accounts: vec![dev_account(), second_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &clx.env(LONG),
+            );
+            // The second account's own part ends while it is unchecked (at once, or by its deadlines).
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            run.accounts[1].since -= LONG;
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            run.accounts[1].since -= LONG;
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert_eq!(run.accounts[1].phase, ClxPhase::Done, "{state:?}");
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            set_link(&clx, "SIM-002", LinkState::Current, true);
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert!(clx_step(&mut run, &clx.env(LONG)));
+            assert_eq!(
+                summary(&mut clx).1,
+                serde_json::json!([{"account":"SIM-002", "reason":reason}])
+            );
+        }
+    }
+
+    #[test]
+    fn clx_lists_an_account_with_its_link_down_whatever_its_state_says() {
+        for (state, reason) in [
+            (LinkState::Current, "catching up after a lost link"),
+            (LinkState::CatchingUp, "catching up after a lost link"),
+            (LinkState::Incomplete, "reconciliation incomplete"),
+        ] {
+            let mut clx = Clx::new(Rc::new(RefCell::new(
+                nautilus_common::cache::Cache::default(),
+            )));
+            set_link(&clx, "SIM-001", state, false);
+            // The second account has no link (simulated): it is never listed.
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "down".into(),
+                    accounts: vec![dev_account(), second_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &clx.env(LONG),
+            );
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert!(clx_step(&mut run, &clx.env(LONG)));
+            assert_eq!(
+                summary(&mut clx).1,
+                serde_json::json!([{"account":"SIM-001", "reason":reason}]),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clx_reopened_after_settling_closed_gets_a_close_after_the_catch_up() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("reopen", LONG);
+        venue_fill(&clx, &target, OrderSide::Sell, "2", 10);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert!(sent.borrow().is_empty());
+        assert!(matches!(
+            run.accounts[0].acts[0].result,
+            Some((ClxOutcome::Closed, _))
+        ));
+        venue_fill(&clx, &target, OrderSide::Buy, "2", 20);
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        for _ in 0..5 {
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+        }
+        assert_eq!(sent_closes(&sent).len(), 1);
+    }
+
+    #[test]
+    fn clx_after_the_catch_up_one_new_close_then_only_a_change_asks_for_another() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("again", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        refuse_sent_close(&clx, sent_closes(&sent)[0]);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(
+            sent_closes(&sent).len(),
+            2,
+            "rejected before the catch-up ended"
+        );
+        // A close without an answer is never repeated, not even after another catch-up.
+        for state in [LinkState::CatchingUp, LinkState::Current] {
+            set_link(&clx, "SIM-001", state, true);
+            clx_step(&mut run, &clx.env(LONG));
+            assert_eq!(sent_closes(&sent).len(), 2);
+        }
+        // That catch-up ended with the close in flight: the position is still owed its close.
+        refuse_sent_close(&clx, sent_closes(&sent)[1]);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent_closes(&sent).len(), 3);
+        refuse_sent_close(&clx, sent_closes(&sent)[2]);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(sent_closes(&sent).len(), 3);
+    }
+
+    #[test]
+    fn clx_a_venue_that_keeps_rejecting_is_asked_once_per_catch_up_or_change() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        // Another position whose close stays unanswered keeps the close phase open.
+        let clx = Clx::new(cache);
+        clx_test_position(&clx, "unanswered", Owner::Tickbrew, &dev_account());
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("reject", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        let close_of_target =
+            |sent: &RefCell<Vec<TradingCommand>>| -> Vec<(ClientOrderId, OrderSide)> {
+                sent.borrow()
+                    .iter()
+                    .filter_map(|c| match c {
+                        TradingCommand::SubmitOrder(c)
+                            if c.position_id.is_some_and(|p| p.as_str() == target) =>
+                        {
+                            Some((c.client_order_id, c.order_init.order_side))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+        let settle = |run: &mut ClxRun, count: usize| {
+            refuse_sent_close(&clx, close_of_target(&sent)[count - 1].0);
+            for _ in 0..10 {
+                assert!(!clx_step(run, &clx.env(LONG)));
+            }
+            assert_eq!(close_of_target(&sent).len(), count);
+        };
+        assert_eq!(close_of_target(&sent).len(), 1);
+        refuse_sent_close(&clx, close_of_target(&sent)[0].0);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(close_of_target(&sent).len(), 2);
+        settle(&mut run, 2);
+        // A second catch-up during the same panic close counts again.
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(close_of_target(&sent).len(), 3);
+        settle(&mut run, 3);
+        // The position flips its side with the same volume.
+        venue_fill(&clx, &target, OrderSide::Sell, "4", 30);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        assert_eq!(close_of_target(&sent).len(), 4);
+        assert_eq!(close_of_target(&sent)[3].1, OrderSide::Buy);
+        settle(&mut run, 4);
+    }
+
+    #[test]
+    fn clx_a_flipped_position_gets_a_close_of_its_new_side_after_the_catch_up() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("flip", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        refuse_sent_close(&clx, sent_closes(&sent)[0]);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        venue_fill(&clx, &target, OrderSide::Sell, "4", 30);
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        clx_step(&mut run, &clx.env(LONG));
+        let closes = sent_closes(&sent);
+        assert_eq!(closes.len(), 2);
+        assert_eq!(
+            clx.cache.borrow().order(&closes[1]).unwrap().order_side(),
+            OrderSide::Buy
+        );
+        // That close fills in part and the venue adds as much: the same side and volume, asked once more.
+        fill_intent_test_close_quantity(&clx, closes[1], &target, Quantity::from("1"));
+        venue_fill(&clx, &target, OrderSide::Sell, "1", 40);
+        let filled = clx.cache.borrow().order_owned(&closes[1]).unwrap();
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    filled.trader_id(),
+                    filled.strategy_id(),
+                    filled.instrument_id(),
+                    closes[1],
+                    UUID4::new(),
+                    41u64.into(),
+                    41u64.into(),
+                    false,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .unwrap();
+        registry(&clx.commands)
+            .orders
+            .get_mut(closes[1].as_str())
+            .unwrap()
+            .closed = true;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        let closes = sent_closes(&sent);
+        assert_eq!(closes.len(), 3);
+        assert_eq!(
+            clx.cache.borrow().order(&closes[2]).unwrap().quantity(),
+            Quantity::from("2")
+        );
+    }
+
+    #[test]
+    fn clx_a_recovered_label_makes_an_unknown_position_get_its_close() {
+        for found in [Owner::Tickbrew, Owner::External, Owner::Unknown] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position("EXTERNAL");
+            let mut clx = Clx::new(cache);
+            let key = ("SIM-001".to_string(), target.clone(), 1u64);
+            registry(&clx.commands)
+                .ownership
+                .decided
+                .insert(key.clone(), Owner::Unknown);
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let settings = own_settings(Authority::Own);
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "label".into(),
+                    accounts: vec![dev_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &env,
+            );
+            assert!(!clx_step(&mut run, &env));
+            assert!(sent.borrow().is_empty());
+            registry(&clx.commands).ownership.decided.insert(key, found);
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            for _ in 0..5 {
+                if clx_step(&mut run, &env) {
+                    break;
+                }
+            }
+            let expected = usize::from(found == Owner::Tickbrew);
+            assert_eq!(sent_closes(&sent).len(), expected, "{found:?}");
+            assert_eq!(run.accounts[0].acts.len(), 1 + expected, "{found:?}");
+            let _ = summary(&mut clx);
+        }
+    }
+
+    #[test]
+    fn clx_two_runs_join_the_new_close_after_catch_up() {
+        for client in [false, true] {
+            for filled in [true, false] {
+                let sent = capture_trading_commands();
+                let (cache, target) = cache_with_position(STRATEGY_ID);
+                let mut clx = Clx::new(cache);
+                if client {
+                    registry(&clx.commands).orders.insert(
+                        "client-close".into(),
+                        open_close_record(&target, "client-command"),
+                    );
+                }
+                set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                let mut one = clx.start("one", LONG);
+                let mut two = clx.start("two", LONG);
+                one.accounts[0].since -= LONG;
+                two.accounts[0].since -= LONG;
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)));
+                assert_eq!(sent_closes(&sent).len(), usize::from(!client));
+                if client {
+                    registry(&clx.commands).orders.remove("client-close");
+                } else {
+                    refuse_sent_close(&clx, sent_closes(&sent)[0]);
+                }
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)));
+                clx.plans();
+                set_link(&clx, "SIM-001", LinkState::Current, true);
+                assert!(!clx_step(&mut one, &clx.env(LONG)));
+                assert!(!clx_step(&mut two, &clx.env(LONG)), "the adopter must wait");
+                let closes = sent_closes(&sent);
+                assert_eq!(closes.len(), 1 + usize::from(!client));
+                let c2 = *closes.last().unwrap();
+                let command = registry(&clx.commands).orders[c2.as_str()]
+                    .command_id
+                    .clone();
+                let plans = clx.plans();
+                assert_eq!(plans.len(), 2);
+                assert!(plans.iter().all(|a| a.child_command_id == command));
+                assert_eq!(two.accounts[0].phase, ClxPhase::Close);
+                if filled {
+                    fill_intent_test_close(&clx, c2, &target);
+                } else {
+                    refuse_sent_close(&clx, c2);
+                }
+                let mut done = [false; 2];
+                for _ in 0..10 {
+                    for (i, run) in [&mut one, &mut two].into_iter().enumerate() {
+                        if !done[i] {
+                            done[i] = clx_step(run, &clx.env(LONG));
+                        }
+                        let open = registry(&clx.commands)
+                            .orders
+                            .values()
+                            .filter(|o| !o.closed && o.closes_position.is_some())
+                            .count();
+                        assert!(open <= 1);
+                    }
+                    for id in sent_closes(&sent).into_iter().skip(closes.len()) {
+                        if !registry(&clx.commands).orders[id.as_str()].closed {
+                            refuse_sent_close(&clx, id);
+                        }
+                    }
+                }
+                assert_eq!(done, [true, true]);
+                assert!(sent_closes(&sent).len() <= closes.len() + usize::from(!filled));
+                let mut summaries = HashMap::new();
+                while let Ok(message) = clx.rx.try_recv() {
+                    if let EngineMessage::ClxSummary { .. } = message {
+                        let wire = serde_json::to_value(message).unwrap();
+                        assert!(wire["incomplete_accounts"].is_null());
+                        let id = wire["command_id"].as_str().unwrap().to_string();
+                        assert!(summaries.insert(id, wire).is_none());
+                    }
+                }
+                assert_eq!(summaries.len(), 2);
+                for run in ["one", "two"] {
+                    let results = summaries[run]["results"].as_array().unwrap();
+                    assert!(results.len() >= 2);
+                    assert_eq!(results[0]["outcome"], "rejected");
+                    let c2_result = results
+                        .iter()
+                        .find(|r| r["action"]["child_command_id"] == command)
+                        .unwrap();
+                    assert_eq!(
+                        c2_result["outcome"],
+                        if filled { "closed" } else { "rejected" }
+                    );
+                    assert_eq!(
+                        results.last().unwrap()["outcome"],
+                        if filled { "closed" } else { "rejected" }
+                    );
+                    let further = results
+                        .iter()
+                        .skip(2)
+                        .filter(|r| {
+                            r["action"]["child_command_id"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with(&format!("{run}."))
+                        })
+                        .count();
+                    assert!(further <= 1);
+                    if filled {
+                        assert_eq!(results.len(), 2);
+                    }
+                }
+                assert_eq!(
+                    clx.cache
+                        .borrow()
+                        .position(&PositionId::from(target.as_str()))
+                        .unwrap()
+                        .is_closed(),
+                    filled
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_follow_up_skipped_candidates_announce_nothing() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "client-close".into(),
+            open_close_record(&target, "client-command"),
+        );
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("skipped", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        registry(&clx.commands).orders.remove("client-close");
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        venue_fill(&clx, &target, OrderSide::Sell, "2", 10);
+        clx.plans();
+        let mut account = run.accounts.remove(0);
+        clx_follow_up(&mut run, &mut account, &clx.env(LONG));
+        assert!(clx.rx.try_recv().is_err(), "no empty clx_plan");
+        assert!(sent.borrow().is_empty());
+        assert_eq!(account.acts.len(), 1);
+    }
+
+    #[test]
+    fn clx_offline_follow_up_after_catch_up_has_one_not_closed_action() {
+        let sent = capture_trading_commands();
+        let (cache, target) = cache_with_position(STRATEGY_ID);
+        let mut clx = Clx::new(cache);
+        registry(&clx.commands).orders.insert(
+            "client-close".into(),
+            open_close_record(&target, "client-command"),
+        );
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("offline", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        let clock: Rc<RefCell<dyn nautilus_common::clock::Clock>> =
+            Rc::new(RefCell::new(nautilus_common::clock::VirtualClock::new()));
+        let mut engine = nautilus_execution::engine::ExecutionEngine::new(
+            Rc::clone(&clock),
+            Rc::clone(&clx.cache),
+            None,
+        );
+        engine
+            .register_client(Box::new(
+                nautilus_execution::engine::stubs::StubExecutionClient::new(
+                    ClientId::new("SIM1"),
+                    AccountId::from("SIM1-001"),
+                    Venue::new("SIM1"),
+                    OmsType::Hedging,
+                    Some(clock),
+                ),
+            ))
+            .unwrap();
+        clx.exec = Some(Rc::new(RefCell::new(engine)));
+        assert_eq!(clx_connected(&clx.env(LONG), &dev_account()), Some(false));
+        registry(&clx.commands).orders.remove("client-close");
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(clx_step(&mut run, &clx.env(LONG)));
+        assert!(sent.borrow().is_empty());
+        let (results, incomplete) = summary(&mut clx);
+        assert!(incomplete.is_null());
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["outcome"], "rejected");
+        assert_eq!(results[1]["outcome"], "not_closed");
+        assert_ne!(
+            results[0]["action"]["child_command_id"],
+            results[1]["action"]["child_command_id"]
+        );
+    }
+
+    #[test]
+    fn clx_adopted_refusal_during_catch_up_is_handed_to_the_final_plan() {
+        for ending in [
+            "filled",
+            "refused",
+            "refused_later",
+            "submit_failed",
+            "already_closed",
+        ] {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            registry(&clx.commands).orders.insert(
+                "client-close".into(),
+                open_close_record(&target, "client-command"),
+            );
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let mut run = clx.start("handover", LONG);
+            run.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            if ending != "refused_later" {
+                registry(&clx.commands).orders.remove("client-close");
+            }
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert!(sent.borrow().is_empty());
+            if ending == "already_closed" {
+                venue_fill(&clx, &target, OrderSide::Sell, "2", 10);
+            }
+            if ending == "submit_failed" {
+                registry(&clx.commands).commands.insert(
+                    command_key("handover.1"),
+                    CommandEntry {
+                        kind: CommandKind::ClosePosition,
+                        client_order_id: "collision".into(),
+                    },
+                );
+            }
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            let mut done = clx_step(&mut run, &clx.env(LONG));
+            if ending == "refused_later" {
+                assert!(!done);
+                assert!(sent.borrow().is_empty());
+                registry(&clx.commands).orders.remove("client-close");
+                done = clx_step(&mut run, &clx.env(LONG));
+            }
+            let closes = sent_closes(&sent);
+            assert_eq!(
+                closes.len(),
+                usize::from(matches!(ending, "filled" | "refused" | "refused_later")),
+                "{ending}"
+            );
+            if ending == "filled" {
+                fill_intent_test_close_quantity(&clx, closes[0], &target, Quantity::from("2"));
+            } else if matches!(ending, "refused" | "refused_later") {
+                refuse_sent_close(&clx, closes[0]);
+            }
+            for _ in 0..20 {
+                if !done {
+                    done = clx_step(&mut run, &clx.env(LONG));
+                }
+            }
+            assert!(done, "{ending}");
+            assert_eq!(sent_closes(&sent), closes, "{ending}");
+            let (results, incomplete) = summary(&mut clx);
+            assert!(incomplete.is_null());
+            assert_eq!(
+                results.len(),
+                if ending == "already_closed" { 1 } else { 2 },
+                "{ending}"
+            );
+            let ids: std::collections::HashSet<_> = results
+                .iter()
+                .map(|r| r["action"]["child_command_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids.len(), results.len(), "{ending}");
+            assert_eq!(results[0]["outcome"], "rejected");
+            if ending != "already_closed" {
+                assert_eq!(
+                    results[1]["outcome"],
+                    if ending == "filled" {
+                        "closed"
+                    } else {
+                        "rejected"
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_unknown_order_is_replanned_once_when_its_owner_is_recovered() {
+        for label in [Some("tickbrew"), Some("external"), None] {
+            let sent = capture_trading_commands();
+            let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            add_limit(&cache, "unknown-order", "EXTERNAL");
+            accepted(&cache, "unknown-order");
+            let mut clx = Clx::new(cache);
+            let labels = Arc::new(SharedOwners::default());
+            registry(&clx.commands)
+                .ownership
+                .labels
+                .insert("SIM-001".into(), Arc::clone(&labels));
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let settings = own_settings(Authority::Own);
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "order-label".into(),
+                    accounts: vec![dev_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &env,
+            );
+            assert!(!clx_step(&mut run, &env));
+            assert!(sent.borrow().is_empty());
+            if label == Some("tickbrew") {
+                let mut init = clx
+                    .cache
+                    .borrow()
+                    .order(&ClientOrderId::from("unknown-order"))
+                    .unwrap()
+                    .init_event()
+                    .clone();
+                init.strategy_id = StrategyId::from(STRATEGY_ID);
+                let order =
+                    OrderAny::Limit(nautilus_model::orders::LimitOrder::try_from(init).unwrap());
+                clx.cache
+                    .borrow_mut()
+                    .add_order(order, None, Some(ClientId::new("SIM1")), true)
+                    .unwrap();
+                accepted(&clx.cache, "unknown-order");
+            } else if label == Some("external") {
+                registry(&clx.commands).ownership.started = true;
+            }
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            assert!(!clx_step(&mut run, &env));
+            let expected = usize::from(label == Some("tickbrew"));
+            assert_eq!(sent.borrow().len(), expected, "{label:?}");
+            if expected == 1 {
+                cancel_denied(&clx.cache, "unknown-order", "venue refusal");
+            }
+            let mut done = false;
+            for _ in 0..20 {
+                if !done {
+                    done = clx_step(&mut run, &env);
+                }
+            }
+            assert!(done, "{label:?}");
+            assert_eq!(sent.borrow().len(), expected);
+            let (results, incomplete) = summary(&mut clx);
+            assert!(incomplete.is_null());
+            assert_eq!(results.len(), 1 + expected);
+            assert_eq!(results[0]["outcome"], "left_unknown_owner");
+            if expected == 1 {
+                assert_eq!(results[1]["outcome"], "rejected");
+                assert_ne!(results[1]["action"]["child_command_id"], "");
+            }
+        }
+    }
+
+    #[test]
+    fn clx_an_adopted_close_rejected_after_the_catch_up_gets_exactly_one_new_close() {
+        let sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let mut first = clx.start("one", LONG);
+        assert!(!clx_step(&mut first, &clx.env(LONG)));
+        assert_eq!(sent_closes(&sent).len(), 1);
+        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+        let mut run = clx.start("two", LONG);
+        run.accounts[0].since -= LONG;
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        set_link(&clx, "SIM-001", LinkState::Current, true);
+        assert!(!clx_step(&mut run, &clx.env(LONG)));
+        refuse_sent_close(&clx, sent_closes(&sent)[0]);
+        for _ in 0..5 {
+            clx_step(&mut run, &clx.env(LONG));
+        }
+        assert_eq!(sent_closes(&sent).len(), 2);
+    }
+
+    #[test]
+    fn clx_a_link_that_drops_again_ends_no_catch_up() {
+        for authority in [Authority::Full, Authority::Own] {
+            for state in [LinkState::CatchingUp, LinkState::Current] {
+                let sent = capture_trading_commands();
+                let (cache, target) = cache_with_position(STRATEGY_ID);
+                add_limit(&cache, "resting", STRATEGY_ID);
+                accepted(&cache, "resting");
+                add_limit(&cache, "unsent", STRATEGY_ID);
+                let mut clx = Clx::new(cache);
+                set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                let settings = own_settings(authority);
+                let mut env = clx.env(LONG);
+                env.settings = Some(&settings);
+                let mut run = clx_start(
+                    &PanicSpec {
+                        command_id: "drop".into(),
+                        accounts: vec![dev_account()],
+                        commands: Arc::clone(&clx.commands),
+                    },
+                    &env,
+                );
+                assert_eq!(sent.borrow().len(), 1);
+                assert!(!clx_step(&mut run, &env));
+                set_link(&clx, "SIM-001", state, false);
+                add_limit(&clx.cache, "late", STRATEGY_ID);
+                accepted(&clx.cache, "late");
+                accepted(&clx.cache, "unsent");
+                clx_test_position(&clx, "late-position", Owner::Tickbrew, &dev_account());
+                let _ = clx.plans();
+                let mut env = clx.env(LONG);
+                env.settings = Some(&settings);
+                assert!(!clx_step(&mut run, &env));
+                run.accounts[0].since -= LONG;
+                assert!(!clx_step(&mut run, &env));
+                assert!(!clx_step(&mut run, &env));
+                assert_eq!(sent.borrow().len(), 1, "{authority:?}/{state:?}");
+                run.accounts[0].since -= LONG;
+                assert!(clx_step(&mut run, &env));
+                assert_eq!(sent.borrow().len(), 1, "{authority:?}/{state:?}");
+                let mut messages = Vec::new();
+                while let Ok(message) = clx.rx.try_recv() {
+                    messages.push(serde_json::to_value(message).unwrap());
+                }
+                assert!(
+                    !messages.iter().any(|m| m["type"] == "clx_plan"),
+                    "{messages:?}"
+                );
+                let results: Vec<_> = messages
+                    .iter()
+                    .filter(|m| m["type"] == "clx_summary")
+                    .flat_map(|m| m["results"].as_array().unwrap().clone())
+                    .collect();
+                assert_eq!(results.len(), 3, "{results:?}");
+                for result in &results {
+                    let id = result["action"]["target_id"].as_str().unwrap();
+                    if id == "resting" {
+                        assert_eq!(result["outcome"], "unknown");
+                    } else {
+                        assert!(id == "unsent" || id == target, "{result}");
+                        assert_eq!(result["outcome"], "not_closed", "{result}");
+                        assert_eq!(
+                            result["reason"],
+                            "the account's execution client is not connected"
+                        );
+                    }
+                }
+                let last = messages.last().unwrap();
+                assert_eq!(
+                    last["incomplete_accounts"],
+                    serde_json::json!([{"account":"SIM-001", "reason":"catching up after a lost link"}])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_runs_the_plan_when_a_dropped_link_returns_and_the_catch_up_ends() {
+        for past_cancel_deadline in [false, true] {
+            let sent = capture_trading_commands();
+            let (cache, _) = cache_with_position(STRATEGY_ID);
+            let clx = Clx::new(cache);
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            let mut run = clx.start("back", LONG);
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, false);
+            add_limit(&clx.cache, "late", STRATEGY_ID);
+            accepted(&clx.cache, "late");
+            if past_cancel_deadline {
+                run.accounts[0].since -= LONG;
+            }
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert!(sent.borrow().is_empty());
+            set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            // Past the cancel deadline the closes go out with what is known, link up.
+            assert_eq!(sent_closes(&sent).len(), usize::from(past_cancel_deadline));
+            set_link(&clx, "SIM-001", LinkState::Current, true);
+            assert!(!clx_step(&mut run, &clx.env(LONG)));
+            assert_eq!(
+                sent.borrow()
+                    .iter()
+                    .filter(|c| matches!(c, TradingCommand::CancelOrder(_)))
+                    .count(),
+                1
+            );
+            run.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut run, &clx.env(LONG)) || past_cancel_deadline);
+            assert_eq!(sent_closes(&sent).len(), 1);
+        }
+    }
+
+    #[test]
+    fn clx_pending_catch_up_plans_nothing_new_in_either_phase() {
+        for authority in [Authority::Full, Authority::Own] {
+            for dropped in [false, true] {
+                let sent = capture_trading_commands();
+                let (cache, target) = cache_with_position(STRATEGY_ID);
+                add_limit(&cache, "unsent", STRATEGY_ID);
+                let mut clx = Clx::new(cache);
+                set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                let settings = own_settings(authority);
+                let mut run = clx_start(
+                    &PanicSpec {
+                        command_id: "pending".into(),
+                        accounts: vec![dev_account()],
+                        commands: Arc::clone(&clx.commands),
+                    },
+                    &{
+                        let mut env = clx.env(LONG);
+                        env.settings = Some(&settings);
+                        env
+                    },
+                );
+                let mut initial = clx.plans();
+                add_limit(&clx.cache, "late-order", STRATEGY_ID);
+                accepted(&clx.cache, "late-order");
+                clx_test_position(&clx, "at-deadline", Owner::Tickbrew, &dev_account());
+                assert!(!clx_step(&mut run, &{
+                    let mut env = clx.env(LONG);
+                    env.settings = Some(&settings);
+                    env
+                }));
+                assert!(sent.borrow().is_empty());
+                assert!(clx.plans().is_empty());
+                if dropped {
+                    set_link(&clx, "SIM-001", LinkState::CatchingUp, false);
+                }
+                // The deadline gets its one fresh position plan, only with the link up.
+                run.accounts[0].since -= LONG;
+                assert!(!clx_step(&mut run, &{
+                    let mut env = clx.env(LONG);
+                    env.settings = Some(&settings);
+                    env
+                }));
+                if dropped {
+                    assert!(sent.borrow().is_empty());
+                    set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                    assert!(!clx_step(&mut run, &{
+                        let mut env = clx.env(LONG);
+                        env.settings = Some(&settings);
+                        env
+                    }));
+                }
+                assert_eq!(sent_closes(&sent).len(), if dropped { 1 } else { 2 });
+                initial.extend(clx.plans());
+                assert_eq!(initial.len(), if dropped { 2 } else { 3 });
+                let first = sent
+                    .borrow()
+                    .iter()
+                    .find_map(|c| match c {
+                        TradingCommand::SubmitOrder(c)
+                            if c.position_id.is_some_and(|id| id.as_str() == target) =>
+                        {
+                            Some(c.client_order_id)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                refuse_sent_close(&clx, first);
+                clx_test_position(&clx, "late-position", Owner::Tickbrew, &dev_account());
+                clx_test_position(&clx, "transient", Owner::Tickbrew, &dev_account());
+                for change in 0..3 {
+                    if change == 1 {
+                        venue_fill(&clx, &target, OrderSide::Buy, "1", 30);
+                        venue_fill(&clx, "transient", OrderSide::Buy, "1", 31);
+                    } else if change == 2 {
+                        venue_fill(&clx, "transient", OrderSide::Sell, "3", 40);
+                    }
+                    let mut env = clx.env(LONG);
+                    env.settings = Some(&settings);
+                    assert!(!clx_step(&mut run, &env));
+                    assert_eq!(sent_closes(&sent).len(), if dropped { 1 } else { 2 });
+                    assert_eq!(sent.borrow().len(), if dropped { 1 } else { 2 });
+                    assert!(clx.plans().is_empty(), "{authority:?}/{dropped}/{change}");
+                }
+                set_link(&clx, "SIM-001", LinkState::Current, true);
+                let mut env = clx.env(LONG);
+                env.settings = Some(&settings);
+                assert!(!clx_step(&mut run, &env));
+                let plans = clx.plans();
+                let mut targets: Vec<_> = plans.iter().map(|a| a.target_id.as_str()).collect();
+                targets.sort_unstable();
+                let mut expected = vec![
+                    "at-deadline",
+                    "late-order",
+                    "late-position",
+                    target.as_str(),
+                ];
+                if !dropped {
+                    expected.retain(|id| *id != "at-deadline");
+                }
+                expected.sort_unstable();
+                assert_eq!(targets, expected);
+                assert_eq!(sent.borrow().len(), 5);
+                let cancels: Vec<_> = sent
+                    .borrow()
+                    .iter()
+                    .filter_map(|c| match c {
+                        TradingCommand::CancelOrder(c) => Some(c.client_order_id.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(cancels, vec!["late-order"]);
+                let closes = sent_closes(&sent);
+                assert_eq!(closes.len(), 4);
+                let latest = clx
+                    .cache
+                    .borrow()
+                    .order_owned(closes.last().unwrap())
+                    .unwrap();
+                assert!(latest.is_reduce_only());
+                let mut children: Vec<_> = initial
+                    .iter()
+                    .chain(&plans)
+                    .map(|a| a.child_command_id.as_str())
+                    .collect();
+                children.sort_unstable();
+                children.dedup();
+                assert_eq!(children.len(), initial.len() + plans.len());
+                let before = sent.borrow().len();
+                let mut env = clx.env(LONG);
+                env.settings = Some(&settings);
+                for _ in 0..3 {
+                    assert!(!clx_step(&mut run, &env));
+                }
+                assert_eq!(sent.borrow().len(), before);
+                run.accounts[0].since -= LONG;
+                assert!(clx_step(&mut run, &env));
+                let (results, incomplete) = summary(&mut clx);
+                assert_eq!(results.len(), initial.len() + expected.len());
+                assert!(incomplete.is_null());
+                assert!(
+                    !results
+                        .iter()
+                        .any(|r| r["action"]["target_id"] == "transient")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn clx_unacknowledged_order_waits_for_id_only_during_catch_up() {
+        for authority in [Authority::Full, Authority::Own] {
+            for catching_up in [false, true] {
+                for gets_id in [false, true] {
+                    let sent = capture_trading_commands();
+                    let (cache, _) = cache_with_position(STRATEGY_ID);
+                    add_limit(&cache, "waiting-id", STRATEGY_ID);
+                    let mut clx = Clx::new(cache);
+                    if catching_up {
+                        set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+                    }
+                    let settings = own_settings(authority);
+                    let mut env = clx.env(LONG);
+                    env.settings = Some(&settings);
+                    let mut run = clx_start(
+                        &PanicSpec {
+                            command_id: "waiting".into(),
+                            accounts: vec![dev_account()],
+                            commands: Arc::clone(&clx.commands),
+                        },
+                        &env,
+                    );
+                    assert!(!clx_step(&mut run, &env));
+                    assert!(sent.borrow().is_empty());
+                    run.accounts[0].since -= LONG;
+                    assert!(!clx_step(&mut run, &env));
+                    assert_eq!(sent_closes(&sent).len(), 1);
+                    assert_eq!(run.accounts[0].phase, ClxPhase::Close);
+                    if gets_id {
+                        accepted(&clx.cache, "waiting-id");
+                    }
+                    for _ in 0..3 {
+                        assert!(!clx_step(&mut run, &env));
+                    }
+                    let cancels: Vec<_> = sent
+                        .borrow()
+                        .iter()
+                        .filter_map(|c| match c {
+                            TradingCommand::CancelOrder(c) => Some(c.client_order_id.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        cancels,
+                        if catching_up && gets_id {
+                            vec!["waiting-id"]
+                        } else {
+                            vec![]
+                        }
+                    );
+                    run.accounts[0].since -= LONG;
+                    assert!(clx_step(&mut run, &env));
+                    assert_eq!(sent.borrow().len(), 1 + usize::from(catching_up && gets_id));
+                    let (results, incomplete) = summary(&mut clx);
+                    assert_eq!(results.len(), 2);
+                    let order = results
+                        .iter()
+                        .find(|r| r["action"]["target_id"] == "waiting-id")
+                        .unwrap();
+                    assert_eq!(order["outcome"], "unknown");
+                    assert_eq!(
+                        order["reason"],
+                        if catching_up && gets_id {
+                            "no terminal answer by the deadline; nothing is resent"
+                        } else {
+                            "the venue had not acknowledged the order by the deadline, so no cancel was sent"
+                        }
+                    );
+                    assert_eq!(!incomplete.is_null(), catching_up);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clx_an_order_found_at_the_cancel_deadline_is_canceled_in_the_close_phase() {
+        for authority in [Authority::Full, Authority::Own] {
+            let sent = capture_trading_commands();
+            let (cache, _) = cache_with_position(STRATEGY_ID);
+            let mut clx = Clx::new(cache);
+            if authority == Authority::Full {
+                set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
+            }
+            let settings = own_settings(authority);
+            let mut env = clx.env(LONG);
+            env.settings = Some(&settings);
+            let mut run = clx_start(
+                &PanicSpec {
+                    command_id: "found".into(),
+                    accounts: vec![dev_account()],
+                    commands: Arc::clone(&clx.commands),
+                },
+                &env,
+            );
+            add_limit(&clx.cache, "found-order", STRATEGY_ID);
+            accepted(&clx.cache, "found-order");
+            add_limit(&clx.cache, "no-venue-id", STRATEGY_ID);
+            if authority == Authority::Full {
+                set_link(&clx, "SIM-001", LinkState::Current, true);
+            }
+            run.accounts[0].since -= LONG;
+            assert!(!clx_step(&mut run, &env));
+            assert_eq!(run.accounts[0].phase, ClxPhase::Close);
+            assert!(
+                matches!(sent.borrow()[0], TradingCommand::CancelOrder(_)),
+                "{authority:?}: the cancel goes before the closes"
+            );
+            assert_eq!(sent.borrow().len(), 2, "{authority:?}");
+            let act = |run: &ClxRun, id: &str| {
+                run.accounts[0]
+                    .acts
+                    .iter()
+                    .find(|a| a.action.target_id == id)
+                    .unwrap()
+                    .result
+                    .clone()
+            };
+            assert!(act(&run, "found-order").is_none(), "{authority:?}");
+            assert!(
+                act(&run, "no-venue-id")
+                    .unwrap()
+                    .1
+                    .unwrap()
+                    .contains("had not acknowledged"),
+                "{authority:?}"
+            );
+            // It is waited for under the close phase's deadline.
+            assert!(!clx_step(&mut run, &env));
+            run.accounts[0].since -= LONG;
+            assert!(clx_step(&mut run, &env));
+            assert_eq!(sent.borrow().len(), 2);
+            let results = summary(&mut clx).0;
+            let found = results
+                .iter()
+                .find(|r| r["action"]["target_id"] == "found-order")
+                .unwrap();
+            assert_eq!(found["outcome"], "unknown");
+            assert_eq!(
+                found["reason"],
+                "no terminal answer by the deadline; nothing is resent"
+            );
         }
     }
 
@@ -11997,17 +13495,22 @@ mod tests {
             let deadline = Duration::from_secs(10);
             run.accounts[0].since = std::time::Instant::now() - deadline;
             clx_step(&mut run, &clx.env(deadline));
-            assert_eq!(sent.borrow().len(), if close_phase { 0 } else { 2 });
-            assert!(
-                sent.borrow()
-                    .iter()
-                    .all(|c| matches!(c, TradingCommand::SubmitOrder(_)))
-            );
+            // At the cancel deadline the late order is canceled first, then both closes go out. Past the
+            // close deadline nothing is sent.
+            assert_eq!(sent.borrow().len(), if close_phase { 0 } else { 3 });
+            assert!(sent.borrow().iter().enumerate().all(|(i, c)| if i == 0 {
+                matches!(c, TradingCommand::CancelOrder(_))
+            } else {
+                matches!(c, TradingCommand::SubmitOrder(_))
+            }));
             let plans = clx.plans();
             assert!(plans.iter().any(|a| a.target_id == "late-order"));
             for a in &run.accounts[0].acts {
-                if a.action.target_id == "late-order"
-                    || (close_phase && a.action.target_id == "late-position")
+                if !close_phase && a.action.target_id == "late-order" {
+                    assert!(a.result.is_none());
+                }
+                if close_phase
+                    && (a.action.target_id == "late-order" || a.action.target_id == "late-position")
                 {
                     assert!(
                         a.result
@@ -12605,7 +14108,9 @@ mod tests {
         };
         let mut account = ClxAccount {
             recovery_seen: false,
-            position_volumes: HashMap::new(),
+            awaiting_catch_up: false,
+            planned: HashMap::new(),
+            unchecked: None,
             authority: Authority::Full,
             def: dev_account(),
             phase: ClxPhase::Cancel,
@@ -14835,6 +16340,101 @@ mod tests {
         }
         if mode == 13 {
             FAIL_INTENT_SUBMIT.with(|flag| flag.set(true));
+        }
+        if mode == 28 {
+            // A second released primary queues behind the first while the account is catching up.
+            use tickbrew_ctrader_adapter::AccountLinkState as State;
+            let second = ClientOrderId::from("O-pending-second");
+            let mut params = test_order_params(second.as_str());
+            params.order_type = OrderType::Stop;
+            params.price = None;
+            params.trigger_price = Some(Price::from("1.00"));
+            params.emulation_trigger = Some(TriggerType::BidAsk);
+            params.side = OrderSide::Sell;
+            let mut init = new_order(&params)
+                .unwrap_or_else(|_| panic!("held stop"))
+                .init_event()
+                .clone();
+            init.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+            init.exec_spawn_id = Some(second);
+            let mut order = OrderAny::try_from(init).unwrap();
+            order
+                .apply(OrderEventAny::Emulated(
+                    nautilus_model::events::OrderEmulated::new(
+                        trader,
+                        StrategyId::from(STRATEGY_ID),
+                        params.instrument_id,
+                        second,
+                        UUID4::new(),
+                        2u64.into(),
+                        2u64.into(),
+                    ),
+                ))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Released(
+                    nautilus_model::events::OrderReleased::new(
+                        trader,
+                        StrategyId::from(STRATEGY_ID),
+                        params.instrument_id,
+                        second,
+                        Price::from("1.00"),
+                        UUID4::new(),
+                        3u64.into(),
+                        3u64.into(),
+                    ),
+                ))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(ClientId::new(&account.venue)), false)
+                .unwrap();
+            meta.borrow_mut().insert(
+                second,
+                OrderMeta::new(
+                    "second",
+                    second.as_str(),
+                    commands,
+                    &account.name,
+                    "SYN",
+                    OrderType::Stop,
+                    StopInMarket::Reject,
+                )
+                .held_locally(),
+            );
+            releases.borrow_mut().push_back(second);
+            registry(commands)
+                .recovery
+                .insert(account.name.clone(), (State::CatchingUp, true));
+            for _ in 0..2 {
+                drive(&mut intents);
+                assert!(intents.is_empty());
+                assert!(sent.borrow().is_empty());
+                assert_eq!(
+                    releases.borrow().iter().copied().collect::<Vec<_>>(),
+                    [id, second]
+                );
+            }
+            registry(commands)
+                .recovery
+                .insert(account.name.clone(), (State::Current, true));
+            drive(&mut intents);
+            assert_eq!(intents.len(), 1);
+            assert_eq!(intents[0].command_id, "proof");
+            assert_eq!(
+                releases.borrow().iter().copied().collect::<Vec<_>>(),
+                [second]
+            );
+            // The first intent is over, its close ended too: the second goes on.
+            for record in registry(commands).orders.values_mut() {
+                record.closed |= record.closes_position.is_some();
+            }
+            intents.clear();
+            drive(&mut intents);
+            assert_eq!(intents.len(), 1);
+            assert_eq!(intents[0].command_id, "second");
+            assert!(releases.borrow().is_empty());
+            return;
         }
         if mode == 27 {
             use tickbrew_ctrader_adapter::AccountLinkState as State;
@@ -17344,6 +18944,11 @@ mod tests {
     #[tokio::test]
     async fn pending_release_waits_for_recovery_without_losing_its_queue_entry() {
         pending_algorithm_proof(OrderType::Stop, 27).await;
+    }
+
+    #[tokio::test]
+    async fn pending_release_waits_for_recovery_and_two_orders_keep_their_order() {
+        pending_algorithm_proof(OrderType::Stop, 28).await;
     }
 
     #[tokio::test]
