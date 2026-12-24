@@ -60,12 +60,27 @@ struct Retained {
     positions: Vec<((String, String, u64), EngineMessage)>,
     virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
+    external_orders: Vec<((String, String), EngineMessage)>,
     restart_denials: Vec<[EngineMessage; 2]>,
     settings: Vec<(String, EngineMessage)>,
 }
 
 impl Retained {
     fn keep(&mut self, msg: &EngineMessage) {
+        if let EngineMessage::ExternalOrder {
+            account,
+            order_id,
+            state,
+            ..
+        } = msg
+        {
+            let key = (account.clone(), order_id.clone());
+            self.external_orders.retain(|(k, _)| k != &key);
+            if *state == tickbrew_proto::ExternalOrderState::Working {
+                self.external_orders.push((key, msg.clone()));
+            }
+            return;
+        }
         if let EngineMessage::VirtualPosition {
             account,
             virtual_id,
@@ -182,6 +197,7 @@ impl Retained {
             .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
+            .chain(self.external_orders.iter().map(|(_, m)| m))
             .chain(self.restart_denials.iter().flatten())
     }
 }
@@ -613,6 +629,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             Ok(
                 msg @ (GatewayMessage::SubmitOrder { .. }
                 | GatewayMessage::CancelOrder { .. }
+                | GatewayMessage::CancelExternalOrder { .. }
                 | GatewayMessage::ModifyOrder { .. }
                 | GatewayMessage::ClosePosition { .. }
                 | GatewayMessage::KeepSide { .. }
@@ -826,6 +843,9 @@ fn handle_command(
 ) -> bool {
     match msg {
         GatewayMessage::SubmitOrder { .. } => handle_submit(shared, raw, msg, send),
+        GatewayMessage::CancelExternalOrder { .. } => {
+            handle_external_cancel(shared, raw, msg, send)
+        }
         GatewayMessage::CancelOrder { .. } => handle_cancel(shared, raw, msg, send),
         GatewayMessage::ModifyOrder { .. } => handle_modify(shared, raw, msg, send),
         GatewayMessage::ClosePosition { .. } | GatewayMessage::KeepSide { .. } => {
@@ -1105,6 +1125,89 @@ fn release(shared: &Arc<Shared>, key: &str, kind: CommandKind, client_order_id: 
             *slot = None;
         }
     }
+}
+
+fn handle_external_cancel(
+    shared: &Arc<Shared>,
+    raw: &str,
+    msg: GatewayMessage,
+    send: &dyn Fn(&EngineMessage),
+) -> bool {
+    let GatewayMessage::CancelExternalOrder {
+        command_id,
+        account,
+        order_id,
+    } = msg
+    else {
+        return true;
+    };
+    if !admit(shared, raw) {
+        return false;
+    }
+    let error = |code, message| {
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code,
+            message,
+        })
+    };
+    let key = node::command_key(&command_id);
+    // Include the account in the identity; ids from different accounts are different targets.
+    let target = serde_json::to_string(&(&account, &order_id)).expect("string tuple");
+    let account_def = {
+        let mut r = shared.registry();
+        if answer_repeat(
+            &r,
+            &key,
+            CommandKind::CancelExternal,
+            &target,
+            &command_id,
+            &|message| {
+                let mut message = message.clone();
+                if let EngineMessage::CommandReceived {
+                    client_order_id, ..
+                } = &mut message
+                {
+                    *client_order_id = order_id.clone();
+                }
+                send(&message);
+            },
+        ) {
+            return true;
+        }
+        let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
+            error(
+                ErrorCode::UnknownAccount,
+                format!("account {account} is not configured"),
+            );
+            return true;
+        };
+        r.commands.insert(
+            key.clone(),
+            CommandEntry {
+                kind: CommandKind::CancelExternal,
+                client_order_id: target,
+            },
+        );
+        account_def
+    };
+    if shared
+        .node
+        .send(NodeCommand::CancelExternal(CancelSpec {
+            command_id: command_id.clone(),
+            client_order_id: order_id,
+            account: account_def,
+            commands: shared.commands.clone(),
+        }))
+        .is_err()
+    {
+        shared.registry().commands.remove(&key);
+        error(
+            ErrorCode::InvalidValue,
+            "the NautilusTrader node is not running".into(),
+        );
+    }
+    true
 }
 
 /// Handles a decoded `cancel_order`. Returns `false` when the fault switch fired.
@@ -2393,6 +2496,39 @@ mod replay_tests {
             );
         }
     }
+    #[tokio::test]
+    async fn external_replay_keeps_working_only_after_order_snapshot_for_both_account_kinds() {
+        for account in ["SIM-001", "CT-1"] {
+            let (node_tx, _node_rx) = mpsc::unbounded_channel();
+            let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+            let shared = Shared::new(
+                EngineConfig::dev(),
+                node_tx,
+                Commands::default(),
+                None,
+                None,
+                exit_tx,
+            )
+            .unwrap();
+            let make = |id: &str, state: &str, ts: u64| {
+                tickbrew_proto::decode_engine(&format!(
+                r#"{{"v":1,"type":"external_order","account":"{account}","symbol":"SYN","order_id":"{id}","venue_order_id":null,"owner":"external","side":"buy","order_type":"trailing_stop_market","quantity":"2","filled_qty":"0","price":null,"trigger_price":"50","state":"{state}","reduce_only":true,"cancel":null,"ts_event":{ts}}}"#
+            )).unwrap()
+            };
+            shared.forward(&make("working", "working", 1));
+            shared.forward(&make("ended", "working", 1));
+            shared.forward(&make("working", "working", 2));
+            shared.forward(&make("ended", "filled", 3));
+            let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"50","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":1}"#).unwrap();
+            shared.forward(&snapshot);
+            for _ in 0..2 {
+                let lines = first_lines(&shared, 5).await;
+                assert!(matches!(lines[3], EngineMessage::OrderSnapshot { .. }));
+                assert_eq!(lines[4], make("working", "working", 2));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn open_order_snapshots_follow_retained_messages_and_closed_orders_disappear() {
         let (node_tx, _node_rx) = mpsc::unbounded_channel();

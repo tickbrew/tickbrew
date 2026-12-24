@@ -782,6 +782,74 @@ mod tests {
         children
     }
 
+    #[test]
+    fn a_future_outcome_cannot_be_interpreted_as_success() {
+        let mut wire = json!(EngineMessage::ClxSummary {
+            command_id: "future".into(),
+            results: vec![result(position("P", "close"), ClxOutcome::Closed, "closed")],
+            last: true,
+        });
+        wire["results"][0]["outcome"] = json!("future_outcome");
+        assert!(serde_json::from_value::<EngineMessage>(wire).is_err());
+    }
+
+    #[tokio::test]
+    async fn own_outcomes_keep_summary_order_and_unanswered_plans_stay_unknown() {
+        for incomplete in [false, true] {
+            let mut fixture = Fixture::new();
+            let request = fixture.start("own", WAIT).await;
+            let unknown_owner = result(
+                position("U", ""),
+                ClxOutcome::LeftUnknownOwner,
+                "owner unknown",
+            );
+            let external = result(position("E", ""), ClxOutcome::LeftExternal, "external");
+            let owned = position("P", "close");
+            fixture.plan(
+                "own",
+                vec![
+                    external.action.clone(),
+                    owned.clone(),
+                    unknown_owner.action.clone(),
+                ],
+            );
+            fixture.summary("own", vec![unknown_owner.clone()], false);
+            let closed = result(owned.clone(), ClxOutcome::Closed, "closed");
+            let mut final_results = vec![external.clone()];
+            if !incomplete {
+                final_results.push(closed.clone());
+            }
+            fixture.summary("own", final_results, !incomplete);
+            let mut expected = reply("own", &[PATH], None);
+            expected["results"] = json!([result_body(&unknown_owner), result_body(&external)]);
+            if !incomplete {
+                expected["results"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(result_body(&closed));
+            }
+            if incomplete {
+                fixture.link.clx().link_lost();
+                let reason = "engine link lost before command_received and final clx_summary";
+                expected["complete"] = json!(false);
+                expected["reason"] = json!(reason);
+                expected["results"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(result_body(&result(
+                        owned,
+                        ClxOutcome::Unknown,
+                        &format!("{reason}; nothing was resent"),
+                    )));
+            }
+            assert_eq!(
+                timeout(WAIT, request).await.unwrap().unwrap().unwrap(),
+                expected
+            );
+            assert!(fixture.lines.try_recv().is_err());
+        }
+    }
+
     #[tokio::test]
     async fn replaced_plan_drops_old_child() {
         let mut fixture = Fixture::new();

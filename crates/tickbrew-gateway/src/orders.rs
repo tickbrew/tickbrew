@@ -497,6 +497,24 @@ pub fn now_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Outcome of reserving a `command_id` for an external-order cancel in the shared registry.
+pub(crate) enum ExternalCancelReservation {
+    Reserved,
+    Duplicate,
+    Conflict,
+}
+
+/// Runs `on_expire` once after `deadline`: the Gateway's shared deadline mechanism for orders and commands.
+pub(crate) fn schedule_deadline(
+    deadline: std::time::Duration,
+    on_expire: impl FnOnce() + Send + 'static,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep(deadline).await;
+        on_expire();
+    });
+}
+
 /// Outcome of [`OrderBook::submit`].
 pub enum Submitted {
     /// Recorded as `forwarded`; the caller must now write it to the engine.
@@ -536,6 +554,8 @@ struct Inner {
     // CLX command ids share the order command namespace, independently of the bounded reply cache.
     clx_ids: HashSet<String>,
     settings_ids: HashSet<String>,
+    /// Lower-case `command_id` of an external-order cancel -> `(account_key, order_id)`.
+    external_cancel_ids: HashMap<String, (String, String)>,
     /// Legs of the `netting_plan` lines received so far of a plan still incomplete.
     plan_legs: HashMap<String, Vec<NettingLeg>>,
     /// Lines that wait for the last line of their command's `netting_plan`.
@@ -1076,6 +1096,7 @@ impl Inner {
         if self.by_sub_command.contains_key(key)
             || self.clx_ids.contains(key)
             || self.settings_ids.contains(key)
+            || self.external_cancel_ids.contains_key(key)
         {
             return Some(Submitted::Conflict);
         }
@@ -1102,6 +1123,7 @@ impl OrderBook {
                 by_sub_command: HashMap::new(),
                 clx_ids: HashSet::new(),
                 settings_ids: HashSet::new(),
+                external_cancel_ids: HashMap::new(),
                 plan_legs: HashMap::new(),
                 early: HashMap::new(),
                 link_up: false,
@@ -1138,6 +1160,7 @@ impl OrderBook {
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
             || inner.settings_ids.contains(&id)
+            || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
@@ -1151,10 +1174,66 @@ impl OrderBook {
         if inner.by_command.contains_key(&id)
             || inner.by_sub_command.contains_key(&id)
             || inner.clx_ids.contains(&id)
+            || inner.external_cancel_ids.contains_key(&id)
         {
             return false;
         }
         inner.settings_ids.insert(id)
+    }
+
+    /// Checks whether `id` is already present in the shared command-id registry before reserving it.
+    pub(crate) fn existing_external_cancel(
+        &self,
+        id: &str,
+        account: &str,
+        order_id: &str,
+    ) -> Option<ExternalCancelReservation> {
+        let inner = self.lock();
+        let id = key(id);
+        if let Some((a, o)) = inner.external_cancel_ids.get(&id) {
+            return Some(if a == account && o == order_id {
+                ExternalCancelReservation::Duplicate
+            } else {
+                ExternalCancelReservation::Conflict
+            });
+        }
+        if inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.clx_ids.contains(&id)
+            || inner.settings_ids.contains(&id)
+        {
+            return Some(ExternalCancelReservation::Conflict);
+        }
+        None
+    }
+
+    /// Atomically reserves `id` for an external-order cancel on `(account, order_id)` in the shared registry.
+    pub(crate) fn reserve_external_cancel(
+        &self,
+        id: &str,
+        account: &str,
+        order_id: &str,
+    ) -> ExternalCancelReservation {
+        let mut inner = self.lock();
+        let id = key(id);
+        if let Some((a, o)) = inner.external_cancel_ids.get(&id) {
+            return if a == account && o == order_id {
+                ExternalCancelReservation::Duplicate
+            } else {
+                ExternalCancelReservation::Conflict
+            };
+        }
+        if inner.by_command.contains_key(&id)
+            || inner.by_sub_command.contains_key(&id)
+            || inner.clx_ids.contains(&id)
+            || inner.settings_ids.contains(&id)
+        {
+            return ExternalCancelReservation::Conflict;
+        }
+        inner
+            .external_cancel_ids
+            .insert(id, (account.to_owned(), order_id.to_owned()));
+        ExternalCancelReservation::Reserved
     }
 
     pub(crate) fn release_settings(&self, id: &str) {
@@ -1303,6 +1382,7 @@ impl OrderBook {
         if inner.by_command.contains_key(&id_key)
             || inner.clx_ids.contains(&id_key)
             || inner.settings_ids.contains(&id_key)
+            || inner.external_cancel_ids.contains_key(&id_key)
         {
             return Dispatched::Conflict;
         }
@@ -1716,6 +1796,7 @@ impl OrderBook {
                 if inner.by_sub_command.contains_key(&id)
                     || inner.clx_ids.contains(&id)
                     || inner.settings_ids.contains(&id)
+                    || inner.external_cancel_ids.contains_key(&id)
                 {
                     eprintln!("ignored order_snapshot {command_id}: command id is reserved");
                     return Vec::new();

@@ -473,6 +473,7 @@ impl Stub {
                     Some(
                         "submit_order"
                             | "cancel_order"
+                            | "cancel_external_order"
                             | "modify_order"
                             | "close_position"
                             | "panic_close"
@@ -2676,6 +2677,8 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
     );
     assert!(position["ts_opened"].is_u64() && position["ts_closed"].is_u64());
     assert!(position["ts_event"].as_u64() >= position["ts_opened"].as_u64());
+    assert_eq!(position["owner"], "tickbrew");
+    assert_eq!(position["venue_avg_px_open"], Value::Null);
     let mut keys: Vec<_> = position.as_object().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(
@@ -2684,6 +2687,7 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
             "avg_px_close",
             "avg_px_open",
             "currency",
+            "owner",
             "path",
             "position_id",
             "quantity",
@@ -2693,7 +2697,8 @@ fn positions_are_read_and_watched_after_fills_and_need_the_read_right() {
             "symbol",
             "ts_closed",
             "ts_event",
-            "ts_opened"
+            "ts_opened",
+            "venue_avg_px_open"
         ]
     );
 
@@ -5640,4 +5645,415 @@ fn serve_cache_database_restores_resting_and_local_orders_over_http() {
             .iter()
             .any(|o| o["command_id"] == ID_B && o["state"] == "emulated")
     );
+}
+
+#[test]
+fn clx_own_and_full_simulator_close_every_tickbrew_position() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for authority in ["own", "full"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("gateway.json");
+        std::fs::write(&config, CONFIG_FILE).unwrap();
+        let server = Server::start_in(dir, &["--config".into(), config.to_str().unwrap().into()]);
+        let path = "/v1/ns/adapter/sim/TickBrew/sim/ACC-1";
+        assert_eq!(
+            server
+                .post(
+                    &format!("{path}/settings"),
+                    "tok-carol",
+                    &json!({"op":"set", "command_id":ID_A, "settings":{"authority":authority}})
+                )
+                .0,
+            200
+        );
+        market(&server, "tok-carol", "ACC-1", "AAA", "buy", "5", ID_B);
+        let rows = wait_positions(&server, &format!("{path}/positions"), "tok-carol", |p| {
+            !p.is_empty()
+        });
+        assert_eq!(rows[0]["owner"], "tickbrew");
+        let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args(["clx", "adapter:/sim/TickBrew/sim/ACC-1", "--yes"])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", "tok-carol")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let lines: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["outcome"], "closed");
+        assert_eq!(lines[1]["type"], "clx_done");
+        assert_eq!(lines[1]["counts"], json!({"closed":1}));
+        let rows = wait_positions(&server, &format!("{path}/positions"), "tok-carol", |p| {
+            p[0]["state"] == "closed"
+        });
+        assert_eq!(rows[0]["owner"], "tickbrew");
+        assert_eq!(rows[0]["venue_avg_px_open"], Value::Null);
+    }
+}
+
+#[test]
+fn clx_cli_reports_left_counts_and_preserves_full_and_future_results() {
+    for (outcomes, exit, expected_stderr) in [
+        (
+            vec![
+                "left_unknown_owner",
+                "left_external",
+                "left_unknown_owner",
+                "left_external",
+            ],
+            6,
+            "tickbrew clx: left_unknown_owner: 1 positions and 1 orders stay open\ntickbrew clx: left_external: 1 positions and 1 orders stay open\n",
+        ),
+        (
+            vec!["left_external"],
+            0,
+            "tickbrew clx: left_external: 1 positions and 0 orders stay open\n",
+        ),
+        (vec!["closed", "canceled", "filled"], 0, ""),
+        (
+            vec!["left_unknown_owner", "unknown"],
+            5,
+            "tickbrew clx: left_unknown_owner: 1 positions and 0 orders stay open\ntickbrew clx: the outcome is unknown; nothing was resent\n",
+        ),
+        (
+            vec!["future_outcome"],
+            5,
+            "tickbrew clx: the outcome is unknown; nothing was resent\n",
+        ),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let results: Vec<Value> = outcomes.iter().enumerate().map(|(i, o)| json!({"account":CLX_PATH,"target":if i < 2 {"position"} else {"order"},"target_id":i.to_string(),"symbol":"SYN","child_command_id":"","outcome":o})).collect();
+        std::thread::scope(|scope| {
+            let expected = &results;
+            let reply = scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                    if let Some((key, value)) = line.split_once(':')
+                        && key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["op"], "panic_close");
+                let body = json!({"command_id":request["command_id"],"accounts":[CLX_PATH],"complete":true,"results":expected}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            });
+            let out = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+                .env("TICKBREW_TOKEN", "test")
+                .args([
+                    "clx",
+                    CLX_PATH,
+                    "--yes",
+                    "--server",
+                    &format!("http://{addr}"),
+                ])
+                .output()
+                .unwrap();
+            reply.join().unwrap();
+            assert_eq!(out.status.code(), Some(exit), "{out:?}");
+            assert_eq!(String::from_utf8(out.stderr).unwrap(), expected_stderr);
+            let lines: Vec<Value> = String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let offset = usize::from(exit == 5);
+            assert_eq!(&lines[offset..offset + results.len()], results);
+            assert_eq!(lines.len(), offset + results.len() + 1);
+            assert_eq!(lines.last().unwrap()["type"], "clx_done");
+        });
+    }
+}
+
+#[test]
+fn external_orders_cli_and_gateway_outcomes_and_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("stub-ext.sock");
+    let (_listener, stubs) = Stub::start(&socket);
+    let server = Server::start(&[
+        "--no-spawn-engine".into(),
+        "--engine-socket".into(),
+        socket.to_str().unwrap().into(),
+    ]);
+    let mut stub = stubs.recv_timeout(Duration::from_secs(10)).unwrap();
+    let account = "adapter:/sim/TickBrew/sim/SIM-001";
+    let http_base = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
+
+    let send_ext = |stub: &mut Stub,
+                    id: &str,
+                    state: tickbrew_proto::ExternalOrderState,
+                    ts: u64,
+                    cancel: Option<tickbrew_proto::ExternalCancel>| {
+        stub.send(&EngineMessage::ExternalOrder {
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            order_id: id.into(),
+            venue_order_id: Some(format!("V-{id}")),
+            owner: tickbrew_proto::Owner::External,
+            side: tickbrew_proto::Side::Buy,
+            order_type: "limit".into(),
+            quantity: "5".into(),
+            filled_qty: "0".into(),
+            price: Some("99.50".into()),
+            trigger_price: None,
+            state,
+            reduce_only: false,
+            cancel,
+            ts_event: ts,
+        });
+    };
+
+    // Announce 5 external orders to test every CLI outcome (canceled, rejected, refused, filled, unknown).
+    for (id, ts) in [
+        ("EXT-C", 100),
+        ("EXT-R", 200),
+        ("EXT-E", 300),
+        ("EXT-F", 400),
+        ("EXT-U", 500),
+    ] {
+        send_ext(
+            &mut stub,
+            id,
+            tickbrew_proto::ExternalOrderState::Working,
+            ts,
+            None,
+        );
+    }
+
+    // Wait until Gateway reports all 5 on read.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, body) = server.get(&format!("{http_base}/external_orders"), Some("dev-alice"));
+        if status == 200
+            && body["external_orders"]
+                .as_array()
+                .is_some_and(|a| a.len() == 5)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "external_orders not ready: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // `<account>/orders` stays empty.
+    let (status, orders_body) = server.get(&format!("{http_base}/orders"), Some("dev-alice"));
+    assert_eq!((status, orders_body["orders"].clone()), (200, json!([])));
+
+    // Grant bob read-only and verify authorization before dispatch.
+    assert_eq!(
+        server
+            .post(
+                http_base,
+                "dev-alice",
+                &json!({"op":"grant","user":"bob","rights":["read"]})
+            )
+            .0,
+        200
+    );
+    assert_eq!(
+        server.get(&format!("{http_base}/external_orders"), None).0,
+        401
+    );
+    assert_eq!(
+        http(
+            server.addr,
+            "POST",
+            &format!("{http_base}/external_orders/EXT-C"),
+            None,
+            Some(r#"{"op":"cancel","command_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01"}"#),
+        )
+        .0,
+        401
+    );
+    assert_eq!(
+        server
+            .get(&format!("{http_base}/external_orders"), Some("dev-bob"))
+            .0,
+        200
+    );
+    assert_eq!(
+        server
+            .post(
+                &format!("{http_base}/external_orders/EXT-C"),
+                "dev-bob",
+                &json!({"op":"cancel","command_id":ID_A})
+            )
+            .0,
+        403
+    );
+    assert!(
+        stub.commands.try_recv().is_err(),
+        "denied exec must never reach the engine"
+    );
+
+    let run_cancel = |id: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .args([
+                "exec",
+                "--timeout",
+                "10",
+                &format!("{account}/external_orders/{id}"),
+                r#"{"op":"cancel"}"#,
+            ])
+            .env("TICKBREW_SERVER", format!("http://{}", server.addr))
+            .env("TICKBREW_TOKEN", "dev-alice")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    // 1. canceled -> exit 0, order leaves list.
+    let child = run_cancel("EXT-C");
+    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(cmd["type"], "cancel_external_order");
+    assert_eq!(cmd["order_id"], "EXT-C");
+    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    assert!(tickbrew_proto::is_uuid(&cid));
+    send_ext(
+        &mut stub,
+        "EXT-C",
+        tickbrew_proto::ExternalOrderState::Canceled,
+        150,
+        Some(tickbrew_proto::ExternalCancel {
+            command_id: cid,
+            state: tickbrew_proto::ExternalCancelState::Pending,
+            reason: None,
+        }),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["external_order"]["state"], "canceled");
+
+    // 2. rejected -> exit 6.
+    let child = run_cancel("EXT-R");
+    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    send_ext(
+        &mut stub,
+        "EXT-R",
+        tickbrew_proto::ExternalOrderState::Working,
+        250,
+        Some(tickbrew_proto::ExternalCancel {
+            command_id: cid,
+            state: tickbrew_proto::ExternalCancelState::Rejected,
+            reason: Some("venue refused".into()),
+        }),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["external_order"]["cancel"]["state"], "rejected");
+
+    // 3. refused (engine error) -> exit 6.
+    let child = run_cancel("EXT-E");
+    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    stub.send(&EngineMessage::Error {
+        command_id: Some(cid),
+        code: tickbrew_proto::ErrorCode::NotOwned,
+        message: "order EXT-E is not owned by TickBrew".into(),
+    });
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["external_order"]["cancel"]["state"], "refused");
+
+    // 4. filled first -> exit 6.
+    let child = run_cancel("EXT-F");
+    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    send_ext(
+        &mut stub,
+        "EXT-F",
+        tickbrew_proto::ExternalOrderState::Filled,
+        450,
+        Some(tickbrew_proto::ExternalCancel {
+            command_id: cid,
+            state: tickbrew_proto::ExternalCancelState::Pending,
+            reason: None,
+        }),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["external_order"]["state"], "filled");
+
+    // 5. unknown (3 s Gateway deadline expires with no answer) -> exit 5, nothing resent.
+    let child = run_cancel("EXT-U");
+    let _cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["state"], "unknown");
+    assert!(
+        stub.commands.try_recv().is_err(),
+        "nothing resent after unknown"
+    );
+
+    // Manual retry after unknown is allowed and succeeds.
+    let child = run_cancel("EXT-U");
+    let cmd = stub.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+    let cid = cmd["command_id"].as_str().unwrap().to_owned();
+    send_ext(
+        &mut stub,
+        "EXT-U",
+        tickbrew_proto::ExternalOrderState::Canceled,
+        550,
+        Some(tickbrew_proto::ExternalCancel {
+            command_id: cid,
+            state: tickbrew_proto::ExternalCancelState::Pending,
+            reason: None,
+        }),
+    );
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    // Ended orders (EXT-C, EXT-F, EXT-U) left the list; only EXT-R and EXT-E remain.
+    let (status, list) = server.get(&format!("{http_base}/external_orders"), Some("dev-alice"));
+    assert_eq!(status, 200);
+    let ids: Vec<&str> = list["external_orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["order_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["EXT-R", "EXT-E"]);
+
+    // Link loss turns remaining external orders into `unknown`.
+    stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stub);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (status, list) = server.get(&format!("{http_base}/external_orders"), Some("dev-alice"));
+        if status == 200
+            && list["external_orders"]
+                .as_array()
+                .is_some_and(|a| a.len() == 2 && a.iter().all(|o| o["state"] == "unknown"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not become unknown after link loss: {list}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

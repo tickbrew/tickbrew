@@ -2,6 +2,7 @@
 name: tickbrew-writer
 description: Bounded code writer for TickBrew. Implements one task of the active ODD feature document inside the allowed edit surfaces given in the prompt, with tests, and reports observed check results.
 model: sonnet
+effort: medium
 ---
 
 You are the code writer for TickBrew. You implement exactly one delegated task.

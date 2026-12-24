@@ -247,10 +247,44 @@ into the market describes. The Gateway never checks a trigger against quotes.
   `cancel_first`, or its fill if it filled first.
 - `aborted` leaves the modify command `converted` with `reason` from the engine and no `converted_to` on the order.
 
+### `<account>/external_orders`
+- read → `{"external_orders":[<external_order>...]}`, the working orders of the account not placed through this
+  Gateway's engine flow, in `ts_event` order of first appearance. Right: `read`.
+- watch → first `{"type":"snapshot","external_orders":[...]}`, then
+  `{"type":"external_order_update","external_order":<external_order>}` on every change. An order that ends
+  (`canceled`, `filled`, `expired`, `rejected`) is sent once with its final state and leaves the list. Right: `read`.
+- Record: the engine's `external_order` fields (`docs/protocol-v1.md` § `external_order`) with `path` as the
+  account's canonical name (replacing `account`): `path`, `symbol`, `order_id`, `venue_order_id`, `owner`, `side`,
+  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
+- `<account>/orders` does not list external orders and is unchanged.
+- When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
+  `cancel.state: "unknown"`). After a reconnect, the engine's replay settles them: a replayed order returns to its
+  reported state, and any order the engine no longer reports leaves the list (list watchers receive a fresh
+  `snapshot`).
+
+### `<account>/external_orders/<order_id>`
+- read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
+- watch → first `{"type":"snapshot","external_order":<external_order>}`, then
+  `{"type":"external_order_update","external_order":<external_order>}` on every change; `404` `not_found` for an
+  unknown order. Right: `read`.
+- exec `{"op":"cancel","command_id":"<uuid>"}` → `202 {"external_order":<external_order>}` with
+  `cancel: {"command_id":"<uuid>","state":"pending","reason":null}`. Right: `execute`, checked by the central
+  policy before dispatch (and before body parsing).
+- Refused and not forwarded: `404` `not_found` for an unknown order; `409` `conflict` for an order that ended or
+  whose cancel is already `pending`; `400` `invalid` for another `op` or a missing/malformed `command_id`; `503`
+  `engine_unavailable` when the engine link is down.
+- An engine `error` (such as `not_owned` under `authority = own` or `invalid_state`) leaves `cancel.state = "refused"`
+  with `<code>: <message>` in `cancel.reason`.
+- If no terminal answer arrives within the 3 s deadline (neither a terminal order state nor `rejected`/`refused`),
+  `cancel.state` becomes `"unknown"`. Nothing is resent automatically; a new cancel with a fresh `command_id` is then
+  allowed by hand.
+
 ### Command ids
 
-A `command_id` names one command: a submit, a cancel, a modify, or a close or keep of a position. A repeated `command_id` (case-insensitive) for the
-**same operation on the same target** returns the existing order (and command) with `200` and is not forwarded
+A `command_id` names one command: a submit, a cancel, a modify, an external-order cancel, a close or keep of a
+position, a settings `set`, or a CLX. A repeated `command_id` (case-insensitive) for the
+**same operation on the same target** returns the existing order (and command), or the existing external order
+(`200 {"external_order":...}`), with `200` and is not forwarded
 again. A `command_id` already used for anything else, on any account, is refused with `409` `conflict`, carries no
 data about the other command, and is not forwarded.
 
@@ -415,11 +449,16 @@ record follows its own events.
 
 ```json
 {"position_id":"SYN.SIM1-TICKBREW-001","path":"adapter:/sim/TickBrew/sim/SIM-001","symbol":"SYN","state":"open","side":"long",
- "quantity":"4","avg_px_open":"99.75","avg_px_close":null,"realized_pnl":"0.00","currency":"USD",
+ "quantity":"4","avg_px_open":"99.75","venue_avg_px_open":null,"owner":"tickbrew","avg_px_close":null,"realized_pnl":"0.00","currency":"USD",
  "ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000250000000}
 ```
 
 - Values come only from the engine's `position_event`; the Gateway computes none.
+- Every real record (raw mode, `raw_positions`, and positions kept apart) includes `owner`: `tickbrew`,
+  `external` or `unknown`, from the latest event (`docs/account-authority.md`).
+- `venue_avg_px_open` is the broker's own average entry price as a decimal string. It is explicit `null`
+  when the engine reported none and on closed records. `avg_px_open` keeps NautilusTrader's weighted average.
+  Snapshots and watch updates carry both fields.
 - A record is one cycle of a position, identified by (`position_id`, `ts_opened`). On a `netting` account
   NautilusTrader reuses one `position_id` for every cycle of an instrument (a close then a reopen, or a flip, which
   arrives as `closed` then `opened`), and each cycle's `realized_pnl` starts from zero. An `opened` event starts a
@@ -446,15 +485,19 @@ opening order. A real record gains `"virtual":false`. A virtual record is the en
 ```json
 {"virtual":true,"position_id":"virtual-SYN","path":"adapter:/sim/TickBrew/sim/SIM-001","symbol":"SYN",
  "state":"open","side":"long","quantity":"4","avg_px_open":"99.75","realized_pnl":"0.00",
- "unrealized_pnl":"0.45","currency":"USD","position_ids":["P-1","P-2"],"unknown":false,
+ "unrealized_pnl":"0.45","currency":"USD","position_ids":["P-1","P-2"],
+ "owners":{"P-1":"tickbrew","P-2":"unknown"},"unknown":false,
  "ts_opened":1765000000250000000,"ts_closed":null,"ts_event":1765000000900000000}
 ```
 
 - `state` is `open`, `mixed` (then `sides` has `long` and `short`) or `closed` from the engine, or `unknown`
   (Gateway) when the engine link was lost before the cycle closed. Records are keyed by `position_id` and
   `ts_opened`. An open cycle replaces any other unclosed one of its id that the engine no longer reports.
+- `owners` has exactly one entry per `position_ids` member, from its latest `position_event`, or `unknown`
+  when none has arrived. New ownership evidence updates snapshots and emits a virtual `position_update`,
+  including when a previously unknown owner is resolved.
 - A `position_mode` change sends `positions` watchers a new `snapshot`, and so does any change that takes a record
-  off the list. Changes of member positions are seen at `raw_positions` only.
+  off the list. Other changes of member positions are seen at `raw_positions` only.
 - A `closed` cycle also takes off the list the older unclosed ones of its id.
 - A real position that a virtual record lists is a member from then on, even after a newer cycle replaces that
   record.
@@ -538,7 +581,9 @@ follows the account across an `account_update` rename; it never computes or defa
 
 `exec` at an account path or at `adapter:/` with
 `{"op":"panic_close","command_id":"<uuid>"}` cancels the working orders, then closes the open positions of the
-selected accounts, including orders and positions opened elsewhere. The account path requires `execute`;
+selected accounts. With `authority = full` (default) this includes orders and positions opened elsewhere.
+With `authority = own`, only what TickBrew opened is closed or canceled; every external item is reported as
+`left_external`, and every item of unknown owner as `left_unknown_owner`, untouched. The account path requires `execute`;
 the root selects every account on which the authenticated caller holds `execute`, in directory order.
 With no eligible account, the root returns `200` with empty `accounts` and `results` and sends no engine command.
 A malformed UUID is `400 invalid`. On an order or position path the operation is `400 invalid`.
@@ -554,8 +599,9 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 ```
 
 - `accounts` and result `account` are canonical account paths. Results follow the order of the engine's summary
-  lines. `target` is `order` (its client order id) or `position` (its position id).
-- `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown` or `not_closed`. `complete: true`
+  lines, with `left_unknown_owner` first across all accounts and chunks. `target` is `order` (its client order id) or `position` (its position id).
+- `outcome` is `canceled`, `closed`, `rejected`, `filled`, `unknown`, `not_closed`, `left_external` or `left_unknown_owner`. Left entries have an empty
+  `child_command_id`: no execution was sent. `complete: true`
   means the final summary arrived or there were no eligible accounts. Some actions can still be unknown or
   refused. `reason` and `order_command_id` in an engine result are present only when the engine sent them,
   with their values unchanged.
@@ -608,7 +654,11 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   follow `netting.status` until `filled` (exit `0`), `incomplete` (exit `6`) or `unknown` (exit `5`), including restored
   records with `netting.plan: null`. A `submit` refused with `invalid_state` while a panic close is active remains a
   refused order (exit `6`). A cancel or modify is followed until its command leaves `forwarded`/`received`/`pending`; the final
-  `{"order":...,"command":...}` is printed. When the submit's order or the modify's command ends converted (the order
+  `{"order":...,"command":...}` is printed. An external-order cancel
+  (`exec <account>/external_orders/<order_id> '{"op":"cancel"}'`) gets a generated UUID v4 `command_id` when
+  omitted and follows the record at that path until the cancel ends: `canceled` prints `{"external_order":...}` and
+  exits `0`; `rejected`, `refused` or `filled` (or `expired`) first prints `{"external_order":...}` and exits `6`;
+  `unknown` (deadline expired, link lost or unreadable) prints the unknown line and exits `5`. When the submit's order or the modify's command ends converted (the order
   has `converted_to`), the CLI follows the market order instead until it leaves `forwarded`/`received` and prints
   `{"order":<stop order>,"market_order":<market order>}` (plus `"command"` for a modify); the exit code is that of
   the market order. A modify whose conversion was `aborted` exits `6`. Because NautilusTrader's refusal and the
@@ -625,20 +675,25 @@ tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"ke
 ```
 
 - `tickbrew clx [options] <account path>` or `tickbrew clx [options] --all`: cancel every working order,
-  then close every position of one account or every account the caller may trade. Exactly one account path or
+  then close every position of one account or every account the caller may trade. With `authority = own`,
+  the help and confirmation text explain that only what TickBrew opened is closed and canceled. Exactly one account path or
   `--all` is required (otherwise exit 2). Uses the same server and token options as `exec`.
   Without `--yes`, confirmation requires terminal stdin: stderr describes the scope and actions, and only a line
   containing `yes` (trimmed, case-insensitive) proceeds. Other answers or nonterminal stdin exit 7 with a message
   to pass `--yes`; nothing is sent. For one account the CLI first reads `<account path>/settings`: when `warnings_confirm`
-  is `off` (`docs/virtualization-settings.md`) it proceeds without asking. Any failure of that read asks as above.
+  is `off` (`docs/virtualization-settings.md`) it proceeds without asking. When that same read reports
+  `authority = full`, the confirmation keeps its original text. An own, missing or unrecognized authority
+  includes the own-scope explanation. Any failure of that read asks as above.
   `warnings_popup` has no effect in the CLI. `--all` asks unless `--yes`, since warnings are set per account.
   Sends one POST to the account path or `adapter:/`, with
   `{"op":"panic_close","command_id":"<new UUID v4>"}`. Nothing is resent automatically.
   Stdout is JSON lines, flushed per line: every `results` entry unchanged, followed by
   `{"type":"clx_done","command_id":"…","accounts":[…],"complete":true,"counts":{"canceled":1,"closed":1}}`
   (counts include only outcomes present; `complete` can be false; `reason` is included when the Gateway sent it).
-  Exit 0 requires `complete: true` and all results `canceled`, `closed` or `filled` (empty results succeed).
-  Any `unknown` result or `complete: false` exits 5, taking precedence over exit 6 for `rejected` or `not_closed`.
+  Exit 0 requires `complete: true` and all results `canceled`, `closed`, `filled` or `left_external` (empty results succeed).
+  Any `unknown` result or `complete: false` exits 5, taking precedence over exit 6 for `rejected`, `not_closed` or `left_unknown_owner`.
+  Unrecognized outcomes never count as success and exit 5. When items are left, stderr reports the number of
+  positions and orders of each kind still open, `left_unknown_owner` first; stdout remains JSON lines.
   On exit 5 an `{"state":"unknown","command_id":"…","path":"…"}` line precedes the results and final summary; a lost reply
   prints only that unknown line. Refusal and transport codes follow `exec` (1/3/4/5).
   `--timeout <secs>` defaults to 30 seconds: the Gateway's default 21-second wait
@@ -664,7 +719,7 @@ failure before the request was written); `5` unknown outcome of `exec` or `clx` 
 lost, the client deadline expired, the order or command is `unknown`, a settings `set` answered `202` with
 `"state":"unknown"`, or CLX has an `unknown` result or `complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
-an outcome printed with its reason; also a CLX `rejected` or `not_closed` result when no outcome is unknown.
+an outcome printed with its reason; also a CLX `rejected`, `not_closed` or `left_unknown_owner` result when no outcome is unknown.
 `7` CLX not confirmed; nothing was sent (pass `--yes`).
 
 `2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid

@@ -345,6 +345,32 @@ fn command_open(command: &Value) -> bool {
     )
 }
 
+fn external_cancel_in_flight(order: &Value, command_id: &str) -> bool {
+    order["state"] == "working"
+        && order["cancel"]["command_id"]
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case(command_id))
+        && order["cancel"]["state"] == "pending"
+}
+
+fn external_cancel_outcome(order: &Value, command_id: &str) -> i32 {
+    match order["state"].as_str() {
+        Some("canceled") => OK,
+        Some("filled" | "expired" | "rejected") => DENIED,
+        Some("working")
+            if order["cancel"]["command_id"]
+                .as_str()
+                .is_some_and(|c| c.eq_ignore_ascii_case(command_id)) =>
+        {
+            match order["cancel"]["state"].as_str() {
+                Some("rejected" | "refused") => DENIED,
+                _ => UNKNOWN,
+            }
+        }
+        _ => UNKNOWN,
+    }
+}
+
 /// Sends the request once. A submit, close or keep follows `netting.status` when present, otherwise
 /// until the order leaves `forwarded`/`received`. A cancel or modify reads the order until its command leaves
 /// `forwarded`/`received`/`pending`, because the Gateway only decides `unknown` after its own deadline.
@@ -387,10 +413,45 @@ pub async fn exec(config: &Config, path: &str, body: Value, timeout: Duration) -
         };
         if reply.status == 202
             && (reply_json["state"] == "unknown"
-                || (!reply_json["order"].is_object() && !reply_json["command"].is_object()))
+                || (!reply_json["order"].is_object()
+                    && !reply_json["command"].is_object()
+                    && !reply_json["external_order"].is_object()))
         {
             eprintln!("tickbrew exec: the outcome is unknown; nothing was resent");
             return unknown_line(path, command_id.as_deref());
+        }
+        if let (Some(id), true) = (&command_id, reply_json["external_order"].is_object()) {
+            while external_cancel_in_flight(&reply_json["external_order"], id) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let poll =
+                    http::send(&config.server, token, "GET", &uri(path), None, &connected).await;
+                let followed = poll.ok().filter(|r| r.status == 200).and_then(|r| {
+                    let single: Value = serde_json::from_slice(&r.body).ok()?;
+                    single["external_order"]
+                        .is_object()
+                        .then(|| single["external_order"].clone())
+                });
+                let Some(external_order) = followed else {
+                    eprintln!(
+                        "tickbrew exec: the external order can no longer be followed; the outcome is unknown"
+                    );
+                    return unknown_line(path, command_id.as_deref());
+                };
+                reply_json = json!({"external_order": external_order});
+            }
+            let code = external_cancel_outcome(&reply_json["external_order"], id);
+            if code == UNKNOWN {
+                eprintln!(
+                    "tickbrew exec: the external order cancel outcome is unknown; nothing was resent"
+                );
+                return unknown_line(path, command_id.as_deref());
+            }
+            let printed = out_line(&reply_json.to_string());
+            return if code == DENIED {
+                DENIED
+            } else {
+                printed.err().unwrap_or(OK)
+            };
         }
         if let (Some(id), true, false) = (
             &command_id,
@@ -613,6 +674,55 @@ mod tests {
             assert_eq!(order_path(&format!("{account}/{suffix}"), "id"), expected);
         }
     }
+
+    #[test]
+    fn external_cancel_in_flight_and_outcome_mapping() {
+        use super::{
+            DENIED, OK, UNKNOWN, external_cancel_in_flight, external_cancel_outcome, json,
+        };
+        let id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a";
+        let pending =
+            json!({"state":"working","cancel":{"command_id":id,"state":"pending","reason":null}});
+        assert!(external_cancel_in_flight(&pending, &id.to_uppercase()));
+
+        for (record, expected) in [
+            (
+                json!({"state":"canceled","cancel":{"command_id":id,"state":"pending","reason":null}}),
+                OK,
+            ),
+            (
+                json!({"state":"working","cancel":{"command_id":id,"state":"rejected","reason":"no"}}),
+                DENIED,
+            ),
+            (
+                json!({"state":"working","cancel":{"command_id":id,"state":"refused","reason":"not_owned: no"}}),
+                DENIED,
+            ),
+            (
+                json!({"state":"filled","cancel":{"command_id":id,"state":"pending","reason":null}}),
+                DENIED,
+            ),
+            (
+                json!({"state":"expired","cancel":{"command_id":id,"state":"pending","reason":null}}),
+                DENIED,
+            ),
+            (
+                json!({"state":"rejected","cancel":{"command_id":id,"state":"pending","reason":null}}),
+                DENIED,
+            ),
+            (
+                json!({"state":"working","cancel":{"command_id":id,"state":"unknown","reason":null}}),
+                UNKNOWN,
+            ),
+            (
+                json!({"state":"unknown","cancel":{"command_id":id,"state":"unknown","reason":null}}),
+                UNKNOWN,
+            ),
+        ] {
+            assert!(!external_cancel_in_flight(&record, id), "{record}");
+            assert_eq!(external_cancel_outcome(&record, id), expected, "{record}");
+        }
+    }
 }
 
 /// Unknown takes precedence over a known failure, including a missing final summary.
@@ -624,15 +734,25 @@ fn clx_exit_code(reply: &Value) -> i32 {
         || results.iter().any(|r| {
             !matches!(
                 r["outcome"].as_str(),
-                Some("canceled" | "closed" | "filled" | "rejected" | "not_closed")
+                Some(
+                    "canceled"
+                        | "closed"
+                        | "filled"
+                        | "left_external"
+                        | "left_unknown_owner"
+                        | "rejected"
+                        | "not_closed"
+                )
             )
         })
     {
         UNKNOWN
-    } else if results
-        .iter()
-        .any(|r| matches!(r["outcome"].as_str(), Some("rejected" | "not_closed")))
-    {
+    } else if results.iter().any(|r| {
+        matches!(
+            r["outcome"].as_str(),
+            Some("rejected" | "not_closed" | "left_unknown_owner")
+        )
+    }) {
         DENIED
     } else {
         OK
@@ -640,7 +760,11 @@ fn clx_exit_code(reply: &Value) -> i32 {
 }
 
 /// Only an explicit warnings_confirm=off snapshot skips confirmation; every read failure keeps it enabled.
-pub async fn warnings_confirm_off(config: &Config, path: &str, timeout: Duration) -> bool {
+pub async fn clx_confirmation_settings(
+    config: &Config,
+    path: &str,
+    timeout: Duration,
+) -> (bool, Option<String>) {
     let connected = Cell::new(false);
     let settings_uri = uri(&format!("{path}/settings"));
     let request = http::send(
@@ -653,8 +777,16 @@ pub async fn warnings_confirm_off(config: &Config, path: &str, timeout: Duration
     );
     match tokio::time::timeout(timeout, request).await {
         Ok(Ok(reply)) if reply.status == 200 => serde_json::from_slice::<Value>(&reply.body)
-            .is_ok_and(|v| v["settings"]["warnings_confirm"]["value"] == "off"),
-        _ => false,
+            .map(|v| {
+                (
+                    v["settings"]["warnings_confirm"]["value"] == "off",
+                    v["settings"]["authority"]["value"]
+                        .as_str()
+                        .map(str::to_owned),
+                )
+            })
+            .unwrap_or_default(),
+        _ => (false, None),
     }
 }
 
@@ -710,6 +842,22 @@ pub async fn clx(config: &Config, path: &str, timeout: Duration) -> i32 {
         return unknown_line(path, Some(&id));
     };
     let code = clx_exit_code(&reply);
+    for outcome in ["left_unknown_owner", "left_external"] {
+        let results = reply["results"].as_array().unwrap();
+        let count = |target: &str| {
+            results
+                .iter()
+                .filter(|r| r["outcome"] == outcome && r["target"] == target)
+                .count()
+        };
+        let positions = count("position");
+        let orders = count("order");
+        if positions + orders > 0 {
+            eprintln!(
+                "tickbrew clx: {outcome}: {positions} positions and {orders} orders stay open"
+            );
+        }
+    }
     if code == UNKNOWN {
         eprintln!("tickbrew clx: the outcome is unknown; nothing was resent");
         // Keep clx_done as the final line when a Gateway summary is available.
@@ -745,6 +893,10 @@ mod clx_tests {
         for (complete, outcomes, expected) in [
             (true, vec!["canceled", "closed", "filled"], OK),
             (true, vec![], OK),
+            (true, vec!["left_external", "closed"], OK),
+            (true, vec!["left_unknown_owner", "left_external"], DENIED),
+            (true, vec!["left_unknown_owner", "unknown"], UNKNOWN),
+            (true, vec!["future_outcome"], UNKNOWN),
             (true, vec!["rejected"], DENIED),
             (true, vec!["not_closed"], DENIED),
             (true, vec!["rejected", "unknown"], UNKNOWN),

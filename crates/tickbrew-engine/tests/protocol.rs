@@ -3033,6 +3033,7 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
             | GatewayMessage::KeepSide { command_id, .. } => command_id.clone(),
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
+            | GatewayMessage::CancelExternalOrder { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -3106,6 +3107,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             | GatewayMessage::KeepSide { command_id, .. } => command_id.clone(),
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
+            | GatewayMessage::CancelExternalOrder { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -7542,4 +7544,71 @@ fn authority_is_set_per_account_saved_and_refused_where_the_venue_nets() {
             serde_json::json!({"v":1,"accounts":{"SIM-001":{"authority":"full","position_mode":"netting"}}})
         );
     }
+}
+
+#[test]
+fn external_cancel_refuses_unknown_account_unknown_order_and_tickbrew_flow() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    for (account, order_id, code) in [
+        ("absent", order.as_str(), ErrorCode::UnknownAccount),
+        ("SIM-001", "absent", ErrorCode::UnknownOrder),
+        ("SIM-001", order.as_str(), ErrorCode::UnknownOrder),
+    ] {
+        c.send(&GatewayMessage::CancelExternalOrder {
+            command_id: ID2.into(),
+            account: account.into(),
+            order_id: order_id.into(),
+        });
+        let messages = c.read_until(Duration::from_secs(10), |m| {
+            m.iter().any(|m| matches!(m, EngineMessage::Error { .. }))
+        });
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, EngineMessage::Error {code:c,..} if *c == code)),
+            "{messages:?}"
+        );
+        assert!(!messages.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { .. }
+                | EngineMessage::OrderEvent { .. }
+                | EngineMessage::ExternalOrder { .. }
+        )));
+        if account == "SIM-001" && order_id == order {
+            assert!(messages.iter().any(|m| matches!(m, EngineMessage::Error {message,..} if message.contains("use cancel_order"))));
+        }
+    }
+    c.send(&cancel_msg(ID3, ID1));
+    let messages = c.read_until(Duration::from_secs(10), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert!(
+        kinds(&messages).contains(&OrderEventKind::Canceled),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn external_cancel_reused_command_precedes_unknown_account() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, order) = resting_limit();
+    c.send(&GatewayMessage::CancelExternalOrder {
+        command_id: ID1.into(),
+        account: "absent".into(),
+        order_id: order,
+    });
+    let messages = c.read_until(Duration::from_secs(10), |ms| {
+        ms.iter().any(|m| matches!(m, EngineMessage::Error { .. }))
+    });
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(
+        matches!(&messages[0], EngineMessage::Error { code: ErrorCode::InvalidValue, command_id: Some(id), .. } if id == ID1),
+        "{messages:?}"
+    );
+    c.send(&cancel_msg(ID2, ID1));
+    let messages = c.read_until(Duration::from_secs(10), |ms| {
+        kinds(ms).contains(&OrderEventKind::Canceled)
+    });
+    assert!(kinds(&messages).contains(&OrderEventKind::Canceled));
 }

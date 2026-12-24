@@ -17,7 +17,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=tools/agy/lib.sh
 source "$here/lib.sh"
 
-model="${TICKBREW_WRITER_MODEL:-claude-sonnet-5-5-high}"
+model="${TICKBREW_WRITER_MODEL:-claude-sonnet-5-5-medium}"
 if [[ $# -ne 1 || ! -f "$1" || ! -r "$1" ]]; then
   echo "usage: tools/agy/write.sh PROMPT_FILE (one readable file)" >&2
   exit 2
@@ -44,11 +44,17 @@ Build and test commands already run with CARGO_BUILD_JOBS=2 from the environment
 Start your final report with the line: ## Report"
 
 answer="$(mktemp)"
-trap 'rm -f -- "$answer"' EXIT
+settings="$(mktemp)"
+trap 'rm -f -- "$answer" "$settings"' EXIT
+# agy asks a permission for its read_file tool: the worktree and the public dependency sources, nothing else.
+read_dirs=("$repo_root")
+registry="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+[[ -d "$registry" ]] && read_dirs+=("$registry")
+settings_with_reads "$here/write-settings.json" "$settings" "${read_dirs[@]}"
 status=0
 cd "$repo_root"
 # --print takes the prompt as its value, so it goes last and attached.
-CARGO_BUILD_JOBS=2 run_agy --model "$model" --mode accept-edits --sandbox --settings="$here/write-settings.json" \
+CARGO_BUILD_JOBS=2 run_agy --model "$model" --mode accept-edits --sandbox --settings="$settings" \
   --disable-slash-commands --print="$preamble
 
 $(cat -- "$prompt_file")" >"$answer" || status=$?

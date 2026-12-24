@@ -1673,6 +1673,72 @@ fn clx_own_never_closes_or_cancels_unlabelled_venue_items() {
     assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
 }
 
+// S2, S4, S7: a reconciled unlabelled order is visible and individually cancelable under full only.
+#[test]
+fn external_reconciled_order_cancel_reaches_fake_venue_under_full_only() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for own in [false, true] {
+        let order = ProtoOaOrder {
+            order_id: 801,
+            trade_data: ProtoOaTradeData {
+                symbol_id: 1,
+                volume: 100_000,
+                trade_side: ProtoOaTradeSide::Buy as i32,
+                open_timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            },
+            order_type: ProtoOaOrderType::Limit as i32,
+            order_status: ProtoOaOrderStatus::OrderStatusAccepted as i32,
+            limit_price: Some(1.095),
+            time_in_force: Some(ProtoOaTimeInForce::GoodTillCancel as i32),
+            utc_last_update_timestamp: Some(1_700_000_100_000),
+            ..Default::default()
+        };
+        let d = direct_with_orders(ProtoOaAccountType::Hedged, &[], vec![order]);
+        let mut line = Line::connect(&d.engine.socket);
+        let initial = line.settle();
+        let external = initial
+            .iter()
+            .find(|m| m["type"] == "external_order")
+            .expect("reconciled external working order");
+        assert_eq!(external["owner"], "external");
+        assert_eq!(external["state"], "working");
+        assert_eq!(external["venue_order_id"], "801");
+        let id = external["order_id"].clone();
+        if own {
+            assert_eq!(
+                line.set(json!({"authority":"own"})).0["type"],
+                "account_settings"
+            );
+        }
+        let (answer, mut messages) =
+            line.command(json!({"type":"cancel_external_order","account":"CT-1","order_id":id}));
+        if own {
+            assert_eq!(answer["code"], "not_owned");
+            messages.extend(line.settle());
+            assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+        } else {
+            assert_eq!(answer["type"], "command_received");
+            if !messages
+                .iter()
+                .any(|m| m["type"] == "external_order" && m["cancel"]["state"] == "pending")
+            {
+                messages.extend(line.read_until(|m| {
+                    m["type"] == "external_order" && m["cancel"]["state"] == "pending"
+                }));
+            }
+            // A following repeated command must never dispatch another venue request.
+            line.write(&json!({"v":1,"type":"cancel_external_order","command_id":answer["command_id"],"account":"CT-1","order_id":id}));
+            line.read_until(|m| m["type"] == "command_received" && m["duplicate"] == true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while d.venue.count(P::ProtoOaCancelOrderReq) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 1);
+        }
+    }
+}
+
 // S8-S10 (T12): the venue's FIFO price and NautilusTrader's weighted average remain distinct.
 #[test]
 fn venue_entry_price_survives_an_add_a_fifo_reduction_and_replay() {

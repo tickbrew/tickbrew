@@ -653,6 +653,30 @@ Their `child_command_id` is the empty string: no child command was reserved, ado
 not an execution correlation id. All other actions keep their existing child-id semantics. Left entries are terminal
 immediately: they never wait, time out or turn into `unknown`. `left_unknown_owner` prevents a successful CLX result.
 
+### `external_order`
+
+The complete current cached state of an order without TickBrew `OrderMeta`, after NautilusTrader applied its
+event. It is emitted once per change, including venue closing orders, position stops and take profits as reported.
+Every external working order reconciled or restored at startup is announced. The latest state of each still-working
+order is replayed on every new connection after `order_snapshot`, on simulated and venue accounts. Terminal orders
+are removed from replay.
+
+```json
+{"v":1,"type":"external_order","account":"CT-1","symbol":"EURUSD","order_id":"external-801",
+ "venue_order_id":"801","owner":"external","side":"buy","order_type":"limit","quantity":"1000",
+ "filled_qty":"0","price":"1.09500","trigger_price":null,"state":"working","reduce_only":false,
+ "cancel":{"command_id":"7f1e...","state":"pending","reason":null},"ts_event":1700000100000000000}
+```
+
+`order_id` is NautilusTrader's client order id, exactly the `clx_plan.target_id` for that order.
+`owner` uses the CLX order classification. `state` is `working`, `canceled`, `filled`, `expired` or `rejected`.
+Prices that do not apply and an absent venue id are null. The usual types are `market`, `limit`, `stop` and
+`stop_limit`; other NautilusTrader types use their own name in lowercase, so clients must accept unfamiliar text.
+`reduce_only` is exactly what the cached order reports. `cancel` is null until this feature sends a cancel, then
+contains the last cancel's `command_id`, `state` (`pending` or `rejected`) and nullable `reason`.
+A venue refusal carries its reason verbatim. Without a terminal answer, pending remains visible; the Gateway
+reports unknown at its deadline. Nothing is resent.
+
 ### `error`
 
 A protocol-level refusal: the command never reached NautilusTrader. Distinct from `denied` (NautilusTrader risk),
@@ -663,7 +687,7 @@ A protocol-level refusal: the command never reached NautilusTrader. Distinct fro
 ```
 
 Codes: `mixed_position` (a market intent on joined positions on both sides), `malformed`, `unsupported_version`, `unknown_type`, `unknown_account`, `unknown_symbol`, `unknown_order`,
-`unknown_position`, `not_owned` (`close_position`),
+`unknown_position`, `not_owned` (`close_position` or `cancel_external_order` with `authority = own`),
 `invalid_value` (also an empty, blank or repeated `panic_close` account list), `invalid_state` (cancel or modify of an order that is closed, modify of a market order, or a second
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
 market order), `busy` (second connection), `unsupported_setting` (`set_account_settings`: a valid value the
@@ -699,6 +723,29 @@ follows the normal path to the venue.
 ```json
 {"v":1,"type":"cancel_order","command_id":"7f1e...","account":"SIM-001","order_command_id":"0b9c..."}
 ```
+
+### `cancel_external_order`
+
+```json
+{"v":1,"type":"cancel_external_order","command_id":"7f1e...","account":"CT-1","order_id":"external-801"}
+```
+
+Cancels exactly one cached order without `OrderMeta`, through the same NautilusTrader dispatch as `cancel_order`.
+The command id is a UUID; the order id is nonblank text. It shares the process command-id registry:
+a repeat for the same account and order is acknowledged as a duplicate without another dispatch; a conflicting id
+is `invalid_value`. It is allowed during CLX, and CLX and this command share cancel tracking to prevent double sends.
+
+| Refusal code | Condition, checked before dispatch |
+| --- | --- |
+| `unknown_account` | Account is not configured |
+| `unknown_order` | No cached order of that account, or it has `OrderMeta`; the latter message says to use `cancel_order` |
+| `invalid_state` | Order ended, or a cancel is in flight, including a panic close's cancel |
+| `not_owned` | Authority is `own` and order owner is external or unknown |
+| `invalid_value` | Command id conflicts with another command |
+
+An accepted command answers `command_received`, then `external_order` with `cancel.state = pending`, then
+the cached result as another `external_order`: a canceled order or a working order whose cancel was rejected.
+Fills and other changes are also reported. A lost answer leaves pending and never causes a resend.
 
 ### `modify_order`
 
@@ -777,6 +824,10 @@ Position ownership uses the same classification as `position_event.owner`. An or
 strategy id is TickBrew's or its venue label, looked up by `VenueOrderId`, is `tickbrew`. Another label or no label
 is external. Without a venue answer, an order present at startup is unknown; one seen afterwards is external.
 CLX ends when its actionable orders and positions are settled, irrespective of left entries.
+Under `own`, every tick also lists newly discovered orders and positions. Once the current phase deadline has
+passed, it sends no new cancel or close; an unsent action's unknown reason says that nothing was sent.
+Cancels precede closes on each replanning tick. An order still unacknowledged in the close phase says no cancel
+was sent at its deadline. The close phase starts with its own full deadline, even when the cancel phase timed out.
 
 A left external order that could reopen or reduce a TickBrew position is outside this operation's scope: CLX
 neither cancels that order nor coordinates future fills from it.

@@ -62,6 +62,11 @@ Rules:
    credentials loader fails closed when it cannot probe a `.git` entry, and the sandbox masks `.git` under its
    writable roots (L38 of `odd/tasks/phase2-clx-netting.md`). For those units the orchestrator runs the tests outside
    the sandbox (RED and GREEN) and the Codex prompt asks only for `--no-run`, clippy and fmt.
+   Sonnet writes at **medium** effort by default (L83 of `odd/tasks/phase2-clx-netting.md`), in `tickbrew-writer` and in
+   `tools/agy/write.sh`. Raise one launch to high (`effort: high` on the Agent call, or
+   `TICKBREW_WRITER_MODEL=claude-sonnet-5-5-high`) for concurrency and event ordering, the panic close, account authority,
+   order custody, reconnect, permissions and persisted formats, or after a medium run fails by its reasoning (not by
+   its prompt or environment). Record correction rounds and quota of the first medium units.
 7. **Verification runs on Gemini with executed evidence.** Helium high by default (L28 of
    `odd/tasks/phase1-emulator.md`); the `S#` it marks FAIL, or a
    high-risk `S#` it leaves NOT VERIFIED without a clear cause, is verified again on Neon

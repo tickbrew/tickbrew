@@ -78,12 +78,17 @@ node thread), so steps 3 and 6 use the node thread.
 ### The same comparison without a lost link
 
 NautilusTrader 0.69.0 dates the synthetic opening of a position found at the venue with the local clock, not with the
-venue's time, and an external fill older than that updates its order but not the position (`fill_precedes_reconciled_position`; found
-with T12, L81). With the local clock ahead of the venue, or with a deal between the startup snapshot and the opening, a
-position changed by hand stays wrong, and only an error in the log says so. Fills of TickBrew's own orders are not affected.
+venue's time. A fill that reaches it as a report (`fill.reconciliation`) and is older than that opening updates its order but not
+the position (`fill_precedes_reconciled_position`; found with T12, L81, L84). It happens with the local clock ahead of the venue, or with a deal
+between the startup snapshot and the opening. Skipping logs nothing; an error is logged only when a position report follows.
 
-So step 6 also runs, with a fresh snapshot, once after the startup reconciliation and after each external fill on an account
-that is `current`; fills that come together share one comparison. The state stays `current` while it runs and becomes `incomplete` if
+What arrives as a report is every fill of an order this process did not send: external orders, closes the venue generates, **TickBrew's own
+orders left working across a restart**, and all that step 4 hands over. Only live fills of orders sent since the engine started
+are order events and are never skipped. A fill report without its order is compared with every position of the instrument, also on a
+hedging account, so the fill of one position can be skipped because of another's opening.
+
+So step 6 also runs, with a fresh snapshot, once after the startup reconciliation and after each fill delivered as a report on an account
+that is `current`, whoever owns it; fills that come together share one comparison. The state stays `current` while it runs and becomes `incomplete` if
 the difference remains after the 2 s. Nothing is corrected by inventing a fill (rule 1): a restart of the engine takes the venue's picture again.
 
 ## While an account is not `current`

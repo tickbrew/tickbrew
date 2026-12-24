@@ -50,6 +50,31 @@ pub enum Owner {
     Unknown,
 }
 
+/// Last cancel explicitly requested through cancel_external_order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalCancel {
+    pub command_id: String,
+    pub state: ExternalCancelState,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCancelState {
+    Pending,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalOrderState {
+    Working,
+    Canceled,
+    Filled,
+    Expired,
+    Rejected,
+}
+
 /// The NautilusTrader order events the engine translates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -508,6 +533,23 @@ pub struct VirtualSides {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineMessage {
+    ExternalOrder {
+        account: String,
+        symbol: String,
+        order_id: String,
+        venue_order_id: Option<String>,
+        owner: Owner,
+        side: Side,
+        order_type: String,
+        quantity: String,
+        filled_qty: String,
+        price: Option<String>,
+        trigger_price: Option<String>,
+        state: ExternalOrderState,
+        reduce_only: bool,
+        cancel: Option<ExternalCancel>,
+        ts_event: u64,
+    },
     VirtualPosition {
         account: String,
         symbol: String,
@@ -765,6 +807,11 @@ pub enum GatewayMessage {
         #[serde(default, skip_serializing_if = "Custody::is_venue")]
         custody: Custody,
     },
+    CancelExternalOrder {
+        command_id: String,
+        account: String,
+        order_id: String,
+    },
     CancelOrder {
         command_id: String,
         account: String,
@@ -965,6 +1012,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         ty.as_str(),
         "submit_order"
             | "cancel_order"
+            | "cancel_external_order"
             | "modify_order"
             | "close_position"
             | "keep_side"
@@ -1019,6 +1067,16 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         GatewayMessage::CancelOrder { .. } | GatewayMessage::ModifyOrder { .. } => {
             validate_cancel_or_modify(&msg)
         }
+        GatewayMessage::CancelExternalOrder {
+            command_id,
+            account,
+            order_id,
+        } => validate_close_position(&GatewayMessage::ClosePosition {
+            command_id: command_id.clone(),
+            account: account.clone(),
+            position_id: order_id.clone(),
+        })
+        .map_err(|e| e.replace("position_id", "order_id")),
         GatewayMessage::ClosePosition { .. } => validate_close_position(&msg),
         GatewayMessage::KeepSide {
             command_id,
@@ -1237,6 +1295,20 @@ mod tests {
     use super::*;
 
     const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+
+    #[test]
+    fn external_cancel_decodes_nautilus_id_and_validates_values() {
+        let line = format!(
+            r#"{{"v":1,"type":"cancel_external_order","command_id":"{ID}","account":"SIM-001","order_id":"venue-order-42"}}"#
+        );
+        assert!(decode_gateway(&line).is_ok());
+        assert_eq!(
+            decode_gateway(&line.replace("venue-order-42", " "))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidValue
+        );
+    }
 
     fn submit() -> GatewayMessage {
         GatewayMessage::SubmitOrder {

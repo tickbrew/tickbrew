@@ -24,8 +24,9 @@ use tokio::{
 use crate::{
     clx::ClxBook,
     directory::Directory,
+    external_orders::ExternalOrderBook,
     market::Market,
-    orders::{NewOrder, OrderBook},
+    orders::{NewOrder, OrderBook, schedule_deadline},
     positions::PositionBook,
 };
 
@@ -207,6 +208,7 @@ impl Handshake {
         timing: LinkTiming,
         order_deadline: Duration,
         orders: Arc<OrderBook>,
+        external_orders: Arc<ExternalOrderBook>,
         positions: Arc<PositionBook>,
         market: Arc<Market>,
         directory: Arc<Directory>,
@@ -224,10 +226,12 @@ impl Handshake {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         link.attach(tx.clone());
         orders.set_link_up();
+        external_orders.begin_replay();
 
         let writer_link = link.clone();
         let reader_link = link.clone();
         let writer_orders = Arc::clone(&orders);
+        let writer_external_orders = Arc::clone(&external_orders);
         let writer_positions = Arc::clone(&positions);
         let writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
@@ -237,6 +241,7 @@ impl Handshake {
                     .is_err()
                 {
                     writer_orders.link_lost();
+                    writer_external_orders.link_lost();
                     writer_positions.link_lost();
                     writer_link.link_lost();
                     return;
@@ -285,19 +290,33 @@ impl Handshake {
                 if !value.is_object() || value["v"].as_u64() != Some(1) {
                     continue;
                 }
+                let is_settings_replay = value["type"].as_str() == Some("account_settings")
+                    && value
+                        .get("command_id")
+                        .is_none_or(serde_json::Value::is_null);
                 if reader_link
                     .settings()
                     .apply_value(&value, &directory, &positions)
                 {
+                    external_orders.note_other_message(is_settings_replay);
                     continue;
                 }
                 value.as_object_mut().expect("checked object").remove("v");
                 match serde_json::from_value::<EngineMessage>(value) {
-                    Ok(msg @ EngineMessage::Quote { .. }) => market.apply_engine(&msg, &directory),
+                    Ok(ref msg @ EngineMessage::ExternalOrder { ref account, .. }) => {
+                        if let Some(known) = directory.by_wire(account) {
+                            external_orders.apply_engine(&known.key, msg);
+                        }
+                    }
+                    Ok(msg @ EngineMessage::Quote { .. }) => {
+                        external_orders.note_other_message(false);
+                        market.apply_engine(&msg, &directory);
+                    }
                     Ok(EngineMessage::AccountUpdate {
                         account,
                         instruments,
                     }) => {
+                        external_orders.note_other_message(true);
                         directory.announce(&account, &instruments);
                         name_account(&directory, &positions, &account.account);
                     }
@@ -306,7 +325,10 @@ impl Handshake {
                         currency,
                         balance,
                         ts_event,
-                    }) => directory.set_balance(&account, &currency, &balance, ts_event),
+                    }) => {
+                        external_orders.note_other_message(true);
+                        directory.set_balance(&account, &currency, &balance, ts_event);
+                    }
                     Ok(EngineMessage::PositionEvent {
                         virtual_id,
                         account: wire_id,
@@ -326,6 +348,7 @@ impl Handshake {
                         ts_event,
                         ts_init,
                     }) => {
+                        external_orders.note_other_message(true);
                         // The book files positions by the account's canonical name.
                         if let Some(account) = directory.by_wire(&wire_id) {
                             positions.apply_engine(&EngineMessage::PositionEvent {
@@ -350,6 +373,7 @@ impl Handshake {
                         }
                     }
                     Ok(mut msg @ EngineMessage::VirtualPosition { .. }) => {
+                        external_orders.note_other_message(true);
                         if let EngineMessage::VirtualPosition { account, .. } = &mut msg
                             && let Some(known) = directory.by_wire(account)
                         {
@@ -361,14 +385,17 @@ impl Handshake {
                         msg @ (EngineMessage::NettingPlan { .. }
                         | EngineMessage::NettingStatus { .. }),
                     ) => {
+                        external_orders.note_other_message(false);
                         orders.apply_engine(&msg);
                     }
                     Ok(
                         msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. }),
                     ) => {
+                        external_orders.note_other_message(false);
                         reader_link.clx().apply_engine(&msg);
                     }
                     Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
+                        external_orders.note_other_message(true);
                         if let EngineMessage::OrderSnapshot {
                             account,
                             command_id,
@@ -414,6 +441,7 @@ impl Handshake {
                         }
                     }
                     Ok(msg @ EngineMessage::OrderEvent { .. }) => {
+                        external_orders.note_other_message(false);
                         if let EngineMessage::OrderEvent {
                             account,
                             command_id,
@@ -469,21 +497,28 @@ impl Handshake {
                         | EngineMessage::Conversion { .. }
                         | EngineMessage::Error { .. }),
                     ) => {
+                        external_orders.note_other_message(false);
                         if reader_link.clx().apply_engine(&msg) {
+                            continue;
+                        }
+                        if external_orders.apply_error(&msg) {
                             continue;
                         }
                         for id in orders.apply_engine(&msg) {
                             let orders = Arc::clone(&orders);
-                            tokio::spawn(async move {
-                                tokio::time::sleep(order_deadline).await;
+                            schedule_deadline(order_deadline, move || {
                                 orders.deadline_expired(&id);
                             });
                         }
+                    }
+                    Ok(EngineMessage::Pong { .. }) => {
+                        external_orders.note_other_message(false);
                     }
                     Ok(_) | Err(_) => {}
                 }
             }
             orders.link_lost();
+            external_orders.link_lost();
             positions.link_lost();
             reader_link.link_lost();
             pinger.abort();

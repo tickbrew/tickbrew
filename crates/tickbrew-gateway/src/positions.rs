@@ -5,13 +5,15 @@
 //! their members (`docs/netting-execution.md` § Gateway).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
 };
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use tickbrew_proto::{EngineMessage, PositionEventKind, PositionSide, VirtualSides, VirtualState};
+use tickbrew_proto::{
+    EngineMessage, Owner, PositionEventKind, PositionSide, VirtualSides, VirtualState,
+};
 
 use crate::module::Hub;
 
@@ -32,6 +34,8 @@ pub struct Position {
     pub account: String,
     pub symbol: String,
     pub state: PositionState,
+    pub owner: Owner,
+    pub venue_avg_px_open: Option<String>,
     pub side: PositionSide,
     pub quantity: String,
     pub avg_px_open: String,
@@ -71,6 +75,7 @@ pub struct VirtualRecord {
     pub unrealized_pnl: Option<String>,
     pub currency: String,
     pub position_ids: Vec<String>,
+    pub owners: BTreeMap<String, Owner>,
     pub unknown: bool,
     pub ts_opened: u64,
     pub ts_closed: Option<u64>,
@@ -313,6 +318,18 @@ impl PositionBook {
         else {
             return;
         };
+        let mut inner = self.lock();
+        let owners = position_ids
+            .iter()
+            .map(|id| {
+                let owner = inner
+                    .real(account)
+                    .filter(|p| p.position_id == *id)
+                    .max_by_key(|p| p.ts_opened)
+                    .map_or(Owner::Unknown, |p| p.owner);
+                (id.clone(), owner)
+            })
+            .collect();
         let record = VirtualRecord {
             virtual_id: virtual_id.clone(),
             account: account.clone(),
@@ -329,13 +346,13 @@ impl PositionBook {
             unrealized_pnl: unrealized_pnl.clone(),
             currency: currency.clone(),
             position_ids: position_ids.clone(),
+            owners,
             unknown: *unknown,
             ts_opened: *ts_opened,
             ts_closed: *ts_closed,
             ts_event: *ts_event,
             sides: sides.clone(),
         };
-        let mut inner = self.lock();
         if inner.virtuals.contains(&record) {
             return;
         }
@@ -389,6 +406,8 @@ impl PositionBook {
             account,
             symbol,
             position_id,
+            owner,
+            venue_avg_px_open,
             side,
             quantity,
             avg_px_open,
@@ -407,6 +426,12 @@ impl PositionBook {
             position_id: position_id.clone(),
             account: account.clone(),
             symbol: symbol.clone(),
+            owner: *owner,
+            venue_avg_px_open: if *event == PositionEventKind::Closed {
+                None
+            } else {
+                venue_avg_px_open.clone()
+            },
             state: match event {
                 PositionEventKind::Opened | PositionEventKind::Changed => PositionState::Open,
                 PositionEventKind::Closed => PositionState::Closed,
@@ -443,6 +468,19 @@ impl PositionBook {
         if changed {
             self.hub
                 .publish(&raw_topic(&position.account), update_message(&position));
+        }
+        let netting = inner.is_netting(&position.account);
+        for record in &mut inner.virtuals {
+            if record.account == position.account
+                && record.position_ids.contains(&position.position_id)
+                && record.owners.get(&position.position_id) != Some(owner)
+            {
+                record.owners.insert(position.position_id.clone(), *owner);
+                if netting {
+                    self.hub
+                        .publish(&topic(&record.account), update_message(record.body()));
+                }
+            }
         }
         if !inner.is_netting(&position.account) {
             if changed {
@@ -637,6 +675,123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ownership_and_venue_price_reach_snapshots_and_watches() {
+        for netting in [false, true] {
+            let book = PositionBook::new(Hub::default());
+            book.set_netting("SIM-001", "SIM-001", netting);
+            let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+            let (_, mut raw_rx) = book.snapshot_and_subscribe_raw("SIM-001");
+            let mut msg = event(PositionEventKind::Opened, "P", "1");
+            if let EngineMessage::PositionEvent {
+                owner,
+                venue_avg_px_open,
+                ..
+            } = &mut msg
+            {
+                *owner = tickbrew_proto::Owner::Unknown;
+                *venue_avg_px_open = Some("101.25".into());
+            }
+            for owner in ["unknown", "tickbrew"] {
+                if let EngineMessage::PositionEvent { owner: value, .. } = &mut msg {
+                    *value = if owner == "unknown" {
+                        tickbrew_proto::Owner::Unknown
+                    } else {
+                        tickbrew_proto::Owner::Tickbrew
+                    };
+                }
+                book.apply_engine(&msg);
+                let raw = raw_rx.try_recv().unwrap()["position"].clone();
+                let row = rx.try_recv().unwrap()["position"].clone();
+                assert_eq!(row["owner"], owner);
+                assert_eq!(row["venue_avg_px_open"], "101.25");
+                assert!(row.get("venue_avg_px_open").is_some());
+                assert_eq!(
+                    serde_json::to_value(book.positions_of("SIM-001")).unwrap()[0],
+                    raw
+                );
+                assert_eq!(book.list_of("SIM-001"), [row]);
+            }
+            let mut no_venue = msg.clone();
+            if let EngineMessage::PositionEvent {
+                venue_avg_px_open, ..
+            } = &mut no_venue
+            {
+                *venue_avg_px_open = None;
+            }
+            book.apply_engine(&no_venue);
+            for row in [rx.try_recv().unwrap(), raw_rx.try_recv().unwrap()] {
+                assert_eq!(row["position"].get("venue_avg_px_open"), Some(&Value::Null));
+            }
+            let mut closed = event(PositionEventKind::Closed, "P", "0");
+            if let EngineMessage::PositionEvent {
+                venue_avg_px_open, ..
+            } = &mut closed
+            {
+                *venue_avg_px_open = Some("101.25".into());
+            }
+            book.apply_engine(&closed);
+            for row in [rx.try_recv().unwrap(), raw_rx.try_recv().unwrap()] {
+                assert_eq!(row["position"]["owner"], "tickbrew");
+                assert_eq!(row["position"]["venue_avg_px_open"], Value::Null);
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(raw_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_future_owner_cannot_be_interpreted_as_tickbrew() {
+        let mut wire = serde_json::to_value(event(PositionEventKind::Opened, "P", "1")).unwrap();
+        wire["owner"] = json!("future_owner");
+        assert!(serde_json::from_value::<EngineMessage>(wire).is_err());
+    }
+
+    #[test]
+    fn virtual_owners_update_when_member_evidence_arrives() {
+        let book = PositionBook::new(Hub::default());
+        book.set_netting("SIM-001", "SIM-001", true);
+        let projection = serde_json::from_value::<EngineMessage>(json!({
+            "type":"virtual_position", "account":"SIM-001", "symbol":"SYN",
+            "virtual_id":"virtual-SYN", "state":"open", "side":"long", "quantity":"2",
+            "avg_px_open":"99.75", "realized_pnl":"0", "unrealized_pnl":null,
+            "currency":"USD", "position_ids":["P", "unseen"], "unknown":false,
+            "ts_opened":10, "ts_closed":null, "ts_event":20, "sides":null
+        }))
+        .unwrap();
+        book.apply_virtual(&projection);
+        assert_eq!(
+            book.list_of("SIM-001")[0]["owners"],
+            json!({"P":"unknown", "unseen":"unknown"})
+        );
+        let (_, mut rx) = book.snapshot_and_subscribe("SIM-001");
+        for owner in [
+            tickbrew_proto::Owner::Unknown,
+            tickbrew_proto::Owner::External,
+            tickbrew_proto::Owner::Tickbrew,
+        ] {
+            let mut msg = event(PositionEventKind::Changed, "P", "1");
+            if let EngineMessage::PositionEvent {
+                owner: value,
+                virtual_id,
+                ..
+            } = &mut msg
+            {
+                *value = owner;
+                *virtual_id = Some("virtual-SYN".into());
+            }
+            book.apply_engine(&msg);
+            let expected = json!({"P":owner, "unseen":"unknown"});
+            assert_eq!(book.list_of("SIM-001")[0]["owners"], expected);
+            if owner != tickbrew_proto::Owner::Unknown {
+                assert_eq!(rx.try_recv().unwrap()["position"]["owners"], expected);
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        book.apply_virtual(&projection);
+        assert!(rx.try_recv().is_err());
     }
 
     fn states(book: &PositionBook) -> Vec<(String, PositionState)> {
