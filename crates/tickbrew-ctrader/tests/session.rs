@@ -1978,6 +1978,89 @@ async fn blocked_write_ends_the_connection_and_is_never_resent() {
     );
 }
 
+// S2: a write that starts late in the silence timeout and blocks does not extend the deadline.
+#[tokio::test]
+async fn blocked_write_started_late_ends_at_the_silence_deadline() {
+    const RECONCILE: u32 = P::ProtoOaReconcileReq as u32;
+    let silence = Duration::from_secs(4);
+    let order = ProtoOaNewOrderReq {
+        comment: Some("x".repeat(15 << 20)),
+        ..new_order("O-late")
+    };
+    let s = spawn(Script {
+        silent: vec![P::ProtoOaVersionReq as u32],
+        stall: Some(RECONCILE),
+        ..Script::default()
+    })
+    .await;
+    let dir = scratch();
+    let session = Session::connect(
+        SessionConfig {
+            silence_timeout: silence,
+            request_timeout: Duration::from_secs(20),
+            ..cfg(&s)
+        },
+        creds(&dir),
+    )
+    .await
+    .unwrap();
+    let mut events = session.subscribe_events();
+    // The last frame of the connection: an unsolicited one, so its time is known here.
+    s.push(wrap(
+        P::ProtoOaVersionRes as u32,
+        &ProtoOaVersionRes::default(),
+        None,
+    ));
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Other(_)).then_some(())
+    })
+    .await;
+    let last_frame = Instant::now();
+    // The server stops reading, and so sends nothing more.
+    let reconcile = tokio::spawn({
+        let session = session.clone();
+        async move { session.reconcile().await }
+    });
+    wait_until(|| s.count(RECONCILE) == 1).await;
+    // The time itself is what is tested: the write starts after three quarters of the timeout.
+    tokio::time::sleep((silence * 3 / 4).saturating_sub(last_frame.elapsed())).await;
+    let write_started = Instant::now();
+    let mut big = pin!(session.request_with_id("O-late", T_NEW_ORDER, &order));
+    hand_over(big.as_mut()).await;
+
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Disconnected).then_some(())
+    })
+    .await;
+    let (since_frame, since_write) = (last_frame.elapsed(), write_started.elapsed());
+    // Counted from the write, the link would be lost about seven seconds after the last frame.
+    assert!(
+        since_frame >= silence - Duration::from_millis(500)
+            && since_frame < silence + Duration::from_millis(1500),
+        "lost {since_frame:?} after the last frame"
+    );
+    assert!(
+        since_write < silence - Duration::from_secs(1),
+        "lost {since_write:?} after the write started"
+    );
+    // The order was taken and written in part: its outcome is unknown, and the server never has it whole.
+    assert!(matches!(
+        big.await,
+        Err(SessionError::UnknownOutcome {
+            reason: UnknownReason::ConnectionLost,
+            ..
+        })
+    ));
+    assert!(reconcile.await.unwrap().is_err());
+    wait_for(&mut events, |e| {
+        matches!(e, SessionEvent::Connected).then_some(())
+    })
+    .await;
+    s.resume();
+    wait_until(|| s.active_connections() == 1).await;
+    assert_eq!(s.count(T_NEW_ORDER), 0, "the write did not block");
+}
+
 // The fake server's stall: a resume called before it cancels nothing, and a kick still ends the connection.
 #[tokio::test]
 async fn a_stall_outlives_an_earlier_resume_and_heeds_a_kick() {

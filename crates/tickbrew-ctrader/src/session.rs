@@ -2063,6 +2063,63 @@ mod silence_tests {
         assert!(matches!(ended, Poll::Ready(End::Lost)));
     }
 
+    // S2: a ping that is there when the deadline passes is a frame like any other: the silence counts from it.
+    #[tokio::test]
+    async fn ping_already_there_keeps_the_link_and_restarts_the_silence() {
+        let silence = Duration::from_millis(400);
+        let (client, venue) = duplex(1 << 20);
+        let (mut ws, mut venue) = pipe(client, venue, 128 << 10).await;
+        let (shared, _events) = shared();
+        let cfg = config(silence);
+        let (_tx, mut rx) = mpsc::channel(1);
+        let (mut pending, mut spots) = (HashMap::new(), Spots::new());
+        let mut serving = pin!(serve(
+            &mut ws,
+            &mut rx,
+            &mut pending,
+            &mut spots,
+            &shared,
+            &cfg
+        ));
+        assert!(poll_once(serving.as_mut()).await.is_pending());
+        venue.send(Ws::Ping(Vec::new().into())).await.unwrap();
+        pass(silence).await;
+        for _ in 0..5 {
+            assert!(
+                poll_once(serving.as_mut()).await.is_pending(),
+                "the link was lost with a ping there"
+            );
+            yield_now().await;
+        }
+        // Its answer shows that the ping was read.
+        let answered = timeout(Duration::from_secs(2), async {
+            while let Some(Ok(frame)) = venue.next().await {
+                if matches!(frame, Ws::Pong(_)) {
+                    return true;
+                }
+            }
+            false
+        });
+        assert!(answered.await.expect("no answer to the ping"));
+        // Well within a timeout counted from the ping.
+        pass(silence / 4).await;
+        for _ in 0..3 {
+            assert!(
+                poll_once(serving.as_mut()).await.is_pending(),
+                "the silence did not count from the ping"
+            );
+            yield_now().await;
+        }
+        // Silence after it still ends the link.
+        pass(silence).await;
+        let mut ended = poll_once(serving.as_mut()).await;
+        if ended.is_pending() {
+            yield_now().await;
+            ended = poll_once(serving.as_mut()).await;
+        }
+        assert!(matches!(ended, Poll::Ready(End::Lost)));
+    }
+
     // S2: frames that keep coming do not keep the other branches waiting.
     #[tokio::test]
     async fn flood_of_frames_does_not_keep_a_request_waiting() {

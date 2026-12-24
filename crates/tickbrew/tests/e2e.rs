@@ -6372,3 +6372,72 @@ fn cli_reads_and_watches_venue_link_and_sees_link_loss() {
         "expected no extra link message after unknown"
     );
 }
+
+#[test]
+fn cli_reads_and_watches_venue_link_after_an_account_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut stub, _listener) = stub_server(dir.path());
+    let old_cli_path = "adapter:/sim/TickBrew/sim/SIM-001/link";
+    let account = "adapter:/sim/Renamed/sim/SIM-001";
+    let cli_path = "adapter:/sim/Renamed/sim/SIM-001/link";
+    let old_http_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/link";
+    let http_path = "/v1/ns/adapter/sim/Renamed/sim/SIM-001/link";
+    let wait_for_200 = |path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.get(path, Some("dev-alice")).0 != 200 {
+            assert!(Instant::now() < deadline, "{path} was not served");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let link_line = |state: &str, ts_event: u64| json!({"v":1,"type":"account_link","account":"SIM-001","state":state,"connected":true,"ts_event":ts_event});
+
+    writeln!(stub.writer, "{}", link_line("catching_up", 5)).unwrap();
+    wait_for_200(old_http_path);
+    let mut renamed = EngineConfig::dev().account_infos().remove(0);
+    renamed.broker = "Renamed".into();
+    stub.send(&EngineMessage::AccountUpdate {
+        account: renamed,
+        instruments: EngineConfig::dev().instrument_infos(),
+    });
+    wait_for_200(http_path);
+
+    let kept = cli_run(server.addr, "dev-alice", &["read", cli_path]);
+    assert_eq!(kept.status.code(), Some(0), "{kept:?}");
+    assert!(kept.stderr.is_empty(), "{kept:?}");
+    assert_eq!(
+        one_json_line(&kept.stdout, "stdout"),
+        json!({"path":account,"state":"catching_up","connected":true,"ts_event":5})
+    );
+
+    // Nobody owns the old name any more, and authorization runs before the account is looked up: `forbidden`,
+    // as for any unknown account, so names cannot be enumerated.
+    let old = cli_run(server.addr, "dev-alice", &["read", old_cli_path]);
+    assert_eq!(old.status.code(), Some(3), "{old:?}");
+    assert!(old.stdout.is_empty(), "{old:?}");
+    assert_eq!(
+        one_json_line(&old.stderr, "stderr")["error"]["code"],
+        "forbidden"
+    );
+
+    let mut watch = CliWatch::start(server.addr, "dev-alice", cli_path);
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"catching_up","connected":true,"ts_event":5})
+    );
+    writeln!(stub.writer, "{}", link_line("current", 6)).unwrap();
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"current","connected":true,"ts_event":6})
+    );
+
+    stub.writer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(stub);
+    assert_eq!(
+        watch.next(),
+        json!({"type":"link","path":account,"state":"unknown","connected":false,"ts_event":6})
+    );
+    assert!(
+        watch.child.try_wait().unwrap().is_none(),
+        "watch exited unexpectedly"
+    );
+}
