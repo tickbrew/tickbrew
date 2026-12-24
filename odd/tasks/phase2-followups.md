@@ -9,7 +9,7 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
 
 - **S1 - One new close after the catch-up.** Minor: "a panic close that adopted another one's close after the catch-up may send one extra close when the
   venue refuses it, against `docs/reconnect-reconciliation.md` § Panic close". After the catch-up, a position gets one new close in total from all the panic
-  closes that run at once; if the venue refuses it, none sends another unless the position changed. What already holds stays: a client's close that is refused gets
+  closes that went through that catch-up; if the venue refuses it, none sends another unless the position changed. One that starts after the catch-up is a new request (L4). What already holds stays: a client's close that is refused gets
   one close from the panic close; a close sent before the end of the catch-up and refused after it gets one new close.
 - **S2 - Silence and blocked writes.** Minor: "the write deadline of the silence probe counts from the last frame, and no test covers a blocked write".
   The deadline stays (counting from the write would double the time to notice a dead link); the contract now says so. A frame already there when the time
@@ -23,10 +23,11 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
 
 | Task | Specs | Class, route and turn | Risk | Status |
 | --- | --- | --- | --- | --- |
-| F1 | S1 | delicate; writer B (Gemini Neon high), reviewer Claude Sonnet | item 4 | in progress |
+| F1 | S1 | delicate; writer B (Gemini Neon high), reviewer Claude Sonnet | item 4 | done: `514517e`, `d8a4f53` |
 | F2 | S2 | delicate; writer A (Claude Sonnet high), reviewer Gemini Neon | item 4 | in progress |
-| F3 | S4 | bounded; writer B (Gemini Neon high), reviewer Claude Sonnet | none | pending |
+| F3 | S4 | bounded; writer B (Gemini Neon high), reviewer Claude Sonnet | none | done: `2763785` |
 | F4 | S3 | orchestrator, contract text | none | done with this document |
+| F5 | S1 | delicate; writer Claude Sonnet high (turn skipped for quota, L5), reviewer Gemini Neon | item 4 | in progress |
 
 ## Log
 
@@ -34,3 +35,14 @@ The safety invariants S2 of `odd/tasks/phase2-clx-netting.md` still hold: nothin
   medidas: Claude y Gemini se turnan para escribir, revisa el otro, y cada tarea deja su fila en docs/progress/writer-units.csv."
 - **L2 (2026-12-24, orchestrator).** Turns: the last unit of each class in the ledger was written by Claude (T11f1 delicate, T11f2 bounded), so each class starts with B. F1 and F2
   run at the same time: one is on agy and they touch different crates.
+- **L3 (2026-12-24, orchestrator).** F1 `514517e` (Gemini Neon): the review by Sonnet traced three majors, two of them worse than the minor being fixed: a position could stay open without any close, when the refused close was
+  older than the end of the catch-up or had been sent for another volume. Corrected in `d8a4f53` with one question to the registry (was the newest close after the catch-up refused for the side and volume the position has now?);
+  each of the three had a test that failed first. Recheck: fixed, acceptable. F3 `2763785` (Gemini Neon), tests only: no defect in the product; review acceptable. F2 `0ad470f` (Claude Sonnet): the review by Neon found
+  that a large frame could still lose to the deadline, that a write could win over a frame already there (older), and that the blocked write test depended on the speed of the machine. Corrected in `3f375aa`.
+  Suite at `3f375aa`: 1252 passed, 0 failed, 7 of 7 Valkey, clippy and fmt clean.
+- **L4 (2026-12-24, orchestrator).** Independent verifier of S1 (Claude Sonnet, because Gemini wrote it): every claim PASS except one FAIL, a panic close that starts after the catch-up while an older one still runs sends its
+  own close when the one it adopted is refused. Decision: that is a new request of the user and trying again is the safe side; the contract and S1 now say it, the code does not change.
+  Left open, all rare and none reported as `closed`: a volume that returns to its old value after another close was refused, with the other panic close already over, gets no new close; a panic close whose action was left as
+  `left_unknown_owner` does not show the refusal another one got; a write that starts before the silence deadline and is still blocked when it passes loses the link even with a frame there.
+- **L5 (2026-12-24, maintainer, verbatim).** "Usa Sonnet lo mas que puedas para escribir, ya que es la cuota mas próxima a vencer semenal..  cuando se refresque, vuelve a usar el modelo de intercambio entre Gemini / Claude
+  recurrente..." Until the weekly Claude quota resets (about 17:00 today) the writer is Sonnet; then the turns of rule 6 of `CLAUDE.md` continue. First use: F5, the first two open cases of L4.

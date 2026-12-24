@@ -181,8 +181,9 @@ proves it with a test and turns it off (`0`).
   action, not a resend. What the plan knew before the catch-up decides nothing: a position with the same volume as before may have flipped its side, closed and
   opened again, or turned out to be TickBrew's own, and it gets its one new close too. A close adopted from a client that was refused meanwhile adds no second one. An
   order that was left because its owner was unknown is canceled if the catch-up brings TickBrew's label. After that one, only a change (side, volume, or a close that
-  filled in part) asks for another, so a venue that refuses is not asked again and again; this holds too for a panic close that adopted the new close of another
-  panic close: when the venue refuses it, neither sends a second one. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
+  filled in part) asks for another, so a venue that refuses is not asked again and again; this holds too among the panic closes
+  that went through the same catch-up: when the venue refuses the newest close one of them sent after it, for the side and volume the position still has, none of them sends another, also when a
+  client's close of the same volume was refused in between. A panic close that starts after the catch-up is a new request: it may send a close of its own. Each action keeps its own result. The phase never ends on the result of a close before this last plan has run. A position that is still open at the deadline
   is never reported as `closed`.
 - An account that is not `current` with its link up, either when its own part of the panic close ended or when the whole panic close ends, is listed in
   `incomplete_accounts` of the last `clx_summary` line: `[{"account","reason"}]`, omitted when empty; reasons are short fixed
