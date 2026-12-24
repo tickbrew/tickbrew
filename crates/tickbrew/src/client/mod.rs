@@ -51,6 +51,7 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>                            one account (read only)
   adapter:/<account>/settings                   account settings (watch: every change; owner-only set)
   adapter:/<account>/balance                    the balance NautilusTrader reported (watch: every change)
+  adapter:/<account>/link                       whether the engine's broker link is up and its picture current (watch: every change)
   adapter:/<account>/orders                     orders (watch: snapshot, then order_update)
   adapter:/<account>/orders/<order command_id>  one order (watch: snapshot, then order_update)
   adapter:/<account>/external_orders            external working orders (watch: snapshot, then external_order_update)

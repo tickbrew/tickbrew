@@ -2143,6 +2143,65 @@ fn recovery_working_order(id: i64, price: f64) -> ProtoOaOrder {
     order
 }
 
+// S13: the venue link state of the account is announced on its own, with no order or position to report.
+#[test]
+fn a_cut_link_and_its_recovery_are_announced_without_any_trading_command() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let d = direct(ProtoOaAccountType::Hedged, &[]);
+    d.venue.server.set_replace(recovery_responses(
+        ProtoOaReconcileRes {
+            ctid_trader_account_id: 1,
+            ..Default::default()
+        },
+        &[],
+    ));
+    let is_link = |m: &Value, state: &str, connected: bool| {
+        m["type"] == "account_link" && m["state"] == state && m["connected"] == connected
+    };
+    let mut line = Line::connect(&d.engine.socket);
+    let replay = line.settle();
+    let links: Vec<_> = replay
+        .iter()
+        .filter(|m| m["type"] == "account_link")
+        .collect();
+    // One line, for the cTrader account only: the simulated SIM-001 has no link.
+    assert_eq!(links.len(), 1, "{replay:?}");
+    assert_eq!(links[0]["account"], "CT-1");
+    assert!(is_link(links[0], "current", true), "{replay:?}");
+    let position = |kind: &str| replay.iter().position(|m| m["type"] == kind).unwrap();
+    assert!(position("account_update") < position("account_link"));
+    // Part of the replay, in its place: not a line that happens to arrive after it.
+    assert!(
+        position("account_link") < position("account_settings"),
+        "{replay:?}"
+    );
+
+    d.venue.server.kick();
+    let mut messages = line.read_until(|m| is_link(m, "current", true));
+    messages.extend(line.settle());
+    let links: Vec<_> = messages
+        .iter()
+        .filter(|m| m["type"] == "account_link")
+        .collect();
+    assert!(links.iter().all(|m| m["account"] == "CT-1"), "{messages:?}");
+    let cut = links
+        .iter()
+        .position(|m| is_link(m, "catching_up", false))
+        .unwrap_or_else(|| panic!("the cut link was not announced: {links:?}"));
+    assert!(cut + 1 < links.len(), "{links:?}");
+    assert!(is_link(links.last().unwrap(), "current", true), "{links:?}");
+    // Never the same pair twice in a row.
+    for pair in links.windows(2) {
+        assert!(
+            pair[0]["state"] != pair[1]["state"] || pair[0]["connected"] != pair[1]["connected"],
+            "{links:?}"
+        );
+    }
+    for request in TRADING_TYPES {
+        assert_eq!(d.venue.count(request), 0);
+    }
+}
+
 // S2/S4/S13: recovered fills use the ordinary event path and survive a fresh startup.
 #[test]
 fn lost_link_recovers_changed_closed_and_new_positions_and_an_unknown_submit_once() {

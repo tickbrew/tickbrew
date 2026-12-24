@@ -73,10 +73,11 @@ enum Target {
     Account(Vec<String>, Below),
 }
 
-/// The objects below an account, owned by the kernel (`orders`, `positions`, `instruments`, `balance`).
+/// The objects below an account, owned by the kernel (`orders`, `positions`, `instruments`, `balance`, `link`).
 enum Below {
     Account,
     Balance,
+    Link,
     Settings,
     Orders,
     Order(String),
@@ -154,6 +155,7 @@ impl Adapter {
         let below = match tail {
             [] => Below::Account,
             [g] if g == "balance" => Below::Balance,
+            [g] if g == "link" => Below::Link,
             [g] if g == "settings" => Below::Settings,
             [g] if g == "orders" => Below::Orders,
             [g, id] if g == "orders" => Below::Order(id.clone()),
@@ -550,11 +552,11 @@ impl Adapter {
             Submitted::CloseInFlight => Err(ApiError::conflict(
                 "another close of this position is in flight",
             )),
-            Submitted::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            Submitted::LinkDown => Err(link_down()),
             Submitted::New(order) => {
-                // One write, never repeated: a failed or lost write ends as `unknown`.
+                // One write, never repeated: a failed or lost write ends as `unknown`. The books refuse from the
+                // moment a write fails; a record taken just before may find its line not queued, and ends
+                // `unknown` too, as its 202 allows. The same holds for the commands and cancels below.
                 self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
                 let id = order.command_id.clone();
@@ -649,9 +651,7 @@ impl Adapter {
                 "unknown order {order_command_id}"
             ))),
             Dispatched::Refused(why) => Err(ApiError::conflict(why)),
-            Dispatched::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            Dispatched::LinkDown => Err(link_down()),
             Dispatched::New(order, command) => {
                 self.engine.send_line(line);
                 let orders = Arc::clone(&self.orders);
@@ -698,9 +698,7 @@ impl Adapter {
                 "unknown external order {order_id}"
             ))),
             CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
-            CancelDispatched::LinkDown => Err(ApiError::engine_unavailable(
-                "the engine link is down; the command was not forwarded",
-            )),
+            CancelDispatched::LinkDown => Err(link_down()),
             CancelDispatched::New(record) => {
                 self.engine.send_line(line);
                 let external_orders = Arc::clone(&self.external_orders);
@@ -715,6 +713,10 @@ impl Adapter {
             }
         }
     }
+}
+
+fn link_down() -> ApiError {
+    ApiError::engine_unavailable("the engine link is down; the command was not forwarded")
 }
 
 /// `<kind>/<symbol>` of a submit's `"instrument"`, relative to the account: the symbol is one percent-encoded
@@ -808,11 +810,12 @@ impl Module for Adapter {
                 | Below::Positions
                 | Below::RawPositions
                 | Below::Balance
+                | Below::Link
                 | Below::Settings
                 | Below::Quotes(..),
             ) => Ok(Requirement::Right(Right::Read)),
             (Op::Watch, _) => Err(ApiError::not_found(
-                "only orders, external_orders, positions, balance, settings and quotes can be watched",
+                "only orders, external_orders, positions, balance, link, settings and quotes can be watched",
             )),
             // The op decides the right: grant and revoke are owner-only, submit needs `execute`. A wrong op for
             // the path is rejected by `exec`, after authorization.
@@ -855,6 +858,13 @@ impl Module for Adapter {
             Target::Account(name, below) => (name, below),
         };
         let account = self.account(&name)?;
+        // The read bodies that show the account's picture say how old it can be.
+        let with_link = |mut body: Value| {
+            if let Some(link) = self.directory.link(&account.wire_id) {
+                body["link"] = link;
+            }
+            body
+        };
         match below {
             Below::Account => {
                 let mut out = json!({
@@ -865,7 +875,7 @@ impl Module for Adapter {
                 if account.owner == caller.user {
                     out["grants"] = Value::Array(self.grants_json(&account));
                 }
-                Ok(out)
+                Ok(with_link(out))
             }
             Below::Settings => self
                 .directory
@@ -875,7 +885,17 @@ impl Module for Adapter {
                 .directory
                 .balance(&account.key)
                 .ok_or_else(|| ApiError::not_found("no balance reported yet")),
-            Below::Orders => Ok(json!({"orders": self.orders.orders_of(&account.key)})),
+            Below::Link => {
+                let mut body = self
+                    .directory
+                    .link(&account.wire_id)
+                    .ok_or_else(|| ApiError::not_found("no link reported yet"))?;
+                body["path"] = json!(account.key);
+                Ok(body)
+            }
+            Below::Orders => Ok(with_link(
+                json!({"orders": self.orders.orders_of(&account.key)}),
+            )),
             Below::ExternalOrders => Ok(json!({
                 "external_orders": self.external_orders.list_of(&account.key)
             })),
@@ -887,10 +907,12 @@ impl Module for Adapter {
                     ))),
                 }
             }
-            Below::Positions => Ok(json!({"positions": self.positions.list_of(&account.key)})),
-            Below::RawPositions => {
-                Ok(json!({"positions": self.positions.positions_of(&account.key)}))
-            }
+            Below::Positions => Ok(with_link(
+                json!({"positions": self.positions.list_of(&account.key)}),
+            )),
+            Below::RawPositions => Ok(with_link(
+                json!({"positions": self.positions.positions_of(&account.key)}),
+            )),
             Below::Position(_) => Err(ApiError::not_found("not readable")),
             Below::Order(order_id) => match self.orders.order_of_account(&account.key, &order_id) {
                 Some(order) => Ok(json!({"order": order})),
@@ -1004,6 +1026,16 @@ impl Module for Adapter {
             }
             Below::Balance => {
                 let (last, rx) = self.directory.balance_and_subscribe(&account.key);
+                Ok(WatchSource {
+                    initial: last.into_iter().collect(),
+                    rx,
+                    conflate_ms: None,
+                })
+            }
+            Below::Link => {
+                let (last, rx) = self
+                    .directory
+                    .link_and_subscribe(&account.key, &account.wire_id);
                 Ok(WatchSource {
                     initial: last.into_iter().collect(),
                     rx,
@@ -4177,5 +4209,416 @@ mod netting_tests {
             .await;
         assert!(e2_watch.rx.try_recv().is_err());
         assert!(e2_late_watch.rx.try_recv().is_err());
+    }
+
+    fn link_line(state: &str, connected: bool, ts_event: u64) -> Value {
+        json!({"v":1,"type":"account_link","account":"SIM-001","state":state,
+            "connected":connected,"ts_event":ts_event})
+    }
+
+    fn link_message(state: &str, connected: bool, ts_event: u64) -> Value {
+        json!({"type":"link","path":ACCOUNT,"state":state,"connected":connected,"ts_event":ts_event})
+    }
+
+    impl Fixture {
+        async fn read_account(&self) -> Value {
+            let caller = Caller {
+                user: "alice".into(),
+            };
+            self.adapter.read(&caller, BASE, "").await.unwrap()
+        }
+
+        /// The bodies of the account, `positions`, `raw_positions` and `orders`, in that order.
+        async fn bodies_with_link(&self) -> Vec<Value> {
+            vec![
+                self.read_account().await,
+                self.read("positions").await,
+                self.read("raw_positions").await,
+                self.read("orders").await,
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_is_read_as_the_engine_reported_it() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        let missing = f
+            .adapter
+            .read(&caller, &format!("{BASE}/link"), "")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (
+                missing.status.as_u16(),
+                missing.code,
+                missing.message.as_str()
+            ),
+            (404, "not_found", "no link reported yet")
+        );
+        f.engine(&[link_line("current", false, 5)]).await;
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"current","connected":false,"ts_event":5})
+        );
+        f.engine(&[link_line("incomplete", true, 6)]).await;
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"incomplete","connected":true,"ts_event":6})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_watch_gets_the_last_value_then_each_change_and_no_repeat() {
+        let mut f = Fixture::new().await;
+        let mut early = f.watch("link").await;
+        assert!(early.initial.is_empty());
+        f.engine(&[link_line("catching_up", true, 5)]).await;
+        assert_eq!(
+            *early.rx.try_recv().unwrap(),
+            link_message("catching_up", true, 5)
+        );
+
+        let mut late = f.watch("link").await;
+        assert_eq!(late.initial, vec![link_message("catching_up", true, 5)]);
+        f.engine(&[link_line("catching_up", true, 5)]).await;
+        assert!(early.rx.try_recv().is_err());
+        assert!(late.rx.try_recv().is_err());
+        f.engine(&[link_line("current", true, 6)]).await;
+        assert_eq!(
+            *early.rx.try_recv().unwrap(),
+            link_message("current", true, 6)
+        );
+        assert_eq!(
+            *late.rx.try_recv().unwrap(),
+            link_message("current", true, 6)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_engine_link_makes_the_venue_link_unknown_once() {
+        let mut f = Fixture::new().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let mut watch = f.watch("link").await;
+        f.lose_link().await;
+        assert_eq!(
+            *watch.rx.try_recv().unwrap(),
+            link_message("unknown", false, 5)
+        );
+        assert!(watch.rx.try_recv().is_err(), "published once");
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"unknown","connected":false,"ts_event":5})
+        );
+        assert_eq!(
+            f.read("positions").await["link"],
+            json!({"state":"unknown","connected":false,"ts_event":5})
+        );
+
+        f.reconnect().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        assert_eq!(
+            *watch.rx.try_recv().unwrap(),
+            link_message("current", true, 5)
+        );
+        assert_eq!(f.read("link").await["state"], "current");
+    }
+
+    /// The engine's side of the socket under a second handle: it writes without yielding to the Gateway's
+    /// tasks, and `shutdown(Read)` on it makes the Gateway's next write fail while the engine can still write.
+    fn peer_socket(
+        from_gateway: &mut Lines<BufReader<OwnedReadHalf>>,
+    ) -> std::os::unix::net::UnixStream {
+        use std::os::fd::AsFd;
+        let half = from_gateway.get_mut().get_mut();
+        let socket: &tokio::net::UnixStream = half.as_ref();
+        socket.as_fd().try_clone_to_owned().unwrap().into()
+    }
+
+    /// Writes `line(n)` every few milliseconds until the Gateway closes its side.
+    async fn keep_sending(mut peer: std::os::unix::net::UnixStream, line: impl Fn(u64) -> Value) {
+        use std::io::Write;
+        for n in 0.. {
+            if peer.write_all(format!("{}\n", line(n)).as_bytes()).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_declares_the_loss_once_after_the_last_line_of_the_engine() {
+        use std::io::Write;
+        for round in 0..30 {
+            let mut f = Fixture::new().await;
+            f.engine(&[link_line("current", true, 5)]).await;
+            let mut watch = f.watch("link").await;
+            let Fixture {
+                link,
+                directory,
+                to_gateway,
+                mut from_gateway,
+                ..
+            } = f;
+            let mut peer = peer_socket(&mut from_gateway);
+            // Nothing yields between these writes and the failing one: the Gateway has not read them yet.
+            let last = format!(
+                "{}\n{}\n",
+                link_line("incomplete", true, 6),
+                link_line("catching_up", true, 7)
+            );
+            peer.write_all(last.as_bytes()).unwrap();
+            // Either the engine is gone, or it only stopped reading and keeps its write side open.
+            let _open = if round % 2 == 0 {
+                drop((to_gateway, from_gateway, peer));
+                None
+            } else {
+                peer.shutdown(std::net::Shutdown::Read).unwrap();
+                Some((to_gateway, from_gateway, peer))
+            };
+            assert!(link.send_line("{}".into()), "round {round}");
+
+            for expected in [
+                link_message("incomplete", true, 6),
+                link_message("catching_up", true, 7),
+                link_message("unknown", false, 7),
+            ] {
+                let got = tokio::time::timeout(Duration::from_secs(2), watch.rx.recv())
+                    .await
+                    .expect("a link message")
+                    .unwrap();
+                assert_eq!(*got, expected, "round {round}");
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), watch.rx.recv())
+                    .await
+                    .is_err(),
+                "nothing after unknown, round {round}"
+            );
+            assert_eq!(
+                directory.link("SIM-001"),
+                Some(json!({"state":"unknown","connected":false,"ts_event":7})),
+                "round {round}"
+            );
+            assert!(!link.send_line("{}".into()), "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_engine_that_stops_reading_but_keeps_sending_loses_the_link_within_the_bound() {
+        let mut f = Fixture::new().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let mut watch = f.watch("link").await;
+        let peer = peer_socket(&mut f.from_gateway);
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(f.link.send_line("{}".into()));
+        // The send returns only when the Gateway has closed the socket: it stopped reading.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            keep_sending(peer, |n| link_line("current", true, 10 + n)),
+        )
+        .await
+        .expect("the link is still read");
+
+        assert_eq!(f.read("link").await["state"], "unknown");
+        assert!(!f.orders.link_is_up());
+        let mut last = None;
+        while let Ok(message) = watch.rx.try_recv() {
+            last = Some(message);
+        }
+        assert_eq!(last.expect("link messages")["state"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn a_command_after_a_failed_write_is_refused_before_the_loss_is_declared() {
+        const WATCHED: [&str; 5] = [
+            "orders",
+            "orders/0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c0001",
+            "external_orders",
+            "external_orders/E1",
+            "positions",
+        ];
+        let mut f = Fixture::new().await;
+        f.engine(&[
+            ext_order("E1", "working", 100, Value::Null),
+            position("opened", "P1", "2", 10, None),
+        ])
+        .await;
+        f.exec(
+            "external_orders/E1",
+            json!({"op":"cancel","command_id":id(9)}),
+        )
+        .await
+        .unwrap();
+        f.sent().await;
+        f.engine_refuses(&id(9)).await;
+        let limit = json!({"op":"submit","command_id":id(1),"instrument":"cfd/SYN","side":"sell",
+            "order_type":"limit","quantity":"2","price":"101.00"});
+        f.exec("orders", limit).await.unwrap();
+        f.sent().await;
+        f.engine(&[
+            json!({"v":1,"type":"order_event","event":"accepted","status":"accepted",
+            "command_id":id(1),"account":"SIM-001","symbol":"SYN","client_order_id":"O-1",
+            "filled_qty":"0","ts_event":20,"ts_init":20}),
+        ])
+        .await;
+
+        let mut watches = Vec::new();
+        let mut before = Vec::new();
+        for tail in WATCHED {
+            watches.push(f.watch(tail).await);
+            before.push(f.read(tail).await);
+        }
+        assert_eq!(
+            before[3]["external_order"]["cancel"]["state"],
+            json!("refused")
+        );
+
+        let peer = peer_socket(&mut f.from_gateway);
+        peer.shutdown(std::net::Shutdown::Read).unwrap();
+        // The engine keeps sending, so the Gateway is still reading its last lines.
+        let engine = tokio::spawn(keep_sending(
+            peer,
+            |n| json!({"v":1,"type":"pong","nonce":n}),
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while f.link.send_line("{}".into()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the write fails");
+
+        let order = format!("orders/{}", id(1));
+        let commands = [
+            (
+                "orders".to_owned(),
+                json!({"op":"submit","command_id":id(2),"instrument":"cfd/SYN","side":"sell",
+                    "order_type":"market","quantity":"1"}),
+            ),
+            ("positions/P1".to_owned(), close(&id(3))),
+            (order.clone(), json!({"op":"cancel","command_id":id(4)})),
+            (
+                order,
+                json!({"op":"modify","command_id":id(5),"price":"102.00"}),
+            ),
+            (
+                "external_orders/E1".to_owned(),
+                json!({"op":"cancel","command_id":id(6)}),
+            ),
+        ];
+        let refused = Err((503, "engine_unavailable".to_owned()));
+        // The second round is the retry: the same answer, as nothing was recorded the first time.
+        for round in 0..2 {
+            for (tail, body) in &commands {
+                assert_eq!(
+                    f.exec(tail, body.clone()).await,
+                    refused,
+                    "{tail} {body} round {round}"
+                );
+            }
+        }
+        for ((tail, before), watch) in WATCHED.iter().zip(&before).zip(&mut watches) {
+            // The loss is not declared yet: every record still reads as it did.
+            assert_eq!(&f.read(tail).await, before, "{tail}");
+            assert!(watch.rx.try_recv().is_err(), "{tail}: nothing published");
+        }
+        for n in 2..=6 {
+            assert!(f.orders.reserve_clx(&id(n)), "{n} is not reserved");
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), engine)
+            .await
+            .expect("the link is lost")
+            .unwrap();
+        assert_eq!(f.order(&id(1)).await["state"], "unknown");
+        assert_eq!(f.order(&id(1)).await["commands"], json!([]));
+        let external = f.read("external_orders/E1").await;
+        assert_eq!(external["external_order"]["state"], "unknown");
+        assert_eq!(
+            external["external_order"]["cancel"],
+            before[3]["external_order"]["cancel"]
+        );
+        assert_eq!(
+            f.read("orders").await["orders"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bodies_carry_the_link_only_when_the_account_has_one() {
+        let mut f = Fixture::new().await;
+        let today = vec![
+            json!({"path":ACCOUNT,"adapter":"sim","broker":"TickBrew","environment":"sim",
+                "account":"SIM-001","owner":"alice","oms":"hedging","currency":"USD","grants":[]}),
+            json!({"positions":[]}),
+            json!({"positions":[]}),
+            json!({"orders":[]}),
+        ];
+        assert_eq!(f.bodies_with_link().await, today);
+
+        let mut watches = [
+            f.watch("positions").await,
+            f.watch("raw_positions").await,
+            f.watch("orders").await,
+        ];
+        f.engine(&[link_line("catching_up", false, 7)]).await;
+        let expected: Vec<Value> = today
+            .into_iter()
+            .map(|mut body| {
+                body["link"] = json!({"state":"catching_up","connected":false,"ts_event":7});
+                body
+            })
+            .collect();
+        assert_eq!(f.bodies_with_link().await, expected);
+        for watch in &mut watches {
+            assert!(watch.initial[0].get("link").is_none());
+            assert!(watch.rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_needs_and_refuses_what_the_balance_does() {
+        let f = Fixture::new().await;
+        for op in [Op::Read, Op::Watch] {
+            for tail in ["link", "balance"] {
+                assert!(
+                    matches!(
+                        f.adapter.requirement(&format!("{BASE}/{tail}"), op, None),
+                        Ok(Requirement::Right(Right::Read))
+                    ),
+                    "{tail}"
+                );
+            }
+        }
+        let body = submit(&id(1), "1");
+        for tail in ["link", "balance"] {
+            assert!(matches!(
+                f.adapter
+                    .requirement(&format!("{BASE}/{tail}"), Op::Exec, Some(&body)),
+                Ok(Requirement::Right(Right::Execute))
+            ));
+        }
+        let on_balance = f.exec("balance", body.clone()).await;
+        assert_eq!(on_balance, Err((400, "invalid".to_owned())));
+        assert_eq!(f.exec("link", body).await, on_balance);
+    }
+
+    /// The link line is part of the replay: it must not end it before the external orders arrive.
+    #[tokio::test]
+    async fn a_replayed_link_line_keeps_unknown_external_orders() {
+        let mut f = Fixture::new().await;
+        let external = json!({"v":1,"type":"external_order","account":"SIM-001","symbol":"SYN",
+            "order_id":"E1","venue_order_id":"801","owner":"external","side":"buy",
+            "order_type":"limit","quantity":"1","filled_qty":"0","price":"1","trigger_price":null,
+            "state":"working","reduce_only":false,"cancel":null,"ts_event":1});
+        f.engine(std::slice::from_ref(&external)).await;
+        f.lose_link().await;
+        f.reconnect().await;
+        f.engine(&[link_line("current", true, 5)]).await;
+        let listed = f.read("external_orders").await;
+        assert_eq!(listed["external_orders"][0]["order_id"], "E1", "{listed}");
     }
 }

@@ -18,7 +18,7 @@ use tokio::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
-    sync::mpsc,
+    sync::{Notify, mpsc},
 };
 
 use crate::{
@@ -131,6 +131,46 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> anyhow::Result
     ))
 }
 
+/// After a failed write, the lines already received are still read; none for this long means none is left. It is
+/// not zero so that bytes the socket holds but the runtime has not reported yet are not missed.
+const DRAIN_QUIET: Duration = Duration::from_millis(20);
+/// The longest the lines are read after a failed write, even if the engine keeps sending.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+/// The next engine line, or `None` when the link is lost: EOF, a read error, an oversized line, silence for
+/// `idle`, or, once `write_failed` was notified (which sets `drain_until`), no further line at hand.
+async fn next_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    idle: Duration,
+    write_failed: &Notify,
+    drain_until: &mut Option<tokio::time::Instant>,
+) -> Option<String> {
+    use tokio::time::{Instant, timeout, timeout_at};
+    // A read dropped half-way loses the bytes it took: it is only dropped when `None` follows.
+    let read = read_line(reader);
+    tokio::pin!(read);
+    if drain_until.is_none() {
+        tokio::select! {
+            biased;
+            () = write_failed.notified() => *drain_until = Some(Instant::now() + DRAIN_LIMIT),
+            line = timeout(idle, &mut read) => return text(line.ok()?),
+        }
+    }
+    let until = (*drain_until)?;
+    let now = Instant::now();
+    if now >= until {
+        return None;
+    }
+    text(timeout_at(until.min(now + DRAIN_QUIET), read).await.ok()?)
+}
+
+fn text(line: anyhow::Result<Line>) -> Option<String> {
+    match line {
+        Ok(Line::Text(line)) => Some(line),
+        Ok(Line::Eof) | Err(_) => None,
+    }
+}
+
 async fn connect_socket(path: &Path, timeout: Duration) -> anyhow::Result<UnixStream> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -200,8 +240,9 @@ impl Handshake {
     /// Engine `account_update` and `account_balance` messages feed `directory`; `quote`, `command_received`,
     /// `order_event`, `position_event` and `error` messages are applied to `market`, `orders` and `positions`
     /// (the books file by the account's canonical name); when the connection ends every non-terminal order and
-    /// every open position becomes `unknown`. A market order a conversion creates gets the same `order_deadline`
-    /// as a submit, counted from its creation.
+    /// every open position becomes `unknown`. The reader task alone declares that loss, once, after the last line
+    /// it applied; a failed write only makes new commands be refused and tells the reader to finish. A market
+    /// order a conversion creates gets the same `order_deadline` as a submit, counted from its creation.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         self,
@@ -228,11 +269,11 @@ impl Handshake {
         orders.set_link_up();
         external_orders.begin_replay();
 
-        let writer_link = link.clone();
         let reader_link = link.clone();
+        let write_failed = Arc::new(Notify::new());
+        let report_failure = Arc::clone(&write_failed);
         let writer_orders = Arc::clone(&orders);
         let writer_external_orders = Arc::clone(&external_orders);
-        let writer_positions = Arc::clone(&positions);
         let writer = tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
                 if write_half
@@ -240,10 +281,12 @@ impl Handshake {
                     .await
                     .is_err()
                 {
-                    writer_orders.link_lost();
-                    writer_external_orders.link_lost();
-                    writer_positions.link_lost();
-                    writer_link.link_lost();
+                    // The books first, so that no command is recorded that cannot be sent; then the queue,
+                    // closed before the reader hears of it: from there every send reports the failure.
+                    writer_orders.set_link_down();
+                    writer_external_orders.set_link_down();
+                    rx.close();
+                    report_failure.notify_one();
                     return;
                 }
             }
@@ -267,18 +310,22 @@ impl Handshake {
         });
 
         tokio::spawn(async move {
+            let mut drain_until = None;
             loop {
                 // A buffered burst never touches the socket, so tokio's cooperative budget would
                 // not force this task off the current-thread runtime and watch sessions (and their
                 // conflation timers) would starve. Spend one budget unit per line: the task yields
                 // when the budget runs out, in order and without dropping or resending anything.
                 tokio::task::coop::consume_budget().await;
-                let line =
-                    match tokio::time::timeout(timing.idle_timeout, read_line(&mut reader)).await {
-                        Ok(Ok(Line::Text(line))) => line,
-                        // EOF, a read error, an oversized line or silence: the link is lost.
-                        _ => break,
-                    };
+                let next = next_line(
+                    &mut reader,
+                    timing.idle_timeout,
+                    &write_failed,
+                    &mut drain_until,
+                );
+                let Some(line) = next.await else {
+                    break;
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -328,6 +375,16 @@ impl Handshake {
                     }) => {
                         external_orders.note_other_message(true);
                         directory.set_balance(&account, &currency, &balance, ts_event);
+                    }
+                    Ok(EngineMessage::AccountLink {
+                        account,
+                        state,
+                        connected,
+                        ts_event,
+                    }) => {
+                        // Part of the replay, before the external orders, like the balance.
+                        external_orders.note_other_message(true);
+                        directory.set_link(&account, state, connected, ts_event);
                     }
                     Ok(EngineMessage::PositionEvent {
                         virtual_id,
@@ -517,9 +574,13 @@ impl Handshake {
                     Ok(_) | Err(_) => {}
                 }
             }
+            // Both books refuse before either marks anything: no command is recorded in between.
+            orders.set_link_down();
+            external_orders.set_link_down();
             orders.link_lost();
             external_orders.link_lost();
             positions.link_lost();
+            directory.links_lost();
             reader_link.link_lost();
             pinger.abort();
             writer.abort();

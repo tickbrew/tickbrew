@@ -11,7 +11,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tickbrew_proto::{AccountInfo, InstrumentInfo};
+use tickbrew_proto::{AccountInfo, InstrumentInfo, LinkState};
 use tokio::sync::broadcast;
 
 use crate::{
@@ -92,6 +92,9 @@ struct Inner {
     /// Last balance message by account key.
     balances: HashMap<String, Value>,
     settings: HashMap<String, Value>,
+    /// Last venue link state (`state`, `connected`, `ts_event`) by the account id of the wire, so it follows
+    /// a rename: the engine sends it again only when it changes.
+    links: HashMap<String, Value>,
 }
 
 pub struct Directory {
@@ -104,6 +107,23 @@ pub struct Directory {
 
 fn balance_topic(key: &str) -> String {
     format!("balance:{key}")
+}
+
+fn link_topic(wire_id: &str) -> String {
+    format!("link:{wire_id}")
+}
+
+/// `<account>/link`: the stored link state with the account's path.
+fn link_body(key: &str, link: &Value) -> Value {
+    let mut body = link.clone();
+    body["path"] = json!(key);
+    body
+}
+
+fn link_message(key: &str, link: &Value) -> Value {
+    let mut message = link_body(key, link);
+    message["type"] = json!("link");
+    message
 }
 
 impl Directory {
@@ -315,6 +335,68 @@ impl Directory {
             v["type"] = json!("balance");
             v
         });
+        (last, rx)
+    }
+
+    /// Stores and publishes the venue link state the engine reported for the account `wire_id`; a repeat of the
+    /// stored value publishes nothing.
+    pub fn set_link(&self, wire_id: &str, state: LinkState, connected: bool, ts_event: u64) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(key) = inner
+            .accounts
+            .iter()
+            .find(|a| a.wire_id == wire_id)
+            .map(|a| a.key.clone())
+        else {
+            return;
+        };
+        let value = json!({"state": state, "connected": connected, "ts_event": ts_event});
+        if inner.links.get(wire_id) == Some(&value) {
+            return;
+        }
+        let message = link_message(&key, &value);
+        inner.links.insert(wire_id.to_owned(), value);
+        // Published under the lock so a watch that subscribes and reads the link never misses one.
+        self.hub.publish(&link_topic(wire_id), message);
+    }
+
+    /// Without the engine nothing is known about any venue link: each known one becomes `unknown` and not
+    /// connected, keeping its `ts_event`. Calling it again publishes nothing.
+    pub fn links_lost(&self) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Inner {
+            accounts, links, ..
+        } = &mut *inner;
+        for account in accounts.iter() {
+            let Some(link) = links.get_mut(&account.wire_id) else {
+                continue;
+            };
+            if link["state"] == "unknown" {
+                continue;
+            }
+            link["state"] = json!("unknown");
+            link["connected"] = json!(false);
+            self.hub.publish(
+                &link_topic(&account.wire_id),
+                link_message(&account.key, link),
+            );
+        }
+    }
+
+    /// The `link` field of the account's read bodies.
+    pub fn link(&self, wire_id: &str) -> Option<Value> {
+        self.read().links.get(wire_id).cloned()
+    }
+
+    /// The last link state (as a watch message) and a subscription, taken together.
+    pub fn link_and_subscribe(
+        &self,
+        key: &str,
+        wire_id: &str,
+    ) -> (Option<Value>, broadcast::Receiver<Arc<Value>>) {
+        let inner = self.read();
+        let rx = self.hub.subscribe(&link_topic(wire_id));
+        let last = inner.links.get(wire_id).map(|link| link_message(key, link));
         (last, rx)
     }
 }

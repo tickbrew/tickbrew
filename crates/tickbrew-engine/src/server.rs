@@ -55,6 +55,8 @@ pub struct Shared {
 struct Retained {
     updates: Vec<(String, EngineMessage)>,
     balances: Vec<(String, EngineMessage)>,
+    /// The last venue link state of each account that has a link.
+    links: Vec<(String, EngineMessage)>,
     /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
     /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
     positions: Vec<((String, String, u64), EngineMessage)>,
@@ -158,6 +160,7 @@ impl Retained {
                 (&mut self.updates, account.account.clone())
             }
             EngineMessage::AccountBalance { account, .. } => (&mut self.balances, account.clone()),
+            EngineMessage::AccountLink { account, .. } => (&mut self.links, account.clone()),
             EngineMessage::AccountSettings { account, .. } => (&mut self.settings, account.clone()),
             _ => return,
         };
@@ -192,6 +195,7 @@ impl Retained {
         self.updates
             .iter()
             .chain(&self.balances)
+            .chain(&self.links)
             .map(|(_, m)| m)
             .chain(self.positions.iter().map(|(_, m)| m))
             .chain(self.virtuals.iter().map(|(_, m)| m))
@@ -2496,6 +2500,38 @@ mod replay_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn the_newest_account_link_is_sent_after_the_account_update_on_a_new_connection() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let link = |state, connected| EngineMessage::AccountLink {
+            account: "CT-1".into(),
+            state,
+            connected,
+            ts_event: 1,
+        };
+        // The link is reported first: the replay still puts the account's announcement before it.
+        shared.forward(&link(tickbrew_proto::LinkState::Current, true));
+        shared.forward(&update("1"));
+        shared.forward(&link(tickbrew_proto::LinkState::CatchingUp, false));
+        for _ in 0..2 {
+            let lines = first_lines(&shared, 3).await;
+            assert!(matches!(lines[0], EngineMessage::Hello { .. }));
+            assert_eq!(lines[1], update("1"));
+            assert_eq!(lines[2], link(tickbrew_proto::LinkState::CatchingUp, false));
+        }
+    }
+
     #[tokio::test]
     async fn external_replay_keeps_working_only_after_order_snapshot_for_both_account_kinds() {
         for account in ["SIM-001", "CT-1"] {
