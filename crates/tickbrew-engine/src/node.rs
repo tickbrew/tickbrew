@@ -287,6 +287,17 @@ pub struct Registry {
     external_cancel: HashMap<ClientOrderId, (tickbrew_proto::ExternalCancel, usize)>,
     /// Orders numbered so far (submits and the market orders of conversions share one sequence).
     sequence: u64,
+    start_tag: OrderIdTag,
+}
+
+/// A random namespace shared by all orders allocated during one engine start.
+#[derive(Debug)]
+struct OrderIdTag(String);
+
+impl Default for OrderIdTag {
+    fn default() -> Self {
+        Self(UUID4::new().to_string()[..6].to_owned())
+    }
 }
 
 const CATCHING_UP: &str = "the account is catching up after a lost link";
@@ -387,10 +398,10 @@ fn position_owner(
 }
 
 impl Registry {
-    /// The next `client_order_id` (`O-YYYYMMDD-NNNNNN`).
+    /// The next `client_order_id` (`O-YYYYMMDD-NNNNNN-TTTTTT`).
     pub fn next_client_order_id(&mut self) -> String {
         self.sequence += 1;
-        format!("O-{}-{:06}", utc_date(), self.sequence)
+        format!("O-{}-{:06}-{}", utc_date(), self.sequence, self.start_tag.0)
     }
 
     /// Makes the next id follow `highest`, the highest sequence number of today's ids restored from the cache
@@ -414,12 +425,31 @@ impl Registry {
     }
 }
 
-/// The highest `NNNNNN` among today's `O-YYYYMMDD-NNNNNN` ids in `ids` (0 when there is none).
+/// The highest sequence among today's ids, with or without a start tag (0 when there is none).
 fn highest_sequence<'a>(ids: impl Iterator<Item = &'a str>) -> u64 {
     let prefix = format!("O-{}-", utc_date());
-    ids.filter_map(|id| id.strip_prefix(prefix.as_str())?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
+    ids.filter_map(|id| {
+        let suffix = id.strip_prefix(prefix.as_str())?;
+        let sequence = match suffix.split_once('-') {
+            Some((sequence, tag)) => {
+                if tag.len() != 6
+                    || !tag
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return None;
+                }
+                sequence
+            }
+            None => suffix,
+        };
+        if sequence.is_empty() || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        sequence.parse::<u64>().ok()
+    })
+    .max()
+    .unwrap_or(0)
 }
 
 /// `YYYYMMDD` of the current UTC day.
@@ -9172,7 +9202,7 @@ mod tests {
             stop_in_market: StopInMarket::Reject,
             custody: Custody::Venue,
         };
-        for (msg, suffix) in [(cancel, "-000042"), (submit, "-000043")] {
+        for (msg, sequence) in [(cancel, "000042"), (submit, "000043")] {
             write
                 .write_all(
                     format!("{}\n", tickbrew_proto::encode_gateway(&msg).unwrap()).as_bytes(),
@@ -9185,13 +9215,13 @@ mod tests {
                 .unwrap();
             match command {
                 NodeCommand::Cancel(spec) => {
-                    assert_eq!(suffix, "-000042");
-                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert_eq!(sequence, "000042");
+                    assert_eq!(spec.client_order_id.split('-').nth(2), Some(sequence));
                     assert!(Arc::ptr_eq(&spec.commands, &commands));
                 }
                 NodeCommand::Submit(spec) => {
-                    assert_eq!(suffix, "-000043");
-                    assert!(spec.client_order_id.ends_with(suffix));
+                    assert_eq!(sequence, "000043");
+                    assert_eq!(spec.client_order_id.split('-').nth(2), Some(sequence));
                     assert!(Arc::ptr_eq(&spec.commands, &commands));
                 }
                 other => panic!("unexpected command: {other:?}"),
@@ -9825,19 +9855,93 @@ mod tests {
     }
 
     #[test]
-    fn restored_ids_move_the_sequence_past_todays_highest() {
+    fn t11e_registries_have_distinct_ids_and_a_stable_start_tag() {
+        let mut first = Registry::default();
+        let mut second = Registry::default();
+        let first_id = first.next_client_order_id();
+        let second_id = second.next_client_order_id();
+        assert_ne!(first_id, second_id);
+        let parts: Vec<_> = first_id.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(&parts[..3], &["O", utc_date().as_str(), "000001"]);
+        let tag = parts[3];
+        assert_eq!(tag.len(), 6);
+        assert!(
+            tag.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        for sequence in 2..=4 {
+            assert_eq!(
+                first.next_client_order_id(),
+                format!("O-{}-{sequence:06}-{tag}", utc_date())
+            );
+        }
+        assert_eq!(second_id.split('-').nth(2), Some("000001"));
+    }
+
+    #[test]
+    fn t11e_restored_ids_move_the_sequence_past_todays_highest() {
         let today = utc_date();
         let ids = [
             format!("O-{today}-000007"),
-            format!("O-{today}-000012"),
+            format!("O-{today}-000012-abcdef"),
+            format!("O-{today}-000009-012345"),
+            "O-19990101-000099-abcdef".to_owned(),
             "O-19990101-000099".to_owned(),
             "not-an-id".to_owned(),
+            format!("O-{today}-000099-"),
+            format!("O-{today}-000099-ABCDE0"),
+            format!("O-{today}-000099-abcde"),
+            format!("O-{today}-000099-abcdef0"),
+            format!("O-{today}-000099-abcdeg"),
+            format!("O-{today}-000099-abcdef-extra"),
+            format!("O-{today}-+000099"),
+            format!("O-{today}-bad-abcdef"),
+            format!("O-{today}-18446744073709551616-abcdef"),
         ];
-        assert_eq!(highest_sequence(ids.iter().map(String::as_str)), 12);
+        let highest = highest_sequence(ids.iter().map(String::as_str));
+        assert_eq!(highest, 12);
         assert_eq!(highest_sequence(std::iter::empty()), 0);
+        assert_eq!(highest_sequence(std::iter::once(ids[0].as_str())), 7);
         let mut registry = Registry::default();
-        registry.seed_sequence(12);
-        assert_eq!(registry.next_client_order_id(), format!("O-{today}-000013"));
+        registry.seed_sequence(highest);
+        registry.seed_sequence(3);
+        let id = registry.next_client_order_id();
+        let parts: Vec<_> = id.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(&parts[..3], &["O", today.as_str(), "000013"]);
+    }
+
+    // Cache-level regression: the foreign order arrives after startup, without reseeding this engine.
+    #[test]
+    fn t11e_live_foreign_sequence_one_allows_our_first_order_in_nautilus_cache() {
+        let mut foreign = Registry::default();
+        let mut ours = Registry::default();
+        let foreign_id = foreign.next_client_order_id();
+        let our_id = ours.next_client_order_id();
+        let mut cache = nautilus_common::cache::Cache::default();
+        let mut params = test_order_params(&foreign_id);
+        params.strategy_id = StrategyId::from("EXTERNAL");
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build foreign order"));
+        cache.add_order(order, None, None, false).unwrap();
+        let order =
+            new_order(&test_order_params(&our_id)).unwrap_or_else(|_| panic!("build our order"));
+        cache.add_order(order, None, None, false).unwrap();
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 2);
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from(foreign_id.as_str()))
+                .unwrap()
+                .strategy_id(),
+            StrategyId::from("EXTERNAL")
+        );
+        assert_eq!(
+            cache
+                .order(&ClientOrderId::from(our_id.as_str()))
+                .unwrap()
+                .strategy_id(),
+            StrategyId::from(STRATEGY_ID)
+        );
     }
 
     #[test]

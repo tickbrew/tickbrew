@@ -465,10 +465,10 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
     drop((w, r));
     let (second, _, _w, _r) =
         place_resting_order(dir.path(), "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02");
-    let suffix = |id: &str| id.rsplit('-').next().unwrap().parse::<u64>().unwrap();
+    let sequence = |id: &str| id.split('-').nth(2).unwrap().parse::<u64>().unwrap();
     assert_eq!(
-        suffix(&second),
-        suffix(&first) + 1,
+        sequence(&second),
+        sequence(&first) + 1,
         "the shared sequence continues after restoration"
     );
     let deadline = Instant::now() + Duration::from_secs(5);
