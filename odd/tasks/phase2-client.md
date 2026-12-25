@@ -32,7 +32,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), review pending |
-| K6 | S5 | panic close in the core and its button | item 4 | pending |
+| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), review pending |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Notes
@@ -88,3 +88,5 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - Applied to VISION.md. Deliveries: (1) this one; (2) brackets and crossed stops; (3) agents (MCP, read only first, then a conversation pane) and a bounded trial of Native Shell; (4) the former third (range, tick and volume bars, overlays, workspace in the Gateway, automation).
 - **L19 (2026-12-25), K5b.** `75057a7`, Sonnet medium, 15 min. Observed by the orchestrator: 119 tests of the core, 38 of the client, 1 with the real Gateway, clippy and fmt pass; dark and link lost images looked at. Writer: one frame with about 1,436 bars on screen takes 753 us (release, no window, no GPU).
   Known limits, accepted for the sketch: the bars of a symbol are lost when no group and no watchlist uses it; the interval is one for all charts; an interval without quotes leaves no blank space on the axis.
+- **L20 (2026-12-25), K6.** `2f941a7`, Sonnet high, 23 min. Observed by the orchestrator: 133 tests of the core, 53 of the client, 11 with the real Gateway, clippy and fmt pass; confirmation and unknown panel looked at. Stricter than the CLI on purpose: a 4xx without the Gateway's error body, or a reply whose
+  `accounts` is not exactly the requested one, is unknown. Open for K7: closing the window during a CLX was tested with an injected event only, not with a real window manager.
