@@ -26,11 +26,11 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; correction batch pending |
-| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), review pending |
-| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), review pending |
-| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), review pending |
-| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), review pending |
+| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; batch `8121aa9` |
+| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; correction batch pending |
+| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; correction batch pending |
+| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
+| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | pending |
 | K6 | S5 | panic close in the core and its button | item 4 | pending |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -71,3 +71,12 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 - **L13 (2026-12-24, maintainer, verbatim).** "AHora es navidad, con este chat cierra las labores por hoy y dejemos pendiente para mañana continuar...   cierra todo lo que puedas en refrencia a este thread y dame el handoff para reanudar mañana actividades..."
   - Not run today: the correction batch of K1 (prompt `k1b-prompt.md`), the Sonnet reviews of K2, K3, K4 and K5a, and the full suite. The ledger rows of those four units have empty review columns until then.
   - Next: K1 batch; reviews and their batches; K5b (bars and chart); K6 (panic close button); K7.
+- **L14 (2026-12-25), K1 batch.** `8121aa9`, Sonnet high, 10 min. The seven findings of L6 are fixed; the tests that passed without their behavior now fail against a planted defect. Observed by the orchestrator: 112 tests of the crate, clippy and fmt pass. Writer: `tests/follow.rs` 40 times,
+  half of them with two busy cores, and 8 tests with the real Gateway. Left open: `retry_wait` in `account.rs` also spins with a first wait of zero (goes in the K2 batch).
+- **L15 (2026-12-25), Sonnet reviews of K2-K5a** (read-only, nothing executed; the blockers, majors and K2's findings were checked in the source by the orchestrator).
+  - K2 and K3: no blocker or major, 7 minors, plus the newer schema file of L9. "No link reported" while loading is not a defect: nothing on the screen shows it.
+  - K4: a split made by dragging can be saved as tabs (blocker); a second user inherits and overwrites the first one's workspace (major); 3 minors. K5a: an empty token while connected leaves frozen data shown as current (blocker); the account module shows 0 when the number is not known, and a mixed
+    position shows its net (majors); 5 minors.
+  - Two correction batches go to Gemini, their writer, after the quota check of L3. K5b is written meanwhile by Sonnet.
+- **L16 (2026-12-25), K5b, decided by the orchestrator.** Bars are built in the core from every quote, at the bid, as base bars of one second kept for 24 hours; every interval is an exact aggregation in UTC. A bar with a hole, conflated quotes or an unseen start is `partial`. egui-charts only paints.
+- **L17 (2026-12-25).** The maintainer's `ideas-25dec2026.md` was compared with VISION.md and answered in the chat. Nothing in K1-K7 changes; VISION.md changes only after the maintainer decides.
