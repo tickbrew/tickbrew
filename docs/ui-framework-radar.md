@@ -1,8 +1,9 @@
 # UI framework radar
 
 Status: passive watch, not blocking. Owner: architect. The first production client stays on egui-charts
-(VISION.md § Client decision). Nothing here opens a spike or a migration: the frameworks below are watched until the
-order write path, custody, brackets and portfolio, and the active-market stress tests (phases 1-3) are done.
+(VISION.md § Client decision). NSH gets a bounded trial with the
+agents delivery of phase 2 (§ Log, 2026-12-25); the others are watched until the order write path, custody, brackets and
+portfolio, and the active-market stress tests (phases 1-3) are done. Nothing here is a migration.
 
 ## Watch list
 
@@ -68,3 +69,4 @@ them is therefore one more view layer over the same stores, the same Gateway ope
   gpui-kit pins `gpui = "=0.3.0"`, NSH has a GPUI backend (`nsh-platform-gpui`, Linux needs Vulkan).
 - 2026-12-16: cadence set to monthly, by hand, no scheduled job (maintainer: "Mensual (Recomendado)"). Next review:
   2027-01-16 or the first session after it.
+- 2026-12-25: maintainer decision: a bounded trial of NSH opens with the agents delivery of phase 2 (VISION.md § Next phases), before the end of phase 3. NSH v0.11.0 (2026-12-23) has Canvas, WGSL Shader and DockArea elements and Linux ARM64 archives; no candle chart found.

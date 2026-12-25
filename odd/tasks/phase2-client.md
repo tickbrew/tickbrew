@@ -31,7 +31,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; correction batch pending |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
-| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | pending |
+| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), review pending |
 | K6 | S5 | panic close in the core and its button | item 4 | pending |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
 
@@ -80,3 +80,11 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - Two correction batches go to Gemini, their writer, after the quota check of L3. K5b is written meanwhile by Sonnet.
 - **L16 (2026-12-25), K5b, decided by the orchestrator.** Bars are built in the core from every quote, at the bid, as base bars of one second kept for 24 hours; every interval is an exact aggregation in UTC. A bar with a hole, conflated quotes or an unseen start is `partial`. egui-charts only paints.
 - **L17 (2026-12-25).** The maintainer's `ideas-25dec2026.md` was compared with VISION.md and answered in the chat. Nothing in K1-K7 changes; VISION.md changes only after the maintainer decides.
+- **L18 (2026-12-25, maintainer, verbatim).** Four decisions on the ideas of L17, chosen in an options window, each with its note:
+  - Description, "Meta-arnés, útil sin IA (Recomendado)": "Es una terminal funcional sin necesidad de tener IA's registradas.  Con agentes registrados, TickBrew se comporta como un meta-harnes financiero para los agentes.  Partiendo de esta idea es como debemos describirnos."
+  - Order, "Agentes y prueba de NSH (Recomendado)": "En la página de nsh.dev/apps/ esta ya listado "Longbridge Pro", también tienen bastantes apps con fuente en github que justamente son interfaces agénticas, file managers, etc.. que bien nos pueden servir por usar el mismo framework.  Incluso el mismo Zed-Editor el motor rust GUI del cual parte el framework NSH."
+  - Closed modules, "Aislados y con permiso (Recomendado)": "Hoy no es el caso, pero debemos dejar listo el framework de TickBrew para poder recibir a futuro esto cuando fuese el caso."
+  - Secrets, "Cifradas en reposo (Recomendado)": "De acuerdo.   Lo que corre en servidor es en gran medida responsabilidad del administrador del servidor, si pasan llaves en memoria por aquí al usuario se le debe dar un disclaimer del funcionamiento interno y canales de comunicación de TickBrew.."
+  - Applied to VISION.md. Deliveries: (1) this one; (2) brackets and crossed stops; (3) agents (MCP, read only first, then a conversation pane) and a bounded trial of Native Shell; (4) the former third (range, tick and volume bars, overlays, workspace in the Gateway, automation).
+- **L19 (2026-12-25), K5b.** `75057a7`, Sonnet medium, 15 min. Observed by the orchestrator: 119 tests of the core, 38 of the client, 1 with the real Gateway, clippy and fmt pass; dark and link lost images looked at. Writer: one frame with about 1,436 bars on screen takes 753 us (release, no window, no GPU).
+  Known limits, accepted for the sketch: the bars of a symbol are lost when no group and no watchlist uses it; the interval is one for all charts; an interval without quotes leaves no blank space on the axis.
