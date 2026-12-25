@@ -31,8 +31,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; batch `bc306d7` |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
-| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch pending |
-| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch pending |
+| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
+| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Notes
@@ -97,3 +97,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   One batch for both, Sonnet high on agy. Not taken: the copy of the bars once per frame (about 115 KiB for a day of 1m bars).
 - **L24 (2026-12-25, maintainer, verbatim).** "Verifica que le podemos delegar a la cuota Claude de agy, porque el escritor se la come demasiado pronto, podria usarse para scouting o algo de esfuerzo medio...   No se, estoy especulando pero tu si puedes definir mejor como orquestador que le podriamos delegar para aprovecharlo."
   - Measured: in its first 3 min the batch of L23 took 15 points of agy's Claude week and 31 of its 5 hour window, with 94 lines written.
+- **L25 (2026-12-25), K5b and K6 batch.** `49bbf31`, Sonnet high: items 1-9 on agy until its 5 hour window ended (10.5 min, half of the week), the rest on Pro (6 min). All 11 findings of K5b, less the per-frame copy, and the 6 of K6 are done. Observed by the orchestrator before the merge with L22: 100 tests of the core, 72 of the client,
+  the image test and clippy pass. Known limit: a CLX whose connection is still not open 2 s after closing the window can be aborted; ending the client by a signal does not wait.
+- **L26 (2026-12-25), use of agy's Claude quota (answer to L24), proposed.** A week is two 5 hour windows, about 20 min of a writer: not for whole units, nor for scouting (Gemini Hydrogen does it well). Proposal: read-only cross reviews of code written by Gemini, Sonnet medium, which today spend Pro. To be measured with the first review
+  after its window returns (about 19:58) before rule 6 of CLAUDE.md changes.
