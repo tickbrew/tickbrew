@@ -29,8 +29,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; batch `8121aa9` |
 | K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; batch `bc306d7` |
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; batch `bc306d7` |
-| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
-| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
+| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; batch `cc77d62`, its review pending |
+| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batch `cc77d62`, its review pending |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -101,3 +101,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   the image test and clippy pass. Known limit: a CLX whose connection is still not open 2 s after closing the window can be aborted; ending the client by a signal does not wait.
 - **L26 (2026-12-25), use of agy's Claude quota (answer to L24), proposed.** A week is two 5 hour windows, about 20 min of a writer: not for whole units, nor for scouting (Gemini Hydrogen does it well). Proposal: read-only cross reviews of code written by Gemini, Sonnet medium, which today spend Pro. To be measured with the first review
   after its window returns (about 19:58) before rule 6 of CLAUDE.md changes.
+- **L27 (2026-12-25), K4 and K5a batch.** `cc77d62`, Gemini Neon high, 14 items, both blockers included. It was written over L22, so the same writer resolved three conflicts with L25; that gave one change more: a chart bound to the old account says "Loading..." only while the account switch waits for the new list. Observed by the
+  orchestrator on the merged code, before landing it: 88 tests of the client (2 of images), 147 of the core, `client_app`, clippy and fmt pass; no test of either side was lost. The full suite waits for K7.
+  - For its review: the workspace file moved to `tickbrew/workspaces/<server>/<user>/main.json` (item 3; no file of the old path exists here), so `default_workspace_path` in `config.rs` has no caller but may still be public; a pending change that cannot be saved on a switch is reported and lost; `convert_tile` and `attach_sibling_tabs` with
+    stacks of three or more and nested splits.
