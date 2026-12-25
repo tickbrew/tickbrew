@@ -10,7 +10,7 @@ use egui_tiles::{
 };
 
 use crate::{
-    rules::OrderFilter,
+    rules::{OrderFilter, ViewCache},
     state::{Action, AppState, SymbolSearchTarget, module_placeholder_copy, module_title},
     theme::Theme,
     ui::{
@@ -25,6 +25,7 @@ pub struct TileUiOutcome {
     pub tab_selected: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     tree: &mut Tree<String>,
@@ -32,6 +33,7 @@ pub fn show(
     theme: &Theme,
     now_secs: f64,
     charts: &mut Charts,
+    view_cache: &mut ViewCache,
     actions: &mut Vec<Action>,
 ) -> TileUiOutcome {
     let mut outcome = TileUiOutcome {
@@ -54,6 +56,7 @@ pub fn show(
             theme,
             now_secs,
             charts,
+            view_cache,
             actions,
             tab_container_ids: HashSet::new(),
             tile_dropped: false,
@@ -120,6 +123,7 @@ struct ModuleBehavior<'a> {
     theme: &'a Theme,
     now_secs: f64,
     charts: &'a mut Charts,
+    view_cache: &'a mut ViewCache,
     actions: &'a mut Vec<Action>,
     tab_container_ids: HashSet<TileId>,
     tile_dropped: bool,
@@ -191,14 +195,15 @@ impl Behavior<String> for ModuleBehavior<'_> {
         let theme = self.theme;
         let state = self.state;
         let now_secs = self.now_secs;
+        let view_cache = &mut *self.view_cache;
         let actions = &mut *self.actions;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             match kind.as_str() {
-                "watchlist" => {
-                    tables::show_watchlist_module(ui, theme, state, pane, now_secs, actions)
-                }
-                "positions" => tables::show_positions_module(ui, theme, state),
-                "orders" => tables::show_orders_module(ui, theme, state),
+                "watchlist" => tables::show_watchlist_module(
+                    ui, theme, state, pane, now_secs, view_cache, actions,
+                ),
+                "positions" => tables::show_positions_module(ui, theme, state, view_cache),
+                "orders" => tables::show_orders_module(ui, theme, state, view_cache),
                 "account" => tables::show_account_module(ui, theme, state),
                 other => paint_unknown_placeholder(ui, theme, other),
             }

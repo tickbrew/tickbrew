@@ -177,6 +177,14 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                             );
                         }
                     }
+                    if let Some(notice) = &state.previous_workspace_notice {
+                        ui.add_space(theme.spacing.sm);
+                        ui.label(
+                            RichText::new(notice)
+                                .font(theme.small_font())
+                                .color(theme.colors.warning),
+                        );
+                    }
                 });
             });
         });

@@ -504,6 +504,12 @@ fn rule5_positions_filtering_owner_tags_unrealized_pnl_virtual_mixed_and_unknown
     let kind_labels: Vec<&str> = xau.kind_tags.iter().map(|t| t.label.as_str()).collect();
     assert!(kind_labels.contains(&"Virtual"));
     assert!(kind_labels.contains(&"Mixed"));
+    assert_eq!(xau.quantity, "L 3 / S 1");
+    assert!(
+        xau.accessible_name.contains("L 3 / S 1"),
+        "mixed position accessible name must show both sides: {}",
+        xau.accessible_name
+    );
     assert_eq!(xau.unrealized_pnl, "85.20");
     assert_eq!(xau.unrealized_sign, Some(PnlSign::Positive));
     assert_eq!(xau.realized_sign, Some(PnlSign::Negative));
@@ -976,6 +982,169 @@ fn bar_legend_survives_tiny_opens_and_never_prints_a_negative_zero_or_a_double_s
 }
 
 #[test]
+fn item4_account_summary_shows_dash_when_stream_truth_unknown() {
+    let meta = &account_options()[1];
+
+    // Lost before first snapshot -> "—", never "0".
+    let mut lost_before = AccountStore::new(ACC_B);
+    for stream in [
+        AccountStream::Positions,
+        AccountStream::Orders,
+        AccountStream::ExternalOrders,
+    ] {
+        lost_before.apply(
+            stream,
+            WatchEvent::Resyncing {
+                cause: ClientError::ServerClosed,
+                wait: Duration::from_millis(100),
+            },
+        );
+    }
+    let s = build_account_summary(Some(meta), Some(&lost_before.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // Forbidden -> "—", never "0".
+    let mut forbidden = AccountStore::new(ACC_B);
+    forbidden.apply(AccountStream::Positions, WatchEvent::Forbidden);
+    forbidden.apply(AccountStream::Orders, WatchEvent::Forbidden);
+    forbidden.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&forbidden.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // Failed -> "—".
+    let mut failed = AccountStore::new(ACC_B);
+    failed.apply(
+        AccountStream::Positions,
+        WatchEvent::Failed(ClientError::Decode("bad".into())),
+    );
+    failed.apply(
+        AccountStream::Orders,
+        WatchEvent::Failed(ClientError::Decode("bad".into())),
+    );
+    failed.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&failed.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // NotAvailable -> "—".
+    let mut unavail = AccountStore::new(ACC_B);
+    unavail.apply(
+        AccountStream::Positions,
+        WatchEvent::NotAvailable {
+            cause: ClientError::NotFound(ApiError {
+                code: "not_found".into(),
+                message: "gone".into(),
+            }),
+            wait: Duration::from_millis(100),
+        },
+    );
+    unavail.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    unavail.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::NotAvailable {
+            cause: ClientError::NotFound(ApiError {
+                code: "not_found".into(),
+                message: "gone".into(),
+            }),
+            wait: Duration::from_millis(100),
+        },
+    );
+    let s = build_account_summary(Some(meta), Some(&unavail.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // One order stream Current, the other still Loading -> working_orders is "—".
+    let mut partial_orders = AccountStore::new(ACC_B);
+    partial_orders.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&partial_orders.view()));
+    assert_eq!(s.working_orders, "—");
+
+    // LinkLost AFTER snapshot with records keeps the count.
+    let mut kept = AccountStore::new(ACC_B);
+    kept.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [{
+                "position_id": "P-1", "path": ACC_B, "symbol": "EURUSD", "state": "open",
+                "side": "long", "quantity": "1", "realized_pnl": "0", "currency": "EUR",
+                "ts_opened": 1, "ts_event": 1
+            }]
+        })),
+    );
+    kept.apply(
+        AccountStream::Positions,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_millis(100),
+        },
+    );
+    let s = build_account_summary(Some(meta), Some(&kept.view()));
+    assert_eq!(s.open_positions, "1");
+}
+
+#[test]
+fn item5_balanced_mixed_virtual_position_shows_both_sides() {
+    let mut store = AccountStore::new(ACC_A);
+    let ts = 1_766_599_200_000_000_000_u64;
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [{
+                "virtual": true,
+                "position_id": "virtual-EURUSD",
+                "path": ACC_A,
+                "symbol": "EURUSD",
+                "state": "mixed",
+                "side": "flat",
+                "quantity": "0",
+                "avg_px_open": null,
+                "realized_pnl": "0.00",
+                "unrealized_pnl": "10.00",
+                "currency": "USD",
+                "position_ids": ["P-1", "P-2"],
+                "owners": {"P-1": "tickbrew", "P-2": "tickbrew"},
+                "unknown": false,
+                "sides": {
+                    "long": {"quantity": "5", "avg_px_open": "1.08500", "position_ids": ["P-1"]},
+                    "short": {"quantity": "5", "avg_px_open": "1.08600", "position_ids": ["P-2"]}
+                },
+                "ts_opened": ts,
+                "ts_event": ts
+            }]
+        })),
+    );
+    let rows = build_position_rows(
+        &store.view().positions.items,
+        false,
+        &TimeZone::UTC,
+        date(2025, 12, 24),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].quantity, "L 5 / S 5");
+    assert!(
+        rows[0].accessible_name.contains("L 5 / S 5"),
+        "accessible name must show both sides: {}",
+        rows[0].accessible_name
+    );
+}
+
+#[test]
 fn bar_precision_is_the_largest_scale_of_the_four_prices() {
     let bar = |ohlc: [&str; 4]| Bar {
         start_ns: 0,
@@ -1008,4 +1177,51 @@ fn bars_since_text_gives_the_date_when_the_bars_began_on_another_day() {
         bars_since_text(since, "bid", &west, date(2025, 12, 25)),
         "Bars since 2025-12-24 12:00:00 - bid"
     );
+}
+
+#[test]
+fn item12_account_link_banner_tones_and_causes() {
+    use tickbrew_client::rules::account_link_banner;
+
+    let mut store = AccountStore::new(ACC_B);
+    assert_eq!(account_link_banner(&store.view()), None);
+
+    for (state, connected, expected_tone, expected_word) in [
+        ("current", true, None, ""),
+        ("catching_up", true, Some(BannerTone::Quiet), "catching up"),
+        (
+            "catching_up",
+            false,
+            Some(BannerTone::Warning),
+            "disconnected",
+        ),
+        ("incomplete", true, Some(BannerTone::Warning), "incomplete"),
+        ("unknown", true, Some(BannerTone::Warning), "unknown"),
+        ("current", false, Some(BannerTone::Warning), "disconnected"),
+    ] {
+        store.apply(
+            AccountStream::Link,
+            WatchEvent::Message(json!({
+                "type": "link",
+                "path": ACC_B,
+                "state": state,
+                "connected": connected,
+                "ts_event": 1_766_599_200_000_000_000_u64
+            })),
+        );
+        let banner = account_link_banner(&store.view());
+        assert_eq!(
+            banner.as_ref().map(|b| b.tone),
+            expected_tone,
+            "state={state} connected={connected}"
+        );
+        if let Some(b) = banner {
+            assert!(
+                b.text.to_ascii_lowercase().contains(expected_word),
+                "expected {expected_word:?} in {:?} for ({state}, {connected})",
+                b.text
+            );
+            assert!(!b.tooltip.is_empty());
+        }
+    }
 }

@@ -1116,10 +1116,15 @@ fn k5a_lost_link_shows_strip_and_keeps_rows() {
 
 #[test]
 fn k5a_switching_account_never_shows_rows_of_first_account() {
-    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    let mut state = sample_live_state();
+    bind_group(&mut state, "EURUSD");
+    let mut eur_store = minute_quotes("EURUSD", 3);
+    show_feed(&mut state, "EURUSD", &mut eur_store);
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
     harness.run();
 
-    // Confirm first account's position row is visible.
+    // Confirm first account's position, quote, and chart bars are visible.
     let before = collect_accessible_strings(&harness);
     assert!(
         before
@@ -1127,11 +1132,25 @@ fn k5a_switching_account_never_shows_rows_of_first_account() {
             .any(|s| s.contains("EURUSD") && s.contains("10000")),
         "first account position must be visible before switching"
     );
+    assert!(
+        before.iter().any(|s| s.contains("O 1.08520")),
+        "first account chart bars must be visible before switching"
+    );
+
+    let old_live_data = harness.state().state().live_data.clone();
+    let acc2 = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
 
     // Switch to the second account.
-    harness.state_mut().dispatch(Action::SelectAccount(
-        "adapter:/cTrader/Fusion%20Markets/demo/49906084".to_owned(),
-    ));
+    harness
+        .state_mut()
+        .dispatch(Action::SelectAccount(acc2.to_owned()));
+
+    // Put old-account data back in AFTER the switch (both with old account_path and with mismatched
+    // AccountView::account) to exercise the active_* guards directly.
+    harness
+        .state_mut()
+        .state_mut()
+        .set_live_data(old_live_data.clone());
     harness.run();
 
     let after = collect_accessible_strings(&harness);
@@ -1146,6 +1165,24 @@ fn k5a_switching_account_never_shows_rows_of_first_account() {
             .iter()
             .any(|s| s.contains("1.08500") && s.contains("1.08520")),
         "first account's quote row must NEVER appear under second account; got {after:?}"
+    );
+    assert!(
+        !after.iter().any(|s| s.contains("O 1.08520")),
+        "first account's chart bars must NEVER appear under second account; got {after:?}"
+    );
+
+    // Even if live_data.account_path matches acc2 while account_view.account is still acc1, hide it.
+    let mut mismatched = old_live_data;
+    mismatched.account_path = Some(acc2.to_owned());
+    harness.state_mut().state_mut().set_live_data(mismatched);
+    harness.run();
+
+    let after_mismatched = collect_accessible_strings(&harness);
+    assert!(
+        !after_mismatched
+            .iter()
+            .any(|s| s.contains("EURUSD") && s.contains("10000")),
+        "mismatched AccountView::account must NEVER appear under second account; got {after_mismatched:?}"
     );
 }
 
@@ -1888,4 +1925,1010 @@ fn read_only_directory_workspace_loads_and_reports_not_saved() {
             "status bar must say workspace will not be saved; got {accessible:?}"
         );
     }
+}
+
+fn drag_tab_to(harness: &mut Harness<'_, TickBrewApp>, tab_label: &str, target: Pos2) {
+    let from = harness.get_by_label(tab_label).rect().center();
+    harness.hover_at(from);
+    harness.step();
+    harness.drag_at(from);
+    harness.step();
+    harness.hover_at(Pos2::new(
+        (from.x + target.x) * 0.5,
+        (from.y + target.y) * 0.5,
+    ));
+    harness.step();
+    harness.hover_at(target);
+    harness.step();
+    harness.drop_at(target);
+    harness.run();
+}
+
+fn find_tabs_containing<'a>(node: &'a ArrangementNode, view_id: &str) -> Option<&'a [String]> {
+    match node {
+        ArrangementNode::Tabs { tabs, .. } => {
+            if tabs.iter().any(|t| t == view_id) {
+                Some(tabs)
+            } else {
+                None
+            }
+        }
+        ArrangementNode::Split { children, .. } => children
+            .iter()
+            .find_map(|child| find_tabs_containing(child, view_id)),
+    }
+}
+
+fn has_split_with_axis(node: &ArrangementNode, axis: SplitAxis) -> bool {
+    match node {
+        ArrangementNode::Tabs { .. } => false,
+        ArrangementNode::Split {
+            split, children, ..
+        } => *split == axis || children.iter().any(|c| has_split_with_axis(c, axis)),
+    }
+}
+
+#[test]
+fn item1_drag_to_bottom_and_side_edge_alone_and_in_stack_of_two() {
+    // 1. Alone -> bottom edge: drag Watchlist onto bottom edge of Chart (alone in its stack).
+    {
+        let dir = TempDir::new().unwrap();
+        let state =
+            AppState::from_workspace_file(dir.path().join("a.json"), connected_config(None));
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        let chart = chart_id(harness.state().state());
+        let wl = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "watchlist")
+            .unwrap()
+            .id
+            .clone();
+        let rect = find_pane_rect(harness.state(), &chart);
+        let bottom_edge = Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.25);
+        drag_tab_to(&mut harness, "Watchlist", bottom_edge);
+
+        let doc = harness.state().state().workspace.layout.windows[0]
+            .arrangement
+            .clone();
+        assert_ne!(
+            find_tabs_containing(&doc, &chart),
+            find_tabs_containing(&doc, &wl),
+            "dragging Watchlist to Chart bottom edge must split, not stack as tabs: {doc:#?}"
+        );
+        assert!(has_split_with_axis(&doc, SplitAxis::Vertical));
+        harness.step();
+        assert_eq!(
+            tree_to_arrangement(harness.state().tree()),
+            doc,
+            "tree_to_arrangement(tree) must equal document after another frame"
+        );
+    }
+
+    // 2. Alone -> side edge: drag Positions onto right edge of Chart (alone in its stack).
+    {
+        let dir = TempDir::new().unwrap();
+        let state =
+            AppState::from_workspace_file(dir.path().join("b.json"), connected_config(None));
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        let chart = chart_id(harness.state().state());
+        let pos_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "positions")
+            .unwrap()
+            .id
+            .clone();
+        let rect = find_pane_rect(harness.state(), &chart);
+        let right_edge = Pos2::new(rect.right() - rect.width() * 0.25, rect.center().y);
+        drag_tab_to(&mut harness, "Positions", right_edge);
+
+        let doc = harness.state().state().workspace.layout.windows[0]
+            .arrangement
+            .clone();
+        assert_ne!(
+            find_tabs_containing(&doc, &chart),
+            find_tabs_containing(&doc, &pos_id),
+            "dragging Positions to Chart side edge must split, not stack as tabs: {doc:#?}"
+        );
+        assert!(has_split_with_axis(&doc, SplitAxis::Horizontal));
+        harness.step();
+        assert_eq!(
+            tree_to_arrangement(harness.state().tree()),
+            doc,
+            "tree_to_arrangement(tree) must equal document after another frame"
+        );
+    }
+
+    // 3. Stack of two -> bottom edge: bottom stack has [Positions, Orders]; drag Watchlist to bottom edge of Positions.
+    {
+        let dir = TempDir::new().unwrap();
+        let mut state =
+            AppState::from_workspace_file(dir.path().join("c.json"), connected_config(None));
+        // Close Account so bottom stack has exactly two tabs: [Positions, Orders].
+        let acct_id = state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "account")
+            .unwrap()
+            .id
+            .clone();
+        state.dispatch(
+            Action::CloseModule { view_id: acct_id },
+            std::time::Instant::now(),
+        );
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        let pos_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "positions")
+            .unwrap()
+            .id
+            .clone();
+        let ord_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "orders")
+            .unwrap()
+            .id
+            .clone();
+        let wl_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "watchlist")
+            .unwrap()
+            .id
+            .clone();
+
+        let rect = find_pane_rect(harness.state(), &pos_id);
+        let bottom_edge = Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.25);
+        drag_tab_to(&mut harness, "Watchlist", bottom_edge);
+
+        let doc = harness.state().state().workspace.layout.windows[0]
+            .arrangement
+            .clone();
+        let pos_stack = find_tabs_containing(&doc, &pos_id).expect("positions stack");
+        let wl_stack = find_tabs_containing(&doc, &wl_id).expect("watchlist stack");
+        assert!(
+            pos_stack.contains(&ord_id),
+            "Orders must stay stacked with Positions: {doc:#?}"
+        );
+        assert!(
+            !pos_stack.contains(&wl_id) && wl_stack == [wl_id.clone()],
+            "Watchlist must be in its own split pane, not in Positions stack: {doc:#?}"
+        );
+        harness.step();
+        assert_eq!(
+            tree_to_arrangement(harness.state().tree()),
+            doc,
+            "tree_to_arrangement(tree) must equal document after another frame"
+        );
+    }
+
+    // 4. Stack of two -> side edge (left edge): drag Watchlist to left edge of Positions in [Positions, Orders].
+    {
+        let dir = TempDir::new().unwrap();
+        let mut state =
+            AppState::from_workspace_file(dir.path().join("d.json"), connected_config(None));
+        let acct_id = state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "account")
+            .unwrap()
+            .id
+            .clone();
+        state.dispatch(
+            Action::CloseModule { view_id: acct_id },
+            std::time::Instant::now(),
+        );
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        let pos_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "positions")
+            .unwrap()
+            .id
+            .clone();
+        let ord_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "orders")
+            .unwrap()
+            .id
+            .clone();
+        let wl_id = harness
+            .state()
+            .state()
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.kind == "watchlist")
+            .unwrap()
+            .id
+            .clone();
+
+        let rect = find_pane_rect(harness.state(), &pos_id);
+        let left_edge = Pos2::new(rect.left() + rect.width() * 0.25, rect.center().y);
+        drag_tab_to(&mut harness, "Watchlist", left_edge);
+
+        let doc = harness.state().state().workspace.layout.windows[0]
+            .arrangement
+            .clone();
+        let pos_stack = find_tabs_containing(&doc, &pos_id).expect("positions stack");
+        let wl_stack = find_tabs_containing(&doc, &wl_id).expect("watchlist stack");
+        assert!(
+            pos_stack.contains(&ord_id),
+            "Orders must stay stacked with Positions on side split: {doc:#?}"
+        );
+        assert!(
+            !pos_stack.contains(&wl_id) && wl_stack == [wl_id.clone()],
+            "Watchlist must be in its own split pane, not in Positions stack: {doc:#?}"
+        );
+        harness.step();
+        assert_eq!(
+            tree_to_arrangement(harness.state().tree()),
+            doc,
+            "tree_to_arrangement(tree) must equal document after another frame"
+        );
+    }
+}
+
+#[test]
+fn item2_empty_token_keeps_connection_and_disconnected_never_shows_current_data() {
+    use tickbrew_client::state::ConnectionState;
+
+    let (state, _) = chart_state(3);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    // Open connect form while connected and submit an empty token.
+    harness.state_mut().dispatch(Action::OpenConnectForm);
+    harness.state_mut().dispatch(Action::SubmitConnect {
+        server: DEFAULT_SERVER.to_owned(),
+        token: "   ".to_owned(),
+    });
+    harness.run();
+
+    assert!(
+        matches!(
+            harness.state().state().connection,
+            ConnectionState::Connected { .. }
+        ),
+        "empty token while connected must leave connection as Connected, got {:?}",
+        harness.state().state().connection
+    );
+    assert_shows(&harness, "token is required");
+    assert_shows(&harness, "EURUSD");
+
+    // Whatever the way connection leaves Connected, rows and bars without a running feed are never Current.
+    harness.state_mut().state_mut().connection = ConnectionState::Failed {
+        server: DEFAULT_SERVER.to_owned(),
+        cause: "dropped".to_owned(),
+    };
+    harness.run();
+
+    assert!(
+        harness
+            .state()
+            .state()
+            .live_data
+            .account_view
+            .as_ref()
+            .is_none_or(|v| !v.positions.status.is_current() && !v.orders.status.is_current()),
+        "positions/orders must never stay Current without a running feed"
+    );
+    assert!(
+        harness
+            .state()
+            .state()
+            .live_data
+            .quotes
+            .values()
+            .all(|q| !q.status.is_current()),
+        "quotes must never stay Current without a running feed"
+    );
+    assert!(
+        harness.state().state().live_data.bars.is_empty(),
+        "bars must not remain painted as Current without a running feed"
+    );
+    assert_hides(&harness, "O 1.08520");
+    assert_hides(&harness, "Position EURUSD");
+}
+
+#[test]
+fn item4_orders_table_waits_for_both_order_streams_before_saying_no_working_orders() {
+    let mut state = sample_live_state();
+    let mut store = AccountStore::new(SIM);
+    // Orders is Current (empty), ExternalOrders is still Loading.
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    state.live_data.account_view = Some(store.view());
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    harness.get_by_label("Orders").click();
+    harness.run();
+
+    assert_shows(&harness, "Loading...");
+    assert_hides(&harness, "No working orders");
+
+    // Once ExternalOrders is also Current (empty), "No working orders" appears.
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    harness.state_mut().state_mut().live_data.account_view = Some(store.view());
+    harness.run();
+    assert_shows(&harness, "No working orders");
+}
+
+#[test]
+fn item6_reconcile_node_preserves_unknown_fields_across_reorder_and_depth_change() {
+    let mut tab_extra = BTreeMap::new();
+    tab_extra.insert("tab_vendor".to_owned(), json!("keep-tab"));
+    let mut split_extra = BTreeMap::new();
+    split_extra.insert("split_vendor".to_owned(), json!("keep-split"));
+
+    let prev = ArrangementNode::Split {
+        split: SplitAxis::Vertical,
+        weight: None,
+        children: vec![
+            ArrangementNode::Tabs {
+                weight: Some("0.6".to_owned()),
+                tabs: vec!["v-1".to_owned()],
+                extra: BTreeMap::new(),
+            },
+            ArrangementNode::Tabs {
+                weight: Some("0.4".to_owned()),
+                tabs: vec!["v-2".to_owned(), "v-3".to_owned()],
+                extra: tab_extra.clone(),
+            },
+        ],
+        extra: split_extra.clone(),
+    };
+
+    // Reorder tabs [v-3, v-2] AND move that tab stack deeper inside a new horizontal split.
+    let mut cand = ArrangementNode::Split {
+        split: SplitAxis::Vertical,
+        weight: None,
+        children: vec![ArrangementNode::Split {
+            split: SplitAxis::Horizontal,
+            weight: Some("1".to_owned()),
+            children: vec![
+                ArrangementNode::Tabs {
+                    weight: Some("0.5".to_owned()),
+                    tabs: vec!["v-1".to_owned()],
+                    extra: BTreeMap::new(),
+                },
+                ArrangementNode::Tabs {
+                    weight: Some("0.5".to_owned()),
+                    tabs: vec!["v-3".to_owned(), "v-2".to_owned()],
+                    extra: BTreeMap::new(),
+                },
+            ],
+            extra: BTreeMap::new(),
+        }],
+        extra: BTreeMap::new(),
+    };
+
+    assert!(stabilize_weights(&prev, &mut cand));
+    let ArrangementNode::Split {
+        extra: root_extra,
+        children,
+        ..
+    } = &cand
+    else {
+        panic!("expected root split");
+    };
+    assert_eq!(
+        root_extra, &split_extra,
+        "root Split unknown fields must survive drag"
+    );
+    let ArrangementNode::Split {
+        children: inner, ..
+    } = &children[0]
+    else {
+        panic!("expected inner split");
+    };
+    let ArrangementNode::Tabs {
+        extra: moved_extra, ..
+    } = &inner[1]
+    else {
+        panic!("expected moved tabs");
+    };
+    assert_eq!(
+        moved_extra, &tab_extra,
+        "Tabs unknown fields must survive tab reorder and depth change"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn item7_save_on_exit_retries_after_save_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("main.json");
+    let mut state = AppState::from_workspace_file(ws_path.clone(), connected_config(None));
+    state.save_workspace_now();
+
+    // Make directory non-writable so the next save hits SaveError (not Conflict/read-only load).
+    let orig_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let enforced = std::fs::File::create(dir.path().join("probe")).is_err();
+
+    state.dispatch(
+        Action::AddModule {
+            kind: "orders".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    let expected_rev = state.workspace.revision;
+    state.save_workspace_now();
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    if enforced {
+        assert!(
+            matches!(state.workspace_status, WorkspaceStatus::SaveError(_)),
+            "expected SaveError, got {:?}",
+            state.workspace_status
+        );
+        state.save_on_exit();
+        assert_eq!(
+            state.workspace_status,
+            WorkspaceStatus::Saved,
+            "save_on_exit must retry after SaveError"
+        );
+        let (_, reloaded) = WorkspaceFile::load(&ws_path).unwrap();
+        let tickbrew_client_core::WorkspaceLoad::Loaded(ws) = reloaded else {
+            panic!("expected Loaded");
+        };
+        assert_eq!(ws.revision, expected_rev);
+    }
+}
+
+#[test]
+fn item8_active_link_group_resets_on_load_and_reports_when_none() {
+    let dir = TempDir::new().unwrap();
+
+    // Case 1: loaded workspace has only group "B" (no "A").
+    let path_b = dir.path().join("only_b.json");
+    let mut ws_b = Workspace::first("alice", "main");
+    ws_b.layout.link_groups.clear();
+    ws_b.layout
+        .link_groups
+        .push(tickbrew_client_core::LinkGroup {
+            id: "B".to_owned(),
+            color: "#f59e0b".to_owned(),
+            extra: BTreeMap::new(),
+        });
+    for v in &mut ws_b.layout.views {
+        if v.link_group.as_deref() == Some("A") {
+            v.link_group = Some("B".to_owned());
+        }
+    }
+    WorkspaceFile::load(&path_b).unwrap().0.save(&ws_b).unwrap();
+
+    let mut state = sample_live_state();
+    state.load_workspace_file(path_b, "alice");
+    assert_eq!(
+        state.active_link_group.as_deref(),
+        Some("B"),
+        "active_link_group must reset to an existing group in the loaded workspace"
+    );
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    let sym_btn = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("Active symbol"))
+        })
+        .expect("Active symbol button");
+    sym_btn.click();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert!(
+        harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .contains_key("B"),
+        "symbol search must bind the existing group B"
+    );
+
+    // Case 2: loaded workspace has NO link groups at all.
+    let path_none = dir.path().join("no_groups.json");
+    let mut ws_none = Workspace::first("alice", "main");
+    ws_none.layout.link_groups.clear();
+    for v in &mut ws_none.layout.views {
+        v.link_group = None;
+    }
+    WorkspaceFile::load(&path_none)
+        .unwrap()
+        .0
+        .save(&ws_none)
+        .unwrap();
+
+    let mut state2 = sample_live_state();
+    state2.load_workspace_file(path_none, "alice");
+    assert_eq!(state2.active_link_group, None);
+    let mut harness2 = build_harness(TickBrewApp::with_state(state2));
+    harness2.run();
+    assert_shows(&harness2, "No link group");
+}
+
+#[test]
+fn item9_missing_watchlist_symbol_marks_only_that_row_not_whole_watchlist() {
+    use tickbrew_client_core::{ApiError, StreamStatus};
+
+    let mut state = sample_live_state();
+    let wl_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "watchlist")
+        .unwrap()
+        .id
+        .clone();
+    state
+        .workspace
+        .apply(&[WorkspaceOp::SetView {
+            id: wl_id,
+            settings: Some(json!({ "symbols": ["cfd/EURUSD", "cfd/MISSING"] })),
+            link_group: None,
+        }])
+        .unwrap();
+
+    let missing_path = sim_instrument("MISSING");
+    state.live_data.quotes.insert(
+        missing_path.clone(),
+        tickbrew_client_core::QuoteView {
+            path: format!("{missing_path}/quotes"),
+            status: StreamStatus::NotAvailable {
+                cause: ClientError::NotFound(ApiError {
+                    code: "not_found".into(),
+                    message: "symbol absent".into(),
+                }),
+            },
+            quote: None,
+            total: 0,
+        },
+    );
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    // No watchlist-wide "Not available" strip (only the missing row is marked).
+    let accessible = collect_accessible_strings(&harness);
+    assert!(
+        !accessible.iter().any(|l| l == "Not available"),
+        "one absent symbol must NOT put a watchlist-wide Not available strip; accessible={accessible:?}"
+    );
+    assert!(
+        accessible
+            .iter()
+            .any(|b| b.contains("MISSING") && b.contains("Not available")),
+        "missing row must be marked Not available; accessible={accessible:?}"
+    );
+    assert!(
+        accessible
+            .iter()
+            .any(|b| b.contains("EURUSD") && b.contains("1.08500") && !b.contains("Not available")),
+        "available EURUSD row must stay live and unmarked; accessible={accessible:?}"
+    );
+}
+
+#[test]
+fn item10_account_switch_defers_unbind_until_new_instruments_are_current() {
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("main.json");
+    let mut state = sample_live_state();
+    state.load_workspace_file(ws_path.clone(), "alice");
+    // Add group B and bind A -> EURUSD, B -> XAUUSD on SIM-001.
+    state
+        .workspace
+        .apply(&[
+            WorkspaceOp::SetLinkGroup {
+                id: "B".to_owned(),
+                color: Some("#f59e0b".to_owned()),
+            },
+            WorkspaceOp::Bind {
+                group: Some("A".to_owned()),
+                view: None,
+                instrument: Some(sim_instrument("EURUSD")),
+            },
+            WorkspaceOp::Bind {
+                group: Some("B".to_owned()),
+                view: None,
+                instrument: Some(sim_instrument("XAUUSD")),
+            },
+        ])
+        .unwrap();
+    state.save_workspace_now();
+    let saved_rev = state.workspace.revision;
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    let acc2 = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+    harness
+        .state_mut()
+        .dispatch(Action::SelectAccount(acc2.to_owned()));
+    harness.run();
+
+    // Before acc2 instruments arrive as Current: bindings MUST still be in the document (not saved as unbound!).
+    assert_eq!(
+        harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .get("A")
+            .map(String::as_str),
+        Some(sim_instrument("EURUSD").as_str()),
+        "group A binding must stay in document until acc2 instruments are Current"
+    );
+    assert_eq!(
+        harness.state().state().workspace.revision,
+        saved_rev,
+        "switching account must not dirty/save unbound workspace before acc2 instruments arrive"
+    );
+    // And nothing of the old account is painted on screen.
+    assert_hides(&harness, "Active symbol: EURUSD");
+
+    // Now acc2 instruments arrive as Current with EURUSD only (no XAUUSD).
+    let mut store2 = AccountStore::new(acc2);
+    let inst2: Instruments = serde_json::from_value(json!({
+        "instruments": [{
+            "path": format!("{acc2}/instruments/cfd/EURUSD"),
+            "symbol": "EURUSD", "kind": "cfd",
+            "quote_currency": "EUR", "price_precision": 5,
+            "tick_size": "0.00001", "size_increment": "1"
+        }]
+    }))
+    .unwrap();
+    store2.apply_instruments(Ok(inst2));
+    harness.state_mut().state_mut().live_data.account_view = Some(store2.view());
+    harness.run();
+
+    assert_eq!(
+        harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .get("A")
+            .map(String::as_str),
+        Some(format!("{acc2}/instruments/cfd/EURUSD").as_str()),
+        "group A must rebind to acc2 EURUSD once acc2 instruments are Current"
+    );
+    assert!(
+        !harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .contains_key("B"),
+        "group B must unbind only once acc2 instruments are Current and lack XAUUSD"
+    );
+}
+
+#[test]
+fn item12_positions_and_orders_show_account_link_strip_with_cause() {
+    for (link_state, connected, expected_fragment) in [
+        ("unknown", true, "unknown"),
+        ("incomplete", true, "incomplete"),
+        ("current", false, "disconnected"),
+        ("catching_up", true, "catching up"),
+    ] {
+        let mut state = sample_live_state();
+        let mut store = AccountStore::new(SIM);
+        store.apply(
+            AccountStream::Positions,
+            WatchEvent::Message(json!({"type": "snapshot", "positions": []})),
+        );
+        store.apply(
+            AccountStream::Orders,
+            WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+        );
+        store.apply(
+            AccountStream::ExternalOrders,
+            WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+        );
+        store.apply(
+            AccountStream::Link,
+            WatchEvent::Message(json!({
+                "type": "link",
+                "path": SIM,
+                "state": link_state,
+                "connected": connected,
+                "ts_event": T0
+            })),
+        );
+        state.live_data.account_view = Some(store.view());
+
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        // Positions tab is active by default: must show the thin strip with the cause
+        // (distinct from the top-bar badge "Account link: <state>").
+        let pos_strings = collect_accessible_strings(&harness);
+        assert!(
+            pos_strings.iter().any(|l| {
+                l.to_ascii_lowercase().contains(expected_fragment)
+                    && l != &format!("Account link: {link_state}")
+            }),
+            "Positions must carry its own link strip with cause for ({link_state}, {connected}); strings={pos_strings:?}"
+        );
+
+        // Switch to Orders tab and check the same strip.
+        harness.get_by_label("Orders").click();
+        harness.run();
+        let ord_strings = collect_accessible_strings(&harness);
+        assert!(
+            ord_strings.iter().any(|l| {
+                l.to_ascii_lowercase().contains(expected_fragment)
+                    && l != &format!("Account link: {link_state}")
+            }),
+            "Orders must carry its own link strip with cause for ({link_state}, {connected}); strings={ord_strings:?}"
+        );
+    }
+}
+
+#[test]
+fn item3_second_user_or_other_server_switches_workspace_file_saves_old_and_reports_save_failure() {
+    use tickbrew_client::{gateway::GatewayEvent, state::AccountOption};
+
+    let dir = TempDir::new().unwrap();
+    let mut state = AppState::new(CliConfig::default());
+    state.workspace_base_dir = Some(dir.path().to_path_buf());
+
+    let acc = vec![AccountOption {
+        path: SIM.to_owned(),
+        title: "SIM-001".to_owned(),
+        broker: Some("TickBrew".to_owned()),
+        environment: Some("sim".to_owned()),
+        currency: Some("USD".to_owned()),
+    }];
+
+    // 1. Connect alice on server-1, add a module (dirty, not yet saved).
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "alice".to_owned(),
+        accounts: acc.clone(),
+    }));
+    let alice_s1_path = state.workspace_file.as_ref().unwrap().path().to_path_buf();
+    state.dispatch(
+        Action::AddModule {
+            kind: "orders".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    let alice_s1_rev = state.workspace.revision;
+    let alice_s1_views = state.workspace.layout.views.len();
+    assert!(matches!(
+        state.workspace_status,
+        WorkspaceStatus::Dirty { .. }
+    ));
+
+    // 2. Connect bob on server-1: alice's dirty change MUST be saved to alice's file, and bob gets
+    //    bob's own workspace file (fresh default view count, not alice's extra module).
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "bob".to_owned(),
+        accounts: acc.clone(),
+    }));
+    let bob_s1_path = state.workspace_file.as_ref().unwrap().path().to_path_buf();
+    assert_ne!(bob_s1_path, alice_s1_path);
+    assert_eq!(state.workspace.layout.views.len(), 5);
+    assert_eq!(state.previous_workspace_notice, None);
+
+    let (_, reloaded_alice) = WorkspaceFile::load(&alice_s1_path).unwrap();
+    let tickbrew_client_core::WorkspaceLoad::Loaded(alice_ws) = reloaded_alice else {
+        panic!("expected alice's saved workspace on disk");
+    };
+    assert_eq!(alice_ws.revision, alice_s1_rev);
+    assert_eq!(alice_ws.layout.views.len(), alice_s1_views);
+
+    // 3. Connect alice on server-2 (same name, other server!): must get a DIFFERENT file from
+    //    alice on server-1, and save bob's pending edit first.
+    state.dispatch(
+        Action::AddModule {
+            kind: "chart".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    let bob_rev = state.workspace.revision;
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7602".to_owned(),
+        user: "alice".to_owned(),
+        accounts: acc.clone(),
+    }));
+    let alice_s2_path = state.workspace_file.as_ref().unwrap().path().to_path_buf();
+    assert_ne!(alice_s2_path, alice_s1_path);
+    assert_ne!(alice_s2_path, bob_s1_path);
+    assert_eq!(state.workspace.layout.views.len(), 5);
+
+    let (_, reloaded_bob) = WorkspaceFile::load(&bob_s1_path).unwrap();
+    let tickbrew_client_core::WorkspaceLoad::Loaded(bob_ws) = reloaded_bob else {
+        panic!("expected bob's saved workspace on disk");
+    };
+    assert_eq!(bob_ws.revision, bob_rev);
+
+    // 4. If the old workspace cannot be saved on switch (external conflict on disk), say so in UI.
+    state.save_workspace_now();
+    let mut external = state.workspace.clone();
+    external
+        .apply(&[WorkspaceOp::AddView {
+            view: View {
+                id: "v-ext-conflict".to_owned(),
+                kind: "chart".to_owned(),
+                link_group: None,
+                settings: None,
+                extra: BTreeMap::new(),
+            },
+            window: "w-main".to_owned(),
+            path: vec![0, 0],
+        }])
+        .unwrap();
+    WorkspaceFile::load(&alice_s2_path)
+        .unwrap()
+        .0
+        .save(&external)
+        .unwrap();
+
+    state.dispatch(
+        Action::AddModule {
+            kind: "orders".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "alice".to_owned(),
+        accounts: acc,
+    }));
+    assert!(
+        state
+            .previous_workspace_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("Previous workspace could not be saved")),
+        "expected failure notice when old workspace cannot be saved, got {:?}",
+        state.previous_workspace_notice
+    );
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_shows(&harness, "Previous workspace could not be saved");
+}
+
+#[test]
+fn item11_idle_and_flash_frames_do_not_rebuild_rows_instruments_or_search() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+
+    // First frame builds positions (active tab) and instruments index (watchlist).
+    let after_first = harness.state().view_build_counts();
+    assert_eq!(after_first.positions, 1);
+    assert_eq!(after_first.instruments, 1);
+    assert_eq!(after_first.orders, 0);
+    assert_eq!(after_first.search, 0);
+
+    // Trigger a quote tick (causes flash repaints) and run several idle frames:
+    // neither positions nor instruments index may rebuild when their Arc did not change.
+    let eur = sim_instrument("EURUSD");
+    let mut q_store = QuoteStore::new(&format!("{eur}/quotes"));
+    q_store.apply(WatchEvent::Message(json!({
+        "type": "quote",
+        "path": eur,
+        "bid": "1.08515",
+        "ask": "1.08535",
+        "ts_event": T0 + 2 * SEC
+    })));
+    harness
+        .state_mut()
+        .state_mut()
+        .live_data
+        .quotes
+        .insert(eur, q_store.view());
+    harness.run_steps(6);
+
+    let after_idle_and_flash = harness.state().view_build_counts();
+    assert_eq!(after_idle_and_flash.positions, 1);
+    assert_eq!(after_idle_and_flash.instruments, 1);
+
+    // Toggling Closed filter rebuilds positions once, then stays cached over idle frames.
+    harness.get_by_label("Closed").click();
+    harness.run();
+    harness.run_steps(5);
+    assert_eq!(harness.state().view_build_counts().positions, 2);
+
+    // Switch to Orders tab: builds once, stays at 1 over idle frames; changing filter rebuilds once.
+    harness.get_by_label("Orders").click();
+    harness.run();
+    harness.run_steps(5);
+    assert_eq!(harness.state().view_build_counts().orders, 1);
+
+    harness.get_by_label("All").click();
+    harness.run();
+    harness.run_steps(5);
+    assert_eq!(harness.state().view_build_counts().orders, 2);
+
+    // Open Symbol Search: builds once, stays at 1 over idle frames; changing query rebuilds once.
+    let sym_btn = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("Active symbol"))
+        })
+        .expect("Active symbol button");
+    sym_btn.click();
+    harness.run();
+    harness.run_steps(5);
+    assert_eq!(harness.state().view_build_counts().search, 1);
+
+    harness
+        .state_mut()
+        .state_mut()
+        .symbol_search
+        .as_mut()
+        .unwrap()
+        .query = "eur".to_owned();
+    harness.run();
+    harness.run_steps(5);
+    assert_eq!(harness.state().view_build_counts().search, 2);
 }

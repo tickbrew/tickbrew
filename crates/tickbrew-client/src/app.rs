@@ -11,9 +11,9 @@ use crate::{
     gateway::GatewayWorker,
     layout::{
         arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
-        tree_to_arrangement,
+        tree_has_container_in_tabs, tree_to_arrangement_with_prev,
     },
-    rules::{interval_ns, required_quote_instruments},
+    rules::{ViewBuildCounts, ViewCache, interval_ns, required_quote_instruments},
     state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
     ui::{self, chart::Charts},
@@ -25,6 +25,7 @@ pub struct TickBrewApp {
     tree: Tree<String>,
     charts: Charts,
     clx: Clx,
+    view_cache: ViewCache,
     worker: Option<GatewayWorker>,
     theme_applied: bool,
     initial_connect_sent: bool,
@@ -49,6 +50,7 @@ impl TickBrewApp {
             tree,
             charts: Charts::default(),
             clx: Clx::default(),
+            view_cache: ViewCache::default(),
             worker: None,
             theme_applied: false,
             initial_connect_sent: false,
@@ -78,6 +80,10 @@ impl TickBrewApp {
 
     pub fn clx_mut(&mut self) -> &mut Clx {
         &mut self.clx
+    }
+
+    pub fn view_build_counts(&self) -> ViewBuildCounts {
+        self.view_cache.counts()
     }
 
     pub fn dispatch(&mut self, action: Action) {
@@ -139,15 +145,18 @@ impl TickBrewApp {
     }
 
     fn sync_and_snapshot_feeds(&mut self, now: Instant) {
+        if !matches!(self.state.connection, ConnectionState::Connected { .. }) {
+            if let Some(worker) = self.worker.as_mut() {
+                worker.drop_all_feeds();
+            }
+            self.state.live_data = LiveData::default();
+            return;
+        }
+
         let Some(worker) = self.worker.as_mut() else {
             self.state.apply_pending_rebind_if_ready(now);
             return;
         };
-
-        if !matches!(self.state.connection, ConnectionState::Connected { .. }) {
-            worker.drop_all_feeds();
-            return;
-        }
 
         let selected = self.state.selected_account.clone();
         worker.sync_account_feed(selected.as_deref());
@@ -178,13 +187,14 @@ impl TickBrewApp {
         // Read each QuoteFeed::view() once for this frame.
         self.state.live_data.quotes = worker.snapshot_quotes(&account);
         let interval = interval_ns(&self.state.interval);
-        let workspace = &self.state.workspace;
-        self.state.live_data.bars = workspace
+        self.state.live_data.bars = self
+            .state
+            .workspace
             .layout
             .views
             .iter()
             .filter(|view| view.kind == "chart")
-            .filter_map(|view| workspace.instrument_of(&view.id))
+            .filter_map(|view| self.state.instrument_of_active_account(&view.id))
             .filter_map(|instrument| {
                 let bars = worker.snapshot_bars(&account, instrument, interval)?;
                 Some((instrument.to_owned(), bars))
@@ -196,7 +206,8 @@ impl TickBrewApp {
         let Some(window) = self.state.workspace.layout.windows.first() else {
             return;
         };
-        let mut candidate = tree_to_arrangement(&self.tree);
+        let needs_rebuild = tree_has_container_in_tabs(&self.tree);
+        let mut candidate = tree_to_arrangement_with_prev(&self.tree, Some(&window.arrangement));
         if stabilize_weights(&window.arrangement, &mut candidate) {
             self.apply_action(
                 Action::ApplyArrangement {
@@ -204,6 +215,9 @@ impl TickBrewApp {
                 },
                 None,
             );
+        }
+        if needs_rebuild {
+            self.rebuild_tree(None);
         }
     }
 
@@ -255,10 +269,17 @@ impl TickBrewApp {
             &self.theme,
             now_secs,
             &mut self.charts,
+            &mut self.view_cache,
             &mut actions,
         );
         self.charts.retain(&self.state.workspace.layout.views);
-        ui::search::show(ui, &mut self.state, &self.theme, &mut actions);
+        ui::search::show(
+            ui,
+            &mut self.state,
+            &self.theme,
+            &mut self.view_cache,
+            &mut actions,
+        );
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
         // Last, so that it stays on top of everything that covers the window.
         if let Some(slot) = clx_slot {

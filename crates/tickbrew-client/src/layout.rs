@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use egui_tiles::{Container, Linear, LinearDir, Tabs, Tile, TileId, Tiles, Tree};
+use serde_json::Value;
 use tickbrew_client_core::{ArrangementNode, SplitAxis};
 
 pub const TREE_ID: &str = "tickbrew_workspace_tree";
@@ -85,18 +86,43 @@ fn build_tile(tiles: &mut Tiles<String>, node: &ArrangementNode) -> Option<TileI
     }
 }
 
+/// Returns `true` when any `Tabs` container in `tree` directly holds another container with panes
+/// (which `egui_tiles` produces when a tile is dropped on an edge of a pane inside a tab stack).
+pub fn tree_has_container_in_tabs(tree: &Tree<String>) -> bool {
+    tree.tiles.tiles().any(|tile| {
+        let Tile::Container(Container::Tabs(tabs)) = tile else {
+            return false;
+        };
+        tabs.children.iter().any(|&child_id| {
+            matches!(tree.tiles.get(child_id), Some(Tile::Container(_)))
+                && has_any_pane(&tree.tiles, child_id)
+        })
+    })
+}
+
 /// Pure conversion from an `egui_tiles::Tree` back to the core workspace `ArrangementNode`.
 pub fn tree_to_arrangement(tree: &Tree<String>) -> ArrangementNode {
+    tree_to_arrangement_with_prev(tree, None)
+}
+
+/// Converts an `egui_tiles::Tree` back to `ArrangementNode`, using `previous` (when provided) to
+/// keep sibling tabs attached to the pane they were previously stacked with when an edge drop
+/// splits a pane inside a tab stack.
+pub fn tree_to_arrangement_with_prev(
+    tree: &Tree<String>,
+    previous: Option<&ArrangementNode>,
+) -> ArrangementNode {
     let Some(root) = tree.root else {
         return ArrangementNode::empty_tabs();
     };
-    convert_tile(&tree.tiles, root, None).unwrap_or_else(ArrangementNode::empty_tabs)
+    convert_tile(&tree.tiles, root, None, previous).unwrap_or_else(ArrangementNode::empty_tabs)
 }
 
 fn convert_tile(
     tiles: &Tiles<String>,
     tile_id: TileId,
     weight: Option<String>,
+    previous: Option<&ArrangementNode>,
 ) -> Option<ArrangementNode> {
     let tile = tiles.get(tile_id)?;
     match tile {
@@ -106,6 +132,32 @@ fn convert_tile(
             extra: BTreeMap::new(),
         }),
         Tile::Container(Container::Tabs(tabs)) => {
+            if let Some(container_idx) = tabs.children.iter().position(|&child_id| {
+                matches!(tiles.get(child_id), Some(Tile::Container(_)))
+                    && has_any_pane(tiles, child_id)
+            }) {
+                let mut before_panes = Vec::new();
+                collect_panes(tiles, &tabs.children[..container_idx], &mut before_panes);
+                let mut after_panes = Vec::new();
+                collect_panes(tiles, &tabs.children[container_idx + 1..], &mut after_panes);
+
+                let mut lifted =
+                    convert_tile(tiles, tabs.children[container_idx], weight, previous)?;
+                if !before_panes.is_empty() || !after_panes.is_empty() {
+                    let prev_stack = previous
+                        .and_then(|p| find_prev_stack_for_any(p, &before_panes, &after_panes));
+                    if !attach_sibling_tabs(
+                        &mut lifted,
+                        &before_panes,
+                        &after_panes,
+                        prev_stack.as_ref(),
+                    ) {
+                        let _ = attach_sibling_tabs(&mut lifted, &before_panes, &after_panes, None);
+                    }
+                }
+                return Some(lifted);
+            }
+
             let mut ids = Vec::new();
             collect_panes(tiles, &tabs.children, &mut ids);
             if ids.is_empty() {
@@ -135,34 +187,62 @@ fn convert_tile(
                 return None;
             }
             if valid.len() == 1 {
-                return convert_tile(tiles, valid[0].0, weight);
+                return convert_tile(tiles, valid[0].0, weight, previous);
             }
-            let total: f32 = valid.iter().map(|(_, s)| *s).sum();
-            let norm = if total.is_finite() && total > 0.0 {
-                total
-            } else {
-                valid.len() as f32
-            };
-            let mut children = Vec::with_capacity(valid.len());
+
+            // Convert children and flatten nested same-axis splits (matching egui_tiles'
+            // `join_nested_linear_containers`) so the document and rebuilt tree stay identical.
+            let mut flattened: Vec<(ArrangementNode, f32)> = Vec::with_capacity(valid.len());
             for (child_id, share) in valid {
-                let child_weight = format_weight(share / norm);
-                if let Some(child_node) = convert_tile(tiles, child_id, Some(child_weight)) {
-                    children.push(child_node);
+                let Some(child_node) = convert_tile(tiles, child_id, None, previous) else {
+                    continue;
+                };
+                match child_node {
+                    ArrangementNode::Split {
+                        split: child_split,
+                        children: grandchildren,
+                        ..
+                    } if child_split == split => {
+                        let gc_sum: f32 = grandchildren
+                            .iter()
+                            .map(|gc| parse_weight(arrangement_node_weight(gc)))
+                            .sum::<f32>()
+                            .max(1e-6);
+                        for gc in grandchildren {
+                            let gc_w = parse_weight(arrangement_node_weight(&gc));
+                            flattened.push((gc, share * (gc_w / gc_sum)));
+                        }
+                    }
+                    other => flattened.push((other, share)),
                 }
             }
-            match children.len() {
+
+            match flattened.len() {
                 0 => None,
                 1 => {
-                    let mut only = children.pop().expect("len is 1");
+                    let (mut only, _) = flattened.pop().expect("len is 1");
                     set_node_weight(&mut only, weight);
                     Some(only)
                 }
-                _ => Some(ArrangementNode::Split {
-                    split,
-                    weight,
-                    children,
-                    extra: BTreeMap::new(),
-                }),
+                _ => {
+                    let total: f32 = flattened.iter().map(|(_, s)| *s).sum();
+                    let norm = if total.is_finite() && total > 0.0 {
+                        total
+                    } else {
+                        flattened.len() as f32
+                    };
+                    let mut children = Vec::with_capacity(flattened.len());
+                    for (mut child_node, share) in flattened {
+                        set_node_weight(&mut child_node, Some(format_weight(share / norm)));
+                        children.push(child_node);
+                    }
+                    Some(ArrangementNode::Split {
+                        split,
+                        weight,
+                        children,
+                        extra: BTreeMap::new(),
+                    })
+                }
             }
         }
         Tile::Container(Container::Grid(grid)) => {
@@ -172,12 +252,12 @@ fn convert_tile(
                 return None;
             }
             if ids.len() == 1 {
-                return convert_tile(tiles, ids[0], weight);
+                return convert_tile(tiles, ids[0], weight, previous);
             }
             let w = format_weight(1.0 / ids.len() as f32);
             let children: Vec<ArrangementNode> = ids
                 .into_iter()
-                .filter_map(|id| convert_tile(tiles, id, Some(w.clone())))
+                .filter_map(|id| convert_tile(tiles, id, Some(w.clone()), previous))
                 .collect();
             Some(ArrangementNode::Split {
                 split: SplitAxis::Horizontal,
@@ -185,6 +265,62 @@ fn convert_tile(
                 children,
                 extra: BTreeMap::new(),
             })
+        }
+    }
+}
+
+fn find_prev_stack_for_any(
+    node: &ArrangementNode,
+    before: &[String],
+    after: &[String],
+) -> Option<BTreeSet<String>> {
+    match node {
+        ArrangementNode::Tabs { tabs, .. } => {
+            if before
+                .iter()
+                .chain(after.iter())
+                .any(|id| tabs.contains(id))
+            {
+                Some(tabs.iter().cloned().collect())
+            } else {
+                None
+            }
+        }
+        ArrangementNode::Split { children, .. } => children
+            .iter()
+            .find_map(|child| find_prev_stack_for_any(child, before, after)),
+    }
+}
+
+fn attach_sibling_tabs(
+    node: &mut ArrangementNode,
+    before: &[String],
+    after: &[String],
+    prev_stack: Option<&BTreeSet<String>>,
+) -> bool {
+    match node {
+        ArrangementNode::Tabs { tabs, .. } => {
+            let matches = match prev_stack {
+                Some(set) => tabs.iter().any(|id| set.contains(id)),
+                None => true,
+            };
+            if !matches {
+                return false;
+            }
+            let mut merged = Vec::with_capacity(before.len() + tabs.len() + after.len());
+            merged.extend(before.iter().cloned());
+            merged.append(tabs);
+            merged.extend(after.iter().cloned());
+            *tabs = merged;
+            true
+        }
+        ArrangementNode::Split { children, .. } => {
+            for child in children {
+                if attach_sibling_tabs(child, before, after, prev_stack) {
+                    return true;
+                }
+            }
+            false
         }
     }
 }
@@ -229,74 +365,122 @@ fn set_node_weight(node: &mut ArrangementNode, new_weight: Option<String>) {
 }
 
 /// Preserves exact decimal weight strings (and `extra` maps) from `previous` wherever the split
-/// topology and relative weights did not change beyond `WEIGHT_EPSILON`.
+/// topology and relative weights did not change beyond `WEIGHT_EPSILON`, and preserves `extra`
+/// fields of any node whose set of view ids matches an old node at any depth.
 /// Returns `true` if `candidate` meaningfully differs from `previous`.
 pub fn stabilize_weights(previous: &ArrangementNode, candidate: &mut ArrangementNode) -> bool {
+    let mut old_extras: HashMap<(bool, BTreeSet<String>), BTreeMap<String, Value>> = HashMap::new();
+    collect_node_extras(previous, &mut old_extras);
+    restore_node_extras(candidate, &old_extras);
     reconcile_node(previous, candidate);
     candidate != previous
 }
 
+fn collect_view_ids(node: &ArrangementNode, out: &mut BTreeSet<String>) {
+    match node {
+        ArrangementNode::Tabs { tabs, .. } => {
+            for id in tabs {
+                out.insert(id.clone());
+            }
+        }
+        ArrangementNode::Split { children, .. } => {
+            for child in children {
+                collect_view_ids(child, out);
+            }
+        }
+    }
+}
+
+fn node_view_key(node: &ArrangementNode) -> (bool, BTreeSet<String>) {
+    let mut ids = BTreeSet::new();
+    collect_view_ids(node, &mut ids);
+    let is_split = matches!(node, ArrangementNode::Split { .. });
+    (is_split, ids)
+}
+
+fn collect_node_extras(
+    node: &ArrangementNode,
+    out: &mut HashMap<(bool, BTreeSet<String>), BTreeMap<String, Value>>,
+) {
+    match node {
+        ArrangementNode::Tabs { extra, .. } => {
+            if !extra.is_empty() {
+                out.insert(node_view_key(node), extra.clone());
+            }
+        }
+        ArrangementNode::Split {
+            children, extra, ..
+        } => {
+            if !extra.is_empty() {
+                out.insert(node_view_key(node), extra.clone());
+            }
+            for child in children {
+                collect_node_extras(child, out);
+            }
+        }
+    }
+}
+
+fn restore_node_extras(
+    node: &mut ArrangementNode,
+    old_extras: &HashMap<(bool, BTreeSet<String>), BTreeMap<String, Value>>,
+) {
+    let key = node_view_key(node);
+    if let Some(prev_extra) = old_extras.get(&key) {
+        match node {
+            ArrangementNode::Tabs { extra, .. } | ArrangementNode::Split { extra, .. } => {
+                *extra = prev_extra.clone();
+            }
+        }
+    }
+    if let ArrangementNode::Split { children, .. } = node {
+        for child in children {
+            restore_node_extras(child, old_extras);
+        }
+    }
+}
+
 fn reconcile_node(prev: &ArrangementNode, cand: &mut ArrangementNode) {
-    match (prev, cand) {
-        (
-            ArrangementNode::Tabs {
-                tabs: prev_tabs,
-                extra: prev_extra,
-                ..
-            },
-            ArrangementNode::Tabs {
-                tabs: cand_tabs,
-                extra: cand_extra,
-                ..
-            },
-        ) => {
-            if prev_tabs == cand_tabs {
-                *cand_extra = prev_extra.clone();
-            }
-        }
-        (
-            ArrangementNode::Split {
-                split: prev_split,
-                children: prev_children,
-                extra: prev_extra,
-                ..
-            },
-            ArrangementNode::Split {
-                split: cand_split,
-                children: cand_children,
-                extra: cand_extra,
-                ..
-            },
-        ) if prev_split == cand_split && prev_children.len() == cand_children.len() => {
-            *cand_extra = prev_extra.clone();
+    if let (
+        ArrangementNode::Split {
+            split: prev_split,
+            children: prev_children,
+            ..
+        },
+        ArrangementNode::Split {
+            split: cand_split,
+            children: cand_children,
+            ..
+        },
+    ) = (prev, cand)
+        && prev_split == cand_split
+        && prev_children.len() == cand_children.len()
+    {
+        let prev_weights: Vec<f32> = prev_children
+            .iter()
+            .map(|c| parse_weight(arrangement_node_weight(c)))
+            .collect();
+        let cand_weights: Vec<f32> = cand_children
+            .iter()
+            .map(|c| parse_weight(arrangement_node_weight(c)))
+            .collect();
+        let prev_sum: f32 = prev_weights.iter().sum::<f32>().max(1e-6);
+        let cand_sum: f32 = cand_weights.iter().sum::<f32>().max(1e-6);
 
-            let prev_weights: Vec<f32> = prev_children
-                .iter()
-                .map(|c| parse_weight(arrangement_node_weight(c)))
-                .collect();
-            let cand_weights: Vec<f32> = cand_children
-                .iter()
-                .map(|c| parse_weight(arrangement_node_weight(c)))
-                .collect();
-            let prev_sum: f32 = prev_weights.iter().sum::<f32>().max(1e-6);
-            let cand_sum: f32 = cand_weights.iter().sum::<f32>().max(1e-6);
+        let weights_unchanged = prev_weights
+            .iter()
+            .zip(cand_weights.iter())
+            .all(|(p, c)| ((p / prev_sum) - (c / cand_sum)).abs() < WEIGHT_EPSILON);
 
-            let weights_unchanged = prev_weights
-                .iter()
-                .zip(cand_weights.iter())
-                .all(|(p, c)| ((p / prev_sum) - (c / cand_sum)).abs() < WEIGHT_EPSILON);
-
-            if weights_unchanged {
-                for (p, c) in prev_children.iter().zip(cand_children.iter_mut()) {
-                    set_node_weight(c, arrangement_node_weight(p).map(str::to_owned));
-                }
-            }
-
+        if weights_unchanged {
             for (p, c) in prev_children.iter().zip(cand_children.iter_mut()) {
-                reconcile_node(p, c);
+                set_node_weight(c, arrangement_node_weight(p).map(str::to_owned));
             }
         }
-        _ => {}
+
+        for (p, c) in prev_children.iter().zip(cand_children.iter_mut()) {
+            reconcile_node(p, c);
+        }
     }
 }
 

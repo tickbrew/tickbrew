@@ -158,14 +158,35 @@ fn show_active_symbol_button(
     theme: &Theme,
     actions: &mut Vec<Action>,
 ) {
-    let symbol_text = state.active_link_group_symbol().unwrap_or("No symbol");
-    let text_color = if state.active_link_group_symbol().is_some() {
-        theme.colors.text
-    } else {
-        theme.colors.dim_text
+    let active_group = state
+        .active_link_group
+        .as_deref()
+        .filter(|id| {
+            state
+                .workspace
+                .layout
+                .link_groups
+                .iter()
+                .any(|g| g.id == *id)
+        })
+        .or_else(|| {
+            state
+                .workspace
+                .layout
+                .link_groups
+                .first()
+                .map(|g| g.id.as_str())
+        });
+
+    let (symbol_text, text_color) = match active_group {
+        None => ("No link group", theme.colors.dim_text),
+        Some(_) => match state.active_link_group_symbol() {
+            Some(sym) => (sym, theme.colors.text),
+            None => ("No symbol", theme.colors.dim_text),
+        },
     };
-    let dot_color = state
-        .active_link_group_color()
+    let dot_color = active_group
+        .and_then(|id| state.link_group_color(id))
         .map(|hex| theme.parse_hex_color(hex))
         .unwrap_or(theme.colors.dim_text);
 
@@ -177,15 +198,19 @@ fn show_active_symbol_button(
         + theme.spacing.sm
         + galley.size().x
         + theme.spacing.md;
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(width, theme.sizes.top_bar_button_height),
-        Sense::click(),
-    );
+    let sense = if active_group.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, theme.sizes.top_bar_button_height), sense);
     let accessible = format!("Active symbol: {symbol_text}");
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &accessible));
+    let enabled = ui.is_enabled() && active_group.is_some();
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &accessible));
 
     if ui.is_rect_visible(rect) {
-        if response.hovered() || response.is_pointer_button_down_on() {
+        if active_group.is_some() && (response.hovered() || response.is_pointer_button_down_on()) {
             ui.painter()
                 .rect_filled(rect, theme.corner_radius_md(), theme.colors.raised);
         }
@@ -201,25 +226,18 @@ fn show_active_symbol_button(
         ui.painter().galley(text_pos, galley, text_color);
     }
 
-    let group_id = state
-        .active_link_group
-        .clone()
-        .or_else(|| {
-            state
-                .workspace
-                .layout
-                .link_groups
-                .first()
-                .map(|g| g.id.clone())
-        })
-        .unwrap_or_else(|| "A".to_owned());
-
-    let hover_tip = format!("Search symbol for Link group {group_id}");
-    let response = response.on_hover_text(hover_tip);
-    if response.clicked() {
-        actions.push(Action::OpenSymbolSearch(
-            SymbolSearchTarget::BindLinkGroup { group_id },
-        ));
+    if let Some(group_id) = active_group {
+        let hover_tip = format!("Search symbol for Link group {group_id}");
+        let response = response.on_hover_text(hover_tip);
+        if response.clicked() {
+            actions.push(Action::OpenSymbolSearch(
+                SymbolSearchTarget::BindLinkGroup {
+                    group_id: group_id.to_owned(),
+                },
+            ));
+        }
+    } else {
+        response.on_hover_text("No link group in workspace");
     }
 }
 

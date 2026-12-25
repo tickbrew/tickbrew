@@ -149,6 +149,10 @@ fn show_in(
         show_centered_message(ui, theme, "No account selected");
         return;
     };
+    if account_of_instrument(instrument) != Some(account) && state.is_pending_account_rebind() {
+        show_centered_message(ui, theme, "Loading...");
+        return;
+    }
     let account_view = state.active_account_view();
     let entry = account_view.and_then(|view| {
         view.instruments
@@ -196,7 +200,7 @@ fn show_in(
     let Some(bars) = bars else {
         let message = match (&banner, quote_view) {
             _ if absent => "This account does not have this instrument",
-            (Some(banner), _) => banner.text,
+            (Some(banner), _) => banner.text.as_ref(),
             (None, Some(_)) => "No quotes yet",
             (None, None) => "Loading...",
         };
