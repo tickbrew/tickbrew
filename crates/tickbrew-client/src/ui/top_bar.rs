@@ -5,7 +5,11 @@ use egui::{
 
 use crate::{
     branding::paint_symbol,
-    state::{Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, module_title},
+    rules::{BadgeTone, account_link_badge},
+    state::{
+        Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, SymbolSearchTarget,
+        module_title,
+    },
     theme::Theme,
     ui::{flat_icon_button, paint_dot, paint_plus_icon, paint_theme_icon, vertical_divider},
 };
@@ -45,8 +49,8 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
 
                 vertical_divider(ui, theme);
 
-                // Active link group symbol button.
-                show_active_symbol_button(ui, state, theme);
+                // Active link group symbol button -> opens symbol search.
+                show_active_symbol_button(ui, state, theme, actions);
 
                 vertical_divider(ui, theme);
 
@@ -107,10 +111,10 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
 
                     vertical_divider(ui, theme);
 
-                    // Link state indicator.
-                    show_link_state_button(ui, state, theme, actions);
+                    // Gateway connection button.
+                    show_gateway_button(ui, state, theme, actions);
 
-                    // Fixed reserved room for K6's panic close button (no button in K4).
+                    // Fixed reserved room for K6's panic close button.
                     let _ = ui.allocate_exact_size(
                         vec2(
                             theme.sizes.panic_slot_width,
@@ -118,6 +122,9 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                         ),
                         Sense::hover(),
                     );
+
+                    // Account link state badge beside the account selector (hidden when none reported).
+                    show_account_link_badge(ui, state, theme);
 
                     // Account selector (fixed place to the left of the panic slot).
                     show_account_selector(ui, state, theme, actions);
@@ -136,7 +143,12 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
         });
 }
 
-fn show_active_symbol_button(ui: &mut Ui, state: &AppState, theme: &Theme) {
+fn show_active_symbol_button(
+    ui: &mut Ui,
+    state: &AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
     let symbol_text = state.active_link_group_symbol().unwrap_or("No symbol");
     let text_color = if state.active_link_group_symbol().is_some() {
         theme.colors.text
@@ -160,7 +172,8 @@ fn show_active_symbol_button(ui: &mut Ui, state: &AppState, theme: &Theme) {
         vec2(width, theme.sizes.top_bar_button_height),
         Sense::click(),
     );
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), "Active symbol"));
+    let accessible = format!("Active symbol: {symbol_text}");
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &accessible));
 
     if ui.is_rect_visible(rect) {
         if response.hovered() || response.is_pointer_button_down_on() {
@@ -179,26 +192,26 @@ fn show_active_symbol_button(ui: &mut Ui, state: &AppState, theme: &Theme) {
         ui.painter().galley(text_pos, galley, text_color);
     }
 
-    Popup::menu(&response).show(|ui| {
-        ui.set_min_width(theme.sizes.account_combo_width);
-        let group_label = state.active_link_group.as_deref().unwrap_or("None");
-        ui.label(
-            RichText::new(format!("Link group {group_label}"))
-                .font(theme.small_font())
-                .color(theme.colors.dim_text),
-        );
-        let binding = state
-            .active_link_group
-            .as_deref()
-            .and_then(|g| state.workspace.live.bindings.get(g))
-            .map(String::as_str)
-            .unwrap_or("No instrument bound");
-        ui.label(
-            RichText::new(binding)
-                .font(theme.small_tabular_font())
-                .color(theme.colors.text),
-        );
-    });
+    let group_id = state
+        .active_link_group
+        .clone()
+        .or_else(|| {
+            state
+                .workspace
+                .layout
+                .link_groups
+                .first()
+                .map(|g| g.id.clone())
+        })
+        .unwrap_or_else(|| "A".to_owned());
+
+    let hover_tip = format!("Search symbol for Link group {group_id}");
+    let response = response.on_hover_text(hover_tip);
+    if response.clicked() {
+        actions.push(Action::OpenSymbolSearch(
+            SymbolSearchTarget::BindLinkGroup { group_id },
+        ));
+    }
 }
 
 fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
@@ -274,8 +287,11 @@ fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
     });
 }
 
-fn show_link_state_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
+fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
     let (label, dot_color) = match &state.connection {
+        ConnectionState::Connected { .. } if state.is_gateway_link_lost() => {
+            ("Link lost", theme.colors.warning)
+        }
         ConnectionState::Connected { .. } => ("Connected", theme.colors.up),
         ConnectionState::Connecting { .. } => ("Connecting", theme.colors.warning),
         ConnectionState::Failed { .. } => ("Failed", theme.colors.down),
@@ -325,6 +341,61 @@ fn show_link_state_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions:
     }
 }
 
+fn show_account_link_badge(ui: &mut Ui, state: &AppState, theme: &Theme) {
+    let Some(badge) = account_link_badge(state.active_account_view()) else {
+        return;
+    };
+    let (text_color, dot_color, fill) = match badge.tone {
+        BadgeTone::Quiet => (
+            theme.colors.dim_text,
+            theme.colors.dim_text,
+            egui::Color32::TRANSPARENT,
+        ),
+        BadgeTone::Warning => (
+            theme.colors.warning,
+            theme.colors.warning,
+            theme.colors.warning.gamma_multiply(0.14),
+        ),
+    };
+
+    let galley = ui
+        .painter()
+        .layout_no_wrap(badge.text.clone(), theme.small_font(), text_color);
+    let width = theme.spacing.sm
+        + theme.sizes.status_dot_radius * 2.0
+        + theme.spacing.xs
+        + galley.size().x
+        + theme.spacing.sm;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, theme.sizes.strip_height), Sense::hover());
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), &badge.accessible_name));
+
+    if ui.is_rect_visible(rect) {
+        if fill != egui::Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, theme.corner_radius_md(), fill);
+        }
+        let dot_center = pos2(
+            rect.left() + theme.spacing.sm + theme.sizes.status_dot_radius,
+            rect.center().y,
+        );
+        paint_dot(
+            ui.painter(),
+            dot_center,
+            theme.sizes.status_dot_radius * 0.85,
+            dot_color,
+        );
+        let text_pos = pos2(
+            dot_center.x + theme.sizes.status_dot_radius + theme.spacing.xs,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_color);
+    }
+
+    response.on_hover_text(badge.tooltip);
+}
+
 fn show_account_selector(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
     let selected_label = state
         .selected_account
@@ -342,15 +413,13 @@ fn show_account_selector(ui: &mut Ui, state: &AppState, theme: &Theme, actions: 
 
         ComboBox::from_id_salt("top_bar_account_selector")
             .width(theme.sizes.account_combo_width)
-            .selected_text(
-                RichText::new(selected_label)
-                    .font(theme.tabular_font())
-                    .color(if state.selected_account.is_some() {
-                        theme.colors.text
-                    } else {
-                        theme.colors.dim_text
-                    }),
-            )
+            .selected_text(RichText::new(selected_label).font(theme.text_font()).color(
+                if state.selected_account.is_some() {
+                    theme.colors.text
+                } else {
+                    theme.colors.dim_text
+                },
+            ))
             .show_ui(ui, |ui| {
                 if state.accounts.is_empty() {
                     ui.label(

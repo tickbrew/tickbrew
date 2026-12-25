@@ -6,14 +6,19 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    ArrangementNode, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile, WorkspaceFileError,
-    WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, QuoteView, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile,
+    WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
     config::{CliConfig, default_workspace_path},
     gateway::GatewayEvent,
     layout::{largest_tabs_path, tabs_path_for_view},
+    rules::{
+        OrderFilter, QuoteFlashState, extract_group_symbol_targets, initial_selected_account,
+        rebind_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
+        watchlist_remove_symbol_settings,
+    },
     theme::ThemeMode,
 };
 
@@ -58,6 +63,28 @@ pub struct AccountOption {
     pub title: String,
     pub broker: Option<String>,
     pub environment: Option<String>,
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveData {
+    pub account_path: Option<String>,
+    pub account_view: Option<AccountView>,
+    pub quotes: BTreeMap<String, QuoteView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SymbolSearchTarget {
+    BindLinkGroup { group_id: String },
+    AddToWatchlist { view_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolSearchState {
+    pub target: SymbolSearchTarget,
+    pub query: String,
+    pub selected_index: usize,
+    pub just_opened: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +139,26 @@ pub enum Action {
     OpenConnectForm,
     CloseConnectForm,
     SaveWorkspaceNow,
+    OpenSymbolSearch(SymbolSearchTarget),
+    CloseSymbolSearch,
+    BindLinkGroup {
+        group_id: String,
+        instrument: Option<String>,
+    },
+    BindView {
+        view_id: String,
+        instrument: Option<String>,
+    },
+    WatchlistAddSymbol {
+        view_id: String,
+        symbol_key: String,
+    },
+    WatchlistRemoveSymbol {
+        view_id: String,
+        symbol_key: String,
+    },
+    ToggleShowClosedPositions,
+    SetOrderFilter(OrderFilter),
 }
 
 #[derive(Debug, Default)]
@@ -120,6 +167,7 @@ pub struct DispatchOutcome {
     pub focus_view: Option<String>,
     pub connect_request: Option<(String, String)>,
     pub theme_changed: bool,
+    pub feeds_reset: bool,
 }
 
 pub struct AppState {
@@ -139,6 +187,13 @@ pub struct AppState {
     pub connect_token_input: String,
     pub explicit_workspace_path: Option<PathBuf>,
     pub save_debounce: Duration,
+    pub live_data: LiveData,
+    pub show_closed_positions: bool,
+    pub order_filter: OrderFilter,
+    pub symbol_search: Option<SymbolSearchState>,
+    pub quote_flashes: QuoteFlashState,
+    pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
+    pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
     last_connect_token: Option<String>,
 }
 
@@ -210,7 +265,86 @@ impl AppState {
             connect_token_input: String::new(),
             explicit_workspace_path: config.workspace_path,
             save_debounce: Duration::from_secs(1),
+            live_data: LiveData::default(),
+            show_closed_positions: false,
+            order_filter: OrderFilter::Working,
+            symbol_search: None,
+            quote_flashes: QuoteFlashState::new(),
+            clock_override: None,
+            pending_account_rebind: None,
             last_connect_token: config.token,
+        }
+    }
+
+    pub fn set_live_data(&mut self, data: LiveData) {
+        self.live_data = data;
+    }
+
+    pub fn active_account_view(&self) -> Option<&AccountView> {
+        let selected = self.selected_account.as_deref()?;
+        if self.live_data.account_path.as_deref() != Some(selected) {
+            return None;
+        }
+        self.live_data.account_view.as_ref()
+    }
+
+    pub fn active_quotes(&self) -> Option<&BTreeMap<String, QuoteView>> {
+        let selected = self.selected_account.as_deref()?;
+        if self.live_data.account_path.as_deref() != Some(selected) {
+            return None;
+        }
+        Some(&self.live_data.quotes)
+    }
+
+    /// True when the active account's primary streams report `StreamStatus::LinkLost`.
+    pub fn is_gateway_link_lost(&self) -> bool {
+        let Some(view) = self.active_account_view() else {
+            return false;
+        };
+        matches!(
+            view.orders.status,
+            tickbrew_client_core::StreamStatus::LinkLost { .. }
+        ) || matches!(
+            view.positions.status,
+            tickbrew_client_core::StreamStatus::LinkLost { .. }
+        ) || matches!(
+            view.balance.status,
+            tickbrew_client_core::StreamStatus::LinkLost { .. }
+        )
+    }
+
+    pub fn display_clock(&self) -> (jiff::tz::TimeZone, jiff::civil::Date) {
+        if let Some((tz, today)) = &self.clock_override {
+            return (tz.clone(), *today);
+        }
+        let now = jiff::Zoned::now();
+        (now.time_zone().clone(), now.date())
+    }
+
+    pub fn apply_pending_rebind_if_ready(&mut self, now: Instant) {
+        let Some((target_acc, _)) = self.pending_account_rebind.as_ref() else {
+            return;
+        };
+        if self.selected_account.as_deref() != Some(target_acc.as_str()) {
+            self.pending_account_rebind = None;
+            return;
+        }
+        let Some(view) = self.active_account_view() else {
+            return;
+        };
+        if !view.instruments.status.is_current() {
+            return;
+        }
+        let instruments = std::sync::Arc::clone(&view.instruments.items);
+        let Some((target_acc, targets)) = self.pending_account_rebind.take() else {
+            return;
+        };
+        if self.is_read_only() {
+            return;
+        }
+        let ops = rebind_ops_for_account(&self.workspace, &targets, &target_acc, &instruments);
+        if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
+            self.mark_dirty(now);
         }
     }
 
@@ -498,8 +632,36 @@ impl AppState {
             }
 
             Action::SelectAccount(path) => {
-                if self.accounts.iter().any(|a| a.path == path) {
-                    self.selected_account = Some(path);
+                if !self.accounts.iter().any(|a| a.path == path) {
+                    return outcome;
+                }
+                if self.selected_account.as_deref() == Some(path.as_str()) {
+                    return outcome;
+                }
+                let group_targets = self
+                    .pending_account_rebind
+                    .take()
+                    .map(|(_, targets)| targets)
+                    .unwrap_or_else(|| extract_group_symbol_targets(&self.workspace));
+
+                self.selected_account = Some(path.clone());
+                self.live_data = LiveData {
+                    account_path: Some(path.clone()),
+                    account_view: None,
+                    quotes: BTreeMap::new(),
+                };
+                self.quote_flashes.clear();
+                self.symbol_search = None;
+                outcome.feeds_reset = true;
+
+                if !self.is_read_only() {
+                    let unbind_ops = unbind_other_account_ops(&self.workspace, &path);
+                    if !unbind_ops.is_empty() && self.workspace.apply(&unbind_ops).is_ok() {
+                        self.mark_dirty(now);
+                    }
+                }
+                if !group_targets.is_empty() {
+                    self.pending_account_rebind = Some((path, group_targets));
                 }
             }
 
@@ -519,6 +681,13 @@ impl AppState {
                 self.connection = ConnectionState::Connecting {
                     server: server.clone(),
                 };
+                self.accounts.clear();
+                self.selected_account = None;
+                self.live_data = LiveData::default();
+                self.quote_flashes.clear();
+                self.symbol_search = None;
+                self.pending_account_rebind = None;
+                outcome.feeds_reset = true;
                 outcome.connect_request = Some((server, token));
             }
 
@@ -528,6 +697,13 @@ impl AppState {
                     self.connection = ConnectionState::Connecting {
                         server: server.clone(),
                     };
+                    self.accounts.clear();
+                    self.selected_account = None;
+                    self.live_data = LiveData::default();
+                    self.quote_flashes.clear();
+                    self.symbol_search = None;
+                    self.pending_account_rebind = None;
+                    outcome.feeds_reset = true;
                     outcome.connect_request = Some((server, token));
                 } else {
                     self.show_connect_form = true;
@@ -545,6 +721,140 @@ impl AppState {
             Action::SaveWorkspaceNow => {
                 self.save_workspace_now();
             }
+
+            Action::OpenSymbolSearch(target) => {
+                self.symbol_search = Some(SymbolSearchState {
+                    target,
+                    query: String::new(),
+                    selected_index: 0,
+                    just_opened: true,
+                });
+            }
+
+            Action::CloseSymbolSearch => {
+                self.symbol_search = None;
+            }
+
+            Action::BindLinkGroup {
+                group_id,
+                instrument,
+            } => {
+                self.active_link_group = Some(group_id.clone());
+                if self.is_read_only() {
+                    return outcome;
+                }
+                if self
+                    .workspace
+                    .apply(&[WorkspaceOp::Bind {
+                        group: Some(group_id),
+                        view: None,
+                        instrument,
+                    }])
+                    .is_ok()
+                {
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::BindView {
+                view_id,
+                instrument,
+            } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                if self
+                    .workspace
+                    .apply(&[WorkspaceOp::Bind {
+                        group: None,
+                        view: Some(view_id),
+                        instrument,
+                    }])
+                    .is_ok()
+                {
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::WatchlistAddSymbol {
+                view_id,
+                symbol_key,
+            } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                let existing_settings = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .find(|v| v.id == view_id)
+                    .and_then(|v| v.settings.clone());
+                let instruments = self
+                    .active_account_view()
+                    .map(|v| v.instruments.items.as_slice())
+                    .unwrap_or(&[]);
+                let next = watchlist_add_symbol_settings(
+                    existing_settings.as_ref(),
+                    instruments,
+                    &symbol_key,
+                );
+                if self
+                    .workspace
+                    .apply(&[WorkspaceOp::SetView {
+                        id: view_id,
+                        settings: Some(next),
+                        link_group: None,
+                    }])
+                    .is_ok()
+                {
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::WatchlistRemoveSymbol {
+                view_id,
+                symbol_key,
+            } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                let existing_settings = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .find(|v| v.id == view_id)
+                    .and_then(|v| v.settings.clone());
+                let instruments = self
+                    .active_account_view()
+                    .map(|v| v.instruments.items.as_slice())
+                    .unwrap_or(&[]);
+                let next = watchlist_remove_symbol_settings(
+                    existing_settings.as_ref(),
+                    instruments,
+                    &symbol_key,
+                );
+                if self
+                    .workspace
+                    .apply(&[WorkspaceOp::SetView {
+                        id: view_id,
+                        settings: Some(next),
+                        link_group: None,
+                    }])
+                    .is_ok()
+                {
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::ToggleShowClosedPositions => {
+                self.show_closed_positions = !self.show_closed_positions;
+            }
+
+            Action::SetOrderFilter(filter) => {
+                self.order_filter = filter;
+            }
         }
         outcome
     }
@@ -561,21 +871,39 @@ impl AppState {
                     user: user.clone(),
                 };
                 self.accounts = accounts;
-                self.selected_account = self.accounts.first().map(|a| a.path.clone());
                 self.show_connect_form = false;
+                self.symbol_search = None;
+                self.quote_flashes.clear();
+                self.pending_account_rebind = None;
 
-                // Load the user's default workspace file if no --workspace override was given.
+                // Load the user's default workspace file before picking the initial account so
+                // link-group bindings in the loaded document decide the initial account.
+                let mut rebuilt = false;
                 if self.explicit_workspace_path.is_none()
                     && self.workspace_file.is_none()
                     && let Some(path) = default_workspace_path(&user)
                 {
                     self.load_workspace_file(path, &user);
-                    return true;
+                    rebuilt = true;
                 }
-                false
+
+                let selected = initial_selected_account(&self.workspace, &self.accounts);
+                self.selected_account = selected.clone();
+                self.live_data = LiveData {
+                    account_path: selected,
+                    account_view: None,
+                    quotes: BTreeMap::new(),
+                };
+                rebuilt
             }
             GatewayEvent::ConnectFailed { server, cause } => {
                 self.connection = ConnectionState::Failed { server, cause };
+                self.accounts.clear();
+                self.selected_account = None;
+                self.live_data = LiveData::default();
+                self.quote_flashes.clear();
+                self.symbol_search = None;
+                self.pending_account_rebind = None;
                 self.show_connect_form = true;
                 false
             }

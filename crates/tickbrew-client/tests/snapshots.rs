@@ -1,19 +1,27 @@
 #![cfg(feature = "snapshots")]
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use egui::vec2;
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
+use jiff::{civil::date, tz::TimeZone};
+use serde_json::json;
 use tempfile::TempDir;
 use tickbrew_client::{
     app::TickBrewApp,
     config::{CliConfig, DEFAULT_SERVER},
-    state::{AccountOption, Action, AppState, ConnectionState},
+    rules::OrderFilter,
+    state::{AccountOption, Action, AppState, ConnectionState, LiveData},
     theme::ThemeMode,
 };
-use tickbrew_client_core::WorkspaceOp;
+use tickbrew_client_core::{
+    AccountStore, AccountStream, ClientError, QuoteStore, WatchEvent, WorkspaceOp,
+    types::Instruments,
+};
 
-fn sample_app(mode: ThemeMode) -> TickBrewApp {
+const ACC: &str = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+
+fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
     let dir = TempDir::new().unwrap();
     let ws_path = dir.path().join("main.json");
     let mut state = AppState::from_workspace_file(
@@ -27,73 +35,425 @@ fn sample_app(mode: ThemeMode) -> TickBrewApp {
     );
     state.theme_mode = mode;
     state.show_connect_form = false;
+    state.clock_override = Some((TimeZone::UTC, date(2025, 12, 24)));
     state.connection = ConnectionState::Connected {
         server: DEFAULT_SERVER.to_owned(),
         user: "trader".to_owned(),
     };
     state.accounts = vec![
         AccountOption {
+            path: ACC.to_owned(),
+            title: "49906084".to_owned(),
+            broker: Some("Fusion Markets".to_owned()),
+            environment: Some("demo".to_owned()),
+            currency: Some("USD".to_owned()),
+        },
+        AccountOption {
             path: "adapter:/sim/TickBrew/sim/SIM-001".to_owned(),
             title: "SIM-001".to_owned(),
             broker: Some("TickBrew".to_owned()),
             environment: Some("sim".to_owned()),
-        },
-        AccountOption {
-            path: "adapter:/cTrader/Fusion%20Markets/demo/49906084".to_owned(),
-            title: "49906084".to_owned(),
-            broker: Some("Fusion Markets".to_owned()),
-            environment: Some("demo".to_owned()),
+            currency: Some("USD".to_owned()),
         },
     ];
-    state.selected_account = Some(state.accounts[0].path.clone());
+    state.selected_account = Some(ACC.to_owned());
+
+    let eur_path = format!("{ACC}/instruments/cfd/EURUSD");
     let _ = state.workspace.apply(&[WorkspaceOp::Bind {
         group: Some("A".to_owned()),
         view: None,
-        instrument: Some("adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/EURUSD".to_owned()),
+        instrument: Some(eur_path.clone()),
     }]);
+
+    let ts_today = 1_766_599_200_000_000_000_u64; // 2025-12-24 18:00:00 UTC
+    let ts_yesterday = ts_today - 86_400_000_000_000;
+
+    let mut store = AccountStore::new(ACC);
+    let inst_specs = [
+        (
+            "EURUSD",
+            "Euro vs US Dollar",
+            5,
+            "0.00001",
+            "1.08512",
+            "1.08524",
+        ),
+        (
+            "GBPUSD",
+            "British Pound vs US Dollar",
+            5,
+            "0.00001",
+            "1.26430",
+            "1.26452",
+        ),
+        (
+            "USDJPY",
+            "US Dollar vs Japanese Yen",
+            3,
+            "0.001",
+            "157.184",
+            "157.202",
+        ),
+        (
+            "XAUUSD",
+            "Gold Spot vs US Dollar",
+            2,
+            "0.01",
+            "2642.40",
+            "2642.85",
+        ),
+        (
+            "US500",
+            "S&P 500 Index CFD",
+            2,
+            "0.25",
+            "6014.50",
+            "6015.00",
+        ),
+        (
+            "USTEC",
+            "Nasdaq 100 Index CFD",
+            2,
+            "0.25",
+            "21488.25",
+            "21489.50",
+        ),
+        (
+            "BTCUSD",
+            "Bitcoin vs US Dollar",
+            2,
+            "0.01",
+            "98420.00",
+            "98445.00",
+        ),
+        (
+            "AUDUSD",
+            "Australian Dollar vs US Dollar",
+            5,
+            "0.00001",
+            "0.62418",
+            "0.62433",
+        ),
+    ];
+
+    let instruments_json: Vec<serde_json::Value> = inst_specs
+        .iter()
+        .map(|(sym, desc, prec, tick, _, _)| {
+            json!({
+                "path": format!("{ACC}/instruments/cfd/{sym}"),
+                "symbol": sym,
+                "kind": "cfd",
+                "description": desc,
+                "quote_currency": "USD",
+                "price_precision": prec,
+                "tick_size": tick,
+                "size_increment": "1"
+            })
+        })
+        .collect();
+    let instruments: Instruments =
+        serde_json::from_value(json!({ "instruments": instruments_json })).unwrap();
+    store.apply_instruments(Ok(instruments));
+
+    store.apply(
+        AccountStream::Balance,
+        WatchEvent::Message(json!({
+            "type": "balance",
+            "path": ACC,
+            "currency": "USD",
+            "balance": "124850.45",
+            "ts_event": ts_today
+        })),
+    );
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACC,
+            "state": "current",
+            "connected": true,
+            "ts_event": ts_today
+        })),
+    );
+
+    // 4 positions (open tickbrew, open external with unrealized PnL, virtual mixed, unknown).
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [
+                {
+                    "position_id": "P-101",
+                    "path": ACC,
+                    "symbol": "EURUSD",
+                    "state": "open",
+                    "side": "long",
+                    "quantity": "25000",
+                    "avg_px_open": "1.08420",
+                    "unrealized_pnl": "230.00",
+                    "realized_pnl": "0.00",
+                    "currency": "USD",
+                    "owner": "tickbrew",
+                    "ts_opened": ts_today + 300_000_000_000,
+                    "ts_event": ts_today + 300_000_000_000
+                },
+                {
+                    "position_id": "P-102",
+                    "path": ACC,
+                    "symbol": "GBPUSD",
+                    "state": "open",
+                    "side": "short",
+                    "quantity": "15000",
+                    "avg_px_open": "1.26210",
+                    "realized_pnl": "-18.50",
+                    "currency": "USD",
+                    "owner": "external",
+                    "ts_opened": ts_today + 120_000_000_000,
+                    "ts_event": ts_today + 120_000_000_000
+                },
+                {
+                    "virtual": true,
+                    "position_id": "virtual-XAUUSD",
+                    "path": ACC,
+                    "symbol": "XAUUSD",
+                    "state": "mixed",
+                    "side": "",
+                    "quantity": "3",
+                    "avg_px_open": "2638.20",
+                    "unrealized_pnl": "142.80",
+                    "realized_pnl": "64.00",
+                    "currency": "USD",
+                    "position_ids": ["P-201", "P-202"],
+                    "owners": {"P-201": "tickbrew", "P-202": "external"},
+                    "unknown": false,
+                    "sides": {
+                        "long": {"quantity": "4", "avg_px_open": "2637.50", "position_ids": ["P-201"]},
+                        "short": {"quantity": "1", "avg_px_open": "2641.00", "position_ids": ["P-202"]}
+                    },
+                    "ts_opened": ts_yesterday,
+                    "ts_event": ts_today
+                },
+                {
+                    "position_id": "P-104",
+                    "path": ACC,
+                    "symbol": "US500",
+                    "state": "unknown",
+                    "side": "long",
+                    "quantity": "2",
+                    "avg_px_open": "6012.00",
+                    "realized_pnl": "0.00",
+                    "currency": "USD",
+                    "owner": "unknown",
+                    "ts_opened": ts_today + 60_000_000_000,
+                    "ts_event": ts_today + 60_000_000_000
+                }
+            ]
+        })),
+    );
+
+    // 6 orders (5 TickBrew + 1 External) covering Local, Local inactive, Pending, Unknown, External.
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "orders": [
+                {
+                    "command_id": "O-1",
+                    "path": ACC,
+                    "symbol": "EURUSD",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": "10000",
+                    "filled_quantity": "0",
+                    "price": "1.08350",
+                    "state": "accepted",
+                    "custody": "venue",
+                    "history": [{"state": "accepted", "ts_event": ts_today + 500_000_000_000}]
+                },
+                {
+                    "command_id": "O-2",
+                    "path": ACC,
+                    "symbol": "XAUUSD",
+                    "side": "sell",
+                    "order_type": "stop_limit",
+                    "quantity": "2",
+                    "filled_quantity": "0",
+                    "price": "2634.50",
+                    "trigger_price": "2635.00",
+                    "state": "emulated",
+                    "custody": "local",
+                    "commands": [{"command_id": "C-2", "op": "modify", "state": "pending"}],
+                    "history": [{"state": "emulated", "ts_event": ts_today + 420_000_000_000}]
+                },
+                {
+                    "command_id": "O-3",
+                    "path": ACC,
+                    "symbol": "USDJPY",
+                    "side": "buy",
+                    "order_type": "stop",
+                    "quantity": "15000",
+                    "filled_quantity": "0",
+                    "trigger_price": "157.500",
+                    "state": "emulated",
+                    "custody": "local_inactive",
+                    "history": [{"state": "emulated", "ts_event": ts_today + 340_000_000_000}]
+                },
+                {
+                    "command_id": "O-4",
+                    "path": ACC,
+                    "symbol": "USTEC",
+                    "side": "sell",
+                    "order_type": "limit",
+                    "quantity": "1",
+                    "filled_quantity": "0",
+                    "price": "21520.00",
+                    "state": "unknown",
+                    "unknown_reason": "deadline_expired",
+                    "custody": "venue",
+                    "history": [{"state": "forwarded", "ts_gateway": ts_today + 240_000_000_000}]
+                },
+                {
+                    "command_id": "O-5",
+                    "path": ACC,
+                    "symbol": "BTCUSD",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": "0.5",
+                    "filled_quantity": "0",
+                    "price": "98100.00",
+                    "state": "rejected",
+                    "reason": "insufficient free margin",
+                    "custody": "venue",
+                    "history": [{"state": "rejected", "ts_event": ts_yesterday + 3600_000_000_000}]
+                }
+            ]
+        })),
+    );
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "external_orders": [
+                {
+                    "path": ACC,
+                    "symbol": "GBPUSD",
+                    "order_id": "EXT-77",
+                    "owner": "external",
+                    "side": "buy",
+                    "order_type": "limit",
+                    "quantity": "10000",
+                    "filled_qty": "2500",
+                    "price": "1.26100",
+                    "state": "partially_filled",
+                    "ts_event": ts_today + 390_000_000_000
+                }
+            ]
+        })),
+    );
+
+    let mut quotes = BTreeMap::new();
+    for (sym, _, _, _, bid, ask) in inst_specs {
+        let path = format!("{ACC}/instruments/cfd/{sym}");
+        let mut qstore = QuoteStore::new(&format!("{path}/quotes"));
+        qstore.apply(WatchEvent::Message(json!({
+            "type": "quote",
+            "path": path,
+            "bid": bid,
+            "ask": ask,
+            "ts_event": ts_today
+        })));
+        if link_lost {
+            qstore.apply(WatchEvent::Resyncing {
+                cause: ClientError::ServerClosed,
+                wait: Duration::from_secs(1),
+            });
+        }
+        quotes.insert(path, qstore.view());
+    }
+
+    if link_lost {
+        let lost = || WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_secs(1),
+        };
+        store.apply(AccountStream::Orders, lost());
+        store.apply(AccountStream::ExternalOrders, lost());
+        store.apply(AccountStream::Positions, lost());
+        store.apply(AccountStream::Balance, lost());
+        store.apply(AccountStream::Link, lost());
+        store.apply_instruments_event(lost());
+    }
+
+    state.order_filter = OrderFilter::All;
+    state.set_live_data(LiveData {
+        account_path: Some(ACC.to_owned()),
+        account_view: Some(store.view()),
+        quotes,
+    });
+
     let mut app = TickBrewApp::with_state(state);
     app.dispatch(Action::SetTheme(mode));
     app
 }
 
+fn render_to(app: TickBrewApp, click_tab: Option<&str>, path: PathBuf) -> Vec<u8> {
+    let mut harness = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app| {
+                app.render_ui(ui);
+            },
+            app,
+        );
+    harness.run();
+    if let Some(tab) = click_tab {
+        harness.get_by_label(tab).click();
+        harness.hover_at(egui::pos2(0.0, 0.0));
+        harness.run();
+    }
+    let img = harness.render().expect("render snapshot");
+    assert_eq!(img.dimensions(), (1440, 900));
+    img.save(&path).expect("write snapshot png");
+    img.into_raw()
+}
+
 #[test]
-fn window_snapshots_dark_and_light_1440x900() {
+fn window_snapshots_dark_light_orders_and_link_lost_1440x900() {
     let snapshot_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
     std::fs::create_dir_all(&snapshot_dir).expect("create snapshots dir");
 
-    let mut dark_harness = Harness::builder()
-        .with_size(vec2(1440.0, 900.0))
-        .build_ui_state(
-            |ui, app| {
-                app.render_ui(ui);
-            },
-            sample_app(ThemeMode::Dark),
-        );
-    dark_harness.run();
-    let dark_img = dark_harness.render().expect("render dark snapshot");
-    assert_eq!(dark_img.dimensions(), (1440, 900));
-    dark_img
-        .save(snapshot_dir.join("window_dark.png"))
-        .expect("write dark snapshot");
-
-    let mut light_harness = Harness::builder()
-        .with_size(vec2(1440.0, 900.0))
-        .build_ui_state(
-            |ui, app| {
-                app.render_ui(ui);
-            },
-            sample_app(ThemeMode::Light),
-        );
-    light_harness.run();
-    let light_img = light_harness.render().expect("render light snapshot");
-    assert_eq!(light_img.dimensions(), (1440, 900));
-    light_img
-        .save(snapshot_dir.join("window_light.png"))
-        .expect("write light snapshot");
-
-    assert_ne!(
-        dark_img.as_raw(),
-        light_img.as_raw(),
-        "dark and light window snapshots must differ visually"
+    let dark_pos = render_to(
+        populated_app(ThemeMode::Dark, false),
+        None,
+        snapshot_dir.join("window_dark.png"),
     );
+    let light_pos = render_to(
+        populated_app(ThemeMode::Light, false),
+        None,
+        snapshot_dir.join("window_light.png"),
+    );
+    let dark_orders = render_to(
+        populated_app(ThemeMode::Dark, false),
+        Some("Orders"),
+        snapshot_dir.join("window_orders_dark.png"),
+    );
+    let light_orders = render_to(
+        populated_app(ThemeMode::Light, false),
+        Some("Orders"),
+        snapshot_dir.join("window_orders_light.png"),
+    );
+    let link_lost = render_to(
+        populated_app(ThemeMode::Dark, true),
+        Some("Orders"),
+        snapshot_dir.join("window_link_lost.png"),
+    );
+    let _account = render_to(
+        populated_app(ThemeMode::Dark, false),
+        Some("Account"),
+        snapshot_dir.join("window_account_dark.png"),
+    );
+
+    assert_ne!(dark_pos, light_pos);
+    assert_ne!(dark_orders, light_orders);
+    assert_ne!(dark_orders, link_lost);
 }
