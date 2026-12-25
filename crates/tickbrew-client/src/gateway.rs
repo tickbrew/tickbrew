@@ -145,6 +145,11 @@ impl GatewayWorker {
         self.active_task = Some(handle.abort_handle());
     }
 
+    /// Which session this is: it changes with every connection attempt, to the same server and user too.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn drain_events(&mut self) -> Vec<GatewayEvent> {
         let mut events = Vec::new();
         for msg in self.rx.try_iter() {
@@ -239,8 +244,16 @@ impl GatewayWorker {
         Some(feed.view())
     }
 
-    /// The bars of one instrument's feed.
-    pub fn snapshot_bars(&self, instrument: &str, interval_ns: u64) -> Option<BarsView> {
+    /// The bars of one instrument's feed, only when the instrument belongs to `expected_account`.
+    pub fn snapshot_bars(
+        &self,
+        expected_account: &str,
+        instrument: &str,
+        interval_ns: u64,
+    ) -> Option<BarsView> {
+        if account_of_instrument(instrument) != Some(expected_account) {
+            return None;
+        }
         Some(self.quote_feeds.get(instrument)?.bars(interval_ns))
     }
 

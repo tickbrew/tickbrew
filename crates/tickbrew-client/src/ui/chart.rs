@@ -14,7 +14,8 @@ use tickbrew_client_core::{BarsView, View};
 use crate::{
     adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
     rules::{
-        ChartLine, SideTone, bar_legend, bars_since_text, chart_lines, interval_ns, stream_banner,
+        ChartLine, SideTone, account_of_instrument, bar_legend, bar_precision, bars_since_text,
+        chart_lines, decode_segment, interval_ns, stream_banner,
     },
     state::{AppState, display_symbol},
     theme::{Theme, ThemeMode},
@@ -155,8 +156,18 @@ fn show_in(
             .iter()
             .find(|entry| entry.path == instrument)
     });
-    let symbol = entry.map_or_else(|| display_symbol(instrument), |e| e.symbol.as_str());
-    let quote_view = state.active_quotes().and_then(|q| q.get(instrument));
+    let symbol = entry.map_or_else(
+        || decode_segment(display_symbol(instrument)),
+        |entry| entry.symbol.clone(),
+    );
+    // An instrument of another account, or one the current list of this account does not have: nothing of it is
+    // read, and no broker is named for it.
+    let absent = account_of_instrument(instrument) != Some(account)
+        || account_view.is_some_and(|view| view.instruments.status.is_current() && entry.is_none());
+    let quote_view = state
+        .active_quotes()
+        .and_then(|q| q.get(instrument))
+        .filter(|_| !absent);
     let banner = quote_view.and_then(|q| stream_banner(&q.status));
     let mut body = rect;
     if let Some(banner) = &banner {
@@ -168,7 +179,8 @@ fn show_in(
         .accounts
         .iter()
         .find(|a| a.path == account)
-        .and_then(|a| a.broker.as_deref());
+        .and_then(|a| a.broker.as_deref())
+        .filter(|_| !absent);
     let title = match broker {
         Some(broker) => format!("{symbol} · {} · {broker}", state.interval),
         None => format!("{symbol} · {}", state.interval),
@@ -178,10 +190,12 @@ fn show_in(
 
     let bars = state
         .active_bars(instrument)
+        .filter(|_| !absent)
         .filter(|bars| bars.interval_ns == interval_ns(&state.interval))
         .filter(|bars| !bars.bars.is_empty());
     let Some(bars) = bars else {
         let message = match (&banner, quote_view) {
+            _ if absent => "This account does not have this instrument",
             (Some(banner), _) => banner.text,
             (None, Some(_)) => "No quotes yet",
             (None, None) => "Loading...",
@@ -227,9 +241,9 @@ fn show_in(
         ..
     } = bars;
     let last = &list[list.len() - 1];
-    let precision = entry.map_or_else(|| last.close.scale() as u8, |e| e.price_precision);
+    let precision = entry.map_or_else(|| bar_precision(last), |e| e.price_precision);
     let lines = account_view
-        .map(|view| chart_lines(view, symbol, &tz, today))
+        .map(|view| chart_lines(view, &symbol, &tz, today))
         .unwrap_or_default();
 
     let mut marks = Vec::with_capacity(lines.len() + 1);
@@ -279,7 +293,10 @@ fn show_in(
         theme,
         title_id.with("values"),
         pos2(legend_at.x, y),
-        &bar_legend(bar, precision),
+        &bar_legend(
+            bar,
+            entry.map_or_else(|| bar_precision(bar), |e| e.price_precision),
+        ),
         theme.tabular_font(),
         value_color,
     );
@@ -289,7 +306,7 @@ fn show_in(
             theme,
             title_id.with("since"),
             pos2(legend_at.x, y),
-            &bars_since_text(since, price_side, &tz),
+            &bars_since_text(since, price_side, &tz, today),
             theme.small_font(),
             theme.colors.dim_text,
         );
@@ -341,6 +358,41 @@ fn show_in(
         if response.on_hover_text("Scroll to the latest bar").clicked() {
             slot.pane.follow_latest();
             ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(tone: SideTone, unsettled: bool, old: bool) -> ChartLine {
+        ChartLine {
+            price: Decimal::ONE,
+            title: "Long 1".to_owned(),
+            tone: if unsettled { SideTone::Warning } else { tone },
+            unsettled,
+            old,
+            accessible_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn an_unsettled_line_is_dotted_and_in_the_warning_color_and_a_settled_one_is_solid() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let theme = Theme::for_mode(mode);
+            let settled = line_mark(&theme, &line(SideTone::Up, false, false));
+            assert_eq!(settled.style, MarkStyle::Solid);
+            assert_eq!(settled.color, theme.colors.up);
+
+            let unsettled = line_mark(&theme, &line(SideTone::Down, true, false));
+            assert_eq!(unsettled.style, MarkStyle::Dotted);
+            assert_eq!(unsettled.color, theme.colors.warning);
+            assert_eq!(unsettled.title.as_deref(), Some("Long 1"));
+
+            let old = line_mark(&theme, &line(SideTone::Down, true, true));
+            assert_eq!(old.style, MarkStyle::Dotted);
+            assert_eq!(old.color, theme.colors.warning.gamma_multiply(0.45));
         }
     }
 }

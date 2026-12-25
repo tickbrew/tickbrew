@@ -375,6 +375,22 @@ async fn a_contract_refusal_proves_that_nothing_was_done() {
 }
 
 #[tokio::test]
+async fn a_result_without_an_account_is_still_the_answer() {
+    let body = report(
+        json!({"results": [{"target": "order", "target_id": "O-1", "outcome": "canceled"}]}),
+    );
+    let (outcome, _, _) = reply(200, body).await;
+    match outcome {
+        PanicCloseOutcome::Answered(report) => {
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(report.results[0].account, "");
+            assert_eq!(report.verdict(), CloseVerdict::Done { left_external: 0 });
+        }
+        other => panic!("expected an answer, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn an_answer_that_is_not_the_contracts_is_unknown() {
     let other = "adapter:/sim/TickBrew/sim/SIM-002";
     let mut cases: Vec<(u16, String)> = vec![
@@ -401,6 +417,9 @@ async fn an_answer_that_is_not_the_contracts_is_unknown() {
         report(json!({"results": null})),
         report(json!({"results": [result("order", "O-1", "canceled"),
                                    {"account": other, "outcome": "canceled"}]})),
+        report(json!({"results": [{"account": "", "outcome": "canceled"}]})),
+        report(json!({"results": [{"account": 7, "outcome": "canceled"}]})),
+        report(json!({"results": [{"account": null, "outcome": "canceled"}]})),
         report(json!({"incomplete_accounts": "all"})),
         report(json!({"incomplete_accounts": [{"account": ACCOUNT}]})),
         report(json!({"incomplete_accounts": [{"account": other, "reason": "x"}]})),

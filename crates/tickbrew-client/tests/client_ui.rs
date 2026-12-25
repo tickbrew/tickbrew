@@ -1548,7 +1548,7 @@ fn k5b_account_lines_inform_with_the_tags_of_the_tables() {
     assert_shows(&harness, "Chart line Buy Limit 5 · Unknown at 1.08515");
     assert_hides(&harness, "at 1.08525");
     assert_hides(&harness, "at 1.26000");
-    assert_hides(&harness, "old data");
+    assert_hides(&harness, "Old data");
 
     store.apply(
         AccountStream::Orders,
@@ -1559,9 +1559,111 @@ fn k5b_account_lines_inform_with_the_tags_of_the_tables() {
     );
     harness.state_mut().state_mut().live_data.account_view = Some(store.view());
     harness.run();
-    assert_shows(&harness, "Chart line Buy Limit 5 at 1.08495 old data");
+    assert_shows(&harness, "Chart line Buy Limit 5 · Old data at 1.08495");
     assert_shows(&harness, "Chart line Long 10000 · External at 1.08505");
     assert_hides(&harness, "at 1.08505 old data");
+    assert_hides(&harness, "Chart line Buy Limit 5 at 1.08495 old data");
+}
+
+#[test]
+fn k5b_a_chart_of_an_instrument_this_account_does_not_have_says_so_without_a_broker() {
+    let acc2 = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+    // An instrument of another account: its bars and quotes are never read for this account, whether or not the
+    // list of this account is there yet.
+    for list_loaded in [true, false] {
+        let (mut state, mut store) = chart_state(3);
+        let foreign = format!("{acc2}/instruments/cfd/EURUSD");
+        state
+            .workspace
+            .apply(&[WorkspaceOp::Bind {
+                group: Some("A".to_owned()),
+                view: None,
+                instrument: Some(foreign.clone()),
+            }])
+            .unwrap();
+        let interval = interval_ns(&state.interval);
+        state.live_data.bars.insert(foreign, store.bars(interval));
+        if !list_loaded {
+            state.live_data.account_view = Some(AccountStore::new(SIM).view());
+        }
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+        assert_shows(&harness, "EURUSD · 1m");
+        assert_shows(&harness, "This account does not have this instrument");
+        assert_hides(&harness, "1m · TickBrew");
+        assert_hides(&harness, "1m · Fusion");
+        if list_loaded {
+            // Other modules say Loading... while the list is not there.
+            assert_hides(&harness, "Loading...");
+        }
+        assert_hides(&harness, "Bars since");
+        assert_hides(&harness, "O 1.08");
+    }
+
+    // An instrument of this account that its current list does not have, although there are bars of it.
+    let (mut state, mut store) = chart_state(3);
+    bind_group(&mut state, "NOPE");
+    let interval = interval_ns(&state.interval);
+    state
+        .live_data
+        .bars
+        .insert(sim_instrument("NOPE"), store.bars(interval));
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_shows(&harness, "NOPE · 1m");
+    assert_shows(&harness, "This account does not have this instrument");
+    assert_hides(&harness, "1m · TickBrew");
+    assert_hides(&harness, "Loading...");
+    assert_hides(&harness, "Bars since");
+    assert_hides(&harness, "O 1.08");
+
+    // While the list is not there yet, it is still loading.
+    let (mut state, _) = chart_state(3);
+    bind_group(&mut state, "NOPE");
+    state.live_data.account_view = Some(AccountStore::new(SIM).view());
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_shows(&harness, "NOPE · 1m · TickBrew");
+    assert_shows(&harness, "Loading...");
+    assert_hides(&harness, "does not have");
+}
+
+#[test]
+fn k5b_without_an_instrument_record_the_symbol_is_decoded_and_the_precision_comes_from_the_bar() {
+    let mut state = sample_live_state();
+    bind_group(&mut state, "US%20500");
+    let path = sim_instrument("US%20500");
+    let mut quotes = QuoteStore::new(&format!("{path}/quotes"));
+    send_quote(&mut quotes, &path, "5000.5", T0);
+    show_feed(&mut state, "US%20500", &mut quotes);
+    let mut store = AccountStore::new(SIM);
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": [{
+            "position_id": "P-1", "path": SIM, "symbol": "US 500", "state": "open", "side": "long",
+            "quantity": "2", "avg_px_open": "4999.5", "owner": "tickbrew",
+            "ts_opened": T0, "ts_event": T0
+        }]})),
+    );
+    state.live_data.account_view = Some(store.view());
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_shows(&harness, "US 500 · 1m · TickBrew");
+    assert_hides(&harness, "US%20500 · 1m");
+    assert_shows(&harness, "Chart line Long 2 at 4999.5");
+    assert_shows(
+        &harness,
+        "O 5000.5  H 5000.5  L 5000.5  C 5000.5  +0.0 (+0.00%)  Partial bar",
+    );
+}
+
+#[test]
+fn k5b_the_start_of_the_bars_carries_its_date_when_it_is_not_today() {
+    let (mut state, _) = chart_state(3);
+    state.clock_override = Some((jiff::tz::TimeZone::UTC, jiff::civil::date(2025, 12, 25)));
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_shows(&harness, "Bars since 2025-12-24 18:00:00 - bid");
 }
 
 fn wheel(harness: &mut Harness<'_, TickBrewApp>, at: Pos2, lines: f32) {

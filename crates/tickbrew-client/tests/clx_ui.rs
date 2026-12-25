@@ -7,7 +7,7 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -25,7 +25,7 @@ use tickbrew_client::{
     config::CliConfig,
     state::{Action, AppState, ConnectionState, LiveData, SymbolSearchTarget},
 };
-use tickbrew_client_core::{AccountStore, AccountStream, WatchEvent};
+use tickbrew_client_core::{AccountStore, AccountStream, ClientError, WatchEvent};
 
 const A: &str = "adapter:/sim/TickBrew/sim/SIM-001";
 const B: &str = "adapter:/sim/TickBrew/sim/SIM-002";
@@ -48,6 +48,10 @@ enum Answer {
 struct Script {
     stopped: AtomicBool,
     settings: Mutex<Option<String>>,
+    /// The next read of the settings answers once the test sends.
+    held_settings: Mutex<Option<mpsc::Receiver<()>>>,
+    /// Sessions that finished their discovery of the accounts.
+    sessions: AtomicUsize,
     answers: Mutex<VecDeque<Answer>>,
     posts: Mutex<Vec<(String, Value)>>,
 }
@@ -100,6 +104,16 @@ impl Gateway {
                                 "authority": {"value": authority}}})
             .to_string(),
         );
+    }
+
+    fn hold_settings(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        *self.script.held_settings.lock().unwrap() = Some(held);
+        release
+    }
+
+    fn sessions(&self) -> usize {
+        self.script.sessions.load(Ordering::SeqCst)
     }
 
     fn answer(&self, answer: Answer) {
@@ -179,11 +193,21 @@ fn serve(stream: TcpStream, script: &Script) {
             json!({"results": [account(A, "SIM-001"), account(B, "SIM-002")]}).to_string(),
         )
     } else if path.ends_with("/settings") {
+        let held = script.held_settings.lock().unwrap().take();
+        if let Some(held) = held
+            && held.recv_timeout(BOUND).is_err()
+        {
+            return;
+        }
         match script.settings.lock().unwrap().clone() {
             Some(settings) => (200, settings),
             None => (404, not_found),
         }
     } else {
+        // The record of the last account is the last read of a session's discovery.
+        if path == "adapter/sim/TickBrew/sim/SIM-002" {
+            script.sessions.fetch_add(1, Ordering::SeqCst);
+        }
         (404, not_found)
     };
     let _ = write!(
@@ -373,9 +397,8 @@ fn settings_that_cannot_be_read_ask_and_explain_both_scopes() {
     assert!(gateway.posts().is_empty());
 }
 
-#[test]
-fn the_confirmation_counts_what_the_client_knows() {
-    let dir = TempDir::new().unwrap();
+/// A state connected to nothing, with SIM-001 selected, for a window without a Gateway.
+fn offline_state(dir: &TempDir) -> AppState {
     let mut state = AppState::from_workspace_file(
         dir.path().join("main.json"),
         CliConfig {
@@ -398,6 +421,13 @@ fn the_confirmation_counts_what_the_client_knows() {
         currency: None,
     }];
     state.selected_account = Some(A.to_owned());
+    state
+}
+
+#[test]
+fn the_confirmation_counts_what_the_client_knows() {
+    let dir = TempDir::new().unwrap();
+    let mut state = offline_state(&dir);
     let mut store = AccountStore::new(A);
     let order = |id: &str, state: &str| {
         json!({"command_id": id, "path": A, "symbol": "SYN", "side": "buy", "order_type": "limit",
@@ -569,6 +599,205 @@ fn an_account_or_a_session_changed_with_the_confirmation_open_sends_nothing() {
         assert!(window.query_by_label("Close everything").is_none());
         assert!(gateway.posts().is_empty());
     }
+}
+
+/// Reconnects to the same server, user and account, and returns once the new session is connected without the window
+/// having taken a frame.
+fn reconnect_between_frames(window: &mut Window, gateway: &Gateway) {
+    let before = gateway.sessions();
+    window.state_mut().dispatch(Action::RetryConnect);
+    let deadline = Instant::now() + BOUND;
+    while gateway.sessions() == before {
+        assert!(Instant::now() < deadline, "the new session did not connect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn a_reconnection_within_one_frame_gives_up_the_confirmation() {
+    let gateway = Gateway::start();
+    gateway.settings("on", "full");
+    let (mut window, _dir) = connected(&gateway);
+    open_confirmation(&mut window);
+    reconnect_between_frames(&mut window, &gateway);
+    window.step();
+    assert!(
+        shows(&window, "Gateway connected"),
+        "{:?}",
+        strings(&window)
+    );
+    window.step();
+    assert!(window.query_by_label("Cancel").is_none());
+    assert!(window.query_by_label("Close everything").is_none());
+    assert!(enabled(&window, "Panic close SIM-001"));
+    assert!(gateway.posts().is_empty());
+}
+
+#[test]
+fn a_reconnection_within_one_frame_gives_up_the_reading_of_the_settings() {
+    let gateway = Gateway::start();
+    // Settings that would send at once.
+    gateway.settings("off", "full");
+    let (mut window, _dir) = connected(&gateway);
+    let release = gateway.hold_settings();
+    window.get_by_label("Panic close SIM-001").click();
+    wait(&mut window, "the settings to be read", |w| {
+        shows(w, "Reading...")
+    });
+    reconnect_between_frames(&mut window, &gateway);
+    release.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    settle(&mut window);
+    assert!(gateway.posts().is_empty());
+    assert!(window.query_by_label("Cancel").is_none());
+    assert!(!shows(&window, "Reading..."));
+    assert!(enabled(&window, "Panic close SIM-001"));
+}
+
+#[test]
+fn ending_the_application_while_it_runs_waits_for_the_answer_at_most_two_seconds() {
+    fn end(window: &mut Window) -> Duration {
+        let start = Instant::now();
+        eframe::App::on_exit(window.state_mut(), None);
+        start.elapsed()
+    }
+    let gateway = Gateway::start();
+    gateway.settings("on", "full");
+    let (mut window, _dir) = connected(&gateway);
+    assert!(
+        end(&mut window) < Duration::from_millis(500),
+        "nothing runs"
+    );
+
+    let release = gateway.hold(report(json!({})));
+    confirm(&mut window);
+    wait(&mut window, "the POST", |_| !gateway.posts().is_empty());
+    let answering = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        release.send(()).unwrap();
+    });
+    let waited = end(&mut window);
+    answering.join().unwrap();
+    assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    assert!(waited < Duration::from_millis(1900), "{waited:?}");
+
+    // Without an answer the exit does not wait for ever.
+    let (mut window, _dir) = connected(&gateway);
+    let release = gateway.hold(report(json!({})));
+    confirm(&mut window);
+    wait(&mut window, "the second POST", |_| {
+        gateway.posts().len() == 2
+    });
+    let waited = end(&mut window);
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
+    drop(release);
+}
+
+fn command_id(gateway: &Gateway, post: usize) -> String {
+    gateway.posts()[post].1["command_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn dismiss(window: &mut Window, label: &str) {
+    window.get_by_label("Dismiss result").click();
+    wait(window, "the panel to leave", |w| {
+        w.query_by_label(label).is_none()
+    });
+}
+
+#[test]
+fn an_answer_is_kept_by_server_user_and_account() {
+    let first = Gateway::start();
+    first.settings("off", "full");
+    first.answer(Answer::Drop);
+    let second = Gateway::start();
+    second.settings("off", "full");
+    let (mut window, _dir) = connected(&first);
+    window.get_by_label("Panic close SIM-001").click();
+    wait_for(&mut window, "Panic close of SIM-001: Outcome unknown");
+    assert!(!shows(&window, "as alice on"), "{:?}", strings(&window));
+
+    window.state_mut().dispatch(Action::SubmitConnect {
+        server: second.url.clone(),
+        token: "dev-alice".to_owned(),
+    });
+    let connected_to_second = format!("Gateway connected · alice @ {}", second.url);
+    wait(&mut window, "the second Gateway", |w| {
+        shows(w, &connected_to_second) && enabled(w, "Panic close SIM-001")
+    });
+    // The same account path, but the answer is the first Gateway's, and it says so.
+    let elsewhere = format!(
+        "Panic close of SIM-001 as alice on {}: Outcome unknown",
+        first.url
+    );
+    wait_for(&mut window, &elsewhere);
+    assert!(
+        window
+            .query_by_label("Panic close of SIM-001: Outcome unknown")
+            .is_none()
+    );
+    let painted = format!(
+        "Panic close of SIM-001 · TickBrew · sim · as alice on {}",
+        first.url
+    );
+    assert!(shows(&window, &painted), "{:?}", strings(&window));
+
+    window.get_by_label("Panic close SIM-001").click();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+    assert!(!shows(&window, "as alice on"), "{:?}", strings(&window));
+    dismiss(&mut window, "Panic close of SIM-001: Done");
+    wait_for(&mut window, &elsewhere);
+    assert!(shows(&window, &command_id(&first, 0)));
+}
+
+#[test]
+fn only_an_answered_panic_close_replaces_an_unknown_answer() {
+    const UNKNOWN: &str = "Panic close of SIM-001: Outcome unknown";
+    let refusal = json!({"error": {"code": "forbidden", "message": "said so"}}).to_string();
+    let incomplete = report(json!({"complete": false}));
+    let gateway = Gateway::start();
+    gateway.settings("on", "full");
+    let (mut window, _dir) = connected(&gateway);
+
+    // Both ways of not knowing: no answer, and an answer that says it is incomplete.
+    for lost in [Answer::Drop, Answer::Reply(200, incomplete)] {
+        gateway.answer(lost);
+        let sent = gateway.posts().len();
+        confirm(&mut window);
+        wait_for(&mut window, UNKNOWN);
+        let id = command_id(&gateway, sent);
+
+        gateway.answer(Answer::Reply(403, refusal.clone()));
+        confirm(&mut window);
+        wait_for(&mut window, "Panic close of SIM-001: Refused");
+        assert!(window.query_by_label(UNKNOWN).is_none());
+        dismiss(&mut window, "Panic close of SIM-001: Refused");
+        wait_for(&mut window, UNKNOWN);
+        assert!(shows(&window, &id), "{:?}", strings(&window));
+
+        // An answer replaces it.
+        confirm(&mut window);
+        wait_for(&mut window, "Panic close of SIM-001: Done");
+        dismiss(&mut window, "Panic close of SIM-001: Done");
+        assert!(window.query_by_label("Dismiss result").is_none());
+    }
+
+    // Nothing sent does not delete it either.
+    gateway.answer(Answer::Drop);
+    let sent = gateway.posts().len();
+    confirm(&mut window);
+    wait_for(&mut window, UNKNOWN);
+    let id = command_id(&gateway, sent);
+    gateway.stop();
+    confirm(&mut window);
+    wait_for(&mut window, "Panic close of SIM-001: Nothing was sent");
+    dismiss(&mut window, "Panic close of SIM-001: Nothing was sent");
+    wait_for(&mut window, UNKNOWN);
+    assert!(shows(&window, &id), "{:?}", strings(&window));
 }
 
 #[test]
@@ -769,7 +998,13 @@ fn closing_the_window_while_it_runs_asks_first() {
 
     assert!(close(&mut window).contains(&ViewportCommand::CancelClose));
     wait_for(&mut window, "Keep open");
-    assert!(shows(&window, "The Gateway goes on with it"));
+    for text in [
+        "The request was handed over and is not withdrawn.",
+        "its result will not be shown here: check the positions and orders of this account.",
+    ] {
+        assert!(shows(&window, text), "{text}: {:?}", strings(&window));
+    }
+    assert!(!shows(&window, "goes on with it"), "{:?}", strings(&window));
     window.get_by_label("Keep open").click();
     wait(&mut window, "the question to leave", |w| {
         w.query_by_label("Keep open").is_none()
@@ -820,6 +1055,100 @@ fn the_button_is_whole_and_clickable_at_the_minimum_width_in_every_state() {
         settle(&mut window);
     }
     assert!(gateway.posts().is_empty());
+}
+
+/// The button named `name` is inside a window of the minimum size and covers none of the top bar's other controls.
+fn assert_whole(window: &Window, name: &str, others: &[&str]) {
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 600.0));
+    let button = window.get_by_label(name).rect();
+    assert!(screen.contains_rect(button), "{name}: {button:?}");
+    for other in ["Account selector", "Add module", "Switch theme"]
+        .iter()
+        .chain(others)
+    {
+        let rect = window.get_by_label(other).rect();
+        assert!(screen.contains_rect(rect), "{other} {rect:?}");
+        assert!(!button.intersects(rect), "{other} {rect:?} {button:?}");
+    }
+}
+
+#[test]
+fn the_button_is_whole_at_the_minimum_width_disconnected_reading_and_running() {
+    let size = vec2(960.0, 600.0);
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_workspace_file(
+        dir.path().join("main.json"),
+        CliConfig {
+            server: "http://127.0.0.1:7600".to_owned(),
+            token: None,
+            workspace_path: None,
+            help: false,
+        },
+    );
+    let mut window = harness(TickBrewApp::with_state(state), size, 0.25);
+    window.run();
+    window.state_mut().dispatch(Action::CloseConnectForm);
+    window.run();
+    assert!(!enabled(&window, "Panic close"));
+    assert_whole(&window, "Panic close", &["Gateway Offline"]);
+
+    let gateway = Gateway::start();
+    gateway.settings("off", "full");
+    let (mut window, _dir) = connected_sized(&gateway, size, 0.25);
+    let release = gateway.hold_settings();
+    let answer = gateway.hold(report(json!({})));
+    window.get_by_label("Panic close SIM-001").click();
+    wait(&mut window, "the settings to be read", |w| {
+        shows(w, "Reading...")
+    });
+    assert_whole(&window, "Panic close SIM-001", &["Gateway Connected"]);
+    release.send(()).unwrap();
+    wait(&mut window, "the POST", |w| {
+        !gateway.posts().is_empty() && shows(w, "Closing... ")
+    });
+    assert_whole(&window, "Panic close SIM-001", &["Gateway Connected"]);
+    answer.send(()).unwrap();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+}
+
+#[test]
+fn the_button_is_whole_at_the_minimum_width_with_a_link_badge_and_with_the_gateway_lost() {
+    let link = |state: &str| {
+        WatchEvent::Message(
+            json!({"type": "link", "path": A, "state": state, "connected": false,
+                                   "ts_event": 1}),
+        )
+    };
+    let lost = || WatchEvent::Resyncing {
+        cause: ClientError::ServerClosed,
+        wait: Duration::from_secs(1),
+    };
+    let dir = TempDir::new().unwrap();
+    let mut venue = AccountStore::new(A);
+    venue.apply(AccountStream::Link, link("catching_up"));
+    let mut gone = AccountStore::new(A);
+    for stream in [
+        AccountStream::Orders,
+        AccountStream::Positions,
+        AccountStream::Balance,
+        AccountStream::Link,
+    ] {
+        gone.apply(stream, lost());
+    }
+    for (store, badge, gateway) in [
+        (venue, "Account link: catching_up", "Gateway Connected"),
+        (gone, "Account link: Gateway lost", "Gateway Link lost"),
+    ] {
+        let mut state = offline_state(&dir);
+        state.set_live_data(LiveData {
+            account_path: Some(A.to_owned()),
+            account_view: Some(store.view()),
+            ..LiveData::default()
+        });
+        let mut window = harness(TickBrewApp::with_state(state), vec2(960.0, 600.0), 0.25);
+        window.run();
+        assert_whole(&window, "Panic close SIM-001", &[badge, gateway]);
+    }
 }
 
 #[test]

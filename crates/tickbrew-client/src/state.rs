@@ -15,9 +15,9 @@ use crate::{
     gateway::GatewayEvent,
     layout::{largest_tabs_path, tabs_path_for_view},
     rules::{
-        OrderFilter, QuoteFlashState, extract_group_symbol_targets, initial_selected_account,
-        rebind_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
-        watchlist_remove_symbol_settings,
+        OrderFilter, QuoteFlashState, account_of_instrument, extract_group_symbol_targets,
+        initial_selected_account, rebind_ops_for_account, unbind_other_account_ops,
+        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
 };
@@ -300,6 +300,9 @@ impl AppState {
     pub fn active_bars(&self, instrument: &str) -> Option<&BarsView> {
         let selected = self.selected_account.as_deref()?;
         if self.live_data.account_path.as_deref() != Some(selected) {
+            return None;
+        }
+        if account_of_instrument(instrument) != Some(selected) {
             return None;
         }
         self.live_data.bars.get(instrument)

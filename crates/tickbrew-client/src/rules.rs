@@ -1594,34 +1594,52 @@ pub fn interval_ns(interval: &str) -> u64 {
         .unwrap_or(60 * 1_000_000_000)
 }
 
-/// Legend values of one bar, with its own change from open to close.
+/// A decimal as it is shown at `places` decimals, with the sign of the rounded value: a rounded zero has no minus.
+fn signed_decimal(value: Decimal, places: usize) -> String {
+    let shown = value.round_dp(places as u32);
+    if shown.is_zero() {
+        format!("+{:.places$}", Decimal::ZERO)
+    } else if shown.is_sign_negative() {
+        format!("{shown:.places$}")
+    } else {
+        format!("+{shown:.places$}")
+    }
+}
+
+/// The most decimals among the four prices of one bar: the precision to show it with when the instrument is unknown.
+pub fn bar_precision(bar: &Bar) -> u8 {
+    let scale = [bar.open, bar.high, bar.low, bar.close]
+        .iter()
+        .map(Decimal::scale)
+        .max()
+        .unwrap_or(0);
+    u8::try_from(scale).unwrap_or(u8::MAX)
+}
+
+/// Legend values of one bar, with its own change from open to close. A percentage needs a positive open.
 pub fn bar_legend(bar: &Bar, precision: u8) -> String {
     let p = usize::from(precision);
-    let change = bar.close - bar.open;
-    let sign = if change.is_sign_negative() { "" } else { "+" };
+    let change = bar.close.checked_sub(bar.open);
+    let change_text = change.map_or_else(|| "—".to_owned(), |change| signed_decimal(change, p));
     let percent = change
-        .checked_div(bar.open)
-        .map(|ratio| {
-            format!(
-                " ({sign}{:.2}%)",
-                (ratio * Decimal::ONE_HUNDRED).round_dp(2)
-            )
-        })
+        .filter(|_| bar.open > Decimal::ZERO)
+        .and_then(|change| change.checked_div(bar.open))
+        .and_then(|ratio| ratio.checked_mul(Decimal::ONE_HUNDRED))
+        .map(|percent| format!(" ({}%)", signed_decimal(percent, 2)))
         .unwrap_or_default();
     let partial = if bar.partial { "  Partial bar" } else { "" };
     format!(
-        "O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$}  {sign}{change:.p$}{percent}{partial}",
+        "O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$}  {change_text}{percent}{partial}",
         bar.open, bar.high, bar.low, bar.close
     )
 }
 
-pub fn bars_since_text(since_ns: u64, price_side: &str, tz: &TimeZone) -> String {
-    let time = i64::try_from(since_ns)
-        .ok()
-        .and_then(|ns| Timestamp::from_nanosecond(i128::from(ns)).ok())
-        .map(|ts| ts.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "—".to_owned());
-    format!("Bars since {time} - {price_side}")
+/// The time of the oldest quote the bars are built from, with its date when it is not today's.
+pub fn bars_since_text(since_ns: u64, price_side: &str, tz: &TimeZone, today: Date) -> String {
+    format!(
+        "Bars since {} - {price_side}",
+        format_timestamp_ns(since_ns, tz, today)
+    )
 }
 
 /// One price of the selected account on the chart of an instrument. It only informs.
@@ -1645,15 +1663,39 @@ fn chart_line(
     old: bool,
 ) -> Option<ChartLine> {
     let decimal = Decimal::from_str_exact(price.trim()).ok()?;
-    let mark = if old { " old data" } else { "" };
+    let title = if old {
+        format!("{title} · Old data")
+    } else {
+        title
+    };
     Some(ChartLine {
         price: decimal,
-        accessible_name: format!("Chart line {title} at {price}{mark}"),
+        accessible_name: format!("Chart line {title} at {price}"),
         title,
         tone: if unsettled { SideTone::Warning } else { tone },
         unsettled,
         old,
     })
+}
+
+/// States of an order the Gateway reports as working (`docs/gateway-api-v1.md` § Orders). Any other state, one this
+/// client does not know included, is not shown as settled.
+fn is_settled_working_state(state: &str) -> bool {
+    matches!(
+        state,
+        "submitted"
+            | "accepted"
+            | "triggered"
+            | "partially_filled"
+            | "emulated"
+            | "released"
+            | "working"
+    )
+}
+
+fn has_unknown_tag(tags: &[&TagChip]) -> bool {
+    tags.iter()
+        .any(|tag| tag.label.split(" · ").any(|part| part == "Unknown"))
 }
 
 fn with_tags(mut title: String, tags: &[&TagChip]) -> String {
@@ -1674,6 +1716,7 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
             continue;
         }
         let tags: Vec<&TagChip> = row.kind_tags.iter().chain(&row.owner_tag).collect();
+        let unsettled = has_unknown_tag(&tags);
         let sides = view
             .positions
             .items
@@ -1688,21 +1731,43 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
                 ] {
                     if let Some(price) = &side.avg_px_open {
                         let title = with_tags(format!("{label} {}", side.quantity), &tags);
-                        lines.extend(chart_line(price, title, tone, false, old));
+                        lines.extend(chart_line(price, title, tone, unsettled, old));
                     }
                 }
             }
             None => {
                 let title = with_tags(format!("{} {}", row.side_label, row.quantity), &tags);
-                lines.extend(chart_line(&row.avg_entry, title, row.side_tone, false, old));
+                lines.extend(chart_line(
+                    &row.avg_entry,
+                    title,
+                    row.side_tone,
+                    unsettled,
+                    old,
+                ));
             }
         }
     }
 
-    for (rows, status) in [
+    // A netting record with a leg whose outcome is unknown is not settled, whatever its own state says.
+    let netting_unknown: BTreeSet<&str> = view
+        .orders
+        .items
+        .iter()
+        .filter(|order| {
+            order.netting.as_ref().is_some_and(|netting| {
+                netting
+                    .legs
+                    .iter()
+                    .any(|leg| leg.status.as_deref() == Some("unknown"))
+            })
+        })
+        .map(|order| order.command_id.as_str())
+        .collect();
+    for (rows, status, netting_unknown) in [
         (
             build_order_rows(&view.orders.items, &[], OrderFilter::Working, tz, today),
             &view.orders.status,
+            netting_unknown,
         ),
         (
             build_order_rows(
@@ -1713,14 +1778,18 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
                 today,
             ),
             &view.external_orders.status,
+            BTreeSet::new(),
         ),
     ] {
         let old = !status.is_current();
         for row in rows.iter().filter(|row| row.symbol == symbol) {
             let tags: Vec<&TagChip> = row.tags.iter().collect();
-            let unsettled = tags
-                .iter()
-                .any(|tag| matches!(tag.label.as_str(), "Unknown" | "Pending" | "Local inactive"));
+            let unsettled = has_unknown_tag(&tags)
+                || tags
+                    .iter()
+                    .any(|tag| matches!(tag.label.as_str(), "Pending" | "Local inactive"))
+                || !is_settled_working_state(&row.state)
+                || netting_unknown.contains(row.id.as_str());
             let title = with_tags(
                 format!("{} {} {}", row.side_label, row.order_type, row.quantity),
                 &tags,

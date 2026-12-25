@@ -186,7 +186,7 @@ impl TickBrewApp {
             .filter(|view| view.kind == "chart")
             .filter_map(|view| workspace.instrument_of(&view.id))
             .filter_map(|instrument| {
-                let bars = worker.snapshot_bars(instrument, interval)?;
+                let bars = worker.snapshot_bars(&account, instrument, interval)?;
                 Some((instrument.to_owned(), bars))
             })
             .collect();
@@ -306,5 +306,6 @@ impl eframe::App for TickBrewApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.state.save_on_exit();
+        self.clx.wait_before_exit();
     }
 }
