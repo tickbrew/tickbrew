@@ -70,3 +70,5 @@ them is therefore one more view layer over the same stores, the same Gateway ope
 - 2026-12-16: cadence set to monthly, by hand, no scheduled job (maintainer: "Mensual (Recomendado)"). Next review:
   2027-01-16 or the first session after it.
 - 2026-12-25: maintainer decision: a bounded trial of NSH opens with the agents delivery of phase 2 (VISION.md § Next phases), before the end of phase 3. NSH v0.11.0 (2026-12-23) has Canvas, WGSL Shader and DockArea elements and Linux ARM64 archives; no candle chart found.
+- 2026-12-25: `nsh.dev/apps` read at the maintainer's pointer. Longbridge Pro is listed: "Its asset features, Price Alerts and Message Center are built with Native Shell and in production", so parts of the app, not its charts by that text. About 90 apps; candidates to study
+  for the conversation pane: Eta (MIT; ACP and MCP), OpenBitFun (MIT; Rust runtime, MCP), pipi (ACP; no license seen). Before the trial: Canvas records the whole drawing again on each change, so live candles probably need Shader or GPUI; Wayland and ARM64 are not mentioned in its Linux page.
