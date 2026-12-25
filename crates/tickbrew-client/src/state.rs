@@ -372,15 +372,32 @@ impl AppState {
                 self.workspace_status = WorkspaceStatus::Clean;
                 self.save_blocked = false;
             }
+            Ok((file, WorkspaceLoad::ReadOnly(ws))) => {
+                self.workspace = ws;
+                self.workspace_file = Some(file);
+                self.workspace_status = WorkspaceStatus::Conflict(
+                    "Read-only: workspace directory is not writable; changes will not be saved"
+                        .to_owned(),
+                );
+                self.save_blocked = true;
+            }
             Ok((file, WorkspaceLoad::Missing)) => {
                 self.workspace = Workspace::first(owner, "main");
+                let read_only = file.is_read_only();
                 self.workspace_file = Some(file);
-                self.workspace_status = WorkspaceStatus::Clean;
-                self.save_blocked = false;
+                if read_only {
+                    self.workspace_status = WorkspaceStatus::Conflict(
+                        "Read-only: workspace directory is not writable; changes will not be saved"
+                            .to_owned(),
+                    );
+                    self.save_blocked = true;
+                } else {
+                    self.workspace_status = WorkspaceStatus::Clean;
+                    self.save_blocked = false;
+                }
             }
-            Ok((file, WorkspaceLoad::NewerSchema(ws))) => {
-                let schema = ws.schema;
-                self.workspace = ws;
+            Ok((file, WorkspaceLoad::NewerSchema { schema, workspace })) => {
+                self.workspace = workspace.unwrap_or_else(|| Workspace::first(owner, "main"));
                 self.workspace_file = Some(file);
                 self.workspace_status = WorkspaceStatus::ReadOnlyNewerSchema {
                     schema,
@@ -531,18 +548,11 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
-                let existing_settings = self
-                    .workspace
-                    .layout
-                    .views
-                    .iter()
-                    .find(|v| v.id == view_id)
-                    .and_then(|v| v.settings.clone());
                 if self
                     .workspace
                     .apply(&[WorkspaceOp::SetView {
                         id: view_id,
-                        settings: existing_settings,
+                        settings: None,
                         link_group: Some(link_group),
                     }])
                     .is_ok()

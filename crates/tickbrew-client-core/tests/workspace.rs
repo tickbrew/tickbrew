@@ -1136,8 +1136,14 @@ fn file_newer_schema_is_read_only_and_refuses_save() {
 
     let (mut file, loaded) = WorkspaceFile::load(&path).unwrap();
     let doc = match loaded {
-        WorkspaceLoad::NewerSchema(doc) => doc,
-        other => panic!("expected NewerSchema, got {other:?}"),
+        WorkspaceLoad::NewerSchema {
+            schema,
+            workspace: Some(doc),
+        } => {
+            assert_eq!(schema, WORKSPACE_SCHEMA + 1);
+            doc
+        }
+        other => panic!("expected NewerSchema with workspace, got {other:?}"),
     };
     assert_eq!(doc.schema, WORKSPACE_SCHEMA + 1);
     assert!(file.is_read_only());
@@ -1422,4 +1428,380 @@ fn file_permissions_are_user_only_on_unix() {
 
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+}
+
+#[test]
+fn file_newer_schema_unreadable_structure_stays_in_place_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+    let raw = r#"{"schema": 2, "layout": {"panes": [{"kind": "chart"}]}, "v2_only": true}"#;
+    std::fs::write(&path, raw).unwrap();
+
+    let (mut file, loaded) = WorkspaceFile::load(&path).unwrap();
+    assert_eq!(
+        loaded,
+        WorkspaceLoad::NewerSchema {
+            schema: 2,
+            workspace: None,
+        }
+    );
+    assert!(
+        path.exists(),
+        "newer schema file with unreadable structure must stay in place, not be moved aside"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+    assert!(file.is_read_only());
+    assert!(matches!(
+        file.save(&Workspace::first("alice", "main")),
+        Err(WorkspaceFileError::NewerSchema { schema: 2, supported })
+            if supported == WORKSPACE_SCHEMA
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+}
+
+#[test]
+fn op_omitted_nullable_fields_and_round_trip() {
+    // Omitted nullable fields must fail deserialization instead of acting as null and removing.
+    for raw in [
+        json!({"op": "set_link_group", "id": "A"}),
+        json!({"op": "set_window", "window": "w2"}),
+        json!({"op": "bind", "group": "A"}),
+        json!({"op": "bind", "view": "v-03"}),
+    ] {
+        assert!(
+            serde_json::from_value::<WorkspaceOp>(raw.clone()).is_err(),
+            "missing nullable field must be invalid: {raw}"
+        );
+    }
+
+    // Omitted settings on set_view leaves existing settings unchanged while updating link_group.
+    let mut doc = example_workspace();
+    doc.apply(&[WorkspaceOp::SetLinkGroup {
+        id: "B".into(),
+        color: Some("#22c55e".into()),
+    }])
+    .unwrap();
+    let original_settings = doc.layout.views[0].settings.clone();
+    assert!(original_settings.is_some());
+
+    let omitted_settings_json = json!({"op": "set_view", "id": "v-01", "link_group": "B"});
+    let op: WorkspaceOp = serde_json::from_value(omitted_settings_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&op).unwrap(), omitted_settings_json);
+    doc.apply(&[op]).unwrap();
+    assert_eq!(doc.layout.views[0].link_group.as_deref(), Some("B"));
+    assert_eq!(
+        doc.layout.views[0].settings, original_settings,
+        "omitted settings in set_view must leave existing settings unchanged"
+    );
+
+    // Explicit settings: null still clears settings while keeping link_group unchanged.
+    let null_settings_json = json!({"op": "set_view", "id": "v-01", "settings": null});
+    let op_null: WorkspaceOp = serde_json::from_value(null_settings_json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&op_null).unwrap(), null_settings_json);
+    doc.apply(&[op_null]).unwrap();
+    assert_eq!(doc.layout.views[0].link_group.as_deref(), Some("B"));
+    assert_eq!(doc.layout.views[0].settings, None);
+
+    // Serializing and reading back every operation gives the exact same operation.
+    let ops = vec![
+        WorkspaceOp::AddView {
+            view: plain_view("v-09", "watchlist"),
+            window: "w-main".into(),
+            path: vec![0],
+        },
+        WorkspaceOp::RemoveView { id: "v-09".into() },
+        WorkspaceOp::SetView {
+            id: "v-01".into(),
+            settings: None,
+            link_group: Some(Some("B".into())),
+        },
+        WorkspaceOp::SetView {
+            id: "v-01".into(),
+            settings: Some(Value::Null),
+            link_group: Some(None),
+        },
+        WorkspaceOp::SetView {
+            id: "v-01".into(),
+            settings: Some(json!({"bars": {"type": "time", "size": "1m"}})),
+            link_group: None,
+        },
+        WorkspaceOp::Arrange {
+            window: "w-main".into(),
+            arrangement: ArrangementNode::empty_tabs(),
+        },
+        WorkspaceOp::SetWindow {
+            window: "w-2".into(),
+            arrangement: Some(ArrangementNode::empty_tabs()),
+        },
+        WorkspaceOp::SetWindow {
+            window: "w-2".into(),
+            arrangement: None,
+        },
+        WorkspaceOp::SetLinkGroup {
+            id: "A".into(),
+            color: Some("#fff".into()),
+        },
+        WorkspaceOp::SetLinkGroup {
+            id: "A".into(),
+            color: None,
+        },
+        WorkspaceOp::Bind {
+            group: Some("A".into()),
+            view: None,
+            instrument: Some(EURUSD.into()),
+        },
+        WorkspaceOp::Bind {
+            group: Some("A".into()),
+            view: None,
+            instrument: None,
+        },
+        WorkspaceOp::Bind {
+            group: None,
+            view: Some("v-03".into()),
+            instrument: None,
+        },
+        WorkspaceOp::SetLive {
+            id: "v-01".into(),
+            live: ViewLive::default(),
+        },
+        WorkspaceOp::SetPrivacy {
+            masked: vec!["account_number".into()],
+        },
+    ];
+    for op in ops {
+        let encoded = serde_json::to_string(&op).unwrap();
+        let decoded: WorkspaceOp = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, op, "round trip mismatch for {encoded}");
+    }
+}
+
+#[test]
+fn file_save_refuses_document_too_deep_to_load_leaving_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workspace.json");
+
+    let (mut file, _) = WorkspaceFile::load(&path).unwrap();
+    let doc = example_workspace();
+    file.save(&doc).unwrap();
+    let saved_bytes = std::fs::read(&path).unwrap();
+
+    // Build a structurally valid Workspace nested past serde_json's 128-level limit.
+    let mut deep_doc = doc.clone();
+    let mut nested = json!(1);
+    for _ in 0..140 {
+        nested = json!({"a": nested});
+    }
+    deep_doc.layout.views[0].settings = Some(nested);
+    deep_doc.revision += 1;
+    deep_doc.validate().unwrap();
+
+    assert!(
+        matches!(file.save(&deep_doc), Err(WorkspaceFileError::Invalid(_))),
+        "save must refuse a document that parse_document cannot load back"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+    assert_eq!(file.revision(), Some(42));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_save_through_symlink_and_dangling_symlink_preserves_link() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let target_dir = dir.path().join("targets");
+    let link_dir = dir.path().join("links");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::create_dir_all(&link_dir).unwrap();
+
+    // Existing target via relative symlink.
+    let target_path = target_dir.join("real.json");
+    let mut doc = example_workspace();
+    {
+        let (mut init, _) = WorkspaceFile::load(&target_path).unwrap();
+        init.save(&doc).unwrap();
+    }
+    let link_path = link_dir.join("ws.json");
+    symlink("../targets/real.json", &link_path).unwrap();
+
+    let (mut file, loaded) = WorkspaceFile::load(&link_path).unwrap();
+    assert_eq!(loaded, WorkspaceLoad::Loaded(doc.clone()));
+    doc.apply(&[WorkspaceOp::SetPrivacy {
+        masked: vec!["buying_power".into()],
+    }])
+    .unwrap();
+    file.save(&doc).unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "saving through a symlink must keep the symlink intact"
+    );
+    assert_eq!(
+        WorkspaceFile::load(&target_path).unwrap().1,
+        WorkspaceLoad::Loaded(doc)
+    );
+    assert!(
+        !link_dir.join("ws.json.lock").exists(),
+        "lock file must live next to target, not next to symlink"
+    );
+
+    // Dangling symlink creates target while keeping the symlink intact.
+    let dangling_target = target_dir.join("created.json");
+    let dangling_link = link_dir.join("dangling.json");
+    symlink(&dangling_target, &dangling_link).unwrap();
+
+    let (mut dangling_file, loaded_dangling) = WorkspaceFile::load(&dangling_link).unwrap();
+    assert_eq!(loaded_dangling, WorkspaceLoad::Missing);
+    let fresh = Workspace::first("alice", "main");
+    dangling_file.save(&fresh).unwrap();
+
+    assert!(
+        std::fs::symlink_metadata(&dangling_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "saving through a dangling symlink must keep the symlink intact"
+    );
+    assert!(dangling_target.exists());
+    assert_eq!(
+        WorkspaceFile::load(&dangling_target).unwrap().1,
+        WorkspaceLoad::Loaded(fresh)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn file_in_read_only_directory_loads_read_only_and_never_moves_aside() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let valid_path = dir.path().join("workspace.json");
+    let corrupt_path = dir.path().join("corrupt.json");
+
+    let doc = example_workspace();
+    {
+        let (mut init, _) = WorkspaceFile::load(&valid_path).unwrap();
+        init.save(&doc).unwrap();
+    }
+    // Remove lock file so load must attempt to create it in the read-only directory.
+    let _ = std::fs::remove_file(dir.path().join("workspace.json.lock"));
+    let corrupt_raw = "{not valid json";
+    std::fs::write(&corrupt_path, corrupt_raw).unwrap();
+
+    let orig_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let enforced = std::fs::File::create(dir.path().join("probe")).is_err();
+
+    let valid_res = WorkspaceFile::load(&valid_path);
+    let corrupt_res = WorkspaceFile::load(&corrupt_path);
+    let save_res = valid_res.as_ref().ok().map(|_| ());
+    let mut valid_file_and_load = valid_res.ok();
+    let save_attempt = valid_file_and_load
+        .as_mut()
+        .map(|(file, _)| file.save(&doc));
+
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    if enforced {
+        assert!(
+            save_res.is_some(),
+            "readable file in read-only directory must load instead of failing"
+        );
+        let (file, loaded) = valid_file_and_load.unwrap();
+        assert_eq!(loaded, WorkspaceLoad::ReadOnly(doc));
+        assert!(file.is_read_only());
+        assert!(save_attempt.unwrap().is_err());
+
+        assert!(
+            corrupt_res.is_err(),
+            "corrupt file in read-only directory must report error"
+        );
+        assert!(
+            corrupt_path.exists(),
+            "corrupt file in read-only directory must never be moved aside"
+        );
+        assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), corrupt_raw);
+    }
+}
+
+#[test]
+fn op_remove_view_preserves_other_windows_and_untouched_branches() {
+    let mut doc = example_workspace();
+
+    // Add a 1-child split around v-01 in w-main's untouched left branch.
+    let left_extra = BTreeMap::from([("keep_sibling_split".into(), json!(true))]);
+    if let ArrangementNode::Split { children, .. } = &mut doc.layout.windows[0].arrangement {
+        let left = std::mem::replace(&mut children[0], ArrangementNode::empty_tabs());
+        children[0] = ArrangementNode::Split {
+            split: SplitAxis::Vertical,
+            weight: Some("0.7".into()),
+            children: vec![left],
+            extra: left_extra.clone(),
+        };
+    }
+
+    // Add an empty second window with unknown fields on its root Tabs.
+    let empty_extra = BTreeMap::from([("keep_empty".into(), json!("yes"))]);
+    let empty_arrangement = ArrangementNode::Tabs {
+        weight: None,
+        tabs: Vec::new(),
+        extra: empty_extra,
+    };
+    doc.layout.windows.push(Window {
+        id: "w-empty".into(),
+        arrangement: empty_arrangement.clone(),
+        extra: BTreeMap::new(),
+    });
+
+    // Add a third window with a 1-child split carrying unknown fields.
+    doc.layout.views.push(plain_view("v-05", "watchlist"));
+    let single_split_arrangement = ArrangementNode::Split {
+        split: SplitAxis::Horizontal,
+        weight: None,
+        children: vec![ArrangementNode::Tabs {
+            weight: Some("1".into()),
+            tabs: vec!["v-05".into()],
+            extra: BTreeMap::from([("keep_tab".into(), json!(2))]),
+        }],
+        extra: BTreeMap::from([("keep_split".into(), json!(1))]),
+    };
+    doc.layout.windows.push(Window {
+        id: "w-single".into(),
+        arrangement: single_split_arrangement.clone(),
+        extra: BTreeMap::new(),
+    });
+    doc.validate().unwrap();
+
+    // Remove v-02 from w-main's right branch.
+    doc.apply(&[WorkspaceOp::RemoveView { id: "v-02".into() }])
+        .unwrap();
+
+    // Other windows must be completely untouched.
+    assert_eq!(doc.layout.windows[1].arrangement, empty_arrangement);
+    assert_eq!(doc.layout.windows[2].arrangement, single_split_arrangement);
+
+    // w-main's untouched left sibling branch keeps its 1-child split and unknown fields,
+    // while the right branch above v-02 collapsed to [v-03, v-04] with weight 0.3.
+    let ArrangementNode::Split { children, .. } = &doc.layout.windows[0].arrangement else {
+        panic!("expected root split in w-main");
+    };
+    assert!(
+        matches!(
+            &children[0],
+            ArrangementNode::Split { extra, .. } if extra == &left_extra
+        ),
+        "untouched sibling branch must keep its node and unknown fields, got {:?}",
+        children[0]
+    );
+    assert_eq!(
+        children[1],
+        ArrangementNode::Tabs {
+            weight: Some("0.3".into()),
+            tabs: vec!["v-03".into(), "v-04".into()],
+            extra: BTreeMap::new(),
+        }
+    );
 }

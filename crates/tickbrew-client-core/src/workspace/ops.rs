@@ -16,6 +16,21 @@ where
     Option::<String>::deserialize(d).map(Some)
 }
 
+fn deserialize_optional_value<'de, D>(d: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(d).map(Some)
+}
+
+fn deserialize_required_nullable<'de, T, D>(d: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(d)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WorkspaceOp {
@@ -29,6 +44,11 @@ pub enum WorkspaceOp {
     },
     SetView {
         id: String,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_value",
+            skip_serializing_if = "Option::is_none"
+        )]
         settings: Option<Value>,
         #[serde(
             default,
@@ -43,10 +63,12 @@ pub enum WorkspaceOp {
     },
     SetWindow {
         window: String,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
         arrangement: Option<ArrangementNode>,
     },
     SetLinkGroup {
         id: String,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
         color: Option<String>,
     },
     Bind {
@@ -54,6 +76,7 @@ pub enum WorkspaceOp {
         group: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<String>,
+        #[serde(deserialize_with = "deserialize_required_nullable")]
         instrument: Option<String>,
     },
     SetLive {
@@ -147,7 +170,7 @@ fn apply_one(doc: &mut Workspace, op: &WorkspaceOp) -> Result<(), WorkspaceError
                 let taken =
                     std::mem::replace(&mut window.arrangement, ArrangementNode::empty_tabs());
                 window.arrangement = match prune_view(taken, id) {
-                    Pruned::Keep(node) => node,
+                    Pruned::Unchanged(node) | Pruned::Updated(node) => node,
                     Pruned::Removed => ArrangementNode::empty_tabs(),
                 };
             }
@@ -176,7 +199,13 @@ fn apply_one(doc: &mut Workspace, op: &WorkspaceOp) -> Result<(), WorkspaceError
                     "view {id:?} does not exist"
                 )));
             };
-            view.settings = settings.clone();
+            if let Some(next_settings) = settings {
+                view.settings = if next_settings.is_null() {
+                    None
+                } else {
+                    Some(next_settings.clone())
+                };
+            }
             if let Some(next_group) = link_group {
                 view.link_group = next_group.clone();
             }
@@ -449,7 +478,8 @@ fn target_tabs_mut<'a>(
 }
 
 enum Pruned {
-    Keep(ArrangementNode),
+    Unchanged(ArrangementNode),
+    Updated(ArrangementNode),
     Removed,
 }
 
@@ -460,11 +490,18 @@ fn prune_view(node: ArrangementNode, view_id: &str) -> Pruned {
             mut tabs,
             extra,
         } => {
+            let before = tabs.len();
             tabs.retain(|id| id != view_id);
-            if tabs.is_empty() {
+            if tabs.len() == before {
+                Pruned::Unchanged(ArrangementNode::Tabs {
+                    weight,
+                    tabs,
+                    extra,
+                })
+            } else if tabs.is_empty() {
                 Pruned::Removed
             } else {
-                Pruned::Keep(ArrangementNode::Tabs {
+                Pruned::Updated(ArrangementNode::Tabs {
                     weight,
                     tabs,
                     extra,
@@ -477,20 +514,34 @@ fn prune_view(node: ArrangementNode, view_id: &str) -> Pruned {
             children,
             extra,
         } => {
+            let mut changed = false;
             let mut kept = Vec::with_capacity(children.len());
             for child in children {
-                if let Pruned::Keep(node) = prune_view(child, view_id) {
-                    kept.push(node);
+                match prune_view(child, view_id) {
+                    Pruned::Unchanged(node) => kept.push(node),
+                    Pruned::Updated(node) => {
+                        changed = true;
+                        kept.push(node);
+                    }
+                    Pruned::Removed => changed = true,
                 }
+            }
+            if !changed {
+                return Pruned::Unchanged(ArrangementNode::Split {
+                    split,
+                    weight,
+                    children: kept,
+                    extra,
+                });
             }
             match kept.len() {
                 0 => Pruned::Removed,
                 1 => {
                     let mut only = kept.pop().expect("len is 1");
                     only.set_weight(weight);
-                    Pruned::Keep(only)
+                    Pruned::Updated(only)
                 }
-                _ => Pruned::Keep(ArrangementNode::Split {
+                _ => Pruned::Updated(ArrangementNode::Split {
                     split,
                     weight,
                     children: kept,

@@ -1696,3 +1696,94 @@ fn k5b_a_chart_moved_away_offers_to_return_and_an_idle_window_does_not_repaint()
         std::time::Duration::MAX
     );
 }
+
+#[test]
+fn newer_schema_unreadable_structure_shows_default_layout_read_only() {
+    let dir = TempDir::new().unwrap();
+    let newer_path = dir.path().join("newer_v2.json");
+    let raw = r#"{"schema": 99, "layout": "incompatible-v2-shape"}"#;
+    std::fs::write(&newer_path, raw).unwrap();
+
+    let state = AppState::from_workspace_file(newer_path.clone(), connected_config(None));
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    assert!(
+        newer_path.exists(),
+        "newer schema file with unreadable structure must stay in place"
+    );
+    assert_eq!(std::fs::read_to_string(&newer_path).unwrap(), raw);
+    assert!(matches!(
+        harness.state().state().workspace_status,
+        WorkspaceStatus::ReadOnlyNewerSchema { schema: 99, .. }
+    ));
+    assert!(harness.state().state().save_blocked);
+    assert!(harness.state().state().is_read_only());
+
+    for title in ["Chart", "Watchlist", "Positions", "Orders", "Account"] {
+        assert!(
+            harness.query_by_label(title).is_some(),
+            "expected default layout module {title:?}"
+        );
+    }
+
+    let accessible = collect_accessible_strings(&harness);
+    assert!(
+        accessible
+            .iter()
+            .any(|s| s.contains("Read-only") && s.contains("99")),
+        "status bar must display newer-schema read-only message; got {accessible:?}"
+    );
+
+    harness.state_mut().state_mut().save_workspace_now();
+    harness.state_mut().state_mut().save_on_exit();
+    assert_eq!(std::fs::read_to_string(&newer_path).unwrap(), raw);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_directory_workspace_loads_and_reports_not_saved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("workspace.json");
+    let mut doc = Workspace::first("alice", "main");
+    doc.apply(&[WorkspaceOp::SetPrivacy {
+        masked: vec!["account_number".into()],
+    }])
+    .unwrap();
+    {
+        let (mut file, _) = WorkspaceFile::load(&ws_path).unwrap();
+        file.save(&doc).unwrap();
+    }
+    let _ = std::fs::remove_file(dir.path().join("workspace.json.lock"));
+
+    let orig_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let enforced = std::fs::File::create(dir.path().join("probe")).is_err();
+
+    let state = AppState::from_workspace_file(ws_path.clone(), connected_config(None));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(orig_mode)).unwrap();
+
+    if enforced {
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        assert_eq!(
+            harness.state().state().workspace.revision,
+            doc.revision,
+            "readable workspace in read-only directory must be loaded, not replaced by default"
+        );
+        assert!(harness.state().state().is_read_only());
+        assert!(harness.state().state().save_blocked);
+
+        let accessible = collect_accessible_strings(&harness);
+        assert!(
+            accessible
+                .iter()
+                .any(|s| s.to_ascii_lowercase().contains("not be saved")
+                    || s.to_ascii_lowercase().contains("read-only")),
+            "status bar must say workspace will not be saved; got {accessible:?}"
+        );
+    }
+}

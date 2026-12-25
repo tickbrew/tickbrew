@@ -1561,3 +1561,347 @@ async fn account_feed_drop_closes_all_sockets_and_releases_callback() {
     })
     .await;
 }
+
+enum GatedWsStep {
+    Now(Result<Option<String>, ClientError>),
+    Wait(tokio::sync::oneshot::Receiver<Result<Option<String>, ClientError>>),
+}
+
+struct GatedStream {
+    steps: VecDeque<GatedWsStep>,
+}
+
+impl MessageStream for GatedStream {
+    async fn next_text(&mut self) -> Result<Option<String>, ClientError> {
+        match self.steps.pop_front() {
+            Some(GatedWsStep::Now(item)) => item,
+            Some(GatedWsStep::Wait(rx)) => rx.await.unwrap_or(Ok(None)),
+            None => std::future::pending().await,
+        }
+    }
+}
+
+type GetReply = Result<HttpReply, ClientError>;
+type OpenReply = Result<Vec<GatedWsStep>, ClientError>;
+
+struct GatedTransport {
+    gets: Mutex<VecDeque<tokio::sync::oneshot::Receiver<GetReply>>>,
+    get_started: tokio::sync::mpsc::UnboundedSender<String>,
+    opens: Mutex<HashMap<String, VecDeque<tokio::sync::oneshot::Receiver<OpenReply>>>>,
+}
+
+impl GatedTransport {
+    fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                gets: Mutex::default(),
+                get_started: tx,
+                opens: Mutex::default(),
+            }),
+            rx,
+        )
+    }
+
+    fn push_get(&self) -> tokio::sync::oneshot::Sender<Result<HttpReply, ClientError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.gets.lock().unwrap().push_back(rx);
+        tx
+    }
+
+    fn push_open(
+        &self,
+        path: &str,
+    ) -> tokio::sync::oneshot::Sender<Result<Vec<GatedWsStep>, ClientError>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.opens
+            .lock()
+            .unwrap()
+            .entry(path.to_owned())
+            .or_default()
+            .push_back(rx);
+        tx
+    }
+
+    fn push_open_now(&self, path: &str, result: Result<Vec<GatedWsStep>, ClientError>) {
+        let tx = self.push_open(path);
+        let _ = tx.send(result);
+    }
+}
+
+struct SharedGated(Arc<GatedTransport>);
+
+impl Transport for SharedGated {
+    type Stream = GatedStream;
+
+    async fn get(&self, target: &Target<'_>) -> Result<HttpReply, ClientError> {
+        let _ = self.0.get_started.send(target.path.to_owned());
+        let rx = self.0.gets.lock().unwrap().pop_front();
+        match rx {
+            Some(rx) => rx.await.unwrap_or(Err(ClientError::ServerClosed)),
+            None => Err(ClientError::NotFound(Default::default())),
+        }
+    }
+
+    async fn open(&self, target: &Target<'_>) -> Result<GatedStream, ClientError> {
+        let rx = self
+            .0
+            .opens
+            .lock()
+            .unwrap()
+            .get_mut(target.path)
+            .and_then(VecDeque::pop_front);
+        match rx {
+            Some(rx) => match rx.await {
+                Ok(Ok(steps)) => Ok(GatedStream {
+                    steps: steps.into(),
+                }),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(ClientError::ServerClosed),
+            },
+            None => Ok(GatedStream {
+                steps: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_feed_refresh_during_failing_get_resets_backoff_and_retries_once_immediately() {
+    let orders_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
+    let (mock, mut get_started) = GatedTransport::new();
+    let waits = Waits {
+        first: Duration::from_millis(250),
+        longest: Duration::from_secs(10),
+    };
+
+    let g1 = mock.push_get();
+    let g2 = mock.push_get();
+    let g3 = mock.push_get();
+    let g4 = mock.push_get();
+    let g5 = mock.push_get();
+    let g6 = mock.push_get();
+
+    let (orders1_drop_tx, orders1_drop_rx) = tokio::sync::oneshot::channel();
+    mock.push_open_now(orders_path, Ok(vec![GatedWsStep::Wait(orders1_drop_rx)]));
+    mock.push_open_now(
+        orders_path,
+        Ok(vec![GatedWsStep::Now(Ok(Some(
+            json!({"type": "snapshot", "orders": [order_json("c1", "accepted")]}).to_string(),
+        )))]),
+    );
+
+    let client = Arc::new(
+        Client::with_transport("http://127.0.0.1:1", "t", SharedGated(mock.clone())).unwrap(),
+    );
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let n = notify.clone();
+    let feed = AccountFeed::start(client, ACCOUNT, waits, move || n.notify_waiters());
+
+    // Grow backoff: 250ms -> 500ms -> 1s -> next would be 2s.
+    assert!(get_started.recv().await.is_some());
+    let _ = g1.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    let _ = g2.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    let _ = g3.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+
+    // While g4 is in flight, reconnect orders (Lagged -> Open -> Refresh).
+    let _ = orders1_drop_tx.send(Err(ClientError::Lagged));
+    wait_for(&notify, || {
+        feed.view().orders.status == StreamStatus::Current
+    })
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // g4 fails: remembered Refresh must trigger an immediate retry, not wait the grown 2s backoff.
+    let t_fail = tokio::time::Instant::now();
+    let _ = g4.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    assert!(
+        t_fail.elapsed() < Duration::from_millis(50),
+        "expected immediate retry after in-flight Refresh, waited {:?}",
+        t_fail.elapsed()
+    );
+
+    // g5 fails too: immediate retry happens only once, and backoff was reset to waits.first (250ms).
+    let t_second_fail = tokio::time::Instant::now();
+    let _ = g5.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    let second_wait = t_second_fail.elapsed();
+    assert!(
+        second_wait >= Duration::from_millis(250) && second_wait < Duration::from_millis(500),
+        "expected reset backoff of ~250ms after one-time immediate retry, waited {second_wait:?}"
+    );
+
+    let _ = g6.send(ok_reply(instruments_json()));
+    wait_for(&notify, || {
+        feed.view().instruments.status == StreamStatus::Current
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_feed_link_lost_during_get_marks_records_link_lost_until_refresh() {
+    let orders_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
+    let (mock, mut get_started) = GatedTransport::new();
+    let waits = Waits {
+        first: Duration::from_millis(250),
+        longest: Duration::from_secs(10),
+    };
+
+    let g1 = mock.push_get();
+    let g2 = mock.push_get();
+
+    let (orders1_drop_tx, orders1_drop_rx) = tokio::sync::oneshot::channel();
+    mock.push_open_now(
+        orders_path,
+        Ok(vec![
+            GatedWsStep::Now(Ok(Some(
+                json!({"type": "snapshot", "orders": [order_json("c1", "accepted")]}).to_string(),
+            ))),
+            GatedWsStep::Wait(orders1_drop_rx),
+        ]),
+    );
+    let orders2_open_tx = mock.push_open(orders_path);
+
+    let client = Arc::new(
+        Client::with_transport("http://127.0.0.1:1", "t", SharedGated(mock.clone())).unwrap(),
+    );
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let n = notify.clone();
+    let feed = AccountFeed::start(client, ACCOUNT, waits, move || n.notify_waiters());
+
+    assert!(get_started.recv().await.is_some());
+    wait_for(&notify, || {
+        feed.view().orders.status == StreamStatus::Current
+    })
+    .await;
+
+    // LinkLost arrives while g1 is in flight; orders WS #2 stays gated so no Refresh yet.
+    let _ = orders1_drop_tx.send(Err(ClientError::ServerClosed));
+    wait_for(&notify, || {
+        matches!(feed.view().orders.status, StreamStatus::LinkLost { .. })
+    })
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // g1 completes Ok: records must be applied and marked LinkLost, not Current.
+    let _ = g1.send(ok_reply(instruments_json()));
+    wait_for(&notify, || !feed.view().instruments.items.is_empty()).await;
+    let v = feed.view();
+    assert_eq!(v.instruments.items[0].symbol, "SYN");
+    assert!(
+        matches!(v.instruments.status, StreamStatus::LinkLost { .. }),
+        "expected instruments marked LinkLost after in-flight LinkLost + Ok, got {:?}",
+        v.instruments.status
+    );
+
+    // Next Refresh (orders reconnects) fetches instruments again and restores Current.
+    let _ = orders2_open_tx.send(Ok(vec![GatedWsStep::Now(Ok(Some(
+        json!({"type": "snapshot", "orders": [order_json("c1", "accepted")]}).to_string(),
+    )))]));
+    assert!(get_started.recv().await.is_some());
+    let mut refreshed = instruments_json();
+    refreshed["instruments"][0]["description"] = json!("After refresh");
+    let _ = g2.send(ok_reply(refreshed));
+    wait_for(&notify, || {
+        let v = feed.view();
+        v.instruments.status == StreamStatus::Current
+            && v.instruments
+                .items
+                .first()
+                .and_then(|i| i.description.as_deref())
+                == Some("After refresh")
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_feed_channel_close_during_get_still_applies_result() {
+    let (mock, mut get_started) = GatedTransport::new();
+    let g1 = mock.push_get();
+
+    for suffix in ["orders", "external_orders", "positions", "balance", "link"] {
+        let path = format!("/v1/ns/adapter/sim/TickBrew/sim/SIM-001/{suffix}");
+        mock.push_open_now(&path, Err(ClientError::Unauthenticated(Default::default())));
+    }
+
+    let client = Arc::new(
+        Client::with_transport("http://127.0.0.1:1", "t", SharedGated(mock.clone())).unwrap(),
+    );
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let n = notify.clone();
+    let feed = AccountFeed::start(client, ACCOUNT, SHORT, move || n.notify_waiters());
+
+    assert!(get_started.recv().await.is_some());
+    // Wait until every watch task has failed and dropped its sender.
+    wait_for(&notify, || {
+        let v = feed.view();
+        matches!(v.orders.status, StreamStatus::Failed { .. })
+            && matches!(v.external_orders.status, StreamStatus::Failed { .. })
+            && matches!(v.positions.status, StreamStatus::Failed { .. })
+            && matches!(v.balance.status, StreamStatus::Failed { .. })
+            && matches!(v.link.status, StreamStatus::Failed { .. })
+    })
+    .await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    // Complete GET after rx closed: result must still be applied.
+    let _ = g1.send(ok_reply(instruments_json()));
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let v = feed.view();
+    assert_eq!(
+        v.instruments.status,
+        StreamStatus::Current,
+        "instruments stayed {:?} when rx closed during GET",
+        v.instruments.status
+    );
+    assert_eq!(v.instruments.items.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn account_feed_zero_first_wait_respects_shortest_wait_floor() {
+    let (mock, mut get_started) = GatedTransport::new();
+    let waits = Waits {
+        first: Duration::ZERO,
+        longest: Duration::from_secs(10),
+    };
+    let g1 = mock.push_get();
+    let g2 = mock.push_get();
+    let g3 = mock.push_get();
+
+    let client = Arc::new(
+        Client::with_transport("http://127.0.0.1:1", "t", SharedGated(mock.clone())).unwrap(),
+    );
+    let _feed = AccountFeed::start(client, ACCOUNT, waits, || {});
+
+    assert!(get_started.recv().await.is_some());
+    let t0 = tokio::time::Instant::now();
+    let _ = g1.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    assert!(
+        t0.elapsed() >= Duration::from_millis(1),
+        "zero first wait spun without SHORTEST_WAIT floor: elapsed {:?}",
+        t0.elapsed()
+    );
+
+    let t1 = tokio::time::Instant::now();
+    let _ = g2.send(err_reply(503, "engine_unavailable"));
+    assert!(get_started.recv().await.is_some());
+    assert!(
+        t1.elapsed() >= Duration::from_millis(2),
+        "backoff did not double from SHORTEST_WAIT floor: elapsed {:?}",
+        t1.elapsed()
+    );
+    let _ = g3.send(ok_reply(instruments_json()));
+}
