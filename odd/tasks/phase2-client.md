@@ -27,12 +27,12 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; batch `8121aa9` |
-| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; correction batch pending |
-| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; correction batch pending |
+| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; batch `bc306d7` |
+| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; batch `bc306d7` |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
-| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), review pending |
-| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), review pending |
+| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch pending |
+| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch pending |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Notes
@@ -92,3 +92,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   `accounts` is not exactly the requested one, is unknown. Open for K7: closing the window during a CLX was tested with an injected event only, not with a real window manager.
 - **L21 (2026-12-25), quota check of L3.** agy's Claude week refilled at 14:40. Unused, at 14:42 and 14:46 it showed 100% left and no reset date: it does not count down until the first use, so the premise holds and the plan stands (no Gemini role from 12-28 16:11 to 12-31 17:00).
   For Gemini it is inferred: read it twice on 12-28 after 16:11, before any use.
+- **L22 (2026-12-25), K2 and K3 batch.** `bc306d7`, Gemini Neon, about 12 min. Observed by the orchestrator: 143 tests of the core, 55 of the client, clippy and fmt pass; diff read.
+- **L23 (2026-12-25), Neon reviews of K5b and K6.** No blocker. K5b: 6 majors, 5 minors; K6: 3 majors (settings of an old session after a fast reconnection; "Close anyway" could abort a request not yet written; results of one account path on two servers confused), 3 minors. Majors checked in the source.
+  One batch for both, Sonnet high on agy. Not taken: the copy of the bars once per frame (about 115 KiB for a day of 1m bars).
+- **L24 (2026-12-25, maintainer, verbatim).** "Verifica que le podemos delegar a la cuota Claude de agy, porque el escritor se la come demasiado pronto, podria usarse para scouting o algo de esfuerzo medio...   No se, estoy especulando pero tu si puedes definir mejor como orquestador que le podriamos delegar para aprovecharlo."
+  - Measured: in its first 3 min the batch of L23 took 15 points of agy's Claude week and 31 of its 5 hour window, with 94 lines written.
