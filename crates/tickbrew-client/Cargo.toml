@@ -1,0 +1,25 @@
+[package]
+name = "tickbrew-client"
+description = "Native desktop client for TickBrew"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+snapshots = ["dep:egui_kittest", "egui_kittest/snapshot", "egui_kittest/wgpu"]
+
+[dependencies]
+tickbrew-client-core = { path = "../tickbrew-client-core" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard", "x11", "wayland", "accesskit"] }
+egui = { version = "0.37", default-features = false }
+egui_tiles = "0.18"
+egui_kittest = { version = "0.37", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+egui_kittest = "0.37"
+tempfile = "3"

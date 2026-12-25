@@ -1,0 +1,680 @@
+use std::collections::HashSet;
+
+use egui::{
+    Align, Align2, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Painter, Popup, Rect,
+    Response, RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetText, pos2, vec2,
+};
+use egui_tiles::{
+    Behavior, EditAction, ResizeState, SimplificationOptions, TabState, Tabs, Tile, TileId, Tiles,
+    Tree, UiResponse,
+};
+
+use crate::{
+    state::{Action, AppState, display_symbol, module_placeholder_copy, module_title},
+    theme::Theme,
+    ui::{flat_icon_button, paint_close_icon, paint_dot, paint_menu_dots},
+};
+
+pub struct TileUiOutcome {
+    pub tile_dropped: bool,
+    pub tile_resized: bool,
+    pub tab_selected: bool,
+}
+
+pub fn show(
+    ui: &mut Ui,
+    tree: &mut Tree<String>,
+    state: &AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) -> TileUiOutcome {
+    let mut outcome = TileUiOutcome {
+        tile_dropped: false,
+        tile_resized: false,
+        tab_selected: false,
+    };
+
+    let frame = Frame::NONE
+        .fill(theme.colors.module_gap)
+        .inner_margin(Margin::same(theme.spacing.module_gap as i8));
+
+    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+        if tree.is_empty() {
+            show_empty_workspace(ui, theme, actions);
+            return;
+        }
+        let mut behavior = ModuleBehavior {
+            state,
+            theme,
+            actions,
+            tab_container_ids: HashSet::new(),
+            tile_dropped: false,
+            tile_resized: false,
+            tab_selected: false,
+        };
+        tree.ui(&mut behavior, ui);
+        outcome.tile_dropped = behavior.tile_dropped;
+        outcome.tile_resized = behavior.tile_resized;
+        outcome.tab_selected = behavior.tab_selected;
+    });
+
+    outcome
+}
+
+fn show_empty_workspace(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
+    let rect = ui.max_rect();
+    ui.painter()
+        .rect_filled(rect, theme.corner_radius_md(), theme.colors.panel);
+    ui.painter().rect_stroke(
+        rect,
+        theme.corner_radius_md(),
+        theme.border_stroke(),
+        StrokeKind::Inside,
+    );
+
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No modules open")
+                    .font(theme.heading_font())
+                    .color(theme.colors.text),
+            );
+            ui.add_space(theme.spacing.xs);
+            ui.label(
+                RichText::new("Use Add module in the top bar to open a Chart, Watchlist, Positions, Orders or Account view.")
+                    .font(theme.small_font())
+                    .color(theme.colors.dim_text),
+            );
+            ui.add_space(theme.spacing.md);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("Add Chart")
+                            .font(theme.text_font())
+                            .color(theme.colors.on_accent),
+                    )
+                    .fill(theme.colors.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(theme.corner_radius_md()),
+                )
+                .clicked()
+            {
+                actions.push(Action::AddModule {
+                    kind: "chart".to_owned(),
+                });
+            }
+        });
+    });
+}
+
+struct ModuleBehavior<'a> {
+    state: &'a AppState,
+    theme: &'a Theme,
+    actions: &'a mut Vec<Action>,
+    tab_container_ids: HashSet<TileId>,
+    tile_dropped: bool,
+    tile_resized: bool,
+    tab_selected: bool,
+}
+
+impl ModuleBehavior<'_> {
+    fn view_title(&self, view_id: &str) -> String {
+        self.state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .map(|v| module_title(&v.kind))
+            .unwrap_or_else(|| view_id.to_owned())
+    }
+
+    fn view_kind(&self, view_id: &str) -> &str {
+        self.state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .map(|v| v.kind.as_str())
+            .unwrap_or("unknown")
+    }
+
+    fn view_link_group(&self, view_id: &str) -> Option<&str> {
+        self.state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .and_then(|v| v.link_group.as_deref())
+    }
+
+    fn view_link_color(&self, view_id: &str) -> Option<Color32> {
+        let group = self.view_link_group(view_id)?;
+        let hex = self.state.link_group_color(group)?;
+        Some(self.theme.parse_hex_color(hex))
+    }
+}
+
+impl Behavior<String> for ModuleBehavior<'_> {
+    fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut String) -> UiResponse {
+        let rect = ui.max_rect();
+        let r = self.theme.radius.md as u8;
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: r,
+                se: r,
+            },
+            self.theme.colors.panel,
+        );
+
+        let kind = self.view_kind(pane);
+        let instrument = self.state.workspace.instrument_of(pane);
+
+        if kind == "chart" {
+            paint_chart_placeholder(ui, self.theme, rect, instrument, &self.state.interval);
+            return UiResponse::None;
+        }
+
+        let inner = rect.shrink2(vec2(self.theme.spacing.lg, self.theme.spacing.md));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| match kind {
+            "watchlist" => paint_table_placeholder(
+                ui,
+                self.theme,
+                &["Symbol", "Bid", "Ask", "Spread"],
+                &module_placeholder_copy(kind),
+            ),
+            "positions" => paint_table_placeholder(
+                ui,
+                self.theme,
+                &["Symbol", "Side", "Qty", "Avg Entry", "Unrealized PnL"],
+                &module_placeholder_copy(kind),
+            ),
+            "orders" => paint_table_placeholder(
+                ui,
+                self.theme,
+                &[
+                    "Symbol", "Side", "Type", "Qty", "Price", "Status", "Custody",
+                ],
+                &module_placeholder_copy(kind),
+            ),
+            "account" => paint_account_placeholder(ui, self.theme, self.state),
+            other => paint_unknown_placeholder(ui, self.theme, other),
+        });
+
+        UiResponse::None
+    }
+
+    fn tab_title_for_pane(&mut self, pane: &String) -> WidgetText {
+        self.view_title(pane).into()
+    }
+
+    fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+        self.theme.sizes.module_header_height
+    }
+
+    fn gap_width(&self, _style: &egui::Style) -> f32 {
+        self.theme.spacing.module_gap
+    }
+
+    fn min_size(&self) -> f32 {
+        self.theme.sizes.min_tile_size
+    }
+
+    fn tab_title_spacing(&self, _visuals: &egui::Visuals) -> f32 {
+        self.theme.spacing.tab_title_padding
+    }
+
+    fn tab_bar_color(&self, _visuals: &egui::Visuals) -> Color32 {
+        Color32::TRANSPARENT
+    }
+
+    fn dragged_overlay_color(&self, _visuals: &egui::Visuals) -> Color32 {
+        self.theme.colors.drag_overlay
+    }
+
+    fn drag_preview_stroke(&self, _visuals: &egui::Visuals) -> Stroke {
+        Stroke::new(
+            self.theme.sizes.border_width * 1.5,
+            self.theme.colors.accent,
+        )
+    }
+
+    fn drag_preview_color(&self, _visuals: &egui::Visuals) -> Color32 {
+        self.theme.colors.drag_preview_fill
+    }
+
+    fn resize_stroke(&self, _style: &egui::Style, resize_state: ResizeState) -> Stroke {
+        match resize_state {
+            ResizeState::Idle => Stroke::NONE,
+            ResizeState::Hovering => Stroke::new(
+                self.theme.sizes.border_width * 2.0,
+                self.theme.colors.accent.gamma_multiply(0.65),
+            ),
+            ResizeState::Dragging => Stroke::new(
+                self.theme.sizes.border_width * 2.0,
+                self.theme.colors.accent,
+            ),
+        }
+    }
+
+    fn simplification_options(&self) -> SimplificationOptions {
+        SimplificationOptions {
+            prune_empty_tabs: true,
+            prune_empty_containers: true,
+            prune_single_child_tabs: false,
+            prune_single_child_containers: true,
+            all_panes_must_have_tabs: true,
+            join_nested_linear_containers: true,
+            flatten_tabs_in_tabs: true,
+        }
+    }
+
+    fn tab_ui(
+        &mut self,
+        tiles: &mut Tiles<String>,
+        ui: &mut Ui,
+        id: Id,
+        tile_id: TileId,
+        state: &TabState,
+    ) -> Response {
+        let pane_id = match tiles.get(tile_id) {
+            Some(Tile::Pane(view_id)) => Some(view_id.clone()),
+            _ => None,
+        };
+        let title = pane_id
+            .as_deref()
+            .map(|id| self.view_title(id))
+            .unwrap_or_else(|| "Module".to_owned());
+        let link_color = pane_id.as_deref().and_then(|id| self.view_link_color(id));
+
+        let text_color = if state.active {
+            self.theme.colors.text
+        } else {
+            self.theme.colors.dim_text
+        };
+        let galley = ui
+            .painter()
+            .layout_no_wrap(title.clone(), self.theme.text_font(), text_color);
+
+        let pad_x = self.theme.spacing.tab_title_padding;
+        let dot_space = if link_color.is_some() {
+            self.theme.sizes.dot_radius * 2.0 + self.theme.spacing.sm
+        } else {
+            0.0
+        };
+        let width = pad_x + dot_space + galley.size().x + pad_x;
+        let (_, tab_rect) = ui.allocate_space(vec2(width, ui.available_height()));
+
+        let response = ui
+            .interact(tab_rect, id, Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::Button, ui.is_enabled(), state.active, &title)
+        });
+
+        if response.clicked()
+            && let Some(view_id) = pane_id
+        {
+            self.actions.push(Action::FocusView { view_id });
+        }
+
+        if ui.is_rect_visible(tab_rect) && !state.is_being_dragged {
+            if response.hovered() && !state.active {
+                ui.painter()
+                    .rect_filled(tab_rect, 0.0, self.theme.colors.raised);
+            }
+
+            let mut cursor_x = tab_rect.left() + pad_x;
+            if let Some(dot_color) = link_color {
+                let dot_center = pos2(cursor_x + self.theme.sizes.dot_radius, tab_rect.center().y);
+                paint_dot(
+                    ui.painter(),
+                    dot_center,
+                    self.theme.sizes.dot_radius,
+                    dot_color,
+                );
+                cursor_x += dot_space;
+            }
+
+            let text_pos = pos2(cursor_x, tab_rect.center().y - galley.size().y * 0.5);
+            ui.painter().galley(text_pos, galley, text_color);
+
+            if state.active {
+                let bar_h = self.theme.sizes.active_tab_indicator_height;
+                let indicator = Rect::from_min_max(
+                    pos2(
+                        tab_rect.left() + self.theme.spacing.xs,
+                        tab_rect.bottom() - bar_h,
+                    ),
+                    pos2(tab_rect.right() - self.theme.spacing.xs, tab_rect.bottom()),
+                );
+                ui.painter()
+                    .rect_filled(indicator, 0.0, self.theme.colors.accent);
+            }
+        }
+
+        response
+    }
+
+    fn top_bar_right_ui(
+        &mut self,
+        tiles: &Tiles<String>,
+        ui: &mut Ui,
+        tile_id: TileId,
+        tabs: &Tabs,
+        _scroll_offset: &mut f32,
+    ) {
+        self.tab_container_ids.insert(tile_id);
+        let r = self.theme.radius.md as u8;
+        ui.painter().rect_filled(
+            ui.max_rect(),
+            CornerRadius {
+                nw: r,
+                ne: r,
+                sw: 0,
+                se: 0,
+            },
+            self.theme.colors.panel,
+        );
+        let active_view_id = tabs.active.and_then(|aid| match tiles.get(aid) {
+            Some(Tile::Pane(view_id)) => Some(view_id.clone()),
+            _ => None,
+        });
+
+        let Some(view_id) = active_view_id else {
+            return;
+        };
+
+        let title = self.view_title(&view_id);
+        let btn_size = vec2(
+            self.theme.sizes.icon_button_size,
+            self.theme.sizes.icon_button_size,
+        );
+
+        ui.add_space(self.theme.spacing.xs);
+
+        // Close button (rightmost in right-to-left layout).
+        let close_label = format!("Close {title}");
+        let close_resp = flat_icon_button(ui, self.theme, btn_size, &close_label, |p, r, c| {
+            paint_close_icon(
+                p,
+                r,
+                c,
+                self.theme.sizes.tab_close_icon_size,
+                self.theme.sizes.border_width * 1.25,
+            );
+        })
+        .on_hover_text(&close_label);
+        if close_resp.clicked() {
+            self.actions.push(Action::CloseModule {
+                view_id: view_id.clone(),
+            });
+        }
+
+        ui.add_space(self.theme.spacing.xs * 0.5);
+
+        // Module menu button (link group selector).
+        let menu_label = format!("Module menu for {title}");
+        let menu_resp = flat_icon_button(ui, self.theme, btn_size, &menu_label, |p, r, c| {
+            paint_menu_dots(p, r, c, self.theme.sizes.border_width * 1.3);
+        })
+        .on_hover_text(&menu_label);
+
+        let current_group = self.view_link_group(&view_id).map(str::to_owned);
+        let groups = self.state.workspace.layout.link_groups.clone();
+        Popup::menu(&menu_resp).show(|ui| {
+            ui.set_min_width(self.theme.sizes.account_combo_width);
+            ui.label(
+                RichText::new("Link group")
+                    .font(self.theme.small_font())
+                    .color(self.theme.colors.dim_text),
+            );
+            let unlinked_active = current_group.is_none();
+            if ui
+                .selectable_label(
+                    unlinked_active,
+                    RichText::new("Unlinked").font(self.theme.text_font()),
+                )
+                .clicked()
+            {
+                self.actions.push(Action::SetModuleLinkGroup {
+                    view_id: view_id.clone(),
+                    link_group: None,
+                });
+            }
+            for group in &groups {
+                let is_active = current_group.as_deref() == Some(group.id.as_str());
+                let group_color = self.theme.parse_hex_color(&group.color);
+                let label = format!("Group {}", group.id);
+                let row = ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(
+                        vec2(
+                            self.theme.sizes.dot_radius * 2.0 + self.theme.spacing.xs,
+                            self.theme.sizes.table_row_height * 0.7,
+                        ),
+                        Sense::hover(),
+                    );
+                    paint_dot(
+                        ui.painter(),
+                        dot_rect.center(),
+                        self.theme.sizes.dot_radius,
+                        group_color,
+                    );
+                    ui.selectable_label(
+                        is_active,
+                        RichText::new(&label).font(self.theme.text_font()),
+                    )
+                });
+                if row.inner.clicked() {
+                    self.actions.push(Action::SetModuleLinkGroup {
+                        view_id: view_id.clone(),
+                        link_group: Some(group.id.clone()),
+                    });
+                }
+            }
+        });
+    }
+
+    fn paint_on_top_of_tile(
+        &self,
+        painter: &Painter,
+        _style: &egui::Style,
+        tile_id: TileId,
+        rect: Rect,
+    ) {
+        if !self.tab_container_ids.contains(&tile_id) {
+            return;
+        }
+        let header_y = rect.top() + self.theme.sizes.module_header_height;
+        if header_y < rect.bottom() {
+            painter.line_segment(
+                [pos2(rect.left(), header_y), pos2(rect.right(), header_y)],
+                self.theme.border_stroke(),
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            self.theme.corner_radius_md(),
+            self.theme.border_stroke(),
+            StrokeKind::Inside,
+        );
+    }
+
+    fn on_edit(&mut self, edit_action: EditAction) {
+        match edit_action {
+            EditAction::TileDropped => self.tile_dropped = true,
+            EditAction::TileResized => self.tile_resized = true,
+            EditAction::TabSelected => self.tab_selected = true,
+            EditAction::TileDragged => {}
+        }
+    }
+}
+
+fn paint_chart_placeholder(
+    ui: &mut Ui,
+    theme: &Theme,
+    canvas: Rect,
+    instrument: Option<&str>,
+    interval: &str,
+) {
+    // Full-bleed subtle chart grid hairlines and price-axis rule.
+    if canvas.height() > theme.sizes.table_row_height * 2.0 {
+        let grid_stroke = Stroke::new(
+            theme.sizes.border_width,
+            theme.colors.border.gamma_multiply(0.55),
+        );
+        for step in 1..5 {
+            let y = canvas.top() + canvas.height() * (step as f32 / 5.0);
+            ui.painter().line_segment(
+                [pos2(canvas.left(), y), pos2(canvas.right(), y)],
+                grid_stroke,
+            );
+        }
+        let price_axis_x = canvas.right() - theme.sizes.panic_slot_width;
+        if price_axis_x > canvas.left() + theme.sizes.panic_slot_width {
+            ui.painter().line_segment(
+                [
+                    pos2(price_axis_x, canvas.top()),
+                    pos2(price_axis_x, canvas.bottom()),
+                ],
+                grid_stroke,
+            );
+        }
+        ui.painter().text(
+            canvas.center(),
+            Align2::CENTER_CENTER,
+            module_placeholder_copy("chart"),
+            theme.text_font(),
+            theme.colors.dim_text,
+        );
+    }
+
+    // Legend overlay in the top-left corner, TradingView style.
+    let legend_rect = canvas.shrink2(vec2(theme.spacing.lg, theme.spacing.md));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(legend_rect), |ui| {
+        ui.horizontal(|ui| {
+            let symbol = instrument.map(display_symbol).unwrap_or("Unbound");
+            ui.label(
+                RichText::new(symbol)
+                    .font(theme.heading_font())
+                    .color(theme.colors.text),
+            );
+            ui.label(
+                RichText::new(interval)
+                    .font(theme.tabular_font())
+                    .color(theme.colors.dim_text),
+            );
+            ui.label(
+                RichText::new("· Time bars (quotes)")
+                    .font(theme.small_font())
+                    .color(theme.colors.dim_text),
+            );
+        });
+    });
+}
+
+fn paint_table_placeholder(ui: &mut Ui, theme: &Theme, columns: &[&str], copy: &str) {
+    let header_rect = Rect::from_min_size(
+        ui.cursor().min,
+        vec2(ui.available_width(), theme.sizes.table_row_height),
+    );
+    ui.allocate_rect(header_rect, Sense::hover());
+
+    if !columns.is_empty() {
+        let col_w = header_rect.width() / columns.len() as f32;
+        for (idx, col) in columns.iter().enumerate() {
+            let x = header_rect.left() + idx as f32 * col_w;
+            ui.painter().text(
+                pos2(x + theme.spacing.xs, header_rect.center().y),
+                Align2::LEFT_CENTER,
+                *col,
+                theme.small_font(),
+                theme.colors.dim_text,
+            );
+        }
+    }
+    ui.painter().line_segment(
+        [
+            pos2(header_rect.left(), header_rect.bottom()),
+            pos2(header_rect.right(), header_rect.bottom()),
+        ],
+        theme.border_stroke(),
+    );
+
+    let body = ui.available_rect_before_wrap();
+    if body.height() > theme.sizes.table_row_height {
+        ui.painter().text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            copy,
+            theme.small_font(),
+            theme.colors.dim_text,
+        );
+    }
+}
+
+fn paint_account_placeholder(ui: &mut Ui, theme: &Theme, state: &AppState) {
+    let selected = state
+        .selected_account
+        .as_deref()
+        .and_then(|sel| state.accounts.iter().find(|a| a.path == sel));
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = theme.spacing.xl;
+        let acct_label = selected.map(|a| a.title.as_str()).unwrap_or("—");
+        ui.label(
+            RichText::new(format!("Account  {acct_label}"))
+                .font(theme.tabular_font())
+                .color(theme.colors.text),
+        );
+        ui.label(
+            RichText::new("Balance  —")
+                .font(theme.tabular_font())
+                .color(theme.colors.dim_text),
+        );
+        ui.label(
+            RichText::new("Link  —")
+                .font(theme.small_font())
+                .color(theme.colors.dim_text),
+        );
+    });
+    ui.add_space(theme.spacing.xs);
+    let sep_y = ui.cursor().top();
+    let row = ui.available_rect_before_wrap();
+    ui.painter().line_segment(
+        [pos2(row.left(), sep_y), pos2(row.right(), sep_y)],
+        theme.border_stroke(),
+    );
+    let body = ui.available_rect_before_wrap();
+    if body.height() > theme.sizes.table_row_height {
+        ui.painter().text(
+            body.center(),
+            Align2::CENTER_CENTER,
+            module_placeholder_copy("account"),
+            theme.small_font(),
+            theme.colors.dim_text,
+        );
+    }
+}
+
+fn paint_unknown_placeholder(ui: &mut Ui, theme: &Theme, kind: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(format!("Unknown module: {kind}"))
+                    .font(theme.heading_font())
+                    .color(theme.colors.warning),
+            );
+            ui.add_space(theme.spacing.xs);
+            ui.label(
+                RichText::new(module_placeholder_copy(kind))
+                    .font(theme.small_font())
+                    .color(theme.colors.dim_text),
+            );
+        });
+    });
+}
