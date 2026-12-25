@@ -12,16 +12,17 @@ use crate::{
         arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
         tree_to_arrangement,
     },
-    rules::required_quote_instruments,
+    rules::{interval_ns, required_quote_instruments},
     state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
-    ui,
+    ui::{self, chart::Charts},
 };
 
 pub struct TickBrewApp {
     state: AppState,
     theme: Theme,
     tree: Tree<String>,
+    charts: Charts,
     worker: Option<GatewayWorker>,
     theme_applied: bool,
     initial_connect_sent: bool,
@@ -44,6 +45,7 @@ impl TickBrewApp {
             state,
             theme,
             tree,
+            charts: Charts::default(),
             worker: None,
             theme_applied: false,
             initial_connect_sent: false,
@@ -65,6 +67,10 @@ impl TickBrewApp {
 
     pub fn tree(&self) -> &Tree<String> {
         &self.tree
+    }
+
+    pub fn charts(&self) -> &Charts {
+        &self.charts
     }
 
     pub fn dispatch(&mut self, action: Action) {
@@ -164,6 +170,19 @@ impl TickBrewApp {
 
         // Read each QuoteFeed::view() once for this frame.
         self.state.live_data.quotes = worker.snapshot_quotes(&account);
+        let interval = interval_ns(&self.state.interval);
+        let workspace = &self.state.workspace;
+        self.state.live_data.bars = workspace
+            .layout
+            .views
+            .iter()
+            .filter(|view| view.kind == "chart")
+            .filter_map(|view| workspace.instrument_of(&view.id))
+            .filter_map(|instrument| {
+                let bars = worker.snapshot_bars(instrument, interval)?;
+                Some((instrument.to_owned(), bars))
+            })
+            .collect();
     }
 
     fn sync_tree_to_workspace(&mut self) {
@@ -226,8 +245,10 @@ impl TickBrewApp {
             &self.state,
             &self.theme,
             now_secs,
+            &mut self.charts,
             &mut actions,
         );
+        self.charts.retain(&self.state.workspace.layout.views);
         ui::search::show(ui, &mut self.state, &self.theme, &mut actions);
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
 

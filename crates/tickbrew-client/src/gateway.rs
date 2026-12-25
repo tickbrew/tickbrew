@@ -4,8 +4,8 @@ use std::{
 };
 
 use tickbrew_client_core::{
-    AccountFeed, AccountView, Client, QuoteFeed, QuoteView, TokioTransport, Transport, Waits,
-    types::Whoami,
+    AccountFeed, AccountView, BarsView, Client, QuoteFeed, QuoteView, TokioTransport, Transport,
+    Waits, types::Whoami,
 };
 
 use crate::{rules::account_of_instrument, state::AccountOption};
@@ -216,6 +216,11 @@ impl GatewayWorker {
             return None;
         }
         Some(feed.view())
+    }
+
+    /// The bars of one instrument's feed.
+    pub fn snapshot_bars(&self, instrument: &str, interval_ns: u64) -> Option<BarsView> {
+        Some(self.quote_feeds.get(instrument)?.bars(interval_ns))
     }
 
     /// Reads every active `QuoteFeed::view()` once for the current frame, filtered to

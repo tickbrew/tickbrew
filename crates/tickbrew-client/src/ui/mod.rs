@@ -1,3 +1,4 @@
+pub mod chart;
 pub mod connect;
 pub mod modules;
 pub mod search;

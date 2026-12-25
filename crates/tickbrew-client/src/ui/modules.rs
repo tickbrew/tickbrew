@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use egui::{
-    Align2, Button, Color32, CornerRadius, Frame, Id, Margin, Painter, Popup, Rect, Response,
-    RichText, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetText, pos2, vec2,
+    Button, Color32, CornerRadius, Frame, Id, Margin, Painter, Popup, Rect, Response, RichText,
+    Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetText, pos2, vec2,
 };
 use egui_tiles::{
     Behavior, EditAction, ResizeState, SimplificationOptions, TabState, Tabs, Tile, TileId, Tiles,
@@ -11,11 +11,12 @@ use egui_tiles::{
 
 use crate::{
     rules::OrderFilter,
-    state::{
-        Action, AppState, SymbolSearchTarget, display_symbol, module_placeholder_copy, module_title,
-    },
+    state::{Action, AppState, SymbolSearchTarget, module_placeholder_copy, module_title},
     theme::Theme,
-    ui::{flat_icon_button, paint_close_icon, paint_dot, paint_menu_dots, paint_plus_icon, tables},
+    ui::{
+        chart::{self, Charts},
+        flat_icon_button, paint_close_icon, paint_dot, paint_menu_dots, paint_plus_icon, tables,
+    },
 };
 
 pub struct TileUiOutcome {
@@ -30,6 +31,7 @@ pub fn show(
     state: &AppState,
     theme: &Theme,
     now_secs: f64,
+    charts: &mut Charts,
     actions: &mut Vec<Action>,
 ) -> TileUiOutcome {
     let mut outcome = TileUiOutcome {
@@ -51,6 +53,7 @@ pub fn show(
             state,
             theme,
             now_secs,
+            charts,
             actions,
             tab_container_ids: HashSet::new(),
             tile_dropped: false,
@@ -116,6 +119,7 @@ struct ModuleBehavior<'a> {
     state: &'a AppState,
     theme: &'a Theme,
     now_secs: f64,
+    charts: &'a mut Charts,
     actions: &'a mut Vec<Action>,
     tab_container_ids: HashSet<TileId>,
     tile_dropped: bool,
@@ -179,10 +183,8 @@ impl Behavior<String> for ModuleBehavior<'_> {
         );
 
         let kind = self.view_kind(pane).to_owned();
-        let instrument = self.state.workspace.instrument_of(pane);
-
         if kind == "chart" {
-            paint_chart_placeholder(ui, self.theme, rect, instrument, &self.state.interval);
+            chart::show(ui, self.theme, self.state, pane, rect, self.charts);
             return UiResponse::None;
         }
 
@@ -615,69 +617,6 @@ fn show_header_toggle_pill(ui: &mut Ui, theme: &Theme, label: &str, active: bool
         );
     }
     resp
-}
-
-fn paint_chart_placeholder(
-    ui: &mut Ui,
-    theme: &Theme,
-    canvas: Rect,
-    instrument: Option<&str>,
-    interval: &str,
-) {
-    // Full-bleed subtle chart grid hairlines and price-axis rule.
-    if canvas.height() > theme.sizes.table_row_height * 2.0 {
-        let grid_stroke = Stroke::new(
-            theme.sizes.border_width,
-            theme.colors.border.gamma_multiply(0.55),
-        );
-        for step in 1..5 {
-            let y = canvas.top() + canvas.height() * (step as f32 / 5.0);
-            ui.painter().line_segment(
-                [pos2(canvas.left(), y), pos2(canvas.right(), y)],
-                grid_stroke,
-            );
-        }
-        let price_axis_x = canvas.right() - theme.sizes.panic_slot_width;
-        if price_axis_x > canvas.left() + theme.sizes.panic_slot_width {
-            ui.painter().line_segment(
-                [
-                    pos2(price_axis_x, canvas.top()),
-                    pos2(price_axis_x, canvas.bottom()),
-                ],
-                grid_stroke,
-            );
-        }
-        ui.painter().text(
-            canvas.center(),
-            Align2::CENTER_CENTER,
-            module_placeholder_copy("chart"),
-            theme.text_font(),
-            theme.colors.dim_text,
-        );
-    }
-
-    // Legend overlay in the top-left corner, TradingView style.
-    let legend_rect = canvas.shrink2(vec2(theme.spacing.lg, theme.spacing.md));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(legend_rect), |ui| {
-        ui.horizontal(|ui| {
-            let symbol = instrument.map(display_symbol).unwrap_or("Unbound");
-            ui.label(
-                RichText::new(symbol)
-                    .font(theme.heading_font())
-                    .color(theme.colors.text),
-            );
-            ui.label(
-                RichText::new(interval)
-                    .font(theme.tabular_font())
-                    .color(theme.colors.dim_text),
-            );
-            ui.label(
-                RichText::new("· Time bars (quotes)")
-                    .font(theme.small_font())
-                    .color(theme.colors.dim_text),
-            );
-        });
-    });
 }
 
 fn paint_unknown_placeholder(ui: &mut Ui, theme: &Theme, kind: &str) {

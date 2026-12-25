@@ -42,6 +42,9 @@ pub struct ThemeColors {
     pub scrim: Color32,
     pub drag_preview_fill: Color32,
     pub drag_overlay: Color32,
+    pub chart_grid: Color32,
+    pub crosshair_label_bg: Color32,
+    pub crosshair_label_text: Color32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,6 +148,9 @@ impl Theme {
                 scrim: Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x15, 190),
                 drag_preview_fill: Color32::from_rgba_unmultiplied(0x29, 0x62, 0xFF, 44),
                 drag_overlay: Color32::from_rgba_unmultiplied(0x13, 0x17, 0x22, 140),
+                chart_grid: Color32::from_rgb(0x1F, 0x23, 0x2E),
+                crosshair_label_bg: Color32::from_rgb(0x36, 0x3A, 0x45),
+                crosshair_label_text: ON_ACCENT,
             },
             sizes: Self::default_sizes(),
             spacing: Self::default_spacing(),
@@ -174,6 +180,9 @@ impl Theme {
                 scrim: Color32::from_rgba_unmultiplied(0x13, 0x17, 0x22, 95),
                 drag_preview_fill: Color32::from_rgba_unmultiplied(0x29, 0x62, 0xFF, 38),
                 drag_overlay: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 160),
+                chart_grid: Color32::from_rgb(0xF0, 0xF2, 0xF5),
+                crosshair_label_bg: Color32::from_rgb(0x13, 0x17, 0x22),
+                crosshair_label_text: ON_ACCENT,
             },
             sizes: Self::default_sizes(),
             spacing: Self::default_spacing(),

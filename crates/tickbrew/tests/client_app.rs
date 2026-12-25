@@ -11,7 +11,11 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use tempfile::TempDir;
-use tickbrew_client::{app::TickBrewApp, config::CliConfig};
+use tickbrew_client::{
+    app::TickBrewApp,
+    config::CliConfig,
+    state::{Action, display_symbol},
+};
 
 const ACCOUNT_URL: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
 const BOUND: Duration = Duration::from_secs(20);
@@ -58,6 +62,21 @@ fn wait_ui(
     }
 }
 
+/// The legend's close equals the bid of the quote received last.
+fn closes_at_last_bid(
+    harness: &Harness<'_, TickBrewApp>,
+    strings: &[String],
+    instrument: &str,
+) -> bool {
+    let quotes = &harness.state().state().live_data.quotes;
+    let Some(quote) = quotes.get(instrument).and_then(|view| view.quote.as_ref()) else {
+        return false;
+    };
+    strings
+        .iter()
+        .any(|line| line.starts_with("O ") && line.contains(&format!("  C {}  ", quote.bid)))
+}
+
 #[test]
 fn app_connects_shows_account_quote_order_position_and_survives_server_loss() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,6 +121,26 @@ fn app_connects_shows_account_quote_order_position_and_survives_server_loss() {
         },
     );
 
+    // The chart of the link group bound to SYN closes its last bar at the last bid received.
+    let syn = harness
+        .state()
+        .state()
+        .active_account_view()
+        .expect("account view")
+        .instruments
+        .items
+        .iter()
+        .map(|entry| entry.path.clone())
+        .find(|path| display_symbol(path) == "SYN")
+        .expect("SYN is an instrument of the account");
+    harness.state_mut().dispatch(Action::BindLinkGroup {
+        group_id: "A".to_owned(),
+        instrument: Some(syn.clone()),
+    });
+    wait_ui(&mut harness, "chart closing at the last bid", |h, s| {
+        closes_at_last_bid(h, s, &syn)
+    });
+
     // Switch to Account tab to verify account details are rendered live.
     harness.get_by_label("Account").click();
     wait_ui(&mut harness, "account summary with balance", |_, s| {
@@ -139,8 +178,8 @@ fn app_connects_shows_account_quote_order_position_and_survives_server_loss() {
     server.terminate();
     let after_loss = wait_ui(
         &mut harness,
-        "lost-link strip with rows preserved after server terminate",
-        |_, s| {
+        "lost-link strip with rows and bars preserved after server terminate",
+        |h, s| {
             let has_strip = s.iter().any(|l| l.contains("Link lost - last known data"));
             let has_quote = s
                 .iter()
@@ -148,7 +187,8 @@ fn app_connects_shows_account_quote_order_position_and_survives_server_loss() {
             let has_pos = s
                 .iter()
                 .any(|l| l.contains("SYN") && l.contains("Long") && l.contains("100.25"));
-            has_strip && has_quote && has_pos
+            let has_bars = s.iter().any(|l| l.starts_with("Bars since "));
+            has_strip && has_quote && has_pos && has_bars && closes_at_last_bid(h, s, &syn)
         },
     );
     assert!(

@@ -4,6 +4,7 @@
 //! [`follow`] keeps a watch open and says what happened to its link.
 
 mod account;
+mod bars;
 mod client;
 mod error;
 mod follow;
@@ -18,6 +19,7 @@ mod workspace;
 mod workspace_file;
 
 pub use account::AccountFeed;
+pub use bars::{BASE_BAR_LIMIT, Bar, BarsView};
 pub use client::{ANSWER_LIMIT, Client, Watch};
 pub use error::{ApiError, ClientError};
 pub use follow::{Follow, Waits, WatchEvent, follow};

@@ -6,8 +6,8 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    AccountView, ArrangementNode, QuoteView, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile,
-    WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, BarsView, QuoteView, View, WORKSPACE_SCHEMA, Workspace,
+    WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
@@ -38,7 +38,6 @@ pub fn module_title(kind: &str) -> String {
 
 pub fn module_placeholder_copy(kind: &str) -> String {
     match kind {
-        "chart" => "Time bars built from live quotes will appear here.".to_owned(),
         "watchlist" => "Account instruments and live quotes will appear here.".to_owned(),
         "positions" => "Open and closed positions will appear here.".to_owned(),
         "orders" => "Working, pending and unknown orders will appear here.".to_owned(),
@@ -71,6 +70,8 @@ pub struct LiveData {
     pub account_path: Option<String>,
     pub account_view: Option<AccountView>,
     pub quotes: BTreeMap<String, QuoteView>,
+    /// Bars of the instruments the charts show, at the chosen interval.
+    pub bars: BTreeMap<String, BarsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +295,14 @@ impl AppState {
             return None;
         }
         Some(&self.live_data.quotes)
+    }
+
+    pub fn active_bars(&self, instrument: &str) -> Option<&BarsView> {
+        let selected = self.selected_account.as_deref()?;
+        if self.live_data.account_path.as_deref() != Some(selected) {
+            return None;
+        }
+        self.live_data.bars.get(instrument)
     }
 
     /// True when the active account's primary streams report `StreamStatus::LinkLost`.
@@ -647,8 +656,7 @@ impl AppState {
                 self.selected_account = Some(path.clone());
                 self.live_data = LiveData {
                     account_path: Some(path.clone()),
-                    account_view: None,
-                    quotes: BTreeMap::new(),
+                    ..LiveData::default()
                 };
                 self.quote_flashes.clear();
                 self.symbol_search = None;
@@ -891,8 +899,7 @@ impl AppState {
                 self.selected_account = selected.clone();
                 self.live_data = LiveData {
                     account_path: selected,
-                    account_view: None,
-                    quotes: BTreeMap::new(),
+                    ..LiveData::default()
                 };
                 rebuilt
             }

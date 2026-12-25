@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::{
     ClientError, WatchEvent,
+    bars::{BarStore, BarsView},
     types::{Balance, ExternalOrder, InstrumentEntry, Instruments, Link, Order, Position, Quote},
 };
 
@@ -654,6 +655,7 @@ pub struct QuoteStore {
     status: StreamStatus,
     quote: Option<Arc<Quote>>,
     total: u64,
+    bars: BarStore,
 }
 
 impl QuoteStore {
@@ -663,7 +665,13 @@ impl QuoteStore {
             status: StreamStatus::Loading,
             quote: None,
             total: 0,
+            bars: BarStore::default(),
         }
+    }
+
+    /// The time bars of every quote applied so far, aggregated to `interval_ns`.
+    pub fn bars(&mut self, interval_ns: u64) -> BarsView {
+        self.bars.view(interval_ns)
     }
 
     pub fn view(&self) -> QuoteView {
@@ -680,11 +688,18 @@ impl QuoteStore {
         match apply_lifecycle(&mut self.path, &mut self.status, event) {
             EventEffect::DropData => {
                 self.quote = None;
+                self.bars.clear();
                 true
             }
-            EventEffect::KeepData { changed } => changed,
+            EventEffect::KeepData { changed } => {
+                if self.status.is_stale() {
+                    self.bars.link_lost();
+                }
+                changed
+            }
             EventEffect::Message(value) => match decode_typed::<Quote>(value, "quote") {
                 Ok(quote) => {
+                    self.bars.push(&quote);
                     let count = quote.conflated.unwrap_or(1);
                     self.total = self.total.saturating_add(count);
                     self.quote = Some(Arc::new(quote));
@@ -692,6 +707,7 @@ impl QuoteStore {
                     true
                 }
                 Err(cause) => {
+                    self.bars.link_lost();
                     self.status = StreamStatus::Failed { cause };
                     true
                 }

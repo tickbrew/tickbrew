@@ -3,6 +3,7 @@
 #[cfg(feature = "snapshots")]
 use egui_kittest as _;
 
+mod adapter;
 pub mod app;
 pub mod branding;
 pub mod config;

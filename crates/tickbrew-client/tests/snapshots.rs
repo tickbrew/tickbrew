@@ -21,6 +21,37 @@ use tickbrew_client_core::{
 
 const ACC: &str = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
 
+/// About 120 one minute bars before `end`, with a short hole and a conflated quote.
+fn history(store: &mut QuoteStore, path: &str, end: u64) {
+    const SEC: u64 = 1_000_000_000;
+    let mut seed = 7_u64;
+    let mut random = move |bound: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % bound
+    };
+    let mut price = 108_450_i64;
+    for minute in 0..124 {
+        let start = end - (124 - minute) * 60 * SEC;
+        if (70..74).contains(&minute) {
+            continue;
+        }
+        for second in [1, 12, 25, 40, 55] {
+            // A walk pulled back towards the last quote of the watchlist.
+            price += random(21) as i64 - 10 + (108_512 - price).signum() * i64::from(minute > 100);
+            store.apply(WatchEvent::Message(json!({
+                "type": "quote",
+                "path": path,
+                "bid": format!("{:.5}", price as f64 / 100_000.0),
+                "ask": "1.1",
+                "conflated": if (minute, second) == (96, 25) { 3 } else { 1 },
+                "ts_event": start + second * SEC
+            })));
+        }
+    }
+}
+
 fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
     let dir = TempDir::new().unwrap();
     let ws_path = dir.path().join("main.json");
@@ -313,6 +344,20 @@ fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
                     "history": [{"state": "forwarded", "ts_gateway": ts_today + 240_000_000_000}]
                 },
                 {
+                    "command_id": "O-6",
+                    "path": ACC,
+                    "symbol": "EURUSD",
+                    "side": "sell",
+                    "order_type": "limit",
+                    "quantity": "5000",
+                    "filled_quantity": "0",
+                    "price": "1.08590",
+                    "state": "unknown",
+                    "unknown_reason": "deadline_expired",
+                    "custody": "venue",
+                    "history": [{"state": "forwarded", "ts_gateway": ts_today + 200_000_000_000}]
+                },
+                {
                     "command_id": "O-5",
                     "path": ACC,
                     "symbol": "BTCUSD",
@@ -352,9 +397,13 @@ fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
     );
 
     let mut quotes = BTreeMap::new();
+    let mut bars = BTreeMap::new();
     for (sym, _, _, _, bid, ask) in inst_specs {
         let path = format!("{ACC}/instruments/cfd/{sym}");
         let mut qstore = QuoteStore::new(&format!("{path}/quotes"));
+        if sym == "EURUSD" {
+            history(&mut qstore, &path, ts_today);
+        }
         qstore.apply(WatchEvent::Message(json!({
             "type": "quote",
             "path": path,
@@ -368,6 +417,7 @@ fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
                 wait: Duration::from_secs(1),
             });
         }
+        bars.insert(path.clone(), qstore.bars(60_000_000_000));
         quotes.insert(path, qstore.view());
     }
 
@@ -389,6 +439,7 @@ fn populated_app(mode: ThemeMode, link_lost: bool) -> TickBrewApp {
         account_path: Some(ACC.to_owned()),
         account_view: Some(store.view()),
         quotes,
+        bars,
     });
 
     let mut app = TickBrewApp::with_state(state);

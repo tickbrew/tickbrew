@@ -1,0 +1,346 @@
+//! The chart module: the bars of the link group's instrument, its legend, the last bid and the prices of the selected
+//! account. It only shows: there is no control here that trades.
+
+use std::collections::HashMap;
+
+use egui::{
+    Align2, Color32, FontId, Id, Rect, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
+    pos2, vec2,
+};
+use jiff::tz::TimeZone;
+use rust_decimal::Decimal;
+use tickbrew_client_core::{BarsView, View};
+
+use crate::{
+    adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
+    rules::{
+        ChartLine, SideTone, bar_legend, bars_since_text, chart_lines, interval_ns, stream_banner,
+    },
+    state::{AppState, display_symbol},
+    theme::{Theme, ThemeMode},
+    ui::tables::{show_centered_message, show_stream_banner},
+};
+
+struct Slot {
+    instrument: String,
+    interval_ns: u64,
+    pane: ChartPane,
+}
+
+/// The charts on screen, one per view, so each keeps its own zoom.
+#[derive(Default)]
+pub struct Charts(HashMap<String, Slot>);
+
+impl Charts {
+    pub fn retain(&mut self, views: &[View]) {
+        self.0
+            .retain(|id, _| views.iter().any(|view| view.id == *id));
+    }
+
+    /// The zoom of one chart, in bar slots in sight.
+    pub fn visible_bars(&self, view_id: &str) -> Option<f32> {
+        Some(self.0.get(view_id)?.pane.visible_bars())
+    }
+
+    /// Where on screen the bar at `index` of one chart was drawn.
+    pub fn bar_x(&self, view_id: &str, index: usize) -> Option<f32> {
+        Some(self.0.get(view_id)?.pane.bar_x(index))
+    }
+}
+
+fn look(theme: &Theme) -> ChartLook {
+    let c = &theme.colors;
+    ChartLook {
+        dark: theme.mode == ThemeMode::Dark,
+        background: c.panel,
+        grid: c.chart_grid,
+        text: c.dim_text,
+        crosshair: c.dim_text,
+        label_background: c.crosshair_label_bg,
+        label_text: c.crosshair_label_text,
+        up: c.up,
+        down: c.down,
+        axis_font_size: theme.fonts.small_size,
+    }
+}
+
+fn faded(color: Color32, old: bool) -> Color32 {
+    if old {
+        color.gamma_multiply(0.45)
+    } else {
+        color
+    }
+}
+
+fn line_mark(theme: &Theme, line: &ChartLine) -> PriceMark {
+    let color = match line.tone {
+        SideTone::Up => theme.colors.up,
+        SideTone::Down => theme.colors.down,
+        SideTone::Warning => theme.colors.warning,
+        SideTone::Neutral => theme.colors.dim_text,
+    };
+    PriceMark {
+        price: line.price,
+        title: Some(line.title.clone()),
+        color: faded(color, line.old),
+        style: if line.unsettled {
+            MarkStyle::Dotted
+        } else {
+            MarkStyle::Solid
+        },
+    }
+}
+
+/// One row of the legend: painted over the chart, named for accessibility, and taking no clicks.
+fn legend_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    pos: egui::Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> f32 {
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let rect = Rect::from_min_size(pos, galley.size());
+    ui.painter().rect_filled(
+        rect.expand2(vec2(theme.spacing.xs, 0.0)),
+        theme.radius.sm,
+        theme.colors.panel,
+    );
+    ui.painter().galley(pos, galley, color);
+    ui.interact(rect, id, Sense::hover())
+        .widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    rect.bottom() + theme.spacing.xs * 0.5
+}
+
+pub fn show(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &AppState,
+    view_id: &str,
+    rect: Rect,
+    charts: &mut Charts,
+) {
+    ui.scope_builder(
+        UiBuilder::new().max_rect(rect).id_salt(("chart", view_id)),
+        |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            show_in(ui, theme, state, view_id, rect, charts);
+        },
+    );
+}
+
+fn show_in(
+    ui: &mut Ui,
+    theme: &Theme,
+    state: &AppState,
+    view_id: &str,
+    rect: Rect,
+    charts: &mut Charts,
+) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let Some(instrument) = state.workspace.instrument_of(view_id) else {
+        show_centered_message(ui, theme, "No instrument - choose a symbol in the top bar");
+        return;
+    };
+    let Some(account) = state.selected_account.as_deref() else {
+        show_centered_message(ui, theme, "No account selected");
+        return;
+    };
+    let account_view = state.active_account_view();
+    let entry = account_view.and_then(|view| {
+        view.instruments
+            .items
+            .iter()
+            .find(|entry| entry.path == instrument)
+    });
+    let symbol = entry.map_or_else(|| display_symbol(instrument), |e| e.symbol.as_str());
+    let quote_view = state.active_quotes().and_then(|q| q.get(instrument));
+    let banner = quote_view.and_then(|q| stream_banner(&q.status));
+    let mut body = rect;
+    if let Some(banner) = &banner {
+        show_stream_banner(ui, theme, banner);
+        body.min.y += theme.sizes.strip_height;
+    }
+
+    let broker = state
+        .accounts
+        .iter()
+        .find(|a| a.path == account)
+        .and_then(|a| a.broker.as_deref());
+    let title = match broker {
+        Some(broker) => format!("{symbol} · {} · {broker}", state.interval),
+        None => format!("{symbol} · {}", state.interval),
+    };
+    let legend_at = body.min + vec2(theme.spacing.lg, theme.spacing.md);
+    let title_id = ui.scope_id().with("title");
+
+    let bars = state
+        .active_bars(instrument)
+        .filter(|bars| bars.interval_ns == interval_ns(&state.interval))
+        .filter(|bars| !bars.bars.is_empty());
+    let Some(bars) = bars else {
+        let message = match (&banner, quote_view) {
+            (Some(banner), _) => banner.text,
+            (None, Some(_)) => "No quotes yet",
+            (None, None) => "Loading...",
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+            show_centered_message(ui, theme, message);
+        });
+        legend_row(
+            ui,
+            theme,
+            title_id,
+            legend_at,
+            &title,
+            theme.heading_font(),
+            theme.colors.text,
+        );
+        return;
+    };
+
+    let (tz, today) = state.display_clock();
+    let utc = tz == TimeZone::UTC;
+    let interval = bars.interval_ns;
+    let slot = charts
+        .0
+        .entry(view_id.to_owned())
+        .and_modify(|slot| {
+            if slot.instrument != instrument || slot.interval_ns != interval {
+                slot.instrument = instrument.to_owned();
+                slot.interval_ns = interval;
+                slot.pane = ChartPane::new(utc);
+            }
+        })
+        .or_insert_with(|| Slot {
+            instrument: instrument.to_owned(),
+            interval_ns: interval,
+            pane: ChartPane::new(utc),
+        });
+
+    let BarsView {
+        bars: list,
+        since_ns,
+        price_side,
+        ..
+    } = bars;
+    let last = &list[list.len() - 1];
+    let precision = entry.map_or_else(|| last.close.scale() as u8, |e| e.price_precision);
+    let lines = account_view
+        .map(|view| chart_lines(view, symbol, &tz, today))
+        .unwrap_or_default();
+
+    let mut marks = Vec::with_capacity(lines.len() + 1);
+    let bid = quote_view
+        .and_then(|q| q.quote.as_ref())
+        .and_then(|q| Decimal::from_str_exact(&q.bid).ok());
+    if let Some(price) = bid {
+        let color = if last.close >= last.open {
+            theme.colors.up
+        } else {
+            theme.colors.down
+        };
+        marks.push(PriceMark {
+            price,
+            title: None,
+            color: faded(color, banner.is_some()),
+            style: MarkStyle::Dashed,
+        });
+    }
+    marks.extend(lines.iter().map(|line| line_mark(theme, line)));
+
+    let Drawn {
+        plot,
+        hovered,
+        at_latest,
+    } = slot
+        .pane
+        .show(ui, body, list, &marks, precision, &look(theme));
+
+    let bar = &list[hovered.unwrap_or(list.len() - 1)];
+    let value_color = if bar.close >= bar.open {
+        theme.colors.up
+    } else {
+        theme.colors.down
+    };
+    let mut y = legend_row(
+        ui,
+        theme,
+        title_id,
+        legend_at,
+        &title,
+        theme.heading_font(),
+        theme.colors.text,
+    );
+    y = legend_row(
+        ui,
+        theme,
+        title_id.with("values"),
+        pos2(legend_at.x, y),
+        &bar_legend(bar, precision),
+        theme.tabular_font(),
+        value_color,
+    );
+    if let Some(since) = *since_ns {
+        legend_row(
+            ui,
+            theme,
+            title_id.with("since"),
+            pos2(legend_at.x, y),
+            &bars_since_text(since, price_side, &tz),
+            theme.small_font(),
+            theme.colors.dim_text,
+        );
+    }
+
+    for (index, line) in lines.iter().enumerate() {
+        let height = theme.sizes.tag_height;
+        let line_y = slot
+            .pane
+            .price_y(line.price)
+            .clamp(plot.top(), (plot.bottom() - height).max(plot.top()));
+        let area = Rect::from_min_size(
+            pos2(plot.left(), line_y - height * 0.5),
+            vec2(plot.width() * 0.25, height),
+        );
+        ui.interact(area, title_id.with(("line", index)), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Label, true, &line.accessible_name));
+    }
+
+    if !at_latest {
+        let size = theme.sizes.top_bar_button_height;
+        let area = Rect::from_min_size(
+            plot.right_bottom() - vec2(size + theme.spacing.md, size + theme.spacing.md),
+            vec2(size, size),
+        );
+        let response = ui.interact(area, title_id.with("latest"), Sense::click());
+        response
+            .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Scroll to the latest bar"));
+        let fill = if response.hovered() {
+            theme.colors.raised
+        } else {
+            theme.colors.panel
+        };
+        ui.painter()
+            .rect_filled(area, theme.corner_radius_md(), fill);
+        ui.painter().rect_stroke(
+            area,
+            theme.corner_radius_md(),
+            Stroke::new(theme.sizes.border_width, theme.colors.border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            "»",
+            theme.heading_font(),
+            theme.colors.text,
+        );
+        if response.on_hover_text("Scroll to the latest bar").clicked() {
+            slot.pane.follow_latest();
+            ui.ctx().request_repaint();
+        }
+    }
+}

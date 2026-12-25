@@ -22,12 +22,14 @@ use tickbrew_client::{
     config::{CliConfig, DEFAULT_SERVER, parse_args, workspace_path_for_user},
     gateway::connect_and_discover,
     layout::{arrangement_to_tree, format_weight, stabilize_weights, tree_to_arrangement},
+    rules::interval_ns,
     state::{Action, AppState, WorkspaceStatus},
     theme::{Theme, ThemeMode},
 };
 use tickbrew_client_core::{
-    ArrangementNode, Client, ClientError, HttpReply, MessageStream, SplitAxis, Target, Transport,
-    View, Workspace, WorkspaceFile, WorkspaceOp,
+    AccountStore, AccountStream, ArrangementNode, Client, ClientError, HttpReply, MessageStream,
+    QuoteStore, SplitAxis, Target, Transport, View, WatchEvent, Workspace, WorkspaceFile,
+    WorkspaceOp, types::Instruments,
 };
 
 fn connected_config(workspace_path: Option<PathBuf>) -> CliConfig {
@@ -800,10 +802,6 @@ async fn connect_discovers_whoami_and_accounts_and_retries_after_failure() {
 
 fn sample_live_state() -> AppState {
     use tickbrew_client::state::{AccountOption, ConnectionState, LiveData};
-    use tickbrew_client_core::{
-        AccountStore, AccountStream, QuoteStore, WatchEvent, types::Instruments,
-    };
-
     let dir = TempDir::new().unwrap();
     let ws_path = dir.path().join("main.json");
     let mut state = AppState::from_workspace_file(ws_path, connected_config(None));
@@ -947,6 +945,7 @@ fn sample_live_state() -> AppState {
         account_path: Some(acc1.to_owned()),
         account_view: Some(store.view()),
         quotes,
+        bars: BTreeMap::new(),
     });
     state
 }
@@ -1087,7 +1086,7 @@ fn k5a_symbol_search_by_keyboard_binds_and_escapes() {
 #[test]
 fn k5a_lost_link_shows_strip_and_keeps_rows() {
     use std::time::Duration;
-    use tickbrew_client_core::{StreamStatus, WatchEvent};
+    use tickbrew_client_core::StreamStatus;
 
     let mut state = sample_live_state();
     // Transition positions stream to LinkLost while keeping existing records.
@@ -1330,4 +1329,370 @@ fn link_group_change_from_module_menu_updates_document() {
         .unwrap();
     assert_eq!(chart_after.link_group, None);
     let _ = Vec2::ZERO;
+}
+
+const SIM: &str = "adapter:/sim/TickBrew/sim/SIM-001";
+const T0: u64 = 1_766_599_200_000_000_000; // 2025-12-24 18:00:00 UTC
+const SEC: u64 = 1_000_000_000;
+const MINUTE: u64 = 60 * SEC;
+
+fn sim_instrument(symbol: &str) -> String {
+    format!("{SIM}/instruments/cfd/{symbol}")
+}
+
+/// A quote store of `symbol` with one bar per minute: open 1.08500 + 10 per minute, high +30, low -10, close +10
+/// (in points).
+fn minute_quotes(symbol: &str, minutes: u64) -> QuoteStore {
+    let path = sim_instrument(symbol);
+    let mut store = QuoteStore::new(&format!("{path}/quotes"));
+    for minute in 0..minutes {
+        let base = 108_500 + 10 * minute;
+        for (second, points) in [(0, 0), (10, 30), (20, -10_i64), (30, 10)] {
+            let price = format!("{:.5}", (base as i64 + points) as f64 / 100_000.0);
+            send_quote(
+                &mut store,
+                &path,
+                &price,
+                T0 + minute * MINUTE + second * SEC,
+            );
+        }
+    }
+    store
+}
+
+fn send_quote(store: &mut QuoteStore, path: &str, bid: &str, ts: u64) {
+    store.apply(WatchEvent::Message(json!({
+        "type": "quote", "path": path, "bid": bid, "ask": "9", "ts_event": ts
+    })));
+}
+
+/// Puts the quote and the bars of `store` in the frame data, at the interval of the top bar.
+fn show_feed(state: &mut AppState, symbol: &str, store: &mut QuoteStore) {
+    let interval = interval_ns(&state.interval);
+    let path = sim_instrument(symbol);
+    state.live_data.quotes.insert(path.clone(), store.view());
+    state.live_data.bars.insert(path, store.bars(interval));
+}
+
+fn bind_group(state: &mut AppState, symbol: &str) {
+    state
+        .workspace
+        .apply(&[WorkspaceOp::Bind {
+            group: Some("A".to_owned()),
+            view: None,
+            instrument: Some(sim_instrument(symbol)),
+        }])
+        .unwrap();
+}
+
+fn chart_state(minutes: u64) -> (AppState, QuoteStore) {
+    let mut state = sample_live_state();
+    bind_group(&mut state, "EURUSD");
+    let mut store = minute_quotes("EURUSD", minutes);
+    show_feed(&mut state, "EURUSD", &mut store);
+    (state, store)
+}
+
+fn chart_id(state: &AppState) -> String {
+    state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "chart")
+        .unwrap()
+        .id
+        .clone()
+}
+
+fn has(harness: &Harness<'_, TickBrewApp>, text: &str) -> bool {
+    collect_accessible_strings(harness)
+        .iter()
+        .any(|s| s.contains(text))
+}
+
+#[track_caller]
+fn assert_shows(harness: &Harness<'_, TickBrewApp>, text: &str) {
+    assert!(
+        has(harness, text),
+        "expected {text:?} in {:?}",
+        collect_accessible_strings(harness)
+    );
+}
+
+#[track_caller]
+fn assert_hides(harness: &Harness<'_, TickBrewApp>, text: &str) {
+    assert!(!has(harness, text), "did not expect {text:?}");
+}
+
+#[test]
+fn k5b_legend_shows_the_last_bar_or_the_one_under_the_pointer() {
+    let (state, _) = chart_state(3);
+    let id = chart_id(&state);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    assert_shows(&harness, "EURUSD · 1m · TickBrew");
+    assert_shows(&harness, "Bars since 18:00:00 - bid");
+    let last = "O 1.08520  H 1.08550  L 1.08510  C 1.08530  +0.00010 (+0.01%)";
+    assert_shows(&harness, last);
+    assert_hides(&harness, "Partial bar");
+
+    let x = harness.state().charts().bar_x(&id, 0).unwrap();
+    let y = find_pane_rect(harness.state(), &id).center().y;
+    harness.hover_at(egui::pos2(x, y));
+    harness.run();
+    assert_shows(
+        &harness,
+        "O 1.08500  H 1.08530  L 1.08490  C 1.08510  +0.00010 (+0.01%)  Partial bar",
+    );
+    assert_hides(&harness, last);
+}
+
+#[test]
+fn k5b_interval_and_instrument_changes_show_only_their_own_bars() {
+    let (state, mut eur) = chart_state(7);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    harness.get_by_label("5m").click();
+    harness.run();
+    show_feed(harness.state_mut().state_mut(), "EURUSD", &mut eur);
+    harness.run();
+    assert_shows(&harness, "EURUSD · 5m · TickBrew");
+    assert_shows(&harness, "O 1.08550  H 1.08590  L 1.08540  C 1.08570");
+
+    // Another instrument with no quote yet shows nothing of the former one.
+    let gbp = sim_instrument("GBPUSD");
+    let mut store = QuoteStore::new(&format!("{gbp}/quotes"));
+    bind_group(harness.state_mut().state_mut(), "GBPUSD");
+    show_feed(harness.state_mut().state_mut(), "GBPUSD", &mut store);
+    harness.run();
+    assert_shows(&harness, "GBPUSD · 5m · TickBrew");
+    assert_shows(&harness, "No quotes yet");
+    assert_hides(&harness, "O 1.08550");
+    assert_hides(&harness, "Bars since");
+
+    send_quote(&mut store, &gbp, "1.26800", T0);
+    show_feed(harness.state_mut().state_mut(), "GBPUSD", &mut store);
+    harness.run();
+    assert_shows(&harness, "O 1.26800  H 1.26800  L 1.26800  C 1.26800");
+    assert_hides(&harness, "O 1.08550");
+}
+
+#[test]
+fn k5b_empty_loading_and_lost_link_states_say_so() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+    assert_shows(&harness, "No instrument - choose a symbol in the top bar");
+
+    bind_group(harness.state_mut().state_mut(), "XAUUSD");
+    harness.run();
+    assert_shows(&harness, "Loading...");
+
+    let (state, mut store) = chart_state(3);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_hides(&harness, "Link lost");
+    store.apply(WatchEvent::Resyncing {
+        cause: ClientError::ServerClosed,
+        wait: std::time::Duration::from_secs(1),
+    });
+    show_feed(harness.state_mut().state_mut(), "EURUSD", &mut store);
+    harness.run();
+    assert_shows(&harness, "Link lost - last known data");
+    assert_shows(&harness, "C 1.08530");
+    assert_shows(&harness, "Partial bar");
+    assert_shows(&harness, "Bars since 18:00:00 - bid");
+}
+
+#[test]
+fn k5b_account_lines_inform_with_the_tags_of_the_tables() {
+    let (mut state, _) = chart_state(3);
+    let mut store = AccountStore::new(SIM);
+    store.apply_instruments(Ok(serde_json::from_value::<Instruments>(json!({
+        "instruments": [{"path": sim_instrument("EURUSD"), "symbol": "EURUSD", "kind": "cfd",
+            "quote_currency": "USD", "price_precision": 5, "tick_size": "0.00001", "size_increment": "1"}]
+    }))
+    .unwrap()));
+    state.live_data.account_view = Some(store.view());
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_hides(&harness, "Chart line");
+
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": [{
+            "position_id": "P-1", "path": SIM, "symbol": "EURUSD", "state": "open", "side": "long",
+            "quantity": "10000", "avg_px_open": "1.08505", "owner": "external",
+            "ts_opened": T0, "ts_event": T0
+        }]})),
+    );
+    let order = |id: &str, symbol: &str, state: &str, price: &str| {
+        json!({"command_id": id, "path": SIM, "symbol": symbol, "side": "buy", "order_type": "limit",
+            "quantity": "5", "price": price, "state": state, "custody": "venue"})
+    };
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": [
+            order("O-1", "EURUSD", "accepted", "1.08495"),
+            order("O-2", "EURUSD", "unknown", "1.08515"),
+            order("O-3", "EURUSD", "filled", "1.08525"),
+            order("O-4", "GBPUSD", "accepted", "1.26000"),
+        ]})),
+    );
+    harness.state_mut().state_mut().live_data.account_view = Some(store.view());
+    harness.run();
+    assert_shows(&harness, "Chart line Long 10000 · External at 1.08505");
+    assert_shows(&harness, "Chart line Buy Limit 5 at 1.08495");
+    assert_shows(&harness, "Chart line Buy Limit 5 · Unknown at 1.08515");
+    assert_hides(&harness, "at 1.08525");
+    assert_hides(&harness, "at 1.26000");
+    assert_hides(&harness, "old data");
+
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: std::time::Duration::from_secs(1),
+        },
+    );
+    harness.state_mut().state_mut().live_data.account_view = Some(store.view());
+    harness.run();
+    assert_shows(&harness, "Chart line Buy Limit 5 at 1.08495 old data");
+    assert_shows(&harness, "Chart line Long 10000 · External at 1.08505");
+    assert_hides(&harness, "at 1.08505 old data");
+}
+
+fn wheel(harness: &mut Harness<'_, TickBrewApp>, at: Pos2, lines: f32) {
+    harness.hover_at(at);
+    harness.run();
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, lines),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    harness.run();
+}
+
+#[test]
+fn k5b_each_chart_keeps_its_own_zoom_and_offers_no_trading_control() {
+    let (mut state, mut store) = chart_state(300);
+    let first = chart_id(&state);
+    state.dispatch(
+        Action::AddModule {
+            kind: "chart".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    let second = state.workspace.layout.views.last().unwrap().id.clone();
+    let window = state.workspace.layout.windows[0].id.clone();
+    let tabs = |id: &str| ArrangementNode::Tabs {
+        weight: Some("1".to_owned()),
+        tabs: vec![id.to_owned()],
+        extra: BTreeMap::new(),
+    };
+    state
+        .workspace
+        .apply(&[WorkspaceOp::Arrange {
+            window,
+            arrangement: ArrangementNode::Split {
+                split: SplitAxis::Horizontal,
+                weight: None,
+                children: state
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .map(|v| tabs(&v.id))
+                    .collect(),
+                extra: BTreeMap::new(),
+            },
+        }])
+        .unwrap();
+    let mut harness = Harness::builder()
+        .with_size(vec2(2600.0, 900.0))
+        .build_ui_state(|ui, app| app.render_ui(ui), TickBrewApp::with_state(state));
+    harness.run();
+
+    let zoom =
+        |h: &Harness<'_, TickBrewApp>, id: &str| h.state().charts().visible_bars(id).unwrap();
+    let (first_before, second_before) = (zoom(&harness, &first), zoom(&harness, &second));
+    let at = find_pane_rect(harness.state(), &first).center();
+    wheel(&mut harness, at, 5.0);
+    let zoomed = zoom(&harness, &first);
+    assert!(zoomed < first_before, "{zoomed} {first_before}");
+    assert_eq!(zoom(&harness, &second), second_before);
+
+    // A new quote keeps the zoom.
+    let path = sim_instrument("EURUSD");
+    send_quote(&mut store, &path, "1.09000", T0 + 300 * MINUTE);
+    show_feed(harness.state_mut().state_mut(), "EURUSD", &mut store);
+    harness.run();
+    assert_eq!(zoom(&harness, &first), zoomed);
+    assert_eq!(zoom(&harness, &second), second_before);
+
+    // Nothing of the library trades: no button, and its keys and the right click do nothing.
+    let revision = harness.state().state().workspace.revision;
+    for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+        for key in [egui::Key::B, egui::Key::S] {
+            harness.key_press_modifiers(modifiers, key);
+            harness.run();
+        }
+    }
+    harness.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    assert!(!egui::Popup::is_any_open(&harness.ctx));
+    assert_eq!(harness.state().state().workspace.revision, revision);
+    for text in collect_accessible_strings(&harness) {
+        let lower = text.to_lowercase();
+        assert!(
+            !["buy", "sell"].contains(&lower.as_str()) && !lower.starts_with("sell "),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn k5b_a_chart_moved_away_offers_to_return_and_an_idle_window_does_not_repaint() {
+    let (state, _) = chart_state(300);
+    let id = chart_id(&state);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    assert_hides(&harness, "Scroll to the latest bar");
+
+    let from = find_pane_rect(harness.state(), &id).center();
+    let to = from + vec2(300.0, 0.0);
+    harness.drag_at(from);
+    harness.run();
+    harness.hover_at(to);
+    harness.run();
+    harness.drop_at(to);
+    harness.run();
+    assert_shows(&harness, "Scroll to the latest bar");
+
+    harness.get_by_label("Scroll to the latest bar").click();
+    harness.run();
+    assert_hides(&harness, "Scroll to the latest bar");
+
+    harness.hover_at(egui::pos2(0.0, 0.0));
+    harness.run();
+    harness.step();
+    assert_eq!(
+        harness.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        std::time::Duration::MAX
+    );
 }
