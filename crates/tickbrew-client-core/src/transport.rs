@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use crate::ClientError;
 
@@ -29,10 +29,19 @@ pub struct HttpReply {
     pub body: Vec<u8>,
 }
 
-/// The HTTP-read + WebSocket-watch abstraction. An implementation sends `Authorization: Bearer <token>` on `get`,
+/// Why a `POST` produced no reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostError {
+    /// It failed before any byte of the request was written: the Gateway received nothing.
+    NotSent(ClientError),
+    /// The request may have reached the Gateway. Whenever it is in doubt, this one.
+    Lost(ClientError),
+}
+
+/// The HTTP-read, WebSocket-watch and single-`POST` abstraction. An implementation sends `Authorization: Bearer <token>` on `get`,
 /// and on `open` the subprotocols `tickbrew.v1, bearer.<token>`; it fails with `SubprotocolNotSelected` unless the
 /// server selected `tickbrew.v1`, and maps a refused handshake with `ClientError::from_status`. It offers no way to
-/// send a POST or a WebSocket message.
+/// send a WebSocket message.
 pub trait Transport {
     type Stream: MessageStream;
 
@@ -47,6 +56,19 @@ pub trait Transport {
         &self,
         target: &Target<'_>,
     ) -> impl Future<Output = Result<Self::Stream, ClientError>> + Send;
+
+    /// `POST target.path` with a JSON `body`, sent once: never retried and never redirected. `limit` bounds the
+    /// whole exchange, the connection included. A transport that does not implement it cannot send one.
+    fn post(
+        &self,
+        _target: &Target<'_>,
+        _body: Vec<u8>,
+        _limit: Duration,
+    ) -> impl Future<Output = Result<HttpReply, PostError>> + Send {
+        std::future::ready(Err(PostError::NotSent(ClientError::Transport(
+            "this transport cannot send a POST".to_owned(),
+        ))))
+    }
 }
 
 /// The text frames of one open watch.

@@ -6,6 +6,7 @@ use egui_kittest as _;
 mod adapter;
 pub mod app;
 pub mod branding;
+pub mod clx;
 pub mod config;
 pub mod gateway;
 pub mod layout;

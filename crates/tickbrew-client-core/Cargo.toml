@@ -1,6 +1,6 @@
 [package]
 name = "tickbrew-client-core"
-description = "Client core of TickBrew: namespace names, the HTTP and WebSocket transport and supervised watches"
+description = "Client core of TickBrew: namespace names, the HTTP and WebSocket transport, supervised watches and the panic close"
 edition.workspace = true
 version.workspace = true
 license.workspace = true

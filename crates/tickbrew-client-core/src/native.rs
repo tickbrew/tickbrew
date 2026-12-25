@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -14,7 +14,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    ClientError, HttpReply, MessageStream, Target, Transport,
+    ClientError, HttpReply, MessageStream, PostError, Target, Transport,
     frame::{Decoder, Frame, check_selected, subprotocol_header},
     path::check_token,
 };
@@ -71,6 +71,58 @@ impl Transport for TokioTransport {
             status,
             body: body.to_bytes().to_vec(),
         })
+    }
+
+    async fn post(
+        &self,
+        target: &Target<'_>,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> Result<HttpReply, PostError> {
+        let deadline = Instant::now() + limit;
+        // Everything that can be wrong with the request is found before anything is connected.
+        check_token(target.token).map_err(PostError::NotSent)?;
+        let request = Request::builder()
+            .method("POST")
+            .uri(target.path)
+            .header("Host", target.authority)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .header("Authorization", format!("Bearer {}", target.token))
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| PostError::NotSent(ClientError::InvalidPath(e.to_string())))?;
+        let connect = TcpStream::connect(target.authority);
+        let stream = timeout_at(deadline, connect)
+            .await
+            .map_err(|_| PostError::NotSent(ClientError::Timeout))?
+            .map_err(|e| {
+                PostError::NotSent(ClientError::Connect(format!("{}: {e}", target.authority)))
+            })?;
+        // From here on the request may have left: every failure is `Lost`.
+        let lost = |e: hyper::Error| {
+            PostError::Lost(ClientError::Transport(format!(
+                "no complete reply from {}: {e}",
+                target.authority
+            )))
+        };
+        let exchange = async {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(lost)?;
+            tokio::spawn(connection);
+            let response = sender.send_request(request).await.map_err(lost)?;
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await.map_err(lost)?;
+            Ok(HttpReply {
+                status,
+                body: body.to_bytes().to_vec(),
+            })
+        };
+        timeout_at(deadline, exchange)
+            .await
+            .map_err(|_| PostError::Lost(ClientError::Timeout))?
     }
 
     async fn open(&self, target: &Target<'_>) -> Result<TokioStream, ClientError> {

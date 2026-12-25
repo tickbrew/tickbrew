@@ -159,6 +159,27 @@ impl GatewayWorker {
         events
     }
 
+    /// Runs `work` with the session's client, outside every feed: a feed reset, a reconnection or a change of account
+    /// never aborts it. The window is repainted when it ends. `false` without a session.
+    pub(crate) fn detached<F>(
+        &self,
+        work: impl FnOnce(Arc<Client<TokioTransport>>) -> F + Send + 'static,
+    ) -> bool
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Some(client) = self.client.clone() else {
+            return false;
+        };
+        let repaint = Arc::clone(&self.repaint);
+        let work = work(client);
+        self.runtime.spawn(async move {
+            work.await;
+            repaint();
+        });
+        true
+    }
+
     pub fn drop_all_feeds(&mut self) {
         self.account_feed = None;
         self.quote_feeds.clear();

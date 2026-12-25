@@ -9,14 +9,15 @@ use serde_json::json;
 use tempfile::TempDir;
 use tickbrew_client::{
     app::TickBrewApp,
+    clx::Target,
     config::{CliConfig, DEFAULT_SERVER},
     rules::OrderFilter,
     state::{AccountOption, Action, AppState, ConnectionState, LiveData},
     theme::ThemeMode,
 };
 use tickbrew_client_core::{
-    AccountStore, AccountStream, ClientError, QuoteStore, WatchEvent, WorkspaceOp,
-    types::Instruments,
+    AccountStore, AccountStream, ClientError, CloseResult, IncompleteAccount, PanicCloseOutcome,
+    PanicCloseReport, QuoteStore, WatchEvent, WorkspaceOp, types::Instruments,
 };
 
 const ACC: &str = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
@@ -507,4 +508,92 @@ fn window_snapshots_dark_light_orders_and_link_lost_1440x900() {
     assert_ne!(dark_pos, light_pos);
     assert_ne!(dark_orders, light_orders);
     assert_ne!(dark_orders, link_lost);
+}
+
+/// An answer with one row of each kind of outcome that `done` or `unknown` can hold.
+fn answer(unknown: bool) -> PanicCloseOutcome {
+    let row = |target: &str, target_id: &str, symbol: &str, outcome: &str, reason: Option<&str>| {
+        CloseResult {
+            account: ACC.to_owned(),
+            target: target.to_owned(),
+            target_id: target_id.to_owned(),
+            symbol: symbol.to_owned(),
+            outcome: outcome.to_owned(),
+            reason: reason.map(str::to_owned),
+            ..CloseResult::default()
+        }
+    };
+    let mut results = vec![
+        row("order", "O-20251224-0001", "EURUSD", "canceled", None),
+        row("order", "O-20251224-0002", "XAUUSD", "canceled", None),
+        row("position", "483920117", "EURUSD", "closed", None),
+    ];
+    results.push(if unknown {
+        row(
+            "position",
+            "483920151",
+            "XAUUSD",
+            "unknown",
+            Some("no terminal answer by the deadline; nothing was resent"),
+        )
+    } else {
+        row("position", "483920151", "XAUUSD", "closed", None)
+    });
+    PanicCloseOutcome::Answered(PanicCloseReport {
+        command_id: "3f6c1f2e-8a4b-4d7e-9b0a-5c2d1e4f7a90".to_owned(),
+        accounts: vec![ACC.to_owned()],
+        complete: !unknown,
+        reason: unknown.then(|| "accounts not checked: 49906084".to_owned()),
+        results,
+        incomplete_accounts: if unknown {
+            vec![IncompleteAccount {
+                account: ACC.to_owned(),
+                reason: "catching_up".to_owned(),
+            }]
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+#[test]
+fn panic_close_snapshots_confirmation_done_and_unknown_1440x900() {
+    let snapshot_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
+    let target = || Target {
+        server: DEFAULT_SERVER.to_owned(),
+        user: "trader".to_owned(),
+        account: ACC.to_owned(),
+        title: "49906084".to_owned(),
+    };
+    let mut images = Vec::new();
+    for (mode, suffix) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+        images.push(render_to(
+            populated_app(mode, false),
+            Some("Panic close 49906084"),
+            snapshot_dir.join(format!("clx_confirm_{suffix}.png")),
+        ));
+        for (name, unknown) in [("done", false), ("unknown", true)] {
+            let mut app = populated_app(mode, false);
+            app.clx_mut().show_result(target(), answer(unknown));
+            images.push(render_to(
+                app,
+                None,
+                snapshot_dir.join(format!("clx_{name}_{suffix}.png")),
+            ));
+        }
+    }
+    // Without an account the button is an outline: there, and plainly not usable.
+    for (mode, suffix) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+        let mut app = populated_app(mode, false);
+        app.state_mut().connection = ConnectionState::Disconnected;
+        app.state_mut().selected_account = None;
+        images.push(render_to(
+            app,
+            None,
+            snapshot_dir.join(format!("clx_no_account_{suffix}.png")),
+        ));
+    }
+    for (n, image) in images.iter().enumerate() {
+        assert!(images[n + 1..].iter().all(|other| other != image));
+    }
 }

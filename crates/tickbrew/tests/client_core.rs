@@ -2,13 +2,19 @@
 
 mod common;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    process::Command,
+    sync::Arc,
+    time::Duration,
+};
 
 use common::{ID_A, SERIAL, Server};
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountFeed, AccountLink, Client, Follow, QuoteFeed, StreamStatus, TokioTransport, Waits,
-    WatchEvent, follow, types::OrderCustody,
+    AccountFeed, AccountLink, Client, CloseVerdict, Follow, PanicClose, PanicCloseOutcome,
+    QuoteFeed, StreamStatus, TokioTransport, Waits, WatchEvent, follow, types::OrderCustody,
 };
 use tokio::{
     sync::Notify,
@@ -482,4 +488,144 @@ fn dropped_feeds_end_and_release_their_callbacks() {
         .await
         .expect("dropped feeds release their callbacks promptly");
     });
+}
+
+/// A server that answers every request with `status` and `body`, `$ID` standing for the request's `command_id`.
+fn answering(status: u16, body: String) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            let id = serde_json::from_slice::<Value>(&request).unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let body = body.replace("$ID", &id);
+            let _ = write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// The exit code `tickbrew clx` gives for what the core made of the same answer.
+fn as_exit_code(outcome: &PanicCloseOutcome) -> i32 {
+    match outcome {
+        PanicCloseOutcome::NotSent { .. } => 4,
+        PanicCloseOutcome::Refused { code, .. } if code == "engine_unavailable" => 4,
+        PanicCloseOutcome::Refused { .. } => 3,
+        PanicCloseOutcome::Unknown { .. } => 5,
+        PanicCloseOutcome::Answered(report) => match report.verdict() {
+            CloseVerdict::Done { .. } => 0,
+            CloseVerdict::NotEverythingClosed => 6,
+            CloseVerdict::Unknown => 5,
+        },
+    }
+}
+
+/// `(the exit code of `tickbrew clx`, what the core made of it)` for one answer.
+fn both(status: u16, body: &str) -> (i32, i32) {
+    let url = answering(status, body.to_owned());
+    let cli = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .args(["clx", "--yes", "--server", &url, ACCOUNT])
+        .env("TICKBREW_TOKEN", "dev-alice")
+        .output()
+        .unwrap()
+        .status
+        .code()
+        .unwrap();
+    let url = answering(status, body.to_owned());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let outcome = runtime.block_on(async {
+        let client = Client::new(&url, "dev-alice").unwrap();
+        let request = PanicClose::new(ACCOUNT).unwrap();
+        timeout(BOUND, client.panic_close(request))
+            .await
+            .expect("the wait is bounded")
+    });
+    (cli, as_exit_code(&outcome))
+}
+
+#[test]
+fn the_core_and_tickbrew_clx_give_the_same_verdict_for_the_same_answer() {
+    let report = |extra: Value| {
+        let mut body =
+            json!({"command_id": "$ID", "accounts": [ACCOUNT], "complete": true, "results": []});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body.to_string()
+    };
+    let results = |outcomes: &[&str]| {
+        let rows: Vec<Value> = outcomes
+            .iter()
+            .map(|o| json!({"account": ACCOUNT, "target": "order", "target_id": "O-1", "outcome": o}))
+            .collect();
+        report(json!({ "results": rows }))
+    };
+    let error = |code: &str| json!({"error": {"code": code, "message": "m"}}).to_string();
+    let table: Vec<(u16, String, i32)> = vec![
+        (200, results(&[]), 0),
+        (200, results(&["canceled", "closed", "filled"]), 0),
+        (200, results(&["closed", "left_external"]), 0),
+        (200, results(&["rejected"]), 6),
+        (200, results(&["closed", "not_closed"]), 6),
+        (200, results(&["left_unknown_owner"]), 6),
+        (200, results(&["unknown"]), 5),
+        (200, results(&["rejected", "unknown"]), 5),
+        (200, results(&["vanished"]), 5),
+        (200, report(json!({"results": [{}]})), 5),
+        (200, report(json!({"complete": false, "reason": "r"})), 5),
+        (200, report(json!({"incomplete_accounts": []})), 0),
+        (
+            200,
+            report(json!({"incomplete_accounts": [{"account": ACCOUNT, "reason": "r"}]})),
+            5,
+        ),
+        (200, report(json!({"incomplete_accounts": [{}]})), 5),
+        (200, report(json!({"incomplete_accounts": null})), 5),
+        (200, report(json!({"results": null})), 5),
+        (200, report(json!({"complete": null})), 5),
+        (200, report(json!({"command_id": "other"})), 5),
+        (200, "not json".to_owned(), 5),
+        (400, error("invalid"), 3),
+        (401, error("unauthenticated"), 3),
+        (403, error("forbidden"), 3),
+        (404, error("not_found"), 3),
+        (409, error("conflict"), 3),
+        (500, error("settings_not_saved"), 3),
+        (503, error("engine_unavailable"), 4),
+        (500, error("internal"), 5),
+        (503, error("busy"), 5),
+        (502, "bad gateway".to_owned(), 5),
+    ];
+    for (status, body, want) in table {
+        assert_eq!(both(status, &body), (want, want), "{status} {body}");
+    }
+
+    // The core only ever differs towards unknown: a status without the Gateway's error body proves nothing, and the
+    // answer for one account names that account.
+    assert_eq!(both(403, "<html>blocked</html>"), (3, 5));
+    assert_eq!(both(200, &report(json!({"accounts": []}))), (0, 5));
 }

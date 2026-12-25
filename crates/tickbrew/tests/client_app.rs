@@ -197,3 +197,101 @@ fn app_connects_shows_account_quote_order_position_and_survives_server_loss() {
             .any(|l| l.contains("Link lost - last known data"))
     );
 }
+
+/// Whether a table row shows all of `words`.
+fn row(strings: &[String], words: &[&str]) -> bool {
+    strings.iter().any(|l| words.iter().all(|w| l.contains(w)))
+}
+
+#[test]
+fn the_panic_close_cancels_and_closes_and_a_stopped_gateway_gets_nothing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut server = Server::real(None);
+    let ready_deadline = Instant::now() + BOUND;
+    while server.get(ACCOUNT_URL, Some("dev-alice")).0 != 200 {
+        assert!(
+            Instant::now() < ready_deadline,
+            "engine never announced SIM-001"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // One working order and one open position.
+    assert_eq!(server.submit("dev-alice", "SIM-001", ID_B, "99.00").0, 202);
+    assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "100.25").0, 202);
+    server.wait_order("dev-alice", "SIM-001", ID_B, |o| o["state"] == "accepted");
+    server.wait_order("dev-alice", "SIM-001", ID_A, |o| o["state"] == "filled");
+
+    let ws_dir = TempDir::new().unwrap();
+    let config = CliConfig {
+        server: format!("http://{}", server.addr),
+        token: Some("dev-alice".to_owned()),
+        workspace_path: Some(ws_dir.path().join("main.json")),
+        help: false,
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .build_ui_state(
+            |ui, app| {
+                app.render_ui(ui);
+            },
+            TickBrewApp::new(config),
+        );
+    wait_ui(&mut harness, "the open position", |_, s| {
+        row(s, &["SYN", "Long", "100.25"])
+    });
+    harness.get_by_label("Orders").click();
+    wait_ui(&mut harness, "the working order", |_, s| {
+        row(s, &["SYN", "99.00", "accepted"])
+    });
+
+    harness.get_by_label("Panic close SIM-001").click();
+    wait_ui(&mut harness, "the confirmation", |h, _| {
+        h.query_by_label("Close everything").is_some()
+    });
+    wait_ui(&mut harness, "what the client knows", |_, s| {
+        row(s, &["1 working order and 1 open position"])
+    });
+    harness.get_by_label("Close everything").click();
+    wait_ui(&mut harness, "the done panel", |h, _| {
+        h.query_by_label("Panic close of SIM-001: Done").is_some()
+    });
+    let done = collect_accessible_strings(&harness);
+    assert!(row(&done, &["order SYN", ": canceled"]), "{done:?}");
+    assert!(row(&done, &["position SYN", ": closed"]), "{done:?}");
+
+    // The tables: the working order is canceled and no position is open.
+    harness.get_by_label("Dismiss result").click();
+    harness.step();
+    harness.get_by_label("All").click();
+    wait_ui(&mut harness, "the canceled order", |_, s| {
+        row(s, &["SYN", "99.00", "canceled"])
+    });
+    harness.get_by_label("Positions").click();
+    wait_ui(&mut harness, "no open position", |h, s| {
+        let open = h
+            .state()
+            .state()
+            .active_account_view()
+            .is_none_or(|v| v.positions.items.iter().any(|p| p.state != "closed"));
+        !open && !row(s, &["SYN", "Long", "100.25"])
+    });
+
+    server.terminate();
+    harness.get_by_label("Panic close SIM-001").click();
+    wait_ui(
+        &mut harness,
+        "the confirmation without a Gateway",
+        |h, _| h.query_by_label("Close everything").is_some(),
+    );
+    // One more frame: the first one of a dialog only measures it.
+    harness.step();
+    harness.get_by_label("Close everything").click();
+    let gone = wait_ui(&mut harness, "nothing was sent", |h, _| {
+        h.query_by_label("Panic close of SIM-001: Nothing was sent")
+            .is_some()
+    });
+    assert!(
+        row(&gone, &["Nothing was done", "cannot connect"]),
+        "{gone:?}"
+    );
+}
