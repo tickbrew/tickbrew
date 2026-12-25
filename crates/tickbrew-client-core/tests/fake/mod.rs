@@ -1,13 +1,13 @@
 //! A fake Gateway on 127.0.0.1:0 that serves one scripted behavior per connection and reports what it saw.
 #![allow(dead_code)]
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::mpsc,
+    sync::{Notify, mpsc},
     time::{sleep, timeout},
 };
 use tokio_tungstenite::tungstenite::{
@@ -35,6 +35,8 @@ pub async fn within<F: Future>(future: F) -> F::Output {
 pub enum Step {
     Text(String),
     Pause(Duration),
+    /// Waits until the test lets it pass.
+    Gate(Arc<Notify>),
     Close(u16, &'static str),
     CloseWithoutStatus,
     /// Ends the TCP connection without a close frame.
@@ -150,35 +152,56 @@ async fn connection(mut stream: TcpStream, conn: Conn, seen: mpsc::UnboundedSend
         }
         Ok(resp)
     };
-    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
+    let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await else {
         return;
     };
-    for step in steps {
-        let sent = match step {
-            Step::Text(text) => ws.send(Message::text(text)).await,
-            Step::Pause(time) => {
-                sleep(time).await;
-                Ok(())
+    let (mut sink, mut stream) = ws.split();
+    let pings = seen.clone();
+    // Reads while the script sends, so that a ping in the middle of it is seen and answered.
+    let read = async move {
+        while let Some(Ok(message)) = stream.next().await {
+            if message.is_ping() {
+                let _ = pings.send(Seen::Ping);
             }
-            Step::Close(code, reason) => {
-                ws.send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::from(code),
-                    reason: reason.into(),
-                })))
-                .await
+        }
+    };
+    tokio::pin!(read);
+    let script = async {
+        for step in steps {
+            let sent = match step {
+                Step::Text(text) => sink.send(Message::text(text)).await,
+                Step::Pause(time) => {
+                    sleep(time).await;
+                    Ok(())
+                }
+                Step::Gate(gate) => {
+                    gate.notified().await;
+                    Ok(())
+                }
+                Step::Close(code, reason) => {
+                    sink.send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.into(),
+                    })))
+                    .await
+                }
+                Step::CloseWithoutStatus => sink.send(Message::Close(None)).await,
+                end @ (Step::Drop | Step::Mute) => return Some(end),
+            };
+            if sent.is_err() {
+                break;
             }
-            Step::CloseWithoutStatus => ws.send(Message::Close(None)).await,
-            Step::Drop => return,
-            Step::Mute => return std::future::pending().await,
-        };
-        if sent.is_err() {
-            break;
         }
-    }
-    while let Some(Ok(message)) = ws.next().await {
-        if message.is_ping() {
-            let _ = seen.send(Seen::Ping);
-        }
+        None
+    };
+    tokio::select! {
+        () = &mut read => {}
+        end = script => match end {
+            Some(Step::Drop) => return,
+            // Both halves stay, and neither is polled.
+            Some(Step::Mute) => std::future::pending().await,
+            _ => read.await,
+        },
     }
     let _ = seen.send(Seen::Gone);
 }

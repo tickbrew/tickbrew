@@ -23,7 +23,8 @@ use crate::{
 /// only. Both are the CLI's choices.
 ///
 /// The Gateway sends no pings to a watcher, so a watch pings a stream that has been silent for `ping_after` and takes
-/// one with no frame at all for `silence_limit` as dropped. Only the time spent waiting for a frame counts.
+/// one with no frame at all for `silence_limit` as dropped. Only the time spent waiting for a frame counts. A
+/// `ping_after` above half of `silence_limit` counts as that half.
 #[derive(Debug, Clone, Copy)]
 pub struct TokioTransport {
     pub ping_after: Duration,
@@ -133,6 +134,8 @@ impl TokioStream {
             ping_after,
             silence_limit,
         } = self.liveness;
+        // A ping needs time for its pong.
+        let ping_after = ping_after.min(silence_limit / 2);
         let since = *self.quiet_since.get_or_insert_with(Instant::now);
         let dead = || ClientError::Transport(format!("no frame for {silence_limit:?}"));
         loop {
@@ -149,12 +152,13 @@ impl TokioStream {
             if self.pinged {
                 return Err(dead());
             }
-            self.pinged = true;
             let ping = self.socket.send(Message::Ping(Bytes::new()));
             timeout_at(since + silence_limit, ping)
                 .await
                 .map_err(|_| dead())?
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
+            // Marked only once it is written: a caller who drops this call in the write gets a second ping.
+            self.pinged = true;
         }
     }
 }
