@@ -90,3 +90,5 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   Known limits, accepted for the sketch: the bars of a symbol are lost when no group and no watchlist uses it; the interval is one for all charts; an interval without quotes leaves no blank space on the axis.
 - **L20 (2026-12-25), K6.** `2f941a7`, Sonnet high, 23 min. Observed by the orchestrator: 133 tests of the core, 53 of the client, 11 with the real Gateway, clippy and fmt pass; confirmation and unknown panel looked at. Stricter than the CLI on purpose: a 4xx without the Gateway's error body, or a reply whose
   `accounts` is not exactly the requested one, is unknown. Open for K7: closing the window during a CLX was tested with an injected event only, not with a real window manager.
+- **L21 (2026-12-25), quota check of L3.** agy's Claude week refilled at 14:40. Unused, at 14:42 and 14:46 it showed 100% left and no reset date: it does not count down until the first use, so the premise holds and the plan stands (no Gemini role from 12-28 16:11 to 12-31 17:00).
+  For Gemini it is inferred: read it twice on 12-28 after 16:11, before any use.
