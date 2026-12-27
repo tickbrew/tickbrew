@@ -123,23 +123,6 @@ where
     })
 }
 
-/// Percent-encodes any character outside unreserved `[A-Za-z0-9._-]` so `<user>` stays a single
-/// safe path component without `/` or `..`.
-fn safe_user_segment(user: &str) -> String {
-    if user.is_empty() || user == "." || user == ".." {
-        return "default".to_owned();
-    }
-    let mut out = String::with_capacity(user.len());
-    for byte in user.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 pub fn config_base_dir<F>(env: &F) -> Option<PathBuf>
 where
     F: Fn(&str) -> Result<String, VarError>,
@@ -177,21 +160,4 @@ where
         }
         None
     }
-}
-
-pub fn workspace_path_for_user<F>(user: &str, env: F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Result<String, VarError>,
-{
-    let base = config_base_dir(&env)?;
-    Some(
-        base.join("tickbrew")
-            .join("workspaces")
-            .join(safe_user_segment(user))
-            .join("main.json"),
-    )
-}
-
-pub fn default_workspace_path(user: &str) -> Option<PathBuf> {
-    workspace_path_for_user(user, |k| std::env::var(k))
 }

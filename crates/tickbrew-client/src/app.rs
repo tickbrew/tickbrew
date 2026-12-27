@@ -202,12 +202,13 @@ impl TickBrewApp {
             .collect();
     }
 
-    fn sync_tree_to_workspace(&mut self) {
+    fn sync_tree_to_workspace(&mut self, dragged_view: Option<&str>) {
         let Some(window) = self.state.workspace.layout.windows.first() else {
             return;
         };
         let needs_rebuild = tree_has_container_in_tabs(&self.tree);
-        let mut candidate = tree_to_arrangement_with_prev(&self.tree, Some(&window.arrangement));
+        let mut candidate =
+            tree_to_arrangement_with_prev(&self.tree, Some(&window.arrangement), dragged_view);
         if stabilize_weights(&window.arrangement, &mut candidate) {
             self.apply_action(
                 Action::ApplyArrangement {
@@ -301,7 +302,7 @@ impl TickBrewApp {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         if tile_outcome.tile_dropped || (self.pending_resize_commit && !pointer_down) {
             self.pending_resize_commit = false;
-            self.sync_tree_to_workspace();
+            self.sync_tree_to_workspace(tile_outcome.dropped_view.as_deref());
         }
 
         for action in actions {

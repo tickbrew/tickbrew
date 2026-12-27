@@ -102,20 +102,22 @@ pub fn tree_has_container_in_tabs(tree: &Tree<String>) -> bool {
 
 /// Pure conversion from an `egui_tiles::Tree` back to the core workspace `ArrangementNode`.
 pub fn tree_to_arrangement(tree: &Tree<String>) -> ArrangementNode {
-    tree_to_arrangement_with_prev(tree, None)
+    tree_to_arrangement_with_prev(tree, None, None)
 }
 
-/// Converts an `egui_tiles::Tree` back to `ArrangementNode`, using `previous` (when provided) to
-/// keep sibling tabs attached to the pane they were previously stacked with when an edge drop
-/// splits a pane inside a tab stack.
+/// Converts an `egui_tiles::Tree` back to `ArrangementNode`, using `previous` and `dragged_view`
+/// (when provided) to keep sibling tabs attached to the target pane they were stacked with when an
+/// edge drop splits a pane inside a tab stack.
 pub fn tree_to_arrangement_with_prev(
     tree: &Tree<String>,
     previous: Option<&ArrangementNode>,
+    dragged_view: Option<&str>,
 ) -> ArrangementNode {
     let Some(root) = tree.root else {
         return ArrangementNode::empty_tabs();
     };
-    convert_tile(&tree.tiles, root, None, previous).unwrap_or_else(ArrangementNode::empty_tabs)
+    convert_tile(&tree.tiles, root, None, previous, dragged_view)
+        .unwrap_or_else(ArrangementNode::empty_tabs)
 }
 
 fn convert_tile(
@@ -123,6 +125,7 @@ fn convert_tile(
     tile_id: TileId,
     weight: Option<String>,
     previous: Option<&ArrangementNode>,
+    dragged_view: Option<&str>,
 ) -> Option<ArrangementNode> {
     let tile = tiles.get(tile_id)?;
     match tile {
@@ -141,8 +144,13 @@ fn convert_tile(
                 let mut after_panes = Vec::new();
                 collect_panes(tiles, &tabs.children[container_idx + 1..], &mut after_panes);
 
-                let mut lifted =
-                    convert_tile(tiles, tabs.children[container_idx], weight, previous)?;
+                let mut lifted = convert_tile(
+                    tiles,
+                    tabs.children[container_idx],
+                    weight,
+                    previous,
+                    dragged_view,
+                )?;
                 if !before_panes.is_empty() || !after_panes.is_empty() {
                     let prev_stack = previous
                         .and_then(|p| find_prev_stack_for_any(p, &before_panes, &after_panes));
@@ -151,8 +159,23 @@ fn convert_tile(
                         &before_panes,
                         &after_panes,
                         prev_stack.as_ref(),
-                    ) {
-                        let _ = attach_sibling_tabs(&mut lifted, &before_panes, &after_panes, None);
+                        dragged_view,
+                    ) && !(dragged_view.is_some()
+                        && attach_sibling_tabs(
+                            &mut lifted,
+                            &before_panes,
+                            &after_panes,
+                            None,
+                            dragged_view,
+                        ))
+                    {
+                        let _ = attach_sibling_tabs(
+                            &mut lifted,
+                            &before_panes,
+                            &after_panes,
+                            None,
+                            None,
+                        );
                     }
                 }
                 return Some(lifted);
@@ -187,14 +210,15 @@ fn convert_tile(
                 return None;
             }
             if valid.len() == 1 {
-                return convert_tile(tiles, valid[0].0, weight, previous);
+                return convert_tile(tiles, valid[0].0, weight, previous, dragged_view);
             }
 
             // Convert children and flatten nested same-axis splits (matching egui_tiles'
             // `join_nested_linear_containers`) so the document and rebuilt tree stay identical.
             let mut flattened: Vec<(ArrangementNode, f32)> = Vec::with_capacity(valid.len());
             for (child_id, share) in valid {
-                let Some(child_node) = convert_tile(tiles, child_id, None, previous) else {
+                let Some(child_node) = convert_tile(tiles, child_id, None, previous, dragged_view)
+                else {
                     continue;
                 };
                 match child_node {
@@ -252,12 +276,12 @@ fn convert_tile(
                 return None;
             }
             if ids.len() == 1 {
-                return convert_tile(tiles, ids[0], weight, previous);
+                return convert_tile(tiles, ids[0], weight, previous, dragged_view);
             }
             let w = format_weight(1.0 / ids.len() as f32);
             let children: Vec<ArrangementNode> = ids
                 .into_iter()
-                .filter_map(|id| convert_tile(tiles, id, Some(w.clone()), previous))
+                .filter_map(|id| convert_tile(tiles, id, Some(w.clone()), previous, dragged_view))
                 .collect();
             Some(ArrangementNode::Split {
                 split: SplitAxis::Horizontal,
@@ -297,12 +321,15 @@ fn attach_sibling_tabs(
     before: &[String],
     after: &[String],
     prev_stack: Option<&BTreeSet<String>>,
+    dragged_view: Option<&str>,
 ) -> bool {
     match node {
         ArrangementNode::Tabs { tabs, .. } => {
             let matches = match prev_stack {
-                Some(set) => tabs.iter().any(|id| set.contains(id)),
-                None => true,
+                Some(set) => tabs
+                    .iter()
+                    .any(|id| set.contains(id) && Some(id.as_str()) != dragged_view),
+                None => tabs.iter().any(|id| Some(id.as_str()) != dragged_view),
             };
             if !matches {
                 return false;
@@ -316,7 +343,7 @@ fn attach_sibling_tabs(
         }
         ArrangementNode::Split { children, .. } => {
             for child in children {
-                if attach_sibling_tabs(child, before, after, prev_stack) {
+                if attach_sibling_tabs(child, before, after, prev_stack, dragged_view) {
                     return true;
                 }
             }

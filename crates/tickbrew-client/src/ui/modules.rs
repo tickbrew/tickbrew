@@ -21,6 +21,7 @@ use crate::{
 
 pub struct TileUiOutcome {
     pub tile_dropped: bool,
+    pub dropped_view: Option<String>,
     pub tile_resized: bool,
     pub tab_selected: bool,
 }
@@ -38,6 +39,7 @@ pub fn show(
 ) -> TileUiOutcome {
     let mut outcome = TileUiOutcome {
         tile_dropped: false,
+        dropped_view: None,
         tile_resized: false,
         tab_selected: false,
     };
@@ -51,6 +53,12 @@ pub fn show(
             show_empty_workspace(ui, theme, actions);
             return;
         }
+        let dragged_view = tree
+            .dragged_id(ui.ctx())
+            .and_then(|id| match tree.tiles.get(id) {
+                Some(Tile::Pane(view_id)) => Some(view_id.clone()),
+                _ => None,
+            });
         let mut behavior = ModuleBehavior {
             state,
             theme,
@@ -59,12 +67,15 @@ pub fn show(
             view_cache,
             actions,
             tab_container_ids: HashSet::new(),
+            dragged_view,
+            dropped_view: None,
             tile_dropped: false,
             tile_resized: false,
             tab_selected: false,
         };
         tree.ui(&mut behavior, ui);
         outcome.tile_dropped = behavior.tile_dropped;
+        outcome.dropped_view = behavior.dropped_view;
         outcome.tile_resized = behavior.tile_resized;
         outcome.tab_selected = behavior.tab_selected;
     });
@@ -126,6 +137,8 @@ struct ModuleBehavior<'a> {
     view_cache: &'a mut ViewCache,
     actions: &'a mut Vec<Action>,
     tab_container_ids: HashSet<TileId>,
+    dragged_view: Option<String>,
+    dropped_view: Option<String>,
     tile_dropped: bool,
     tile_resized: bool,
     tab_selected: bool,
@@ -575,7 +588,10 @@ impl Behavior<String> for ModuleBehavior<'_> {
 
     fn on_edit(&mut self, edit_action: EditAction) {
         match edit_action {
-            EditAction::TileDropped => self.tile_dropped = true,
+            EditAction::TileDropped => {
+                self.tile_dropped = true;
+                self.dropped_view = self.dragged_view.clone();
+            }
             EditAction::TileResized => self.tile_resized = true,
             EditAction::TabSelected => self.tab_selected = true,
             EditAction::TileDragged => {}

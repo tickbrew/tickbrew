@@ -16,8 +16,8 @@ use crate::{
     layout::{largest_tabs_path, tabs_path_for_view},
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, extract_group_symbol_targets,
-        initial_selected_account, rebind_ops_for_account, unbind_other_account_ops,
-        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
+        initial_selected_account, parse_watchlist_symbols, rebind_ops_for_account,
+        unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
 };
@@ -889,6 +889,14 @@ impl AppState {
                     .iter()
                     .find(|v| v.id == view_id)
                     .and_then(|v| v.settings.clone());
+                let instruments_current = self
+                    .active_account_view()
+                    .is_some_and(|v| v.instruments.status.is_current());
+                if parse_watchlist_symbols(existing_settings.as_ref()).is_none()
+                    && !instruments_current
+                {
+                    return outcome;
+                }
                 let instruments = self
                     .active_account_view()
                     .map(|v| v.instruments.items.as_slice())
@@ -925,6 +933,14 @@ impl AppState {
                     .iter()
                     .find(|v| v.id == view_id)
                     .and_then(|v| v.settings.clone());
+                let instruments_current = self
+                    .active_account_view()
+                    .is_some_and(|v| v.instruments.status.is_current());
+                if parse_watchlist_symbols(existing_settings.as_ref()).is_none()
+                    && !instruments_current
+                {
+                    return outcome;
+                }
                 let instruments = self
                     .active_account_view()
                     .map(|v| v.instruments.items.as_slice())
@@ -998,6 +1014,7 @@ impl AppState {
                     && self.loaded_workspace_owner.as_ref() != Some(&owner_key)
                 {
                     self.previous_workspace_notice = None;
+                    let mut tried_save = false;
                     if self.workspace_file.is_some()
                         && !self.save_blocked
                         && matches!(
@@ -1005,19 +1022,22 @@ impl AppState {
                             WorkspaceStatus::Dirty { .. } | WorkspaceStatus::SaveError(_)
                         )
                     {
+                        tried_save = true;
                         self.save_workspace_now();
-                        match &self.workspace_status {
-                            WorkspaceStatus::SaveError(msg) | WorkspaceStatus::Conflict(msg) => {
-                                self.previous_workspace_notice =
-                                    Some(format!("Previous workspace could not be saved: {msg}"));
-                            }
-                            WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => {
-                                self.previous_workspace_notice = Some(format!(
-                                    "Previous workspace could not be saved (schema {schema} > {supported})"
-                                ));
-                            }
-                            _ => {}
+                    }
+                    match &self.workspace_status {
+                        WorkspaceStatus::SaveError(msg) | WorkspaceStatus::Conflict(msg) => {
+                            self.previous_workspace_notice =
+                                Some(format!("Previous workspace could not be saved: {msg}"));
                         }
+                        WorkspaceStatus::ReadOnlyNewerSchema { schema, supported }
+                            if tried_save =>
+                        {
+                            self.previous_workspace_notice = Some(format!(
+                                "Previous workspace could not be saved (schema {schema} > {supported})"
+                            ));
+                        }
+                        _ => {}
                     }
 
                     if let Some(path) = self.default_workspace_path_for(&server, &user) {
@@ -1119,8 +1139,12 @@ fn normalize_server(server: &str) -> String {
 }
 
 fn safe_path_segment(segment: &str) -> String {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return "default".to_owned();
+    match segment {
+        // The Gateway rejects empty user names (crates/tickbrew-gateway/src/config.rs:108).
+        "" => return "default".to_owned(),
+        "." => return "%2E".to_owned(),
+        ".." => return "%2E%2E".to_owned(),
+        _ => {}
     }
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {

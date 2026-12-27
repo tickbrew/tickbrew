@@ -149,11 +149,38 @@ fn show_in(
         show_centered_message(ui, theme, "No account selected");
         return;
     };
+    let account_view = state.active_account_view();
     if account_of_instrument(instrument) != Some(account) && state.is_pending_account_rebind() {
-        show_centered_message(ui, theme, "Loading...");
+        if let Some(banner) = account_view.and_then(|v| stream_banner(&v.instruments.status)) {
+            show_stream_banner(ui, theme, &banner);
+            let mut body = rect;
+            body.min.y += theme.sizes.strip_height;
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                let r = ui.available_rect_before_wrap();
+                let (_, resp) = ui.allocate_exact_size(
+                    r.size()
+                        .max(vec2(theme.sizes.border_width, theme.sizes.table_row_height)),
+                    Sense::hover(),
+                );
+                resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Label, ui.is_enabled(), banner.text.as_ref())
+                });
+                if r.height() >= theme.sizes.table_row_height {
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        banner.text.as_ref(),
+                        theme.small_font(),
+                        theme.colors.dim_text,
+                    );
+                }
+                resp.on_hover_text(&banner.tooltip);
+            });
+        } else {
+            show_centered_message(ui, theme, "Loading...");
+        }
         return;
     }
-    let account_view = state.active_account_view();
     let entry = account_view.and_then(|view| {
         view.instruments
             .items

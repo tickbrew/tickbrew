@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use tickbrew_client::{
     app::TickBrewApp,
     branding::load_symbol,
-    config::{CliConfig, DEFAULT_SERVER, parse_args, workspace_path_for_user},
+    config::{CliConfig, DEFAULT_SERVER, config_base_dir, parse_args},
     gateway::connect_and_discover,
     layout::{arrangement_to_tree, format_weight, stabilize_weights, tree_to_arrangement},
     rules::interval_ns,
@@ -696,16 +696,28 @@ fn cli_args_env_and_platform_workspace_paths() {
         .is_err()
     );
 
-    // Platform config path rules
-    let path = workspace_path_for_user(
-        "alice",
-        env_map(&[("XDG_CONFIG_HOME", "/home/alice/.xdg-cfg")]),
-    )
-    .expect("workspace path should resolve");
-    assert!(
-        path.ends_with("tickbrew/workspaces/alice/main.json"),
-        "unexpected workspace path: {}",
-        path.display()
+    // Platform config base dir and the workspace path AppState actually uses.
+    let base = config_base_dir(&env_map(&[("XDG_CONFIG_HOME", "/home/alice/.xdg-cfg")]))
+        .expect("config base dir should resolve");
+    assert_eq!(base, PathBuf::from("/home/alice/.xdg-cfg"));
+
+    let dir = TempDir::new().unwrap();
+    let mut state = AppState::new(CliConfig::default());
+    state.workspace_base_dir = Some(dir.path().to_path_buf());
+    state.apply_gateway_event(tickbrew_client::gateway::GatewayEvent::Connected {
+        server: "http://127.0.0.1:7600/".to_owned(),
+        user: "alice".to_owned(),
+        accounts: Vec::new(),
+    });
+    let path = state.workspace_file.as_ref().unwrap().path();
+    assert_eq!(
+        path,
+        dir.path()
+            .join("tickbrew")
+            .join("workspaces")
+            .join("http%3A%2F%2F127.0.0.1%3A7600")
+            .join("alice")
+            .join("main.json")
     );
 }
 
@@ -2931,4 +2943,600 @@ fn item11_idle_and_flash_frames_do_not_rebuild_rows_instruments_or_search() {
     harness.run();
     harness.run_steps(5);
     assert_eq!(harness.state().view_build_counts().search, 2);
+}
+
+fn drag_tab_to_pane_point(
+    harness: &mut Harness<'_, TickBrewApp>,
+    tab_label: &str,
+    pane_center: Pos2,
+    target: Pos2,
+) {
+    let from = harness.get_by_label(tab_label).rect().center();
+    harness.hover_at(from);
+    harness.step();
+    harness.drag_at(from);
+    harness.step();
+    // Move into the pane body first so we do not hover another tab header mid-drag.
+    harness.hover_at(pane_center);
+    harness.step();
+    harness.hover_at(target);
+    harness.step();
+    harness.drop_at(target);
+    harness.run();
+}
+
+#[test]
+fn review1_drag_sibling_in_stack_keeps_other_siblings_with_target_and_order() {
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Left,
+        Right,
+        Top,
+        Bottom,
+    }
+
+    let run_case = |tab_kinds: &[(&str, &str)], drag_idx: usize, target_idx: usize, edge: Edge| {
+        let dir = TempDir::new().unwrap();
+        let mut state =
+            AppState::from_workspace_file(dir.path().join("stack.json"), connected_config(None));
+        let ids: Vec<String> = tab_kinds
+            .iter()
+            .map(|(kind, _)| {
+                state
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .find(|v| v.kind == *kind)
+                    .unwrap()
+                    .id
+                    .clone()
+            })
+            .collect();
+        // Close any unused default views so only `tab_kinds` remain in one root tab stack.
+        let extra_ids: Vec<String> = state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .filter(|v| !ids.contains(&v.id))
+            .map(|v| v.id.clone())
+            .collect();
+        for id in extra_ids {
+            state.dispatch(
+                Action::CloseModule { view_id: id },
+                std::time::Instant::now(),
+            );
+        }
+        let window_id = state.workspace.layout.windows[0].id.clone();
+        state
+            .workspace
+            .apply(&[WorkspaceOp::Arrange {
+                window: window_id,
+                arrangement: ArrangementNode::Tabs {
+                    weight: None,
+                    tabs: ids.clone(),
+                    extra: BTreeMap::new(),
+                },
+            }])
+            .unwrap();
+
+        let mut harness = build_harness(TickBrewApp::with_state(state));
+        harness.run();
+
+        let (drag_label, target_label) = (tab_kinds[drag_idx].1, tab_kinds[target_idx].1);
+        harness.get_by_label(target_label).click();
+        harness.run();
+
+        let rect = find_pane_rect(harness.state(), &ids[target_idx]);
+        let target_pos = match edge {
+            Edge::Left => Pos2::new(rect.left() + rect.width() * 0.15, rect.center().y),
+            Edge::Right => Pos2::new(rect.right() - rect.width() * 0.15, rect.center().y),
+            Edge::Top => Pos2::new(rect.center().x, rect.top() + rect.height() * 0.15),
+            Edge::Bottom => Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.15),
+        };
+        drag_tab_to_pane_point(&mut harness, drag_label, rect.center(), target_pos);
+
+        let doc = harness.state().state().workspace.layout.windows[0]
+            .arrangement
+            .clone();
+        let expected_axis = match edge {
+            Edge::Left | Edge::Right => SplitAxis::Horizontal,
+            Edge::Top | Edge::Bottom => SplitAxis::Vertical,
+        };
+        let dragged_id = ids[drag_idx].clone();
+        let remaining_in_order: Vec<String> = ids
+            .iter()
+            .filter(|id| **id != dragged_id)
+            .cloned()
+            .collect();
+        let (expected_first, expected_second) = match edge {
+            Edge::Left | Edge::Top => (vec![dragged_id], remaining_in_order),
+            Edge::Right | Edge::Bottom => (remaining_in_order, vec![dragged_id]),
+        };
+
+        let ArrangementNode::Split {
+            split, children, ..
+        } = &doc
+        else {
+            panic!("expected root Split after edge drop, got {doc:#?}");
+        };
+        assert_eq!(*split, expected_axis, "wrong split axis: {doc:#?}");
+        assert_eq!(children.len(), 2, "expected 2 split children: {doc:#?}");
+        let (ArrangementNode::Tabs { tabs: first, .. }, ArrangementNode::Tabs { tabs: second, .. }) =
+            (&children[0], &children[1])
+        else {
+            panic!("expected Tabs children: {doc:#?}");
+        };
+        assert_eq!(
+            first, &expected_first,
+            "drag {drag_label} onto {target_label}: wrong first stack in {doc:#?}"
+        );
+        assert_eq!(
+            second, &expected_second,
+            "drag {drag_label} onto {target_label}: wrong second stack in {doc:#?}"
+        );
+
+        harness.step();
+        assert_eq!(
+            tree_to_arrangement(harness.state().tree()),
+            doc,
+            "tree_to_arrangement(tree) must equal document after another frame"
+        );
+    };
+
+    // Stack of four [A, B, C, D]: drop D onto B's left and top edge -> [D] | [A, B, C].
+    let four = [
+        ("chart", "Chart"),
+        ("watchlist", "Watchlist"),
+        ("positions", "Positions"),
+        ("orders", "Orders"),
+    ];
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        run_case(&four, 3, 1, edge);
+    }
+
+    // Stack of three [A, B, C]: drop C on B and B on C on all four edges.
+    let three = [
+        ("chart", "Chart"),
+        ("watchlist", "Watchlist"),
+        ("positions", "Positions"),
+    ];
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        run_case(&three, 2, 1, edge); // C on B
+        run_case(&three, 1, 2, edge); // B on C
+    }
+}
+
+#[test]
+fn review2_connected_reports_save_blocked_conflict_and_save_error_but_not_newer_schema() {
+    use tickbrew_client::{gateway::GatewayEvent, state::AccountOption};
+
+    let dir = TempDir::new().unwrap();
+    let mut state = AppState::new(CliConfig::default());
+    state.workspace_base_dir = Some(dir.path().to_path_buf());
+    let acc = vec![AccountOption {
+        path: SIM.to_owned(),
+        title: "SIM-001".to_owned(),
+        broker: Some("TickBrew".to_owned()),
+        environment: Some("sim".to_owned()),
+        currency: Some("USD".to_owned()),
+    }];
+
+    // 1. Conflict with save_blocked already set before switching user.
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "alice".to_owned(),
+        accounts: acc.clone(),
+    }));
+    let alice_path = state.workspace_file.as_ref().unwrap().path().to_path_buf();
+    state.save_workspace_now();
+    let mut external = state.workspace.clone();
+    external
+        .apply(&[WorkspaceOp::AddView {
+            view: View {
+                id: "v-ext".to_owned(),
+                kind: "chart".to_owned(),
+                link_group: None,
+                settings: None,
+                extra: BTreeMap::new(),
+            },
+            window: "w-main".to_owned(),
+            path: vec![0, 0],
+        }])
+        .unwrap();
+    WorkspaceFile::load(&alice_path)
+        .unwrap()
+        .0
+        .save(&external)
+        .unwrap();
+    state.dispatch(
+        Action::AddModule {
+            kind: "orders".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    state.save_workspace_now();
+    assert!(matches!(
+        state.workspace_status,
+        WorkspaceStatus::Conflict(_)
+    ));
+    assert!(state.save_blocked);
+
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "bob".to_owned(),
+        accounts: acc.clone(),
+    }));
+    assert!(
+        state
+            .previous_workspace_notice
+            .as_deref()
+            .is_some_and(|m| m.contains("Previous workspace could not be saved")),
+        "expected notice when replacing save_blocked Conflict, got {:?}",
+        state.previous_workspace_notice
+    );
+
+    // 2. SaveError with save_blocked already set before switching user.
+    state.workspace_status = WorkspaceStatus::SaveError("disk full".to_owned());
+    state.save_blocked = true;
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "carol".to_owned(),
+        accounts: acc.clone(),
+    }));
+    assert!(
+        state.previous_workspace_notice.as_deref().is_some_and(|m| m
+            .contains("Previous workspace could not be saved")
+            && m.contains("disk full")),
+        "expected notice when replacing save_blocked SaveError, got {:?}",
+        state.previous_workspace_notice
+    );
+
+    // 3. Read-only newer schema document (nothing could be edited): needs no notice.
+    let dave_path = dir
+        .path()
+        .join("tickbrew")
+        .join("workspaces")
+        .join("http%3A%2F%2F127.0.0.1%3A7601")
+        .join("dave")
+        .join("main.json");
+    std::fs::create_dir_all(dave_path.parent().unwrap()).unwrap();
+    std::fs::write(&dave_path, r#"{"schema": 99, "layout": "future"}"#).unwrap();
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "dave".to_owned(),
+        accounts: acc.clone(),
+    }));
+    assert!(matches!(
+        state.workspace_status,
+        WorkspaceStatus::ReadOnlyNewerSchema { schema: 99, .. }
+    ));
+    assert!(state.save_blocked);
+    assert!(state.apply_gateway_event(GatewayEvent::Connected {
+        server: "http://127.0.0.1:7601".to_owned(),
+        user: "eve".to_owned(),
+        accounts: acc,
+    }));
+    assert_eq!(
+        state.previous_workspace_notice, None,
+        "read-only newer-schema document must produce no unsaved notice"
+    );
+}
+
+#[test]
+fn review3_watchlist_add_and_remove_noop_without_settings_and_current_instruments() {
+    use tickbrew_client::state::ConnectionState;
+
+    let mut state = sample_live_state();
+    let wl_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "watchlist")
+        .unwrap()
+        .id
+        .clone();
+    assert_eq!(
+        state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == wl_id)
+            .unwrap()
+            .settings,
+        None
+    );
+
+    // 1. Disconnected with settings absent: both actions do nothing.
+    state.connection = ConnectionState::Disconnected;
+    let rev_before = state.workspace.revision;
+    state.dispatch(
+        Action::WatchlistAddSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/EURUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    state.dispatch(
+        Action::WatchlistRemoveSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/EURUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(state.workspace.revision, rev_before);
+    assert_eq!(
+        state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == wl_id)
+            .unwrap()
+            .settings,
+        None,
+        "disconnected watchlist action must not save an empty symbols list"
+    );
+
+    // 2. Connected, instruments still Loading with settings absent: both actions do nothing.
+    state.connection = ConnectionState::Connected {
+        server: DEFAULT_SERVER.to_owned(),
+        user: "alice".to_owned(),
+    };
+    state.live_data.account_view = Some(AccountStore::new(SIM).view());
+    state.dispatch(
+        Action::WatchlistAddSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/EURUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    state.dispatch(
+        Action::WatchlistRemoveSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/EURUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(state.workspace.revision, rev_before);
+    assert_eq!(
+        state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == wl_id)
+            .unwrap()
+            .settings,
+        None,
+        "loading instruments must not cause watchlist action to save an empty symbols list"
+    );
+
+    // 3. With settings.symbols present, both work even when disconnected or Loading.
+    state
+        .workspace
+        .apply(&[WorkspaceOp::SetView {
+            id: wl_id.clone(),
+            settings: Some(json!({ "symbols": ["cfd/EURUSD"] })),
+            link_group: None,
+        }])
+        .unwrap();
+    state.connection = ConnectionState::Disconnected;
+    state.dispatch(
+        Action::WatchlistAddSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/GBPUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(
+        state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == wl_id)
+            .unwrap()
+            .settings
+            .as_ref()
+            .unwrap()["symbols"],
+        json!(["cfd/EURUSD", "cfd/GBPUSD"])
+    );
+    state.dispatch(
+        Action::WatchlistRemoveSymbol {
+            view_id: wl_id.clone(),
+            symbol_key: "cfd/EURUSD".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    assert_eq!(
+        state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == wl_id)
+            .unwrap()
+            .settings
+            .as_ref()
+            .unwrap()["symbols"],
+        json!(["cfd/GBPUSD"])
+    );
+}
+
+#[test]
+fn review4_chart_pending_rebind_shows_fault_banner_with_tooltip_and_recovers() {
+    use tickbrew_client::rules::stream_banner;
+    use tickbrew_client_core::{ApiError, StreamStatus};
+
+    let acc2 = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+    let mut state = sample_live_state();
+    bind_group(&mut state, "EURUSD");
+    let cid = chart_id(&state);
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+    harness
+        .state_mut()
+        .dispatch(Action::SelectAccount(acc2.to_owned()));
+    harness.run();
+
+    // Helper: set acc2's account_view with all other streams Current (empty) and given instruments status.
+    let make_acc2_view = |status: StreamStatus| {
+        let mut store = AccountStore::new(acc2);
+        store.apply(
+            AccountStream::Positions,
+            WatchEvent::Message(json!({"type": "snapshot", "positions": []})),
+        );
+        store.apply(
+            AccountStream::Orders,
+            WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+        );
+        store.apply(
+            AccountStream::ExternalOrders,
+            WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+        );
+        let mut view = store.view();
+        view.instruments.status = status;
+        view
+    };
+
+    // While Loading, chart says "Loading...".
+    harness.state_mut().state_mut().live_data.account_view =
+        Some(make_acc2_view(StreamStatus::Loading));
+    harness.run();
+    assert_shows(&harness, "Loading...");
+
+    let faults = [
+        StreamStatus::Forbidden,
+        StreamStatus::Removed,
+        StreamStatus::Failed {
+            cause: ClientError::Decode("bad instruments payload".into()),
+        },
+        StreamStatus::NotAvailable {
+            cause: ClientError::NotFound(ApiError {
+                code: "not_found".into(),
+                message: "instruments absent".into(),
+            }),
+        },
+        StreamStatus::LinkLost {
+            cause: ClientError::ServerClosed,
+        },
+    ];
+
+    for status in faults {
+        let expected = stream_banner(&status).expect("fault must have stream_banner");
+        harness.state_mut().state_mut().live_data.account_view =
+            Some(make_acc2_view(status.clone()));
+        harness.run();
+
+        // Chart pane must NOT say "Loading...", and must show banner text.
+        assert_hides(&harness, "Loading...");
+        let chart_rect = find_pane_rect(harness.state(), &cid);
+        let chart_labels: Vec<String> = harness
+            .query_all_by_role(egui::Role::Label)
+            .filter(|n| chart_rect.intersects(n.rect()))
+            .filter_map(|n| {
+                let ak = n.accesskit_node();
+                ak.label().or_else(|| ak.value())
+            })
+            .collect();
+        assert!(
+            chart_labels.iter().any(|l| l == expected.text.as_ref()),
+            "chart must show {:?} for {status:?}; got {chart_labels:?}",
+            expected.text
+        );
+        assert!(
+            !chart_labels.iter().any(|l| l.contains("Loading")),
+            "chart must not show Loading for {status:?}; got {chart_labels:?}"
+        );
+
+        // Hovering the chart shows the banner tooltip.
+        harness.hover_at(chart_rect.center());
+        harness.run();
+        assert_shows(&harness, &expected.tooltip);
+
+        // Move pointer away so next fault starts clean.
+        harness.hover_at(Pos2::ZERO);
+        harness.run();
+
+        // Pending rebind stays intact across faults.
+        assert!(
+            harness.state().state().is_pending_account_rebind(),
+            "pending rebind must stay intact for {status:?}"
+        );
+    }
+
+    // When instruments recover to Current, the pending rebind still binds the chart.
+    let mut store2 = AccountStore::new(acc2);
+    let inst2: Instruments = serde_json::from_value(json!({
+        "instruments": [{
+            "path": format!("{acc2}/instruments/cfd/EURUSD"),
+            "symbol": "EURUSD", "kind": "cfd",
+            "quote_currency": "EUR", "price_precision": 5,
+            "tick_size": "0.00001", "size_increment": "1"
+        }]
+    }))
+    .unwrap();
+    store2.apply_instruments(Ok(inst2));
+    harness.state_mut().state_mut().live_data.account_view = Some(store2.view());
+    harness.run();
+
+    assert!(!harness.state().state().is_pending_account_rebind());
+    assert_eq!(
+        harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .get("A")
+            .map(String::as_str),
+        Some(format!("{acc2}/instruments/cfd/EURUSD").as_str())
+    );
+}
+
+#[test]
+fn review6_dot_and_dotdot_users_encode_dots_and_do_not_collide_with_default() {
+    use tickbrew_client::gateway::GatewayEvent;
+
+    let dir = TempDir::new().unwrap();
+    let mut paths = std::collections::BTreeMap::new();
+    for user in ["default", ".", "..", "%2E", "%2E%2E"] {
+        let mut state = AppState::new(CliConfig::default());
+        state.workspace_base_dir = Some(dir.path().to_path_buf());
+        state.apply_gateway_event(GatewayEvent::Connected {
+            server: "http://127.0.0.1:7600".to_owned(),
+            user: user.to_owned(),
+            accounts: Vec::new(),
+        });
+        let path = state.workspace_file.as_ref().unwrap().path().to_path_buf();
+        paths.insert(user, path);
+    }
+
+    assert!(
+        paths["."].ends_with("tickbrew/workspaces/http%3A%2F%2F127.0.0.1%3A7600/%2E/main.json"),
+        "expected %2E segment, got {}",
+        paths["."].display()
+    );
+    assert!(
+        paths[".."].ends_with("tickbrew/workspaces/http%3A%2F%2F127.0.0.1%3A7600/%2E%2E/main.json"),
+        "expected %2E%2E segment, got {}",
+        paths[".."].display()
+    );
+    assert!(
+        paths["default"]
+            .ends_with("tickbrew/workspaces/http%3A%2F%2F127.0.0.1%3A7600/default/main.json"),
+        "expected default segment, got {}",
+        paths["default"].display()
+    );
+    let unique: std::collections::BTreeSet<&std::path::PathBuf> = paths.values().collect();
+    assert_eq!(
+        unique.len(),
+        paths.len(),
+        "every user name must map to a distinct workspace file: {paths:#?}"
+    );
 }
