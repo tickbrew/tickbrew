@@ -44,10 +44,12 @@ next large piece.
 - **Netting over hedging:** one virtual position over the several positions a hedging broker reports.
 
 **Next: the client.** It will be native Rust on [egui-charts](https://github.com/userFRM/egui-charts), on Linux, macOS and
-Windows, and in the browser through WebAssembly. A read-only spike over the same Gateway API already runs natively and
-in the browser ([report](docs/egui-spike-report.md), [code](spikes/egui)). We shared the results with its author and
-offered TickBrew as a test bed ([discussion](https://github.com/userFRM/egui-charts/discussions/4996)). The web client in
-`client/` is a retired prototype and will not be developed further.
+Windows, and in the browser through WebAssembly. A first native window with chart, watchlist, positions, orders, account
+and the panic close is being built in `crates/tickbrew-client`; it follows a read-only spike that ran natively and in
+the browser ([report](docs/egui-spike-report.md), [code](https://github.com/tickbrew/tickbrew/tree/37f788d/spikes/egui)).
+We shared the results with its author and offered TickBrew as a test bed
+([discussion](https://github.com/userFRM/egui-charts/discussions/4996)). The web client in `client/` is a retired
+prototype and will not be developed further.
 
 ## Try it
 
