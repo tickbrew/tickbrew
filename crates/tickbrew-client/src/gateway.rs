@@ -8,7 +8,10 @@ use tickbrew_client_core::{
     Waits, types::Whoami,
 };
 
-use crate::{rules::account_of_instrument, state::AccountOption};
+use crate::{
+    rules::{account_of_instrument, canonical_instrument_path, kind_symbol_of_instrument},
+    state::AccountOption,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayEvent {
@@ -208,6 +211,41 @@ impl GatewayWorker {
             repaint();
         });
         self.account_feed = Some((account.to_owned(), feed));
+    }
+
+    /// Follows an account rename (`4410`) without restarting the running `AccountFeed`.
+    /// Quote feeds of the old account that have already followed the rename are re-keyed;
+    /// any still watching the old path are dropped so `sync_quote_feeds` starts them under the new name.
+    pub fn follow_account_rename(&mut self, old_account: &str, new_account: &str) {
+        if old_account == new_account {
+            return;
+        }
+        if let Some((path, _)) = self.account_feed.as_mut()
+            && path == old_account
+        {
+            *path = new_account.to_owned();
+        }
+
+        let old_keys: Vec<String> = self
+            .quote_feeds
+            .keys()
+            .filter(|inst| account_of_instrument(inst) == Some(old_account))
+            .cloned()
+            .collect();
+        for old_inst in old_keys {
+            let Some(feed) = self.quote_feeds.remove(&old_inst) else {
+                continue;
+            };
+            let Some(key) = kind_symbol_of_instrument(&old_inst) else {
+                continue;
+            };
+            let new_inst = canonical_instrument_path(new_account, key);
+            if feed.view().path == format!("{new_inst}/quotes")
+                && !self.quote_feeds.contains_key(&new_inst)
+            {
+                self.quote_feeds.insert(new_inst, feed);
+            }
+        }
     }
 
     /// Reconciles active `QuoteFeed`s to match `needed`: drops feeds no longer needed and starts

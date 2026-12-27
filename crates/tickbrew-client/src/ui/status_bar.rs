@@ -162,7 +162,7 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                         WorkspaceStatus::MovedAside { moved_to, reason } => {
                             ui.label(
                                 RichText::new(format!(
-                                    "Workspace file moved aside to {} ({reason}); not overwriting",
+                                    "Workspace file moved aside to {} ({reason})",
                                     moved_to.display()
                                 ))
                                 .font(theme.small_font())
@@ -176,6 +176,19 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                                     .color(theme.colors.down),
                             );
                         }
+                    }
+                    if !matches!(state.workspace_status, WorkspaceStatus::MovedAside { .. })
+                        && let Some((moved_to, reason)) = &state.moved_aside
+                    {
+                        ui.add_space(theme.spacing.sm);
+                        ui.label(
+                            RichText::new(format!(
+                                "Workspace file moved aside to {} ({reason})",
+                                moved_to.display()
+                            ))
+                            .font(theme.small_font())
+                            .color(theme.colors.warning),
+                        );
                     }
                     if let Some(notice) = &state.previous_workspace_notice {
                         ui.add_space(theme.spacing.sm);

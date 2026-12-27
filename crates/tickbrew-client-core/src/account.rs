@@ -171,7 +171,7 @@ async fn run_instruments<T: Transport + Send + Sync + 'static>(
                 match res {
                     Ok(instruments) => {
                         backoff = waits.first;
-                        let changed = {
+                        let applied = {
                             let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
                             let applied = guard.apply_instruments(Ok(instruments));
                             if applied && let Some(cause) = link_lost {
@@ -182,8 +182,11 @@ async fn run_instruments<T: Transport + Send + Sync + 'static>(
                             }
                             applied
                         };
-                        if changed {
+                        if applied {
                             notify();
+                            if refresh {
+                                fetch = Some(start_fetch(&client, &account));
+                            }
                         }
                     }
                     Err(error) => {

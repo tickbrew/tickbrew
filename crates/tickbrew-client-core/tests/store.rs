@@ -1905,3 +1905,94 @@ async fn account_feed_zero_first_wait_respects_shortest_wait_floor() {
     );
     let _ = g3.send(ok_reply(instruments_json()));
 }
+
+#[tokio::test(start_paused = true)]
+async fn account_feed_refresh_during_succeeding_get_starts_one_more_get() {
+    let orders_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
+    let (mock, mut get_started) = GatedTransport::new();
+    let waits = Waits {
+        first: Duration::from_millis(250),
+        longest: Duration::from_secs(10),
+    };
+
+    let g1 = mock.push_get();
+    let g2 = mock.push_get();
+
+    let (orders1_drop_tx, orders1_drop_rx) = tokio::sync::oneshot::channel();
+    mock.push_open_now(
+        orders_path,
+        Ok(vec![
+            GatedWsStep::Now(Ok(Some(
+                json!({"type": "snapshot", "orders": [order_json("c1", "accepted")]}).to_string(),
+            ))),
+            GatedWsStep::Wait(orders1_drop_rx),
+        ]),
+    );
+    mock.push_open_now(
+        orders_path,
+        Ok(vec![GatedWsStep::Now(Ok(Some(
+            json!({"type": "snapshot", "orders": [order_json("c1", "filled")]}).to_string(),
+        )))]),
+    );
+
+    let client = Arc::new(
+        Client::with_transport("http://127.0.0.1:1", "t", SharedGated(mock.clone())).unwrap(),
+    );
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let n = notify.clone();
+    let feed = AccountFeed::start(client, ACCOUNT, waits, move || n.notify_waiters());
+
+    // Initial GET (g1) is in flight while orders reconnects (Lagged -> Open -> Refresh).
+    assert!(get_started.recv().await.is_some());
+    wait_for(&notify, || {
+        feed.view().orders.status == StreamStatus::Current
+    })
+    .await;
+
+    let _ = orders1_drop_tx.send(Err(ClientError::Lagged));
+    wait_for(&notify, || {
+        feed.view()
+            .orders
+            .items
+            .first()
+            .is_some_and(|o| o.state == "filled")
+    })
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // g1 succeeds: the in-flight Refresh must still start one more GET.
+    let mut before = instruments_json();
+    before["instruments"][0]["description"] = json!("Before refresh");
+    let _ = g1.send(ok_reply(before));
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), get_started.recv())
+            .await
+            .is_ok_and(|p| p.is_some()),
+        "expected one more instruments GET after Refresh arrived during a succeeding GET"
+    );
+
+    let mut after = instruments_json();
+    after["instruments"][0]["description"] = json!("After refresh");
+    let _ = g2.send(ok_reply(after));
+    wait_for(&notify, || {
+        let v = feed.view();
+        v.instruments.status == StreamStatus::Current
+            && v.instruments
+                .items
+                .first()
+                .and_then(|i| i.description.as_deref())
+                == Some("After refresh")
+    })
+    .await;
+
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        get_started.try_recv().is_err(),
+        "expected exactly one follow-up GET, not a loop"
+    );
+}

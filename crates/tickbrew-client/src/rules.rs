@@ -666,6 +666,8 @@ pub fn required_quote_instruments(
                 for entry in account_instruments.iter().take(WATCHLIST_DEFAULT_LIMIT) {
                     if account_of_instrument(&entry.path) == Some(account) {
                         needed.insert(entry.path.clone());
+                    } else if let Some(key) = kind_symbol_of_instrument(&entry.path) {
+                        needed.insert(canonical_instrument_path(account, key));
                     }
                 }
             }
@@ -852,7 +854,14 @@ pub fn build_watchlist_rows_indexed(
     let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
         let (instrument_path, symbol, in_account_list) = match index.by_key.get(&key) {
-            Some(entry) => (entry.path.clone(), entry.symbol.clone(), true),
+            Some(entry) => {
+                let path = if account_of_instrument(&entry.path) == Some(selected_account) {
+                    entry.path.clone()
+                } else {
+                    canonical_instrument_path(selected_account, &key)
+                };
+                (path, entry.symbol.clone(), true)
+            }
             None => {
                 let path = canonical_instrument_path(selected_account, &key);
                 let sym = key

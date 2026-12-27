@@ -621,7 +621,8 @@ fn newer_schema_and_moved_aside_show_status_and_never_overwrite() {
     harness.state_mut().state_mut().save_workspace_now();
     assert_eq!(std::fs::read_to_string(&newer_path).unwrap(), raw_newer);
 
-    // Case 2: corrupt file moved aside -> status bar mentions moved aside and never overwrites.
+    // Case 2: corrupt file moved aside -> saving works as with a missing file, while the status bar
+    // keeps showing where the old file went (without "not overwriting"), also after the first save.
     let corrupt_path = dir.path().join("corrupt.json");
     std::fs::write(&corrupt_path, "{ not valid json").unwrap();
 
@@ -629,15 +630,62 @@ fn newer_schema_and_moved_aside_show_status_and_never_overwrite() {
     let mut harness2 = build_harness(TickBrewApp::with_state(state2));
     harness2.run();
 
-    assert!(matches!(
-        harness2.state().state().workspace_status,
-        WorkspaceStatus::MovedAside { .. }
-    ));
+    let moved_to = match &harness2.state().state().workspace_status {
+        WorkspaceStatus::MovedAside { moved_to, .. } => moved_to.clone(),
+        other => panic!("expected MovedAside status, got {other:?}"),
+    };
+    assert!(!harness2.state().state().save_blocked);
     assert!(!corrupt_path.exists());
-    harness2.state_mut().state_mut().save_on_exit();
+    assert_eq!(
+        std::fs::read_to_string(&moved_to).unwrap(),
+        "{ not valid json"
+    );
+
+    let before_save = collect_accessible_strings(&harness2);
+    let moved_str = moved_to.display().to_string();
     assert!(
-        !corrupt_path.exists(),
-        "moved-aside workspace must not silently overwrite the original path"
+        before_save.iter().any(|s| s.contains(&moved_str)),
+        "status bar must show where the corrupt file went; got {before_save:?}"
+    );
+    assert!(
+        !before_save
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("not overwriting")),
+        "moved-aside status must not say \"not overwriting\"; got {before_save:?}"
+    );
+
+    // Edit and save: the new arrangement writes to the freed path and the moved-aside file stays intact.
+    harness2.state_mut().dispatch(Action::AddModule {
+        kind: "orders".to_owned(),
+    });
+    let expected_views = harness2.state().state().workspace.layout.views.len();
+    harness2.state_mut().state_mut().save_on_exit();
+    harness2.run();
+
+    assert!(
+        corrupt_path.exists(),
+        "saving after MovedAside must write the new workspace to the freed path"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&moved_to).unwrap(),
+        "{ not valid json"
+    );
+    let (_, reloaded) = WorkspaceFile::load(&corrupt_path).unwrap();
+    let tickbrew_client_core::WorkspaceLoad::Loaded(reloaded_ws) = reloaded else {
+        panic!("expected saved workspace to reload cleanly");
+    };
+    assert_eq!(reloaded_ws.layout.views.len(), expected_views);
+
+    let after_save = collect_accessible_strings(&harness2);
+    assert!(
+        after_save.iter().any(|s| s.contains(&moved_str)),
+        "status bar must still show where the old file went after the first save; got {after_save:?}"
+    );
+    assert!(
+        !after_save
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("not overwriting")),
+        "status bar must not say \"not overwriting\" after save; got {after_save:?}"
     );
 }
 
@@ -3539,4 +3587,128 @@ fn review6_dot_and_dotdot_users_encode_dots_and_do_not_collide_with_default() {
         paths.len(),
         "every user name must map to a distinct workspace file: {paths:#?}"
     );
+}
+
+#[test]
+fn set_interval_updates_every_chart_preserves_other_bars_fields_and_survives_restart() {
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("main.json");
+
+    let mut ws = Workspace::first("alice", "main");
+    let chart1_id = ws
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "chart")
+        .unwrap()
+        .id
+        .clone();
+    let chart2_id = ws.new_view_id();
+    ws.apply(&[
+        WorkspaceOp::SetView {
+            id: chart1_id.clone(),
+            settings: Some(json!({
+                "bars": { "type": "time", "size": "1m", "source": "bid", "custom_flag": true },
+                "keep_me": "yes"
+            })),
+            link_group: None,
+        },
+        WorkspaceOp::AddView {
+            view: View {
+                id: chart2_id.clone(),
+                kind: "chart".to_owned(),
+                link_group: Some("A".to_owned()),
+                settings: Some(json!({
+                    "bars": { "type": "time", "size": "1m", "precision": 5 }
+                })),
+                extra: BTreeMap::new(),
+            },
+            window: "w-main".to_owned(),
+            path: vec![0, 0],
+        },
+    ])
+    .unwrap();
+    let mut wf = WorkspaceFile::load(&ws_path).unwrap().0;
+    wf.save(&ws).unwrap();
+
+    let mut state = AppState::from_workspace_file(ws_path.clone(), connected_config(None));
+    // Focus the second chart so active_view_id points to chart2, not chart1.
+    state.dispatch(
+        Action::FocusView {
+            view_id: chart2_id.clone(),
+        },
+        std::time::Instant::now(),
+    );
+    state.dispatch(
+        Action::SetInterval {
+            interval: "15m".to_owned(),
+        },
+        std::time::Instant::now(),
+    );
+    state.save_workspace_now();
+
+    let chart1 = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.id == chart1_id)
+        .unwrap();
+    let chart2 = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.id == chart2_id)
+        .unwrap();
+
+    assert_eq!(
+        chart1.settings.as_ref().unwrap(),
+        &json!({
+            "bars": { "type": "time", "size": "15m", "source": "bid", "custom_flag": true },
+            "keep_me": "yes"
+        })
+    );
+    assert_eq!(
+        chart2.settings.as_ref().unwrap(),
+        &json!({
+            "bars": { "type": "time", "size": "15m", "precision": 5 }
+        })
+    );
+
+    let reopened = AppState::from_workspace_file(ws_path, connected_config(None));
+    assert_eq!(reopened.interval, "15m");
+}
+
+#[cfg(unix)]
+#[test]
+fn unmovable_corrupt_workspace_keeps_blocking_saves() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let ro_dir = dir.path().join("readonly");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let corrupt_path = ro_dir.join("main.json");
+    std::fs::write(&corrupt_path, "{ broken").unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let state = AppState::from_workspace_file(corrupt_path.clone(), connected_config(None));
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    assert!(harness.state().state().save_blocked);
+    assert!(harness.state().state().workspace_file.is_none());
+    assert!(matches!(
+        harness.state().state().workspace_status,
+        WorkspaceStatus::SaveError(_)
+    ));
+
+    harness.state_mut().dispatch(Action::AddModule {
+        kind: "orders".to_owned(),
+    });
+    harness.state_mut().state_mut().save_workspace_now();
+    harness.state_mut().state_mut().save_on_exit();
+    assert_eq!(std::fs::read_to_string(&corrupt_path).unwrap(), "{ broken");
+
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

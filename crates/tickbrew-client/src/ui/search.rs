@@ -5,7 +5,8 @@ use egui::{
 
 use crate::{
     rules::{
-        SYMBOL_SEARCH_LIMIT, ViewCache, instrument_key, kind_symbol_of_instrument, stream_banner,
+        SYMBOL_SEARCH_LIMIT, ViewCache, account_of_instrument, canonical_instrument_path,
+        instrument_key, kind_symbol_of_instrument, stream_banner,
     },
     state::{Action, AppState, SymbolSearchTarget},
     theme::Theme,
@@ -328,9 +329,15 @@ pub fn show(
     if let Some((target, path, key)) = chosen {
         match target {
             SymbolSearchTarget::BindLinkGroup { group_id } => {
+                let instrument = match state.selected_account.as_deref() {
+                    Some(acc) if account_of_instrument(&path) != Some(acc) => {
+                        canonical_instrument_path(acc, &key)
+                    }
+                    _ => path,
+                };
                 actions.push(Action::BindLinkGroup {
                     group_id,
-                    instrument: Some(path),
+                    instrument: Some(instrument),
                 });
             }
             SymbolSearchTarget::AddToWatchlist { view_id } => {

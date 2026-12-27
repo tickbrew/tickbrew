@@ -169,6 +169,17 @@ impl TickBrewApp {
 
         // Read AccountFeed::view() once for this frame.
         let account_view = worker.snapshot_account(&account);
+        let account = if let Some(view) = account_view.as_ref()
+            && view.account != account
+        {
+            let new_account = view.account.clone();
+            worker.follow_account_rename(&account, &new_account);
+            self.state
+                .follow_account_rename(&account, &new_account, now);
+            new_account
+        } else {
+            account
+        };
         self.state.live_data.account_path = Some(account.clone());
         self.state.live_data.account_view = account_view;
 

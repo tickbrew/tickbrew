@@ -15,8 +15,9 @@ use crate::{
     gateway::GatewayEvent,
     layout::{largest_tabs_path, tabs_path_for_view},
     rules::{
-        OrderFilter, QuoteFlashState, account_of_instrument, extract_group_symbol_targets,
-        initial_selected_account, parse_watchlist_symbols, rebind_ops_for_account,
+        OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
+        canonical_instrument_path, extract_group_symbol_targets, initial_selected_account,
+        kind_symbol_of_instrument, parse_watchlist_symbols, rebind_ops_for_account,
         unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
@@ -189,6 +190,7 @@ pub struct AppState {
     pub connect_form_error: Option<String>,
     pub explicit_workspace_path: Option<PathBuf>,
     pub workspace_base_dir: Option<PathBuf>,
+    pub moved_aside: Option<(PathBuf, String)>,
     pub previous_workspace_notice: Option<String>,
     pub save_debounce: Duration,
     pub live_data: LiveData,
@@ -271,6 +273,7 @@ impl AppState {
             connect_form_error: None,
             explicit_workspace_path: config.workspace_path,
             workspace_base_dir: None,
+            moved_aside: None,
             previous_workspace_notice: None,
             save_debounce: Duration::from_secs(1),
             live_data: LiveData::default(),
@@ -423,7 +426,76 @@ impl AppState {
             .map(|t| (self.connect_server_input.clone(), t.clone()))
     }
 
+    pub fn follow_account_rename(&mut self, old: &str, new: &str, now: Instant) {
+        if old == new {
+            return;
+        }
+        if self.selected_account.as_deref() == Some(old) {
+            self.selected_account = Some(new.to_owned());
+        }
+        if self.live_data.account_path.as_deref() == Some(old) {
+            self.live_data.account_path = Some(new.to_owned());
+        }
+        if let Some((target, _)) = self.pending_account_rebind.as_mut()
+            && target == old
+        {
+            *target = new.to_owned();
+        }
+        if self.accounts.iter().any(|a| a.path == new) {
+            self.accounts.retain(|a| a.path != old);
+        } else if let Some(acc) = self.accounts.iter_mut().find(|a| a.path == old) {
+            let (broker, env, name) = account_parts_from_path(new);
+            acc.path = new.to_owned();
+            if let Some(name) = name {
+                acc.title = name;
+            }
+            if broker.is_some() {
+                acc.broker = broker;
+            }
+            if env.is_some() {
+                acc.environment = env;
+            }
+        }
+
+        if !self.is_read_only() {
+            let mut ops = Vec::new();
+            for (group_id, instrument) in &self.workspace.live.bindings {
+                if account_of_instrument(instrument) == Some(old)
+                    && let Some(key) = kind_symbol_of_instrument(instrument)
+                {
+                    ops.push(WorkspaceOp::Bind {
+                        group: Some(group_id.clone()),
+                        view: None,
+                        instrument: Some(canonical_instrument_path(new, key)),
+                    });
+                }
+            }
+            for (view_id, live) in &self.workspace.live.views {
+                if let Some(instrument) = &live.instrument
+                    && account_of_instrument(instrument) == Some(old)
+                    && let Some(key) = kind_symbol_of_instrument(instrument)
+                    && self
+                        .workspace
+                        .layout
+                        .views
+                        .iter()
+                        .any(|v| v.id == *view_id && v.link_group.is_none())
+                {
+                    ops.push(WorkspaceOp::Bind {
+                        group: None,
+                        view: Some(view_id.clone()),
+                        instrument: Some(canonical_instrument_path(new, key)),
+                    });
+                }
+            }
+            if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
+                self.mark_dirty(now);
+            }
+        }
+    }
+
     pub fn load_workspace_file(&mut self, path: PathBuf, owner: &str) {
+        self.moved_aside = None;
         match WorkspaceFile::load(&path) {
             Ok((file, WorkspaceLoad::Loaded(ws))) => {
                 self.workspace = ws;
@@ -467,8 +539,9 @@ impl AppState {
             Ok((file, WorkspaceLoad::MovedAside { moved_to, reason })) => {
                 self.workspace = Workspace::first(owner, "main");
                 self.workspace_file = Some(file);
+                self.moved_aside = Some((moved_to.clone(), reason.clone()));
                 self.workspace_status = WorkspaceStatus::MovedAside { moved_to, reason };
-                self.save_blocked = true;
+                self.save_blocked = false;
             }
             Err(err) => {
                 self.workspace = Workspace::first(owner, "main");
@@ -637,43 +710,40 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
-                let target_chart = self
-                    .active_view_id
-                    .as_deref()
-                    .and_then(|id| {
-                        self.workspace
-                            .layout
-                            .views
-                            .iter()
-                            .find(|v| v.id == id && v.kind == "chart")
-                    })
-                    .or_else(|| {
-                        self.workspace
-                            .layout
-                            .views
-                            .iter()
-                            .find(|v| v.kind == "chart")
-                    })
-                    .cloned();
-                if let Some(chart) = target_chart {
-                    let mut settings = chart.settings.unwrap_or_else(|| json!({}));
-                    if let Some(obj) = settings.as_object_mut() {
-                        obj.insert(
-                            "bars".to_owned(),
-                            json!({ "type": "time", "size": interval }),
-                        );
-                    }
-                    if self
-                        .workspace
-                        .apply(&[WorkspaceOp::SetView {
-                            id: chart.id,
+                let ops: Vec<WorkspaceOp> = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .filter(|v| v.kind == "chart")
+                    .map(|chart| {
+                        let mut settings = chart.settings.clone().unwrap_or_else(|| json!({}));
+                        if let Some(obj) = settings.as_object_mut() {
+                            match obj
+                                .get_mut("bars")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                Some(bars) => {
+                                    bars.insert("type".to_owned(), json!("time"));
+                                    bars.insert("size".to_owned(), json!(interval));
+                                }
+                                None => {
+                                    obj.insert(
+                                        "bars".to_owned(),
+                                        json!({ "type": "time", "size": interval }),
+                                    );
+                                }
+                            }
+                        }
+                        WorkspaceOp::SetView {
+                            id: chart.id.clone(),
                             settings: Some(settings),
                             link_group: None,
-                        }])
-                        .is_ok()
-                    {
-                        self.mark_dirty(now);
-                    }
+                        }
+                    })
+                    .collect();
+                if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
+                    self.mark_dirty(now);
                 }
             }
 
@@ -1045,6 +1115,7 @@ impl AppState {
                     } else {
                         self.workspace = Workspace::first(&user, "main");
                         self.workspace_file = None;
+                        self.moved_aside = None;
                         self.workspace_status = WorkspaceStatus::InMemory;
                         self.save_blocked = false;
                         self.sync_derived_from_workspace();
