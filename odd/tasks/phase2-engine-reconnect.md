@@ -25,7 +25,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
-| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | pending R5a |
+| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections R5b2 pending |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -67,3 +67,5 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L13 (2026-12-28), R3b closed.** `c22da0f`: the run of Gemini was cut by the quota at 02:04 with the five items written; the orchestrator only applied `cargo fmt`. Suite: 1627 passed, 0 failed; the 9 tests with Valkey pass. There is no report of the writer, so the messages of the tests that failed first are not known.
   A `send_line` that fails after a command was recorded cannot happen now: recording and queueing hold a gate that every transition of the link takes. The prompt of R4 is written.
 - **L14 (2026-12-28), review of R3b by Sonnet (read, not run).** 0 blockers, 0 majors, 4 minors: a panic close that becomes free to go at the very instant of its deadline is sent although its caller is told it expired (to R2); two startup errors that can name the wrong cause, and pending commands left without an answer by `shutdown`, not reachable today (to R4). Locks, single send, release of the id and "202 without a line" were found right.
+- **L15 (2026-12-28), R5b written and reviewed.** `d93d3dd`: suite 1646 passed, 0 failed; the 9 tests with Valkey pass. Review (Sonnet, read): 0 blockers, 1 major, 1 minor. The permission has no way around it and gives no right over accounts; nothing of the process leaks; a foreign engine gets no byte.
+  The major: a new watch of `engine:/` could put an old state back and spread it to every watch until the next change (`engine.rs`, `Module::watch`). Batch R5b2.

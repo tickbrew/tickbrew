@@ -42,3 +42,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R3,delicate,unit,gemini-neon,high,3744,20,,,claude-sonnet,0,0,5,ab8a691,turn skipped to spend the Gemini week; about half of the lines are tests
 2026-12-28,T1,bounded,unit,gemini-neon,high,182,3,,pass,,,,,d22ccaa,tests only
 2026-12-28,R3,delicate,batch,gemini-neon,high,992,,,pass,,,,,c22da0f,findings of the review of R3; cut by the quota with the work complete; minutes not measured
+2026-12-28,R5b,bounded,unit,gemini-neon,high,2579,20,,pass,claude-sonnet,0,1,1,d93d3dd,turn skipped to spend the Gemini week
