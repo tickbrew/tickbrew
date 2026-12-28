@@ -22,6 +22,7 @@ cli,commands,keep a side and follow a netting intent to its end,verified,odd/tas
 cli,commands,read watch exec,verified,odd/tasks/gateway-v1.md#S9,crates/tickbrew/src/client/commands.rs,
 cli,serve,persistent state directory,verified,odd/tasks/phase2-clx-netting.md#S7,crates/tickbrew/src/serve.rs,
 cli,serve,single serve lock,verified,odd/tasks/hardening-v0.md#S3,crates/tickbrew/src/serve.rs,
+client,automation,control channel for agents,missing,VISION.md#client-decision,,
 client,chart,range bars,missing,VISION.md#next-phases,,
 client,chart,tick bars,missing,VISION.md#next-phases,,
 client,chart,time bars,incomplete,odd/tasks/phase2-client.md#S3,crates/tickbrew-client-core/src/bars.rs;crates/tickbrew-client/src/ui/chart.rs,
