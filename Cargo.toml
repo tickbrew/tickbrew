@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/tickbrew-proto",
     "crates/tickbrew-client-core",
+    "crates/tickbrew-client",
     "crates/tickbrew-engine",
     "crates/tickbrew-gateway",
     "crates/tickbrew",

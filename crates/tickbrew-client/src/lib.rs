@@ -1,0 +1,13 @@
+//! TickBrew native desktop client library.
+
+#[cfg(feature = "snapshots")]
+use egui_kittest as _;
+
+pub mod app;
+pub mod branding;
+pub mod config;
+pub mod gateway;
+pub mod layout;
+pub mod state;
+pub mod theme;
+pub mod ui;

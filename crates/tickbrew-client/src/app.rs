@@ -1,0 +1,202 @@
+use std::{sync::Arc, time::Instant};
+
+use egui_tiles::Tree;
+
+use crate::{
+    config::CliConfig,
+    gateway::GatewayWorker,
+    layout::{
+        arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
+        tree_to_arrangement,
+    },
+    state::{Action, AppState, WorkspaceStatus},
+    theme::Theme,
+    ui,
+};
+
+pub struct TickBrewApp {
+    state: AppState,
+    theme: Theme,
+    tree: Tree<String>,
+    worker: Option<GatewayWorker>,
+    theme_applied: bool,
+    initial_connect_sent: bool,
+    pending_resize_commit: bool,
+}
+
+impl TickBrewApp {
+    pub fn new(config: CliConfig) -> Self {
+        let state = AppState::new(config);
+        let worker = GatewayWorker::new().ok();
+        let mut app = Self::with_state(state);
+        app.worker = worker;
+        app
+    }
+
+    pub fn with_state(state: AppState) -> Self {
+        let theme = Theme::for_mode(state.theme_mode);
+        let tree = build_tree_from_state(&state);
+        Self {
+            state,
+            theme,
+            tree,
+            worker: None,
+            theme_applied: false,
+            initial_connect_sent: false,
+            pending_resize_commit: false,
+        }
+    }
+
+    pub fn state(&self) -> &AppState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut AppState {
+        &mut self.state
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn tree(&self) -> &Tree<String> {
+        &self.tree
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        self.apply_action(action, None);
+    }
+
+    fn apply_action(&mut self, action: Action, ctx: Option<&egui::Context>) {
+        let now = Instant::now();
+        let outcome = self.state.dispatch(action, now);
+        if outcome.theme_changed {
+            self.theme = Theme::for_mode(self.state.theme_mode);
+            self.theme_applied = false;
+            if let Some(ctx) = ctx {
+                self.theme.apply_to_egui(ctx);
+                self.theme_applied = true;
+            }
+        }
+        if outcome.tree_needs_rebuild {
+            self.rebuild_tree(outcome.focus_view.as_deref());
+        }
+        if let Some((server, token)) = outcome.connect_request {
+            self.start_connect(server, token, ctx);
+        }
+    }
+
+    fn start_connect(&mut self, server: String, token: String, ctx: Option<&egui::Context>) {
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        let repaint: Arc<dyn Fn() + Send + Sync> = match ctx.cloned() {
+            Some(ctx) => Arc::new(move || ctx.request_repaint()),
+            None => Arc::new(|| {}),
+        };
+        worker.connect(server, token, repaint);
+    }
+
+    fn rebuild_tree(&mut self, focus_view: Option<&str>) {
+        let prev_active = capture_active_views(&self.tree);
+        let mut next = build_tree_from_state(&self.state);
+        restore_active_views(&mut next, &prev_active, focus_view);
+        self.tree = next;
+    }
+
+    fn drain_gateway_events(&mut self) {
+        let events = match self.worker.as_ref() {
+            Some(worker) => worker.drain_events(),
+            None => Vec::new(),
+        };
+        for event in events {
+            if self.state.apply_gateway_event(event) {
+                self.rebuild_tree(None);
+            }
+        }
+    }
+
+    fn sync_tree_to_workspace(&mut self) {
+        let Some(window) = self.state.workspace.layout.windows.first() else {
+            return;
+        };
+        let mut candidate = tree_to_arrangement(&self.tree);
+        if stabilize_weights(&window.arrangement, &mut candidate) {
+            self.apply_action(
+                Action::ApplyArrangement {
+                    arrangement: candidate,
+                },
+                None,
+            );
+        }
+    }
+
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if !self.theme_applied {
+            self.theme.apply_to_egui(&ctx);
+            self.theme_applied = true;
+        }
+
+        if !self.initial_connect_sent {
+            self.initial_connect_sent = true;
+            if let Some((server, token)) = self.state.initial_connect_credentials()
+                && self.worker.is_some()
+            {
+                self.apply_action(Action::SubmitConnect { server, token }, Some(&ctx));
+            }
+        }
+
+        self.drain_gateway_events();
+        let now = Instant::now();
+        self.state.poll_autosave(now);
+        if let WorkspaceStatus::Dirty { since } = self.state.workspace_status {
+            let remaining = self
+                .state
+                .save_debounce
+                .saturating_sub(now.duration_since(since));
+            ctx.request_repaint_after(remaining);
+        }
+
+        let mut actions = Vec::new();
+        ui::top_bar::show(ui, &self.state, &self.theme, &mut actions);
+        ui::status_bar::show(ui, &self.state, &self.theme, &mut actions);
+        let tile_outcome =
+            ui::modules::show(ui, &mut self.tree, &self.state, &self.theme, &mut actions);
+        ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
+
+        if tile_outcome.tile_resized {
+            self.pending_resize_commit = true;
+        }
+
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if tile_outcome.tile_dropped || (self.pending_resize_commit && !pointer_down) {
+            self.pending_resize_commit = false;
+            self.sync_tree_to_workspace();
+        }
+
+        for action in actions {
+            self.apply_action(action, Some(&ctx));
+        }
+    }
+}
+
+fn build_tree_from_state(state: &AppState) -> Tree<String> {
+    state
+        .workspace
+        .layout
+        .windows
+        .first()
+        .map(|w| arrangement_to_tree(&w.arrangement))
+        .unwrap_or_else(|| Tree::empty(egui::Id::unique(crate::layout::TREE_ID)))
+}
+
+impl eframe::App for TickBrewApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.state.save_on_exit();
+    }
+}

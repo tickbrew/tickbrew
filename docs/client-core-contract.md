@@ -68,6 +68,10 @@ A workspace has two parts with different owners of meaning:
   decimal-string `weight`) whose leaves are tab stacks of view ids. It maps onto `egui_dock` or `egui_tiles` when a
   docking container is adopted, and onto extra OS windows (another monitor) through more entries in `windows`. The
   first client may render a fixed arrangement; it still stores and round-trips the tree.
+- **Watchlist symbols.** A `watchlist` view keeps its list in its layout settings as `{"symbols":["cfd/EURUSD"]}`: `<kind>/<symbol>` with the symbol percent-encoded, relative to the account the user has selected,
+  so that the layout still carries no account. Without `symbols` the view shows the account's first instruments.
+- **Selected account.** It is not stored: a client that opens takes the account of its link groups' bindings, else the first one it can read. Choosing another account binds each group to the same `<kind>/<symbol>` there, or to
+  nothing when that account does not have it.
 - **View kinds.** `chart` now; `orders`, `positions`, `dom`, `watchlist` and others are reserved names. A client that
   does not know a kind keeps the view, shows a placeholder, and round-trips it unchanged.
 - **Forward compatible.** Unknown fields are preserved on read-modify-write by the core.
