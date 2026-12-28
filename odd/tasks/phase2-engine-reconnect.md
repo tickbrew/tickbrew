@@ -10,7 +10,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **S3 - Link of the Gateway.** One task connects, replays and reconnects for the life of the Gateway. Ordinary commands are refused until the replay and the queries end; a panic close waits only for `replay_done`; a link lost before it settles nothing. Nothing is ever sent again.
 - **S4 - Outcomes.** Each `unknown` record ends as the table "What an absence means" says. What cannot be established stays `unknown` and listed. In simulated accounts of a new engine, positions and orders leave the lists with a last state "unknown" and the cause "engine restarted"; orders are still read by id.
 - **S5 - The loss is taken back** on open watches of every account, simulated ones included.
-- **S6 - Starting the engine.** After 1, 5 and 30 s; it stops at 3 exits in 10 minutes, shows it, and waits for a named operation (client, CLI or agent).
+- **S6 - Starting the engine.** After 1, 5 and 30 s; it stops at the fourth exit in 10 minutes (L21), shows it, and waits for a named operation (client, CLI or agent).
 - **S7 - Client.** The marks of the loss go away by themselves, with the arrangement, bars and zoom kept; engine stopped and "Start engine"; records lost by a restart are told once.
 - **S8 - Proof.** The cases of § How it is proven of the contract.
 
@@ -21,13 +21,15 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16), `00bc732` (R1b3, L19) |
-| R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | next: the prompt is written (L19) |
+| R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | in progress: Sonnet, high (L21) |
+| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | pending R2a |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
+| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | pending, with R2b |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
-| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2b, R5c, R6 |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
@@ -85,3 +87,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L20 (2026-12-28, maintainer, verbatim), no pause; quotas staggered.** "Si acepto tu recomendación, tener las cuotas escalonadas me parece mucho mas conveniente por si algun agente se queda sin nada, siempre habrá otro que pueda cerrar sesiones, guardar memoria (engram) o realizar algún pendiente que deje el arbol limpio y sin complicaciones.  Es mas prudente que tu como orquestador coordines que trabajo le cargas mas a cada agente en lugar de apegarnos estrictos al porcentaje y fechas de vencimiento."
   - It replaces the wait until 12-31 17:00 of L19; rule 9 of `CLAUDE.md` changed. Recommended and accepted: today, in a new chat, Claude (Sonnet, `tickbrew-writer`) writes R2, because its week expires first; from 16:11 Gemini reviews R2 and writes R6; then R7, R8 and the session of the maintainer; the pull requests with the maintainer's word.
   - Still to ask: stop at the third exit or at the fourth; publish after R2 or before.
+- **L21 (2026-12-28, maintainer), decisions in an options window.**
+  - The limit of the restarts: "A la cuarta caída (Recomendado)": started again after 1, 5 and 30 s; the fourth exit in 10 minutes stops it. It replaces the third exit of L2 and L5. Why: with 6 s of waits in all, a fault that lasts a little longer leaves the engine off, with nobody looking after the stops it holds. Task R5c.
+  - The pull requests: "Después de R2 (Recomendado)": without the expiry, an engine that wakes from a freeze could run late orders behind a Gateway that now reconnects by itself. The push still needs its own permission.
+  - Decided by the orchestrator: R2 is split in two units, each with its commit (rule 9): R2a and R2b. The old prompt left out `link.rs` and `lib.rs`, where the idle timeout lives, and did not say that the driver only turns every 10 ms while a netting intent is active: without that, plain idleness would count as a freeze.
+  - Quotas at 08:00: Claude 63% of the 5 h window and 81% of the week; Gemini 0% of the week until 16:11. So R2 is written by Sonnet and reviewed by Gemini after 16:11.
