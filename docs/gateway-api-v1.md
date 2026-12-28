@@ -541,7 +541,7 @@ record follows its own events.
 | `rejected` | engine `cancel_rejected` / `modify_rejected` | Authoritative refusal; `reason` has NautilusTrader's text. |
 | `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message (a modify may be `expired`, § Expiry; a cancel never). |
 | `converted` | engine `conversion` with this `cause_command_id` | The modify moved the trigger into the market and, per `stop_in_market`, the engine began converting the order to market; the order's `converted_to` names the market order, or `reason` says why the conversion was `aborted`. Terminal. |
-| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
+| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. After a reconnection to the engine this includes a cancel that did act: its `canceled` event went to the lost connection, and the replay tells how the order ended but not which command ended it. The state of the order is the outcome. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
 | `unknown` | Gateway | `unknown_reason` is `deadline_expired` (no `pending`, `applied`, `rejected` or `refused` within 3 s of `forwarded`) or `engine_link_lost`. |
 
 - Nothing is resent. A later authoritative event for the command sets its state and `late: true`.

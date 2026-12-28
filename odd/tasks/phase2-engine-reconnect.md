@@ -21,15 +21,15 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16), `00bc732` (R1b3, L19) |
-| R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | written `ebc26e7` (Sonnet), suite clean (L22); review by Gemini after 16:11 |
-| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | written `a4c282f` (Sonnet), suite clean (L23); review by Gemini after 16:11 |
+| R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | written `ebc26e7` (Sonnet), suite clean (L22); reviewed (L27) |
+| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | written `a4c282f` (Sonnet), suite clean (L23); reviewed, corrections `8f57d74` (L27) |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
-| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25) |
-| R6 | S7 | client core and client | item 4 | pending the week of Gemini (12-28 16:11): prompt `r6.md` |
-| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26) |
+| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25); reviewed (L27) |
+| R6 | S7 | client core and client | item 4 | running (Gemini) |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26); reviewed, corrections `8f57d74` (L27) |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
@@ -118,3 +118,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
     Decided by the orchestrator: unchanged here, and an input for the design of the recovery of the Gateway, whose watchdog must tell "still starting" from "dead" without the port.
   - The refusal `expired` of a command whose connection was lost cannot be seen by its caller; the test shows that the engine read the command and that it had no effect.
   - Next, from 16:11: review by Gemini of `f321401...HEAD` (R2a, R2b, R5c, R7) and R6. Quotas at 11:42: Claude 83% of the 5 h window and 77% of the week.
+- **L27 (2026-12-28), review of R2a, R2b, R5c and R7 by Neon; corrections taken.** 0 blockers, 1 major, 3 minors, all read in the source and taken in one batch (R2c, Sonnet), `8f57d74`: suite 1708 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean. No blocker had to be rechecked.
+  - The major was a gap of the proof: no test left a submit and a cancel in an engine frozen past the idle timeout, where the answer comes from `query_command` after the reconnection. The test does it now and the product was right.
+  - The only change of the product: a panic close that waited for the replay read the clock twice and could be sent already expired, with `200 complete:false` instead of the `503`. No new test: the instant between the two readings cannot be provoked.
+  - Seen in the test: a cancel that acted while the link was lost ends `superseded`, not `applied`, because the replay tells how the order ended and not which command ended it. Decided by the orchestrator: unchanged, and said in `docs/gateway-api-v1.md`.
+  - Pre-existing, not taken: a direct client of the engine that repeats a `command_id` before the node reads the first one gets `duplicate` although the first may be refused; the Gateway never resends.
