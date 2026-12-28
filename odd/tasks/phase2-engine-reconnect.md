@@ -28,8 +28,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
 | R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25) |
-| R6 | S7 | client core and client | item 4 | pending R4, R5b |
-| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | running (Sonnet), prompt `r7.md` |
+| R6 | S7 | client core and client | item 4 | pending the week of Gemini (12-28 16:11): prompt `r6.md` |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26) |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
@@ -112,3 +112,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L25 (2026-12-28), R5c taken.** `4541d7a`: suite 1704 passed, 0 failed; the 10 tests with Valkey pass; clippy and fmt clean. Diff read by the orchestrator, inside its surfaces.
   - The tests with the real binary now wait the real 30 s, because no policy can be injected into it: `engine_restart` and `engine_admin` take about 38 s each.
   - Quotas at 11:17: Claude 97% of the 5 h window and 78% of the week; Gemini 0% of the week until 16:11. R7 follows with Sonnet.
+- **L26 (2026-12-28), R7 taken; the whole proven with the real engine.** `fcd2f89`: suite 1708 passed, 0 failed; the 11 tests with Valkey pass (the new one included); clippy and fmt clean. `engine_recovery.rs` takes about 27 s and passed five times in a row for its writer. No defect of the product found.
+  - Not proven with the real engine: the freeze in the middle of a netting reversal. The simulator fills both legs at once, so nothing outside can stop the engine between them, and the only injected fault there ends the process. The proof is the test of the driver from R2a (`a_freeze_stops_the_leg_of_a_reversal_that_still_waits`, `node.rs`). The verifier is told so.
+  - Seen in case 6: a Gateway that starts while the engine answers `busy` does not open its port; it waits for the first `replay_done` and ends with an error after 180 s (`connect_timeout`). Not a defect of this feature: the startup always waited for the engine, and the table of § Gateway speaks of a Gateway that already serves.
+    Decided by the orchestrator: unchanged here, and an input for the design of the recovery of the Gateway, whose watchdog must tell "still starting" from "dead" without the port.
+  - The refusal `expired` of a command whose connection was lost cannot be seen by its caller; the test shows that the engine read the command and that it had no effect.
+  - Next, from 16:11: review by Gemini of `f321401...HEAD` (R2a, R2b, R5c, R7) and R6. Quotas at 11:42: Claude 83% of the 5 h window and 77% of the week.
