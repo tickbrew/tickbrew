@@ -35,7 +35,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | Gemini Neon, running |
-| K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | Sonnet high, running |
+| K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36, S3 and S4 by L36 and L37 |
 
 ## Notes
@@ -164,3 +164,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - The screenshot shows Noctalia's settings of the bar "main": pages General, Layout, Shape, Effects, Widgets, Capsules, Widget List and Dead Zone; enabled, position (top, bottom, left, right), auto-hide (off, on, smart), reserve space; an override per monitor; search, advanced options, overridden ones and reset per page.
   - It replaces the fixed parts of the first proposal (fixed menus, CLX that cannot be moved). It also changes S5 ("always visible in the account's bar") for that future feature, not for this delivery. Until its design, S5 stands.
   - TickBrew as a session of the system: recorded as a feature request, not scheduled.
+- **L41 (2026-12-27, maintainer, verbatim), TickBrew as a compositor and as a system.** "Si, para hacer de TickBrew un compositor completo, creo esto sería un proyecto aparte como el "cliente" mas ambicioso y robusto de TickBrew, solo se podría implementar para Linux sobre Wayland y esto podría hacer de nuestro proyecto la parte mas potente y novedoza ante otras terminales, pues podriamos incluso diseñar un sistema completo e integral sobre un linux ultra ligero como Alpine y correr encima TickBrew virtualmente en cualquier equipo con toda la capa de hardware/software controlando la seguridad y los recursos de todo un sistema para TickBrew, o diseñar simplemente contenedores 100% funcionales para trading sin complejas capas de setup."
+  - Recorded as a separate, unscheduled project. It does not change this delivery. Condition for it to stay possible: the client talks only to the Gateway, and nothing in the core depends on a desktop (today both hold).
+- **L42 (2026-12-27), K8b.** `c742cbc`, Sonnet high, 5.7 min. Reported by the writer: 158 + 2 tests of the Gateway, e2e 87, CLI 67 and client core 9 pass, clippy and fmt clean. Review by Neon: no blocker or major, 1 minor not reachable today (left for the reconnection feature: the loss is cleared only by a new `hello`). It confirms the trap given to K8a: an old
+  `unknown` that stays after the Gateway restarts.
