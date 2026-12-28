@@ -22,14 +22,14 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16), `00bc732` (R1b3, L19) |
 | R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | written `ebc26e7` (Sonnet), suite clean (L22); review by Gemini after 16:11 |
-| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | in progress: Sonnet, high |
+| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | written `a4c282f` (Sonnet), suite clean (L23); review by Gemini after 16:11 |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
-| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | pending, with R2b |
+| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | pending: prompt `r5c.md` |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
-| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2b, R5c, R6 |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R5c: prompt `r7.md` |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
@@ -97,3 +97,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Known limit, not changed: a held order whose trigger fired and that waits behind another plan has no plan of its own yet, so after a freeze it still starts one, like a held stop that was crossed while the engine was down.
   - Not proven yet: the real driver through a freeze (R2b and R7).
   - Prompts written: `r2b.md` (with R5c, which goes apart after it), `r6.md`, `r7.md` in `/var/tmp/tickbrew-client/k9/`.
+- **L23 (2026-12-28), R2b written.** `a4c282f`: suite 1704 passed, 0 failed; the 10 tests with Valkey pass; clippy and fmt clean. The real engine frozen with `SIGSTOP`: the submit ends `refused` with `expired`, no order is made of it, and the cancel behind it acts; with the expiry switched off the same test fails.
+  - As written: settings that expire answer `409` `expired`; a late `expired` also replaces the reason of a panic close kept for retries. The order of two refusals changed: a close with an absurdly long unknown position id gets `404` where it got `400`.
+  - For the review of R2a and R2b: nothing proves that the limit is computed under the send gate (it holds by structure); an order refused after `unknown` still shows `unknown_reason` `deadline_expired`, as every late answer did before; a freeze in the middle of a reversal with the real engine is case 2 of R7.
+  - Quota: Claude 24% of the 5 h window (renews about 11:00), so R5c waits for it.

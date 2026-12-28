@@ -50,3 +50,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R4,delicate,batch,gemini-neon,high,252,,,,,,,,8de99c6,second correction: one variant of the major
 2026-12-28,R1b,delicate,batch,gemini-neon,high,,14,,pass,claude-sonnet,0,1,3,00bc732,second correction: held stop; cut by the quota with the work written; one line not asked for was taken out
 2026-12-28,R2a,delicate,unit,claude-sonnet,high,1045,17,286,pass,,,,,ebc26e7,turn B skipped for quota (Gemini week spent); not reviewed yet
+2026-12-28,R2b,delicate,unit,claude-sonnet,high,710,12,225,pass,,,,,a4c282f,turn B skipped for quota (Gemini week spent); not reviewed yet
