@@ -68,7 +68,14 @@ what the engine reported.
   phase. The Gateway uses the same value to compute its reply deadline (§ Panic close).
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
   `cache_database` and `clx_deadline_ms`; never users or tokens) to
-  `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
+  `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine. After a good
+  startup, one supervisor task owns the child for the life of `serve`: if the engine exits, `serve` starts it
+  again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
+  process's log as `<engine log>.1` (mode `0600`). The first exit restarts after 1 s, the second after 5 s,
+  and the third exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
+  exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
+  restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
+  by the supervisor.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine

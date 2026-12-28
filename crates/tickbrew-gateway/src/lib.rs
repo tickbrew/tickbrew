@@ -10,6 +10,7 @@ pub mod adapter;
 mod clx;
 pub mod config;
 pub mod directory;
+pub mod engine_process;
 pub mod error;
 pub mod external_orders;
 mod http;

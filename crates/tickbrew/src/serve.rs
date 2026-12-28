@@ -5,12 +5,14 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::Duration,
 };
 
 use anyhow::{Context, bail};
-use tickbrew_gateway::config::Config;
+use tickbrew::engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec};
+use tickbrew_gateway::{
+    config::Config,
+    engine_process::{self, EngineProcess, EngineProcessState},
+};
 
 const USAGE: &str =
     "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
@@ -26,7 +28,8 @@ const USAGE: &str =
   --engine-arg <arg>      extra argument for the engine child (repeatable)
   --state-dir <dir>       persistent engine state (default $XDG_STATE_HOME/tickbrew or $HOME/.local/state/tickbrew)
   --runtime-dir <dir>     private directory for the engine socket and log
-  --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log)
+  --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log;
+                          previous run kept as <file>.1 on restart)
   --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
   --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket";
 
@@ -248,32 +251,6 @@ fn lock_engine_socket(socket: &Path, runtime_dir: &Path) -> anyhow::Result<Optio
     .map(Some)
 }
 
-/// Who a socket file is: device, inode and change time. A freed inode number is reused at once on some
-/// filesystems, so the inode alone cannot tell a replacement from the original; the change time (which a new
-/// file always gets fresh) can.
-type FileIdentity = (u64, u64, i64, i64);
-
-fn identity(path: &Path) -> Option<FileIdentity> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path)
-        .ok()
-        .map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
-}
-
-/// The engine child, killed when dropped. `_stdin` is the write end of the child's stdin pipe: when this
-/// process dies, even by SIGKILL, the pipe closes and the engine (`--exit-on-stdin-eof`) exits too.
-struct EngineChild {
-    child: Child,
-    _stdin: Option<std::process::ChildStdin>,
-}
-
-impl Drop for EngineChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 /// Writes the engine's part of the configuration (never users or tokens) to
 /// `<runtime-dir>/engine-config.json` with mode 0600, whatever the file's previous mode was.
 fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
@@ -288,47 +265,6 @@ fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(config.engine_config_json().as_bytes())
         .with_context(|| format!("writing {}", path.display()))
-}
-
-fn spawn_engine(
-    socket: &Path,
-    engine_config: &Path,
-    settings_file: &Path,
-    extra: &[OsString],
-    log: &Path,
-) -> anyhow::Result<EngineChild> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let log_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(log)
-        .with_context(|| format!("creating engine log {}", log.display()))?;
-    // The log may pre-exist with looser permissions.
-    std::fs::set_permissions(log, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    // NautilusTrader prints a banner and logs to stdout; none of it belongs on the Gateway's terminal.
-    let mut child =
-        Command::new(std::env::current_exe().context("locating the tickbrew executable")?)
-            .arg("engine")
-            .arg("--socket")
-            .arg(socket)
-            .arg("--config")
-            .arg(engine_config)
-            .arg("--settings-file")
-            .arg(settings_file)
-            .arg("--exit-on-stdin-eof")
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::from(log_file.try_clone()?))
-            .stderr(Stdio::from(log_file))
-            .spawn()
-            .context("spawning the engine")?;
-    let stdin = child.stdin.take();
-    Ok(EngineChild {
-        child,
-        _stdin: stdin,
-    })
 }
 
 async fn shutdown_signal() {
@@ -399,58 +335,111 @@ async fn run(options: Options) -> anyhow::Result<()> {
         None
     };
 
-    let mut child = if let Some(settings_file) = &settings_file {
+    let mut supervised = if let Some(settings_file) = settings_file {
         let engine_config = runtime_dir.join("engine-config.json");
         write_engine_config(&engine_config, &config)?;
         eprintln!("tickbrew: engine log: {}", log.display());
-        Some(spawn_engine(
-            &socket,
-            &engine_config,
+        let (sup_channels, control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        config.engine_process = control;
+        let spec = SpawnSpec {
+            executable: std::env::current_exe().context("locating the tickbrew executable")?,
+            socket: socket.clone(),
+            engine_config,
             settings_file,
-            &options.engine_args,
-            &log,
-        )?)
+            extra_args: options.engine_args.clone(),
+            log: log.clone(),
+        };
+        Some(EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels).await?)
     } else {
         None
     };
 
-    // Build the Gateway (connect to the engine, read hello) unless the child dies first.
+    // Build the Gateway (connect to the engine, read hello) unless the child dies or a signal arrives first.
     let router = {
         let build = tickbrew_gateway::build(config);
         tokio::pin!(build);
-        loop {
-            tokio::select! {
-                built = &mut build => break built?,
-                () = tokio::time::sleep(Duration::from_millis(200)) => {
-                    if let Some(child) = child.as_mut()
-                        && let Some(status) = child.child.try_wait()? {
-                            bail!("the engine exited during startup ({status}); see {}", log.display());
+        match supervised.as_mut() {
+            Some((_, startup_exit_rx)) => {
+                tokio::select! {
+                    built = &mut build => match built {
+                        Ok(router) => router,
+                        Err(e) => {
+                            if let Some((sup, _)) = supervised.take() {
+                                sup.shutdown().await;
+                            }
+                            return Err(e);
+                        }
+                    },
+                    status = startup_exit_rx => {
+                        if let Some((sup, _)) = supervised.take() {
+                            sup.shutdown().await;
+                        }
+                        match status {
+                            Ok(status) => bail!(
+                                "the engine exited during startup ({status}); see {}",
+                                log.display()
+                            ),
+                            Err(_) => bail!(
+                                "the engine exited during startup; see {}",
+                                log.display()
+                            ),
+                        }
                     }
+                    () = shutdown_signal() => {
+                        if let Some((sup, _)) = supervised.take() {
+                            sup.shutdown().await;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            None => {
+                tokio::select! {
+                    built = &mut build => built?,
+                    () = shutdown_signal() => return Ok(()),
                 }
             }
         }
     };
 
     // The connection must be to our own child: if it already died, the Gateway talks to someone else.
-    if let Some(child) = child.as_mut()
-        && let Some(status) = child.child.try_wait()?
-    {
-        bail!(
-            "the engine exited right after startup ({status}); see {}",
-            log.display()
-        );
-    }
-
-    // The socket now at the path is our own engine's: remove only that file at shutdown.
-    let socket_identity = if child.is_some() {
-        identity(&socket)
+    let supervisor = if let Some((mut sup, mut startup_exit_rx)) = supervised.take() {
+        if let Err(status) = sup.confirm_started(&mut startup_exit_rx).await {
+            sup.shutdown().await;
+            match status {
+                Some(status) => bail!(
+                    "the engine exited right after startup ({status}); see {}",
+                    log.display()
+                ),
+                None => bail!(
+                    "the engine exited right after startup; see {}",
+                    log.display()
+                ),
+            }
+        }
+        Some(sup)
     } else {
         None
     };
 
-    let listener = tokio::net::TcpListener::bind(options.listen)
+    let listener = match tokio::net::TcpListener::bind(options.listen)
         .await
-        .with_context(|| format!("binding {}", options.listen))?;
+        .with_context(|| format!("binding {}", options.listen))
+    {
+        Ok(listener) => listener,
+        Err(e) => {
+            if let Some(sup) = supervisor {
+                sup.shutdown().await;
+            }
+            return Err(e);
+        }
+    };
     // Scripts and tests read this line to learn the (possibly ephemeral) port.
     // A closed stdout must not stop the server, so a write error here is ignored.
     let _ = crate::client::out_line(&format!(
@@ -463,14 +452,12 @@ async fn run(options: Options) -> anyhow::Result<()> {
         served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
         () = shutdown_signal() => Ok(()),
     };
-    // The socket file is removed only if it is still the one our engine bound (an engine started by hand,
-    // which takes no lock, may have replaced it). This happens while our engine still listens, so a
-    // hand-started engine cannot take the path between the check and the removal: it would refuse the live
-    // socket. Only then is the child killed.
-    if socket_identity.is_some() && identity(&socket) == socket_identity {
-        let _ = std::fs::remove_file(&socket);
+    // Stop the supervisor first (no start after it), remove the socket only if it belongs to our
+    // child, and kill and wait for any running or starting child while the directory/socket locks
+    // are still held.
+    if let Some(sup) = supervisor {
+        sup.shutdown().await;
     }
-    drop(child);
     served
 }
 
