@@ -34,6 +34,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
+| K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | Gemini Neon, running |
+| K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | Sonnet high, running |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36, S3 and S4 by L36 and L37 |
 
 ## Notes
@@ -150,3 +152,6 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 - **L37 (2026-12-27, maintainer, verbatim)**, two decisions in an options window:
   - Reconnection of the Gateway to its engine: "Entrega propia, enseguida (Recomendado)": right after this delivery and before the brackets, with its own feature document. This delivery only shows the loss.
   - Modules: "Panel propio ahora, lienzo después (Recomendado)", with the note: "Nota e idea de diseño:  Si, el diseño del "lienzo principal" o el módulo administrativo debe ser aparte, podemos tratarlo o diseñarlo similar a la "Barra de Menús" de macOS y justo podemos diseñar de una forma muy similar el acceso y control a todos los settings de TickBrew diseñandole su simil "Centro de Control".   Esto le daría un entendimiento de como usuar la terminal a los usuarios, aparte de que podemos hacer muy customizable la "barra de menús" para mostrar datos que hoy escribamos o mañana puedan presentarse con modulos nuevos añadidos al sistema.  Dime que opinas y recomiendas al respecto.."
+- **L38 (2026-12-27), how the loss of the engine link is told (decided by the orchestrator).** The Gateway already turns `<account>/link` into `unknown` and not connected when it loses the engine, but only for accounts with a venue link, so a simulated account says nothing. Now every account reports it from that moment.
+  No new message or path; `unknown` is only produced by the Gateway, for this cause, so the client can name it: "Engine link lost". Without a loss a simulated account still has no link (`404`).
+  - Two units, two worktrees: K8a (client, Gemini, turn B) and K8b (Gateway, Sonnet, turn A). For the reconnection feature: the reported loss of a simulated account must be taken back when the engine returns.
