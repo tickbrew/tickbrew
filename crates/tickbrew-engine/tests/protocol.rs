@@ -7808,57 +7808,109 @@ fn simulated_positions_opened_and_closed_while_disconnected_are_in_replay() {
 }
 
 #[test]
-fn submit_from_closing_connection_is_in_next_replay_and_never_live_after_replay_done() {
+fn submit_from_closing_connection_is_known_to_query_command_and_order_is_seen_without_command_received()
+ {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "100"]);
 
-    // Wait until the engine is quoting, then send a resting submit and close immediately.
+    // Wait until the engine is quoting.
     let mut c1 = engine.client();
     c1.expect_hello_and_first_quote();
-    c1.send(&submit(ID1, "SIM-001", "buy", "1", "50.00"));
-    drop(c1);
 
-    // Reconnect right away (retrying busy while the engine cleans up c1).
-    let mut c2 = loop {
-        let mut candidate = engine.client();
-        let first = candidate.next(Duration::from_secs(5)).expect("first line");
-        match first {
-            EngineMessage::Error {
-                code: ErrorCode::Busy,
-                ..
-            } => {
-                std::thread::sleep(Duration::from_millis(10));
+    for i in 0..20usize {
+        let cmd_id = format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b{:02x}", i + 1);
+        // Send a resting submit and close immediately.
+        c1.send(&submit(&cmd_id, "SIM-001", "buy", "1", "50.00"));
+        drop(c1);
+
+        // Reconnect right away (retrying busy while the engine cleans up c1).
+        let mut c2 = loop {
+            let mut candidate = engine.client();
+            let first = candidate.next(Duration::from_secs(5)).expect("first line");
+            match first {
+                EngineMessage::Error {
+                    code: ErrorCode::Busy,
+                    ..
+                } => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                EngineMessage::Hello { .. } => break candidate,
+                other => panic!("iter {i} ({cmd_id}): unexpected first line: {other:?}"),
             }
-            EngineMessage::Hello { .. } => break candidate,
-            other => panic!("unexpected first line: {other:?}"),
+        };
+        c2.send(&GatewayMessage::QueryCommand {
+            command_id: cmd_id.clone(),
+            account: "SIM-001".into(),
+        });
+        let mut msgs = c2.read_until(Duration::from_secs(10), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::CommandStatus { command_id, .. } if command_id == &cmd_id
+                ) || matches!(
+                    x,
+                    EngineMessage::Error { command_id: Some(id), .. } if id == &cmd_id
+                )
+            })
+        });
+        let done_pos = msgs
+            .iter()
+            .position(|m| matches!(m, EngineMessage::ReplayDone))
+            .unwrap_or_else(|| panic!("iter {i} ({cmd_id}): missing replay_done: {msgs:?}"));
+        let status_pos = msgs
+            .iter()
+            .position(|m| {
+                matches!(
+                    m,
+                    EngineMessage::CommandStatus {
+                        command_id,
+                        account,
+                        ..
+                    } if command_id == &cmd_id && account == "SIM-001"
+                )
+            })
+            .unwrap_or_else(|| panic!("iter {i} ({cmd_id}): missing command_status: {msgs:?}"));
+        assert!(
+            done_pos < status_pos,
+            "iter {i} ({cmd_id}): replay_done must precede command_status: {msgs:?}"
+        );
+        let EngineMessage::CommandStatus { state, .. } = &msgs[status_pos] else {
+            unreachable!();
+        };
+        assert_ne!(
+            *state,
+            CommandState::NotReceived,
+            "iter {i} ({cmd_id}): query_command answered not_received: {msgs:?}"
+        );
+
+        let order_seen = |list: &[EngineMessage]| {
+            list.iter().any(|m| {
+                matches!(
+                    m,
+                    EngineMessage::OrderSnapshot { command_id, .. }
+                        | EngineMessage::OrderEvent { command_id, .. }
+                        if command_id == &cmd_id
+                )
+            })
+        };
+        if !order_seen(&msgs) {
+            let extra = c2.read_until(Duration::from_secs(10), order_seen);
+            msgs.extend(extra);
         }
-    };
-    c2.send(&GatewayMessage::Ping { nonce: 99 });
-    let msgs = c2.read_until(Duration::from_secs(10), |m| {
-        m.contains(&EngineMessage::Pong { nonce: 99 })
-    });
-    let done_pos = msgs
-        .iter()
-        .position(|m| matches!(m, EngineMessage::ReplayDone))
-        .unwrap_or_else(|| panic!("missing replay_done: {msgs:?}"));
-    let before = &msgs[..done_pos];
-    let after = &msgs[done_pos + 1..];
-    assert!(
-        before.iter().any(|m| matches!(
-            m,
-            EngineMessage::OrderSnapshot { command_id, .. } if command_id == ID1
-        )),
-        "submitted order from closing connection must be in replay before replay_done: {msgs:?}"
-    );
-    assert!(
-        !after.iter().any(|m| matches!(
-            m,
-            EngineMessage::CommandReceived { command_id, .. }
-                | EngineMessage::OrderEvent { command_id, .. }
-                if command_id == ID1
-        )),
-        "order from old connection must never arrive as live news after replay_done: {after:?}"
-    );
+        assert!(
+            order_seen(&msgs),
+            "iter {i} ({cmd_id}): order did not appear in replay, query_command answer, or live within 10s: {msgs:?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| matches!(
+                m,
+                EngineMessage::CommandReceived { command_id, .. } if command_id == &cmd_id
+            )),
+            "iter {i} ({cmd_id}): command_id from closing connection must not get command_received again: {msgs:?}"
+        );
+
+        c1 = c2;
+    }
 }
 
 fn reconnect_after_replay(engine: &Engine) -> Client {

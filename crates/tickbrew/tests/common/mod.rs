@@ -417,9 +417,20 @@ pub fn states_of(order: &Value) -> Vec<String> {
 
 #[cfg(target_os = "linux")]
 pub fn children_of(pid: u32) -> Vec<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|p| p.parse().ok())
-        .collect()
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        if let Ok(text) = std::fs::read_to_string(entry.path().join("children")) {
+            for token in text.split_whitespace() {
+                if let Ok(child_pid) = token.parse::<u32>() {
+                    out.push(child_pid);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }

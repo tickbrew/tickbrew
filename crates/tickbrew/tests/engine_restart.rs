@@ -2,6 +2,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -15,6 +17,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+use common::children_of;
 
 struct SupervisedServe {
     child: Child,
@@ -181,25 +185,6 @@ fn send_signal(pid: u32, signal: &str) {
         .status()
         .expect("run kill");
     assert!(status.success(), "kill {signal} {pid} failed: {status}");
-}
-
-fn children_of(pid: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        if let Ok(text) = std::fs::read_to_string(entry.path().join("children")) {
-            for token in text.split_whitespace() {
-                if let Ok(child_pid) = token.parse::<u32>() {
-                    out.push(child_pid);
-                }
-            }
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    out
 }
 
 fn pid_alive(pid: u32) -> bool {
