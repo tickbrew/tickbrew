@@ -16,7 +16,7 @@ use crate::{
     clx::{Clx, Finished, Phase, Target},
     gateway::GatewayWorker,
     rules::{account_parts_from_path, open_positions_count, working_orders_count},
-    state::{Action, AppState},
+    state::{Action, AppState, ConnectionState},
     theme::Theme,
     ui::paint_close_icon,
 };
@@ -33,11 +33,12 @@ pub fn show(
 ) {
     let ctx = ui.ctx().clone();
     if let Some(finished) = clx.finished()
-        && result_panel(&ctx, finished, theme)
+        && result_panel(&ctx, finished, state, theme)
     {
         clx.dismiss();
     }
-    if button(&ctx, clx.phase(), state, theme, slot) {
+    let current = Target::current(state, gateway);
+    if button(&ctx, clx.phase(), current, theme, slot) {
         // Nothing stays open over the account while it is being closed.
         actions.push(Action::CloseSymbolSearch);
         actions.push(Action::CloseConnectForm);
@@ -63,8 +64,13 @@ pub fn show(
 }
 
 /// The button, over the place the top bar keeps for it and above whatever covers the window.
-fn button(ctx: &egui::Context, phase: &Phase, state: &AppState, theme: &Theme, slot: Rect) -> bool {
-    let current = Target::current(state);
+fn button(
+    ctx: &egui::Context,
+    phase: &Phase,
+    current: Option<Target>,
+    theme: &Theme,
+    slot: Rect,
+) -> bool {
     let (title, text, hint) = match phase {
         Phase::Idle => match &current {
             Some(target) => (
@@ -355,7 +361,7 @@ fn close_question(ctx: &egui::Context, target: &Target, theme: &Theme) -> Option
             line(
                 ui,
                 theme,
-                "The Gateway goes on with it if this window closes, but its result will not be shown here.",
+                "The request was handed over and is not withdrawn. If this window closes, its result will not be shown here: check the positions and orders of this account.",
             );
             ui.add_space(theme.spacing.sm);
             choice(ui, theme, "Keep open", "Close anyway")
@@ -458,8 +464,15 @@ fn mark(ui: &mut Ui, theme: &Theme, color: egui::Color32, mark: Mark) {
 }
 
 /// The answer to a panic close, under the top bar. Returns whether the user dismissed it.
-fn result_panel(ctx: &egui::Context, finished: &Finished, theme: &Theme) -> bool {
+fn result_panel(ctx: &egui::Context, finished: &Finished, state: &AppState, theme: &Theme) -> bool {
     let Finished { target, outcome } = finished;
+    // The server and user are named when the answer is not of the connection in sight.
+    let here = matches!(
+        &state.connection,
+        ConnectionState::Connected { server, user }
+            if *server == target.server && *user == target.user
+    );
+    let session = (!here).then(|| format!("as {} on {}", target.user, target.server));
     let (words, color, icon, explanation) = verdict(outcome, theme);
     let top = theme.sizes.top_bar_height + theme.spacing.md;
     let rows_height = (ctx.content_rect().height() - top - 280.0).max(80.0);
@@ -490,7 +503,11 @@ fn result_panel(ctx: &egui::Context, finished: &Finished, theme: &Theme) -> bool
                     ui.spacing_mut().item_spacing.y = theme.spacing.sm;
                     ui.horizontal(|ui| {
                         mark(ui, theme, color, icon);
-                        let name = format!("Panic close of {}: {words}", target.title);
+                        let of = session
+                            .as_ref()
+                            .map(|session| format!(" {session}"))
+                            .unwrap_or_default();
+                        let name = format!("Panic close of {}{of}: {words}", target.title);
                         ui.label(
                             RichText::new(words)
                                 .font(theme.heading_font())
@@ -511,16 +528,16 @@ fn result_panel(ctx: &egui::Context, finished: &Finished, theme: &Theme) -> bool
                         });
                     });
                     let (broker, environment, _) = account_parts_from_path(&target.account);
-                    note(
-                        ui,
-                        theme,
-                        format!(
-                            "Panic close of {} · {} · {}",
-                            target.title,
-                            broker.unwrap_or_default(),
-                            environment.unwrap_or_default()
-                        ),
+                    let mut of = format!(
+                        "Panic close of {} · {} · {}",
+                        target.title,
+                        broker.unwrap_or_default(),
+                        environment.unwrap_or_default()
                     );
+                    if let Some(session) = &session {
+                        of = format!("{of} · {session}");
+                    }
+                    note(ui, theme, of);
                     line(ui, theme, explanation);
                     if let Some(reason) = report.and_then(|r| r.reason.as_deref()) {
                         note(ui, theme, reason);

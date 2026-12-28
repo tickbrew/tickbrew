@@ -8,30 +8,49 @@ use tickbrew_client_core::StreamStatus;
 
 use crate::{
     rules::{
-        BadgeTone, BannerTone, OrderFilter, OrderStateTone, PnlSign, PriceDirection, SideTone,
-        StreamBanner, TagChip, TagTone, build_account_summary, build_order_rows,
-        build_position_rows, build_watchlist_rows, parse_watchlist_symbols, stream_banner,
-        worst_stream_banner,
+        BadgeTone, BannerTone, InstrumentIndex, OrderFilter, OrderStateTone, PnlSign,
+        PriceDirection, SideTone, StreamBanner, TagChip, TagTone, ViewCache, account_link_banner,
+        build_account_summary, build_watchlist_rows_indexed, parse_watchlist_symbols,
+        stream_banner, worst_stream_banner,
     },
     state::{Action, AppState},
     theme::Theme,
     ui::{paint_close_icon, paint_dot},
 };
 
-/// Thin S6 status strip painted above dimmed rows when a stream is not `Current`.
+/// Thin S6 status strip painted above rows when a stream is not `Current` or the account link
+/// needs attention.
 pub fn show_stream_banner(ui: &mut Ui, theme: &Theme, banner: &StreamBanner) {
-    let accent = match banner.tone {
-        BannerTone::Warning => theme.colors.warning,
-        BannerTone::Error => theme.colors.down,
+    let (accent, fill, border) = match banner.tone {
+        BannerTone::Quiet => (
+            theme.colors.dim_text,
+            theme.colors.raised,
+            theme.border_stroke(),
+        ),
+        BannerTone::Warning => (
+            theme.colors.warning,
+            theme.colors.warning.gamma_multiply(0.14),
+            Stroke::new(
+                theme.sizes.border_width,
+                theme.colors.warning.gamma_multiply(0.45),
+            ),
+        ),
+        BannerTone::Error => (
+            theme.colors.down,
+            theme.colors.down.gamma_multiply(0.14),
+            Stroke::new(
+                theme.sizes.border_width,
+                theme.colors.down.gamma_multiply(0.45),
+            ),
+        ),
     };
-    let fill = accent.gamma_multiply(0.14);
-    let border = Stroke::new(theme.sizes.border_width, accent.gamma_multiply(0.45));
 
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme.sizes.strip_height),
         Sense::hover(),
     );
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), banner.text));
+    response
+        .widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), banner.text.as_ref()));
 
     if ui.is_rect_visible(rect) {
         ui.painter().rect_filled(rect, 0.0, fill);
@@ -58,7 +77,7 @@ pub fn show_stream_banner(ui: &mut Ui, theme: &Theme, banner: &StreamBanner) {
                 rect.center().y,
             ),
             Align2::LEFT_CENTER,
-            banner.text,
+            banner.text.as_ref(),
             theme.small_font(),
             accent,
         );
@@ -140,7 +159,7 @@ fn paint_tag_chip(
     let galley = painter.layout_no_wrap(tag.label.clone(), theme.small_font(), fg);
     let pad_x = theme.spacing.sm;
     let w = galley.size().x + pad_x * 2.0;
-    if left_x + w > max_x + 1.0 {
+    if left_x + w > max_x + theme.sizes.border_width {
         return left_x;
     }
     let h = theme.sizes.tag_height;
@@ -230,7 +249,11 @@ fn show_table_header(ui: &mut Ui, theme: &Theme, specs: &[ColumnSpec<'_>]) {
 
 pub(crate) fn show_centered_message(ui: &mut Ui, theme: &Theme, message: &str) {
     let rect = ui.available_rect_before_wrap();
-    let (_, resp) = ui.allocate_exact_size(rect.size().max(vec2(1.0, 26.0)), Sense::hover());
+    let (_, resp) = ui.allocate_exact_size(
+        rect.size()
+            .max(vec2(theme.sizes.border_width, theme.sizes.table_row_height)),
+        Sense::hover(),
+    );
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), message));
     if rect.height() >= theme.sizes.table_row_height {
         ui.painter().text(
@@ -249,6 +272,7 @@ pub fn show_watchlist_module(
     state: &AppState,
     view_id: &str,
     now_secs: f64,
+    cache: &mut ViewCache,
     actions: &mut Vec<Action>,
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -261,7 +285,7 @@ pub fn show_watchlist_module(
         .find(|v| v.id == view_id);
     let view_settings = view.and_then(|v| v.settings.as_ref());
     let view_link_group = view.and_then(|v| v.link_group.clone());
-    let bound_instrument = state.workspace.instrument_of(view_id);
+    let bound_instrument = state.instrument_of_active_account(view_id);
 
     let Some(account) = state.selected_account.as_deref() else {
         show_centered_message(ui, theme, "No account selected");
@@ -272,25 +296,30 @@ pub fn show_watchlist_module(
     let empty_quotes = BTreeMap::new();
     let quotes = state.active_quotes().unwrap_or(&empty_quotes);
 
-    let instruments = account_view
-        .map(|v| v.instruments.items.as_slice())
-        .unwrap_or(&[]);
-    let rows = build_watchlist_rows(
+    let empty_index = InstrumentIndex::default();
+    let index = match account_view {
+        Some(av) => cache.instrument_index(&av.instruments.items),
+        None => &empty_index,
+    };
+    let instruments_current = account_view.is_some_and(|v| v.instruments.status.is_current());
+    let rows = build_watchlist_rows_indexed(
         view_settings,
         bound_instrument,
         account,
-        instruments,
+        index,
+        instruments_current,
         quotes,
     );
 
-    // Combine instruments status and active row quote statuses for S6 strip.
+    // Watchlist-wide strip covers only the instruments' status and a lost link; per-symbol
+    // absence or quote faults are marked on that row only.
     let mut statuses: Vec<&StreamStatus> = Vec::new();
     if let Some(av) = account_view {
         statuses.push(&av.instruments.status);
     }
     for row in &rows {
         if let Some(qv) = quotes.get(&row.instrument_path)
-            && qv.status.is_fault()
+            && matches!(qv.status, StreamStatus::LinkLost { .. })
         {
             statuses.push(&qv.status);
         }
@@ -329,7 +358,7 @@ pub fn show_watchlist_module(
     if rows.is_empty() {
         if let Some(b) = &banner {
             // Never look like "empty watchlist" when stream truth is unknown.
-            show_centered_message(ui, theme, b.text);
+            show_centered_message(ui, theme, b.text.as_ref());
         } else if account_view.is_none()
             || (account_view.is_some_and(|v| v.instruments.status == StreamStatus::Loading)
                 && parse_watchlist_symbols(view_settings).is_none())
@@ -361,9 +390,12 @@ pub fn show_watchlist_module(
                 let remove_rect = Rect::from_min_max(
                     pos2(
                         rect.right() - close_slot - theme.spacing.xs,
-                        rect.top() + 2.0,
+                        rect.top() + theme.sizes.row_inset,
                     ),
-                    pos2(rect.right() - theme.spacing.xs, rect.bottom() - 2.0),
+                    pos2(
+                        rect.right() - theme.spacing.xs,
+                        rect.bottom() - theme.sizes.row_inset,
+                    ),
                 );
 
                 // Interact with the main row (excluding remove button when hovered) and the remove button.
@@ -402,7 +434,10 @@ pub fn show_watchlist_module(
                             theme.colors.accent.gamma_multiply(0.14),
                         );
                         ui.painter().rect_filled(
-                            Rect::from_min_max(rect.min, pos2(rect.left() + 2.0, rect.bottom())),
+                            Rect::from_min_max(
+                                rect.min,
+                                pos2(rect.left() + theme.sizes.selection_bar_width, rect.bottom()),
+                            ),
                             0.0,
                             theme.colors.accent,
                         );
@@ -428,7 +463,7 @@ pub fn show_watchlist_module(
                                 PriceDirection::Down => theme.colors.down,
                             };
                             ui.painter().rect_filled(
-                                col_rect.shrink(1.0),
+                                col_rect.shrink(theme.sizes.border_width),
                                 CornerRadius::same(theme.radius.sm as u8),
                                 c.gamma_multiply(0.24 * intensity),
                             );
@@ -450,15 +485,42 @@ pub fn show_watchlist_module(
                     };
                     let spread_color = dim_color(theme.colors.dim_text, row_dimmed);
 
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[0],
-                        &row.symbol,
-                        theme.text_font(),
-                        sym_color,
-                        false,
-                        theme.spacing.md,
-                    );
+                    if let Some(note) = &row.status_note {
+                        let sym_galley = ui.painter().layout_no_wrap(
+                            row.symbol.clone(),
+                            theme.text_font(),
+                            sym_color,
+                        );
+                        let left_x = cols[0].left() + theme.spacing.md;
+                        ui.painter().with_clip_rect(cols[0]).galley(
+                            pos2(left_x, cols[0].center().y - sym_galley.size().y * 0.5),
+                            sym_galley.clone(),
+                            sym_color,
+                        );
+                        let chip = TagChip {
+                            label: note.text.to_string(),
+                            tone: TagTone::Warning,
+                        };
+                        let _ = paint_tag_chip(
+                            ui.painter(),
+                            theme,
+                            left_x + sym_galley.size().x + theme.spacing.sm,
+                            cols[0].center().y,
+                            cols[0].right() - theme.spacing.xs,
+                            &chip,
+                            false,
+                        );
+                    } else {
+                        paint_clipped_text(
+                            ui.painter(),
+                            cols[0],
+                            &row.symbol,
+                            theme.text_font(),
+                            sym_color,
+                            false,
+                            theme.spacing.md,
+                        );
+                    }
                     paint_clipped_text(
                         ui.painter(),
                         cols[1],
@@ -525,6 +587,11 @@ pub fn show_watchlist_module(
                     );
                 }
 
+                let row_resp = if let Some(note) = &row.status_note {
+                    row_resp.on_hover_text(&note.tooltip)
+                } else {
+                    row_resp
+                };
                 if remove_resp.clicked() {
                     actions.push(Action::WatchlistRemoveSymbol {
                         view_id: view_id.to_owned(),
@@ -547,7 +614,7 @@ pub fn show_watchlist_module(
         });
 }
 
-pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
+pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &mut ViewCache) {
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let Some(account_view) = state.active_account_view() else {
@@ -560,10 +627,16 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     };
 
     let status = &account_view.positions.status;
-    let banner = stream_banner(status);
-    let dimmed = banner.is_some();
+    let stream_b = stream_banner(status);
+    let link_b = if stream_b.is_none() {
+        account_link_banner(account_view)
+    } else {
+        None
+    };
+    let active_banner = stream_b.as_ref().or(link_b.as_ref());
+    let dimmed = stream_b.is_some() || link_b.as_ref().is_some_and(|b| b.tone != BannerTone::Quiet);
 
-    if let Some(b) = &banner {
+    if let Some(b) = active_banner {
         show_stream_banner(ui, theme, b);
     }
 
@@ -612,7 +685,7 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     show_table_header(ui, theme, COLS);
 
     let (tz, today) = state.display_clock();
-    let rows = build_position_rows(
+    let rows = cache.position_rows(
         &account_view.positions.items,
         state.show_closed_positions,
         &tz,
@@ -620,8 +693,8 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     );
 
     if rows.is_empty() {
-        if let Some(b) = &banner {
-            show_centered_message(ui, theme, b.text);
+        if let Some(b) = &stream_b {
+            show_centered_message(ui, theme, b.text.as_ref());
         } else if *status == StreamStatus::Loading {
             show_centered_message(ui, theme, "Loading...");
         } else if state.show_closed_positions {
@@ -773,7 +846,7 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
         });
 }
 
-pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
+pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &mut ViewCache) {
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let Some(account_view) = state.active_account_view() else {
@@ -785,13 +858,19 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
         return;
     };
 
-    let banner = worst_stream_banner([
+    let stream_b = worst_stream_banner([
         &account_view.orders.status,
         &account_view.external_orders.status,
     ]);
-    let dimmed = banner.is_some();
+    let link_b = if stream_b.is_none() {
+        account_link_banner(account_view)
+    } else {
+        None
+    };
+    let active_banner = stream_b.as_ref().or(link_b.as_ref());
+    let dimmed = stream_b.is_some() || link_b.as_ref().is_some_and(|b| b.tone != BannerTone::Quiet);
 
-    if let Some(b) = &banner {
+    if let Some(b) = active_banner {
         show_stream_banner(ui, theme, b);
     }
 
@@ -850,7 +929,7 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     show_table_header(ui, theme, COLS);
 
     let (tz, today) = state.display_clock();
-    let rows = build_order_rows(
+    let rows = cache.order_rows(
         &account_view.orders.items,
         &account_view.external_orders.items,
         state.order_filter,
@@ -859,10 +938,10 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     );
 
     if rows.is_empty() {
-        if let Some(b) = &banner {
-            show_centered_message(ui, theme, b.text);
-        } else if account_view.orders.status == StreamStatus::Loading
-            && account_view.external_orders.status == StreamStatus::Loading
+        if let Some(b) = &stream_b {
+            show_centered_message(ui, theme, b.text.as_ref());
+        } else if !account_view.orders.status.is_current()
+            || !account_view.external_orders.status.is_current()
         {
             show_centered_message(ui, theme, "Loading...");
         } else {
@@ -1073,8 +1152,10 @@ pub fn show_account_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
             let area = ui.available_rect_before_wrap();
             let col_gap = theme.spacing.xl * 2.5;
             let row_h = theme.sizes.table_row_height;
-            let col_w = ((area.width() - col_gap - theme.spacing.lg * 2.0) * 0.5)
-                .clamp(160.0, theme.sizes.account_col_max_width);
+            let col_w = ((area.width() - col_gap - theme.spacing.lg * 2.0) * 0.5).clamp(
+                theme.sizes.account_col_min_width,
+                theme.sizes.account_col_max_width,
+            );
             let row_sep = Stroke::new(
                 theme.sizes.border_width,
                 theme.colors.border.gamma_multiply(0.45),

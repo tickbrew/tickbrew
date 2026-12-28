@@ -1,6 +1,7 @@
 //! Pure display, filtering, ordering, decimal arithmetic, and feed-selection rules (no egui painting).
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -10,7 +11,7 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, Bar, QuoteView, StreamStatus, Workspace, WorkspaceOp,
+    AccountLink, AccountView, Bar, ListView, QuoteView, StreamStatus, Workspace, WorkspaceOp,
     types::{ExternalOrder, InstrumentEntry, Order, OrderCustody, OrderOutcome, Position},
 };
 
@@ -35,13 +36,14 @@ pub enum PnlSign {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BannerTone {
+    Quiet,
     Warning,
     Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamBanner {
-    pub text: &'static str,
+    pub text: Cow<'static, str>,
     pub tooltip: String,
     pub tone: BannerTone,
 }
@@ -91,7 +93,187 @@ pub struct WatchlistRow {
     pub spread: String,
     pub is_bound: bool,
     pub is_stale: bool,
+    pub status_note: Option<StreamBanner>,
     pub accessible_name: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstrumentIndex {
+    pub by_key: BTreeMap<String, Arc<InstrumentEntry>>,
+    pub default_keys: Vec<String>,
+}
+
+impl InstrumentIndex {
+    pub fn build(account_instruments: &[Arc<InstrumentEntry>]) -> Self {
+        let mut by_key = BTreeMap::new();
+        let mut default_keys =
+            Vec::with_capacity(account_instruments.len().min(WATCHLIST_DEFAULT_LIMIT));
+        for (idx, entry) in account_instruments.iter().enumerate() {
+            let key = kind_symbol_of_instrument(&entry.path)
+                .map(str::to_owned)
+                .unwrap_or_else(|| instrument_key(&entry.kind, &entry.symbol));
+            if idx < WATCHLIST_DEFAULT_LIMIT {
+                default_keys.push(key.clone());
+            }
+            by_key.insert(key, Arc::clone(entry));
+        }
+        Self {
+            by_key,
+            default_keys,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ViewBuildCounts {
+    pub positions: u64,
+    pub orders: u64,
+    pub instruments: u64,
+    pub search: u64,
+}
+
+struct PositionsCache {
+    items: Arc<Vec<Arc<Position>>>,
+    include_closed: bool,
+    tz: TimeZone,
+    today: Date,
+    rows: Vec<PositionRow>,
+}
+
+struct OrdersCache {
+    orders: Arc<Vec<Arc<Order>>>,
+    external_orders: Arc<Vec<Arc<ExternalOrder>>>,
+    filter: OrderFilter,
+    tz: TimeZone,
+    today: Date,
+    rows: Vec<OrderRow>,
+}
+
+struct InstrumentsCache {
+    items: Arc<Vec<Arc<InstrumentEntry>>>,
+    index: InstrumentIndex,
+}
+
+struct SearchCache {
+    items: Arc<Vec<Arc<InstrumentEntry>>>,
+    query: String,
+    limit: usize,
+    hits: Vec<Arc<InstrumentEntry>>,
+}
+
+/// Per-frame memoization for derived view rows, instrument lookup maps, and symbol search results.
+#[derive(Default)]
+pub struct ViewCache {
+    positions: Option<PositionsCache>,
+    orders: Option<OrdersCache>,
+    instruments: Option<InstrumentsCache>,
+    search: Option<SearchCache>,
+    counts: ViewBuildCounts,
+}
+
+impl ViewCache {
+    pub fn counts(&self) -> ViewBuildCounts {
+        self.counts
+    }
+
+    pub fn position_rows(
+        &mut self,
+        items: &Arc<Vec<Arc<Position>>>,
+        include_closed: bool,
+        tz: &TimeZone,
+        today: Date,
+    ) -> &[PositionRow] {
+        let hit = self.positions.as_ref().is_some_and(|c| {
+            Arc::ptr_eq(&c.items, items)
+                && c.include_closed == include_closed
+                && c.today == today
+                && c.tz == *tz
+        });
+        if !hit {
+            let rows = build_position_rows(items, include_closed, tz, today);
+            self.positions = Some(PositionsCache {
+                items: Arc::clone(items),
+                include_closed,
+                tz: tz.clone(),
+                today,
+                rows,
+            });
+            self.counts.positions += 1;
+        }
+        &self.positions.as_ref().expect("populated").rows
+    }
+
+    pub fn order_rows(
+        &mut self,
+        orders: &Arc<Vec<Arc<Order>>>,
+        external_orders: &Arc<Vec<Arc<ExternalOrder>>>,
+        filter: OrderFilter,
+        tz: &TimeZone,
+        today: Date,
+    ) -> &[OrderRow] {
+        let hit = self.orders.as_ref().is_some_and(|c| {
+            Arc::ptr_eq(&c.orders, orders)
+                && Arc::ptr_eq(&c.external_orders, external_orders)
+                && c.filter == filter
+                && c.today == today
+                && c.tz == *tz
+        });
+        if !hit {
+            let rows = build_order_rows(orders, external_orders, filter, tz, today);
+            self.orders = Some(OrdersCache {
+                orders: Arc::clone(orders),
+                external_orders: Arc::clone(external_orders),
+                filter,
+                tz: tz.clone(),
+                today,
+                rows,
+            });
+            self.counts.orders += 1;
+        }
+        &self.orders.as_ref().expect("populated").rows
+    }
+
+    pub fn instrument_index(&mut self, items: &Arc<Vec<Arc<InstrumentEntry>>>) -> &InstrumentIndex {
+        let hit = self
+            .instruments
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.items, items));
+        if !hit {
+            let index = InstrumentIndex::build(items);
+            self.instruments = Some(InstrumentsCache {
+                items: Arc::clone(items),
+                index,
+            });
+            self.counts.instruments += 1;
+        }
+        &self.instruments.as_ref().expect("populated").index
+    }
+
+    pub fn search_hits(
+        &mut self,
+        items: &Arc<Vec<Arc<InstrumentEntry>>>,
+        query: &str,
+        limit: usize,
+    ) -> &[Arc<InstrumentEntry>] {
+        let hit = self
+            .search
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.items, items) && c.query == query && c.limit == limit);
+        if !hit {
+            let hits = search_instruments(items, query, limit)
+                .into_iter()
+                .cloned()
+                .collect();
+            self.search = Some(SearchCache {
+                items: Arc::clone(items),
+                query: query.to_owned(),
+                limit,
+                hits,
+            });
+            self.counts.search += 1;
+        }
+        &self.search.as_ref().expect("populated").hits
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -646,30 +828,38 @@ pub fn build_watchlist_rows(
     account_instruments: &[Arc<InstrumentEntry>],
     quotes: &BTreeMap<String, QuoteView>,
 ) -> Vec<WatchlistRow> {
-    let by_key: BTreeMap<String, &Arc<InstrumentEntry>> = account_instruments
-        .iter()
-        .map(|entry| {
-            let key = kind_symbol_of_instrument(&entry.path)
-                .map(str::to_owned)
-                .unwrap_or_else(|| instrument_key(&entry.kind, &entry.symbol));
-            (key, entry)
-        })
-        .collect();
+    let index = InstrumentIndex::build(account_instruments);
+    build_watchlist_rows_indexed(
+        view_settings,
+        bound_instrument,
+        selected_account,
+        &index,
+        false,
+        quotes,
+    )
+}
 
-    let keys = parse_watchlist_symbols(view_settings)
-        .unwrap_or_else(|| default_watchlist_keys(account_instruments));
+pub fn build_watchlist_rows_indexed(
+    view_settings: Option<&Value>,
+    bound_instrument: Option<&str>,
+    selected_account: &str,
+    index: &InstrumentIndex,
+    instruments_current: bool,
+    quotes: &BTreeMap<String, QuoteView>,
+) -> Vec<WatchlistRow> {
+    let keys = parse_watchlist_symbols(view_settings).unwrap_or_else(|| index.default_keys.clone());
 
     let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
-        let (instrument_path, symbol) = match by_key.get(&key) {
-            Some(entry) => (entry.path.clone(), entry.symbol.clone()),
+        let (instrument_path, symbol, in_account_list) = match index.by_key.get(&key) {
+            Some(entry) => (entry.path.clone(), entry.symbol.clone(), true),
             None => {
                 let path = canonical_instrument_path(selected_account, &key);
                 let sym = key
                     .split_once('/')
                     .map(|(_, s)| decode_segment(s))
                     .unwrap_or_else(|| decode_segment(&key));
-                (path, sym)
+                (path, sym, false)
             }
         };
 
@@ -682,14 +872,32 @@ pub fn build_watchlist_rows(
             None => ("—".to_owned(), "—".to_owned(), "—".to_owned()),
         };
 
+        let status_note = match quote_view.map(|qv| &qv.status) {
+            Some(
+                status @ (StreamStatus::NotAvailable { .. }
+                | StreamStatus::Removed
+                | StreamStatus::Forbidden
+                | StreamStatus::Failed { .. }),
+            ) => stream_banner(status),
+            None if instruments_current && !in_account_list => Some(StreamBanner {
+                text: Cow::Borrowed("Not available"),
+                tooltip: "Instrument is not available on this account".to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            _ => None,
+        };
+
         let is_bound = bound_instrument == Some(instrument_path.as_str());
-        let is_stale = quote_view.is_some_and(|qv| qv.status.is_stale());
+        let is_stale = quote_view.is_some_and(|qv| qv.status.is_stale()) || status_note.is_some();
 
         let mut accessible = format!("{symbol} bid {bid} ask {ask} spread {spread}");
         if is_bound {
             accessible.push_str(" bound");
         }
-        if is_stale {
+        if let Some(note) = &status_note {
+            accessible.push(' ');
+            accessible.push_str(&note.text);
+        } else if is_stale {
             accessible.push_str(" stale");
         }
 
@@ -702,6 +910,7 @@ pub fn build_watchlist_rows(
             spread,
             is_bound,
             is_stale,
+            status_note,
             accessible_name: accessible,
         });
     }
@@ -739,30 +948,97 @@ pub fn stream_banner(status: &StreamStatus) -> Option<StreamBanner> {
     match status {
         StreamStatus::Loading | StreamStatus::Current => None,
         StreamStatus::LinkLost { cause } => Some(StreamBanner {
-            text: "Link lost - last known data",
+            text: Cow::Borrowed("Link lost - last known data"),
             tooltip: cause.to_string(),
             tone: BannerTone::Warning,
         }),
         StreamStatus::NotAvailable { cause } => Some(StreamBanner {
-            text: "Not available",
+            text: Cow::Borrowed("Not available"),
             tooltip: cause.to_string(),
             tone: BannerTone::Warning,
         }),
         StreamStatus::Forbidden => Some(StreamBanner {
-            text: "Access revoked",
+            text: Cow::Borrowed("Access revoked"),
             tooltip: "Grant was revoked (4403)".to_owned(),
             tone: BannerTone::Error,
         }),
         StreamStatus::Removed => Some(StreamBanner {
-            text: "Not available",
+            text: Cow::Borrowed("Not available"),
             tooltip: "Stream was removed (4404)".to_owned(),
             tone: BannerTone::Warning,
         }),
         StreamStatus::Failed { cause } => Some(StreamBanner {
-            text: "Cannot be read",
+            text: Cow::Borrowed("Cannot be read"),
             tooltip: cause.to_string(),
             tone: BannerTone::Error,
         }),
+    }
+}
+
+/// S6 account link strip for modules whose data depends on the venue link (Positions, Orders).
+/// `catching_up` (while connected) is quiet but visible; `unknown`, `incomplete`, and
+/// `connected: false` carry a warning strip with the cause.
+pub fn account_link_banner(view: &AccountView) -> Option<StreamBanner> {
+    match view.account_link() {
+        AccountLink::NoneReported => None,
+        AccountLink::Current(link) => match (link.state.as_str(), link.connected) {
+            ("current", true) => None,
+            ("catching_up", true) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: catching up"),
+                tooltip: "Venue link is catching up; some updates may be missing (connected)."
+                    .to_owned(),
+                tone: BannerTone::Quiet,
+            }),
+            ("catching_up", false) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: catching up — disconnected"),
+                tooltip: "Venue link is catching up; some updates may be missing (disconnected)."
+                    .to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            ("incomplete", true) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: incomplete — state differs from venue"),
+                tooltip: "Venue link is incomplete; state differs from venue (connected)."
+                    .to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            ("incomplete", false) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: incomplete — disconnected"),
+                tooltip: "Venue link is incomplete; state differs from venue (disconnected)."
+                    .to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            ("unknown", true) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: unknown — venue state unconfirmed"),
+                tooltip: "Venue link is unknown (connected).".to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            ("unknown", false) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: unknown — disconnected"),
+                tooltip: "Venue link is unknown (disconnected).".to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            ("current", false) => Some(StreamBanner {
+                text: Cow::Borrowed("Account link: disconnected — venue connection is down"),
+                tooltip: "Venue link state is current, but the connection is down.".to_owned(),
+                tone: BannerTone::Warning,
+            }),
+            (other, true) => Some(StreamBanner {
+                text: Cow::Owned(format!("Account link: {other}")),
+                tooltip: format!("Venue link state: {other} (connected)."),
+                tone: BannerTone::Warning,
+            }),
+            (other, false) => Some(StreamBanner {
+                text: Cow::Owned(format!("Account link: {other} — disconnected")),
+                tooltip: format!("Venue link state: {other} (disconnected)."),
+                tone: BannerTone::Warning,
+            }),
+        },
+        AccountLink::Stale { link, status } => {
+            let mut banner = stream_banner(status)?;
+            banner.tooltip = format!("{} (last known link: {})", banner.tooltip, link.state);
+            Some(banner)
+        }
+        AccountLink::Unavailable(status) => stream_banner(status),
     }
 }
 
@@ -802,7 +1078,7 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
             let text = if worst.text == "Link lost - last known data" {
                 "Gateway lost".to_owned()
             } else {
-                worst.text.to_owned()
+                worst.text.into_owned()
             };
             Some(AccountLinkBadge {
                 accessible_name: format!("Account link: {text}"),
@@ -864,7 +1140,7 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
                 StreamStatus::LinkLost { .. } => "Gateway lost".to_owned(),
                 _ => banner
                     .as_ref()
-                    .map(|b| b.text.to_owned())
+                    .map(|b| b.text.to_string())
                     .unwrap_or_else(|| link.state.clone()),
             };
             let cause = banner
@@ -882,7 +1158,7 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
             let banner = stream_banner(status)?;
             let text = match status {
                 StreamStatus::LinkLost { .. } => "Gateway lost".to_owned(),
-                _ => banner.text.to_owned(),
+                _ => banner.text.into_owned(),
             };
             Some(AccountLinkBadge {
                 accessible_name: format!("Account link: {text}"),
@@ -1010,7 +1286,11 @@ pub fn build_position_rows(
                 }
             };
 
-            let quantity = if !p.quantity.is_empty() {
+            let quantity = if p.state == "mixed"
+                && let Some(sides) = &p.sides
+            {
+                format!("L {} / S {}", sides.long.quantity, sides.short.quantity)
+            } else if !p.quantity.is_empty() {
                 p.quantity.clone()
             } else if let Some(sides) = &p.sides {
                 format!("L {} / S {}", sides.long.quantity, sides.short.quantity)
@@ -1520,7 +1800,7 @@ pub fn build_account_summary(
             }
             AccountLink::Unavailable(status) => (
                 stream_banner(status)
-                    .map(|b| b.text.to_owned())
+                    .map(|b| b.text.into_owned())
                     .unwrap_or_else(|| "Unavailable".to_owned()),
                 BadgeTone::Warning,
                 "Down".to_owned(),
@@ -1528,22 +1808,18 @@ pub fn build_account_summary(
             ),
         };
 
-    let open_positions =
-        if view.positions.status == StreamStatus::Loading && view.positions.items.is_empty() {
-            "—".to_owned()
-        } else {
-            open_positions_count(&view.positions.items).to_string()
-        };
-
-    let working_orders = if view.orders.status == StreamStatus::Loading
-        && view.external_orders.status == StreamStatus::Loading
-        && view.orders.items.is_empty()
-        && view.external_orders.items.is_empty()
-    {
-        "—".to_owned()
+    let open_positions = if stream_has_known_count(&view.positions) {
+        open_positions_count(&view.positions.items).to_string()
     } else {
-        working_orders_count(&view.orders.items, &view.external_orders.items).to_string()
+        "—".to_owned()
     };
+
+    let working_orders =
+        if stream_has_known_count(&view.orders) && stream_has_known_count(&view.external_orders) {
+            working_orders_count(&view.orders.items, &view.external_orders.items).to_string()
+        } else {
+            "—".to_owned()
+        };
 
     let banner = worst_stream_banner([
         &view.balance.status,
@@ -1576,6 +1852,10 @@ pub fn build_account_summary(
     }
 }
 
+fn stream_has_known_count<T>(stream: &ListView<T>) -> bool {
+    stream.status.is_current() || (stream.status.is_stale() && !stream.items.is_empty())
+}
+
 /// Length of one bar of a top bar interval such as `5m`, `4h` or `1D`; one minute when it cannot be read.
 pub fn interval_ns(interval: &str) -> u64 {
     let digits = interval.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -1594,34 +1874,52 @@ pub fn interval_ns(interval: &str) -> u64 {
         .unwrap_or(60 * 1_000_000_000)
 }
 
-/// Legend values of one bar, with its own change from open to close.
+/// A decimal as it is shown at `places` decimals, with the sign of the rounded value: a rounded zero has no minus.
+fn signed_decimal(value: Decimal, places: usize) -> String {
+    let shown = value.round_dp(places as u32);
+    if shown.is_zero() {
+        format!("+{:.places$}", Decimal::ZERO)
+    } else if shown.is_sign_negative() {
+        format!("{shown:.places$}")
+    } else {
+        format!("+{shown:.places$}")
+    }
+}
+
+/// The most decimals among the four prices of one bar: the precision to show it with when the instrument is unknown.
+pub fn bar_precision(bar: &Bar) -> u8 {
+    let scale = [bar.open, bar.high, bar.low, bar.close]
+        .iter()
+        .map(Decimal::scale)
+        .max()
+        .unwrap_or(0);
+    u8::try_from(scale).unwrap_or(u8::MAX)
+}
+
+/// Legend values of one bar, with its own change from open to close. A percentage needs a positive open.
 pub fn bar_legend(bar: &Bar, precision: u8) -> String {
     let p = usize::from(precision);
-    let change = bar.close - bar.open;
-    let sign = if change.is_sign_negative() { "" } else { "+" };
+    let change = bar.close.checked_sub(bar.open);
+    let change_text = change.map_or_else(|| "—".to_owned(), |change| signed_decimal(change, p));
     let percent = change
-        .checked_div(bar.open)
-        .map(|ratio| {
-            format!(
-                " ({sign}{:.2}%)",
-                (ratio * Decimal::ONE_HUNDRED).round_dp(2)
-            )
-        })
+        .filter(|_| bar.open > Decimal::ZERO)
+        .and_then(|change| change.checked_div(bar.open))
+        .and_then(|ratio| ratio.checked_mul(Decimal::ONE_HUNDRED))
+        .map(|percent| format!(" ({}%)", signed_decimal(percent, 2)))
         .unwrap_or_default();
     let partial = if bar.partial { "  Partial bar" } else { "" };
     format!(
-        "O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$}  {sign}{change:.p$}{percent}{partial}",
+        "O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$}  {change_text}{percent}{partial}",
         bar.open, bar.high, bar.low, bar.close
     )
 }
 
-pub fn bars_since_text(since_ns: u64, price_side: &str, tz: &TimeZone) -> String {
-    let time = i64::try_from(since_ns)
-        .ok()
-        .and_then(|ns| Timestamp::from_nanosecond(i128::from(ns)).ok())
-        .map(|ts| ts.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "—".to_owned());
-    format!("Bars since {time} - {price_side}")
+/// The time of the oldest quote the bars are built from, with its date when it is not today's.
+pub fn bars_since_text(since_ns: u64, price_side: &str, tz: &TimeZone, today: Date) -> String {
+    format!(
+        "Bars since {} - {price_side}",
+        format_timestamp_ns(since_ns, tz, today)
+    )
 }
 
 /// One price of the selected account on the chart of an instrument. It only informs.
@@ -1645,15 +1943,39 @@ fn chart_line(
     old: bool,
 ) -> Option<ChartLine> {
     let decimal = Decimal::from_str_exact(price.trim()).ok()?;
-    let mark = if old { " old data" } else { "" };
+    let title = if old {
+        format!("{title} · Old data")
+    } else {
+        title
+    };
     Some(ChartLine {
         price: decimal,
-        accessible_name: format!("Chart line {title} at {price}{mark}"),
+        accessible_name: format!("Chart line {title} at {price}"),
         title,
         tone: if unsettled { SideTone::Warning } else { tone },
         unsettled,
         old,
     })
+}
+
+/// States of an order the Gateway reports as working (`docs/gateway-api-v1.md` § Orders). Any other state, one this
+/// client does not know included, is not shown as settled.
+fn is_settled_working_state(state: &str) -> bool {
+    matches!(
+        state,
+        "submitted"
+            | "accepted"
+            | "triggered"
+            | "partially_filled"
+            | "emulated"
+            | "released"
+            | "working"
+    )
+}
+
+fn has_unknown_tag(tags: &[&TagChip]) -> bool {
+    tags.iter()
+        .any(|tag| tag.label.split(" · ").any(|part| part == "Unknown"))
 }
 
 fn with_tags(mut title: String, tags: &[&TagChip]) -> String {
@@ -1674,6 +1996,7 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
             continue;
         }
         let tags: Vec<&TagChip> = row.kind_tags.iter().chain(&row.owner_tag).collect();
+        let unsettled = has_unknown_tag(&tags);
         let sides = view
             .positions
             .items
@@ -1688,21 +2011,43 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
                 ] {
                     if let Some(price) = &side.avg_px_open {
                         let title = with_tags(format!("{label} {}", side.quantity), &tags);
-                        lines.extend(chart_line(price, title, tone, false, old));
+                        lines.extend(chart_line(price, title, tone, unsettled, old));
                     }
                 }
             }
             None => {
                 let title = with_tags(format!("{} {}", row.side_label, row.quantity), &tags);
-                lines.extend(chart_line(&row.avg_entry, title, row.side_tone, false, old));
+                lines.extend(chart_line(
+                    &row.avg_entry,
+                    title,
+                    row.side_tone,
+                    unsettled,
+                    old,
+                ));
             }
         }
     }
 
-    for (rows, status) in [
+    // A netting record with a leg whose outcome is unknown is not settled, whatever its own state says.
+    let netting_unknown: BTreeSet<&str> = view
+        .orders
+        .items
+        .iter()
+        .filter(|order| {
+            order.netting.as_ref().is_some_and(|netting| {
+                netting
+                    .legs
+                    .iter()
+                    .any(|leg| leg.status.as_deref() == Some("unknown"))
+            })
+        })
+        .map(|order| order.command_id.as_str())
+        .collect();
+    for (rows, status, netting_unknown) in [
         (
             build_order_rows(&view.orders.items, &[], OrderFilter::Working, tz, today),
             &view.orders.status,
+            netting_unknown,
         ),
         (
             build_order_rows(
@@ -1713,14 +2058,18 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
                 today,
             ),
             &view.external_orders.status,
+            BTreeSet::new(),
         ),
     ] {
         let old = !status.is_current();
         for row in rows.iter().filter(|row| row.symbol == symbol) {
             let tags: Vec<&TagChip> = row.tags.iter().collect();
-            let unsettled = tags
-                .iter()
-                .any(|tag| matches!(tag.label.as_str(), "Unknown" | "Pending" | "Local inactive"));
+            let unsettled = has_unknown_tag(&tags)
+                || tags
+                    .iter()
+                    .any(|tag| matches!(tag.label.as_str(), "Pending" | "Local inactive"))
+                || !is_settled_working_state(&row.state)
+                || netting_unknown.contains(row.id.as_str());
             let title = with_tags(
                 format!("{} {} {}", row.side_label, row.order_type, row.quantity),
                 &tags,

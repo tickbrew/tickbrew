@@ -564,6 +564,7 @@ fn panic_close_snapshots_confirmation_done_and_unknown_1440x900() {
         user: "trader".to_owned(),
         account: ACC.to_owned(),
         title: "49906084".to_owned(),
+        session: 0,
     };
     let mut images = Vec::new();
     for (mode, suffix) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {

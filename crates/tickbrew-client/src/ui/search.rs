@@ -5,14 +5,19 @@ use egui::{
 
 use crate::{
     rules::{
-        SYMBOL_SEARCH_LIMIT, instrument_key, kind_symbol_of_instrument, search_instruments,
-        stream_banner,
+        SYMBOL_SEARCH_LIMIT, ViewCache, instrument_key, kind_symbol_of_instrument, stream_banner,
     },
     state::{Action, AppState, SymbolSearchTarget},
     theme::Theme,
 };
 
-pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut Ui,
+    state: &mut AppState,
+    theme: &Theme,
+    cache: &mut ViewCache,
+    actions: &mut Vec<Action>,
+) {
     if state.symbol_search.is_none() {
         return;
     }
@@ -24,6 +29,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
     let inst_status = state
         .active_account_view()
         .map(|v| v.instruments.status.clone());
+
+    let link_group_missing = match state.symbol_search.as_ref().map(|s| &s.target) {
+        Some(SymbolSearchTarget::BindLinkGroup { group_id }) => !state
+            .workspace
+            .layout
+            .link_groups
+            .iter()
+            .any(|g| g.id == *group_id),
+        _ => false,
+    };
 
     let screen = ui.ctx().content_rect();
     let mut should_close = false;
@@ -116,7 +131,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                         search.selected_index = 0;
                     }
 
-                    let hits = search_instruments(&instruments, &search.query, SYMBOL_SEARCH_LIMIT);
+                    if link_group_missing {
+                        ui.label(
+                            RichText::new("No link group in workspace")
+                                .font(theme.small_font())
+                                .color(theme.colors.warning),
+                        );
+                    }
+
+                    let hits = cache.search_hits(&instruments, &search.query, SYMBOL_SEARCH_LIMIT);
 
                     if !hits.is_empty() {
                         if down {
@@ -127,8 +150,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                         }
                         search.selected_index = search.selected_index.min(hits.len() - 1);
 
-                        if enter {
-                            let entry = hits[search.selected_index];
+                        if enter && !link_group_missing {
+                            let entry = &hits[search.selected_index];
                             let key = kind_symbol_of_instrument(&entry.path)
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| instrument_key(&entry.kind, &entry.symbol));
@@ -174,7 +197,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                             .show_rows(ui, row_h, hits.len(), |ui, range| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for idx in range {
-                                    let entry = hits[idx];
+                                    let entry = &hits[idx];
                                     let is_selected = idx == selected_idx;
                                     let (rect, resp) = ui.allocate_exact_size(
                                         vec2(ui.available_width(), row_h),
@@ -204,7 +227,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                                             );
                                             let bar = Rect::from_min_max(
                                                 rect.min,
-                                                pos2(rect.left() + 2.0, rect.bottom()),
+                                                pos2(
+                                                    rect.left() + theme.sizes.selection_bar_width,
+                                                    rect.bottom(),
+                                                ),
                                             );
                                             ui.painter().rect_filled(bar, 0.0, theme.colors.accent);
                                         } else if resp.hovered() {
@@ -247,9 +273,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                                         );
 
                                         if !desc.is_empty() {
-                                            let desc_left = left_x + 110.0;
+                                            let desc_left =
+                                                left_x + theme.sizes.search_symbol_col_width;
                                             let desc_right = kind_x - theme.spacing.md;
-                                            if desc_right > desc_left + 20.0 {
+                                            if desc_right
+                                                > desc_left + theme.sizes.search_desc_min_width
+                                            {
                                                 let clip = Rect::from_min_max(
                                                     pos2(desc_left, rect.top()),
                                                     pos2(desc_right, rect.bottom()),
@@ -272,7 +301,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                                         }
                                     }
 
-                                    if resp.clicked() {
+                                    if resp.clicked() && !link_group_missing {
                                         let key = kind_symbol_of_instrument(&entry.path)
                                             .map(str::to_owned)
                                             .unwrap_or_else(|| {

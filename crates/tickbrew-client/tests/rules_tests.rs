@@ -1,15 +1,17 @@
 //! Pure rule tests (K5a) using real Gateway JSON bodies decoded through `tickbrew-client-core` stores.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Duration};
 
 use jiff::{civil::date, tz::TimeZone};
+use rust_decimal::Decimal;
 use serde_json::json;
 use tickbrew_client::{
     rules::{
         BadgeTone, BannerTone, OrderFilter, PnlSign, PriceDirection, QuoteFlashState,
         SYMBOL_SEARCH_LIMIT, SideTone, TagTone, WATCHLIST_DEFAULT_LIMIT, account_link_badge,
-        build_account_summary, build_order_rows, build_position_rows, build_watchlist_rows,
-        compare_decimal_price, decimal_spread, extract_group_symbol_targets, format_timestamp_ns,
+        bar_legend, bar_precision, bars_since_text, build_account_summary, build_order_rows,
+        build_position_rows, build_watchlist_rows, chart_lines, compare_decimal_price,
+        decimal_spread, extract_group_symbol_targets, format_timestamp_ns,
         initial_selected_account, instrument_key, pnl_sign, rebind_ops_for_account,
         required_quote_instruments, search_instruments, stream_banner, unbind_other_account_ops,
         watchlist_add_symbol_settings, watchlist_remove_symbol_settings, worst_stream_banner,
@@ -17,7 +19,7 @@ use tickbrew_client::{
     state::AccountOption,
 };
 use tickbrew_client_core::{
-    AccountStore, AccountStream, ApiError, ClientError, QuoteStore, StreamStatus, WatchEvent,
+    AccountStore, AccountStream, ApiError, Bar, ClientError, QuoteStore, StreamStatus, WatchEvent,
     Workspace, WorkspaceOp,
     types::{InstrumentEntry, Instruments},
 };
@@ -502,6 +504,12 @@ fn rule5_positions_filtering_owner_tags_unrealized_pnl_virtual_mixed_and_unknown
     let kind_labels: Vec<&str> = xau.kind_tags.iter().map(|t| t.label.as_str()).collect();
     assert!(kind_labels.contains(&"Virtual"));
     assert!(kind_labels.contains(&"Mixed"));
+    assert_eq!(xau.quantity, "L 3 / S 1");
+    assert!(
+        xau.accessible_name.contains("L 3 / S 1"),
+        "mixed position accessible name must show both sides: {}",
+        xau.accessible_name
+    );
     assert_eq!(xau.unrealized_pnl, "85.20");
     assert_eq!(xau.unrealized_sign, Some(PnlSign::Positive));
     assert_eq!(xau.realized_sign, Some(PnlSign::Negative));
@@ -794,4 +802,426 @@ fn rule9_local_time_format_today_vs_other_day() {
     );
 
     assert_eq!(format_timestamp_ns(0, &tz, today), "—");
+}
+
+fn dec(text: &str) -> Decimal {
+    Decimal::from_str(text).unwrap()
+}
+
+fn chart_account() -> AccountStore {
+    let ts = 1_766_599_200_000_000_000_u64;
+    let mut store = AccountStore::new(ACC_A);
+    let position = |id: &str, side: &str, price: &str, owner: &str, state: &str| {
+        json!({"position_id": id, "path": ACC_A, "symbol": "EURUSD", "state": state, "side": side,
+            "quantity": "10000", "avg_px_open": price, "owner": owner, "ts_opened": ts, "ts_event": ts})
+    };
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": [
+            position("P-1", "long", "1.08000", "tickbrew", "open"),
+            position("P-2", "short", "1.09000", "unknown", "open"),
+            position("P-3", "long", "1.07000", "tickbrew", "unknown"),
+        ]})),
+    );
+    let order = |id: &str, price: &str, state: &str, extra: serde_json::Value| {
+        let mut order = json!({"command_id": id, "path": ACC_A, "symbol": "EURUSD", "side": "buy",
+            "order_type": "limit", "quantity": "1", "price": price, "state": state, "custody": "venue"});
+        for (key, value) in extra.as_object().unwrap() {
+            order[key] = value.clone();
+        }
+        order
+    };
+    let netting = |leg: &str| {
+        json!({"netting": {"status": "working", "legs": [
+            {"client_order_id": "L-1", "kind": "close", "quantity": "1", "status": leg}]}})
+    };
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": [
+            order("O-1", "1.00010", "accepted", json!({})),
+            order("O-2", "1.00020", "mystery", json!({})),
+            order("O-3", "1.00030", "pending_cancel", json!({})),
+            order("O-4", "1.00040", "working", netting("unknown")),
+            order("O-5", "1.00050", "working", netting("accepted")),
+            order("O-6", "1.00060", "unknown", json!({"unknown_reason": "engine_link_lost"})),
+            order("O-7", "1.00070", "emulated", json!({"custody": "local_inactive"})),
+            order("O-8", "1.00080", "partially_filled", json!({})),
+        ]})),
+    );
+    let external = |id: &str, price: &str, state: &str| {
+        json!({"path": ACC_A, "symbol": "EURUSD", "order_id": id, "owner": "external", "side": "buy",
+            "order_type": "limit", "quantity": "1", "filled_qty": "0", "price": price, "state": state,
+            "ts_event": ts})
+    };
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": [
+            external("EXT-1", "1.00090", "working"),
+            external("EXT-2", "1.00100", "mystery"),
+        ]})),
+    );
+    store
+}
+
+#[test]
+fn chart_lines_paint_only_what_is_settled_as_settled() {
+    let store = chart_account();
+    let lines = chart_lines(&store.view(), "EURUSD", &TimeZone::UTC, date(2025, 12, 24));
+    let line = |price: &str| {
+        let wanted = dec(price);
+        lines
+            .iter()
+            .find(|line| line.price == wanted)
+            .unwrap_or_else(|| panic!("no line at {price}: {lines:?}"))
+    };
+    // (price, unsettled, tone when settled)
+    let expected = [
+        ("1.08000", false, SideTone::Up),
+        ("1.09000", true, SideTone::Down),
+        ("1.07000", true, SideTone::Up),
+        ("1.00010", false, SideTone::Up),
+        ("1.00020", true, SideTone::Up),
+        ("1.00030", true, SideTone::Up),
+        ("1.00040", true, SideTone::Up),
+        ("1.00050", false, SideTone::Up),
+        ("1.00060", true, SideTone::Up),
+        ("1.00070", true, SideTone::Up),
+        ("1.00080", false, SideTone::Up),
+        ("1.00090", false, SideTone::Up),
+        ("1.00100", true, SideTone::Up),
+    ];
+    assert_eq!(lines.len(), expected.len(), "{lines:?}");
+    for (price, unsettled, tone) in expected {
+        let line = line(price);
+        assert_eq!(line.unsettled, unsettled, "{price}: {line:?}");
+        let tone = if unsettled { SideTone::Warning } else { tone };
+        assert_eq!(line.tone, tone, "{price}: {line:?}");
+        assert!(!line.old, "{price}");
+    }
+    assert_eq!(line("1.09000").title, "Short 10000 · Unknown");
+}
+
+#[test]
+fn chart_lines_of_an_old_stream_say_old_data_in_the_painted_title_and_in_the_name() {
+    let mut store = chart_account();
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_secs(1),
+        },
+    );
+    let lines = chart_lines(&store.view(), "EURUSD", &TimeZone::UTC, date(2025, 12, 24));
+    let at = |price: &str| {
+        let wanted = dec(price);
+        lines.iter().find(|line| line.price == wanted).unwrap()
+    };
+    let old = at("1.00010");
+    assert!(old.old);
+    assert_eq!(old.title, "Buy Limit 1 · Old data");
+    assert_eq!(
+        old.accessible_name,
+        "Chart line Buy Limit 1 · Old data at 1.00010"
+    );
+    // Another stream of the same account is current: nothing says old there.
+    let current = at("1.00090");
+    assert!(!current.old);
+    assert_eq!(current.title, "Buy Limit 1 · External");
+    assert_eq!(
+        current.accessible_name,
+        "Chart line Buy Limit 1 · External at 1.00090"
+    );
+    let position = at("1.08000");
+    assert!(!position.old);
+    assert_eq!(position.accessible_name, "Chart line Long 10000 at 1.08000");
+}
+
+#[test]
+fn bar_legend_survives_tiny_opens_and_never_prints_a_negative_zero_or_a_double_sign() {
+    let bar = |open: &str, close: &str| Bar {
+        start_ns: 0,
+        open: dec(open),
+        high: dec(open).max(dec(close)),
+        low: dec(open).min(dec(close)),
+        close: dec(close),
+        partial: false,
+    };
+    // 1e-28 as open: the change is a thousand trillion times the open, and times 100 does not fit.
+    let tiny = bar(
+        "0.0000000000000000000000000001",
+        "0.1000000000000000000000000001",
+    );
+    let legend = bar_legend(&tiny, 5);
+    assert!(legend.ends_with("+0.10000"), "{legend}");
+    // A fall that rounds to nothing shows no minus.
+    assert_eq!(
+        bar_legend(&bar("1.00000", "0.99999"), 5),
+        "O 1.00000  H 1.00000  L 0.99999  C 0.99999  -0.00001 (+0.00%)"
+    );
+    assert_eq!(
+        bar_legend(&bar("1.00000", "0.99999"), 2),
+        "O 1.00  H 1.00  L 0.99  C 0.99  +0.00 (+0.00%)"
+    );
+    assert_eq!(
+        bar_legend(&bar("1.0000", "0.9500"), 4),
+        "O 1.0000  H 1.0000  L 0.9500  C 0.9500  -0.0500 (-5.00%)"
+    );
+    // No percentage of an open that is not positive.
+    assert_eq!(
+        bar_legend(&bar("-1", "1"), 5),
+        "O -1.00000  H 1.00000  L -1.00000  C 1.00000  +2.00000"
+    );
+    assert_eq!(
+        bar_legend(&bar("0", "1"), 1),
+        "O 0.0  H 1.0  L 0.0  C 1.0  +1.0"
+    );
+    assert_eq!(
+        bar_legend(&bar("-2", "-3"), 0),
+        "O -2  H -2  L -3  C -3  -1"
+    );
+}
+
+#[test]
+fn item4_account_summary_shows_dash_when_stream_truth_unknown() {
+    let meta = &account_options()[1];
+
+    // Lost before first snapshot -> "—", never "0".
+    let mut lost_before = AccountStore::new(ACC_B);
+    for stream in [
+        AccountStream::Positions,
+        AccountStream::Orders,
+        AccountStream::ExternalOrders,
+    ] {
+        lost_before.apply(
+            stream,
+            WatchEvent::Resyncing {
+                cause: ClientError::ServerClosed,
+                wait: Duration::from_millis(100),
+            },
+        );
+    }
+    let s = build_account_summary(Some(meta), Some(&lost_before.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // Forbidden -> "—", never "0".
+    let mut forbidden = AccountStore::new(ACC_B);
+    forbidden.apply(AccountStream::Positions, WatchEvent::Forbidden);
+    forbidden.apply(AccountStream::Orders, WatchEvent::Forbidden);
+    forbidden.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&forbidden.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // Failed -> "—".
+    let mut failed = AccountStore::new(ACC_B);
+    failed.apply(
+        AccountStream::Positions,
+        WatchEvent::Failed(ClientError::Decode("bad".into())),
+    );
+    failed.apply(
+        AccountStream::Orders,
+        WatchEvent::Failed(ClientError::Decode("bad".into())),
+    );
+    failed.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&failed.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // NotAvailable -> "—".
+    let mut unavail = AccountStore::new(ACC_B);
+    unavail.apply(
+        AccountStream::Positions,
+        WatchEvent::NotAvailable {
+            cause: ClientError::NotFound(ApiError {
+                code: "not_found".into(),
+                message: "gone".into(),
+            }),
+            wait: Duration::from_millis(100),
+        },
+    );
+    unavail.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    unavail.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::NotAvailable {
+            cause: ClientError::NotFound(ApiError {
+                code: "not_found".into(),
+                message: "gone".into(),
+            }),
+            wait: Duration::from_millis(100),
+        },
+    );
+    let s = build_account_summary(Some(meta), Some(&unavail.view()));
+    assert_eq!(s.open_positions, "—");
+    assert_eq!(s.working_orders, "—");
+
+    // One order stream Current, the other still Loading -> working_orders is "—".
+    let mut partial_orders = AccountStore::new(ACC_B);
+    partial_orders.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    let s = build_account_summary(Some(meta), Some(&partial_orders.view()));
+    assert_eq!(s.working_orders, "—");
+
+    // LinkLost AFTER snapshot with records keeps the count.
+    let mut kept = AccountStore::new(ACC_B);
+    kept.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [{
+                "position_id": "P-1", "path": ACC_B, "symbol": "EURUSD", "state": "open",
+                "side": "long", "quantity": "1", "realized_pnl": "0", "currency": "EUR",
+                "ts_opened": 1, "ts_event": 1
+            }]
+        })),
+    );
+    kept.apply(
+        AccountStream::Positions,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_millis(100),
+        },
+    );
+    let s = build_account_summary(Some(meta), Some(&kept.view()));
+    assert_eq!(s.open_positions, "1");
+}
+
+#[test]
+fn item5_balanced_mixed_virtual_position_shows_both_sides() {
+    let mut store = AccountStore::new(ACC_A);
+    let ts = 1_766_599_200_000_000_000_u64;
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [{
+                "virtual": true,
+                "position_id": "virtual-EURUSD",
+                "path": ACC_A,
+                "symbol": "EURUSD",
+                "state": "mixed",
+                "side": "flat",
+                "quantity": "0",
+                "avg_px_open": null,
+                "realized_pnl": "0.00",
+                "unrealized_pnl": "10.00",
+                "currency": "USD",
+                "position_ids": ["P-1", "P-2"],
+                "owners": {"P-1": "tickbrew", "P-2": "tickbrew"},
+                "unknown": false,
+                "sides": {
+                    "long": {"quantity": "5", "avg_px_open": "1.08500", "position_ids": ["P-1"]},
+                    "short": {"quantity": "5", "avg_px_open": "1.08600", "position_ids": ["P-2"]}
+                },
+                "ts_opened": ts,
+                "ts_event": ts
+            }]
+        })),
+    );
+    let rows = build_position_rows(
+        &store.view().positions.items,
+        false,
+        &TimeZone::UTC,
+        date(2025, 12, 24),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].quantity, "L 5 / S 5");
+    assert!(
+        rows[0].accessible_name.contains("L 5 / S 5"),
+        "accessible name must show both sides: {}",
+        rows[0].accessible_name
+    );
+}
+
+#[test]
+fn bar_precision_is_the_largest_scale_of_the_four_prices() {
+    let bar = |ohlc: [&str; 4]| Bar {
+        start_ns: 0,
+        open: dec(ohlc[0]),
+        high: dec(ohlc[1]),
+        low: dec(ohlc[2]),
+        close: dec(ohlc[3]),
+        partial: false,
+    };
+    assert_eq!(bar_precision(&bar(["1", "1", "1", "1"])), 0);
+    assert_eq!(bar_precision(&bar(["1.1", "1.12345", "1", "1.12"])), 5);
+    assert_eq!(bar_precision(&bar(["1.123", "1.2", "1", "1.1"])), 3);
+    assert_eq!(bar_precision(&bar(["1.1", "1.2", "1.000", "1.1"])), 3);
+}
+
+#[test]
+fn bars_since_text_gives_the_date_when_the_bars_began_on_another_day() {
+    let since = 1_766_599_200_000_000_000_u64; // 2025-12-24T18:00:00Z
+    let tz = TimeZone::UTC;
+    assert_eq!(
+        bars_since_text(since, "bid", &tz, date(2025, 12, 24)),
+        "Bars since 18:00:00 - bid"
+    );
+    assert_eq!(
+        bars_since_text(since, "bid", &tz, date(2025, 12, 25)),
+        "Bars since 2025-12-24 18:00:00 - bid"
+    );
+    let west = TimeZone::fixed(jiff::tz::offset(-6));
+    assert_eq!(
+        bars_since_text(since, "bid", &west, date(2025, 12, 25)),
+        "Bars since 2025-12-24 12:00:00 - bid"
+    );
+}
+
+#[test]
+fn item12_account_link_banner_tones_and_causes() {
+    use tickbrew_client::rules::account_link_banner;
+
+    let mut store = AccountStore::new(ACC_B);
+    assert_eq!(account_link_banner(&store.view()), None);
+
+    for (state, connected, expected_tone, expected_word) in [
+        ("current", true, None, ""),
+        ("catching_up", true, Some(BannerTone::Quiet), "catching up"),
+        (
+            "catching_up",
+            false,
+            Some(BannerTone::Warning),
+            "disconnected",
+        ),
+        ("incomplete", true, Some(BannerTone::Warning), "incomplete"),
+        ("unknown", true, Some(BannerTone::Warning), "unknown"),
+        ("current", false, Some(BannerTone::Warning), "disconnected"),
+    ] {
+        store.apply(
+            AccountStream::Link,
+            WatchEvent::Message(json!({
+                "type": "link",
+                "path": ACC_B,
+                "state": state,
+                "connected": connected,
+                "ts_event": 1_766_599_200_000_000_000_u64
+            })),
+        );
+        let banner = account_link_banner(&store.view());
+        assert_eq!(
+            banner.as_ref().map(|b| b.tone),
+            expected_tone,
+            "state={state} connected={connected}"
+        );
+        if let Some(b) = banner {
+            assert!(
+                b.text.to_ascii_lowercase().contains(expected_word),
+                "expected {expected_word:?} in {:?} for ({state}, {connected})",
+                b.text
+            );
+            assert!(!b.tooltip.is_empty());
+        }
+    }
 }

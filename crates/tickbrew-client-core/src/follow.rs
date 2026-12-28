@@ -15,7 +15,7 @@ use crate::{Client, ClientError, Transport};
 const HELD_EVENTS: usize = 64;
 
 /// The floor of a growing wait, so that a `first` of zero does not spin.
-const SHORTEST_WAIT: Duration = Duration::from_millis(1);
+pub(crate) const SHORTEST_WAIT: Duration = Duration::from_millis(1);
 
 /// The waits before watching again: `first`, doubling up to `longest`, never below [`SHORTEST_WAIT`].
 #[derive(Debug, Clone, Copy)]

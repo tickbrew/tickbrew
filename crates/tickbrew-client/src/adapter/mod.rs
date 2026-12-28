@@ -170,21 +170,26 @@ impl ChartPane {
     }
 
     /// Hands the library what changed since the last frame; when quotes only moved the last bar or added some,
-    /// only those are sent.
-    fn sync_bars(&mut self, bars: &Arc<Vec<Bar>>, look: &ChartLook) {
+    /// only those are sent. Returns whether the whole series was sent.
+    fn sync_bars(&mut self, bars: &Arc<Vec<Bar>>, look: &ChartLook) -> bool {
         let new_look = self.look.as_ref() != Some(look);
         if new_look {
             self.apply_look(look);
             self.look = Some(look.clone());
         } else if Arc::ptr_eq(&self.bars, bars) {
-            return;
+            return false;
         }
         let kept = self.bars.len();
+        // With one bar the last bar is the first: it changes with every quote, so its start is what says it is the
+        // same series.
         let grown = !new_look
             && kept > 0
             && bars.len() >= kept
-            && bars[0] == self.bars[0]
-            && (kept < 2 || bars[kept - 2] == self.bars[kept - 2]);
+            && if kept == 1 {
+                bars[0].start_ns == self.bars[0].start_ns
+            } else {
+                bars[0] == self.bars[0] && bars[kept - 2] == self.bars[kept - 2]
+            };
         if grown {
             for bar in &bars[kept - 1..] {
                 self.chart.update(SeriesId::MAIN, candle(bar, look));
@@ -194,6 +199,7 @@ impl ChartPane {
             self.chart.set_data(SeriesId::MAIN, candles);
         }
         self.bars = Arc::clone(bars);
+        !grown
     }
 
     pub fn show(
@@ -361,6 +367,41 @@ mod tests {
         let pane = harness.state_mut();
         assert_eq!(pane.chart.take_quote_action(), None);
         assert!(pane.chart.take_shortcut_requests().is_empty());
+    }
+
+    fn bar_at(second: u64, close: &str) -> Bar {
+        let close = Decimal::from_str(close).unwrap();
+        Bar {
+            start_ns: second * 1_000_000_000,
+            open: Decimal::from_str("1.0").unwrap(),
+            high: Decimal::from_str("1.2").unwrap().max(close),
+            low: Decimal::from_str("0.9").unwrap(),
+            close,
+            partial: false,
+        }
+    }
+
+    #[test]
+    fn only_a_changed_series_is_sent_again_even_while_it_has_one_bar() {
+        let mut pane = ChartPane::new(true);
+        let series = |bars: Vec<Bar>| Arc::new(bars);
+        assert!(pane.sync_bars(&series(vec![bar_at(0, "1.1")]), &look()));
+        // The one bar moves with every quote: the same start is the same series.
+        assert!(!pane.sync_bars(&series(vec![bar_at(0, "1.15")]), &look()));
+        assert!(!pane.sync_bars(&series(vec![bar_at(0, "1.16")]), &look()));
+        // A new bar after it, and then quotes in the new last bar.
+        let two = vec![bar_at(0, "1.16"), bar_at(60, "1.2")];
+        assert!(!pane.sync_bars(&series(two), &look()));
+        let two = vec![bar_at(0, "1.16"), bar_at(60, "1.3")];
+        assert!(!pane.sync_bars(&series(two), &look()));
+        // Another first bar, a shorter series or a new look send everything again.
+        let two = vec![bar_at(30, "1.1"), bar_at(60, "1.3")];
+        assert!(pane.sync_bars(&series(two), &look()));
+        assert!(pane.sync_bars(&series(vec![bar_at(30, "1.1")]), &look()));
+        let mut other = look();
+        other.dark = false;
+        assert!(pane.sync_bars(&series(vec![bar_at(30, "1.1")]), &other));
+        assert!(!pane.sync_bars(&series(vec![bar_at(30, "1.2")]), &other));
     }
 
     /// Measurement, not a check: `cargo test --release -p tickbrew-client --lib -- --ignored --nocapture`.

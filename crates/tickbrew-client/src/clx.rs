@@ -1,14 +1,20 @@
 //! The panic close of the window: which account it is for, what is on the way and what came back. The request runs
 //! outside every feed, so nothing the window does to its feeds, its session or its account aborts it.
 
-use std::{sync::mpsc, time::Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-use tickbrew_client_core::{ClxSettings, PanicClose, PanicCloseOutcome};
+use tickbrew_client_core::{CloseVerdict, ClxSettings, PanicClose, PanicCloseOutcome};
 
 use crate::{
     gateway::GatewayWorker,
     state::{AppState, ConnectionState},
 };
+
+/// How long the end of the application waits for the answer of a panic close that runs.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// The account a panic close is for, fixed at the click, with the session it was chosen in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,11 +23,13 @@ pub struct Target {
     pub user: String,
     pub account: String,
     pub title: String,
+    /// The connection of the Gateway worker it was chosen in: a reconnection is another one.
+    pub session: u64,
 }
 
 impl Target {
     /// The connected account, if there is one.
-    pub fn current(state: &AppState) -> Option<Self> {
+    pub fn current(state: &AppState, gateway: Option<&GatewayWorker>) -> Option<Self> {
         let ConnectionState::Connected { server, user } = &state.connection else {
             return None;
         };
@@ -32,7 +40,22 @@ impl Target {
             user: user.clone(),
             account: account.path.clone(),
             title: account.title.clone(),
+            session: gateway.map_or(0, GatewayWorker::generation),
         })
+    }
+
+    /// The same account of the same server for the same user, in whatever session.
+    fn same_account(&self, other: &Self) -> bool {
+        (&self.server, &self.user, &self.account) == (&other.server, &other.user, &other.account)
+    }
+}
+
+/// Whether what became of a panic close is not known.
+fn unknown(outcome: &PanicCloseOutcome) -> bool {
+    match outcome {
+        PanicCloseOutcome::Unknown { .. } => true,
+        PanicCloseOutcome::Answered(report) => report.verdict() == CloseVerdict::Unknown,
+        PanicCloseOutcome::NotSent { .. } | PanicCloseOutcome::Refused { .. } => false,
     }
 }
 
@@ -66,7 +89,7 @@ enum Reply {
 
 pub struct Clx {
     phase: Phase,
-    /// The answers not yet dismissed, the newest last; one per account.
+    /// The answers not yet dismissed, the newest last. See [`Clx::keep`].
     finished: Vec<Finished>,
     /// The window was asked to close while a panic close runs, and the user has not answered.
     asking_close: bool,
@@ -111,6 +134,16 @@ impl Clx {
 
     /// Shows `outcome` as an answer, for images of the panel.
     pub fn show_result(&mut self, target: Target, outcome: PanicCloseOutcome) {
+        self.keep(target, outcome);
+    }
+
+    /// Keeps an answer. It replaces the earlier ones of its account, on that server and for that user, but an unknown
+    /// one stays unless the new one is the Gateway's own answer.
+    fn keep(&mut self, target: Target, outcome: PanicCloseOutcome) {
+        let answered = matches!(outcome, PanicCloseOutcome::Answered(_));
+        self.finished.retain(|earlier| {
+            !earlier.target.same_account(&target) || (!answered && unknown(&earlier.outcome))
+        });
         self.finished.push(Finished { target, outcome });
     }
 
@@ -120,7 +153,7 @@ impl Clx {
 
     /// The click on the button: reads the settings of the connected account. Ignored unless idle.
     pub fn start(&mut self, state: &AppState, gateway: Option<&GatewayWorker>) {
-        let (Phase::Idle, Some(target)) = (&self.phase, Target::current(state)) else {
+        let (Phase::Idle, Some(target)) = (&self.phase, Target::current(state, gateway)) else {
             return;
         };
         self.attempt += 1;
@@ -149,7 +182,7 @@ impl Clx {
     pub fn confirm(&mut self, state: &AppState, gateway: Option<&GatewayWorker>) {
         match std::mem::take(&mut self.phase) {
             Phase::Confirming { target, .. }
-                if Target::current(state).as_ref() == Some(&target) =>
+                if Target::current(state, gateway).as_ref() == Some(&target) =>
             {
                 self.send(target, gateway);
             }
@@ -159,8 +192,6 @@ impl Clx {
     }
 
     fn send(&mut self, target: Target, gateway: Option<&GatewayWorker>) {
-        // A new answer for this account replaces its old one; another account's waits to be dismissed.
-        self.finished.retain(|f| f.target.account != target.account);
         self.attempt += 1;
         let (attempt, tx) = (self.attempt, self.tx.clone());
         let not_sent = |cause: String| PanicCloseOutcome::NotSent { cause };
@@ -184,7 +215,7 @@ impl Clx {
             }
         };
         self.phase = Phase::Idle;
-        self.finished.push(Finished { target, outcome });
+        self.keep(target, outcome);
     }
 
     /// Takes the replies that arrived, and gives up a confirmation whose account or session is not the current one.
@@ -193,7 +224,7 @@ impl Clx {
             match (reply, std::mem::take(&mut self.phase)) {
                 (Reply::Settings(attempt, settings), Phase::Reading(target))
                     if attempt == self.attempt
-                        && Target::current(state).as_ref() == Some(&target) =>
+                        && Target::current(state, gateway).as_ref() == Some(&target) =>
                 {
                     if settings.confirm {
                         self.phase = Phase::Confirming { target, settings };
@@ -204,16 +235,33 @@ impl Clx {
                 (Reply::Done(attempt, outcome), Phase::Running { target, .. })
                     if attempt == self.attempt =>
                 {
-                    self.finished.push(Finished { target, outcome });
+                    self.keep(target, outcome);
                     self.asking_close = false;
                 }
                 (_, phase) => self.phase = phase,
             }
         }
         if let Phase::Reading(target) | Phase::Confirming { target, .. } = &self.phase
-            && Target::current(state).as_ref() != Some(target)
+            && Target::current(state, gateway).as_ref() != Some(target)
         {
             self.phase = Phase::Idle;
+        }
+    }
+
+    /// Before the application ends: while a panic close runs, waits for its answer, at most [`EXIT_WAIT`], so that a
+    /// request on its way is written before the runtime that sends it is dropped.
+    pub fn wait_before_exit(&mut self) {
+        if !matches!(self.phase, Phase::Running { .. }) {
+            return;
+        }
+        let deadline = Instant::now() + EXIT_WAIT;
+        while let Ok(reply) = self
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            if matches!(reply, Reply::Done(attempt, _) if attempt == self.attempt) {
+                return;
+            }
         }
     }
 

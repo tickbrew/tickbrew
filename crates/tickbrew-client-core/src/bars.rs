@@ -30,7 +30,7 @@ pub struct BarsView {
     /// Time of the oldest quote the bars are built from.
     pub since_ns: Option<u64>,
     pub bars: Arc<Vec<Bar>>,
-    /// Quotes older than the last base bar, left out.
+    /// Quotes older than the last accepted one, left out.
     pub late: u64,
     /// Quotes whose bid is not a decimal number, left out.
     pub unreadable: u64,
@@ -39,8 +39,6 @@ pub struct BarsView {
 struct Aggregate {
     interval_ns: u64,
     bars: Arc<Vec<Bar>>,
-    /// Base bars left the front since `bars` was brought up to date.
-    front_evicted: bool,
 }
 
 #[derive(Default)]
@@ -82,19 +80,17 @@ fn add_to(bars: &mut Vec<Bar>, interval_ns: u64, part: &Bar) {
 }
 
 impl Aggregate {
-    /// Drops the bars that lost every base bar and builds the first one again from those left.
-    fn follow_front(&mut self, base: &VecDeque<Bar>) {
-        let Some(oldest) = base.front() else {
-            return;
-        };
-        let start_ns = oldest.start_ns - oldest.start_ns % self.interval_ns;
-        let end_ns = start_ns.saturating_add(self.interval_ns);
-        let mut first = Vec::with_capacity(1);
-        for part in base.iter().take_while(|bar| bar.start_ns < end_ns) {
-            add_to(&mut first, self.interval_ns, part);
+    /// Drops the bars that end at or before the oldest base bar. The first one that stays keeps its values and is
+    /// partial: base bars of it may have left.
+    fn drop_before(&mut self, oldest_ns: u64) {
+        let gone = self
+            .bars
+            .partition_point(|bar| bar.start_ns.saturating_add(self.interval_ns) <= oldest_ns);
+        let bars = Arc::make_mut(&mut self.bars);
+        bars.drain(..gone);
+        if let Some(first) = bars.first_mut() {
+            first.partial = true;
         }
-        let gone = self.bars.partition_point(|bar| bar.start_ns <= start_ns);
-        Arc::make_mut(&mut self.bars).splice(..gone, first);
     }
 }
 
@@ -108,8 +104,7 @@ impl BarStore {
         if self.last_quote == Some((ts, price)) {
             return;
         }
-        let start_ns = ts - ts % BASE_BAR_NS;
-        if self.base.back().is_some_and(|bar| start_ns < bar.start_ns) {
+        if self.last_quote.is_some_and(|(last_ts, _)| ts < last_ts) {
             self.late += 1;
             return;
         }
@@ -138,9 +133,10 @@ impl BarStore {
             if let Some(oldest) = self.base.front_mut() {
                 oldest.partial = true;
                 self.since_ns = Some(oldest.start_ns);
-            }
-            for aggregate in &mut self.aggregates {
-                aggregate.front_evicted = true;
+                let oldest_ns = oldest.start_ns;
+                for aggregate in &mut self.aggregates {
+                    aggregate.drop_before(oldest_ns);
+                }
             }
         }
     }
@@ -167,7 +163,7 @@ impl BarStore {
     }
 
     pub(crate) fn view(&mut self, interval_ns: u64) -> BarsView {
-        let interval_ns = interval_ns.max(BASE_BAR_NS);
+        let interval_ns = (interval_ns / BASE_BAR_NS).max(1) * BASE_BAR_NS;
         let index = match self
             .aggregates
             .iter()
@@ -182,15 +178,11 @@ impl BarStore {
                 self.aggregates.push(Aggregate {
                     interval_ns,
                     bars: Arc::new(bars),
-                    front_evicted: false,
                 });
                 self.aggregates.len() - 1
             }
         };
-        let aggregate = &mut self.aggregates[index];
-        if std::mem::take(&mut aggregate.front_evicted) {
-            aggregate.follow_front(&self.base);
-        }
+        let aggregate = &self.aggregates[index];
         BarsView {
             interval_ns,
             price_side: "bid",

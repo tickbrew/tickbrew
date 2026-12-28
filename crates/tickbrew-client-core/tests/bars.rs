@@ -168,6 +168,33 @@ fn late_repeated_conflated_and_unreadable_quotes() {
 }
 
 #[test]
+fn a_quote_older_than_the_last_accepted_one_is_late_even_in_the_same_second() {
+    let mut s = store();
+    quote(&mut s, "101", T0 + 2 * MIN);
+    quote(&mut s, "100.5", T0 + 2 * MIN + 5);
+    quote(&mut s, "90", T0 + 2 * MIN + 1);
+    let view = s.bars(MIN);
+    assert_eq!(view.late, 1);
+    assert_eq!(
+        view.bars.to_vec(),
+        vec![bar(T0 + 2 * MIN, ["101", "101", "100.5", "100.5"], true)]
+    );
+    // The last accepted quote did not move back: the same one again is still a repeat, not a late one.
+    quote(&mut s, "100.5", T0 + 2 * MIN + 5);
+    assert_eq!(s.bars(MIN).late, 1);
+
+    // The same instant with another price is accepted, in arrival order.
+    quote(&mut s, "100.6", T0 + 2 * MIN + 5);
+    quote(&mut s, "100.4", T0 + 2 * MIN + 5);
+    let view = s.bars(MIN);
+    assert_eq!(view.late, 1);
+    assert_eq!(
+        view.bars.to_vec(),
+        vec![bar(T0 + 2 * MIN, ["101", "101", "100.4", "100.4"], true)]
+    );
+}
+
+#[test]
 fn a_lost_link_leaves_a_hole_and_marks_the_bars_around_it() {
     let mut s = store();
     for minute in 0..3 {
@@ -238,9 +265,57 @@ fn only_the_last_24_hours_that_had_quotes_are_kept() {
     assert_eq!(view.bars.len(), BASE_BAR_LIMIT);
     assert_eq!(view.since_ns, Some(T0 + SEC));
     assert!(view.bars[0].partial);
+    // The hour that lost its first second keeps what it had and says it is partial.
     let hours = s.bars(60 * MIN);
-    assert_eq!(hours.bars[0], bar(T0, ["100"; 4], true));
+    assert_eq!(hours.bars[0], bar(T0, ["900", "900", "100", "100"], true));
     assert_eq!(hours.bars.len(), 25);
+}
+
+#[test]
+fn an_aggregated_bar_leaves_with_its_last_base_bar_even_when_nobody_views_it() {
+    let mut s = store();
+    let limit = BASE_BAR_LIMIT as u64;
+    quote(&mut s, "900", T0);
+    let _ = s.bars(MIN);
+    for second in 1..limit {
+        quote(&mut s, "100", T0 + second * SEC);
+    }
+    // One minute later the first minute has lost every base bar and is gone, the second is the first now.
+    for second in limit..limit + 60 {
+        quote(&mut s, "100", T0 + second * SEC);
+    }
+    let view = s.bars(MIN);
+    assert_eq!(view.bars.len(), 24 * 60);
+    assert_eq!(view.bars[0], bar(T0 + MIN, ["100"; 4], true));
+    assert_eq!(view.since_ns, Some(T0 + 60 * SEC));
+    // A view first asked for afterwards is built from the base bars left.
+    let five = s.bars(5 * MIN);
+    assert_eq!(five.bars[0], bar(T0, ["100"; 4], true));
+    assert_eq!(five.bars.len(), 24 * 12 + 1);
+}
+
+#[test]
+fn an_interval_that_is_not_a_whole_number_of_seconds_is_rounded_down_to_the_base() {
+    let mut s = store();
+    let odd = 2 * SEC + SEC / 2;
+    assert!(s.bars(odd).bars.is_empty());
+    quote(&mut s, "100", T0 + 1);
+    quote(&mut s, "101", T0 + SEC + 500_000_000);
+    quote(&mut s, "99", T0 + 2 * SEC + 700_000_000);
+    quote(&mut s, "102", T0 + 4 * SEC + 300_000_000);
+    let view = s.bars(odd);
+    assert_eq!(view.interval_ns, 2 * SEC);
+    assert_eq!(view.bars.to_vec(), bars(&mut s, 2 * SEC));
+    assert_eq!(
+        view.bars.to_vec(),
+        vec![
+            bar(T0, ["100", "101", "100", "101"], true),
+            bar(T0 + 2 * SEC, ["99"; 4], false),
+            bar(T0 + 4 * SEC, ["102"; 4], false),
+        ]
+    );
+    assert_eq!(s.bars(SEC / 2).interval_ns, SEC);
+    assert_eq!(s.bars(0).interval_ns, SEC);
 }
 
 #[test]

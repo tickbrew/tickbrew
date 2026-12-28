@@ -2,15 +2,24 @@
 //! plus `instruments` reads at start, after reconnect, and after rename.
 
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
+use tokio::{
+    sync::mpsc,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
 
 use crate::{
     AccountStore, AccountStream, AccountView, Client, ClientError, StreamStatus, Transport, Waits,
-    WatchEvent, follow, store::status_for_read_error,
+    WatchEvent,
+    follow::{SHORTEST_WAIT, follow},
+    store::status_for_read_error,
+    types::Instruments,
 };
 
 enum InstrumentsSignal {
@@ -124,7 +133,7 @@ fn signal_for_instruments(stream: AccountStream, event: &WatchEvent) -> Option<I
     }
 }
 
-async fn run_instruments<T: Transport>(
+async fn run_instruments<T: Transport + Send + Sync + 'static>(
     client: Arc<Client<T>>,
     mut account: String,
     waits: Waits,
@@ -132,136 +141,134 @@ async fn run_instruments<T: Transport>(
     notify: Arc<dyn Fn() + Send + Sync>,
     mut rx: mpsc::UnboundedReceiver<InstrumentsSignal>,
 ) {
+    type FetchFuture = Pin<Box<dyn Future<Output = Result<Instruments, ClientError>> + Send>>;
+
+    let start_fetch = |client: &Arc<Client<T>>, account: &str| -> FetchFuture {
+        let client = Arc::clone(client);
+        let target = account.to_owned();
+        Box::pin(async move { client.instruments(&target).await })
+    };
+
     let mut backoff = waits.first;
-    let mut need_fetch = true;
+    let mut fetch: Option<FetchFuture> = Some(start_fetch(&client, &account));
+    let mut retry_armed = false;
+    let retry = sleep(Duration::ZERO);
+    tokio::pin!(retry);
+    let mut rx_open = true;
+    let mut refresh_in_flight = false;
+    let mut link_lost_in_flight: Option<ClientError> = None;
 
     loop {
-        if need_fetch {
-            need_fetch = false;
-            let result = {
-                let target = account.clone();
-                let fetch = client.instruments(&target);
-                tokio::pin!(fetch);
-                loop {
-                    tokio::select! {
-                        res = &mut fetch => break Some(res),
-                        sig = rx.recv() => match sig {
-                            None | Some(InstrumentsSignal::Forbidden | InstrumentsSignal::Removed) => return,
-                            Some(InstrumentsSignal::Renamed(new_account)) if new_account != account => {
-                                rename_instruments(&store, &notify, &mut account, new_account);
-                                backoff = waits.first;
-                                need_fetch = true;
-                                break None;
-                            }
-                            Some(InstrumentsSignal::Renamed(_)) => {}
-                            Some(InstrumentsSignal::Refresh) => {
-                                // Already fetching the current account.
-                            }
-                            Some(InstrumentsSignal::LinkLost(_)) => {
-                                // Let the in-flight request conclude and classify its own error.
-                            }
-                        }
-                    }
-                }
-            };
-            let Some(result) = result else {
-                continue;
-            };
-            let wait = match result {
-                Ok(instruments) => {
-                    backoff = waits.first;
-                    let changed = {
-                        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.apply_instruments(Ok(instruments))
-                    };
-                    if changed {
-                        notify();
-                    }
-                    None
-                }
-                Err(error) => {
-                    let retry = retry_wait(&error, &mut backoff, waits);
-                    let changed = {
-                        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.apply_instruments(Err(error))
-                    };
-                    if changed {
-                        notify();
-                    }
-                    retry
-                }
-            };
-            if let Some(delay) = wait {
-                tokio::select! {
-                    () = sleep(delay) => {
-                        need_fetch = true;
-                        continue;
-                    }
-                    sig = rx.recv() => match sig {
-                        None | Some(InstrumentsSignal::Forbidden | InstrumentsSignal::Removed) => return,
-                        Some(InstrumentsSignal::Renamed(new_account)) if new_account != account => {
-                            rename_instruments(&store, &notify, &mut account, new_account);
-                            backoff = waits.first;
-                            need_fetch = true;
-                            continue;
-                        }
-                        Some(InstrumentsSignal::Refresh) => {
-                            backoff = waits.first;
-                            need_fetch = true;
-                            continue;
-                        }
-                        Some(InstrumentsSignal::LinkLost(_) | InstrumentsSignal::Renamed(_)) => {
-                            need_fetch = true;
-                            continue;
-                        }
-                    }
-                }
-            }
+        if fetch.is_none() && !retry_armed && !rx_open {
+            return;
         }
 
-        // Idle: wait for reconnect, rename, link loss, or revocation.
-        let Some(sig) = rx.recv().await else {
-            return;
-        };
-        match sig {
-            InstrumentsSignal::Forbidden | InstrumentsSignal::Removed => return,
-            InstrumentsSignal::LinkLost(cause) => {
-                let changed = {
-                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                    if guard.view().instruments.status.is_current() {
-                        guard.apply_instruments_event(WatchEvent::Resyncing {
-                            cause,
-                            wait: waits.first,
-                        })
-                    } else {
-                        false
+        tokio::select! {
+            res = async { fetch.as_mut().expect("guarded by fetch.is_some()").await }, if fetch.is_some() => {
+                fetch = None;
+                let refresh = std::mem::take(&mut refresh_in_flight);
+                let link_lost = link_lost_in_flight.take();
+                match res {
+                    Ok(instruments) => {
+                        backoff = waits.first;
+                        let changed = {
+                            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                            let applied = guard.apply_instruments(Ok(instruments));
+                            if applied && let Some(cause) = link_lost {
+                                guard.apply_instruments_event(WatchEvent::Resyncing {
+                                    cause,
+                                    wait: waits.first,
+                                });
+                            }
+                            applied
+                        };
+                        if changed {
+                            notify();
+                        }
                     }
-                };
-                if changed {
-                    notify();
+                    Err(error) => {
+                        let delay = retry_wait(&error, &mut backoff, waits);
+                        let changed = {
+                            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.apply_instruments(Err(error))
+                        };
+                        if changed {
+                            notify();
+                        }
+                        if delay.is_some() && refresh {
+                            backoff = waits.first;
+                            fetch = Some(start_fetch(&client, &account));
+                        } else if let Some(delay) = delay
+                            && rx_open
+                        {
+                            retry.as_mut().reset(Instant::now() + delay);
+                            retry_armed = true;
+                        }
+                    }
                 }
             }
-            InstrumentsSignal::Refresh => {
-                let is_final = {
-                    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                    matches!(
-                        guard.view().instruments.status,
-                        StreamStatus::Forbidden
-                            | StreamStatus::Removed
-                            | StreamStatus::Failed { .. }
-                    )
-                };
-                if !is_final {
-                    backoff = waits.first;
-                    need_fetch = true;
+            () = &mut retry, if retry_armed => {
+                retry_armed = false;
+                fetch = Some(start_fetch(&client, &account));
+            }
+            sig = rx.recv(), if rx_open => match sig {
+                None => {
+                    rx_open = false;
+                    retry_armed = false;
+                }
+                Some(InstrumentsSignal::Forbidden | InstrumentsSignal::Removed) => return,
+                Some(InstrumentsSignal::Renamed(new_account)) => {
+                    if new_account != account {
+                        rename_instruments(&store, &notify, &mut account, new_account);
+                        backoff = waits.first;
+                        retry_armed = false;
+                        refresh_in_flight = false;
+                        link_lost_in_flight = None;
+                        fetch = Some(start_fetch(&client, &account));
+                    }
+                }
+                Some(InstrumentsSignal::LinkLost(cause)) => {
+                    if fetch.is_some() {
+                        link_lost_in_flight = Some(cause.clone());
+                        refresh_in_flight = false;
+                    }
+                    let changed = {
+                        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.view().instruments.status.is_current() {
+                            guard.apply_instruments_event(WatchEvent::Resyncing {
+                                cause,
+                                wait: waits.first,
+                            })
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        notify();
+                    }
+                }
+                Some(InstrumentsSignal::Refresh) => {
+                    let is_final = {
+                        let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                        matches!(
+                            guard.view().instruments.status,
+                            StreamStatus::Forbidden
+                                | StreamStatus::Removed
+                                | StreamStatus::Failed { .. }
+                        )
+                    };
+                    if !is_final {
+                        if fetch.is_some() {
+                            refresh_in_flight = true;
+                            link_lost_in_flight = None;
+                        } else {
+                            backoff = waits.first;
+                            retry_armed = false;
+                            fetch = Some(start_fetch(&client, &account));
+                        }
+                    }
                 }
             }
-            InstrumentsSignal::Renamed(new_account) if new_account != account => {
-                rename_instruments(&store, &notify, &mut account, new_account);
-                backoff = waits.first;
-                need_fetch = true;
-            }
-            InstrumentsSignal::Renamed(_) => {}
         }
     }
 }
@@ -286,9 +293,9 @@ fn rename_instruments(
 
 fn retry_wait(error: &ClientError, backoff: &mut Duration, waits: Waits) -> Option<Duration> {
     match status_for_read_error(error.clone()) {
-        StreamStatus::NotAvailable { .. } => Some(waits.longest),
+        StreamStatus::NotAvailable { .. } => Some(waits.longest.max(SHORTEST_WAIT)),
         StreamStatus::LinkLost { .. } => {
-            let wait = (*backoff).min(waits.longest);
+            let wait = (*backoff).min(waits.longest).max(SHORTEST_WAIT);
             *backoff = wait.saturating_mul(2).min(waits.longest);
             Some(wait)
         }

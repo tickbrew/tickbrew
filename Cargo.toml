@@ -11,7 +11,6 @@ members = [
     "crates/tickbrew-ctrader-adapter",
     "crates/tickbrew-ctrader-probe",
 ]
-exclude = ["spikes/egui"]
 
 [workspace.package]
 edition = "2024"

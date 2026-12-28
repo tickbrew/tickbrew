@@ -11,13 +11,13 @@ use tickbrew_client_core::{
 };
 
 use crate::{
-    config::{CliConfig, default_workspace_path},
+    config::{CliConfig, config_base_dir},
     gateway::GatewayEvent,
     layout::{largest_tabs_path, tabs_path_for_view},
     rules::{
-        OrderFilter, QuoteFlashState, extract_group_symbol_targets, initial_selected_account,
-        rebind_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
-        watchlist_remove_symbol_settings,
+        OrderFilter, QuoteFlashState, account_of_instrument, extract_group_symbol_targets,
+        initial_selected_account, rebind_ops_for_account, unbind_other_account_ops,
+        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
 };
@@ -186,7 +186,10 @@ pub struct AppState {
     pub show_connect_form: bool,
     pub connect_server_input: String,
     pub connect_token_input: String,
+    pub connect_form_error: Option<String>,
     pub explicit_workspace_path: Option<PathBuf>,
+    pub workspace_base_dir: Option<PathBuf>,
+    pub previous_workspace_notice: Option<String>,
     pub save_debounce: Duration,
     pub live_data: LiveData,
     pub show_closed_positions: bool,
@@ -195,6 +198,7 @@ pub struct AppState {
     pub quote_flashes: QuoteFlashState,
     pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
+    loaded_workspace_owner: Option<(String, String)>,
     last_connect_token: Option<String>,
 }
 
@@ -264,7 +268,10 @@ impl AppState {
             show_connect_form: !has_token,
             connect_server_input: config.server,
             connect_token_input: String::new(),
+            connect_form_error: None,
             explicit_workspace_path: config.workspace_path,
+            workspace_base_dir: None,
+            previous_workspace_notice: None,
             save_debounce: Duration::from_secs(1),
             live_data: LiveData::default(),
             show_closed_positions: false,
@@ -273,6 +280,7 @@ impl AppState {
             quote_flashes: QuoteFlashState::new(),
             clock_override: None,
             pending_account_rebind: None,
+            loaded_workspace_owner: None,
             last_connect_token: config.token,
         }
     }
@@ -282,14 +290,23 @@ impl AppState {
     }
 
     pub fn active_account_view(&self) -> Option<&AccountView> {
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            return None;
+        }
         let selected = self.selected_account.as_deref()?;
         if self.live_data.account_path.as_deref() != Some(selected) {
             return None;
         }
-        self.live_data.account_view.as_ref()
+        self.live_data
+            .account_view
+            .as_ref()
+            .filter(|v| v.account == selected)
     }
 
     pub fn active_quotes(&self) -> Option<&BTreeMap<String, QuoteView>> {
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            return None;
+        }
         let selected = self.selected_account.as_deref()?;
         if self.live_data.account_path.as_deref() != Some(selected) {
             return None;
@@ -298,11 +315,40 @@ impl AppState {
     }
 
     pub fn active_bars(&self, instrument: &str) -> Option<&BarsView> {
+        if !matches!(self.connection, ConnectionState::Connected { .. }) {
+            return None;
+        }
         let selected = self.selected_account.as_deref()?;
         if self.live_data.account_path.as_deref() != Some(selected) {
             return None;
         }
+        if account_of_instrument(instrument) != Some(selected) {
+            return None;
+        }
+        if !self.live_data.quotes.contains_key(instrument) {
+            return None;
+        }
         self.live_data.bars.get(instrument)
+    }
+
+    /// Returns the view's bound instrument only if it belongs to the currently selected account
+    /// (so an old-account binding awaiting rebind is never painted under the new account).
+    pub fn instrument_of_active_account(&self, view_id: &str) -> Option<&str> {
+        let instrument = self.workspace.instrument_of(view_id)?;
+        if let Some(selected) = self.selected_account.as_deref()
+            && account_of_instrument(instrument) != Some(selected)
+        {
+            return None;
+        }
+        Some(instrument)
+    }
+
+    /// True while an account switch is waiting for the newly selected account's instruments list
+    /// to become `Current` before rebinding or unbinding old-account bindings.
+    pub fn is_pending_account_rebind(&self) -> bool {
+        self.pending_account_rebind
+            .as_ref()
+            .is_some_and(|(target, _)| self.selected_account.as_deref() == Some(target.as_str()))
     }
 
     /// True when the active account's primary streams report `StreamStatus::LinkLost`.
@@ -351,7 +397,20 @@ impl AppState {
         if self.is_read_only() {
             return;
         }
-        let ops = rebind_ops_for_account(&self.workspace, &targets, &target_acc, &instruments);
+        let mut ops = rebind_ops_for_account(&self.workspace, &targets, &target_acc, &instruments);
+        for unbind_op in unbind_other_account_ops(&self.workspace, &target_acc) {
+            let already_handled = match &unbind_op {
+                WorkspaceOp::Bind {
+                    group: Some(g),
+                    view: None,
+                    ..
+                } => targets.contains_key(g),
+                _ => false,
+            };
+            if !already_handled {
+                ops.push(unbind_op);
+            }
+        }
         if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
             self.mark_dirty(now);
         }
@@ -372,15 +431,32 @@ impl AppState {
                 self.workspace_status = WorkspaceStatus::Clean;
                 self.save_blocked = false;
             }
+            Ok((file, WorkspaceLoad::ReadOnly(ws))) => {
+                self.workspace = ws;
+                self.workspace_file = Some(file);
+                self.workspace_status = WorkspaceStatus::Conflict(
+                    "Read-only: workspace directory is not writable; changes will not be saved"
+                        .to_owned(),
+                );
+                self.save_blocked = true;
+            }
             Ok((file, WorkspaceLoad::Missing)) => {
                 self.workspace = Workspace::first(owner, "main");
+                let read_only = file.is_read_only();
                 self.workspace_file = Some(file);
-                self.workspace_status = WorkspaceStatus::Clean;
-                self.save_blocked = false;
+                if read_only {
+                    self.workspace_status = WorkspaceStatus::Conflict(
+                        "Read-only: workspace directory is not writable; changes will not be saved"
+                            .to_owned(),
+                    );
+                    self.save_blocked = true;
+                } else {
+                    self.workspace_status = WorkspaceStatus::Clean;
+                    self.save_blocked = false;
+                }
             }
-            Ok((file, WorkspaceLoad::NewerSchema(ws))) => {
-                let schema = ws.schema;
-                self.workspace = ws;
+            Ok((file, WorkspaceLoad::NewerSchema { schema, workspace })) => {
+                self.workspace = workspace.unwrap_or_else(|| Workspace::first(owner, "main"));
                 self.workspace_file = Some(file);
                 self.workspace_status = WorkspaceStatus::ReadOnlyNewerSchema {
                     schema,
@@ -413,6 +489,16 @@ impl AppState {
         if self.active_view_id.is_none() {
             self.active_view_id = self.workspace.layout.views.first().map(|v| v.id.clone());
         }
+        if let Some(active) = &self.active_link_group
+            && !self
+                .workspace
+                .layout
+                .link_groups
+                .iter()
+                .any(|g| g.id == *active)
+        {
+            self.active_link_group = None;
+        }
         if self.active_link_group.is_none() {
             self.active_link_group = self
                 .workspace
@@ -428,11 +514,13 @@ impl AppState {
 
     pub fn active_link_group_symbol(&self) -> Option<&str> {
         let group = self.active_link_group.as_deref()?;
-        self.workspace
-            .live
-            .bindings
-            .get(group)
-            .map(|s| display_symbol(s))
+        let instrument = self.workspace.live.bindings.get(group)?;
+        if let Some(selected) = self.selected_account.as_deref()
+            && account_of_instrument(instrument) != Some(selected)
+        {
+            return None;
+        }
+        Some(display_symbol(instrument))
     }
 
     pub fn active_link_group_color(&self) -> Option<&str> {
@@ -531,18 +619,11 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
-                let existing_settings = self
-                    .workspace
-                    .layout
-                    .views
-                    .iter()
-                    .find(|v| v.id == view_id)
-                    .and_then(|v| v.settings.clone());
                 if self
                     .workspace
                     .apply(&[WorkspaceOp::SetView {
                         id: view_id,
-                        settings: existing_settings,
+                        settings: None,
                         link_group: Some(link_group),
                     }])
                     .is_ok()
@@ -662,13 +743,11 @@ impl AppState {
                 self.symbol_search = None;
                 outcome.feeds_reset = true;
 
-                if !self.is_read_only() {
-                    let unbind_ops = unbind_other_account_ops(&self.workspace, &path);
-                    if !unbind_ops.is_empty() && self.workspace.apply(&unbind_ops).is_ok() {
-                        self.mark_dirty(now);
-                    }
-                }
-                if !group_targets.is_empty() {
+                // Keep existing bindings intact in the workspace document until the new account's
+                // instruments list is Current (rebind or unbind only then).
+                let has_other_bindings =
+                    !unbind_other_account_ops(&self.workspace, &path).is_empty();
+                if !group_targets.is_empty() || has_other_bindings {
                     self.pending_account_rebind = Some((path, group_targets));
                 }
             }
@@ -678,13 +757,11 @@ impl AppState {
                 let token = token.trim().to_owned();
                 self.connect_server_input = server.clone();
                 if token.is_empty() {
-                    self.connection = ConnectionState::Failed {
-                        server,
-                        cause: "token is required".to_owned(),
-                    };
+                    self.connect_form_error = Some("token is required".to_owned());
                     self.show_connect_form = true;
                     return outcome;
                 }
+                self.connect_form_error = None;
                 self.last_connect_token = Some(token.clone());
                 self.connection = ConnectionState::Connecting {
                     server: server.clone(),
@@ -700,6 +777,7 @@ impl AppState {
             }
 
             Action::RetryConnect => {
+                self.connect_form_error = None;
                 if let Some(token) = self.last_connect_token.clone() {
                     let server = self.connect_server_input.trim().to_owned();
                     self.connection = ConnectionState::Connecting {
@@ -719,10 +797,12 @@ impl AppState {
             }
 
             Action::OpenConnectForm => {
+                self.connect_form_error = None;
                 self.show_connect_form = true;
             }
 
             Action::CloseConnectForm => {
+                self.connect_form_error = None;
                 self.show_connect_form = false;
             }
 
@@ -747,7 +827,18 @@ impl AppState {
                 group_id,
                 instrument,
             } => {
-                self.active_link_group = Some(group_id.clone());
+                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                    targets.remove(&group_id);
+                }
+                if self
+                    .workspace
+                    .layout
+                    .link_groups
+                    .iter()
+                    .any(|g| g.id == group_id)
+                {
+                    self.active_link_group = Some(group_id.clone());
+                }
                 if self.is_read_only() {
                     return outcome;
                 }
@@ -867,6 +958,20 @@ impl AppState {
         outcome
     }
 
+    fn default_workspace_path_for(&self, server: &str, user: &str) -> Option<PathBuf> {
+        let base = self
+            .workspace_base_dir
+            .clone()
+            .or_else(|| config_base_dir(&|k| std::env::var(k)))?;
+        Some(
+            base.join("tickbrew")
+                .join("workspaces")
+                .join(safe_path_segment(&normalize_server(server)))
+                .join(safe_path_segment(user))
+                .join("main.json"),
+        )
+    }
+
     pub fn apply_gateway_event(&mut self, event: GatewayEvent) -> bool {
         match event {
             GatewayEvent::Connected {
@@ -874,8 +979,9 @@ impl AppState {
                 user,
                 accounts,
             } => {
+                self.connect_form_error = None;
                 self.connection = ConnectionState::Connected {
-                    server,
+                    server: server.clone(),
                     user: user.clone(),
                 };
                 self.accounts = accounts;
@@ -884,14 +990,46 @@ impl AppState {
                 self.quote_flashes.clear();
                 self.pending_account_rebind = None;
 
-                // Load the user's default workspace file before picking the initial account so
-                // link-group bindings in the loaded document decide the initial account.
+                // Load the (server, user)'s default workspace file before picking the initial
+                // account so link-group bindings in the loaded document decide the initial account.
+                let owner_key = (normalize_server(&server), user.clone());
                 let mut rebuilt = false;
                 if self.explicit_workspace_path.is_none()
-                    && self.workspace_file.is_none()
-                    && let Some(path) = default_workspace_path(&user)
+                    && self.loaded_workspace_owner.as_ref() != Some(&owner_key)
                 {
-                    self.load_workspace_file(path, &user);
+                    self.previous_workspace_notice = None;
+                    if self.workspace_file.is_some()
+                        && !self.save_blocked
+                        && matches!(
+                            self.workspace_status,
+                            WorkspaceStatus::Dirty { .. } | WorkspaceStatus::SaveError(_)
+                        )
+                    {
+                        self.save_workspace_now();
+                        match &self.workspace_status {
+                            WorkspaceStatus::SaveError(msg) | WorkspaceStatus::Conflict(msg) => {
+                                self.previous_workspace_notice =
+                                    Some(format!("Previous workspace could not be saved: {msg}"));
+                            }
+                            WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => {
+                                self.previous_workspace_notice = Some(format!(
+                                    "Previous workspace could not be saved (schema {schema} > {supported})"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some(path) = self.default_workspace_path_for(&server, &user) {
+                        self.load_workspace_file(path, &user);
+                    } else {
+                        self.workspace = Workspace::first(&user, "main");
+                        self.workspace_file = None;
+                        self.workspace_status = WorkspaceStatus::InMemory;
+                        self.save_blocked = false;
+                        self.sync_derived_from_workspace();
+                    }
+                    self.loaded_workspace_owner = Some(owner_key);
                     rebuilt = true;
                 }
 
@@ -904,6 +1042,7 @@ impl AppState {
                 rebuilt
             }
             GatewayEvent::ConnectFailed { server, cause } => {
+                self.connect_form_error = None;
                 self.connection = ConnectionState::Failed { server, cause };
                 self.accounts.clear();
                 self.selected_account = None;
@@ -966,10 +1105,32 @@ impl AppState {
         if self.save_blocked {
             return;
         }
-        if matches!(self.workspace_status, WorkspaceStatus::Dirty { .. }) {
+        if matches!(
+            self.workspace_status,
+            WorkspaceStatus::Dirty { .. } | WorkspaceStatus::SaveError(_)
+        ) {
             self.save_workspace_now();
         }
     }
+}
+
+fn normalize_server(server: &str) -> String {
+    server.trim().trim_end_matches('/').to_owned()
+}
+
+fn safe_path_segment(segment: &str) -> String {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return "default".to_owned();
+    }
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn read_chart_interval(workspace: &Workspace) -> Option<String> {

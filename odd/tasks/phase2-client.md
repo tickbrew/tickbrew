@@ -27,12 +27,12 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; batch `8121aa9` |
-| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; correction batch pending |
-| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; correction batch pending |
-| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; correction batch pending |
-| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; correction batch pending |
-| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), review pending |
-| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), review pending |
+| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; batch `bc306d7` |
+| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; batch `bc306d7` |
+| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; batch `cc77d62`, its review pending |
+| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batch `cc77d62`, its review pending |
+| K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
+| K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Notes
@@ -92,3 +92,21 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   `accounts` is not exactly the requested one, is unknown. Open for K7: closing the window during a CLX was tested with an injected event only, not with a real window manager.
 - **L21 (2026-12-25), quota check of L3.** agy's Claude week refilled at 14:40. Unused, at 14:42 and 14:46 it showed 100% left and no reset date: it does not count down until the first use, so the premise holds and the plan stands (no Gemini role from 12-28 16:11 to 12-31 17:00).
   For Gemini it is inferred: read it twice on 12-28 after 16:11, before any use.
+- **L22 (2026-12-25), K2 and K3 batch.** `bc306d7`, Gemini Neon, about 12 min. Observed by the orchestrator: 143 tests of the core, 55 of the client, clippy and fmt pass; diff read.
+- **L23 (2026-12-25), Neon reviews of K5b and K6.** No blocker. K5b: 6 majors, 5 minors; K6: 3 majors (settings of an old session after a fast reconnection; "Close anyway" could abort a request not yet written; results of one account path on two servers confused), 3 minors. Majors checked in the source.
+  One batch for both, Sonnet high on agy. Not taken: the copy of the bars once per frame (about 115 KiB for a day of 1m bars).
+- **L24 (2026-12-25, maintainer, verbatim).** "Verifica que le podemos delegar a la cuota Claude de agy, porque el escritor se la come demasiado pronto, podria usarse para scouting o algo de esfuerzo medio...   No se, estoy especulando pero tu si puedes definir mejor como orquestador que le podriamos delegar para aprovecharlo."
+  - Measured: in its first 3 min the batch of L23 took 15 points of agy's Claude week and 31 of its 5 hour window, with 94 lines written.
+- **L25 (2026-12-25), K5b and K6 batch.** `49bbf31`, Sonnet high: items 1-9 on agy until its 5 hour window ended (10.5 min, half of the week), the rest on Pro (6 min). All 11 findings of K5b, less the per-frame copy, and the 6 of K6 are done. Observed by the orchestrator before the merge with L22: 100 tests of the core, 72 of the client,
+  the image test and clippy pass. Known limit: a CLX whose connection is still not open 2 s after closing the window can be aborted; ending the client by a signal does not wait.
+- **L26 (2026-12-25), use of agy's Claude quota (answer to L24), proposed.** A week is two 5 hour windows, about 20 min of a writer: not for whole units, nor for scouting (Gemini Hydrogen does it well). Proposal: read-only cross reviews of code written by Gemini, Sonnet medium, which today spend Pro. To be measured with the first review
+  after its window returns (about 19:58) before rule 6 of CLAUDE.md changes.
+- **L27 (2026-12-25), K4 and K5a batch.** `cc77d62`, Gemini Neon high, 14 items, both blockers included. It was written over L22, so the same writer resolved three conflicts with L25; that gave one change more: a chart bound to the old account says "Loading..." only while the account switch waits for the new list. Observed by the
+  orchestrator on the merged code, before landing it: 88 tests of the client (2 of images), 147 of the core, `client_app`, clippy and fmt pass; no test of either side was lost. The full suite waits for K7.
+  - For its review: the workspace file moved to `tickbrew/workspaces/<server>/<user>/main.json` (item 3; no file of the old path exists here), so `default_workspace_path` in `config.rs` has no caller but may still be public; a pending change that cannot be saved on a switch is reported and lost; `convert_tile` and `attach_sibling_tabs` with
+    stacks of three or more and nested splits.
+- **L28 (2026-12-27), review of `cc77d62` by Sonnet medium on agy.** No blocker, 1 major, 6 minors. Taken after reading the source: siblings of a stack follow the dragged tab instead of the pane it was dropped on (major); a blocked save not reported on a switch; the default watchlist emptied without a list of instruments; "Loading..." for
+  ever over a faulty list; three functions without a caller; `.` and `..` sharing the file of `default`. Not taken: the split axis in the key of the unknown fields (cosmetic; with it a flip would lose them) and a migration of the old file path (no such file exists).
+  - Quota of agy's Claude group: a first run lost its whole answer after 2 min because of one mistyped path (headless agy cancels on a denied read): 21 points of the 5 hour window and 10 of the week. The complete run, 1.6 min: 17 and 8. So a week holds about ten reviews of this size, if none is lost.
+- **L29 (2026-12-27), K7 so far.** At `26d46fc`: full suite 1508 passed, 0 failed; 7 of 7 with Valkey; clippy and fmt pass. `spikes/egui` removed (`136b97d`), `features.csv` and the status of the client contract updated.
+  - Closing a real window (niri, Wayland) while a panic close waits for a frozen engine: the close is held back and asks; "Keep open" ends in Done and "Close anyway" ends the client, and in both the order was canceled and the position closed. Without a panic close running the window closes at once. The open point of L20 is settled.

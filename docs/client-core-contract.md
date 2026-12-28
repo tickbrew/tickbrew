@@ -1,8 +1,10 @@
 # tickbrew-client-core contract
 
-Status: contract for feature `phase0-contracts` (S2-S7). Owner: architect. Implemented in phase 2 by the
-`tickbrew-client-core` crate, the Gateway (`workspaces:` scheme and storage) and the egui-charts adapter. Nothing in
-this document is built yet; behaviors that phase 1 must verify are marked **open**.
+Status: contract for feature `phase0-contracts` (S2-S7). Owner: architect. The first delivery of phase 2
+(`odd/tasks/phase2-client.md`) builds in `tickbrew-client-core` and `tickbrew-client` the transport lanes for quotes
+and account data, the workspace document in a local file, and the custody and outcome labels of the orders table.
+Not built yet: the `workspaces:` scheme with its rights and concurrent edits, privacy masking, `trades` and `depth`,
+the order book, and trading intents from the chart. Behaviors that phase 1 had to verify are marked **open**.
 
 `tickbrew-client-core` is the client's egui-free core (VISION § Client decision): the Gateway transport, the reactive
 stores (market data, order book, orders, positions, portfolio), the workspace document, and the translation of chart

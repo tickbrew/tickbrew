@@ -22,5 +22,8 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-24,K4,bounded,unit,gemini-neon,high,4933,18,,pass,claude-sonnet,1,1,3,67c7ce6,turn skipped for quota; Cargo.lock not counted
 2026-12-24,K5a,bounded,unit,gemini-neon,high,6095,24,,pass,claude-sonnet,1,2,5,91f95da,turn skipped for quota; Cargo.lock not counted
 2026-12-25,K1,delicate,batch,claude-sonnet,high,248,9.8,139,pass,,,,,8121aa9,
-2026-12-25,K5b,bounded,unit,claude-sonnet,medium,2058,14.8,317,pass,gemini-neon,,,,75057a7,Cargo.lock not counted
-2026-12-25,K6,delicate,unit,claude-sonnet,high,3108,22.6,314,pass,gemini-neon,,,,2f941a7,
+2026-12-25,K5b,bounded,unit,claude-sonnet,medium,2058,14.8,317,pass,gemini-neon,0,6,5,75057a7,Cargo.lock not counted
+2026-12-25,K6,delicate,unit,claude-sonnet,high,3108,22.6,314,pass,gemini-neon,0,3,3,2f941a7,
+2026-12-25,K2-K3,delicate,batch,gemini-neon,high,1304,12,,pass,,,,,bc306d7,one batch for both units
+2026-12-25,K5b-K6,delicate,batch,claude-sonnet,high,1220,16.2,,,,,,,49bbf31,one batch for both units; first 10.5 min on agy until its quota ended; 187k tokens on Pro after
+2026-12-25,K4-K5a,delicate,batch,gemini-neon,high,2590,22,,pass,claude-sonnet,0,1,6,cc77d62,one batch for both units; about 19 min plus 3 min for the merge over 49bbf31

@@ -269,9 +269,15 @@ fn report_of(body: &[u8], account: &str, command_id: &str) -> Result<PanicCloseR
     }
     let complete = reply["complete"].as_bool().ok_or(SHAPE)?;
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-    let results = reply["results"]
-        .as_array()
-        .ok_or(SHAPE)?
+    let results = reply["results"].as_array().ok_or(SHAPE)?;
+    // A result may come without an account. One that has it has exactly the requested text.
+    if results.iter().any(|r| {
+        r.get("account")
+            .is_some_and(|a| a.as_str() != Some(account))
+    }) {
+        return Err(ELSE.to_owned());
+    }
+    let results = results
         .iter()
         .map(|r| CloseResult {
             account: text(&r["account"]),
@@ -284,12 +290,6 @@ fn report_of(body: &[u8], account: &str, command_id: &str) -> Result<PanicCloseR
             order_command_id: r["order_command_id"].as_str().map(str::to_owned),
         })
         .collect::<Vec<_>>();
-    if results
-        .iter()
-        .any(|r| !r.account.is_empty() && r.account != account)
-    {
-        return Err(ELSE.to_owned());
-    }
     let incomplete_accounts = match reply.get("incomplete_accounts") {
         None => Vec::new(),
         Some(entries) => entries

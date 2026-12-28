@@ -108,8 +108,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                     let enter_pressed = (server_edit.lost_focus() || token_edit.lost_focus())
                         && ui.input(|i| i.key_pressed(Key::Enter));
 
-                    // Show connection error cause if failed.
-                    if let ConnectionState::Failed { cause, .. } = &state.connection {
+                    // Show form validation error first, else connection error cause if failed.
+                    let form_error = state.connect_form_error.as_deref().or(
+                        if let ConnectionState::Failed { cause, .. } = &state.connection {
+                            Some(cause.as_str())
+                        } else {
+                            None
+                        },
+                    );
+                    if let Some(cause) = form_error {
                         ui.label(
                             RichText::new(cause)
                                 .font(theme.small_font())
