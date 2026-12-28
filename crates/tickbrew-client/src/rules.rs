@@ -11,11 +11,12 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, Bar, ListView, QuoteView, StreamStatus, Workspace, WorkspaceOp,
+    AccountLink, AccountView, Bar, LinkGroup, ListView, QuoteView, StreamStatus, Workspace,
+    WorkspaceOp,
     types::{ExternalOrder, InstrumentEntry, Order, OrderCustody, OrderOutcome, Position},
 };
 
-use crate::state::AccountOption;
+use crate::{state::AccountOption, theme::LinkGroupColor};
 
 pub const WATCHLIST_DEFAULT_LIMIT: usize = 20;
 pub const SYMBOL_SEARCH_LIMIT: usize = 50;
@@ -546,12 +547,72 @@ pub fn initial_selected_account(
     accounts.first().map(|a| a.path.clone())
 }
 
+/// Returns the first unused link group id in order `A..=Z`, then `A1..=Z1`, `A2..=Z2`, ...
+pub fn next_link_group_id(existing: &[LinkGroup]) -> String {
+    let used: BTreeSet<&str> = existing.iter().map(|g| g.id.as_str()).collect();
+    for c in b'A'..=b'Z' {
+        let candidate = (c as char).to_string();
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    for suffix in 1u64.. {
+        for c in b'A'..=b'Z' {
+            let candidate = format!("{}{suffix}", c as char);
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Returns the first color token from `palette` not currently used by any link group in `existing`
+/// (case-insensitive hex match), wrapping around deterministically once all palette colors are used.
+pub fn next_link_group_color<'a>(
+    existing: &[LinkGroup],
+    palette: &'a [LinkGroupColor],
+) -> &'a LinkGroupColor {
+    assert!(
+        !palette.is_empty(),
+        "link group color palette must not be empty"
+    );
+    if let Some(unused) = palette.iter().find(|token| {
+        !existing
+            .iter()
+            .any(|g| g.color.trim().eq_ignore_ascii_case(token.hex))
+    }) {
+        return unused;
+    }
+    &palette[existing.len() % palette.len()]
+}
+
 /// Captures each bound link group's `<kind>/<encoded_symbol>` before switching accounts.
 pub fn extract_group_symbol_targets(workspace: &Workspace) -> BTreeMap<String, String> {
     let mut targets = BTreeMap::new();
     for (group_id, instrument) in &workspace.live.bindings {
         if let Some(kind_sym) = kind_symbol_of_instrument(instrument) {
             targets.insert(group_id.clone(), kind_sym.to_owned());
+        }
+    }
+    targets
+}
+
+/// Captures each bound unlinked view's `<kind>/<encoded_symbol>` before switching accounts.
+pub fn extract_view_symbol_targets(workspace: &Workspace) -> BTreeMap<String, String> {
+    let mut targets = BTreeMap::new();
+    for view in &workspace.layout.views {
+        if view.link_group.is_some() {
+            continue;
+        }
+        if let Some(instrument) = workspace
+            .live
+            .views
+            .get(&view.id)
+            .and_then(|live| live.instrument.as_deref())
+            && let Some(kind_sym) = kind_symbol_of_instrument(instrument)
+        {
+            targets.insert(view.id.clone(), kind_sym.to_owned());
         }
     }
     targets
@@ -627,6 +688,51 @@ pub fn rebind_ops_for_account(
     ops
 }
 
+/// Binds each unlinked view in `view_targets` to the same `<kind>/<symbol>` on `target_account`,
+/// or unbinds it when `target_account` does not have that instrument.
+pub fn rebind_view_ops_for_account(
+    workspace: &Workspace,
+    view_targets: &BTreeMap<String, String>,
+    target_account: &str,
+    target_instruments: &[Arc<InstrumentEntry>],
+) -> Vec<WorkspaceOp> {
+    let by_key: BTreeMap<String, &str> = target_instruments
+        .iter()
+        .map(|entry| {
+            let key = kind_symbol_of_instrument(&entry.path)
+                .map(str::to_owned)
+                .unwrap_or_else(|| instrument_key(&entry.kind, &entry.symbol));
+            (key, entry.path.as_str())
+        })
+        .collect();
+
+    let mut ops = Vec::new();
+    for view in &workspace.layout.views {
+        if view.link_group.is_some() {
+            continue;
+        }
+        let Some(target_key) = view_targets.get(&view.id) else {
+            continue;
+        };
+        let desired = by_key.get(target_key).map(|p| (*p).to_owned());
+        let current = workspace
+            .live
+            .views
+            .get(&view.id)
+            .and_then(|live| live.instrument.as_ref());
+        let desired_for_account =
+            desired.filter(|p| account_of_instrument(p) == Some(target_account));
+        if current != desired_for_account.as_ref() {
+            ops.push(WorkspaceOp::Bind {
+                group: None,
+                view: Some(view.id.clone()),
+                instrument: desired_for_account,
+            });
+        }
+    }
+    ops
+}
+
 /// Exact set of canonical instrument paths that need a live `QuoteFeed` for `selected_account`.
 pub fn required_quote_instruments(
     workspace: &Workspace,
@@ -643,9 +749,14 @@ pub fn required_quote_instruments(
             needed.insert(binding.clone());
         }
     }
-    for live in workspace.live.views.values() {
+    for (view_id, live) in &workspace.live.views {
         if let Some(binding) = &live.instrument
             && account_of_instrument(binding) == Some(account)
+            && workspace
+                .layout
+                .views
+                .iter()
+                .any(|v| v.id == *view_id && v.link_group.is_none())
         {
             needed.insert(binding.clone());
         }

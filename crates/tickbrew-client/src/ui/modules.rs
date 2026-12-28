@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use egui::{
     Button, Color32, CornerRadius, Frame, Id, Margin, Painter, Popup, Rect, Response, RichText,
-    Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetText, pos2, vec2,
+    Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, WidgetText, pos2, vec2,
 };
 use egui_tiles::{
     Behavior, EditAction, ResizeState, SimplificationOptions, TabState, Tabs, Tile, TileId, Tiles,
@@ -15,7 +15,8 @@ use crate::{
     theme::Theme,
     ui::{
         chart::{self, Charts},
-        flat_icon_button, paint_close_icon, paint_dot, paint_menu_dots, paint_plus_icon, tables,
+        flat_icon_button, paint_close_icon, paint_dot, paint_menu_dots, paint_plus_icon,
+        paint_search_icon, tables,
     },
 };
 
@@ -452,6 +453,7 @@ impl Behavior<String> for ModuleBehavior<'_> {
         })
         .on_hover_text(&menu_label);
 
+        let read_only = self.state.is_read_only();
         let current_group = self.view_link_group(&view_id).map(str::to_owned);
         let groups = self.state.workspace.layout.link_groups.clone();
         Popup::menu(&menu_resp).show(|ui| {
@@ -461,73 +463,156 @@ impl Behavior<String> for ModuleBehavior<'_> {
                     .font(self.theme.small_font())
                     .color(self.theme.colors.dim_text),
             );
-            let unlinked_active = current_group.is_none();
-            if ui
-                .selectable_label(
-                    unlinked_active,
-                    RichText::new("Unlinked").font(self.theme.text_font()),
-                )
-                .clicked()
-            {
-                self.actions.push(Action::SetModuleLinkGroup {
-                    view_id: view_id.clone(),
-                    link_group: None,
-                });
-                ui.close();
-            }
-            for group in &groups {
-                let is_active = current_group.as_deref() == Some(group.id.as_str());
-                let group_color = self.theme.parse_hex_color(&group.color);
-                let label = format!("Group {}", group.id);
-                let row = ui.horizontal(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(
-                        vec2(
-                            self.theme.sizes.dot_radius * 2.0 + self.theme.spacing.xs,
-                            self.theme.sizes.table_row_height * 0.7,
-                        ),
-                        Sense::hover(),
-                    );
-                    paint_dot(
-                        ui.painter(),
-                        dot_rect.center(),
-                        self.theme.sizes.dot_radius,
-                        group_color,
-                    );
-                    ui.selectable_label(
-                        is_active,
-                        RichText::new(&label).font(self.theme.text_font()),
+            ui.add_enabled_ui(!read_only, |ui| {
+                let unlinked_active = current_group.is_none();
+                if ui
+                    .selectable_label(
+                        unlinked_active,
+                        RichText::new("Unlinked").font(self.theme.text_font()),
                     )
-                });
-                if row.inner.clicked() {
+                    .clicked()
+                {
                     self.actions.push(Action::SetModuleLinkGroup {
                         view_id: view_id.clone(),
-                        link_group: Some(group.id.clone()),
+                        link_group: None,
                     });
                     ui.close();
                 }
+                ScrollArea::vertical()
+                    .id_salt(("module_link_groups", &view_id))
+                    .max_height(self.theme.sizes.search_list_height)
+                    .show(ui, |ui| {
+                        for group in &groups {
+                            let is_active = current_group.as_deref() == Some(group.id.as_str());
+                            let group_color = self.theme.parse_hex_color(&group.color);
+                            let label = format!("Group {}", group.id);
+                            let row = ui.horizontal(|ui| {
+                                let (dot_rect, _) = ui.allocate_exact_size(
+                                    vec2(
+                                        self.theme.sizes.dot_radius * 2.0 + self.theme.spacing.xs,
+                                        self.theme.sizes.table_row_height * 0.7,
+                                    ),
+                                    Sense::hover(),
+                                );
+                                paint_dot(
+                                    ui.painter(),
+                                    dot_rect.center(),
+                                    self.theme.sizes.dot_radius,
+                                    group_color,
+                                );
+                                ui.selectable_label(
+                                    is_active,
+                                    RichText::new(&label).font(self.theme.text_font()),
+                                )
+                            });
+                            if row.inner.clicked() {
+                                self.actions.push(Action::SetModuleLinkGroup {
+                                    view_id: view_id.clone(),
+                                    link_group: Some(group.id.clone()),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+
+            if matches!(kind.as_str(), "chart" | "watchlist") {
+                ui.separator();
+                ui.label(
+                    RichText::new("New group")
+                        .font(self.theme.small_font())
+                        .color(self.theme.colors.dim_text),
+                );
+                ui.add_enabled_ui(!read_only, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = self.theme.spacing.xs;
+                        let swatch =
+                            vec2(self.theme.sizes.swatch_size, self.theme.sizes.swatch_size);
+                        for token in self.theme.colors.link_group_palette {
+                            let (rect, resp) = ui.allocate_exact_size(swatch, Sense::click());
+                            let label = format!("New group, {}", token.name);
+                            resp.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, ui.is_enabled(), &label)
+                            });
+                            if ui.is_rect_visible(rect) {
+                                if ui.is_enabled()
+                                    && (resp.hovered() || resp.is_pointer_button_down_on())
+                                {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        self.theme.corner_radius_md(),
+                                        self.theme.colors.raised,
+                                    );
+                                }
+                                paint_dot(
+                                    ui.painter(),
+                                    rect.center(),
+                                    self.theme.sizes.swatch_dot_radius,
+                                    token.color,
+                                );
+                            }
+                            let resp = resp.on_hover_text(&label);
+                            if resp.clicked() {
+                                self.actions.push(Action::CreateLinkGroup {
+                                    view_id: view_id.clone(),
+                                    color: Some(token.hex.to_owned()),
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                });
             }
         });
 
         // Module-specific header controls (laid out to the left of the menu button in RTL).
         match kind.as_str() {
+            "chart" if current_group.is_none() => {
+                ui.add_space(self.theme.spacing.xs * 0.5);
+                let choose_label = format!("Choose symbol for {title}");
+                let choose_resp = ui
+                    .add_enabled_ui(!read_only, |ui| {
+                        flat_icon_button(ui, self.theme, btn_size, &choose_label, |p, r, c| {
+                            paint_search_icon(
+                                p,
+                                r,
+                                c,
+                                self.theme.sizes.tab_close_icon_size,
+                                self.theme.sizes.border_width * 1.25,
+                            );
+                        })
+                        .on_hover_text(&choose_label)
+                    })
+                    .inner;
+                if choose_resp.clicked() {
+                    self.actions
+                        .push(Action::OpenSymbolSearch(SymbolSearchTarget::BindView {
+                            view_id: view_id.clone(),
+                        }));
+                }
+            }
             "watchlist" => {
                 ui.add_space(self.theme.spacing.xs * 0.5);
-                let add_resp = flat_icon_button(
-                    ui,
-                    self.theme,
-                    btn_size,
-                    "Add symbol to watchlist",
-                    |p, r, c| {
-                        paint_plus_icon(
-                            p,
-                            r,
-                            c,
-                            self.theme.sizes.tab_close_icon_size,
-                            self.theme.sizes.border_width * 1.25,
-                        );
-                    },
-                )
-                .on_hover_text("Add symbol");
+                let add_resp = ui
+                    .add_enabled_ui(!read_only, |ui| {
+                        flat_icon_button(
+                            ui,
+                            self.theme,
+                            btn_size,
+                            "Add symbol to watchlist",
+                            |p, r, c| {
+                                paint_plus_icon(
+                                    p,
+                                    r,
+                                    c,
+                                    self.theme.sizes.tab_close_icon_size,
+                                    self.theme.sizes.border_width * 1.25,
+                                );
+                            },
+                        )
+                        .on_hover_text("Add symbol")
+                    })
+                    .inner;
                 if add_resp.clicked() {
                     self.actions.push(Action::OpenSymbolSearch(
                         SymbolSearchTarget::AddToWatchlist {

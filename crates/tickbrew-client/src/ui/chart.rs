@@ -196,7 +196,35 @@ fn show_in(
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let Some(instrument) = state.workspace.instrument_of(view_id) else {
-        show_centered_message(ui, theme, "No instrument - choose a symbol in the top bar");
+        if state.is_view_pending_rebind(view_id) {
+            if let Some(banner) = state
+                .active_account_view()
+                .and_then(|v| stream_banner(&v.instruments.status))
+            {
+                show_stream_banner(ui, theme, &banner);
+                let mut body = rect;
+                body.min.y += theme.sizes.strip_height;
+                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                    show_centered_message(ui, theme, banner.text.as_ref());
+                });
+            } else {
+                show_centered_message(ui, theme, "Loading...");
+            }
+            return;
+        }
+        let is_unlinked = state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .is_some_and(|v| v.link_group.is_none());
+        let empty_msg = if is_unlinked {
+            "No instrument - use the search button in the chart header to choose a symbol"
+        } else {
+            "No instrument - choose a symbol in the top bar"
+        };
+        show_centered_message(ui, theme, empty_msg);
         return;
     };
     let Some(account) = state.selected_account.as_deref() else {

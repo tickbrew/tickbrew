@@ -16,12 +16,13 @@ use crate::{
     layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
-        canonical_instrument_path, extract_group_symbol_targets, initial_selected_account,
-        is_account_view_healthy, is_engine_link_lost, kind_symbol_of_instrument,
-        parse_watchlist_symbols, rebind_ops_for_account, unbind_other_account_ops,
-        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
+        canonical_instrument_path, extract_group_symbol_targets, extract_view_symbol_targets,
+        initial_selected_account, is_account_view_healthy, is_engine_link_lost,
+        kind_symbol_of_instrument, next_link_group_color, next_link_group_id,
+        parse_watchlist_symbols, rebind_ops_for_account, rebind_view_ops_for_account,
+        unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
-    theme::ThemeMode,
+    theme::{LINK_GROUP_COLORS, ThemeMode},
 };
 
 pub const INTERVALS: &[&str] = &["1m", "5m", "15m", "1h", "4h", "1D"];
@@ -79,6 +80,7 @@ pub struct LiveData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SymbolSearchTarget {
     BindLinkGroup { group_id: String },
+    BindView { view_id: String },
     AddToWatchlist { view_id: String },
 }
 
@@ -137,6 +139,11 @@ pub enum Action {
         view_id: String,
         link_group: Option<String>,
     },
+    CreateLinkGroup {
+        view_id: String,
+        color: Option<String>,
+    },
+    SelectLinkGroup(String),
     SetInterval {
         interval: String,
     },
@@ -204,6 +211,18 @@ pub struct DispatchOutcome {
     pub feeds_reset: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AccountRebindTargets {
+    groups: BTreeMap<String, String>,
+    views: BTreeMap<String, String>,
+}
+
+impl AccountRebindTargets {
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.views.is_empty()
+    }
+}
+
 pub struct AppState {
     pub workspace: Workspace,
     pub workspace_file: Option<WorkspaceFile>,
@@ -232,7 +251,7 @@ pub struct AppState {
     pub symbol_search: Option<SymbolSearchState>,
     pub quote_flashes: QuoteFlashState,
     pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
-    pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
+    pending_account_rebind: Option<(String, AccountRebindTargets)>,
     loaded_workspace_owner: Option<(String, String)>,
     last_connect_server: Option<String>,
     last_connect_token: Option<String>,
@@ -400,6 +419,46 @@ impl AppState {
             .is_some_and(|(target, _)| self.selected_account.as_deref() == Some(target.as_str()))
     }
 
+    /// True when `view_id` (or its link group) has a symbol awaiting rebind after an account switch.
+    pub fn is_view_pending_rebind(&self, view_id: &str) -> bool {
+        let Some((target, targets)) = self.pending_account_rebind.as_ref() else {
+            return false;
+        };
+        if self.selected_account.as_deref() != Some(target.as_str()) {
+            return false;
+        }
+        let Some(view) = self.workspace.layout.views.iter().find(|v| v.id == view_id) else {
+            return false;
+        };
+        match view.link_group.as_deref() {
+            Some(group) => targets.groups.contains_key(group),
+            None => targets.views.contains_key(view_id),
+        }
+    }
+
+    fn pending_symbol_target_of(&self, view_id: &str) -> Option<String> {
+        let (target, targets) = self.pending_account_rebind.as_ref()?;
+        if self.selected_account.as_deref() != Some(target.as_str()) {
+            return None;
+        }
+        let view = self
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)?;
+        match view.link_group.as_deref() {
+            Some(group) => targets.groups.get(group).cloned(),
+            None => targets.views.get(view_id).cloned(),
+        }
+        .or_else(|| {
+            self.workspace
+                .instrument_of(view_id)
+                .and_then(kind_symbol_of_instrument)
+                .map(str::to_owned)
+        })
+    }
+
     /// True when the active account's primary streams report `StreamStatus::LinkLost`.
     pub fn is_gateway_link_lost(&self) -> bool {
         let Some(view) = self.active_account_view() else {
@@ -530,14 +589,26 @@ impl AppState {
         if self.is_read_only() {
             return;
         }
-        let mut ops = rebind_ops_for_account(&self.workspace, &targets, &target_acc, &instruments);
+        let mut ops =
+            rebind_ops_for_account(&self.workspace, &targets.groups, &target_acc, &instruments);
+        ops.extend(rebind_view_ops_for_account(
+            &self.workspace,
+            &targets.views,
+            &target_acc,
+            &instruments,
+        ));
         for unbind_op in unbind_other_account_ops(&self.workspace, &target_acc) {
             let already_handled = match &unbind_op {
                 WorkspaceOp::Bind {
                     group: Some(g),
                     view: None,
                     ..
-                } => targets.contains_key(g),
+                } => targets.groups.contains_key(g),
+                WorkspaceOp::Bind {
+                    group: None,
+                    view: Some(v),
+                    ..
+                } => targets.views.contains_key(v),
                 _ => false,
             };
             if !already_handled {
@@ -713,15 +784,19 @@ impl AppState {
         }
     }
 
-    pub fn active_link_group_symbol(&self) -> Option<&str> {
-        let group = self.active_link_group.as_deref()?;
-        let instrument = self.workspace.live.bindings.get(group)?;
+    pub fn link_group_symbol(&self, group_id: &str) -> Option<&str> {
+        let instrument = self.workspace.live.bindings.get(group_id)?;
         if let Some(selected) = self.selected_account.as_deref()
             && account_of_instrument(instrument) != Some(selected)
         {
             return None;
         }
         Some(display_symbol(instrument))
+    }
+
+    pub fn active_link_group_symbol(&self) -> Option<&str> {
+        let group = self.active_link_group.as_deref()?;
+        self.link_group_symbol(group)
     }
 
     pub fn active_link_group_color(&self) -> Option<&str> {
@@ -826,9 +901,14 @@ impl AppState {
                 }
                 if self
                     .workspace
-                    .apply(&[WorkspaceOp::RemoveView { id: view_id }])
+                    .apply(&[WorkspaceOp::RemoveView {
+                        id: view_id.clone(),
+                    }])
                     .is_ok()
                 {
+                    if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                        targets.views.remove(&view_id);
+                    }
                     self.sync_derived_from_workspace();
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
@@ -842,16 +922,190 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
+                let view_info = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .find(|v| v.id == view_id)
+                    .map(|v| (v.kind.clone(), v.link_group.clone()));
+                let Some((view_kind, prev_group)) = view_info else {
+                    return outcome;
+                };
+                match link_group {
+                    None => {
+                        if prev_group.is_none() {
+                            return outcome;
+                        }
+                        let keeps_instrument = matches!(view_kind.as_str(), "chart" | "watchlist");
+                        let current_inst = keeps_instrument
+                            .then(|| self.workspace.instrument_of(&view_id).map(str::to_owned))
+                            .flatten();
+                        let mut bind_instrument = None;
+                        let mut pending_target = None;
+                        if keeps_instrument {
+                            match current_inst {
+                                Some(inst) => match self.selected_account.as_deref() {
+                                    Some(sel) if account_of_instrument(&inst) != Some(sel) => {
+                                        if self.is_pending_account_rebind() {
+                                            pending_target =
+                                                self.pending_symbol_target_of(&view_id);
+                                        }
+                                    }
+                                    _ => bind_instrument = Some(inst),
+                                },
+                                None if self.is_pending_account_rebind() => {
+                                    pending_target = self.pending_symbol_target_of(&view_id);
+                                }
+                                None => {}
+                            }
+                        }
+                        // Unlink first, then bind in the same apply (core rejects Bind on a linked view).
+                        let mut ops = vec![WorkspaceOp::SetView {
+                            id: view_id.clone(),
+                            settings: None,
+                            link_group: Some(None),
+                        }];
+                        if let Some(inst) = bind_instrument {
+                            ops.push(WorkspaceOp::Bind {
+                                group: None,
+                                view: Some(view_id.clone()),
+                                instrument: Some(inst),
+                            });
+                        }
+                        if self.workspace.apply(&ops).is_ok() {
+                            if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                if let Some(sym_key) = pending_target {
+                                    targets.views.insert(view_id, sym_key);
+                                } else {
+                                    targets.views.remove(&view_id);
+                                }
+                            }
+                            self.mark_dirty(now);
+                        }
+                    }
+                    Some(target_group) => {
+                        let had_unlinked_binding = prev_group.is_none()
+                            && self
+                                .workspace
+                                .live
+                                .views
+                                .get(&view_id)
+                                .is_some_and(|l| l.instrument.is_some());
+                        let mut ops = Vec::with_capacity(2);
+                        if had_unlinked_binding {
+                            ops.push(WorkspaceOp::Bind {
+                                group: None,
+                                view: Some(view_id.clone()),
+                                instrument: None,
+                            });
+                        }
+                        ops.push(WorkspaceOp::SetView {
+                            id: view_id.clone(),
+                            settings: None,
+                            link_group: Some(Some(target_group)),
+                        });
+                        if self.workspace.apply(&ops).is_ok() {
+                            if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                targets.views.remove(&view_id);
+                            }
+                            self.mark_dirty(now);
+                        }
+                    }
+                }
+            }
+
+            Action::CreateLinkGroup { view_id, color } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                let color_hex = match color {
+                    Some(c) => c,
+                    None => {
+                        next_link_group_color(&self.workspace.layout.link_groups, LINK_GROUP_COLORS)
+                            .hex
+                            .to_owned()
+                    }
+                };
+                let new_group_id = next_link_group_id(&self.workspace.layout.link_groups);
+                let current_inst = self.workspace.instrument_of(&view_id).map(str::to_owned);
+                let had_unlinked_binding = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .any(|v| v.id == view_id && v.link_group.is_none())
+                    && self
+                        .workspace
+                        .live
+                        .views
+                        .get(&view_id)
+                        .is_some_and(|l| l.instrument.is_some());
+
+                let mut bind_instrument = None;
+                let mut pending_target = None;
+                match current_inst {
+                    Some(inst) => match self.selected_account.as_deref() {
+                        Some(sel) if account_of_instrument(&inst) != Some(sel) => {
+                            if self.is_pending_account_rebind() {
+                                pending_target = self.pending_symbol_target_of(&view_id);
+                            }
+                        }
+                        _ => bind_instrument = Some(inst),
+                    },
+                    None if self.is_pending_account_rebind() => {
+                        pending_target = self.pending_symbol_target_of(&view_id);
+                    }
+                    None => {}
+                }
+
+                let mut ops = Vec::with_capacity(4);
+                ops.push(WorkspaceOp::SetLinkGroup {
+                    id: new_group_id.clone(),
+                    color: Some(color_hex),
+                });
+                if had_unlinked_binding {
+                    ops.push(WorkspaceOp::Bind {
+                        group: None,
+                        view: Some(view_id.clone()),
+                        instrument: None,
+                    });
+                }
+                ops.push(WorkspaceOp::SetView {
+                    id: view_id.clone(),
+                    settings: None,
+                    link_group: Some(Some(new_group_id.clone())),
+                });
+                if let Some(inst) = bind_instrument {
+                    ops.push(WorkspaceOp::Bind {
+                        group: Some(new_group_id.clone()),
+                        view: None,
+                        instrument: Some(inst),
+                    });
+                }
+
+                if self.workspace.apply(&ops).is_ok() {
+                    self.active_link_group = Some(new_group_id.clone());
+                    if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                        targets.views.remove(&view_id);
+                        if let Some(sym_key) = pending_target {
+                            targets.groups.insert(new_group_id, sym_key);
+                        }
+                    }
+                    self.sync_derived_from_workspace();
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::SelectLinkGroup(group_id) => {
                 if self
                     .workspace
-                    .apply(&[WorkspaceOp::SetView {
-                        id: view_id,
-                        settings: None,
-                        link_group: Some(link_group),
-                    }])
-                    .is_ok()
+                    .layout
+                    .link_groups
+                    .iter()
+                    .any(|g| g.id == group_id)
                 {
-                    self.mark_dirty(now);
+                    self.active_link_group = Some(group_id);
                 }
             }
 
@@ -948,11 +1202,14 @@ impl AppState {
                 if self.selected_account.as_deref() == Some(path.as_str()) {
                     return outcome;
                 }
-                let group_targets = self
+                let targets = self
                     .pending_account_rebind
                     .take()
                     .map(|(_, targets)| targets)
-                    .unwrap_or_else(|| extract_group_symbol_targets(&self.workspace));
+                    .unwrap_or_else(|| AccountRebindTargets {
+                        groups: extract_group_symbol_targets(&self.workspace),
+                        views: extract_view_symbol_targets(&self.workspace),
+                    });
 
                 self.selected_account = Some(path.clone());
                 self.live_data = LiveData {
@@ -967,8 +1224,8 @@ impl AppState {
                 // instruments list is Current (rebind or unbind only then).
                 let has_other_bindings =
                     !unbind_other_account_ops(&self.workspace, &path).is_empty();
-                if !group_targets.is_empty() || has_other_bindings {
-                    self.pending_account_rebind = Some((path, group_targets));
+                if !targets.is_empty() || has_other_bindings {
+                    self.pending_account_rebind = Some((path, targets));
                 }
             }
 
@@ -1097,7 +1354,7 @@ impl AppState {
                 instrument,
             } => {
                 if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
-                    targets.remove(&group_id);
+                    targets.groups.remove(&group_id);
                 }
                 if self
                     .workspace
@@ -1128,6 +1385,9 @@ impl AppState {
                 view_id,
                 instrument,
             } => {
+                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                    targets.views.remove(&view_id);
+                }
                 if self.is_read_only() {
                     return outcome;
                 }

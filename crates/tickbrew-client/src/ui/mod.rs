@@ -105,6 +105,25 @@ pub fn paint_plus_icon(
     painter.line_segment([pos2(c.x, c.y - half), pos2(c.x, c.y + half)], stroke);
 }
 
+/// Paints a crisp magnifying-glass search glyph inside `rect`.
+pub fn paint_search_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    icon_size: f32,
+    stroke_width: f32,
+) {
+    let half = icon_size * 0.5;
+    let r = half * 0.65;
+    let c = rect.center() - vec2(half * 0.2, half * 0.2);
+    let stroke = Stroke::new(stroke_width, color);
+    painter.circle_stroke(c, r, stroke);
+    let offset = r * std::f32::consts::FRAC_1_SQRT_2;
+    let start = pos2(c.x + offset, c.y + offset);
+    let end = pos2(rect.center().x + half, rect.center().y + half);
+    painter.line_segment([start, end], stroke);
+}
+
 /// Paints a vector sun (in Dark mode, offering switch to Light) or moon (in Light mode, offering
 /// switch to Dark).
 pub fn paint_theme_icon(painter: &egui::Painter, rect: Rect, theme: &Theme, color: Color32) {
