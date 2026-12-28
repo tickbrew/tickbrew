@@ -34,7 +34,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | Gemini Neon, running |
+| K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch K8c running (Gemini) |
 | K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36, S3 and S4 by L36 and L37 |
 
@@ -168,3 +168,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - Recorded as a separate, unscheduled project. It does not change this delivery. Condition for it to stay possible: the client talks only to the Gateway, and nothing in the core depends on a desktop (today both hold).
 - **L42 (2026-12-27), K8b.** `c742cbc`, Sonnet high, 5.7 min. Reported by the writer: 158 + 2 tests of the Gateway, e2e 87, CLI 67 and client core 9 pass, clippy and fmt clean. Review by Neon: no blocker or major, 1 minor not reachable today (left for the reconnection feature: the loss is cleared only by a new `hello`). It confirms the trap given to K8a: an old
   `unknown` that stays after the Gateway restarts.
+- **L43 (2026-12-27), K8a.** `cdffb53`, Gemini Neon high, 21.5 min. Observed by the orchestrator on it, with `c742cbc`: full suite 1534 passed, 0 failed; 7 of 7 with Valkey; clippy, fmt and the image tests pass. The session of L36 repeated with its release binaries: the loss of the engine is named in both bars and every module, with the quotes marked old;
+  after the Gateway comes back the window is clean by itself and quotes move; "Add module" opens a pane of its own and the arrangement comes back identical; prices of the watchlist are whole; choosing an account twice works.
+  - Review by a fresh Sonnet: no blocker, 1 major (a failed manual attempt can stay "Failed" over live data and hide a later loss in the bars), 4 minors, 1 older defect (the "Retry" of the status bar sends the last token to the server written in the field, submitted or not). Both checked in the source.
+  - Seen by the orchestrator: Orders in a half pane cuts side and state and elides the price; a line label under the legend of the chart. All go in K8c, prompt in `/var/tmp/tickbrew-client/k8/k8c.md`.

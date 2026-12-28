@@ -30,3 +30,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-27,K4-K5a,delicate,batch,gemini-neon,high,833,8.6,,pass,claude-sonnet,0,0,0,57d7847,second batch; reviewed on agy
 2026-12-27,K2-K5a,delicate,batch,gemini-neon,high,1437,12,,pass,claude-sonnet,0,0,3,6102cb5,findings of the verifier; time without a suspension of the machine in between
 2026-12-27,K8b,delicate,unit,claude-sonnet,high,291,5.7,149,pass,gemini-neon,0,0,1,c742cbc,engine link loss told on every account
+2026-12-27,K8a,delicate,unit,gemini-neon,high,3206,21.5,,pass,claude-sonnet,0,1,4,cdffb53,findings of the guided session; about half of the lines are tests
