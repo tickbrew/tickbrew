@@ -2160,6 +2160,7 @@ enum Injected {
     None,
     DriverPanic,
     OrderInvariant,
+    IntentBeforeEntry,
 }
 
 fn injected_fault() -> Injected {
@@ -2168,6 +2169,7 @@ fn injected_fault() -> Injected {
         match std::env::var("TICKBREW_ENGINE_FAULT").as_deref() {
             Ok("driver-panic") => return Injected::DriverPanic,
             Ok("order-invariant") => return Injected::OrderInvariant,
+            Ok("intent-before-entry") => return Injected::IntentBeforeEntry,
             _ => {}
         }
     }
@@ -3379,6 +3381,9 @@ async fn driver(
             &commands,
             &unresolved_intents,
         );
+        if stopping() {
+            return;
+        }
         drive_releases(
             &releases,
             &accounts,
@@ -4944,6 +4949,7 @@ const CLOSES_TAG: &str = "tickbrew.closes=";
 const INTENT_TAG: &str = "tickbrew.intent=";
 const LEGS_TAG: &str = "tickbrew.legs=";
 const POLICY_TAG: &str = "tickbrew.stop_in_market=";
+const CUT_REVERSAL_OFF_REASON: &str = "cut: reversal is off";
 
 pub(super) struct OrderTags {
     pub(super) account: Option<String>,
@@ -5094,6 +5100,28 @@ fn is_conversion_active(conversion: &Conversion) -> bool {
     )
 }
 
+fn cut_reversal_off_primary(order: &OrderAny) -> bool {
+    order.is_primary()
+        && order.status() == OrderStatus::Denied
+        && order
+            .events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                OrderEventAny::Denied(e) => Some(e.reason.as_str()),
+                _ => None,
+            })
+            == Some(CUT_REVERSAL_OFF_REASON)
+}
+
+/// Whether a cached order counts toward the plan's `tickbrew.legs` total after a restart.
+/// A held primary enters the cache at submit without `tickbrew.legs` and receives that tag only
+/// when sent; an unsent primary does not count as a sent leg unless it was deliberately cut
+/// (`cut: reversal is off`) as part of a finished plan.
+fn counts_as_cached_leg(order: &OrderAny, leg_count: Option<usize>) -> bool {
+    !order.is_primary() || leg_count.is_some() || cut_reversal_off_primary(order)
+}
+
 /// Gathers the node-side facts for a `query_command` without mutating any engine state.
 fn build_query_answer(
     command_id: String,
@@ -5241,9 +5269,12 @@ fn build_query_answer(
                 continue;
             }
             if !is_market_query && command_key(&m.command_id) == key {
-                cached_legs += 1;
+                let leg_count = parse_order_tags(&order).and_then(|t| t.legs);
+                if counts_as_cached_leg(&order, leg_count) {
+                    cached_legs += 1;
+                }
                 last_ts_event = last_ts_event.max(order.last_event().ts_event().as_u64());
-                if let Some(n) = parse_order_tags(&order).and_then(|t| t.legs) {
+                if let Some(n) = leg_count {
                     expected_legs = Some(expected_legs.map_or(n, |cur| cur.max(n)));
                 }
             }
@@ -5276,7 +5307,9 @@ fn build_query_answer(
                 continue;
             }
             if !is_market_query && command_key(&tags.command_id) == key {
-                cached_legs += 1;
+                if counts_as_cached_leg(&order, tags.legs) {
+                    cached_legs += 1;
+                }
                 last_ts_event = last_ts_event.max(order.last_event().ts_event().as_u64());
                 if let Some(n) = tags.legs {
                     expected_legs = Some(expected_legs.map_or(n, |cur| cur.max(n)));
@@ -6712,7 +6745,7 @@ fn send_intent_leg(
                 return Err("cached primary quantity differs from plan".into());
             }
             if leg.wire.kind == tickbrew_proto::NettingLegKind::Cut {
-                deny_primary(&primary, "cut: reversal is off");
+                deny_primary(&primary, CUT_REVERSAL_OFF_REASON);
                 leg.state = IntentLegState::Done(OrderStatus::Denied);
                 return Ok(());
             }
@@ -6856,6 +6889,10 @@ fn step_intent(
     {
         if !flat {
             intent.stop("virtual position is not flat after closes", out, ts);
+            return;
+        }
+        if injected_fault() == Injected::IntentBeforeEntry {
+            intent_invariant("injected fault: stop before second leg".into());
             return;
         }
         // The reversal entry belongs to a new cycle, including an unknown entry from flat.
@@ -22171,6 +22208,589 @@ mod tests {
                 code: None,
                 message: None,
             }]
+        );
+    }
+
+    fn held_stop_reversal_fixture(
+        cmd_id: &str,
+        primary_str: &str,
+        reversal: tickbrew_proto::settings::Reversal,
+    ) -> (
+        LiveNode,
+        Rc<RefCell<nautilus_common::cache::Cache>>,
+        Vec<MarketIntent>,
+        VirtualTracker,
+        Meta,
+        ClientOrderId,
+        ClientOrderId,
+    ) {
+        let mut config = EngineConfig::dev();
+        config.accounts[0].oms = Oms::Hedging;
+        let account = account_defs(&config).remove(0);
+        let trader = TraderId::from("TICKBREW-001");
+        let mut node = LiveNode::builder(trader, Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .with_delay_post_stop_secs(0)
+            .add_simulated_exec_client(
+                Some(account.venue.clone()),
+                Box::new(SandboxExecutionClientFactory::new()),
+                Box::new(sandbox_config(&account, &config.accounts[0]).unwrap()),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        node.add_exec_algorithm(NettingAlgorithm::new(
+            Releases::default(),
+            Rc::new(tokio::sync::Notify::new()),
+        ))
+        .unwrap();
+        let cache = node.kernel().cache();
+        let instrument = build_instrument(&config.instruments[0], &account.venue).unwrap();
+        let open_fill = nautilus_model::events::OrderFilled::new(
+            trader,
+            StrategyId::from(STRATEGY_ID),
+            instrument.id(),
+            ClientOrderId::from("X-open"),
+            nautilus_model::identifiers::VenueOrderId::from("V-open"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-open"),
+            OrderSide::Buy,
+            nautilus_model::enums::OrderType::Market,
+            Quantity::from("2"),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(1u64),
+            UnixNanos::from(1u64),
+            false,
+            Some(PositionId::from("SYN.SIM1-POS-1")),
+            None,
+            None,
+        );
+        let position = nautilus_model::position::Position::new(&instrument, open_fill);
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Hedging)
+            .unwrap();
+
+        let primary_id = ClientOrderId::from(primary_str);
+        let mut params = test_order_params(primary_str);
+        params.command_id = cmd_id;
+        params.side = OrderSide::Sell;
+        params.quantity = Quantity::from("3");
+        params.order_type = OrderType::Stop;
+        params.price = None;
+        params.trigger_price = Some(Price::from("99.00"));
+        params.emulation_trigger = Some(TriggerType::BidAsk);
+        let order = new_order(&params).unwrap_or_else(|_| panic!("held stop"));
+        let mut init = order.init_event().clone();
+        init.exec_algorithm_id = Some(NETTING_ALGORITHM_ID.into());
+        init.exec_spawn_id = Some(primary_id);
+        let mut held = OrderAny::try_from(init).unwrap();
+        held.apply(OrderEventAny::Emulated(
+            nautilus_model::events::OrderEmulated::new(
+                trader,
+                StrategyId::from(STRATEGY_ID),
+                params.instrument_id,
+                primary_id,
+                UUID4::new(),
+                2u64.into(),
+                2u64.into(),
+            ),
+        ))
+        .unwrap();
+        held.apply(OrderEventAny::Released(
+            nautilus_model::events::OrderReleased::new(
+                trader,
+                StrategyId::from(STRATEGY_ID),
+                params.instrument_id,
+                primary_id,
+                Price::from("99.00"),
+                UUID4::new(),
+                3u64.into(),
+                3u64.into(),
+            ),
+        ))
+        .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(held, None, Some(ClientId::new(&account.venue)), false)
+            .unwrap();
+
+        let commands = Commands::default();
+        registry(&commands).commands.insert(
+            command_key(cmd_id),
+            CommandEntry {
+                kind: CommandKind::Submit,
+                client_order_id: primary_str.into(),
+            },
+        );
+        let meta = Meta::default();
+        meta.borrow_mut().insert(
+            primary_id,
+            OrderMeta::new(
+                cmd_id,
+                primary_str,
+                &commands,
+                &account.name,
+                "SYN",
+                OrderType::Stop,
+                StopInMarket::Reject,
+            )
+            .held_locally(),
+        );
+        let virtuals: VirtualTracker = Rc::default();
+        virtuals.borrow_mut().apply(
+            &account.name,
+            tickbrew_proto::AccountSettings {
+                position_mode: tickbrew_proto::settings::PositionMode::Netting,
+                reversal,
+                authority: Authority::Full,
+                ..Default::default()
+            },
+            virtual_members(&cache.borrow(), &account, &commands),
+            4,
+            &mut |_, _| None,
+        );
+        let spec = SubmitSpec {
+            command_id: cmd_id.into(),
+            client_order_id: primary_str.into(),
+            account,
+            symbol: "SYN".into(),
+            side: Side::Sell,
+            order_type: OrderType::Stop,
+            quantity: Quantity::from("3"),
+            price: None,
+            trigger_price: Some(Price::from("99.00")),
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Local,
+            commands: Arc::clone(&commands),
+        };
+        let settings = tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            reversal,
+            authority: Authority::Full,
+            ..Default::default()
+        };
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let out = Output::Node(out_tx);
+        let mut intents = Vec::new();
+        start_intent(
+            &spec,
+            settings,
+            &mut intents,
+            &virtuals,
+            &cache,
+            trader,
+            &meta,
+            &out,
+            &|| 10,
+            &|| 10,
+        );
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].legs.len(), 2);
+        let close_id = intents[0].legs[0].order.client_order_id();
+        assert_eq!(intents[0].legs[1].order.client_order_id(), primary_id);
+        (node, cache, intents, virtuals, meta, primary_id, close_id)
+    }
+
+    #[test]
+    fn query_command_held_primary_rejected_close_reports_stopped_after_restart() {
+        let _node_guard = REPORT_NODE.blocking_lock();
+        let _sent = capture_trading_commands();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b83";
+        let (_node, cache, mut intents, virtuals, meta, primary_id, close_id) =
+            held_stop_reversal_fixture(CMD, "O-held-rej", tickbrew_proto::settings::Reversal::On);
+        let close_order = cache.borrow().order(&close_id).unwrap().clone();
+        assert_eq!(parse_order_tags(&close_order).unwrap().legs, Some(2));
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Rejected(
+                nautilus_model::events::OrderRejected::new(
+                    close_order.trader_id(),
+                    close_order.strategy_id(),
+                    close_order.instrument_id(),
+                    close_id,
+                    AccountId::from("SIM1-001"),
+                    "no market".into(),
+                    UUID4::new(),
+                    UnixNanos::from(20u64),
+                    UnixNanos::from(20u64),
+                    false,
+                    false,
+                ),
+            ))
+            .unwrap();
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let out = Output::Node(out_tx);
+        step_intent(
+            &mut intents[0],
+            &virtuals,
+            &cache,
+            TraderId::from("TICKBREW-001"),
+            &meta,
+            &out,
+            Duration::from_secs(60),
+            &|| 25,
+            &|| 25,
+        );
+        let primary = cache.borrow().order(&primary_id).unwrap().clone();
+        assert_eq!(primary.status(), OrderStatus::Denied);
+        assert_eq!(parse_order_tags(&primary).unwrap().legs, None);
+
+        // Simulate restart with cache_database: empty meta/commands and no remembered plan.
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let restarted_commands = Commands::default();
+        let restarted_shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&restarted_commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let ans = build_query_answer(
+            CMD.into(),
+            "SIM-001".into(),
+            &restarted_commands,
+            &cache.borrow(),
+            &Meta::default(),
+            &[],
+        );
+        assert!(
+            ans.missing_plan_legs,
+            "unsent denied primary must not hide missing reversal leg: {ans:?}"
+        );
+        let lines = restarted_shared.test_query_lines(ans);
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot {
+                        command_id: p_cmd,
+                        client_order_id: p_id,
+                        status: WireStatus::Denied,
+                        reason: Some(p_reason),
+                        ..
+                    },
+                    EngineMessage::OrderSnapshot {
+                        command_id: c_cmd,
+                        client_order_id: c_id,
+                        status: WireStatus::Rejected,
+                        reason: Some(_),
+                        ..
+                    },
+                    EngineMessage::NettingStatus {
+                        command_id: ns_id,
+                        account: ns_acc,
+                        legs,
+                        stopped: Some(stopped),
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: s_id,
+                        account: s_acc,
+                        state: tickbrew_proto::CommandState::Done,
+                        code: None,
+                        message: None,
+                    }
+                ] if p_cmd == CMD
+                    && p_id == primary_id.as_str()
+                    && p_reason.starts_with("stopped: close ")
+                    && c_cmd == CMD
+                    && c_id == close_id.as_str()
+                    && ns_id == CMD
+                    && ns_acc == "SIM-001"
+                    && legs.is_empty()
+                    && stopped == "engine restarted before every leg was sent"
+                    && s_id == CMD
+                    && s_acc == "SIM-001"
+            ),
+            "rejected close with unsent held primary after restart: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn query_command_held_primary_restart_while_waiting_reports_stopped() {
+        let _node_guard = REPORT_NODE.blocking_lock();
+        let _sent = capture_trading_commands();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b84";
+        let (_node, cache, _intents, _virtuals, _meta, primary_id, close_id) =
+            held_stop_reversal_fixture(CMD, "O-held-wait", tickbrew_proto::settings::Reversal::On);
+        accepted(&cache, close_id.as_str());
+
+        // Simulate restart while the entry primary is still waiting for the close.
+        let restarted_commands = Commands::default();
+        let restarted_meta = Meta::default();
+        let restarted_watch = Watch::default();
+        let _rebuilt = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &restarted_commands,
+            &restarted_meta,
+            &restarted_watch,
+        )
+        .unwrap();
+        deny_restarted_primaries(&cache);
+        assert_eq!(
+            cache.borrow().order(&primary_id).unwrap().status(),
+            OrderStatus::Denied
+        );
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let restarted_shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&restarted_commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+
+        // While the close leg is still open -> in_progress WITH stopped netting_status.
+        let open_ans = build_query_answer(
+            CMD.into(),
+            "SIM-001".into(),
+            &restarted_commands,
+            &cache.borrow(),
+            &restarted_meta,
+            &[],
+        );
+        assert!(
+            open_ans.missing_plan_legs,
+            "restart-denied primary in meta must not hide missing leg: {open_ans:?}"
+        );
+        let open_lines = restarted_shared.test_query_lines(open_ans);
+        assert!(
+            matches!(
+                open_lines.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot {
+                        client_order_id: p_id,
+                        status: WireStatus::Denied,
+                        reason: Some(p_reason),
+                        ..
+                    },
+                    EngineMessage::OrderSnapshot {
+                        client_order_id: c_id,
+                        status: WireStatus::Accepted,
+                        ..
+                    },
+                    EngineMessage::NettingStatus {
+                        command_id: ns_id,
+                        account: ns_acc,
+                        legs,
+                        stopped: Some(stopped),
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: s_id,
+                        account: s_acc,
+                        state: tickbrew_proto::CommandState::InProgress,
+                        code: None,
+                        message: None,
+                    }
+                ] if p_id == primary_id.as_str()
+                    && p_reason == "stopped: restart"
+                    && c_id == close_id.as_str()
+                    && ns_id == CMD
+                    && ns_acc == "SIM-001"
+                    && legs.is_empty()
+                    && stopped == "engine restarted before every leg was sent"
+                    && s_id == CMD
+                    && s_acc == "SIM-001"
+            ),
+            "open close with restart-denied waiting primary: {open_lines:?}"
+        );
+
+        // Once the close leg fills -> done WITH stopped netting_status (both in-meta and post-second-restart).
+        let close_order = cache.borrow().order(&close_id).unwrap().clone();
+        let fill = nautilus_model::events::OrderFilled::new(
+            close_order.trader_id(),
+            close_order.strategy_id(),
+            close_order.instrument_id(),
+            close_id,
+            nautilus_model::identifiers::VenueOrderId::from(format!("V-{close_id}")),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-close-fill"),
+            close_order.order_side(),
+            nautilus_model::enums::OrderType::Market,
+            close_order.quantity(),
+            Price::from("99.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(30u64),
+            UnixNanos::from(30u64),
+            false,
+            None,
+            None,
+            None,
+        );
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill))
+            .unwrap();
+        for (cmds, m) in [
+            (&restarted_commands, &restarted_meta),
+            (&Commands::default(), &Meta::default()),
+        ] {
+            let done_ans =
+                build_query_answer(CMD.into(), "SIM-001".into(), cmds, &cache.borrow(), m, &[]);
+            assert!(
+                done_ans.missing_plan_legs,
+                "filled close with restart-denied waiting primary must keep missing_plan_legs: {done_ans:?}"
+            );
+            let done_lines = restarted_shared.test_query_lines(done_ans);
+            assert!(
+                matches!(
+                    done_lines.as_slice(),
+                    [
+                        EngineMessage::OrderSnapshot {
+                            client_order_id: p_id,
+                            status: WireStatus::Denied,
+                            reason: Some(p_reason),
+                            ..
+                        },
+                        EngineMessage::OrderSnapshot {
+                            client_order_id: c_id,
+                            status: WireStatus::Filled,
+                            ..
+                        },
+                        EngineMessage::NettingStatus {
+                            command_id: ns_id,
+                            account: ns_acc,
+                            legs,
+                            stopped: Some(stopped),
+                            ..
+                        },
+                        EngineMessage::CommandStatus {
+                            command_id: s_id,
+                            account: s_acc,
+                            state: tickbrew_proto::CommandState::Done,
+                            code: None,
+                            message: None,
+                        }
+                    ] if p_id == primary_id.as_str()
+                        && p_reason == "stopped: restart"
+                        && c_id == close_id.as_str()
+                        && ns_id == CMD
+                        && ns_acc == "SIM-001"
+                        && legs.is_empty()
+                        && stopped == "engine restarted before every leg was sent"
+                        && s_id == CMD
+                        && s_acc == "SIM-001"
+                ),
+                "done close with restart-denied waiting primary: {done_lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_command_held_primary_cut_on_purpose_does_not_report_stopped_after_restart() {
+        let _node_guard = REPORT_NODE.blocking_lock();
+        let _sent = capture_trading_commands();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b85";
+        let (_node, cache, _intents, _virtuals, _meta, primary_id, close_id) =
+            held_stop_reversal_fixture(CMD, "O-held-cut", tickbrew_proto::settings::Reversal::Off);
+        let primary = cache.borrow().order(&primary_id).unwrap().clone();
+        assert_eq!(primary.status(), OrderStatus::Denied);
+        assert_eq!(parse_order_tags(&primary).unwrap().legs, None);
+
+        accepted(&cache, close_id.as_str());
+        let close_order = cache.borrow().order(&close_id).unwrap().clone();
+        assert_eq!(parse_order_tags(&close_order).unwrap().legs, Some(2));
+        let fill = nautilus_model::events::OrderFilled::new(
+            close_order.trader_id(),
+            close_order.strategy_id(),
+            close_order.instrument_id(),
+            close_id,
+            nautilus_model::identifiers::VenueOrderId::from(format!("V-{close_id}")),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-cut-fill"),
+            close_order.order_side(),
+            nautilus_model::enums::OrderType::Market,
+            close_order.quantity(),
+            Price::from("99.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(30u64),
+            UnixNanos::from(30u64),
+            false,
+            None,
+            None,
+            None,
+        );
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill))
+            .unwrap();
+
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let restarted_commands = Commands::default();
+        let restarted_shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&restarted_commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let ans = build_query_answer(
+            CMD.into(),
+            "SIM-001".into(),
+            &restarted_commands,
+            &cache.borrow(),
+            &Meta::default(),
+            &[],
+        );
+        assert!(
+            !ans.missing_plan_legs,
+            "deliberately cut primary belongs to a finished plan: {ans:?}"
+        );
+        let lines = restarted_shared.test_query_lines(ans);
+        assert!(
+            matches!(
+                lines.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot {
+                        command_id: p_cmd,
+                        client_order_id: p_id,
+                        status: WireStatus::Denied,
+                        reason: Some(p_reason),
+                        ..
+                    },
+                    EngineMessage::OrderSnapshot {
+                        command_id: c_cmd,
+                        client_order_id: c_id,
+                        status: WireStatus::Filled,
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: s_id,
+                        account: s_acc,
+                        state: tickbrew_proto::CommandState::Done,
+                        code: None,
+                        message: None,
+                    }
+                ] if p_cmd == CMD
+                    && p_id == primary_id.as_str()
+                    && p_reason == "cut: reversal is off"
+                    && c_cmd == CMD
+                    && c_id == close_id.as_str()
+                    && s_id == CMD
+                    && s_acc == "SIM-001"
+            ),
+            "cut on purpose after restart must not emit stopped netting_status: {lines:?}"
         );
     }
 }

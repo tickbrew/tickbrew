@@ -37,19 +37,25 @@ fn spawn(dir: &Path, config: &str) -> Child {
 }
 
 fn spawn_extra(dir: &Path, config: &str, extra: &[&str]) -> Child {
+    spawn_extra_env(dir, config, extra, &[])
+}
+
+fn spawn_extra_env(dir: &Path, config: &str, extra: &[&str], env: &[(&str, &str)]) -> Child {
     let cfg = dir.join("engine.json");
     std::fs::write(&cfg, config).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
-        .arg("--socket")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"));
+    cmd.arg("--socket")
         .arg(dir.join("engine.sock"))
         .arg("--config")
         .arg(&cfg)
         .args(["--interval-ms", "50"])
         .args(extra)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn engine")
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.spawn().expect("spawn engine")
 }
 
 fn wait_exit(child: &mut Child, timeout: Duration) -> Option<i32> {
@@ -995,6 +1001,127 @@ fn query_command_answers_a_filled_order_from_cache_database_after_restart() {
     );
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn fault_intent_before_entry_stops_engine_after_first_leg_and_before_second() {
+    let text = format!("{{{ACCOUNTS}}}").replace(
+        r#""starting_balance":"1000000""#,
+        r#""starting_balance":"1000000","oms":"hedging""#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","reversal":"on","authority":"full"}}}"#,
+    )
+    .unwrap();
+    let settings_arg = settings.to_str().unwrap();
+
+    let mut engine = Engine(spawn_extra_env(
+        dir.path(),
+        &text,
+        &["--settings-file", settings_arg],
+        &[("TICKBREW_ENGINE_FAULT", "intent-before-entry")],
+    ));
+    let (mut w, mut r) = connect(dir.path());
+    read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+    });
+    const OPEN_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b93";
+    const REV_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b94";
+    let open = GatewayMessage::SubmitOrder {
+        command_id: OPEN_ID.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "market".into(),
+        quantity: "1".into(),
+        price: None,
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    };
+    w.write_all(format!("{}\n", encode_gateway(&open).unwrap()).as_bytes())
+        .unwrap();
+    let opened = read_until(&mut r, Duration::from_secs(30), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Open,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        opened.iter().any(|x| matches!(
+            x,
+            EngineMessage::VirtualPosition {
+                state: tickbrew_proto::VirtualState::Open,
+                ..
+            }
+        )),
+        "expected open virtual position: {opened:?}"
+    );
+    let reverse = GatewayMessage::SubmitOrder {
+        command_id: REV_ID.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "sell".into(),
+        order_type: "market".into(),
+        quantity: "2".into(),
+        price: None,
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    };
+    w.write_all(format!("{}\n", encode_gateway(&reverse).unwrap()).as_bytes())
+        .unwrap();
+    let rev_msgs = read_until(&mut r, Duration::from_secs(30), |_| false);
+    let code = wait_exit(&mut engine.0, Duration::from_secs(30));
+    assert!(
+        matches!(code, Some(c) if c != 0),
+        "expected nonzero exit from intent-before-entry fault, got {code:?}"
+    );
+    let (l1, l2) = rev_msgs
+        .iter()
+        .find_map(|m| match m {
+            EngineMessage::NettingPlan {
+                command_id, legs, ..
+            } if command_id == REV_ID && legs.len() == 2 => Some((
+                legs[0].client_order_id.clone(),
+                legs[1].client_order_id.clone(),
+            )),
+            _ => None,
+        })
+        .expect("expected 2-leg reversal plan");
+    assert!(
+        rev_msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderEvent {
+                command_id,
+                client_order_id,
+                event: OrderEventKind::Filled,
+                ..
+            } if command_id == REV_ID && client_order_id == &l1
+        )),
+        "expected leg 1 fill before fault stop: {rev_msgs:?}"
+    );
+    assert!(
+        !rev_msgs.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderEvent {
+                command_id,
+                client_order_id,
+                ..
+            } if command_id == REV_ID && client_order_id == &l2
+        )),
+        "leg 2 must never be sent after intent-before-entry fault: {rev_msgs:?}"
+    );
+}
+
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
 fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing() {
@@ -1079,14 +1206,14 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
         assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
     }
 
-    // Run 2: restart with a long quote interval so the sandbox has no market yet when the 2-leg
-    // reversal runs; leg 1 (close, tagged tickbrew.legs=2) is sent and rejected, and leg 2 (entry)
-    // is never sent or added to the cache.
+    // Run 2: restart with the debug fault that stops the engine right after leg 1 (close,
+    // tagged tickbrew.legs=2) fills and is saved, and before leg 2 (entry) is sent.
     let (leg1_id, leg2_id) = {
-        let mut engine = Engine(spawn_extra(
+        let mut engine = Engine(spawn_extra_env(
             dir.path(),
             &text,
-            &["--settings-file", settings_arg, "--interval-ms", "60000"],
+            &["--settings-file", settings_arg],
+            &[("TICKBREW_ENGINE_FAULT", "intent-before-entry")],
         ));
         let (mut w, mut r) = connect(dir.path());
         let replay = read_until(&mut r, Duration::from_secs(10), |m| {
@@ -1116,18 +1243,12 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
         };
         w.write_all(format!("{}\n", encode_gateway(&reverse).unwrap()).as_bytes())
             .unwrap();
-        let rev_msgs = read_until(&mut r, Duration::from_secs(30), |m| {
-            m.iter().any(|x| {
-                matches!(
-                    x,
-                    EngineMessage::NettingStatus {
-                        command_id,
-                        stopped: Some(_),
-                        ..
-                    } if command_id == REV_ID
-                )
-            })
-        });
+        let rev_msgs = read_until(&mut r, Duration::from_secs(30), |_| false);
+        let code = wait_exit(&mut engine.0, Duration::from_secs(30));
+        assert!(
+            matches!(code, Some(c) if c != 0),
+            "expected nonzero exit from intent-before-entry fault, got {code:?}"
+        );
         let (l1, l2) = rev_msgs
             .iter()
             .find_map(|m| match m {
@@ -1141,22 +1262,16 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
             })
             .expect("expected 2-leg reversal plan");
         assert!(
-            rev_msgs.iter().any(|m| matches!(
+            !rev_msgs.iter().any(|m| matches!(
                 m,
                 EngineMessage::OrderEvent {
                     command_id,
                     client_order_id,
-                    event: OrderEventKind::Rejected,
                     ..
-                } if command_id == REV_ID && client_order_id == &l1
+                } if command_id == REV_ID && client_order_id == &l2
             )),
-            "expected leg 1 rejection before restart: {rev_msgs:?}"
+            "leg 2 must not be sent before restart: {rev_msgs:?}"
         );
-        Command::new("kill")
-            .args(["-INT", &engine.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
         (l1, l2)
     };
     let keys = resp(&addr, &["KEYS", PATTERN]);
@@ -1222,8 +1337,8 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
                     command_id,
                     account,
                     client_order_id,
-                    status: OrderStatus::Rejected,
-                    reason: Some(_),
+                    status: OrderStatus::Filled,
+                    reason: None,
                     ..
                 },
                 EngineMessage::NettingStatus {
