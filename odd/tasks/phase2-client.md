@@ -34,9 +34,9 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch K8c running (Gemini) |
+| K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch `6ce63fe`, reviewed |
 | K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36, S3 and S4 by L36 and L37 |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer has not used the last version yet; permission to publish pending |
 
 ## Notes
 
@@ -172,3 +172,9 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   after the Gateway comes back the window is clean by itself and quotes move; "Add module" opens a pane of its own and the arrangement comes back identical; prices of the watchlist are whole; choosing an account twice works.
   - Review by a fresh Sonnet: no blocker, 1 major (a failed manual attempt can stay "Failed" over live data and hide a later loss in the bars), 4 minors, 1 older defect (the "Retry" of the status bar sends the last token to the server written in the field, submitted or not). Both checked in the source.
   - Seen by the orchestrator: Orders in a half pane cuts side and state and elides the price; a line label under the legend of the chart. All go in K8c, prompt in `/var/tmp/tickbrew-client/k8/k8c.md`.
+- **L44 (2026-12-27), close of the batch.** K8c, `6ce63fe`, Gemini Neon high, 15.5 min (a first run was cancelled after 53 s by a denied command, nothing written). Recheck by the same Sonnet: every finding fixed, no blocker or major, 4 minors.
+  Observed by the orchestrator on it: full suite 1543 passed, 0 failed; 7 of 7 with Valkey; clippy, fmt and image tests pass; the automated session passes with its release binaries, looked at. Helium: S3, S4 and S6 PASS; with L33, S1-S7 PASS.
+  - Minors for the next work on the client: widths of Orders and Positions are measured over all rows in each frame (cost with thousands of orders); the minimum pane size also limits the height and is not applied when a module is added; the vertical scroll bar sits at the end of the wide table; the third line label at one price goes under the legend;
+    "Engine link lost" is said twice in the top bar; a loss of `external_orders` alone does not reach the bars; literal sizes in the panel of the panic close; those of L32 and L33 not taken yet. Probes in the reports of the verifier.
+  - The test server was stopped at the request of the maintainer.
+- **L45, to decide with the maintainer in the next chat:** (1) permission to push and open the pull request; (2) the order of what follows, proposed: reconnection of the Gateway to its engine, control channel for agents, configurable bar with Control Center, brackets (it changes VISION.md § Next phases); (3) rule 6 of CLAUDE.md on agy's Claude quota (L26).
