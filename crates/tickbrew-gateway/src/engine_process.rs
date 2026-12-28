@@ -54,6 +54,8 @@ impl EngineExit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineProcess {
     pub state: EngineProcessState,
+    /// Human-readable reason when automatic restarts stopped, or when a `starting` engine has not
+    /// opened its socket after 30 s.
     pub cause: Option<String>,
     pub exits: Vec<EngineExit>,
     pub next_start_at: Option<u64>,

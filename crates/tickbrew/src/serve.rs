@@ -8,7 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use tickbrew::engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec};
+use tickbrew::engine_supervisor::{
+    DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener,
+};
 use tickbrew_gateway::{
     config::Config,
     engine_process::{self, EngineProcess, EngineProcessState},
@@ -267,19 +269,51 @@ fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let Ok(mut term) = signal(SignalKind::terminate()) else {
-        let _ = tokio::signal::ctrl_c().await;
-        return;
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+/// Signal streams installed once at the start of `run` and reused until exit, so a SIGTERM or
+/// SIGINT arriving between `select!` blocks (for example during `confirm_started` or `bind`) is
+/// never dropped.
+struct ShutdownSignals {
+    sigterm: tokio::signal::unix::Signal,
+    sigint: tokio::signal::unix::Signal,
+    received: bool,
+}
+
+impl ShutdownSignals {
+    fn new() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            sigterm: signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
+            sigint: signal(SignalKind::interrupt()).context("installing SIGINT handler")?,
+            received: false,
+        })
+    }
+
+    fn poll_received(&mut self) -> bool {
+        if self.received {
+            return true;
+        }
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        if self.sigterm.poll_recv(&mut cx).is_ready() || self.sigint.poll_recv(&mut cx).is_ready() {
+            self.received = true;
+        }
+        self.received
+    }
+
+    async fn wait(&mut self) {
+        if self.received {
+            return;
+        }
+        tokio::select! {
+            _ = self.sigterm.recv() => {}
+            _ = self.sigint.recv() => {}
+        }
+        self.received = true;
     }
 }
 
 async fn run(options: Options) -> anyhow::Result<()> {
+    let mut shutdown = ShutdownSignals::new()?;
     let runtime_dir = match &options.runtime_dir {
         Some(dir) => dir.clone(),
         None => default_runtime_dir()?,
@@ -308,12 +342,15 @@ async fn run(options: Options) -> anyhow::Result<()> {
         None
     };
 
-    if options.spawn_engine && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+    if options.spawn_engine && socket_has_listener(&socket).await {
         bail!(
             "an engine is already listening on {}; refusing to start another or attach to it \
              (use --no-spawn-engine to connect to it)",
             socket.display()
         );
+    }
+    if shutdown.poll_received() {
+        return Ok(());
     }
     let mut config = Config::dev(socket.clone());
     if let Some(path) = &options.config {
@@ -367,6 +404,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
         match supervised.as_mut() {
             Some((_, startup_exit_rx)) => {
                 tokio::select! {
+                    biased;
+                    () = shutdown.wait() => {
+                        if let Some((sup, _)) = supervised.take() {
+                            sup.shutdown().await;
+                        }
+                        return Ok(());
+                    }
                     built = &mut build => match built {
                         Ok(router) => router,
                         Err(e) => {
@@ -391,18 +435,13 @@ async fn run(options: Options) -> anyhow::Result<()> {
                             ),
                         }
                     }
-                    () = shutdown_signal() => {
-                        if let Some((sup, _)) = supervised.take() {
-                            sup.shutdown().await;
-                        }
-                        return Ok(());
-                    }
                 }
             }
             None => {
                 tokio::select! {
+                    biased;
+                    () = shutdown.wait() => return Ok(()),
                     built = &mut build => built?,
-                    () = shutdown_signal() => return Ok(()),
                 }
             }
         }
@@ -410,7 +449,15 @@ async fn run(options: Options) -> anyhow::Result<()> {
 
     // The connection must be to our own child: if it already died, the Gateway talks to someone else.
     let supervisor = if let Some((mut sup, mut startup_exit_rx)) = supervised.take() {
-        if let Err(status) = sup.confirm_started(&mut startup_exit_rx).await {
+        let confirmed = tokio::select! {
+            biased;
+            () = shutdown.wait() => {
+                sup.shutdown().await;
+                return Ok(());
+            }
+            res = sup.confirm_started(&mut startup_exit_rx) => res,
+        };
+        if let Err(status) = confirmed {
             sup.shutdown().await;
             match status {
                 Some(status) => bail!(
@@ -428,18 +475,32 @@ async fn run(options: Options) -> anyhow::Result<()> {
         None
     };
 
-    let listener = match tokio::net::TcpListener::bind(options.listen)
-        .await
-        .with_context(|| format!("binding {}", options.listen))
-    {
-        Ok(listener) => listener,
-        Err(e) => {
+    let listener = tokio::select! {
+        biased;
+        () = shutdown.wait() => {
             if let Some(sup) = supervisor {
                 sup.shutdown().await;
             }
-            return Err(e);
+            return Ok(());
+        }
+        bound = tokio::net::TcpListener::bind(options.listen) => {
+            match bound.with_context(|| format!("binding {}", options.listen)) {
+                Ok(listener) => listener,
+                Err(e) => {
+                    if let Some(sup) = supervisor {
+                        sup.shutdown().await;
+                    }
+                    return Err(e);
+                }
+            }
         }
     };
+    if shutdown.poll_received() {
+        if let Some(sup) = supervisor {
+            sup.shutdown().await;
+        }
+        return Ok(());
+    }
     // Scripts and tests read this line to learn the (possibly ephemeral) port.
     // A closed stdout must not stop the server, so a write error here is ignored.
     let _ = crate::client::out_line(&format!(
@@ -449,8 +510,9 @@ async fn run(options: Options) -> anyhow::Result<()> {
 
     // Open watches would keep a graceful shutdown waiting, so the signal simply ends the server.
     let served = tokio::select! {
+        biased;
+        () = shutdown.wait() => Ok(()),
         served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
-        () = shutdown_signal() => Ok(()),
     };
     // Stop the supervisor first (no start after it), remove the socket only if it belongs to our
     // child, and kill and wait for any running or starting child while the directory/socket locks
@@ -546,5 +608,31 @@ mod tests {
         assert_eq!(written["cache_database"], cache);
         assert!(written.get("users").is_none());
         assert!(written["accounts"][0].get("owner").is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_between_selects_is_not_lost() {
+        for sig in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+            let mut shutdown = ShutdownSignals::new().unwrap();
+
+            // First select completes normally (as `build` does), keeping the signal streams alive.
+            tokio::select! {
+                biased;
+                () = shutdown.wait() => panic!("unexpected signal before sending one"),
+                () = tokio::task::yield_now() => {}
+            }
+
+            // Signal arrives between selects (e.g. during confirm_started / bind).
+            rustix::process::kill_process(rustix::process::getpid(), sig).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+            // Both `poll_received()` and a subsequent `wait()` observe the signal cleanly.
+            tokio::time::timeout(std::time::Duration::from_millis(200), shutdown.wait())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("signal {sig:?} sent between the two select! blocks was lost")
+                });
+            assert!(shutdown.poll_received());
+        }
     }
 }

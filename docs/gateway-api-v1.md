@@ -71,11 +71,13 @@ what the engine reported.
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine. After a good
   startup, one supervisor task owns the child for the life of `serve`: if the engine exits, `serve` starts it
   again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
-  process's log as `<engine log>.1` (mode `0600`). The first exit restarts after 1 s, the second after 5 s,
+  process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
+  a failed restart). The first exit restarts after 1 s, the second after 5 s,
   and the third exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
   exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
   restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
-  by the supervisor.
+  by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
+  with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
