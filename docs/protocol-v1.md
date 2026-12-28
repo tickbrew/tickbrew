@@ -153,8 +153,10 @@ it stops and loads it when it starts, so held orders survive a restart.
   NautilusTrader saves with the order (`OrderInitialized.tags`): always `tickbrew.command=<command_id>` and
   `tickbrew.account=<account id>` (the wire account id: an order held by the `OrderEmulator` has no NautilusTrader
   account id yet); `tickbrew.closes=<position_id>` for a close; `tickbrew.stop_in_market=market` when the order's
-  policy is `market`. Tags never reach a venue. They are the only TickBrew data kept with an order; nothing else is
-  persisted.
+  policy is `market`; and on netting plan legs, `tickbrew.intent=submit|close|keep_long|keep_short` and
+  `tickbrew.legs=<number of legs of the plan>`. Tags never reach a venue. Unknown tags and malformed or absent
+  `tickbrew.legs` values are ignored so orders saved by older engines restore and answer unchanged. They are the only
+  TickBrew data kept with an order; nothing else is persisted.
 - At startup, after NautilusTrader loads its state, the engine rebuilds its order table for every restored order that
   carries `tickbrew.command`, is not closed and has left `initialized` (it has an `order_event` status): account from
   `tickbrew.account`; symbol from the order; order type is the submitted type (the order's first
@@ -168,10 +170,11 @@ it stops and loads it when it starts, so held orders survive a restart.
   no `tickbrew.command` tag (created before this slice), whose `tickbrew.account` is not a configured account, or
   that is still `initialized` (except a netting primary that was being sent, below). `panic_close` still cancels the
   ones on configured accounts.
-- Netting legs also carry `tickbrew.intent=submit|close|keep_long|keep_short`. The engine restores every
-  open child of the command, its close reservations and its submit/virtual-close/keep identity. Repeats send
-  `command_received` with `duplicate: true` and an empty `client_order_id`; cancel and modify of an intent are
-  `invalid_state`. A held order that has not triggered remains a plain, cancelable and modifiable order.
+- Netting legs also carry `tickbrew.intent=submit|close|keep_long|keep_short` and `tickbrew.legs=<number of legs>`.
+  The engine restores every open child of the command, its close reservations and its submit/virtual-close/keep
+  identity. Repeats send `command_received` with `duplicate: true` and an empty `client_order_id`; cancel and modify
+  of an intent are `invalid_state`. A held order that has not triggered remains a plain, cancelable and modifiable
+  order.
 - Plans are not restored or resumed. Open restored legs count as unresolved unknown outcomes: market intents
   are refused and triggered held orders are denied with `intent_unknown: <command_id>`. Virtual close, keep
   and CLX remain allowed. Terminal leg outcomes clear the unknown; CLX adopts restored close legs.
@@ -181,9 +184,9 @@ it stops and loads it when it starts, so held orders survive a restart.
   `released`. That denial is reported normally. A `raw` account with an open restored `TICKBREW-NETTING` order exits with status 2.
 - A netting primary that was submitted (as the last close or as an entry) is restored as an intent leg: its
   submitted order type, its quantity as sent, its prices as last modified, `closes_position` for a close, custody
-  `venue` and the command identity. Before sending it the engine writes all of this, with the `tickbrew.intent` and
-  `tickbrew.closes` tags, into the order's `OrderInitialized`, the only event the cache database keeps of its
-  history before the submission.
+  `venue` and the command identity. Before sending it the engine writes all of this, with the `tickbrew.intent`,
+  `tickbrew.legs` and `tickbrew.closes` tags, into the order's `OrderInitialized`, the only event the cache database
+  keeps of its history before the submission.
 - Every restored child gets its own `order_snapshot`, with `closes_position` for closes on snapshots and subsequent
   events. Without a replayed plan, the Gateway groups distinct child ids into one leg per child under the command.
 - Restored orders are announced to the Gateway with `order_snapshot` (§ `order_snapshot`).
@@ -758,7 +761,16 @@ Ends the engine's answer to `query_command` (§ `query_command`).
 - Preceded, in order, by any `netting_plan` lines of the command, any `conversion` lines of a stop, one
   `order_snapshot` per order of the command (closed orders and `<command_id>.m` included), and a `netting_status`
   when a leg is unknown or was not sent or the plan stopped. The entire answer is emitted as a single uninterrupted
-  sequence so no live line of the same command arrives between its parts.
+  sequence so no live line of the same command or concurrent connection reply arrives between its parts.
+- After a restart with `cache_database`, when the engine has no remembered `netting_plan` for the command and
+  NautilusTrader's cache holds fewer legs than `tickbrew.legs` records, no `netting_plan` is invented; the answer
+  emits the known legs' snapshots followed by a `netting_status` with the legs it knows and
+  `stopped: "engine restarted before every leg was sent"`. `state` is `in_progress` while any known leg is open, then
+  `done` — never `done` without that `netting_status` line. Orders saved without `tickbrew.legs` answer as before.
+- A restored open order still in `initialized` with the command's tags and without restored metadata counts as
+  `in_progress` (without emitting a snapshot) rather than `not_received`.
+- A refusal of a command that is not a `submit_order`, `close_position` or `keep_side` never replaces a remembered
+  refusal of one that is.
 
 ### `error`
 

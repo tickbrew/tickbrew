@@ -994,3 +994,262 @@ fn query_command_answers_a_filled_order_from_cache_database_after_restart() {
         "closed order query after restart: {answer:?}"
     );
 }
+
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing() {
+    let addr = std::env::var("TICKBREW_TEST_VALKEY")
+        .expect("set TICKBREW_TEST_VALKEY=host:port to run against a Valkey server");
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    assert!(
+        resp(&addr, &["KEYS", PATTERN]).is_empty(),
+        "{addr} already holds {PATTERN} keys; use an empty database"
+    );
+    let _keys = Keys(&addr);
+    let text = config(&format!(
+        r#"{{"type":"redis","host":"{host}","port":{port}}}"#
+    ))
+    .replace(
+        r#""starting_balance":"1000000""#,
+        r#""starting_balance":"1000000","oms":"hedging""#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"v":1,"accounts":{"SIM-001":{"position_mode":"netting","reversal":"on","authority":"full"}}}"#,
+    )
+    .unwrap();
+    let settings_arg = settings.to_str().unwrap();
+
+    const OPEN_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b91";
+    const REV_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b92";
+
+    // Run 1: open a long position of 1 on the netting account and stop cleanly so the position is in Valkey.
+    {
+        let mut engine = Engine(spawn_extra(
+            dir.path(),
+            &text,
+            &["--settings-file", settings_arg],
+        ));
+        let (mut w, mut r) = connect(dir.path());
+        read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+        });
+        let open = GatewayMessage::SubmitOrder {
+            command_id: OPEN_ID.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&open).unwrap()).as_bytes())
+            .unwrap();
+        let opened = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::VirtualPosition {
+                        state: tickbrew_proto::VirtualState::Open,
+                        ..
+                    }
+                )
+            })
+        });
+        assert!(
+            opened.iter().any(|x| matches!(
+                x,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Open,
+                    ..
+                }
+            )),
+            "expected open virtual position: {opened:?}"
+        );
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+    }
+
+    // Run 2: restart with a long quote interval so the sandbox has no market yet when the 2-leg
+    // reversal runs; leg 1 (close, tagged tickbrew.legs=2) is sent and rejected, and leg 2 (entry)
+    // is never sent or added to the cache.
+    let (leg1_id, leg2_id) = {
+        let mut engine = Engine(spawn_extra(
+            dir.path(),
+            &text,
+            &["--settings-file", settings_arg, "--interval-ms", "60000"],
+        ));
+        let (mut w, mut r) = connect(dir.path());
+        let replay = read_until(&mut r, Duration::from_secs(10), |m| {
+            m.contains(&EngineMessage::ReplayDone)
+        });
+        assert!(
+            replay.iter().any(|x| matches!(
+                x,
+                EngineMessage::VirtualPosition {
+                    state: tickbrew_proto::VirtualState::Open,
+                    ..
+                }
+            )),
+            "expected restored virtual position in replay: {replay:?}"
+        );
+        let reverse = GatewayMessage::SubmitOrder {
+            command_id: REV_ID.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "sell".into(),
+            order_type: "market".into(),
+            quantity: "2".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&reverse).unwrap()).as_bytes())
+            .unwrap();
+        let rev_msgs = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::NettingStatus {
+                        command_id,
+                        stopped: Some(_),
+                        ..
+                    } if command_id == REV_ID
+                )
+            })
+        });
+        let (l1, l2) = rev_msgs
+            .iter()
+            .find_map(|m| match m {
+                EngineMessage::NettingPlan {
+                    command_id, legs, ..
+                } if command_id == REV_ID && legs.len() == 2 => Some((
+                    legs[0].client_order_id.clone(),
+                    legs[1].client_order_id.clone(),
+                )),
+                _ => None,
+            })
+            .expect("expected 2-leg reversal plan");
+        assert!(
+            rev_msgs.iter().any(|m| matches!(
+                m,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    client_order_id,
+                    event: OrderEventKind::Rejected,
+                    ..
+                } if command_id == REV_ID && client_order_id == &l1
+            )),
+            "expected leg 1 rejection before restart: {rev_msgs:?}"
+        );
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+        (l1, l2)
+    };
+    let keys = resp(&addr, &["KEYS", PATTERN]);
+    assert!(
+        keys.iter().any(|k| k.contains(&leg1_id)),
+        "leg 1 must be persisted in Valkey: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains(&leg2_id)),
+        "unsent leg 2 must not exist in Valkey: {keys:?}"
+    );
+
+    // Run 3: real restart with no remembered plan; query_command sees 1 cached leg with
+    // tickbrew.legs=2 and must emit netting_status with stopped before command_status done.
+    let _engine = Engine(spawn_extra(
+        dir.path(),
+        &text,
+        &["--settings-file", settings_arg],
+    ));
+    let (mut w, mut r) = connect(dir.path());
+    let replay = read_until(&mut r, Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::ReplayDone)
+    });
+    assert!(
+        !replay.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderSnapshot { command_id, .. } if command_id == REV_ID
+        )),
+        "closed reversal leg must not be in replay: {replay:?}"
+    );
+    let query = GatewayMessage::QueryCommand {
+        command_id: REV_ID.into(),
+        account: "SIM-001".into(),
+    };
+    w.write_all(format!("{}\n", encode_gateway(&query).unwrap()).as_bytes())
+        .unwrap();
+    let msgs = read_until(&mut r, Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::CommandStatus { command_id, .. } if command_id == REV_ID
+            )
+        })
+    });
+    let answer: Vec<_> = msgs
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m,
+                EngineMessage::NettingPlan { .. }
+                    | EngineMessage::Conversion { .. }
+                    | EngineMessage::OrderSnapshot { .. }
+                    | EngineMessage::NettingStatus { .. }
+                    | EngineMessage::CommandStatus { .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            answer.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    account,
+                    client_order_id,
+                    status: OrderStatus::Rejected,
+                    reason: Some(_),
+                    ..
+                },
+                EngineMessage::NettingStatus {
+                    command_id: ns_id,
+                    account: ns_acc,
+                    legs,
+                    stopped: Some(stopped),
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: sid,
+                    account: sacc,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == REV_ID
+                && account == "SIM-001"
+                && client_order_id == &leg1_id
+                && ns_id == REV_ID
+                && ns_acc == "SIM-001"
+                && legs.is_empty()
+                && stopped == "engine restarted before every leg was sent"
+                && sid == REV_ID
+                && sacc == "SIM-001"
+        ),
+        "restarted reversal query with missing leg: {answer:?}"
+    );
+}

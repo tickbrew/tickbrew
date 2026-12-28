@@ -8732,30 +8732,55 @@ fn query_command_logs_command_skips_exit_after_receive_fault_and_stays_whole_dur
     }
 
     // Part B: while live partial fills and final fill of an order arrive across ticks,
-    // every query_command answer arrives whole (no OrderEvent of the same command between its parts).
+    // query_command observes a partially_filled snapshot with its exact filled_qty, then the
+    // final filled snapshot, and every answer arrives whole (no OrderEvent of ID2 between its parts).
     {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("syn.txt");
-        // Marketable limit larger than top_size (2) fills 2 per tick across 5 ticks!
+        // Marketable limit larger than top_size (2) fills 2 per tick across 5 ticks.
         std::fs::write(
             &script,
             "100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n",
         )
         .unwrap();
         let script_arg = format!("SYN={}", script.display());
-        let engine = Engine::spawn_in(dir, &["--interval-ms", "40", "--script", &script_arg]);
+        let engine = Engine::spawn_in(dir, &["--interval-ms", "120", "--script", &script_arg]);
         let mut c = engine.client();
         c.expect_hello_and_first_quote();
         c.send(&submit(ID2, "SIM-001", "buy", "10", "100.25"));
-        for _ in 0..8 {
+        let mut all = c.read_until(Duration::from_secs(5), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::OrderEvent {
+                        command_id,
+                        event: OrderEventKind::PartiallyFilled,
+                        ..
+                    } if command_id == ID2
+                )
+            })
+        });
+        assert!(
+            all.iter().any(|x| matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::PartiallyFilled,
+                    ..
+                } if command_id == ID2
+            )),
+            "expected initial partial fill before querying: {all:?}"
+        );
+        // Query immediately while partially filled, then again across remaining ticks until filled.
+        for _ in 0..6 {
             c.send(&GatewayMessage::QueryCommand {
                 command_id: ID2.into(),
                 account: "SIM-001".into(),
             });
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(60));
         }
-        let all = c.read_until(Duration::from_secs(10), |m| {
-            let filled = m.iter().any(|x| {
+        all.extend(c.read_until(Duration::from_secs(10), |m| {
+            m.iter().any(|x| {
                 matches!(
                     x,
                     EngineMessage::OrderEvent {
@@ -8764,19 +8789,40 @@ fn query_command_logs_command_skips_exit_after_receive_fault_and_stays_whole_dur
                         ..
                     } if command_id == ID2
                 )
-            });
-            let statuses = m
-                .iter()
-                .filter(|x| {
-                    matches!(
-                        x,
-                        EngineMessage::CommandStatus { command_id, .. } if command_id == ID2
-                    )
-                })
-                .count();
-            filled && statuses >= 8
+            })
+        }));
+        c.send(&GatewayMessage::QueryCommand {
+            command_id: ID2.into(),
+            account: "SIM-001".into(),
         });
-        // Every OrderSnapshot of ID2 must be immediately followed by CommandStatus of ID2 (no live event of ID2 in between).
+        let total_queries = 7;
+        let already_statuses = all
+            .iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    EngineMessage::CommandStatus { command_id, .. } if command_id == ID2
+                )
+            })
+            .count();
+        if already_statuses < total_queries {
+            all.extend(c.read_until(Duration::from_secs(10), |m| {
+                let extra = m
+                    .iter()
+                    .filter(|x| {
+                        matches!(
+                            x,
+                            EngineMessage::CommandStatus { command_id, .. } if command_id == ID2
+                        )
+                    })
+                    .count();
+                already_statuses + extra >= total_queries
+            }));
+        }
+
+        // Every OrderSnapshot of ID2 must be immediately followed by CommandStatus of ID2 (no live event of ID2 in between),
+        // and we must have observed a PartiallyFilled snapshot with its exact partial filled_qty and InProgress state,
+        // as well as the final Filled snapshot with filled_qty "10" and Done state.
         let id2_lines: Vec<&EngineMessage> = all
             .iter()
             .filter(|m| match m {
@@ -8787,19 +8833,73 @@ fn query_command_logs_command_skips_exit_after_receive_fault_and_stays_whole_dur
                 _ => false,
             })
             .collect();
-        let mut snap_count = 0;
+        let mut last_event_filled_qty: Option<&str> = None;
+        let mut saw_partial_snapshot = false;
+        let mut saw_filled_snapshot = false;
         for (i, msg) in id2_lines.iter().enumerate() {
-            if matches!(msg, EngineMessage::OrderSnapshot { .. }) {
-                snap_count += 1;
-                assert!(
-                    matches!(
-                        id2_lines.get(i + 1),
-                        Some(EngineMessage::CommandStatus { .. })
-                    ),
-                    "live line interleaved inside query answer at {i}: {id2_lines:?}"
-                );
+            match msg {
+                EngineMessage::OrderEvent {
+                    filled_qty: Some(fq),
+                    ..
+                } => {
+                    last_event_filled_qty = Some(fq.as_str());
+                }
+                EngineMessage::OrderSnapshot {
+                    status, filled_qty, ..
+                } => {
+                    let next = id2_lines.get(i + 1);
+                    assert!(
+                        matches!(next, Some(EngineMessage::CommandStatus { .. })),
+                        "live line interleaved inside query answer at {i}: {id2_lines:?}"
+                    );
+                    if let Some(expected_fq) = last_event_filled_qty {
+                        assert_eq!(
+                            filled_qty.as_str(),
+                            expected_fq,
+                            "snapshot filled_qty out of order with preceding live event at {i}: {id2_lines:?}"
+                        );
+                    }
+                    if *status == OrderStatus::PartiallyFilled {
+                        assert!(
+                            matches!(filled_qty.as_str(), "2" | "4" | "6" | "8"),
+                            "expected partial filled_qty in {{2,4,6,8}}, got {filled_qty:?}: {id2_lines:?}"
+                        );
+                        assert!(
+                            matches!(
+                                next,
+                                Some(EngineMessage::CommandStatus {
+                                    state: CommandState::InProgress,
+                                    ..
+                                })
+                            ),
+                            "partially_filled snapshot must end with in_progress: {id2_lines:?}"
+                        );
+                        saw_partial_snapshot = true;
+                    } else if *status == OrderStatus::Filled {
+                        assert_eq!(filled_qty, "10", "filled snapshot qty: {id2_lines:?}");
+                        assert!(
+                            matches!(
+                                next,
+                                Some(EngineMessage::CommandStatus {
+                                    state: CommandState::Done,
+                                    ..
+                                })
+                            ),
+                            "filled snapshot must end with done: {id2_lines:?}"
+                        );
+                        saw_filled_snapshot = true;
+                    }
+                }
+                _ => {}
             }
         }
-        assert!(snap_count >= 1, "expected query snapshots: {id2_lines:?}");
+        assert!(
+            saw_partial_snapshot,
+            "expected at least one partially_filled snapshot with its filled_qty: {id2_lines:?}"
+        );
+        assert!(
+            saw_filled_snapshot,
+            "expected final filled snapshot: {id2_lines:?}"
+        );
     }
 }

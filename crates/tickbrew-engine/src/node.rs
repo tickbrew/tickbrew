@@ -1952,6 +1952,10 @@ pub struct QueryAnswer {
     pub snapshots: Vec<EngineMessage>,
     /// `client_order_id`s of closed orders in `snapshots`.
     pub closed_orders: Vec<String>,
+    /// True when a cached leg records `tickbrew.legs=N` and fewer than `N` legs exist in the cache.
+    pub missing_plan_legs: bool,
+    /// Latest `ts_event` among cached orders of the command, used if a restart `netting_status` is emitted.
+    pub last_ts_event: u64,
 }
 
 /// Items flowing from the node thread to `Shared::forward_report` in strict FIFO order.
@@ -4938,6 +4942,7 @@ const ACCOUNT_TAG: &str = "tickbrew.account=";
 const COMMAND_TAG: &str = "tickbrew.command=";
 const CLOSES_TAG: &str = "tickbrew.closes=";
 const INTENT_TAG: &str = "tickbrew.intent=";
+const LEGS_TAG: &str = "tickbrew.legs=";
 const POLICY_TAG: &str = "tickbrew.stop_in_market=";
 
 pub(super) struct OrderTags {
@@ -4946,6 +4951,7 @@ pub(super) struct OrderTags {
     pub(super) closes_position: Option<String>,
     stop_in_market: StopInMarket,
     intent: Option<String>,
+    legs: Option<usize>,
 }
 
 pub(super) fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
@@ -4959,6 +4965,9 @@ pub(super) fn parse_order_tags(order: &OrderAny) -> Option<OrderTags> {
         account: value(ACCOUNT_TAG).map(str::to_owned),
         command_id: value(COMMAND_TAG)?.into(),
         intent: value(INTENT_TAG).map(str::to_owned),
+        legs: value(LEGS_TAG)
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0),
         closes_position: value(CLOSES_TAG).map(str::to_owned),
         stop_in_market: if value(POLICY_TAG) == Some("market") {
             StopInMarket::Market
@@ -5195,6 +5204,8 @@ fn build_query_answer(
             in_progress: false,
             snapshots: Vec::new(),
             closed_orders: Vec::new(),
+            missing_plan_legs: false,
+            last_ts_event: 0,
         };
     }
 
@@ -5220,11 +5231,21 @@ fn build_query_answer(
     }
 
     let mut collected: Vec<(bool, String, bool, EngineMessage)> = Vec::new();
+    let mut expected_legs: Option<usize> = None;
+    let mut cached_legs: usize = 0;
+    let mut last_ts_event: u64 = 0;
     for order in cache.orders(None, None, None, None, None) {
         let cid = order.client_order_id();
         if let Some(m) = meta_table.get(&cid) {
             if m.account != account || !matches_cmd(&m.command_id) {
                 continue;
+            }
+            if !is_market_query && command_key(&m.command_id) == key {
+                cached_legs += 1;
+                last_ts_event = last_ts_event.max(order.last_event().ts_event().as_u64());
+                if let Some(n) = parse_order_tags(&order).and_then(|t| t.legs) {
+                    expected_legs = Some(expected_legs.map_or(n, |cur| cur.max(n)));
+                }
             }
             if !order.is_closed() {
                 in_progress = true;
@@ -5245,13 +5266,24 @@ fn build_query_answer(
                     snap,
                 ));
             }
-        } else if order.is_closed() {
-            // Closed orders restored from `cache_database` are skipped by `rebuild_orders`,
-            // so only `query_command` reads them directly from NautilusTrader's cache.
+        } else {
+            // Orders restored from `cache_database` without metadata (closed orders, and open
+            // `Initialized` orders skipped by `rebuild_orders`) are read directly from NautilusTrader's cache.
             let Some(tags) = parse_order_tags(&order) else {
                 continue;
             };
             if tags.account.as_deref() != Some(account.as_str()) || !matches_cmd(&tags.command_id) {
+                continue;
+            }
+            if !is_market_query && command_key(&tags.command_id) == key {
+                cached_legs += 1;
+                last_ts_event = last_ts_event.max(order.last_event().ts_event().as_u64());
+                if let Some(n) = tags.legs {
+                    expected_legs = Some(expected_legs.map_or(n, |cur| cur.max(n)));
+                }
+            }
+            if !order.is_closed() {
+                in_progress = true;
                 continue;
             }
             if order.status() == OrderStatus::Initialized && !abandoned_primary(&order) {
@@ -5315,6 +5347,8 @@ fn build_query_answer(
         in_progress,
         snapshots,
         closed_orders,
+        missing_plan_legs: expected_legs.is_some_and(|expected| cached_legs < expected),
+        last_ts_event,
     }
 }
 
@@ -6308,6 +6342,7 @@ fn start_intent_action(
         }
         drop(r);
     }
+    let plan_legs = planned_legs.len() + usize::from(primary.is_some() && plan.cut.is_some());
     let mut legs = Vec::new();
     for (n, leg) in planned_legs.into_iter().enumerate() {
         let id = if n == 0 {
@@ -6376,7 +6411,7 @@ fn start_intent_action(
                 Err(NewOrderError::MissingPrice(_)) => unreachable!("market needs no price"),
             }
         };
-        // Every newly built leg carries the command identity needed after a cache restart.
+        // Every newly built leg carries the command identity and plan leg count needed after a cache restart.
         {
             let identity = match action {
                 None => "submit",
@@ -6386,9 +6421,9 @@ fn start_intent_action(
                 _ => unreachable!("keep has a side"),
             };
             let mut init = order.init_event().clone();
-            init.tags
-                .get_or_insert_with(Vec::new)
-                .push(ustr::Ustr::from(format!("{INTENT_TAG}{identity}").as_str()));
+            let tags = init.tags.get_or_insert_with(Vec::new);
+            tags.push(ustr::Ustr::from(format!("{INTENT_TAG}{identity}").as_str()));
+            tags.push(ustr::Ustr::from(format!("{LEGS_TAG}{plan_legs}").as_str()));
             order = OrderAny::Market(MarketOrder::try_from(init).expect("valid market leg"));
         }
         legs.push(IntentLeg {
@@ -6534,12 +6569,14 @@ fn start_intent_action(
         cycle_closed: false,
         unknown_outcome_ts: None,
     };
+    let plan_legs = intent.legs.len();
     for n in 0..intent.legs.len() {
         if !intent.legs[n].wire.after_closes
             && let Err(reason) = send_intent_leg(
                 &mut intent.legs[n],
                 &intent.account,
                 &intent.command_id,
+                plan_legs,
                 &spec.commands,
                 cache,
                 trader_id,
@@ -6559,7 +6596,11 @@ fn start_intent_action(
 /// submitted with, its current quantity, its last prices, no emulation trigger (the emulator must never take it
 /// back) and the intent tags the other legs carry. `OrderUpdated` events stay in memory, ahead of the market
 /// order's own `OrderInitialized`, so the history keeps its length ([`OrderMeta::handled`] counts positions).
-fn sent_primary(order: &OrderAny, closes: Option<PositionId>) -> Result<OrderAny, String> {
+fn sent_primary(
+    order: &OrderAny,
+    closes: Option<PositionId>,
+    plan_legs: usize,
+) -> Result<OrderAny, String> {
     let history = order.events();
     let Some(released) = history
         .iter()
@@ -6579,6 +6620,7 @@ fn sent_primary(order: &OrderAny, closes: Option<PositionId>) -> Result<OrderAny
     }
     let mut tags = order.tags().map(<[_]>::to_vec).unwrap_or_default();
     tags.push(ustr::Ustr::from(format!("{INTENT_TAG}submit").as_str()));
+    tags.push(ustr::Ustr::from(format!("{LEGS_TAG}{plan_legs}").as_str()));
     if let Some(position) = closes {
         tags.push(ustr::Ustr::from(format!("{CLOSES_TAG}{position}").as_str()));
     }
@@ -6634,6 +6676,7 @@ fn send_intent_leg(
     leg: &mut IntentLeg,
     account: &AccountDef,
     command_id: &str,
+    plan_legs: usize,
     commands: &Commands,
     cache: &Rc<RefCell<nautilus_common::cache::Cache>>,
     trader_id: TraderId,
@@ -6693,6 +6736,7 @@ fn send_intent_leg(
                 (leg.wire.kind == tickbrew_proto::NettingLegKind::Close)
                     .then_some(position)
                     .flatten(),
+                plan_legs,
             ) {
                 Ok(order) => order,
                 Err(error) => {
@@ -6818,6 +6862,7 @@ fn step_intent(
         intent.cycle = None;
         intent.cycle_closed = false;
         let commands = Arc::clone(&intent.commands);
+        let plan_legs = intent.legs.len();
         for n in 0..intent.legs.len() {
             if intent.legs[n].wire.after_closes
                 && matches!(intent.legs[n].state, IntentLegState::Waiting)
@@ -6825,6 +6870,7 @@ fn step_intent(
                     &mut intent.legs[n],
                     &intent.account,
                     &intent.command_id,
+                    plan_legs,
                     &commands,
                     cache,
                     trader_id,
@@ -18245,8 +18291,10 @@ mod tests {
                 .update_position_from_fill(position, &fill)
                 .unwrap();
             assert!(
-                send_intent_leg(&mut leg, account, "proof", commands, cache, trader, meta, 0)
-                    .is_err()
+                send_intent_leg(
+                    &mut leg, account, "proof", 1, commands, cache, trader, meta, 0
+                )
+                .is_err()
             );
             assert!(sent.borrow().is_empty());
             let mut lines = Vec::new();
@@ -18761,11 +18809,13 @@ mod tests {
                 cache.borrow().order(&id).unwrap().quantity(),
                 Quantity::from("4")
             );
+            let plan_legs = intents[0].legs.len();
             assert!(
                 send_intent_leg(
                     &mut intents[0].legs[1],
                     account,
                     "proof",
+                    plan_legs,
                     commands,
                     cache,
                     trader,
@@ -21351,10 +21401,7 @@ mod tests {
         let leg2_id = intents[0].legs[1].wire.client_order_id.clone();
         submitted(&clx.cache, leg1_id.as_str());
 
-        let (peer, socket) = tokio::net::UnixStream::pair().unwrap();
-        let owner = Arc::clone(&shared);
-        // Attach a live client slot via a channel so we read every exact wire line emitted by answer_query.
-        drop((peer, socket, owner));
+        // Query the running plan through build_query_answer and Shared::test_query_lines.
         let running = build_query_answer(
             REV.into(),
             "SIM-001".into(),
@@ -21727,5 +21774,403 @@ mod tests {
             &[],
         );
         assert!(wrong.snapshots.is_empty() && !wrong.in_progress);
+    }
+
+    #[test]
+    fn query_command_reports_stopped_netting_status_after_restart_with_missing_legs() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let clx = Clx::new(cache);
+        let out = Output::Node(out_tx);
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        const REV: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b81";
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, REV),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &out,
+            &|| 10,
+            &|| 10,
+        );
+        let leg1_id = intents[0].legs[0].order.client_order_id();
+        // Part 1: start_intent saves tickbrew.legs=2 on the sent leg order.
+        let leg1_tags = clx
+            .cache
+            .borrow()
+            .order(&leg1_id)
+            .unwrap()
+            .tags()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            leg1_tags.iter().any(|t| t == "tickbrew.legs=2"),
+            "expected tickbrew.legs=2 in leg1 tags: {leg1_tags:?}"
+        );
+
+        // Part 2: simulate restart with cache_database: fresh Shared (no remembered plan), fresh Commands/Meta.
+        accepted(&clx.cache, leg1_id.as_str());
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let restarted_commands = Commands::default();
+        let restarted_meta = Meta::default();
+        let restarted_watch = Watch::default();
+        let _rebuilt = rebuild_orders(
+            &clx.cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &restarted_commands,
+            &restarted_meta,
+            &restarted_watch,
+        )
+        .unwrap();
+        let restarted_shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&restarted_commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+
+        // While the known leg is still open -> in_progress WITH netting_status stopped and NO invented plan.
+        let open_ans = build_query_answer(
+            REV.into(),
+            "SIM-001".into(),
+            &restarted_commands,
+            &clx.cache.borrow(),
+            &restarted_meta,
+            &[],
+        );
+        let open_lines = restarted_shared.test_query_lines(open_ans);
+        assert!(
+            matches!(
+                open_lines.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot {
+                        command_id,
+                        client_order_id,
+                        status: WireStatus::Accepted,
+                        ..
+                    },
+                    EngineMessage::NettingStatus {
+                        command_id: ns_id,
+                        account: ns_acc,
+                        legs,
+                        stopped: Some(stopped),
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: status_id,
+                        account,
+                        state: tickbrew_proto::CommandState::InProgress,
+                        code: None,
+                        message: None,
+                    }
+                ] if command_id == REV
+                    && client_order_id == leg1_id.as_str()
+                    && ns_id == REV
+                    && ns_acc == "SIM-001"
+                    && legs.is_empty()
+                    && stopped == "engine restarted before every leg was sent"
+                    && status_id == REV
+                    && account == "SIM-001"
+            ),
+            "open restarted leg with missing sibling: {open_lines:?}"
+        );
+
+        // Once the known leg closes (filled) -> done WITH netting_status stopped, never done without it.
+        let leg1_order = clx.cache.borrow().order(&leg1_id).unwrap().clone();
+        let fill = nautilus_model::events::OrderFilled::new(
+            leg1_order.trader_id(),
+            leg1_order.strategy_id(),
+            leg1_order.instrument_id(),
+            leg1_id,
+            nautilus_model::identifiers::VenueOrderId::from("V-fill"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-fill-leg1"),
+            leg1_order.order_side(),
+            nautilus_model::enums::OrderType::Market,
+            leg1_order.quantity(),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(30u64),
+            UnixNanos::from(30u64),
+            false,
+            None,
+            None,
+            None,
+        );
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill))
+            .unwrap();
+        // Also simulate a restart that starts after leg 1 was already closed (empty meta & registry).
+        let done_ans = build_query_answer(
+            REV.into(),
+            "SIM-001".into(),
+            &Commands::default(),
+            &clx.cache.borrow(),
+            &Meta::default(),
+            &[],
+        );
+        let done_lines = restarted_shared.test_query_lines(done_ans);
+        assert!(
+            matches!(
+                done_lines.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot {
+                        command_id,
+                        client_order_id,
+                        status: WireStatus::Filled,
+                        ..
+                    },
+                    EngineMessage::NettingStatus {
+                        command_id: ns_id,
+                        account: ns_acc,
+                        legs,
+                        stopped: Some(stopped),
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: status_id,
+                        account,
+                        state: tickbrew_proto::CommandState::Done,
+                        code: None,
+                        message: None,
+                    }
+                ] if command_id == REV
+                    && client_order_id == leg1_id.as_str()
+                    && ns_id == REV
+                    && ns_acc == "SIM-001"
+                    && legs.is_empty()
+                    && stopped == "engine restarted before every leg was sent"
+                    && status_id == REV
+                    && account == "SIM-001"
+            ),
+            "closed restarted leg with missing sibling: {done_lines:?}"
+        );
+
+        // When both legs exist in cache (2 == tickbrew.legs=2), no stopped netting_status is emitted.
+        let mut leg2_params = test_order_params("O-leg2-present");
+        leg2_params.command_id = REV;
+        leg2_params.order_type = OrderType::Market;
+        leg2_params.price = None;
+        let mut leg2 = new_order(&leg2_params).unwrap_or_else(|_| panic!("build leg2"));
+        let mut init2 = leg2.init_event().clone();
+        let tags2 = init2.tags.get_or_insert_with(Vec::new);
+        tags2.push(ustr::Ustr::from("tickbrew.intent=submit"));
+        tags2.push(ustr::Ustr::from("tickbrew.legs=2"));
+        leg2 = OrderAny::Market(MarketOrder::try_from(init2).unwrap());
+        clx.cache
+            .borrow_mut()
+            .add_order(leg2, None, None, false)
+            .unwrap();
+        accepted(&clx.cache, "O-leg2-present");
+        let leg2_id = ClientOrderId::from("O-leg2-present");
+        let leg2_order = clx.cache.borrow().order(&leg2_id).unwrap().clone();
+        let fill2 = nautilus_model::events::OrderFilled::new(
+            leg2_order.trader_id(),
+            leg2_order.strategy_id(),
+            leg2_order.instrument_id(),
+            leg2_id,
+            nautilus_model::identifiers::VenueOrderId::from("V-fill-2"),
+            AccountId::from("SIM1-001"),
+            nautilus_model::identifiers::TradeId::from("T-fill-leg2"),
+            leg2_order.order_side(),
+            nautilus_model::enums::OrderType::Market,
+            leg2_order.quantity(),
+            Price::from("100.00"),
+            currency("USD").unwrap(),
+            nautilus_model::enums::LiquiditySide::Taker,
+            UUID4::new(),
+            UnixNanos::from(40u64),
+            UnixNanos::from(40u64),
+            false,
+            None,
+            None,
+            None,
+        );
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill2))
+            .unwrap();
+        let complete_ans = build_query_answer(
+            REV.into(),
+            "SIM-001".into(),
+            &Commands::default(),
+            &clx.cache.borrow(),
+            &Meta::default(),
+            &[],
+        );
+        assert!(!complete_ans.missing_plan_legs);
+        let complete_lines = restarted_shared.test_query_lines(complete_ans);
+        assert!(
+            !complete_lines
+                .iter()
+                .any(|m| matches!(m, EngineMessage::NettingStatus { .. })),
+            "complete restarted plan must not emit stopped netting_status: {complete_lines:?}"
+        );
+        assert_eq!(complete_lines.len(), 3, "{complete_lines:?}");
+
+        // Older orders without tickbrew.legs, or with malformed/unknown tag values, keep existing
+        // parse_order_tags, rebuild_orders, and query_command behavior.
+        for (idx, extra_tag) in [
+            None,
+            Some("tickbrew.legs=notanumber"),
+            Some("tickbrew.legs=0"),
+            Some("tickbrew.unknown=future"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cmd_id = format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5c0{idx}");
+            let oid = format!("O-legacy-{idx}");
+            let legacy_cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+            let mut p = test_order_params(&oid);
+            p.command_id = &cmd_id;
+            p.order_type = OrderType::Market;
+            p.price = None;
+            let mut order = new_order(&p).unwrap_or_else(|_| panic!("build legacy"));
+            let mut init = order.init_event().clone();
+            let tags = init.tags.get_or_insert_with(Vec::new);
+            tags.push(ustr::Ustr::from("tickbrew.intent=submit"));
+            if let Some(extra) = extra_tag {
+                tags.push(ustr::Ustr::from(extra));
+            }
+            order = OrderAny::Market(MarketOrder::try_from(init).unwrap());
+            let parsed = parse_order_tags(&order).expect("tags still parse");
+            assert_eq!(parsed.legs, None);
+            legacy_cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            accepted(&legacy_cache, &oid);
+            let legacy_cmds = Commands::default();
+            let legacy_meta = Meta::default();
+            let rebuilt = rebuild_orders(
+                &legacy_cache.borrow(),
+                &account_defs(&EngineConfig::dev()),
+                &legacy_cmds,
+                &legacy_meta,
+                &Watch::default(),
+            )
+            .unwrap();
+            assert_eq!(rebuilt.len(), 1);
+            let ans = build_query_answer(
+                cmd_id.clone(),
+                "SIM-001".into(),
+                &legacy_cmds,
+                &legacy_cache.borrow(),
+                &legacy_meta,
+                &[],
+            );
+            assert!(!ans.missing_plan_legs);
+            let lines = restarted_shared.test_query_lines(ans);
+            assert!(
+                !lines
+                    .iter()
+                    .any(|m| matches!(m, EngineMessage::NettingStatus { .. })),
+                "legacy/malformed tag {extra_tag:?} must not emit netting_status: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_command_counts_restored_open_initialized_order_without_meta_as_in_progress() {
+        let cache = Rc::new(RefCell::new(nautilus_common::cache::Cache::default()));
+        const INIT_CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b82";
+        let mut params = test_order_params("O-restored-init");
+        params.command_id = INIT_CMD;
+        let order = new_order(&params).unwrap_or_else(|_| panic!("build order"));
+        assert_eq!(order.status(), OrderStatus::Initialized);
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+
+        // rebuild_orders skips open Initialized orders, leaving meta and commands empty.
+        let commands = Commands::default();
+        let meta = Meta::default();
+        let snapshots = rebuild_orders(
+            &cache.borrow(),
+            &account_defs(&EngineConfig::dev()),
+            &commands,
+            &meta,
+            &Watch::default(),
+        )
+        .unwrap();
+        assert!(snapshots.is_empty());
+        assert!(meta.borrow().is_empty());
+        assert!(registry(&commands).commands.is_empty());
+
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+
+        let ans = build_query_answer(
+            INIT_CMD.into(),
+            "SIM-001".into(),
+            &commands,
+            &cache.borrow(),
+            &meta,
+            &[],
+        );
+        assert!(
+            ans.in_progress,
+            "open Initialized restored order must be in_progress: {ans:?}"
+        );
+        assert!(ans.snapshots.is_empty());
+        assert_eq!(
+            shared.test_query_lines(ans),
+            vec![EngineMessage::CommandStatus {
+                command_id: INIT_CMD.into(),
+                account: "SIM-001".into(),
+                state: tickbrew_proto::CommandState::InProgress,
+                code: None,
+                message: None,
+            }]
+        );
+
+        let wrong = build_query_answer(
+            INIT_CMD.into(),
+            "SIM-002".into(),
+            &commands,
+            &cache.borrow(),
+            &meta,
+            &[],
+        );
+        assert!(!wrong.in_progress);
+        assert_eq!(
+            shared.test_query_lines(wrong),
+            vec![EngineMessage::CommandStatus {
+                command_id: INIT_CMD.into(),
+                account: "SIM-002".into(),
+                state: tickbrew_proto::CommandState::NotReceived,
+                code: None,
+                message: None,
+            }]
+        );
     }
 }
