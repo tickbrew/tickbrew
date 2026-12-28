@@ -172,6 +172,18 @@ fn wait_until(
     }
 }
 
+/// Steps the UI through queued events and immediate repaints without failing
+/// when live background sockets keep requesting repaints past `max_steps`.
+fn step_ui(harness: &mut Harness<'_, TickBrewApp>) {
+    let _ = harness.run_ok();
+}
+
+fn wait_for_tab_active(harness: &mut Harness<'_, TickBrewApp>, label: &str) {
+    wait_until(harness, &format!("{label} tab active"), |h| {
+        h.get_by_label(label).accesskit_node().toggled() == Some(accesskit::Toggled::True)
+    });
+}
+
 fn find_pane_rect(app: &TickBrewApp, view_id: &str) -> egui::Rect {
     let tree = app.tree();
     let tile_id = tree
@@ -873,7 +885,7 @@ fn start_live_harness(gw: &ReconnectGateway) -> (TempDir, Harness<'static, TickB
                 .active_bars(&eur)
                 .is_some_and(|b| b.bars.len() >= 10)
     });
-    harness.run();
+    step_ui(&mut harness);
     (dir, harness)
 }
 
@@ -896,6 +908,7 @@ fn verify_full_engine_link_recovery(is_ctrader: bool) {
         .clone();
 
     // Zoom in so we prove zoom is preserved across engine link loss and automatic recovery.
+    let zoom_initial = harness.state().charts().visible_bars(&chart_id).unwrap();
     let chart_rect = find_pane_rect(harness.state(), &chart_id);
     harness.hover_at(chart_rect.center());
     harness.event(Event::MouseWheel {
@@ -905,7 +918,12 @@ fn verify_full_engine_link_recovery(is_ctrader: bool) {
         phase: egui::TouchPhase::Move,
         source: egui::MouseWheelSource::Wheel,
     });
-    harness.run();
+    wait_until(&mut harness, "chart zoomed in", |h| {
+        h.state()
+            .charts()
+            .visible_bars(&chart_id)
+            .is_some_and(|v| v < zoom_initial)
+    });
 
     let arrangement_before = tree_to_arrangement(harness.state().tree());
     let bindings_before = harness.state().state().workspace.live.bindings.clone();
@@ -1013,7 +1031,7 @@ fn verify_full_engine_link_recovery(is_ctrader: bool) {
 
     // Check Orders tab: both TickBrew order and external order are back to normal (no Unknown).
     harness.get_by_label("Orders").click();
-    harness.run();
+    wait_for_tab_active(&mut harness, "Orders");
     let ord_strings = collect_accessible_strings(&harness);
     assert!(
         !ord_strings.iter().any(|s| s.contains("Engine link lost")),
@@ -1026,7 +1044,7 @@ fn verify_full_engine_link_recovery(is_ctrader: bool) {
 
     // Check Account tab: strip gone and link state restored.
     harness.get_by_label("Account").click();
-    harness.run();
+    wait_for_tab_active(&mut harness, "Account");
     let acc_strings = collect_accessible_strings(&harness);
     assert!(
         !acc_strings.iter().any(|s| s.contains("Engine link lost")),
@@ -1199,7 +1217,12 @@ fn engine_stopped_and_starting_replace_engine_link_lost_and_gateway_loss_wins() 
     harness
         .state_mut()
         .dispatch(Action::SelectAccount(SIM2.to_owned()));
-    harness.run();
+    wait_until(&mut harness, "switched to SIM2", |h| {
+        h.state()
+            .state()
+            .active_account_view()
+            .is_some_and(|v| v.account == SIM2 && v.instruments.status.is_current())
+    });
     harness
         .state_mut()
         .dispatch(Action::SelectAccount(SIM.to_owned()));
@@ -1247,14 +1270,14 @@ fn engine_stopped_and_starting_replace_engine_link_lost_and_gateway_loss_wins() 
     );
     // Switch bottom pane to Orders and Account.
     harness.get_by_label("Orders").click();
-    harness.run();
+    wait_for_tab_active(&mut harness, "Orders");
     assert!(
         collect_accessible_strings(&harness)
             .iter()
             .any(|s| s == "Engine stopped - last known data")
     );
     harness.get_by_label("Account").click();
-    harness.run();
+    wait_for_tab_active(&mut harness, "Account");
     let acc_strings = collect_accessible_strings(&harness);
     assert!(
         acc_strings
@@ -1350,7 +1373,7 @@ fn start_engine_button_action_pending_refused_unknown_and_non_admin() {
     );
     // A second Action::StartEngine while pending must NOT send a second POST.
     harness.state_mut().dispatch(Action::StartEngine);
-    harness.run();
+    step_ui(&mut harness);
     assert_eq!(gw.engine_start_posts(), 1);
 
     // Release POST with 200 -> push starting state -> button goes away.
@@ -1395,7 +1418,7 @@ fn start_engine_button_action_pending_refused_unknown_and_non_admin() {
             .iter()
             .any(|t| t.to_ascii_lowercase().contains("unknown"))
     });
-    harness.run();
+    step_ui(&mut harness);
     assert_eq!(gw.engine_start_posts(), 3);
 
     // 4. Without `can_start`: no button, tooltip says an administrator can start it.
@@ -1416,7 +1439,14 @@ fn start_engine_button_action_pending_refused_unknown_and_non_admin() {
         },
     );
     harness.get_by_label("Gateway Engine stopped").hover();
-    harness.run();
+    wait_until(&mut harness, "Gateway Engine stopped tooltip drawn", |h| {
+        h.query_all_by_role(egui::Role::Label).any(|n| {
+            let ak = n.accesskit_node();
+            ak.value()
+                .or_else(|| ak.label())
+                .is_some_and(|t| t.contains("engine exited 4 times within 10 minutes"))
+        })
+    });
     let drawn_tooltip_strings = collect_accessible_strings(&harness);
     let gateway_tooltip = harness
         .get_by_label("Gateway Engine stopped")
@@ -1536,7 +1566,11 @@ fn simulated_engine_restart_lost_records_grouped_once_dismissible_and_not_repeat
 
     // Dismiss it.
     accesskit_click(&mut harness, "Dismiss");
-    harness.run();
+    wait_until(&mut harness, "restart notice dismissed", |h| {
+        !collect_accessible_strings(h)
+            .iter()
+            .any(|s| s.contains("The simulated engine restarted"))
+    });
     assert!(
         !collect_accessible_strings(&harness)
             .iter()
@@ -1692,7 +1726,11 @@ fn dismissed_restart_loss_does_not_hide_later_restart_after_account_switch() {
         collect_accessible_strings(h).iter().any(|s| s == FIRST)
     });
     accesskit_click(&mut harness, "Dismiss");
-    harness.run();
+    wait_until(&mut harness, "first restart notice dismissed", |h| {
+        !collect_accessible_strings(h)
+            .iter()
+            .any(|s| s.contains("The simulated engine restarted"))
+    });
     assert!(
         !collect_accessible_strings(&harness)
             .iter()
@@ -1807,7 +1845,7 @@ fn start_engine_refused_and_unknown_survive_engine_watch_reconnect_and_clear_on_
                 .and_then(|v| v.current())
                 .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Stopped)
     });
-    harness.run();
+    step_ui(&mut harness);
     let strings = collect_accessible_strings(&harness);
     assert!(
         strings
@@ -1853,7 +1891,7 @@ fn start_engine_refused_and_unknown_survive_engine_watch_reconnect_and_clear_on_
                     .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Stopped)
         },
     );
-    harness.run();
+    step_ui(&mut harness);
     let strings = collect_accessible_strings(&harness);
     assert!(
         strings.iter().any(|t| t.contains("Start outcome unknown")),
