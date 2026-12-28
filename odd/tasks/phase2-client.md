@@ -33,7 +33,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L32 |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L33; session of the maintainer pending |
 
 ## Notes
 
@@ -120,3 +120,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   no quote feed is doubled; bindings of other accounts are untouched. Quota: 16 points of agy's 5 hour window, 8 of its week.
   - Not taken now: the confirmation closes without a notice when the account is renamed (safe; to be judged after the session of the maintainer); a rejected batch of bindings would not be reported (no way to reach it was found); the bars of a feed that had not followed the rename are rebuilt.
   - Release binaries of this code: the window test of L29 repeated with them, same three results.
+- **L33 (2026-12-27), verdict of S1-S7 by Helium** on the code of `6102cb5`, three parallel runs of 94 to 145 s with the evidence of the orchestrator: S1, S2, S3, S4, S5, S6 and S7 PASS; no blocker or major. With L32, the FAIL of S2 and S4 in L31 is closed.
+  - Minors kept for one batch together with the feedback of the maintainer: with the venue link degraded and the streams current, the chart does not say it (the top bar, positions, orders and account do; checked in the source, the closest to S6); the image tests only prove that the images differ, with no baseline;
+    one lost quote stream dims the whole watchlist; the Gateway badge looks at three streams only; the confirm button says "Close everything" when the authority is not known; one icon font size outside the tokens; an extra read of the instruments while closing; `settings` of a chart that is not an object.
+  - The probes it proposes (15) are in its reports, to be given to the writer of that batch.
