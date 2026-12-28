@@ -16,6 +16,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   (`assets/branding`) and the icons have a free license.
 - **S4 - Modules: Quantower.** Every part is a module (chart, watchlist, positions, orders, account) that the user adds, removes, moves by dragging, splits, stacks in tabs and resizes, as in Quantower. Views that share a link group follow the
   same instrument. The arrangement is the `layout` of the contract's workspace document, kept in a local file until the Gateway stores it, and it comes back the same after a restart. An unknown module kind is kept and shown as a placeholder.
+  "Add module" opens the new module in a pane of its own, splitting the active one along its longer side (L37).
 - **S5 - Panic close.** A button always visible in the account's bar, never inside a module that can be closed. It follows `docs/account-authority.md` and the CLI: the confirmation states the exact scope, and
   `warnings_confirm` off skips it. One click sends one `panic_close`; each result is shown as the Gateway gives it, `unknown` and accounts that could not be checked included, never as success. While it runs the button cannot send another.
 - **S6 - State in sight.** `account_link`, the loss of the engine link and of the Gateway, custody and unknown outcomes are shown where the data they affect is; old data is marked as old, never hidden.
@@ -33,7 +34,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36 |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36, S3 and S4 by L36 and L37 |
 
 ## Notes
 
@@ -146,3 +147,6 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - Watchlist: at its default width the bid, ask and spread are cut ("2649.8", "1.0849"), so a price can be read wrong. Major for the look (S3).
   - Minor: an account chosen through accessibility leaves the list open, so the next press closes it. With a mouse not tested.
   - Not automated: dragging modules (covered by the headless tests) and the failed manual attempt of L34 (the token field does not take text through accessibility), proven by the image of the window and the source.
+- **L37 (2026-12-27, maintainer, verbatim)**, two decisions in an options window:
+  - Reconnection of the Gateway to its engine: "Entrega propia, enseguida (Recomendado)": right after this delivery and before the brackets, with its own feature document. This delivery only shows the loss.
+  - Modules: "Panel propio ahora, lienzo después (Recomendado)", with the note: "Nota e idea de diseño:  Si, el diseño del "lienzo principal" o el módulo administrativo debe ser aparte, podemos tratarlo o diseñarlo similar a la "Barra de Menús" de macOS y justo podemos diseñar de una forma muy similar el acceso y control a todos los settings de TickBrew diseñandole su simil "Centro de Control".   Esto le daría un entendimiento de como usuar la terminal a los usuarios, aparte de que podemos hacer muy customizable la "barra de menús" para mostrar datos que hoy escribamos o mañana puedan presentarse con modulos nuevos añadidos al sistema.  Dime que opinas y recomiendas al respecto.."
