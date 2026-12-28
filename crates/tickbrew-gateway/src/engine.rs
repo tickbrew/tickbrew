@@ -263,7 +263,7 @@ mod tests {
         // Visible state change delivers each caller's own `can_start`.
         let _ = sup.state.send_replace(EngineProcess {
             state: EngineProcessState::Stopped,
-            cause: Some("engine exited 3 times within 10 minutes".into()),
+            cause: Some("engine exited 4 times within 10 minutes".into()),
             exits: vec![EngineExit::signaled(10, 9)],
             next_start_at: None,
             pid: None,
@@ -278,12 +278,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(a_msg["state"], "stopped");
-        assert_eq!(a_msg["cause"], "engine exited 3 times within 10 minutes");
+        assert_eq!(a_msg["cause"], "engine exited 4 times within 10 minutes");
         assert_eq!(a_msg["can_start"], true);
         assert!(a_msg.get("pid").is_none());
 
         assert_eq!(v_msg["state"], "stopped");
-        assert_eq!(v_msg["cause"], "engine exited 3 times within 10 minutes");
+        assert_eq!(v_msg["cause"], "engine exited 4 times within 10 minutes");
         assert_eq!(v_msg["can_start"], false);
         assert!(v_msg.get("pid").is_none());
     }
@@ -370,7 +370,7 @@ mod tests {
         };
         let state_c = EngineProcess {
             state: EngineProcessState::Stopped,
-            cause: Some("engine exited 3 times within 10 minutes".into()),
+            cause: Some("engine exited 4 times within 10 minutes".into()),
             exits: vec![EngineExit::signaled(10, 9)],
             next_start_at: None,
             pid: None,

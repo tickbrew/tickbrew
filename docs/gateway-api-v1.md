@@ -78,7 +78,7 @@ what the engine reported.
   again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
   process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
   a failed restart). The first exit restarts after 1 s, the second after 5 s,
-  and the third exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
+  the third after 30 s, and the fourth exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
   exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
   restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
