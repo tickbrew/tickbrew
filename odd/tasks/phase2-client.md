@@ -36,7 +36,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch `6ce63fe`, reviewed |
 | K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer used the last version (L46); permission to publish pending |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer used the last version (L46); publishing authorized (L47) |
+| K9 | S4 | client: new link group with its color, group selector in the top bar, symbol of an unlinked chart (L47) | none | in progress |
 
 ## Notes
 
@@ -184,3 +185,10 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
     The top bar follows the active group and offers no choice of group.
   - Not corrected in this delivery. To decide with L45: (4) a small unit before the redesign, that is, "New group" with its color in the menu of the module, a selector of the group in the top bar, and the search of a symbol for an unlinked chart; or all of it with the configurable bar and the Control Center.
   - Order of the chats: first the research on Tradelocal, then the normal flow.
+- **L47 (2026-12-27, maintainer), closing decisions of L45 and L46, taken in an options window.**
+  - (a) Publish: "Subir y abrir PR (Recomendado)": push the branch and open about 7 pull requests stacked to `main`; each slice passes clippy, fmt and tests before it is pushed; more than 400 lines accepted (`size:exception`). **No merge**: permission is asked again with the pull requests green.
+  - (b) Order: "Canal antes de barra (Recomendado)": reconnection of the Gateway to its engine, control channel for agents, configurable bar with the Control Center, brackets; then agents, and bars with overlays and workspaces. VISION.md § Next phases changed with this authorization.
+  - (c) Rule 6 of CLAUDE.md: "Solo revisiones (Recomendado)": agy's Claude quota only reviews code written by Gemini; turn A writes on `tickbrew-writer`. Rule changed.
+  - (d) Link groups: "Ahora, unidad pequeña (Recomendado)": K9, before the redesign: "New group" with its color in the menu of the module, a selector of the group in the top bar, and the search of a symbol for an unlinked chart.
+- **L48 (2026-12-27, maintainer, verbatim), Tradelocal scouting closed; it is not reopened.** "Lo que realmetne me gustó de su modelo es como integra los agentes en casi todo lo que la supuesta terminal hace, fuera de esto no veo nada novedoso en su propuesta. Toma apuntes de esto y los otros puntos clave que encontraste que pueden servirnos de utilidad para continuar con nuestro diseño."
+  - The notes are in Engram, topic `design/agent-integration` (#232; evidence in #230). They are input for the control channel, the configurable bar and the agents delivery. The translation to TickBrew is a proposal of the orchestrator, decided with the design of each delivery. Ideas only: no code of theirs is copied (closed license).
