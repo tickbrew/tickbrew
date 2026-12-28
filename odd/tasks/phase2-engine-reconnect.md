@@ -28,7 +28,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
 | R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25); reviewed (L27) |
-| R6 | S7 | client core and client | item 4 | running (Gemini) |
+| R6 | S7 | client core and client | item 4 | written `6c36a9a` (Gemini), reviewed; corrections `420a31d`, `5f3934f`, rechecked (L28) |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26); reviewed, corrections `8f57d74` (L27) |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
@@ -123,3 +123,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - The only change of the product: a panic close that waited for the replay read the clock twice and could be sent already expired, with `200 complete:false` instead of the `503`. No new test: the instant between the two readings cannot be provoked.
   - Seen in the test: a cancel that acted while the link was lost ends `superseded`, not `applied`, because the replay tells how the order ended and not which command ended it. Decided by the orchestrator: unchanged, and said in `docs/gateway-api-v1.md`.
   - Pre-existing, not taken: a direct client of the engine that repeats a `command_id` before the node reads the first one gets `duplicate` although the first may be refused; the Gateway never resends.
+- **L28 (2026-12-28), R6 taken with its corrections.** `6c36a9a`: suite 1723 passed, 0 failed; the 11 tests with Valkey pass. Review (Sonnet, read): 0 blockers, 2 majors, 4 minors. The majors, both in the notice of the records lost by a restart: a reconnection of the link watch alone in the middle of a loss dropped or split the count;
+  a dismissed notice could hide the one of a later restart, because its number started again with each account feed. Corrected in `420a31d` (Gemini) with the lost result of "Start engine"; limited recheck by Sonnet: both fixed.
+  - The suite of `420a31d` had 1 failure (1729 passed), and the orchestrator committed it before reading that: a test of R6 asked the interface to settle in 4 frames while live sockets ask for more. The product was right. `5f3934f` corrects the 14 uses of that pattern: 0 failures in 50 runs, 25 of them under load; suite 1730 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean.
+  - Decided by the orchestrator: the notice exists only for the account that is open (nobody watches the others; said in the contract of the core); the gap in the bars is marked on every frame while the engine is down, so a healthy bar can show as partial for a moment, which is preferred to a hidden gap.
+  - Quotas at 17:18: Claude 82% of the 5 h window and 76% of the week; Gemini 61% and 90%.
