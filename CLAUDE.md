@@ -88,10 +88,10 @@ Rules:
      reads the digest and spot-checks one count or line, never the whole file. Model choice measured on
      2026-12-18 (L17): for lookups Hydrogen low matched medium, Neon and Carbon (8/8) in 33 s with the shortest
      answer; Carbon was the slowest and costliest and is not used.
-   - Keep the weekly quotas of Claude and Gemini level (L3 of `odd/tasks/phase2-client.md`): compare the percentage left of each week before a
-     unit. With more than 15 points of difference, the next unit goes to the provider with more left (the skipped turn is noted as quota). Do not
-     let either week run out more than a day before its reset. Gemini's next week starts on purpose with Claude's: no Gemini role runs
-     between 2026-12-28 and 2026-12-31 17:00.
+   - The weekly quotas of Claude and Gemini stay staggered, not level (L20 of `odd/tasks/phase2-engine-reconnect.md`, replaces L3 of
+     `odd/tasks/phase2-client.md`): no provider is paused to align its week. The orchestrator decides how much work each one takes, looking at what is
+     left, the days to its reset, the class of the unit and who must review it; percentages and dates inform, they do not decide. Quota that is about
+     to expire is used first. Keep enough in one of them to close a session: memory, handoff and a clean tree.
    - Check the quota yourself before launching a Claude writer: `tokscale usage --light --no-spinner` (Claude
      section only; never copy account names or emails from its output). Below about 35% of the 5-hour window left,
      do only work that spends no Claude Pro quota (agy, Gemini, docs) and prepare the handoff; the maintainer may
