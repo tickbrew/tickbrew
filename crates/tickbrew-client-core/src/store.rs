@@ -1,6 +1,12 @@
 //! Pure reactive stores for one account and one quote stream (no I/O).
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -103,12 +109,18 @@ impl AccountLink<'_> {
     }
 }
 
+static NEXT_RESTART_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_restart_id() -> u64 {
+    NEXT_RESTART_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Records of a simulated account reported gone with `unknown_reason = "engine_restarted"` during
 /// one engine restart, grouped without a timer (held until the engine link loss ends, and updated
 /// in place if a late update for the same restart arrives). External orders are not counted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineRestartLoss {
-    /// Monotonic sequence number incremented once per restart that lost records.
+    /// Process-unique identifier allocated when a restart episode begins.
     pub restart_id: u64,
     pub positions: usize,
     pub orders: usize,
@@ -350,16 +362,14 @@ impl AccountStore {
     }
 
     fn is_engine_link_unknown(&self) -> bool {
-        matches!(self.link.status, StreamStatus::Current)
-            && self
-                .link
-                .value
-                .as_ref()
-                .is_some_and(|l| l.state == "unknown")
+        self.link
+            .value
+            .as_ref()
+            .is_some_and(|l| l.state == "unknown")
     }
 
     fn begin_restart_episode(&mut self) {
-        self.restart_episode += 1;
+        self.restart_episode = next_restart_id();
         self.restart_loss_published = false;
         self.restarted_positions.clear();
         self.restarted_orders.clear();
@@ -373,7 +383,7 @@ impl AccountStore {
         }
         if !self.restart_loss_published {
             if self.restart_episode == 0 {
-                self.restart_episode = 1;
+                self.restart_episode = next_restart_id();
             }
             self.restart_loss_published = true;
         }
@@ -647,6 +657,8 @@ impl AccountStore {
         match apply_lifecycle(&mut self.link.path, &mut self.link.status, event) {
             EventEffect::DropData => {
                 self.link.clear();
+                self.restart_episode = 0;
+                self.restart_loss_published = false;
                 self.restarted_positions.clear();
                 self.restarted_orders.clear();
                 self.restart_loss = None;

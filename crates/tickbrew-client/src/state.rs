@@ -6,9 +6,9 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    AccountView, ArrangementNode, BarsView, EngineRestartLoss, EngineView, QuoteView, SplitAxis,
-    StartEngineOutcome, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile, WorkspaceFileError,
-    WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, BarsView, EngineRestartLoss, EngineState, EngineView, QuoteView,
+    SplitAxis, StartEngineOutcome, StreamStatus, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile,
+    WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
@@ -532,11 +532,18 @@ impl AppState {
         self.is_engine_link_lost() || self.is_engine_stopped_or_starting()
     }
 
-    /// Updates the session's `engine:/` snapshot and clears stale start-engine errors once the
-    /// engine leaves `stopped`.
+    /// Updates the session's `engine:/` snapshot and clears stale start-engine errors only when the
+    /// engine is known, now, to be in another state than `stopped`, or when `engine:/` is known not
+    /// to exist.
     pub fn sync_engine_view(&mut self, view: Option<EngineView>) {
         self.engine_view = view;
-        if !matches!(self.engine_notice(), Some(EngineNotice::Stopped { .. }))
+        let clear_start_outcome = self.engine_view.as_ref().is_some_and(|v| {
+            v.current()
+                .is_some_and(|eng| eng.state != EngineState::Stopped)
+                || v.is_not_found()
+                || matches!(v.status, StreamStatus::Removed)
+        });
+        if clear_start_outcome
             && matches!(
                 self.engine_start,
                 EngineStartState::Refused { .. } | EngineStartState::Unknown { .. }

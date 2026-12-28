@@ -2245,14 +2245,13 @@ fn engine_restarted_records_are_grouped_at_end_of_link_loss_and_not_repeated_on_
             "ts_event": null,
         })),
     ));
-    assert_eq!(
-        store.view().restart_loss,
-        Some(EngineRestartLoss {
-            restart_id: 1,
-            positions: 2,
-            orders: 1,
-        })
-    );
+    let published = store
+        .view()
+        .restart_loss
+        .expect("grouped loss should publish once link clears");
+    assert!(published.restart_id > 0);
+    assert_eq!(published.positions, 2);
+    assert_eq!(published.orders, 1);
 
     // Gateway reconnect (Resyncing -> Open -> fresh snapshots) never bumps or repeats the loss.
     store.apply(
@@ -2274,7 +2273,7 @@ fn engine_restarted_records_are_grouped_at_end_of_link_loss_and_not_repeated_on_
     assert_eq!(
         store.view().restart_loss,
         Some(EngineRestartLoss {
-            restart_id: 1,
+            restart_id: published.restart_id,
             positions: 2,
             orders: 1,
         })
@@ -2308,16 +2307,15 @@ fn engine_restarted_late_update_after_link_clear_merges_into_same_restart_episod
             "ts_event": null,
         })),
     );
-    assert_eq!(
-        store.view().restart_loss,
-        Some(EngineRestartLoss {
-            restart_id: 1,
-            positions: 1,
-            orders: 0,
-        })
-    );
+    let published = store
+        .view()
+        .restart_loss
+        .expect("loss should publish once link clears");
+    assert!(published.restart_id > 0);
+    assert_eq!(published.positions, 1);
+    assert_eq!(published.orders, 0);
 
-    // Order update arrives from the same restart: merges into the same `restart_id` (1).
+    // Order update arrives from the same restart: merges into the same `restart_id`.
     let mut o1 = order_json("O-1", "unknown");
     o1["unknown_reason"] = json!("engine_restarted");
     store.apply(
@@ -2327,7 +2325,7 @@ fn engine_restarted_late_update_after_link_clear_merges_into_same_restart_episod
     assert_eq!(
         store.view().restart_loss,
         Some(EngineRestartLoss {
-            restart_id: 1,
+            restart_id: published.restart_id,
             positions: 1,
             orders: 1,
         })
@@ -2343,9 +2341,211 @@ fn engine_restarted_late_update_after_link_clear_merges_into_same_restart_episod
     assert_eq!(
         store.view().restart_loss,
         Some(EngineRestartLoss {
-            restart_id: 1,
+            restart_id: published.restart_id,
             positions: 1,
             orders: 1,
         })
+    );
+}
+
+#[test]
+fn link_socket_reconnect_during_unknown_keeps_held_restart_positions() {
+    let mut store = AccountStore::new(ACCOUNT);
+
+    // 1. Engine link drops (`unknown`) -> episode starts.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    ));
+
+    // 2. Two positions leave with `engine_restarted` and are held while link is `unknown`.
+    for (id, ts) in [("P-1", 100), ("P-2", 200)] {
+        let mut p = real_position_json(id, ts, "unknown", "2");
+        p["unknown_reason"] = json!("engine_restarted");
+        store.apply(
+            AccountStream::Positions,
+            WatchEvent::Message(json!({"type": "position_update", "position": p})),
+        );
+    }
+    assert_eq!(store.view().restart_loss, None);
+
+    // 3. The link socket alone drops and reopens, reporting `unknown` again for the SAME loss.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_millis(250),
+        },
+    ));
+    store.apply(AccountStream::Link, WatchEvent::Open);
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    ));
+    assert_eq!(store.view().restart_loss, None);
+
+    // 4. Engine link clears -> the two held positions MUST still be reported!
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    ));
+    let loss = store.view().restart_loss.expect(
+        "held positions must not be dropped when the link socket reconnects during unknown",
+    );
+    assert_eq!(loss.positions, 2);
+    assert_eq!(loss.orders, 0);
+}
+
+#[test]
+fn restarted_updates_while_link_socket_down_stay_grouped_with_later_updates() {
+    let mut store = AccountStore::new(ACCOUNT);
+
+    // 1. Engine link drops (`unknown`), then the link socket itself disconnects.
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    );
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_millis(250),
+        },
+    );
+
+    // 2. While the link socket is down (last known value is still `unknown`), two positions arrive.
+    // They must stay held, NOT be published immediately.
+    for (id, ts) in [("P-1", 100), ("P-2", 200)] {
+        let mut p = real_position_json(id, ts, "unknown", "2");
+        p["unknown_reason"] = json!("engine_restarted");
+        store.apply(
+            AccountStream::Positions,
+            WatchEvent::Message(json!({"type": "position_update", "position": p})),
+        );
+    }
+    assert_eq!(
+        store.view().restart_loss,
+        None,
+        "updates arriving while the link socket is down must stay held while last known link value is unknown"
+    );
+
+    // 3. Link socket reopens and reports `unknown` again; one order of the same loss arrives.
+    store.apply(AccountStream::Link, WatchEvent::Open);
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    );
+    let mut o1 = order_json("O-1", "unknown");
+    o1["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "order_update", "order": o1})),
+    );
+    assert_eq!(store.view().restart_loss, None);
+
+    // 4. Engine link clears -> ONE notice with the total (2 positions + 1 order).
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    );
+    let first = store
+        .view()
+        .restart_loss
+        .expect("loss must publish once link clears");
+    assert_eq!(first.positions, 2);
+    assert_eq!(first.orders, 1);
+
+    // 5. Also verify `clear_stale_link` still works when the link came back while its socket was down.
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 20)),
+    );
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_millis(250),
+        },
+    );
+    let mut p3 = real_position_json("P-3", 300, "unknown", "1");
+    p3["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "position_update", "position": p3})),
+    );
+    assert_eq!(store.view().restart_loss, Some(first.clone()));
+    assert!(store.clear_stale_link());
+    let second = store
+        .view()
+        .restart_loss
+        .expect("clear_stale_link must publish held loss");
+    assert_ne!(second.restart_id, first.restart_id);
+    assert_eq!(second.positions, 1);
+    assert_eq!(second.orders, 0);
+}
+
+#[test]
+fn restart_id_is_unique_across_account_stores_in_same_process() {
+    let mut store_a = AccountStore::new(ACCOUNT);
+    store_a.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    );
+    let mut p1 = real_position_json("P-1", 100, "unknown", "1");
+    p1["unknown_reason"] = json!("engine_restarted");
+    store_a.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "position_update", "position": p1})),
+    );
+    store_a.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    );
+    let loss_a = store_a.view().restart_loss.expect("first store loss");
+
+    let mut store_b = AccountStore::new(ACCOUNT);
+    store_b.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 20)),
+    );
+    let mut p2 = real_position_json("P-2", 200, "unknown", "1");
+    p2["unknown_reason"] = json!("engine_restarted");
+    store_b.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "position_update", "position": p2})),
+    );
+    store_b.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    );
+    let loss_b = store_b.view().restart_loss.expect("second store loss");
+
+    assert_ne!(
+        loss_a.restart_id, loss_b.restart_id,
+        "restart_id must be unique in the process across recreated AccountStore instances"
     );
 }

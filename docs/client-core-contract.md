@@ -348,9 +348,14 @@ connection (one per connection, not per account).
 - **Simulated restart loss (`AccountView::restart_loss`, `EngineRestartLoss`)**: `AccountStore` tracks distinct
   positions (`(position_id, ts_opened)`) and orders (`command_id`) that arrive in `position_update` / `order_update`
   with `state == "unknown"` and `unknown_reason == "engine_restarted"`. External orders and plain `unknown` records
-  are not counted. Updates arriving while `<account>/link` is `unknown` are grouped without a timer and published as
-  one `EngineRestartLoss` when the loss ends (or updated in place if a late update for the same restart arrives). List
-  snapshots on Gateway reconnect never trigger or repeat it.
+  are not counted. A new restart episode begins only when the last known `<account>/link` value was not `unknown`
+  (whatever the stream status, so a link-watch reconnect during an ongoing `unknown` loss stays in the same episode),
+  and allocates a `restart_id` unique in the process so recreating an `AccountStore` never collides with an earlier
+  dismissal. Updates arriving while the last known `<account>/link` value is `unknown` are grouped without a timer and
+  published as one `EngineRestartLoss` when the loss ends (or updated in place if a late update for the same restart
+  arrives). List snapshots on Gateway reconnect never trigger or repeat it. The restart notice exists only for the
+  account whose `AccountFeed` is open: other accounts are not watched, and changing the account drops any notice that
+  was not dismissed.
 
 ## Not in this contract
 
