@@ -151,6 +151,8 @@ antes de cualquier continuidad por seguridad."
 - NautilusTrader owns orders, executions, positions and risk. TickBrew never fabricates an order state.
 - Server side is Rust. Python only as a thin wrapper where an integration requires it.
 - The Gateway is a namespace router: modules register a path prefix; operations are `read`, `watch` and `exec`.
+- The kernel names, authorizes, routes and records who did what. Everything else, the panic close and whatever is specific to one platform
+  included, is a module that can be removed or replaced (VISION.md § Purpose). Each separation waits for a real need.
 - Authorization is central and happens before dispatch: a module never receives an unauthorized request.
 - Rights are `read` (allows `read`, `watch`) and `execute` (allows `exec`), granted by a resource owner to other users
   on a path and its children; grantees cannot re-grant. Installation administration is a separate role that does not
