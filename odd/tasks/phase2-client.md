@@ -33,7 +33,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L34; S6 reopened by L34, opinions of the maintainer pending |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L36; S6 reopened by L34 and L36 |
 
 ## Notes
 
@@ -130,3 +130,19 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
     (`GatewayWorker::connect`), and `sync_and_snapshot_feeds` clears the data unless the state is `Connected`. If the attempt fails, the data is gone and nothing retries by itself. The runs of L31-L33 did not see it.
   - Expected: a failed attempt to the same server with the same token keeps the last data, marked, and the automatic reconnection goes on; another server or token clears it. Test first, then the fix; it is the first item of the batch.
   - The window was connected again 10 s after the Gateway came back; it is not known whether by itself or by a click on "Retry".
+- **L35 (2026-12-27, maintainer, verbatim), answers to the five questions of the session** (1: were the old data marked before any click; 2: did it reconnect by itself; 3: CLX results; 4: arrangement after reopening; 5: opinion).
+  - "1. No entiendo."
+  - "2. No recuerdo."
+  - "3. Volví a realizar la prueba, y si pasó como me dijiste que pasaría con el "Outcome unknown" solo que lo hice rápido, antes de los 10segundos..   el tema es que al apagar el freeze, los datos ya no regresan, no hay mas simulador activo...  ya no veo barras pintandose... "
+  - "4. Esto no lo probé"
+  - "5. Hasta el momento lo único extraño es que al presionar "+ Add Module" este se va en automático como un "Tab" al primer pane activo (superior izquierda) y luego hay que reacomodarlo, esto mas adelante puede estar mucho mejor presentado, pero en lo genreal me gustó el formato que elegiste para acomodar los panes (módulos).  El linezo principal tambíén considero debe ser el módulo que recebibe al workspace y este debería poder dejar acomodar elementos que se muestren o no con la justificación que el usuario decida, superior, izquierda, derecha, inferior, etc...  "
+  - "Dicho esto, te propongo automatices lo mismo que yo hice con el mismo cliente que actualmente corre y realices las mismas acciones que me propusiste para que verifiques lo que ya te he comentado."
+- **L36 (2026-12-27), the session automated** with the same release binaries in a second window and Gateway (scripts and images in the scratch of K7, not in the repository).
+  - Pass: arrangement identical after closing and reopening; CLX "Cancel" sends nothing; CLX "Done" on SIM-001 and SIM-003 with orders canceled and positions closed; Gateway stopped and nobody touching the window: data kept and marked, reconnected by itself 1.1 s after it came back; engine frozen 5 s: CLX "Done" and quotes go on;
+    engine frozen 10 s: CLX "Outcome unknown".
+  - **S6, major: the loss of the engine link is not shown.** After the engine link is lost (10 s of silence), the top bar and the status bar say "Connected" in green and the watchlist, the chart and the balance show frozen values as current; only positions and orders say `Unknown`. Seen in the window of the maintainer 13 min after the loss,
+    and repeated. The quote watches stay open and silent, so the client has no signal: the Gateway must give one, and the client must show it.
+  - **The Gateway never reconnects to its engine**, although the engine is alive and, in the case of the maintainer, had executed the closes. It is what `docs/gateway-api-v1.md` § Configuration says, not a defect of this feature; today the way out is to restart the Gateway.
+  - Watchlist: at its default width the bid, ask and spread are cut ("2649.8", "1.0849"), so a price can be read wrong. Major for the look (S3).
+  - Minor: an account chosen through accessibility leaves the list open, so the next press closes it. With a mouse not tested.
+  - Not automated: dragging modules (covered by the headless tests) and the failed manual attempt of L34 (the token field does not take text through accessibility), proven by the image of the window and the source.
