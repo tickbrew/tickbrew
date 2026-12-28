@@ -19,7 +19,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
-| R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | pending R0 |
+| R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | in progress (Gemini) |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | pending R1a |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | pending R1a |
@@ -46,3 +46,5 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L5 (2026-12-28), recheck of R0 by Neon.** 6 of 8 blockers and the one of two engines fixed; 3 left, all in the text of the contract, corrected after it: the answer to `query_command` carries the plan and status of a netting intent and the conversions of a stop, applied as a whole; the reading and the watch of `<account>/link` of a simulated account stay as today.
   These last corrections were not reviewed again: the reviews of R1b and R4 look at them in the code.
   - To ask the maintainer before R5a: L2 says waits of 1, 5 and 30 s and a stop at the third exit, and with that limit the wait of 30 s never happens. Written as the stricter one: stop at the third exit. The other reading is to stop at the fourth.
+- **L6 (2026-12-28, maintainer, verbatim), development authorized.** "Está bien, fusiona tú los PRs, no es necesario que pasen por mis ojos, ya quedó todo decidido.  También lo que requieras programar, adelante.  No te frenes si ya no hay decisiones que necesites de mi parte.  La idea es aprovechar al máximo la cuota de Gemini para poder descansar de desarrollo hasta que las cuotas se emparejen.."
+  - Read as: merge the pull requests of the client (#75 on, L47 of `odd/tasks/phase2-client.md`); write this feature with Gemini as the writer until its week ends (12-28 16:11), so the turns of rule 6 are skipped for quota; Claude reviews. The pull requests of this feature are not open and wait for a word of the maintainer.
