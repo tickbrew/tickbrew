@@ -7,6 +7,7 @@ use tickbrew_proto::{GatewayMessage, encode_gateway, is_uuid};
 use tokio::sync::oneshot;
 
 use crate::{
+    adapter::expires_in,
     directory::{DirAccount, Directory},
     error::ApiError,
     link::EngineLink,
@@ -66,14 +67,18 @@ impl SettingsBook {
                     .map(|v| (k.clone(), v.to_owned()))
                     .ok_or_else(|| ApiError::invalid("settings values must be strings"))
             })
-            .collect::<Result<_, _>>()?;
-        let line = encode_gateway(&GatewayMessage::SetAccountSettings {
-            expires_at: None,
-            command_id: id.to_owned(),
-            account: account.wire_id.clone(),
-            settings,
-        })
-        .map_err(|e| ApiError::invalid(e.to_string()))?;
+            .collect::<Result<std::collections::BTreeMap<_, _>, ApiError>>()?;
+        let encode = |expires_at| {
+            encode_gateway(&GatewayMessage::SetAccountSettings {
+                expires_at: Some(expires_at),
+                command_id: id.to_owned(),
+                account: account.wire_id.clone(),
+                settings: settings.clone(),
+            })
+            .map_err(|e| ApiError::invalid(e.to_string()))
+        };
+        // With the longest `expires_at` there is: what cannot be written is refused before the id is reserved.
+        encode(u64::MAX)?;
         if !orders.reserve_settings(id) {
             return Err(ApiError::conflict(
                 "command_id is already in use for another command",
@@ -85,6 +90,8 @@ impl SettingsBook {
         {
             // Serialize queueing against link loss, so a queued command cannot miss its notification.
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // Counted from here, as the wait for the answer below.
+            let line = encode(expires_in(deadline))?;
             pending.insert(key.clone(), tx);
             pending_guard = PendingSet {
                 book: self,
@@ -180,6 +187,11 @@ impl SettingsBook {
                 let error = match code {
                     "unknown_account" => ApiError::not_found(message),
                     "invalid_state" => ApiError::conflict(message),
+                    "expired" => ApiError {
+                        status: StatusCode::CONFLICT,
+                        code: "expired",
+                        message: message.into(),
+                    },
                     "settings_not_saved" => ApiError {
                         status: StatusCode::INTERNAL_SERVER_ERROR,
                         code: "settings_not_saved",
@@ -227,6 +239,15 @@ mod tests {
             directory.announce(&account, &[]);
         }
         directory
+    }
+
+    /// The sent line without its `expires_at`, which it must carry.
+    fn unexpiring(mut line: Value) -> Value {
+        assert!(
+            line.as_object_mut().unwrap().remove("expires_at").is_some(),
+            "no expires_at: {line}"
+        );
+        line
     }
 
     #[tokio::test]
@@ -358,7 +379,7 @@ mod tests {
         assert_eq!(reply.status, StatusCode::ACCEPTED);
         assert_eq!(reply.body["state"], "unknown");
         assert_eq!(
-            serde_json::from_str::<Value>(&commands.try_recv().unwrap()).unwrap(),
+            unexpiring(serde_json::from_str::<Value>(&commands.try_recv().unwrap()).unwrap()),
             json!({"v":1,"type":"set_account_settings","command_id":ID,"account":"SIM-001","settings":{"warnings_confirm":"off"}})
         );
         assert!(commands.try_recv().is_err());

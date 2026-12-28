@@ -98,7 +98,7 @@ impl Config {
             engine,
             engine_socket,
             timing: LinkTiming::default(),
-            order_deadline: Duration::from_secs(3),
+            order_deadline: tickbrew_proto::ORDER_DEADLINE,
             static_dir: None,
             engine_process: EngineProcessControl::external(),
         }

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tickbrew_proto::{
     Custody, GatewayMessage, OrderType, PositionSide, Side, StopInMarket,
     config::{AccountConfig, Oms, UserSettings},
-    encode_gateway, is_uuid,
+    encode_gateway, host_clock_ns, is_uuid,
 };
 
 use crate::{
@@ -315,8 +315,7 @@ impl Adapter {
             custody,
             closes_position: None,
         };
-        // Encode before recording anything: a command that cannot be written must not become `forwarded`.
-        let line = encode_gateway(&GatewayMessage::SubmitOrder {
+        let message = GatewayMessage::SubmitOrder {
             expires_at: None,
             command_id: new.command_id.clone(),
             account: account.wire_id.clone(),
@@ -328,9 +327,8 @@ impl Adapter {
             trigger_price: new.trigger_price.clone(),
             stop_in_market: new.stop_in_market.unwrap_or_default(),
             custody: new.custody,
-        })
-        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        self.forward_order(|| self.orders.submit(new), line)
+        };
+        self.forward_order(|| self.orders.submit(new), message)
     }
 
     async fn panic_close(
@@ -374,19 +372,18 @@ impl Adapter {
         let position = self
             .positions
             .position_of_account(&account.key, position_id);
-        let line = encode_gateway(&GatewayMessage::ClosePosition {
+        let message = GatewayMessage::ClosePosition {
             expires_at: None,
             command_id: command_id.to_owned(),
             account: account.wire_id.clone(),
             position_id: position_id.to_owned(),
-        })
-        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        };
         // A retry must still resolve after its closing order filled, even if the position is now flat.
         if let Some(existing) =
             self.orders
                 .existing_submission(command_id, &account.key, Some(position_id))
         {
-            return self.forward_order(|| existing, line);
+            return self.forward_order(|| existing, message);
         }
         let position = position
             .ok_or_else(|| ApiError::not_found(format!("unknown position {position_id}")))?;
@@ -418,7 +415,7 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: Some(position_id.to_owned()),
         };
-        self.forward_order(|| self.orders.submit(new), line)
+        self.forward_order(|| self.orders.submit(new), message)
     }
 
     fn keep(
@@ -478,9 +475,6 @@ impl Adapter {
                 side,
             },
         };
-        let line = encode_gateway(&message).map_err(|e| {
-            ApiError::invalid(format!("the command is too large for the engine: {e}"))
-        })?;
         let target = VirtualTarget {
             virtual_id: virtual_id.to_owned(),
             keep,
@@ -490,7 +484,7 @@ impl Adapter {
             self.orders
                 .existing_virtual_submission(command_id, &account.key, &target)
         {
-            return self.forward_order(|| existing, line);
+            return self.forward_order(|| existing, message);
         }
         let record = self
             .positions
@@ -540,16 +534,19 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: target.closes_position(),
         };
-        self.forward_order(|| self.orders.submit_virtual(new, target), line)
+        self.forward_order(|| self.orders.submit_virtual(new, target), message)
     }
 
     /// A submit and a position close share forwarding, the reply and the order deadline.
     fn forward_order(
         &self,
         record: impl FnOnce() -> Submitted,
-        line: String,
+        message: GatewayMessage,
     ) -> Result<ExecReply, ApiError> {
         let _gate = self.engine.send_gate();
+        // Encode before recording anything: a command that cannot be written must not become `forwarded`.
+        // Under the gate: a wait for it must not eat the limit.
+        let line = encode_expiring(message, self.deadline)?;
         match record() {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
@@ -645,10 +642,8 @@ impl Adapter {
                 stop_in_market,
             },
         };
-        let line = encode_gateway(&message).map_err(|e| {
-            ApiError::invalid(format!("the command is too large for the engine: {e}"))
-        })?;
         let _gate = self.engine.send_gate();
+        let line = encode_expiring(message, self.deadline)?;
         match self
             .orders
             .dispatch(&account.key, order_command_id, op, command_id, requested)
@@ -732,6 +727,25 @@ impl Adapter {
             }
         }
     }
+}
+
+/// The instant of the host clock past which the engine does not start a command sent now with `limit`.
+pub(crate) fn expires_in(limit: Duration) -> u64 {
+    host_clock_ns().saturating_add(u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The line of an order command sent now: it expires `limit` from now, when the Gateway shows it as
+/// `unknown`. Cancels never expire.
+fn encode_expiring(mut message: GatewayMessage, limit: Duration) -> Result<String, ApiError> {
+    if let GatewayMessage::SubmitOrder { expires_at, .. }
+    | GatewayMessage::ModifyOrder { expires_at, .. }
+    | GatewayMessage::ClosePosition { expires_at, .. }
+    | GatewayMessage::KeepSide { expires_at, .. } = &mut message
+    {
+        *expires_at = Some(expires_in(limit));
+    }
+    encode_gateway(&message)
+        .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))
 }
 
 fn link_down() -> ApiError {
@@ -1721,6 +1735,15 @@ mod netting_tests {
         }
     }
 
+    /// The sent line without its `expires_at`, which it must carry.
+    fn unexpiring(mut line: Value) -> Value {
+        assert!(
+            line.as_object_mut().unwrap().remove("expires_at").is_some(),
+            "no expires_at: {line}"
+        );
+        line
+    }
+
     fn id(n: u32) -> String {
         format!("0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c{n:04}")
     }
@@ -2069,7 +2092,7 @@ mod netting_tests {
         assert_eq!(reply["order"]["closes_position"], VID);
         assert!(reply["order"].get("netting").is_none());
         assert_eq!(
-            f.sent().await,
+            unexpiring(f.sent().await),
             json!({"v":1,"type":"close_position","command_id":id(1),"account":"SIM-001","position_id":VID})
         );
         assert_eq!(f.exec(&virtual_path, close(1)).await.unwrap().0, 200);
@@ -2102,7 +2125,7 @@ mod netting_tests {
         assert_eq!(reply["order"]["quantity"], "2");
         assert_eq!(reply["order"]["reduce_only"], true);
         assert_eq!(
-            f.sent().await,
+            unexpiring(f.sent().await),
             json!({"v":1,"type":"keep_side","command_id":id(3),"account":"SIM-001",
                 "virtual_id":VID,"side":"long"})
         );
@@ -5054,5 +5077,226 @@ mod netting_tests {
         f.engine(&[link_line("current", true, 5)]).await;
         let listed = f.read("external_orders").await;
         assert_eq!(listed["external_orders"][0]["order_id"], "E1", "{listed}");
+    }
+
+    const EXPIRED: &str = "the command expired before the engine started it";
+
+    fn expired(command_id: &str) -> Value {
+        json!({"v":1,"type":"error","command_id":command_id,"code":"expired","message":EXPIRED})
+    }
+
+    fn me() -> Caller {
+        Caller {
+            user: "alice".into(),
+        }
+    }
+
+    fn limit_submit(command_id: &str) -> Value {
+        json!({"op":"submit","command_id":command_id,"instrument":"cfd/SYN","side":"sell",
+            "order_type":"limit","quantity":"1","price":"100.00"})
+    }
+
+    /// `expires_at` is `limit` after an instant between `asked` and now.
+    fn assert_expires(line: &Value, asked: u64, limit: Duration) {
+        let at = line["expires_at"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no expires_at: {line}"));
+        let limit = u64::try_from(limit.as_nanos()).unwrap();
+        assert!(
+            at >= asked + limit && at <= tickbrew_proto::host_clock_ns() + limit,
+            "{line} asked at {asked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_command_but_a_cancel_carries_the_limit_it_is_shown_unknown_by() {
+        let mut f = Fixture::new().await;
+        let order_limit = Duration::from_secs(60);
+        let clock = tickbrew_proto::host_clock_ns;
+
+        let asked = clock();
+        f.exec("orders", limit_submit(&id(1))).await.unwrap();
+        assert_expires(&f.sent().await, asked, order_limit);
+
+        f.engine(&[leg_event(&id(1), "O-1", "accepted", "0", 20)])
+            .await;
+        let order = format!("orders/{}", id(1));
+        let asked = clock();
+        f.exec(
+            &order,
+            json!({"op":"modify","command_id":id(2),"price":"101.00"}),
+        )
+        .await
+        .unwrap();
+        assert_expires(&f.sent().await, asked, order_limit);
+
+        f.exec(&order, json!({"op":"cancel","command_id":id(3)}))
+            .await
+            .unwrap();
+        let cancel = f.sent().await;
+        assert!(cancel.get("expires_at").is_none(), "{cancel}");
+
+        f.engine(&[position("opened", "P9", "1", 10, None)]).await;
+        let asked = clock();
+        f.exec("positions/P9", json!({"op":"close","command_id":id(4)}))
+            .await
+            .unwrap();
+        assert_expires(&f.sent().await, asked, order_limit);
+
+        f.engine(&[settings("netting"), mixed()]).await;
+        let virtual_path = format!("positions/{VID}");
+        let asked = clock();
+        f.exec(
+            &virtual_path,
+            json!({"op":"keep","command_id":id(5),"side":"long"}),
+        )
+        .await
+        .unwrap();
+        assert_expires(&f.sent().await, asked, order_limit);
+        f.engine_refuses(&id(5)).await;
+        let asked = clock();
+        f.exec(&virtual_path, json!({"op":"close","command_id":id(6)}))
+            .await
+            .unwrap();
+        assert_expires(&f.sent().await, asked, order_limit);
+
+        // Settings: the settings deadline.
+        let adapter = f.adapter.clone();
+        let asked = clock();
+        let body = json!({"op":"set","command_id":id(7),"settings":{"warnings_confirm":"off"}});
+        let request =
+            tokio::spawn(
+                async move { adapter.exec(&me(), &format!("{BASE}/settings"), body).await },
+            );
+        assert_expires(&f.sent().await, asked, Duration::from_secs(5));
+        f.engine(&[expired(&id(7))]).await;
+        let _ = request.await.unwrap();
+
+        // Panic close: here its reply deadline is shorter than the idle timeout.
+        let adapter = f.adapter.clone();
+        let asked = clock();
+        let body = json!({"op":"panic_close","command_id":id(8)});
+        let request = tokio::spawn(async move { adapter.exec(&me(), BASE, body).await });
+        assert_expires(&f.sent().await, asked, Duration::from_secs(5));
+        f.engine(&[expired(&id(8))]).await;
+        let _ = request.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expired_answer_to_settings_and_panic_close_is_a_refusal() {
+        let mut f = Fixture::new().await;
+        let adapter = f.adapter.clone();
+        let body = json!({"op":"set","command_id":id(1),"settings":{"warnings_confirm":"off"}});
+        let request =
+            tokio::spawn(
+                async move { adapter.exec(&me(), &format!("{BASE}/settings"), body).await },
+            );
+        f.sent().await;
+        f.engine(&[expired(&id(1))]).await;
+        let Err(error) = request.await.unwrap() else {
+            panic!("expired settings must be refused");
+        };
+        assert_eq!(
+            (error.status.as_u16(), error.code, error.message.as_str()),
+            (409, "expired", EXPIRED)
+        );
+
+        let adapter = f.adapter.clone();
+        let body = json!({"op":"panic_close","command_id":id(2)});
+        let request = tokio::spawn(async move { adapter.exec(&me(), BASE, body).await });
+        f.sent().await;
+        f.engine(&[expired(&id(2))]).await;
+        let reply = request.await.unwrap().unwrap().body;
+        assert_eq!(reply["complete"], false);
+        assert_eq!(reply["reason"], format!("expired: {EXPIRED}"));
+    }
+
+    #[tokio::test]
+    async fn an_expired_answer_refuses_also_a_command_already_shown_unknown() {
+        let mut f = Fixture::new().await;
+        let reason = format!("expired: {EXPIRED}");
+
+        // Submit.
+        f.exec("orders", limit_submit(&id(1))).await.unwrap();
+        f.sent().await;
+        f.orders.deadline_expired(&id(1));
+        assert_eq!(f.order(&id(1)).await["state"], "unknown");
+        f.engine(&[expired(&id(1))]).await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "refused", "{order}");
+        assert_eq!(order["reason"], reason);
+        assert_eq!(order["late"], true);
+
+        // Modify: the command is refused, the order stays as it was.
+        f.exec("orders", limit_submit(&id(2))).await.unwrap();
+        f.sent().await;
+        f.engine(&[leg_event(&id(2), "O-2", "accepted", "0", 20)])
+            .await;
+        f.exec(
+            &format!("orders/{}", id(2)),
+            json!({"op":"modify","command_id":id(3),"price":"101.00"}),
+        )
+        .await
+        .unwrap();
+        f.sent().await;
+        f.orders.command_deadline_expired(&id(3));
+        f.engine(&[expired(&id(3))]).await;
+        let order = f.order(&id(2)).await;
+        assert_eq!(order["state"], "accepted", "{order}");
+        assert_eq!(order["commands"][0]["state"], "refused", "{order}");
+        assert_eq!(order["commands"][0]["reason"], reason);
+
+        // Close of a real position: refused, and the position can be closed again.
+        f.engine(&[position("opened", "P9", "1", 10, None)]).await;
+        let close = |n| json!({"op":"close","command_id":id(n)});
+        f.exec("positions/P9", close(4)).await.unwrap();
+        f.sent().await;
+        f.orders.deadline_expired(&id(4));
+        f.engine(&[expired(&id(4))]).await;
+        let order = f.order(&id(4)).await;
+        assert_eq!(order["state"], "refused", "{order}");
+        assert_eq!(order["reason"], reason);
+        assert_eq!(f.exec("positions/P9", close(5)).await.unwrap().0, 202);
+        f.sent().await;
+
+        // Keep: an intent that never got its plan.
+        f.engine(&[settings("netting"), mixed()]).await;
+        let virtual_path = format!("positions/{VID}");
+        f.exec(
+            &virtual_path,
+            json!({"op":"keep","command_id":id(6),"side":"long"}),
+        )
+        .await
+        .unwrap();
+        f.sent().await;
+        f.orders.deadline_expired(&id(6));
+        f.engine(&[expired(&id(6))]).await;
+        let order = f.order(&id(6)).await;
+        assert_eq!(order["state"], "refused", "{order}");
+        assert_eq!(order["reason"], reason);
+        // No plan was made, so there is no intent to show.
+        assert!(order.get("netting").is_none(), "{order}");
+    }
+
+    #[tokio::test]
+    async fn an_expired_refusal_answered_to_query_command_refuses_the_order() {
+        let mut f = Fixture::new().await;
+        f.exec("orders", limit_submit(&id(1))).await.unwrap();
+        f.sent().await;
+        f.lose_link().await;
+        f.reconnect_replaying().await;
+        f.to_gateway
+            .write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(f.sent().await["type"], "query_command");
+        f.engine(&[
+            json!({"v":1,"type":"command_status","command_id":id(1),"account":"SIM-001",
+            "state":"refused","code":"expired","message":EXPIRED}),
+        ])
+        .await;
+        let order = f.order(&id(1)).await;
+        assert_eq!(order["state"], "refused", "{order}");
+        assert_eq!(order["reason"], format!("expired: {EXPIRED}"));
     }
 }
