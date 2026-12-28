@@ -26,9 +26,9 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), in review |
-| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | pending |
-| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | pending |
+| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; correction batch pending |
+| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), review pending |
+| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), review pending |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | pending |
 | K5 | S3, S6 | chart with time bars from live quotes, watchlist, positions, orders and account modules | none | pending |
 | K6 | S5 | panic close in the core and its button | item 4 | pending |
@@ -55,3 +55,12 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   12-31 17:00. K2 goes to Gemini Neon (the Claude session had 28% left, below the 35% floor).
 - **L5 (2026-12-24), K1.** `7c9c641`, Sonnet high, 29 min, about 1,200 new lines and 1,740 ported from the spike. Observed by the orchestrator: 11 + 26 + 17 tests passed, clippy and fmt clean. Writer: 3 tests with the real Gateway, 20 runs in a row; 22 of the
   26 supervisor tests failed first against a supervisor that only forwarded. The real Gateway answers a watcher's pings. Decided by the writer, accepted: a `4410` whose new path cannot be composed is `Failed`; a rename before any message waits first.
+- **L6 (2026-12-24), K1 review.** Neon: no blockers, 3 majors, 4 minors. Majors: a read canceled while the ping is being sent could later drop a live link (the supervisor never cancels one); two tests of the ping rules pass without the behavior they name.
+  The batch waits for the Claude session to reset (about 20:20), since the batch goes to the unit's writer.
+- **L7 (2026-12-24), K2.** `aa88c98`, Gemini Neon, 18 min. Observed by the orchestrator: 71 tests of the crate and 8 with the real Gateway passed, clippy and fmt clean. A simulated account's link watch opens and sends nothing: shown as "no link reported".
+  K3 goes to Gemini too: the Claude session is below its floor, so the turn is skipped for quota. The Sonnet reviews of K2 and K3 wait for the reset.
+- **L8 (2026-12-24), scope of the third delivery.** The workspace document in the Gateway (scheme, grants, live operations, privacy masking) was missing from the plan of L3; it is proposed for delivery 3. Until then the document lives in a local file (K3).
+- **L9 (2026-12-24), K3.** `02bf62f`, Gemini Neon, 11 min; turn skipped for quota. Observed by the orchestrator: 108 tests of the crate passed, clippy and fmt clean; Windows and macOS not run. Found while reading, for its correction batch: a file of a newer
+  `schema` whose structure this version cannot read is moved aside as damaged; it must stay in its place, read-only.
+- **L10 (2026-12-24), K4.** Goes to Gemini Neon, for the same quota reason. Docking with `egui_tiles` 0.18: its tree of splits and tab stacks is the one of the contract's document (`egui_dock` splits in two only). Image tests are behind a feature that is off, since
+  they need a GPU adapter that CI does not have.

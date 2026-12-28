@@ -6,8 +6,14 @@ use std::{sync::Arc, time::Duration};
 
 use common::{ID_A, SERIAL, Server};
 use serde_json::{Value, json};
-use tickbrew_client_core::{Client, Follow, TokioTransport, Waits, WatchEvent, follow};
-use tokio::time::{sleep, timeout};
+use tickbrew_client_core::{
+    AccountFeed, AccountLink, Client, Follow, QuoteFeed, StreamStatus, TokioTransport, Waits,
+    WatchEvent, follow, types::OrderCustody,
+};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
 const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
 const ACCOUNT_URL: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
@@ -114,5 +120,366 @@ fn a_quiet_stream_outlives_the_silence_limit_thanks_to_pings() {
         assert!(quiet.is_err(), "nothing happens on the stream: {quiet:?}");
         assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "99.00").0, 202);
         assert_eq!(message(&mut watch).await["order"]["command_id"], ID_A);
+    });
+}
+
+const INSTRUMENT: &str = "adapter:/sim/TickBrew/sim/SIM-001/instruments/cfd/SYN";
+
+/// Runs `test` against `Server::real(None)` with its account already announced.
+fn with_real_gateway(test: impl AsyncFnOnce(&mut Server)) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut server = Server::real(None);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        timeout(BOUND, async {
+            while server.get(ACCOUNT_URL, Some("dev-alice")).0 != 200 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the engine announces the account");
+        test(&mut server).await;
+    });
+}
+
+fn client_for(server: &Server, token: &str) -> Arc<Client> {
+    Arc::new(Client::new(&format!("http://{}", server.addr), token).unwrap())
+}
+
+async fn wait_until(notify: &Notify, mut check: impl FnMut() -> bool) {
+    timeout(BOUND, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if check() {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("the wait is bounded");
+}
+
+#[test]
+fn account_feed_tracks_order_fill_position_balance_and_sim_link() {
+    with_real_gateway(async |server| {
+        let notify = Arc::new(Notify::new());
+        let n = notify.clone();
+        let feed = AccountFeed::start(
+            client_for(server, "dev-alice"),
+            ACCOUNT,
+            Waits::default(),
+            move || n.notify_waiters(),
+        );
+
+        wait_until(&notify, || {
+            let v = feed.view();
+            v.orders.status == StreamStatus::Current
+                && v.external_orders.status == StreamStatus::Current
+                && v.positions.status == StreamStatus::Current
+                && v.balance.status == StreamStatus::Current
+                && v.instruments.status == StreamStatus::Current
+        })
+        .await;
+
+        let initial = feed.view();
+        assert!(initial.instruments.items.iter().any(|i| i.symbol == "SYN"));
+        assert_eq!(initial.account_link(), AccountLink::NoneReported);
+        assert_eq!(initial.account_link().label(), "no link reported");
+        assert!(!initial.account_link().is_fault());
+        assert!(!initial.account_link().is_stale());
+        let start_balance = initial.balance.value.as_ref().unwrap().balance.clone();
+
+        // Buy limit at the ask (100.25) fills immediately, opens a position, and changes the balance.
+        assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "100.25").0, 202);
+
+        wait_until(&notify, || {
+            let v = feed.view();
+            let filled = v
+                .orders
+                .items
+                .iter()
+                .any(|o| o.command_id == ID_A && o.state == "filled");
+            let open_pos = v
+                .positions
+                .items
+                .iter()
+                .any(|p| p.symbol == "SYN" && p.state == "open");
+            let balance_changed = v
+                .balance
+                .value
+                .as_ref()
+                .is_some_and(|b| b.balance != start_balance);
+            filled && open_pos && balance_changed
+        })
+        .await;
+
+        let v = feed.view();
+        let order = v
+            .orders
+            .items
+            .iter()
+            .find(|o| o.command_id == ID_A)
+            .unwrap();
+        assert_eq!(order.fills.len(), 1);
+        assert_eq!(order.custody_mark(), OrderCustody::Venue);
+        assert_eq!(order.outcome_mark(), None);
+        let pos = v
+            .positions
+            .items
+            .iter()
+            .find(|p| p.symbol == "SYN" && p.state == "open")
+            .unwrap();
+        assert_eq!(pos.side, "long");
+        assert_eq!(pos.quantity, "1");
+        assert_ne!(v.balance.value.as_ref().unwrap().balance, start_balance);
+    });
+}
+
+#[test]
+fn quote_feed_counts_quotes_and_readers_do_not_steal_counts() {
+    with_gateway(async |server| {
+        let notify = Arc::new(Notify::new());
+        let n = notify.clone();
+        let feed = QuoteFeed::start(
+            client_for(server, "dev-alice"),
+            INSTRUMENT,
+            Waits::default(),
+            move || n.notify_waiters(),
+        );
+
+        let parse_cents = |bid: &str| -> u64 {
+            let (units, cents) = bid.split_once('.').unwrap();
+            units.parse::<u64>().unwrap() * 100 + cents.parse::<u64>().unwrap()
+        };
+
+        // Wait for the first live bid step so any initial cached quote repeat is behind us.
+        wait_until(&notify, || feed.view().quote.is_some()).await;
+        let first_bid = parse_cents(&feed.view().quote.unwrap().bid);
+        wait_until(&notify, || {
+            feed.view()
+                .quote
+                .is_some_and(|q| parse_cents(&q.bid) > first_bid)
+        })
+        .await;
+
+        let base = feed.view();
+        let base_bid = parse_cents(&base.quote.as_ref().unwrap().bid);
+        let base_total = base.total;
+        let mut reader_a = base_total;
+        let mut reader_b = base_total;
+
+        // Advance at least 4 ticks; reader A reads midway, reader B skips ahead.
+        wait_until(&notify, || {
+            feed.view()
+                .quote
+                .is_some_and(|q| parse_cents(&q.bid) >= base_bid + 4 * 25)
+        })
+        .await;
+        let mid = feed.view();
+        let folded_a1 = mid.folded(&mut reader_a);
+        assert!(folded_a1 >= 4);
+
+        wait_until(&notify, || {
+            feed.view()
+                .quote
+                .is_some_and(|q| parse_cents(&q.bid) >= base_bid + 8 * 25)
+        })
+        .await;
+        let end = feed.view();
+        let end_bid = parse_cents(&end.quote.as_ref().unwrap().bid);
+        let expected_steps = (end_bid - base_bid) / 25;
+        assert_eq!(end.total - base_total, expected_steps);
+        let folded_a2 = end.folded(&mut reader_a);
+        let folded_b = end.folded(&mut reader_b);
+        assert_eq!(folded_a1 + folded_a2, expected_steps);
+        assert_eq!(folded_b, expected_steps);
+    });
+}
+
+#[test]
+fn server_terminate_marks_every_stream_link_lost_and_keeps_records() {
+    with_real_gateway(async |server| {
+        let notify = Arc::new(Notify::new());
+        let n1 = notify.clone();
+        let n2 = notify.clone();
+        let account = AccountFeed::start(
+            client_for(server, "dev-alice"),
+            ACCOUNT,
+            Waits::default(),
+            move || n1.notify_waiters(),
+        );
+        let quotes = QuoteFeed::start(
+            client_for(server, "dev-alice"),
+            INSTRUMENT,
+            Waits::default(),
+            move || n2.notify_waiters(),
+        );
+
+        assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "100.25").0, 202);
+
+        wait_until(&notify, || {
+            let v = account.view();
+            let q = quotes.view();
+            v.orders
+                .items
+                .iter()
+                .any(|o| o.command_id == ID_A && o.state == "filled")
+                && !v.positions.items.is_empty()
+                && v.balance.value.is_some()
+                && !v.instruments.items.is_empty()
+                && v.external_orders.status == StreamStatus::Current
+                && q.status == StreamStatus::Current
+                && q.quote.is_some()
+        })
+        .await;
+
+        server.terminate();
+
+        wait_until(&notify, || {
+            let v = account.view();
+            let q = quotes.view();
+            matches!(v.orders.status, StreamStatus::LinkLost { .. })
+                && matches!(v.external_orders.status, StreamStatus::LinkLost { .. })
+                && matches!(v.positions.status, StreamStatus::LinkLost { .. })
+                && matches!(v.balance.status, StreamStatus::LinkLost { .. })
+                && matches!(v.link.status, StreamStatus::LinkLost { .. })
+                && matches!(v.instruments.status, StreamStatus::LinkLost { .. })
+                && matches!(q.status, StreamStatus::LinkLost { .. })
+        })
+        .await;
+
+        let v = account.view();
+        let q = quotes.view();
+        assert!(v.orders.items.iter().any(|o| o.command_id == ID_A));
+        assert!(!v.positions.items.is_empty());
+        assert!(v.balance.value.is_some());
+        assert!(v.instruments.items.iter().any(|i| i.symbol == "SYN"));
+        assert!(q.quote.is_some());
+        assert!(q.total >= 1);
+    });
+}
+
+#[test]
+fn revoked_grant_empties_grantee_view_and_shows_forbidden() {
+    with_real_gateway(async |server| {
+        let grant = json!({"op": "grant", "user": "bob", "rights": ["read"]});
+        assert_eq!(server.post(ACCOUNT_URL, "dev-alice", &grant).0, 200);
+        assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "100.25").0, 202);
+
+        let notify = Arc::new(Notify::new());
+        let n1 = notify.clone();
+        let n2 = notify.clone();
+        let account = AccountFeed::start(
+            client_for(server, "dev-bob"),
+            ACCOUNT,
+            Waits::default(),
+            move || n1.notify_waiters(),
+        );
+        let quotes = QuoteFeed::start(
+            client_for(server, "dev-bob"),
+            INSTRUMENT,
+            Waits::default(),
+            move || n2.notify_waiters(),
+        );
+
+        wait_until(&notify, || {
+            let v = account.view();
+            let q = quotes.view();
+            v.orders
+                .items
+                .iter()
+                .any(|o| o.command_id == ID_A && o.state == "filled")
+                && !v.positions.items.is_empty()
+                && v.balance.value.is_some()
+                && !v.instruments.items.is_empty()
+                && v.external_orders.status == StreamStatus::Current
+                && q.status == StreamStatus::Current
+                && q.quote.is_some()
+        })
+        .await;
+
+        let revoke = json!({"op": "revoke", "user": "bob"});
+        assert_eq!(server.post(ACCOUNT_URL, "dev-alice", &revoke).0, 200);
+
+        wait_until(&notify, || {
+            let v = account.view();
+            let q = quotes.view();
+            v.orders.status == StreamStatus::Forbidden
+                && v.external_orders.status == StreamStatus::Forbidden
+                && v.positions.status == StreamStatus::Forbidden
+                && v.balance.status == StreamStatus::Forbidden
+                && v.link.status == StreamStatus::Forbidden
+                && v.instruments.status == StreamStatus::Forbidden
+                && q.status == StreamStatus::Forbidden
+        })
+        .await;
+
+        let v = account.view();
+        let q = quotes.view();
+        assert!(v.orders.items.is_empty());
+        assert!(v.external_orders.items.is_empty());
+        assert!(v.positions.items.is_empty());
+        assert!(v.balance.value.is_none());
+        assert!(v.link.value.is_none());
+        assert!(v.instruments.items.is_empty());
+        assert!(q.quote.is_none());
+    });
+}
+
+#[test]
+fn dropped_feeds_end_and_release_their_callbacks() {
+    with_real_gateway(async |server| {
+        let notify = Arc::new(Notify::new());
+        let acc_guard = Arc::new(());
+        let acc_weak = Arc::downgrade(&acc_guard);
+        let q_guard = Arc::new(());
+        let q_weak = Arc::downgrade(&q_guard);
+
+        let n1 = notify.clone();
+        let account = AccountFeed::start(
+            client_for(server, "dev-alice"),
+            ACCOUNT,
+            Waits::default(),
+            move || {
+                let _keep = &acc_guard;
+                n1.notify_waiters();
+            },
+        );
+        let n2 = notify.clone();
+        let quotes = QuoteFeed::start(
+            client_for(server, "dev-alice"),
+            INSTRUMENT,
+            Waits::default(),
+            move || {
+                let _keep = &q_guard;
+                n2.notify_waiters();
+            },
+        );
+
+        wait_until(&notify, || {
+            let v = account.view();
+            v.orders.status == StreamStatus::Current
+                && v.instruments.status == StreamStatus::Current
+                && quotes.view().status == StreamStatus::Current
+        })
+        .await;
+
+        drop(account);
+        drop(quotes);
+
+        timeout(BOUND, async {
+            while acc_weak.upgrade().is_some() || q_weak.upgrade().is_some() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped feeds release their callbacks promptly");
     });
 }

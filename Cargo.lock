@@ -2894,9 +2894,10 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_json",
- "tickbrew-proto",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.29.0",
+ "uuid",
 ]
 
 [[package]]

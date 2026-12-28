@@ -305,7 +305,7 @@ async fn typed_helpers_decode_the_documented_examples() {
         .await
         .unwrap();
     assert_eq!(p.positions[0].state, "open");
-    assert_eq!(p.positions[0].side, tickbrew_proto::PositionSide::Long);
+    assert_eq!(p.positions[0].side, "long");
     assert_eq!(p.positions[0].avg_px_close, None);
 
     // Order (docs/gateway-api-v1.md, `<order>`), including an unknown-state order that stays unknown.
