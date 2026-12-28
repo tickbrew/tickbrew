@@ -40,3 +40,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R5a,delicate,batch,gemini-neon,high,1236,15,,,claude-sonnet,,,,8428969,findings of the review of R5a
 2026-12-28,R1b,delicate,unit,gemini-neon,high,3189,21,,,claude-sonnet,0,1,4,999275e,turn skipped to spend the Gemini week; about half of the lines are tests
 2026-12-28,R3,delicate,unit,gemini-neon,high,3744,20,,,claude-sonnet,0,0,5,ab8a691,turn skipped to spend the Gemini week; about half of the lines are tests
+2026-12-28,T1,bounded,unit,gemini-neon,high,182,3,,pass,,,,,d22ccaa,tests only
