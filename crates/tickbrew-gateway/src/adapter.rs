@@ -317,6 +317,7 @@ impl Adapter {
         };
         // Encode before recording anything: a command that cannot be written must not become `forwarded`.
         let line = encode_gateway(&GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: new.command_id.clone(),
             account: account.wire_id.clone(),
             symbol: new.symbol.clone(),
@@ -374,6 +375,7 @@ impl Adapter {
             .positions
             .position_of_account(&account.key, position_id);
         let line = encode_gateway(&GatewayMessage::ClosePosition {
+            expires_at: None,
             command_id: command_id.to_owned(),
             account: account.wire_id.clone(),
             position_id: position_id.to_owned(),
@@ -463,11 +465,13 @@ impl Adapter {
         }
         let message = match keep {
             None => GatewayMessage::ClosePosition {
+                expires_at: None,
                 command_id: command_id.to_owned(),
                 account: account.wire_id.clone(),
                 position_id: virtual_id.to_owned(),
             },
             Some(side) => GatewayMessage::KeepSide {
+                expires_at: None,
                 command_id: command_id.to_owned(),
                 account: account.wire_id.clone(),
                 virtual_id: virtual_id.to_owned(),
@@ -631,6 +635,7 @@ impl Adapter {
                 order_command_id: order.command_id.clone(),
             },
             CommandOp::Modify => GatewayMessage::ModifyOrder {
+                expires_at: None,
                 command_id: command_id.to_owned(),
                 account: account.wire_id.clone(),
                 order_command_id: order.command_id.clone(),

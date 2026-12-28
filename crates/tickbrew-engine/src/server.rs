@@ -58,6 +58,8 @@ pub struct Shared {
     /// Lock order: `client`, then `retained`.
     retained: Mutex<Retained>,
     busy: AtomicBool,
+    /// The host clock `expires_at` is compared with where the server is the last to check it (settings).
+    clock: fn() -> u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,6 +457,7 @@ impl Shared {
             client: Mutex::new(ClientSlot::None),
             retained: Mutex::new(retained),
             busy: AtomicBool::new(false),
+            clock: tickbrew_proto::host_clock_ns,
         }))
     }
 
@@ -536,7 +539,7 @@ impl Shared {
                         };
                         retained.record_refusal(
                             id,
-                            RefusalScope::One(meta.account),
+                            RefusalScope::Many(meta.accounts),
                             kind,
                             code,
                             text,
@@ -1297,6 +1300,7 @@ fn handle_submit(
         trigger_price,
         stop_in_market,
         custody,
+        expires_at,
     } = msg
     else {
         return true;
@@ -1439,6 +1443,7 @@ fn handle_submit(
         trigger_price,
         stop_in_market,
         custody,
+        expires_at,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Submit(spec)).is_err() {
@@ -1508,6 +1513,7 @@ async fn handle_settings(
         command_id,
         account,
         settings,
+        expires_at,
     } = msg
     else {
         unreachable!()
@@ -1565,11 +1571,16 @@ async fn handle_settings(
         }
         Err(_) => return false,
     }
-    let saved = shared
-        .settings
-        .lock()
-        .unwrap()
-        .save_and_apply(&account, candidate);
+    // The save is the first effect of the command, so this is where it can still expire: after the wait in the
+    // node's queue and for the node's answer. A refusal here discards the node's candidate like a failed save.
+    let saved = {
+        let mut settings = shared.settings.lock().unwrap();
+        if expires_at.is_some_and(|at| (shared.clock)() > at) {
+            Err((ErrorCode::Expired, node::EXPIRED.to_owned()))
+        } else {
+            settings.save_and_apply(&account, candidate)
+        }
+    };
     let (reply, received) = tokio::sync::oneshot::channel();
     match saved {
         Ok(mut message) => {
@@ -2025,18 +2036,20 @@ fn handle_close_position(
     msg: GatewayMessage,
     send: &dyn Fn(&EngineMessage),
 ) -> bool {
-    let (command_id, account, position_id, keep) = match msg {
+    let (command_id, account, position_id, keep, expires_at) = match msg {
         GatewayMessage::ClosePosition {
             command_id,
             account,
             position_id,
-        } => (command_id, account, position_id, None),
+            expires_at,
+        } => (command_id, account, position_id, None, expires_at),
         GatewayMessage::KeepSide {
             command_id,
             account,
             virtual_id,
             side,
-        } => (command_id, account, virtual_id, Some(side)),
+            expires_at,
+        } => (command_id, account, virtual_id, Some(side), expires_at),
         _ => return true,
     };
     if !admit(shared, raw) {
@@ -2161,6 +2174,7 @@ fn handle_close_position(
         client_order_id: client_order_id.clone(),
         account: account_def,
         position_id,
+        expires_at,
         commands: Arc::clone(&shared.commands),
     };
     let command = NodeCommand::ClosePosition(spec);
@@ -2193,6 +2207,7 @@ fn handle_panic_close(
     let GatewayMessage::PanicClose {
         command_id,
         accounts,
+        expires_at,
     } = msg
     else {
         return true;
@@ -2262,6 +2277,7 @@ fn handle_panic_close(
     let spec = PanicSpec {
         command_id: command_id.clone(),
         accounts: defs,
+        expires_at,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::PanicClose(spec)).is_err() {
@@ -2293,6 +2309,7 @@ fn handle_modify(
         price,
         trigger_price,
         stop_in_market,
+        expires_at,
     } = msg
     else {
         return true;
@@ -2429,6 +2446,7 @@ fn handle_modify(
         price,
         trigger_price,
         stop_in_market,
+        expires_at,
         commands: Arc::clone(&shared.commands),
     };
     if shared.node.send(NodeCommand::Modify(spec)).is_err() {
@@ -2646,6 +2664,7 @@ mod tests {
         let replies = answers(
             &shared,
             &GatewayMessage::ClosePosition {
+                expires_at: None,
                 command_id: ID1.into(),
                 account: "SIM-001".into(),
                 position_id: "P-1".into(),
@@ -2675,6 +2694,7 @@ mod tests {
                 .unwrap();
             let msg = if let Some(side) = keep {
                 GatewayMessage::KeepSide {
+                    expires_at: None,
                     command_id: ID1.into(),
                     account: "SIM-001".into(),
                     virtual_id: "virtual-SYN".into(),
@@ -2682,6 +2702,7 @@ mod tests {
                 }
             } else {
                 GatewayMessage::ClosePosition {
+                    expires_at: None,
                     command_id: ID1.into(),
                     account: "SIM-001".into(),
                     position_id: "virtual-SYN".into(),
@@ -2723,6 +2744,7 @@ mod tests {
             answers(
                 &shared,
                 &GatewayMessage::ClosePosition {
+                    expires_at: None,
                     command_id: ID1.into(),
                     account: "SIM-001".into(),
                     position_id: "P-1".into()
@@ -2754,6 +2776,7 @@ mod tests {
                     .unwrap();
             }
             let keep = GatewayMessage::KeepSide {
+                expires_at: None,
                 command_id: ID1.into(),
                 account: "SIM-001".into(),
                 virtual_id: "P-1".into(),
@@ -2775,6 +2798,7 @@ mod tests {
                 answers(
                     &shared,
                     &GatewayMessage::ClosePosition {
+                        expires_at: None,
                         command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02".into(),
                         account: "SIM-001".into(),
                         position_id: "P-1".into()
@@ -2792,6 +2816,7 @@ mod tests {
     fn close_idempotency_checks_the_position_and_preserves_cancel_lookup() {
         let (shared, mut node_rx) = shared_with_open_order();
         let close = |id: &str, position: &str| GatewayMessage::ClosePosition {
+            expires_at: None,
             command_id: id.into(),
             account: "SIM-001".into(),
             position_id: position.into(),
@@ -2820,6 +2845,7 @@ mod tests {
     fn close_and_submit_cannot_reuse_each_others_command_ids() {
         let (shared, mut node_rx) = shared_with_open_order();
         let close = |id: &str| GatewayMessage::ClosePosition {
+            expires_at: None,
             command_id: id.into(),
             account: "SIM-001".into(),
             position_id: "P-1".into(),
@@ -2849,6 +2875,7 @@ mod tests {
 
     fn modify(command_id: &str) -> tickbrew_proto::GatewayMessage {
         tickbrew_proto::GatewayMessage::ModifyOrder {
+            expires_at: None,
             command_id: command_id.into(),
             account: "SIM-001".into(),
             order_command_id: ORDER.into(),
@@ -2977,11 +3004,13 @@ mod tests {
             let repeat = match identity {
                 None => decode_gateway(&line(ORDER)).unwrap(),
                 Some(None) => GatewayMessage::ClosePosition {
+                    expires_at: None,
                     command_id: ORDER.into(),
                     account: "SIM-001".into(),
                     position_id: "virtual-SYN".into(),
                 },
                 Some(Some(side)) => GatewayMessage::KeepSide {
+                    expires_at: None,
                     command_id: ORDER.into(),
                     account: "SIM-001".into(),
                     virtual_id: "virtual-SYN".into(),
@@ -3792,6 +3821,76 @@ mod settings_tests {
         });
         (shared, state)
     }
+    #[tokio::test]
+    async fn settings_are_saved_at_exactly_their_expires_at_and_refused_past_it() {
+        static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        const EXPIRES_AT: u64 = 100;
+        for (on_save, saved) in [(EXPIRES_AT, true), (EXPIRES_AT + 1, false)] {
+            NOW.store(1, Ordering::SeqCst);
+            let (tx, mut commands) = mpsc::unbounded_channel();
+            let (exit, _exit_rx) = mpsc::unbounded_channel();
+            let mut shared = Shared::new(
+                EngineConfig::dev(),
+                tx,
+                Commands::default(),
+                None,
+                None,
+                exit,
+            )
+            .unwrap();
+            Arc::get_mut(&mut shared).unwrap().clock = || NOW.load(Ordering::SeqCst);
+            let before = shared.settings.lock().unwrap().snapshot();
+            let raw = serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID,"account":"SIM-001","settings":{"warnings_confirm":"off"},"expires_at":EXPIRES_AT}).to_string();
+            let node = tokio::spawn(async move {
+                let Some(NodeCommand::PrepareSettings { reply, .. }) = commands.recv().await else {
+                    panic!("prepare first")
+                };
+                // The command waits between the node's answer and the save.
+                NOW.store(on_save, Ordering::SeqCst);
+                reply.send(Ok(())).unwrap();
+                let Some(NodeCommand::FinishSettings { committed, reply }) = commands.recv().await
+                else {
+                    panic!("finish second")
+                };
+                reply.send(()).unwrap();
+                committed
+            });
+            let sent = Mutex::new(Vec::new());
+            let handled = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                handle_settings(&shared, &raw, decode_gateway(&raw).unwrap(), &|m| {
+                    sent.lock().unwrap().push(m.clone());
+                }),
+            )
+            .await
+            .expect("settings were not answered");
+            assert!(handled);
+            let committed = tokio::time::timeout(std::time::Duration::from_secs(5), node)
+                .await
+                .unwrap()
+                .unwrap();
+            let after = shared.settings.lock().unwrap().snapshot();
+            let sent = sent.into_inner().unwrap();
+            assert_eq!(committed.is_some(), saved);
+            assert_eq!(after != before, saved);
+            if saved {
+                assert!(
+                    sent.is_empty(),
+                    "the node delivers account_settings: {sent:?}"
+                );
+            } else {
+                assert_eq!(
+                    sent,
+                    [EngineMessage::Error {
+                        command_id: Some(ID.into()),
+                        code: ErrorCode::Expired,
+                        message: node::EXPIRED.into(),
+                    }]
+                );
+            }
+        }
+    }
+
     pub(super) async fn set(
         shared: &Arc<Shared>,
         account: &str,
@@ -5102,7 +5201,7 @@ mod settings_order_tests {
                 message: "first refusal".into(),
             }),
             meta: node::RefusalMeta {
-                account: "SIM-001".into(),
+                accounts: vec!["SIM-001".into()],
                 kind: CommandKind::Submit,
             },
         });
@@ -5113,7 +5212,7 @@ mod settings_order_tests {
                 message: "second refusal".into(),
             }),
             meta: node::RefusalMeta {
-                account: "SIM-001".into(),
+                accounts: vec!["SIM-001".into()],
                 kind: CommandKind::Submit,
             },
         });
@@ -5283,7 +5382,7 @@ mod settings_order_tests {
                 message: "order is closed".into(),
             }),
             meta: node::RefusalMeta {
-                account: "SIM-001".into(),
+                accounts: vec!["SIM-001".into()],
                 kind: CommandKind::Cancel,
             },
         });

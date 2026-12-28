@@ -212,6 +212,7 @@ impl Client {
 
 fn submit(command_id: &str, account: &str, side: &str, qty: &str, price: &str) -> GatewayMessage {
     GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: command_id.into(),
         account: account.into(),
         symbol: "SYN".into(),
@@ -1056,6 +1057,7 @@ fn submit_for(
     price: &str,
 ) -> GatewayMessage {
     GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: command_id.into(),
         account: account.into(),
         symbol: symbol.into(),
@@ -1680,6 +1682,7 @@ fn typed(
     trigger_price: Option<&str>,
 ) -> GatewayMessage {
     GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: command_id.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -2405,6 +2408,7 @@ fn typed_for_fractional() -> GatewayMessage {
         unreachable!()
     };
     GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id,
         account: "NET-1".into(),
         symbol,
@@ -2524,6 +2528,7 @@ fn modify_msg(
     trigger_price: Option<&str>,
 ) -> GatewayMessage {
     GatewayMessage::ModifyOrder {
+        expires_at: None,
         command_id: command_id.into(),
         account: "SIM-001".into(),
         order_command_id: order_command_id.into(),
@@ -3080,6 +3085,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             custody,
             ..
         } => GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id,
             account: "SIM-002".into(),
             symbol,
@@ -3159,6 +3165,7 @@ fn cancel_and_modify_of_an_unknown_order_or_account_are_errors() {
             stop_in_market,
             ..
         } => GatewayMessage::ModifyOrder {
+            expires_at: None,
             command_id,
             account: account.into(),
             order_command_id,
@@ -4793,6 +4800,7 @@ const CLOSE_ID3: &str = "3c7a0000-5d4a-4e1b-9c7a-1f2e3d4c5b03";
 
 fn close_msg(command_id: &str, position_id: &str) -> GatewayMessage {
     GatewayMessage::ClosePosition {
+        expires_at: None,
         command_id: command_id.into(),
         account: "SIM-001".into(),
         position_id: position_id.into(),
@@ -4801,7 +4809,11 @@ fn close_msg(command_id: &str, position_id: &str) -> GatewayMessage {
 
 /// Opens a long position of `qty` with a market buy and returns its `position_id`.
 fn open_long(c: &mut Client, qty: &str) -> String {
-    c.send(&typed(ID1, "buy", qty, "market", None, None));
+    open_long_as(c, ID1, qty)
+}
+
+fn open_long_as(c: &mut Client, command_id: &str, qty: &str) -> String {
+    c.send(&typed(command_id, "buy", qty, "market", None, None));
     let msgs = c.read_until(Duration::from_secs(30), |m| {
         kinds(m).contains(&OrderEventKind::Filled)
             && m.iter().any(|x| {
@@ -4936,6 +4948,7 @@ fn a_close_command_id_cannot_be_reused_for_another_position_or_account() {
         opened.push(ps[0].position_id.clone());
     }
     let close = |id: &str, account: &str, position_id: &str| GatewayMessage::ClosePosition {
+        expires_at: None,
         command_id: id.into(),
         account: account.into(),
         position_id: position_id.into(),
@@ -5081,6 +5094,7 @@ fn close_position_refuses_an_unknown_closed_or_in_flight_position_and_a_malforme
         "{unknown:?}"
     );
     c.send(&GatewayMessage::ClosePosition {
+        expires_at: None,
         command_id: CLOSE_ID3.into(),
         account: "SIM-009".into(),
         position_id: "X".into(),
@@ -5172,6 +5186,7 @@ fn on_account(mut msg: GatewayMessage, name: &str) -> GatewayMessage {
 
 fn clx_msg(command_id: &str, accounts: &[&str]) -> GatewayMessage {
     GatewayMessage::PanicClose {
+        expires_at: None,
         command_id: command_id.into(),
         accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
     }
@@ -6206,6 +6221,7 @@ fn virtual_membership_settings_order_and_replay() {
         })
         .unwrap();
     c.send(&GatewayMessage::ClosePosition {
+        expires_at: None,
         command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04".into(),
         account: "SIM-001".into(),
         position_id: id.clone(),
@@ -7675,6 +7691,7 @@ fn simulated_positions_opened_and_closed_while_disconnected_are_in_replay() {
 
     // Open SIM-001 long 1 at market.
     let open_sim1 = GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: ID1.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -8013,6 +8030,7 @@ fn query_command_reports_filled_canceled_denied_and_rejected_orders_while_discon
     });
     c1.send(&submit(DENY_ID, "SIM-001", "buy", "20000", "99.00"));
     c1.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: REJECT_ID.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -8172,6 +8190,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     ));
     c.send(&submit(SRV_ACCOUNT, "NO-SUCH", "buy", "1", "99.75"));
     c.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: SRV_SYMBOL.into(),
         account: "SIM-001".into(),
         symbol: "NOPE".into(),
@@ -8186,6 +8205,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     c.send(&submit(SRV_GRID, "SIM-001", "buy", "1", "99.10"));
     // Node refusal: unknown_position.
     c.send(&GatewayMessage::ClosePosition {
+        expires_at: None,
         command_id: NODE_POS.into(),
         account: "SIM-001".into(),
         position_id: "P-MISSING".into(),
@@ -8193,6 +8213,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     // Open a mixed position on hedging SIM-001, then switch SIM-001 to netting to test unsupported_order & mixed_position.
     for (id, side) in [(OPEN_LONG, "buy"), (OPEN_SHORT, "sell")] {
         c.send(&GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: id.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -8220,6 +8241,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
             >= 2
     });
     c.send(&GatewayMessage::SetAccountSettings {
+        expires_at: None,
         command_id: SET_NETTING.into(),
         account: "SIM-001".into(),
         settings: [("position_mode".into(), "netting".into())].into(),
@@ -8237,6 +8259,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     });
     // Node refusal: unsupported_order (stop_limit in netting).
     c.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: NODE_UNSUP.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -8250,6 +8273,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     });
     // Node refusal: mixed_position (market submit on mixed virtual position).
     c.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: NODE_MIXED.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -8316,6 +8340,7 @@ fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_accept
     // Refused command id can be reused and accepted; later acceptance replaces the refusal,
     // and a repeat or conflicting reuse never overwrites the accepted command.
     c.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: REUSED_ID.into(),
         account: "SIM-002".into(),
         symbol: "NOPE".into(),
@@ -8527,10 +8552,12 @@ fn query_command_handles_never_sent_wrong_account_wrong_kind_and_behind_submit()
         order_command_id: BEHIND.into(),
     });
     c.send(&GatewayMessage::PanicClose {
+        expires_at: None,
         command_id: CLX.into(),
         accounts: vec!["SIM-001".into()],
     });
     c.send(&GatewayMessage::SetAccountSettings {
+        expires_at: None,
         command_id: SETTINGS.into(),
         account: "SIM-001".into(),
         settings: [("warnings_confirm".into(), "off".into())].into(),
@@ -8606,6 +8633,7 @@ fn query_command_reports_converted_stop_and_market_order_while_disconnected() {
     c1.expect_hello_and_first_quote();
     // Submit a stop already in the market with stop_in_market=market and disconnect immediately.
     c1.send(&GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: STOP_ID.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -8900,6 +8928,192 @@ fn query_command_logs_command_skips_exit_after_receive_fault_and_stays_whole_dur
         assert!(
             saw_filled_snapshot,
             "expected final filled snapshot: {id2_lines:?}"
+        );
+    }
+}
+
+/// `msg` as one line carrying `expires_at`, also for a message that has no such field.
+fn expiring(msg: &GatewayMessage, expires_at: u64) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(&encode_gateway(msg).unwrap()).unwrap();
+    line["expires_at"] = expires_at.into();
+    line.to_string()
+}
+
+/// Everything but the lines the market sends on its own.
+fn read_answers(c: &mut Client, window: Duration) -> Vec<EngineMessage> {
+    c.read_until(window, |_| false)
+        .into_iter()
+        .filter(|m| {
+            !matches!(
+                m,
+                EngineMessage::Quote { .. }
+                    | EngineMessage::AccountBalance { .. }
+                    | EngineMessage::VirtualPosition { .. }
+                    | EngineMessage::PositionEvent { .. }
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn each_command_expired_in_the_node_queue_is_refused_and_starts_nothing() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    let position = open_long_as(&mut c, ID2, "1");
+    read_answers(&mut c, Duration::from_millis(500));
+
+    const SUBMIT: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+    const MODIFY: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b02";
+    const CLOSE: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b03";
+    const KEEP: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b04";
+    const PANIC: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b05";
+    const SETTINGS: &str = "e0000000-5d4a-4e1b-9c7a-1f2e3d4c5b06";
+
+    let submit = submit(SUBMIT, "SIM-001", "buy", "1", "50.00");
+    let modify = modify_msg(MODIFY, ID1, Some("9"), None, None);
+    let close = close_msg(CLOSE, &position);
+    let keep = GatewayMessage::KeepSide {
+        expires_at: None,
+        command_id: KEEP.into(),
+        account: "SIM-001".into(),
+        virtual_id: "virtual-SYN".into(),
+        side: PositionSide::Long,
+    };
+    let panic = clx_msg(PANIC, &["SIM-001", "SIM-002"]);
+    let settings = serde_json::json!({"v":1,"type":"set_account_settings","command_id":SETTINGS,"account":"SIM-001","settings":{"warnings_confirm":"off"}});
+
+    for msg in [&submit, &modify, &close, &keep, &panic] {
+        c.send_raw(&expiring(msg, 1));
+    }
+    let mut expired_settings = settings.clone();
+    expired_settings["expires_at"] = 1.into();
+    c.send_raw(&expired_settings.to_string());
+
+    let answers = read_answers(&mut c, Duration::from_secs(2));
+    let mut refused: Vec<_> = answers
+        .iter()
+        .map(|m| match m {
+            EngineMessage::Error {
+                command_id: Some(id),
+                code: ErrorCode::Expired,
+                ..
+            } => id.as_str(),
+            other => panic!("only refusals were expected: {other:?} in {answers:?}"),
+        })
+        .collect();
+    refused.sort_unstable();
+    assert_eq!(refused, [SUBMIT, MODIFY, CLOSE, KEEP, PANIC, SETTINGS]);
+
+    for id in [SUBMIT, CLOSE, KEEP] {
+        let answer = query_cmd(&mut c, id, "SIM-001");
+        assert!(
+            matches!(
+                answer.as_slice(),
+                [EngineMessage::CommandStatus {
+                    state: CommandState::Refused,
+                    code: Some(ErrorCode::Expired),
+                    ..
+                }]
+            ),
+            "{id}: {answer:?}"
+        );
+    }
+    // The others are not queryable, for every account the command named.
+    for (id, account) in [
+        (MODIFY, "SIM-001"),
+        (PANIC, "SIM-001"),
+        (PANIC, "SIM-002"),
+        (SETTINGS, "SIM-001"),
+    ] {
+        let answer = query_cmd(&mut c, id, account);
+        assert!(
+            matches!(
+                answer.as_slice(),
+                [EngineMessage::Error {
+                    code: ErrorCode::InvalidState,
+                    ..
+                }]
+            ),
+            "{id} on {account}: {answer:?}"
+        );
+    }
+
+    // Each reservation was released, and a time still ahead on the host clock starts the command.
+    let ahead = tickbrew_proto::host_clock_ns() + 60_000_000_000;
+    for (id, msg) in [(MODIFY, &modify), (CLOSE, &close), (SUBMIT, &submit)] {
+        c.send_raw(&expiring(msg, ahead));
+        let answers = c.read_until(Duration::from_secs(10), |m| received_for(m, id).is_some());
+        assert_eq!(
+            received_for(&answers, id).map(|r| r.1),
+            Some(false),
+            "{id}: {answers:?}"
+        );
+    }
+    let mut live_settings = settings;
+    live_settings["expires_at"] = ahead.into();
+    c.send_raw(&live_settings.to_string());
+    let answers = c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .any(|x| matches!(x, EngineMessage::AccountSettings { .. }))
+    });
+    assert!(
+        answers.iter().any(|m| matches!(m, EngineMessage::AccountSettings { command_id: Some(id), .. } if id == SETTINGS)),
+        "{answers:?}"
+    );
+    c.send_raw(&expiring(&panic, ahead));
+    let answers = c.read_until(Duration::from_secs(10), |m| {
+        received_for(m, PANIC).is_some()
+    });
+    assert_eq!(
+        received_for(&answers, PANIC).map(|r| r.1),
+        Some(false),
+        "{answers:?}"
+    );
+}
+
+#[test]
+fn a_cancel_that_is_late_still_acts() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, _) = resting_limit();
+    c.send_raw(&expiring(&cancel_msg(ID2, ID1), 1));
+    let msgs = c.read_until(Duration::from_secs(10), |m| {
+        kinds(m).contains(&OrderEventKind::Canceled)
+    });
+    assert!(kinds(&msgs).contains(&OrderEventKind::Canceled), "{msgs:?}");
+    assert!(error_codes(&msgs).is_empty(), "{msgs:?}");
+}
+
+#[test]
+fn a_repeat_of_a_started_command_that_arrives_expired_is_a_duplicate() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_engine, mut c, client_order_id) = resting_limit();
+    let modify = modify_msg(ID2, ID1, Some("9"), None, None);
+    c.send(&modify);
+    c.read_until(Duration::from_secs(10), |m| {
+        kinds(m).contains(&OrderEventKind::Updated)
+    });
+    let panic = clx_msg(CLX_ID1, &["SIM-002"]);
+    c.send(&panic);
+    c.read_until(Duration::from_secs(10), |m| {
+        !clx_summaries(m, CLX_ID1).is_empty()
+    });
+    read_answers(&mut c, Duration::from_millis(500));
+
+    let submit = typed(ID1, "buy", "10", "limit", Some("99.75"), None);
+    for (msg, id, order) in [
+        (&submit, ID1, client_order_id.as_str()),
+        (&modify, ID2, client_order_id.as_str()),
+        (&panic, CLX_ID1, ""),
+    ] {
+        c.send_raw(&expiring(msg, 1));
+        let answers = read_answers(&mut c, Duration::from_secs(1));
+        assert_eq!(
+            answers,
+            [EngineMessage::CommandReceived {
+                command_id: id.into(),
+                client_order_id: order.into(),
+                duplicate: true,
+            }]
         );
     }
 }

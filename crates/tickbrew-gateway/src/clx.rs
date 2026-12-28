@@ -314,6 +314,7 @@ impl ClxBook {
             } else {
                 Some(
                     encode_gateway(&GatewayMessage::PanicClose {
+                        expires_at: None,
                         command_id: id.to_owned(),
                         accounts: scope
                             .accounts

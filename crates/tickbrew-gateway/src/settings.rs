@@ -68,6 +68,7 @@ impl SettingsBook {
             })
             .collect::<Result<_, _>>()?;
         let line = encode_gateway(&GatewayMessage::SetAccountSettings {
+            expires_at: None,
             command_id: id.to_owned(),
             account: account.wire_id.clone(),
             settings,

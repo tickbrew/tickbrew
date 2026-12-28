@@ -6594,6 +6594,7 @@ fn a_gateway_starting_against_a_running_engine_shows_existing_simulated_position
     // Open a position on SIM-001 (stays open) and open+close a position on SIM-002.
     let market =
         |id: &str, account: &str, side: &str| tickbrew_proto::GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: id.into(),
             account: account.into(),
             symbol: "SYN".into(),

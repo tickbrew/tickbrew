@@ -602,6 +602,8 @@ order id; all order events carry the intent's command id. `cut` is the unsent de
 `netting_status` reports `unknown` after a leg's submission deadline, or `not_sent` for an unsent stopped leg;
 when a deadline also stops an unsent leg, both appear in one status line. `stopped` is omitted if every leg was
 already sent. Submission deadlines and the PnL throttle use monotonic time; wire timestamps keep the node clock.
+`stopped` is `expired` when the engine found that it had been stopped for longer than the order deadline and left
+the entry unsent (§ `expires_at` and the clock).
 The virtual position's `unknown` aggregates unresolved intents bound to its cycle. An entry that becomes unknown
 from flat remains unresolved until its own outcome arrives; it never marks or resolves through an unrelated cycle.
 When an outcome clears `unknown`, `ts_event` is the causing order event's timestamp.
@@ -794,7 +796,8 @@ Codes: `mixed_position` (a market intent on joined positions on both sides), `ma
 cancel or modify while one of the same kind is in flight, or a cancel or modify of a stop being converted to a
 market order), `busy` (second connection), `unsupported_setting` (`set_account_settings`: a valid value the
 account's connector or this version cannot honor; the message names the key and the reason), `settings_not_saved`
-(`set_account_settings`: the settings file could not be written; nothing changed).
+(`set_account_settings`: the settings file could not be written; nothing changed), `expired` (the command was not
+started because its `expires_at` had passed, § `expires_at` and the clock).
 
 ### `pong`
 
@@ -802,12 +805,35 @@ account's connector or this version cannot honor; the message names the key and 
 
 ## Gateway → engine
 
+### `expires_at` and the clock
+
+`submit_order`, `modify_order`, `close_position`, `keep_side`, `panic_close` and `set_account_settings` take
+`expires_at`: integer nanoseconds of a clock of the host that nobody adjusts and that goes on while the machine is
+suspended (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS). The socket is local, so both sides read the same
+one. It is not the Unix time of `ts_event`. The field is optional: a command without it never expires, and a value
+that is not an unsigned integer (`null` included) is `error` `malformed`. `cancel_order` and `cancel_external_order`
+have none, since a late cancel opens no risk; one that carries it ignores it like any unknown field.
+
+The node checks it immediately before it starts the command, after any wait in its queue;
+`set_account_settings` is checked just before the settings file is saved, which is its first effect. A command is
+expired when the clock is past `expires_at` (at exactly `expires_at` it still starts). An expired command gets
+`error` `expired` and nothing of it is started: its `command_id` is released as for any other refusal, and
+`query_command` answers `refused` with that code for the commands it covers (§ `query_command`). A repeated
+`command_id` of a command that already started is answered as a duplicate, expired or not
+(`set_account_settings` has no duplicate answer: its ids are not tracked).
+
+A netting plan or a panic close that started goes on. But when the engine finds that it was itself stopped for
+longer than the order deadline (3 s) while a netting intent was active, the legs of a plan that open exposure and
+were not sent are not sent: the plan stops with `not_sent` and `stopped: "expired"` (§ `netting_plan` and
+`netting_status`). Legs that reduce go on, a panic close goes on, and a stop being converted still places its market
+order. A long rest with no active intent is not such a stop.
+
 ### `submit_order`
 
 ```json
 {"v":1,"type":"submit_order","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
  "side":"buy","order_type":"stop_limit","quantity":"10","price":"101.00","trigger_price":"100.75",
- "stop_in_market":"reject"}
+ "stop_in_market":"reject","expires_at":81234567890123}
 ```
 
 `stop_in_market` is required and only acts on `stop` and `stop_limit` orders in venue custody. A missing or
@@ -853,7 +879,7 @@ Fills and other changes are also reported. A lost answer leaves pending and neve
 
 ```json
 {"v":1,"type":"modify_order","command_id":"5a2d...","account":"SIM-001","order_command_id":"0b9c...",
- "quantity":"5","price":"99.50","trigger_price":null,"stop_in_market":"market"}
+ "quantity":"5","price":"99.50","trigger_price":null,"stop_in_market":"market","expires_at":81234567890123}
 ```
 
 `stop_in_market` is required, as in `submit_order`.
@@ -863,7 +889,7 @@ At least one of `quantity`, `price`, `trigger_price` is present, each valid for 
 ### `close_position`
 
 ```json
-{"v":1,"type":"close_position","command_id":"3c7a...","account":"CT-1","position_id":"55709243"}
+{"v":1,"type":"close_position","command_id":"3c7a...","account":"CT-1","position_id":"55709243","expires_at":81234567890123}
 ```
 
 Closes the whole open quantity of one position. With the account's `authority = full` the position may have any
@@ -885,7 +911,7 @@ Positions kept apart (`authority = own`) use the ordinary close rules above.
 ### `keep_side`
 
 ```json
-{"v":1,"type":"keep_side","command_id":"9b1e...","account":"CT-1","virtual_id":"virtual-EURUSD","side":"long"}
+{"v":1,"type":"keep_side","command_id":"9b1e...","account":"CT-1","virtual_id":"virtual-EURUSD","side":"long","expires_at":81234567890123}
 ```
 
 `side` is `long` or `short`. Only mixed virtual positions accept this command (`invalid_state` otherwise).
@@ -905,7 +931,7 @@ command kind is `invalid_value`. CLX adopts their in-flight legs by real positio
 ### `panic_close`
 
 ```json
-{"v":1,"type":"panic_close","command_id":"c1c1...","accounts":["CT-1","SIM-001"]}
+{"v":1,"type":"panic_close","command_id":"c1c1...","accounts":["CT-1","SIM-001"],"expires_at":81234567890123}
 ```
 
 The panic close (CLX, `VISION.md` § Product principles). The Gateway names the accounts the caller may trade;
@@ -969,7 +995,7 @@ Every command is answered with exactly one `command_received` or `error` (`set_a
 ### `set_account_settings`
 
 ```json
-{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings_confirm":"off"}}
+{"v":1,"type":"set_account_settings","command_id":"5e7a...","account":"SIM-001","settings":{"warnings_confirm":"off"},"expires_at":81234567890123}
 ```
 
 Changes some of an account's settings (`docs/virtualization-settings.md`). The Gateway sends it only for the
