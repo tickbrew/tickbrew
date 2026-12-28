@@ -12,8 +12,8 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, OrderType, Side,
-    config::EngineConfig, decode_gateway, encode_engine,
+    CommandState, EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, NettingLegStatus,
+    OrderType, Side, config::EngineConfig, decode_gateway, encode_engine,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -60,6 +60,58 @@ pub struct Shared {
     busy: AtomicBool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RememberedKind {
+    Queryable,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+enum RefusalScope {
+    Any,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl RefusalScope {
+    fn matches(&self, account: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(a) => a == account,
+            Self::Many(list) => list.iter().any(|a| a == account),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RememberedRefusal {
+    scope: RefusalScope,
+    kind: RememberedKind,
+    code: ErrorCode,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct RememberedNettingStatus {
+    command_id: String,
+    account: String,
+    legs: Vec<tickbrew_proto::NettingStatusLeg>,
+    stopped: Option<String>,
+    ts_event: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RememberedCommand {
+    /// Set once a command with this id started; later repeats or conflicts never overwrite it.
+    started: bool,
+    refusal: Option<RememberedRefusal>,
+    /// Account of an accepted `set_account_settings` command (not tracked in `registry.commands`).
+    settings_account: Option<String>,
+    netting_plans: Vec<EngineMessage>,
+    netting_status: Option<RememberedNettingStatus>,
+    conversions: Vec<EngineMessage>,
+}
+
 /// What NautilusTrader and the adapters reported that a later connection must still learn: an account announced
 /// after `hello`, and the last balance of each account. Keyed by account id, in first-seen order.
 #[derive(Default)]
@@ -77,10 +129,140 @@ struct Retained {
     external_orders: Vec<((String, String), EngineMessage)>,
     restart_denials: Vec<[EngineMessage; 2]>,
     settings: Vec<(String, EngineMessage)>,
+    /// Process-lifetime facts per lower-case `command_id` for `query_command`.
+    remembered: std::collections::HashMap<String, RememberedCommand>,
 }
 
 impl Retained {
+    fn record_refusal(
+        &mut self,
+        command_id: &str,
+        scope: RefusalScope,
+        kind: RememberedKind,
+        code: ErrorCode,
+        message: &str,
+    ) {
+        let entry = self
+            .remembered
+            .entry(node::command_key(command_id))
+            .or_default();
+        if entry.started {
+            return;
+        }
+        entry.refusal = Some(RememberedRefusal {
+            scope,
+            kind,
+            code,
+            message: message.to_owned(),
+        });
+    }
+
+    fn keep_remembered(&mut self, msg: &EngineMessage) {
+        match msg {
+            EngineMessage::CommandReceived {
+                command_id,
+                duplicate: false,
+                ..
+            }
+            | EngineMessage::OrderEvent { command_id, .. }
+            | EngineMessage::OrderSnapshot { command_id, .. } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+            }
+            EngineMessage::AccountSettings {
+                command_id: Some(command_id),
+                account,
+                ..
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                if !entry.started {
+                    entry.refusal = None;
+                    entry.settings_account = Some(account.clone());
+                }
+            }
+            EngineMessage::NettingPlan { command_id, .. } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                if !entry.netting_plans.contains(msg) {
+                    entry.netting_plans.push(msg.clone());
+                }
+            }
+            EngineMessage::NettingStatus {
+                command_id,
+                account,
+                legs,
+                stopped,
+                ts_event,
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                let status = entry
+                    .netting_status
+                    .get_or_insert_with(|| RememberedNettingStatus {
+                        command_id: command_id.clone(),
+                        account: account.clone(),
+                        legs: Vec::new(),
+                        stopped: None,
+                        ts_event: *ts_event,
+                    });
+                status.ts_event = *ts_event;
+                for leg in legs {
+                    match status
+                        .legs
+                        .iter_mut()
+                        .find(|l| l.client_order_id == leg.client_order_id)
+                    {
+                        Some(existing) => existing.status = leg.status,
+                        None => status.legs.push(leg.clone()),
+                    }
+                }
+                if stopped.is_some() {
+                    status.stopped = stopped.clone();
+                }
+            }
+            EngineMessage::Conversion {
+                order_command_id,
+                stage,
+                ..
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(order_command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                match entry.conversions.iter_mut().find(|existing| {
+                    matches!(existing, EngineMessage::Conversion { stage: s, .. } if s == stage)
+                }) {
+                    Some(existing) => *existing = msg.clone(),
+                    None => entry.conversions.push(msg.clone()),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn keep(&mut self, msg: &EngineMessage) {
+        self.keep_remembered(msg);
         if let EngineMessage::ExternalOrder {
             account,
             order_id,
@@ -278,38 +460,115 @@ impl Shared {
         *current = settings;
     }
 
-    /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
-    /// balances are also kept for a connection that comes later. A replay barrier report atomically queues the
-    /// replay and `replay_done` for the waiting client and switches it to live before acknowledging the barrier.
-    pub(crate) fn forward_report(&self, mut report: node::NodeReport) {
-        if matches!(report.message, EngineMessage::ReplayDone) {
-            if let Some(reply) = report.acknowledgement.take() {
-                let mut client = self.client.lock().unwrap();
-                if !reply.is_closed() && matches!(*client, ClientSlot::Waiting(_)) {
-                    let ClientSlot::Waiting(tx) = std::mem::replace(&mut *client, ClientSlot::None)
-                    else {
-                        unreachable!();
-                    };
-                    let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-                    for msg in retained.replay() {
-                        if let Ok(line) = encode_engine(msg) {
-                            let _ = tx.send(line);
+    /// Records a refusal of a command that never started. Does not overwrite a command that already started.
+    fn record_refusal(
+        &self,
+        command_id: &str,
+        scope: RefusalScope,
+        kind: RememberedKind,
+        code: ErrorCode,
+        message: &str,
+    ) {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_refusal(command_id, scope, kind, code, message);
+    }
+
+    /// Forwards a node event (report, refusal, replay barrier or query answer) to the connected client, if any.
+    /// Account announcements, balances and remembered command state are kept even when no client is connected.
+    pub(crate) fn forward_report(&self, event: impl Into<node::NodeEvent>) {
+        match event.into() {
+            node::NodeEvent::Report(mut report) => {
+                if matches!(report.message, EngineMessage::ReplayDone) {
+                    if let Some(reply) = report.acknowledgement.take() {
+                        let mut client = self.client.lock().unwrap();
+                        if !reply.is_closed() && matches!(*client, ClientSlot::Waiting(_)) {
+                            let ClientSlot::Waiting(tx) =
+                                std::mem::replace(&mut *client, ClientSlot::None)
+                            else {
+                                unreachable!();
+                            };
+                            let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+                            for msg in retained.replay() {
+                                if let Ok(line) = encode_engine(msg) {
+                                    let _ = tx.send(line);
+                                }
+                            }
+                            if let Ok(line) = encode_engine(&EngineMessage::ReplayDone) {
+                                let _ = tx.send(line);
+                            }
+                            *client = ClientSlot::Live(tx);
                         }
+                        drop(client);
+                        let _ = reply.send(());
                     }
-                    if let Ok(line) = encode_engine(&EngineMessage::ReplayDone) {
-                        let _ = tx.send(line);
-                    }
-                    *client = ClientSlot::Live(tx);
+                    return;
                 }
-                drop(client);
-                let _ = reply.send(());
+                self.forward(&*report);
+                if let Some(reply) = report.acknowledgement.take() {
+                    let _ = reply.send(());
+                }
             }
+            node::NodeEvent::Refusal { message, meta } => {
+                let client = self.client.lock().unwrap();
+                {
+                    let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+                    if let EngineMessage::Error {
+                        command_id: Some(ref id),
+                        code,
+                        message: ref text,
+                    } = *message
+                    {
+                        let kind = match meta.kind {
+                            CommandKind::Submit | CommandKind::ClosePosition => {
+                                RememberedKind::Queryable
+                            }
+                            _ => RememberedKind::Other,
+                        };
+                        retained.record_refusal(
+                            id,
+                            RefusalScope::One(meta.account),
+                            kind,
+                            code,
+                            text,
+                        );
+                    }
+                }
+                if let ClientSlot::Live(tx) = &*client
+                    && let Ok(line) = encode_engine(&message)
+                {
+                    let _ = tx.send(line);
+                }
+            }
+            node::NodeEvent::Query(answer) => {
+                self.answer_query(*answer);
+            }
+        }
+    }
+
+    /// Combines node-side query facts with remembered server state and sends the whole answer atomically
+    /// under `self.client` so no live line can interleave between its parts.
+    fn answer_query(&self, answer: node::QueryAnswer) {
+        let client = self.client.lock().unwrap();
+        let ClientSlot::Live(tx) = &*client else {
             return;
+        };
+        let lines = {
+            let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+            build_query_lines(&retained, answer)
+        };
+        for msg in lines {
+            if let Ok(line) = encode_engine(&msg) {
+                let _ = tx.send(line);
+            }
         }
-        self.forward(&report);
-        if let Some(reply) = report.acknowledgement.take() {
-            let _ = reply.send(());
-        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_query_lines(&self, answer: node::QueryAnswer) -> Vec<EngineMessage> {
+        let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        build_query_lines(&retained, answer)
     }
 
     pub fn forward(&self, report: &impl node::ReportView) {
@@ -667,6 +926,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     }
 
     let send = |msg: &EngineMessage| {
+        let _guard = shared.client.lock().unwrap();
         if let Ok(line) = encode_engine(msg) {
             let _ = tx.send(line);
         }
@@ -703,12 +963,29 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
         }
         match decode_gateway(&line) {
             Err(e) => {
+                record_decode_refusal(shared, &line, &e);
                 send(&e.to_message());
                 if e.closes_connection() {
                     break;
                 }
             }
             Ok(GatewayMessage::Ping { nonce }) => send(&EngineMessage::Pong { nonce }),
+            Ok(GatewayMessage::QueryCommand {
+                command_id,
+                account,
+            }) => {
+                shared.log_command(&line);
+                if shared
+                    .node
+                    .send(NodeCommand::QueryCommand {
+                        command_id,
+                        account,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(msg @ GatewayMessage::SetAccountSettings { .. }) => {
                 if !handle_settings(shared, &line, msg, &send).await {
                     break;
@@ -734,6 +1011,242 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
     // Let the writer drain what is queued and shut the socket down; the guard aborts it if we are dropped.
     let mut writer = writer;
     let _ = (&mut writer.0).await;
+}
+
+/// Assembles the ordered wire lines answering a `query_command`:
+/// `netting_plan` -> `conversion` -> `order_snapshot` -> `netting_status` -> `command_status`.
+fn build_query_lines(retained: &Retained, answer: node::QueryAnswer) -> Vec<EngineMessage> {
+    if answer.other_account {
+        return vec![EngineMessage::CommandStatus {
+            command_id: answer.command_id,
+            account: answer.account,
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        }];
+    }
+    if answer.wrong_kind {
+        return vec![EngineMessage::Error {
+            command_id: Some(answer.command_id),
+            code: ErrorCode::InvalidState,
+            message: "query_command applies only to submit_order, close_position and keep_side"
+                .into(),
+        }];
+    }
+
+    let key = node::command_key(&answer.command_id);
+    let entry = (!answer.is_market_query)
+        .then(|| retained.remembered.get(&key))
+        .flatten();
+    let plans: Vec<EngineMessage> = entry
+        .map(|e| {
+            e.netting_plans
+                .iter()
+                .filter(|m| {
+                    matches!(m, EngineMessage::NettingPlan { account, .. } if account == &answer.account)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let conversions: Vec<EngineMessage> = entry
+        .map(|e| {
+            e.conversions
+                .iter()
+                .filter(|m| {
+                    matches!(m, EngineMessage::Conversion { account, .. } if account == &answer.account)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_command_data = !answer.snapshots.is_empty()
+        || answer.in_progress
+        || answer.reserved_for_account
+        || !plans.is_empty()
+        || !conversions.is_empty();
+
+    if has_command_data {
+        let mut lines = Vec::new();
+        // 1. netting_plan lines
+        let plan_leg_order: Vec<String> = plans
+            .iter()
+            .flat_map(|p| match p {
+                EngineMessage::NettingPlan { legs, .. } => legs
+                    .iter()
+                    .map(|l| l.client_order_id.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        lines.extend(plans);
+        // 2. conversion lines of a stop
+        lines.extend(conversions);
+        // 3. order_snapshot lines (ordered by plan leg order when a plan exists)
+        let mut snapshots = answer.snapshots;
+        if !plan_leg_order.is_empty() {
+            snapshots.sort_by_key(|m| match m {
+                EngineMessage::OrderSnapshot {
+                    client_order_id, ..
+                } => plan_leg_order
+                    .iter()
+                    .position(|id| id == client_order_id)
+                    .unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
+        }
+        let has_snapshots = !snapshots.is_empty();
+        lines.extend(snapshots);
+        // 4. netting_status when a leg is unknown or was not sent, or the plan stopped
+        if let Some(status) = entry
+            .and_then(|e| e.netting_status.as_ref())
+            .filter(|s| s.account == answer.account)
+        {
+            let legs: Vec<tickbrew_proto::NettingStatusLeg> = status
+                .legs
+                .iter()
+                .filter(|leg| {
+                    leg.status == NettingLegStatus::NotSent
+                        || !answer
+                            .closed_orders
+                            .iter()
+                            .any(|closed| closed == &leg.client_order_id)
+                })
+                .cloned()
+                .collect();
+            if !legs.is_empty() || status.stopped.is_some() {
+                lines.push(EngineMessage::NettingStatus {
+                    command_id: status.command_id.clone(),
+                    account: status.account.clone(),
+                    legs,
+                    stopped: status.stopped.clone(),
+                    ts_event: status.ts_event,
+                });
+            }
+        }
+        // 5. command_status
+        let state = if answer.in_progress
+            || (answer.reserved_for_account && !has_snapshots && lines.is_empty())
+        {
+            CommandState::InProgress
+        } else {
+            CommandState::Done
+        };
+        lines.push(EngineMessage::CommandStatus {
+            command_id: answer.command_id,
+            account: answer.account,
+            state,
+            code: None,
+            message: None,
+        });
+        return lines;
+    }
+
+    if let Some(settings_acc) = entry.and_then(|e| e.settings_account.as_deref()) {
+        return if settings_acc == answer.account {
+            vec![EngineMessage::Error {
+                command_id: Some(answer.command_id),
+                code: ErrorCode::InvalidState,
+                message: "query_command applies only to submit_order, close_position and keep_side"
+                    .into(),
+            }]
+        } else {
+            vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }]
+        };
+    }
+
+    if let Some(refusal) = entry.and_then(|e| e.refusal.as_ref()) {
+        if !refusal.scope.matches(&answer.account) {
+            return vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }];
+        }
+        return match refusal.kind {
+            RememberedKind::Other => vec![EngineMessage::Error {
+                command_id: Some(answer.command_id),
+                code: ErrorCode::InvalidState,
+                message: "query_command applies only to submit_order, close_position and keep_side"
+                    .into(),
+            }],
+            RememberedKind::Queryable => vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::Refused,
+                code: Some(refusal.code),
+                message: Some(refusal.message.clone()),
+            }],
+        };
+    }
+
+    vec![EngineMessage::CommandStatus {
+        command_id: answer.command_id,
+        account: answer.account,
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    }]
+}
+
+/// Records a decode-level refusal of a non-query command when its `command_id` is not already reserved.
+fn record_decode_refusal(shared: &Arc<Shared>, line: &str, err: &tickbrew_proto::DecodeError) {
+    let Some(ref id) = err.command_id else {
+        return;
+    };
+    let obj = serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        });
+    let ty = obj
+        .as_ref()
+        .and_then(|m| m.get("type"))
+        .and_then(serde_json::Value::as_str);
+    if ty == Some("query_command") {
+        return;
+    }
+    if shared
+        .registry()
+        .commands
+        .contains_key(&node::command_key(id))
+    {
+        return;
+    }
+    let kind = match ty {
+        Some("submit_order" | "close_position" | "keep_side") => RememberedKind::Queryable,
+        _ => RememberedKind::Other,
+    };
+    let scope = match ty {
+        Some("panic_close") => obj
+            .as_ref()
+            .and_then(|m| m.get("accounts"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .map_or(RefusalScope::Any, RefusalScope::Many),
+        _ => obj
+            .as_ref()
+            .and_then(|m| m.get("account"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|a| !a.is_empty())
+            .map_or(RefusalScope::Any, |a| RefusalScope::One(a.to_owned())),
+    };
+    shared.record_refusal(id, scope, kind, err.code, &err.message);
 }
 
 /// Handles a decoded `submit_order`. Returns `false` when the fault switch fired.
@@ -766,6 +1279,13 @@ fn handle_submit(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Queryable,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -944,7 +1464,7 @@ fn handle_command(
         GatewayMessage::SetAccountSettings { .. } => {
             unreachable!("settings use the asynchronous path")
         }
-        GatewayMessage::Ping { .. } => true,
+        GatewayMessage::QueryCommand { .. } | GatewayMessage::Ping { .. } => true,
     }
 }
 
@@ -967,9 +1487,25 @@ async fn handle_settings(
         unreachable!()
     };
     let prepared = shared.settings.lock().unwrap().prepare(&account, &settings);
+    let record_settings_refusal = |code, message: &str| {
+        if !shared
+            .registry()
+            .commands
+            .contains_key(&node::command_key(&command_id))
+        {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                code,
+                message,
+            );
+        }
+    };
     let candidate = match prepared {
         Ok(candidate) => candidate,
         Err((code, message)) => {
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -993,6 +1529,7 @@ async fn handle_settings(
     match received.await {
         Ok(Ok(())) => {}
         Ok(Err((code, message))) => {
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -1038,6 +1575,7 @@ async fn handle_settings(
             if received.await.is_err() {
                 return false;
             }
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -1082,11 +1620,19 @@ fn repeat_before_target(
         .get(&node::command_key(order_command_id))
     {
         if owner == account && kind != CommandKind::Submit && !registry.commands.contains_key(key) {
+            let message =
+                "cancel_order and modify_order cannot change a released netting intent".to_owned();
+            shared.record_refusal(
+                command_id,
+                RefusalScope::One(account.to_owned()),
+                RememberedKind::Other,
+                ErrorCode::InvalidState,
+                &message,
+            );
             send(&EngineMessage::Error {
                 command_id: Some(command_id.to_owned()),
                 code: ErrorCode::InvalidState,
-                message: "cancel_order and modify_order cannot change a released netting intent"
-                    .into(),
+                message,
             });
             return true;
         }
@@ -1150,14 +1696,23 @@ fn answer_repeat(
 /// command of the same kind already in flight is `invalid_state`. Atomic with the idempotency check.
 #[allow(clippy::too_many_arguments)]
 fn reserve(
+    shared: &Arc<Shared>,
     registry: &mut node::Registry,
     key: &str,
     kind: CommandKind,
+    account: &str,
     client_order_id: &str,
     command_id: &str,
     send: &dyn Fn(&EngineMessage),
 ) -> bool {
     let state_error = |message: String| {
+        shared.record_refusal(
+            command_id,
+            RefusalScope::One(account.to_owned()),
+            RememberedKind::Other,
+            ErrorCode::InvalidState,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.to_owned()),
             code: ErrorCode::InvalidState,
@@ -1165,10 +1720,18 @@ fn reserve(
         });
     };
     let Some(record) = registry.orders.get_mut(client_order_id) else {
+        let message = format!("order {client_order_id} is not known");
+        shared.record_refusal(
+            command_id,
+            RefusalScope::One(account.to_owned()),
+            RememberedKind::Other,
+            ErrorCode::UnknownOrder,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.to_owned()),
             code: ErrorCode::UnknownOrder,
-            message: format!("order {client_order_id} is not known"),
+            message,
         });
         return false;
     };
@@ -1233,7 +1796,14 @@ fn handle_external_cancel(
     if !admit(shared, raw) {
         return false;
     }
-    let error = |code, message| {
+    let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1322,20 +1892,38 @@ fn handle_cancel(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
             message,
         });
     };
+    let key = node::command_key(&command_id);
     let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
+        let message = format!("account {account} is not configured");
+        if !shared.registry().commands.contains_key(&key) {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                ErrorCode::UnknownAccount,
+                &message,
+            );
+        }
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code: ErrorCode::UnknownAccount,
+            message,
+        });
         return true;
     };
-    let key = node::command_key(&command_id);
     if repeat_before_target(
         shared,
         &key,
@@ -1364,9 +1952,11 @@ fn handle_cancel(
             &command_id,
             send,
         ) || !reserve(
+            shared,
             &mut registry,
             &key,
             CommandKind::Cancel,
+            &account,
             &client_order_id,
             &command_id,
             send,
@@ -1427,6 +2017,13 @@ fn handle_close_position(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Queryable,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1471,10 +2068,11 @@ fn handle_close_position(
                     duplicate: true,
                 });
             } else {
-                error(
-                    ErrorCode::InvalidValue,
-                    "command_id is already used by another command".into(),
-                );
+                send(&EngineMessage::Error {
+                    command_id: Some(command_id.clone()),
+                    code: ErrorCode::InvalidValue,
+                    message: "command_id is already used by another command".into(),
+                });
             }
             return true;
         }
@@ -1577,6 +2175,13 @@ fn handle_panic_close(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::Many(accounts.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1599,10 +2204,11 @@ fn handle_panic_close(
                     duplicate: true,
                 });
             } else {
-                error(
-                    ErrorCode::InvalidValue,
-                    "command_id is already used by another command".into(),
-                );
+                send(&EngineMessage::Error {
+                    command_id: Some(command_id.clone()),
+                    code: ErrorCode::InvalidValue,
+                    message: "command_id is already used by another command".into(),
+                });
             }
             return true;
         }
@@ -1669,20 +2275,38 @@ fn handle_modify(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
             message,
         });
     };
+    let key = node::command_key(&command_id);
     let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
+        let message = format!("account {account} is not configured");
+        if !shared.registry().commands.contains_key(&key) {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                ErrorCode::UnknownAccount,
+                &message,
+            );
+        }
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code: ErrorCode::UnknownAccount,
+            message,
+        });
         return true;
     };
-    let key = node::command_key(&command_id);
     if repeat_before_target(
         shared,
         &key,
@@ -1759,9 +2383,11 @@ fn handle_modify(
             &command_id,
             send,
         ) || !reserve(
+            shared,
             &mut registry,
             &key,
             CommandKind::Modify,
+            &account,
             &client_order_id,
             &command_id,
             send,
@@ -3125,11 +3751,14 @@ mod settings_tests {
                         );
                     }
                     NodeCommand::ReplayBarrier { reply } => {
-                        let _ = output.send(node::NodeReport {
-                            message: EngineMessage::ReplayDone,
-                            snapshot: None,
-                            acknowledgement: Some(reply),
-                        });
+                        let _ = output.send(
+                            node::NodeReport {
+                                message: EngineMessage::ReplayDone,
+                                snapshot: None,
+                                acknowledgement: Some(reply),
+                            }
+                            .into(),
+                        );
                     }
                     other => panic!("unexpected command: {other:?}"),
                 }
@@ -3650,11 +4279,14 @@ mod settings_order_tests {
             }
         });
         output
-            .send(node::NodeReport {
-                message: EngineMessage::Pong { nonce: 441 },
-                snapshot: None,
-                acknowledgement: None,
-            })
+            .send(
+                node::NodeReport {
+                    message: EngineMessage::Pong { nonce: 441 },
+                    snapshot: None,
+                    acknowledgement: None,
+                }
+                .into(),
+            )
             .unwrap();
         reply.send(Ok(())).unwrap();
         let Some(NodeCommand::FinishSettings {
@@ -4420,5 +5052,164 @@ mod settings_order_tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn remembered_state_replaces_refusal_on_acceptance_and_never_grows_on_repeats() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b61";
+        // Refused twice with no client connected -> still one entry with latest refusal.
+        shared.forward_report(node::NodeEvent::Refusal {
+            message: Box::new(EngineMessage::Error {
+                command_id: Some(CMD.into()),
+                code: ErrorCode::UnknownSymbol,
+                message: "first refusal".into(),
+            }),
+            meta: node::RefusalMeta {
+                account: "SIM-001".into(),
+                kind: CommandKind::Submit,
+            },
+        });
+        shared.forward_report(node::NodeEvent::Refusal {
+            message: Box::new(EngineMessage::Error {
+                command_id: Some(CMD.into()),
+                code: ErrorCode::MixedPosition,
+                message: "second refusal".into(),
+            }),
+            meta: node::RefusalMeta {
+                account: "SIM-001".into(),
+                kind: CommandKind::Submit,
+            },
+        });
+        assert_eq!(shared.retained.lock().unwrap().remembered.len(), 1);
+        let ans = shared.test_query_lines(node::QueryAnswer {
+            command_id: CMD.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: false,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+        });
+        assert!(
+            matches!(
+                ans.as_slice(),
+                [EngineMessage::CommandStatus {
+                    state: CommandState::Refused,
+                    code: Some(ErrorCode::MixedPosition),
+                    message: Some(m),
+                    ..
+                }] if m == "second refusal"
+            ),
+            "{ans:?}"
+        );
+
+        // Now accepted -> refusal cleared; repeated netting_status/conversion lines never grow history.
+        shared.forward(&EngineMessage::CommandReceived {
+            command_id: CMD.into(),
+            client_order_id: String::new(),
+            duplicate: false,
+        });
+        // A later refusal call (e.g. a conflicting command reusing CMD) never overwrites the started command.
+        shared.record_refusal(
+            CMD,
+            RefusalScope::One("SIM-001".into()),
+            RememberedKind::Queryable,
+            ErrorCode::InvalidValue,
+            "conflict must not overwrite",
+        );
+        for ts in [10u64, 20, 30] {
+            shared.forward(&EngineMessage::NettingStatus {
+                command_id: CMD.into(),
+                account: "SIM-001".into(),
+                legs: vec![
+                    tickbrew_proto::NettingStatusLeg {
+                        client_order_id: "O-1".into(),
+                        status: NettingLegStatus::Unknown,
+                    },
+                    tickbrew_proto::NettingStatusLeg {
+                        client_order_id: "O-2".into(),
+                        status: NettingLegStatus::NotSent,
+                    },
+                ],
+                stopped: Some("deadline".into()),
+                ts_event: ts,
+            });
+        }
+        {
+            let retained = shared.retained.lock().unwrap();
+            let entry = &retained.remembered[&node::command_key(CMD)];
+            assert!(entry.refusal.is_none());
+            assert_eq!(entry.netting_status.as_ref().unwrap().legs.len(), 2);
+            assert_eq!(entry.netting_status.as_ref().unwrap().ts_event, 30);
+        }
+
+        // When O-1 is now closed (settled), query omits O-1 from netting_status and keeps O-2 (NotSent) + stopped.
+        let closed_snap = tickbrew_proto::decode_engine(&format!(
+            r#"{{"v":1,"type":"order_snapshot","command_id":"{CMD}","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"filled","filled_qty":"1","avg_px":"100.00","custody":"venue","stop_in_market":null,"reduce_only":true,"closes_position":"P-1","ts_event":31,"ts_init":31}}"#
+        ))
+        .unwrap();
+        let settled = shared.test_query_lines(node::QueryAnswer {
+            command_id: CMD.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: true,
+            in_progress: false,
+            snapshots: vec![closed_snap],
+            closed_orders: vec!["O-1".into()],
+        });
+        assert!(
+            matches!(
+                settled.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot { client_order_id, .. },
+                    EngineMessage::NettingStatus { legs, stopped: Some(stopped), .. },
+                    EngineMessage::CommandStatus { state: CommandState::Done, .. }
+                ] if client_order_id == "O-1"
+                    && legs.len() == 1
+                    && legs[0].client_order_id == "O-2"
+                    && legs[0].status == NettingLegStatus::NotSent
+                    && stopped == "deadline"
+            ),
+            "{settled:?}"
+        );
+
+        // Reserved and not started yet -> in_progress.
+        const RESERVED: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b62";
+        let reserved = shared.test_query_lines(node::QueryAnswer {
+            command_id: RESERVED.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: true,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+        });
+        assert_eq!(
+            reserved,
+            vec![EngineMessage::CommandStatus {
+                command_id: RESERVED.into(),
+                account: "SIM-001".into(),
+                state: CommandState::InProgress,
+                code: None,
+                message: None,
+            }]
+        );
     }
 }

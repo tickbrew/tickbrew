@@ -607,7 +607,7 @@ impl Handshake {
                             });
                         }
                     }
-                    Ok(EngineMessage::ReplayDone) => {}
+                    Ok(EngineMessage::ReplayDone | EngineMessage::CommandStatus { .. }) => {}
                     Ok(EngineMessage::Pong { .. }) => {
                         external_orders.note_other_message(false);
                     }

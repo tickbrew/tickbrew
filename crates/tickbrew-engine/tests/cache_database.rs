@@ -11,8 +11,8 @@ use std::{
 };
 
 use tickbrew_proto::{
-    Custody, EngineMessage, GatewayMessage, OrderEventKind, StopInMarket, decode_engine,
-    encode_gateway,
+    CommandState, Custody, EngineMessage, GatewayMessage, OrderEventKind, OrderStatus,
+    StopInMarket, decode_engine, encode_gateway,
 };
 
 const ACCOUNTS: &str = r#""accounts":[{"id":"SIM-001","currency":"USD","starting_balance":"1000000"}],
@@ -865,5 +865,132 @@ fn a_restored_open_position_is_replayed_once_after_restart() {
         matching.len(),
         1,
         "restored open position must appear in replay exactly once: {replay:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires an empty Valkey server; set TICKBREW_TEST_VALKEY=host:port and run with --ignored"]
+fn query_command_answers_a_filled_order_from_cache_database_after_restart() {
+    let addr = std::env::var("TICKBREW_TEST_VALKEY")
+        .expect("set TICKBREW_TEST_VALKEY=host:port to run against a Valkey server");
+    let (host, port) = addr.rsplit_once(':').expect("host:port");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    assert!(
+        resp(&addr, &["KEYS", PATTERN]).is_empty(),
+        "{addr} already holds {PATTERN} keys; use an empty database"
+    );
+    let _keys = Keys(&addr);
+    let text = config(&format!(
+        r#"{{"type":"redis","host":"{host}","port":{port}}}"#
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    const FILLED_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b71";
+
+    {
+        let mut engine = Engine(spawn(dir.path(), &text));
+        let (mut w, mut r) = connect(dir.path());
+        read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+        });
+        let market = GatewayMessage::SubmitOrder {
+            command_id: FILLED_ID.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: "buy".into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        };
+        w.write_all(format!("{}\n", encode_gateway(&market).unwrap()).as_bytes())
+            .unwrap();
+        let filled = read_until(&mut r, Duration::from_secs(30), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::OrderEvent {
+                        command_id,
+                        event: OrderEventKind::Filled,
+                        ..
+                    } if command_id == FILLED_ID
+                )
+            })
+        });
+        assert!(
+            filled.iter().any(|x| matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Filled,
+                    ..
+                } if command_id == FILLED_ID
+            )),
+            "{filled:?}"
+        );
+        Command::new("kill")
+            .args(["-INT", &engine.0.id().to_string()])
+            .status()
+            .unwrap();
+        assert_eq!(wait_exit(&mut engine.0, Duration::from_secs(30)), Some(0));
+    }
+
+    let _engine = Engine(spawn(dir.path(), &text));
+    let (mut w, mut r) = connect(dir.path());
+    let replay = read_until(&mut r, Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::ReplayDone)
+    });
+    assert!(
+        !replay.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderSnapshot { command_id, .. } if command_id == FILLED_ID
+        )),
+        "closed restored order must not be in replay: {replay:?}"
+    );
+    let query = GatewayMessage::QueryCommand {
+        command_id: FILLED_ID.into(),
+        account: "SIM-001".into(),
+    };
+    w.write_all(format!("{}\n", encode_gateway(&query).unwrap()).as_bytes())
+        .unwrap();
+    let msgs = read_until(&mut r, Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::CommandStatus { command_id, .. } if command_id == FILLED_ID
+            )
+        })
+    });
+    let answer: Vec<_> = msgs
+        .into_iter()
+        .filter(|m| {
+            matches!(
+                m,
+                EngineMessage::OrderSnapshot { .. } | EngineMessage::CommandStatus { .. }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            answer.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    account,
+                    status: OrderStatus::Filled,
+                    reason: None,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: sid,
+                    account: sacc,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == FILLED_ID && account == "SIM-001" && sid == FILLED_ID && sacc == "SIM-001"
+        ),
+        "closed order query after restart: {answer:?}"
     );
 }

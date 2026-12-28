@@ -13,9 +13,10 @@ use std::{
 };
 
 use tickbrew_proto::{
-    AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage,
-    Custody, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, OrderEventKind, OrderStatus,
-    PositionEventKind, PositionSide, StopInMarket, decode_engine, encode_gateway,
+    AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, CommandState, ConversionRoute,
+    ConversionStage, Custody, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo,
+    MARKET_ORDER_SUFFIX, OrderEventKind, OrderStatus, PositionEventKind, PositionSide,
+    StopInMarket, decode_engine, encode_gateway,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -3034,6 +3035,7 @@ fn a_command_id_cannot_be_reused_for_another_type_or_target() {
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
             | GatewayMessage::CancelExternalOrder { .. }
+            | GatewayMessage::QueryCommand { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -3108,6 +3110,7 @@ fn a_reused_command_id_is_invalid_value_before_any_target_or_type_refusal() {
             GatewayMessage::SetAccountSettings { .. }
             | GatewayMessage::PanicClose { .. }
             | GatewayMessage::CancelExternalOrder { .. }
+            | GatewayMessage::QueryCommand { .. }
             | GatewayMessage::Ping { .. } => unreachable!(),
         };
         c.send(&msg);
@@ -7856,4 +7859,895 @@ fn submit_from_closing_connection_is_in_next_replay_and_never_live_after_replay_
         )),
         "order from old connection must never arrive as live news after replay_done: {after:?}"
     );
+}
+
+fn reconnect_after_replay(engine: &Engine) -> Client {
+    let mut c = loop {
+        let mut candidate = engine.client();
+        let first = candidate.next(Duration::from_secs(5)).expect("first line");
+        match first {
+            EngineMessage::Error {
+                code: ErrorCode::Busy,
+                ..
+            } => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            EngineMessage::Hello { .. } => break candidate,
+            other => panic!("unexpected first line: {other:?}"),
+        }
+    };
+    let replay = c.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::ReplayDone)
+    });
+    assert!(
+        replay.contains(&EngineMessage::ReplayDone),
+        "missing replay_done: {replay:?}"
+    );
+    c
+}
+
+fn query_cmd(c: &mut Client, command_id: &str, account: &str) -> Vec<EngineMessage> {
+    c.send(&GatewayMessage::QueryCommand {
+        command_id: command_id.into(),
+        account: account.into(),
+    });
+    let msgs = c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::CommandStatus { command_id: id, .. } if id.eq_ignore_ascii_case(command_id)
+            ) || matches!(
+                x,
+                EngineMessage::Error { command_id: Some(id), .. } if id.eq_ignore_ascii_case(command_id)
+            )
+        })
+    });
+    msgs.into_iter()
+        .filter(|m| {
+            !matches!(
+                m,
+                EngineMessage::Quote { .. }
+                    | EngineMessage::AccountBalance { .. }
+                    | EngineMessage::VirtualPosition { .. }
+                    | EngineMessage::PositionEvent { .. }
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn query_command_reports_filled_canceled_denied_and_rejected_orders_while_disconnected() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("syn.txt");
+    // Hold at 100.00 (ask 100.25) so limit buy at 99.75 rests, then drop to 99.50 (ask 99.75) to fill it.
+    std::fs::write(
+        &script,
+        "100.00\n100.00\n100.00\n100.00\n100.00\n100.00\n100.00\n100.00\n99.50\n",
+    )
+    .unwrap();
+    let script_arg = format!("SYN={}", script.display());
+    let engine = Engine::spawn_in(dir, &["--interval-ms", "50", "--script", &script_arg]);
+
+    const FILL_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+    const CANCEL_ORDER_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
+    const CANCEL_CMD_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b13";
+    const DENY_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b14";
+    const REJECT_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b15";
+
+    let mut c1 = engine.client();
+    c1.expect_hello_and_first_quote();
+    // 1. Resting limit buy that will fill while nobody is connected.
+    c1.send(&submit(FILL_ID, "SIM-001", "buy", "1", "99.75"));
+    // 2. Resting limit buy that we immediately cancel before disconnecting.
+    c1.send(&submit(CANCEL_ORDER_ID, "SIM-001", "buy", "1", "50.00"));
+    c1.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Accepted,
+                    ..
+                } if command_id == CANCEL_ORDER_ID
+            )
+        })
+    });
+    // Send cancel, denied submit (exceeds balance), and rejected stop-in-market, then disconnect immediately.
+    c1.send(&GatewayMessage::CancelOrder {
+        command_id: CANCEL_CMD_ID.into(),
+        account: "SIM-001".into(),
+        order_command_id: CANCEL_ORDER_ID.into(),
+    });
+    c1.send(&submit(DENY_ID, "SIM-001", "buy", "20000", "99.00"));
+    c1.send(&GatewayMessage::SubmitOrder {
+        command_id: REJECT_ID.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "stop".into(),
+        quantity: "1".into(),
+        price: None,
+        trigger_price: Some("100.25".into()),
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    });
+    drop(c1);
+
+    // Wait for the scripted price drop to fill FILL_ID while nobody is connected.
+    std::thread::sleep(Duration::from_millis(700));
+
+    let mut c2 = reconnect_after_replay(&engine);
+
+    // Filled order: snapshot with status=filled, reason=None, command_status=done.
+    let filled = query_cmd(&mut c2, FILL_ID, "SIM-001");
+    assert!(
+        matches!(
+            filled.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Filled,
+                    reason: None,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: status_id,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == FILL_ID && status_id == FILL_ID && account == "SIM-001"
+        ),
+        "filled query: {filled:?}"
+    );
+
+    // Canceled order: snapshot with status=canceled, reason=None, command_status=done.
+    let canceled = query_cmd(&mut c2, CANCEL_ORDER_ID, "SIM-001");
+    assert!(
+        matches!(
+            canceled.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Canceled,
+                    reason: None,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: status_id,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == CANCEL_ORDER_ID && status_id == CANCEL_ORDER_ID && account == "SIM-001"
+        ),
+        "canceled query: {canceled:?}"
+    );
+
+    // Denied order: snapshot with status=denied, reason=Some(non-empty), command_status=done.
+    let denied = query_cmd(&mut c2, DENY_ID, "SIM-001");
+    assert!(
+        matches!(
+            denied.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Denied,
+                    reason: Some(reason),
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: status_id,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == DENY_ID && !reason.is_empty() && status_id == DENY_ID && account == "SIM-001"
+        ),
+        "denied query: {denied:?}"
+    );
+
+    // Rejected order: snapshot with status=rejected, reason=Some(non-empty), command_status=done.
+    let rejected = query_cmd(&mut c2, REJECT_ID, "SIM-001");
+    assert!(
+        matches!(
+            rejected.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Rejected,
+                    reason: Some(reason),
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: status_id,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == REJECT_ID && reason.contains("in the market") && status_id == REJECT_ID && account == "SIM-001"
+        ),
+        "rejected query: {rejected:?}"
+    );
+}
+
+#[test]
+fn query_command_reports_server_and_node_refusals_and_replaces_refusal_on_acceptance() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("engine.json");
+    std::fs::write(
+        &cfg,
+        r#"{"accounts":[
+            {"id":"SIM-001","oms":"hedging","currency":"USD","starting_balance":"1000000"},
+            {"id":"SIM-002","oms":"netting","currency":"USD","starting_balance":"1000000"}
+        ],"instruments":[
+            {"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD","start_price":"100.00","top_size":"10"}
+        ]}"#,
+    )
+    .unwrap();
+    let engine = Engine::spawn_in(
+        dir,
+        &["--interval-ms", "100", "--config", cfg.to_str().unwrap()],
+    );
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+
+    const SRV_MALFORMED: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b21";
+    const SRV_DECODE_VAL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b22";
+    const SRV_ACCOUNT: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b23";
+    const SRV_SYMBOL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b24";
+    const SRV_GRID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b25";
+    const NODE_POS: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b26";
+    const NODE_UNSUP: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b27";
+    const NODE_MIXED: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b28";
+    const REUSED_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b29";
+    const OPEN_LONG: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b2a";
+    const OPEN_SHORT: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b2b";
+    const SET_NETTING: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b2c";
+
+    // Server refusals: malformed, decode invalid_value, unknown_account, unknown_symbol, grid invalid_value.
+    c.send_raw(&format!(
+        r#"{{"v":1,"type":"submit_order","command_id":"{SRV_MALFORMED}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.75"}}"#
+    ));
+    c.send_raw(&format!(
+        r#"{{"v":1,"type":"submit_order","command_id":"{SRV_DECODE_VAL}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"limit","quantity":"0","price":"99.75","stop_in_market":"reject"}}"#
+    ));
+    c.send(&submit(SRV_ACCOUNT, "NO-SUCH", "buy", "1", "99.75"));
+    c.send(&GatewayMessage::SubmitOrder {
+        command_id: SRV_SYMBOL.into(),
+        account: "SIM-001".into(),
+        symbol: "NOPE".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: "1".into(),
+        price: Some("99.75".into()),
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    });
+    c.send(&submit(SRV_GRID, "SIM-001", "buy", "1", "99.10"));
+    // Node refusal: unknown_position.
+    c.send(&GatewayMessage::ClosePosition {
+        command_id: NODE_POS.into(),
+        account: "SIM-001".into(),
+        position_id: "P-MISSING".into(),
+    });
+    // Open a mixed position on hedging SIM-001, then switch SIM-001 to netting to test unsupported_order & mixed_position.
+    for (id, side) in [(OPEN_LONG, "buy"), (OPEN_SHORT, "sell")] {
+        c.send(&GatewayMessage::SubmitOrder {
+            command_id: id.into(),
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            side: side.into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: StopInMarket::Reject,
+            custody: Custody::Venue,
+        });
+    }
+    c.read_until(Duration::from_secs(10), |m| {
+        m.iter()
+            .filter(|x| {
+                matches!(
+                    x,
+                    EngineMessage::OrderEvent {
+                        event: OrderEventKind::Filled,
+                        ..
+                    }
+                )
+            })
+            .count()
+            >= 2
+    });
+    c.send(&GatewayMessage::SetAccountSettings {
+        command_id: SET_NETTING.into(),
+        account: "SIM-001".into(),
+        settings: [("position_mode".into(), "netting".into())].into(),
+    });
+    c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::AccountSettings {
+                    command_id: Some(id),
+                    ..
+                } if id == SET_NETTING
+            )
+        })
+    });
+    // Node refusal: unsupported_order (stop_limit in netting).
+    c.send(&GatewayMessage::SubmitOrder {
+        command_id: NODE_UNSUP.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "stop_limit".into(),
+        quantity: "1".into(),
+        price: Some("101.25".into()),
+        trigger_price: Some("101.00".into()),
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    });
+    // Node refusal: mixed_position (market submit on mixed virtual position).
+    c.send(&GatewayMessage::SubmitOrder {
+        command_id: NODE_MIXED.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "market".into(),
+        quantity: "1".into(),
+        price: None,
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    });
+    // Drain the node errors before querying.
+    c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::Error {
+                    command_id: Some(id),
+                    ..
+                } if id == NODE_MIXED
+            )
+        })
+    });
+
+    for (id, acc, expected) in [
+        (SRV_MALFORMED, "SIM-001", ErrorCode::Malformed),
+        (SRV_DECODE_VAL, "SIM-001", ErrorCode::InvalidValue),
+        (SRV_ACCOUNT, "NO-SUCH", ErrorCode::UnknownAccount),
+        (SRV_SYMBOL, "SIM-001", ErrorCode::UnknownSymbol),
+        (SRV_GRID, "SIM-001", ErrorCode::InvalidValue),
+        (NODE_POS, "SIM-001", ErrorCode::UnknownPosition),
+        (NODE_UNSUP, "SIM-001", ErrorCode::UnsupportedOrder),
+        (NODE_MIXED, "SIM-001", ErrorCode::MixedPosition),
+    ] {
+        let ans = query_cmd(&mut c, id, acc);
+        assert!(
+            matches!(
+                ans.as_slice(),
+                [EngineMessage::CommandStatus {
+                    command_id,
+                    account,
+                    state: CommandState::Refused,
+                    code: Some(code),
+                    message: Some(msg),
+                }] if command_id == id && account == acc && *code == expected && !msg.is_empty()
+            ),
+            "refusal query for {id}: {ans:?}"
+        );
+        // Wrong account gets not_received and leaks nothing.
+        let wrong = query_cmd(&mut c, id, "SIM-002");
+        assert_eq!(
+            wrong,
+            vec![EngineMessage::CommandStatus {
+                command_id: id.into(),
+                account: "SIM-002".into(),
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }],
+            "wrong account for refused {id}: {wrong:?}"
+        );
+    }
+
+    // Refused command id can be reused and accepted; later acceptance replaces the refusal,
+    // and a repeat or conflicting reuse never overwrites the accepted command.
+    c.send(&GatewayMessage::SubmitOrder {
+        command_id: REUSED_ID.into(),
+        account: "SIM-002".into(),
+        symbol: "NOPE".into(),
+        side: "buy".into(),
+        order_type: "limit".into(),
+        quantity: "1".into(),
+        price: Some("50.00".into()),
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    });
+    c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::Error {
+                    command_id: Some(id),
+                    ..
+                } if id == REUSED_ID
+            )
+        })
+    });
+    let refused = query_cmd(&mut c, REUSED_ID, "SIM-002");
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [EngineMessage::CommandStatus {
+                state: CommandState::Refused,
+                code: Some(ErrorCode::UnknownSymbol),
+                ..
+            }]
+        ),
+        "{refused:?}"
+    );
+    // Now accept REUSED_ID on SIM-002.
+    c.send(&submit(REUSED_ID, "SIM-002", "buy", "1", "50.00"));
+    c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Accepted,
+                    ..
+                } if command_id == REUSED_ID
+            )
+        })
+    });
+    // Send a duplicate and a conflicting reuse (different account) — neither may overwrite REUSED_ID.
+    c.send(&submit(REUSED_ID, "SIM-002", "buy", "1", "50.00"));
+    c.send(&submit(REUSED_ID, "SIM-001", "buy", "1", "50.00"));
+    c.read_until(Duration::from_secs(5), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::Error {
+                    command_id: Some(id),
+                    code: ErrorCode::InvalidValue,
+                    ..
+                } if id == REUSED_ID
+            )
+        })
+    });
+    let accepted = query_cmd(&mut c, REUSED_ID, "SIM-002");
+    assert!(
+        matches!(
+            accepted.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Accepted,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: sid,
+                    account,
+                    state: CommandState::InProgress,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == REUSED_ID && sid == REUSED_ID && account == "SIM-002"
+        ),
+        "accepted query after reuse + conflicts: {accepted:?}"
+    );
+}
+
+#[test]
+fn query_command_handles_never_sent_wrong_account_wrong_kind_and_behind_submit() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "100"]);
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+
+    const NEVER: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b31";
+    const BEHIND: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b32";
+    const CANCEL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b33";
+    const CLX: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b34";
+    const SETTINGS: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b35";
+
+    // Never sent -> not_received.
+    assert_eq!(
+        query_cmd(&mut c, NEVER, "SIM-001"),
+        vec![EngineMessage::CommandStatus {
+            command_id: NEVER.into(),
+            account: "SIM-001".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        }]
+    );
+
+    // Query sent right behind its submit on the same connection sees the command as in_progress
+    // (never not_received), ordered after command_received.
+    c.send(&submit(BEHIND, "SIM-001", "buy", "1", "50.00"));
+    c.send(&GatewayMessage::QueryCommand {
+        command_id: BEHIND.into(),
+        account: "SIM-001".into(),
+    });
+    let after = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::CommandStatus { command_id, .. } if command_id == BEHIND
+            )
+        })
+    });
+    assert!(
+        after.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, duplicate: false, .. } if command_id == BEHIND
+        )),
+        "command_received must precede query answer: {after:?}"
+    );
+    assert!(
+        after.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandStatus {
+                command_id,
+                account,
+                state: CommandState::InProgress,
+                code: None,
+                message: None,
+            } if command_id == BEHIND && account == "SIM-001"
+        )),
+        "query behind submit must be in_progress (never not_received): {after:?}"
+    );
+    // Once NautilusTrader accepts the resting order, a follow-up query returns its snapshot + in_progress.
+    if !after.iter().any(|m| {
+        matches!(
+            m,
+            EngineMessage::OrderEvent {
+                command_id,
+                event: OrderEventKind::Accepted,
+                ..
+            } if command_id == BEHIND
+        )
+    }) {
+        c.read_until(Duration::from_secs(10), |m| {
+            m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::OrderEvent {
+                        command_id,
+                        event: OrderEventKind::Accepted,
+                        ..
+                    } if command_id == BEHIND
+                )
+            })
+        });
+    }
+    let after_accept = query_cmd(&mut c, BEHIND, "SIM-001");
+    assert!(
+        matches!(
+            after_accept.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Accepted,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: sid,
+                    account,
+                    state: CommandState::InProgress,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == BEHIND && sid == BEHIND && account == "SIM-001"
+        ),
+        "accepted resting order query: {after_accept:?}"
+    );
+
+    // Wrong account for live order -> not_received, no snapshot leaked.
+    assert_eq!(
+        query_cmd(&mut c, BEHIND, "SIM-002"),
+        vec![EngineMessage::CommandStatus {
+            command_id: BEHIND.into(),
+            account: "SIM-002".into(),
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        }]
+    );
+
+    // Non-submit/close/keep commands: cancel_order, panic_close, set_account_settings -> error invalid_state.
+    c.send(&GatewayMessage::CancelOrder {
+        command_id: CANCEL.into(),
+        account: "SIM-001".into(),
+        order_command_id: BEHIND.into(),
+    });
+    c.send(&GatewayMessage::PanicClose {
+        command_id: CLX.into(),
+        accounts: vec!["SIM-001".into()],
+    });
+    c.send(&GatewayMessage::SetAccountSettings {
+        command_id: SETTINGS.into(),
+        account: "SIM-001".into(),
+        settings: [("warnings_confirm".into(), "off".into())].into(),
+    });
+    c.read_until(Duration::from_secs(10), |m| {
+        let canceled = m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Canceled,
+                    ..
+                } if command_id == BEHIND
+            )
+        });
+        let clx_done = m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::ClxSummary {
+                    command_id,
+                    last: true,
+                    ..
+                } if command_id == CLX
+            )
+        });
+        let settings_done = m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::AccountSettings {
+                    command_id: Some(id),
+                    ..
+                } if id == SETTINGS
+            )
+        });
+        canceled && clx_done && settings_done
+    });
+
+    for id in [CANCEL, CLX, SETTINGS] {
+        let ans = query_cmd(&mut c, id, "SIM-001");
+        assert!(
+            matches!(
+                ans.as_slice(),
+                [EngineMessage::Error {
+                    command_id: Some(err_id),
+                    code: ErrorCode::InvalidState,
+                    ..
+                }] if err_id == id
+            ),
+            "non-queryable {id} must answer error invalid_state: {ans:?}"
+        );
+        // On another account, still not_received (never reveals the other account's command).
+        assert_eq!(
+            query_cmd(&mut c, id, "SIM-002"),
+            vec![EngineMessage::CommandStatus {
+                command_id: id.into(),
+                account: "SIM-002".into(),
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }]
+        );
+    }
+}
+
+#[test]
+fn query_command_reports_converted_stop_and_market_order_while_disconnected() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "50"]);
+    const STOP_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b41";
+    let market_id = format!("{STOP_ID}{MARKET_ORDER_SUFFIX}");
+
+    let mut c1 = engine.client();
+    c1.expect_hello_and_first_quote();
+    // Submit a stop already in the market with stop_in_market=market and disconnect immediately.
+    c1.send(&GatewayMessage::SubmitOrder {
+        command_id: STOP_ID.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "stop".into(),
+        quantity: "1".into(),
+        price: None,
+        trigger_price: Some("100.25".into()),
+        stop_in_market: StopInMarket::Market,
+        custody: Custody::Venue,
+    });
+    drop(c1);
+
+    std::thread::sleep(Duration::from_millis(300));
+    let mut c2 = reconnect_after_replay(&engine);
+
+    // Querying the stop returns: conversion line(s), stop snapshot (rejected + reason), .m snapshot (filled), command_status done.
+    let ans = query_cmd(&mut c2, STOP_ID, "SIM-001");
+    assert!(
+        matches!(
+            ans.as_slice(),
+            [
+                EngineMessage::Conversion {
+                    stage: ConversionStage::Started,
+                    route: ConversionRoute::Direct,
+                    order_command_id,
+                    market_command_id,
+                    ..
+                },
+                EngineMessage::OrderSnapshot {
+                    command_id: stop_cid,
+                    status: OrderStatus::Rejected,
+                    reason: Some(_),
+                    ..
+                },
+                EngineMessage::OrderSnapshot {
+                    command_id: mkt_cid,
+                    status: OrderStatus::Filled,
+                    reason: None,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: status_id,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if order_command_id == STOP_ID
+                && market_command_id == &market_id
+                && stop_cid == STOP_ID
+                && mkt_cid == &market_id
+                && status_id == STOP_ID
+                && account == "SIM-001"
+        ),
+        "converted stop query: {ans:?}"
+    );
+
+    // Querying <command_id>.m by itself returns its snapshot and command_status done.
+    let mkt = query_cmd(&mut c2, &market_id, "SIM-001");
+    assert!(
+        matches!(
+            mkt.as_slice(),
+            [
+                EngineMessage::OrderSnapshot {
+                    command_id,
+                    status: OrderStatus::Filled,
+                    reason: None,
+                    ..
+                },
+                EngineMessage::CommandStatus {
+                    command_id: sid,
+                    account,
+                    state: CommandState::Done,
+                    code: None,
+                    message: None,
+                }
+            ] if command_id == &market_id && sid == &market_id && account == "SIM-001"
+        ),
+        "market conversion query: {mkt:?}"
+    );
+}
+
+#[test]
+fn query_command_logs_command_skips_exit_after_receive_fault_and_stays_whole_during_live_fills() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Part A: query_command is written to --command-log and does NOT fire --fault exit-after-receive.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("commands.ndjson");
+        let engine = Engine::spawn_in(
+            dir,
+            &[
+                "--interval-ms",
+                "100",
+                "--command-log",
+                log.to_str().unwrap(),
+                "--fault",
+                "exit-after-receive",
+            ],
+        );
+        let mut c = engine.client();
+        c.expect_hello_and_first_quote();
+        let ans = query_cmd(&mut c, ID1, "SIM-001");
+        assert_eq!(
+            ans,
+            vec![EngineMessage::CommandStatus {
+                command_id: ID1.into(),
+                account: "SIM-001".into(),
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }]
+        );
+        // Engine is still alive (ping succeeds) and the query was logged.
+        c.send(&GatewayMessage::Ping { nonce: 7 });
+        let pong = c.read_until(Duration::from_secs(5), |m| {
+            m.contains(&EngineMessage::Pong { nonce: 7 })
+        });
+        assert!(pong.contains(&EngineMessage::Pong { nonce: 7 }));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(logged.contains("\"type\":\"query_command\""), "{logged}");
+        assert!(logged.contains(ID1), "{logged}");
+    }
+
+    // Part B: while live partial fills and final fill of an order arrive across ticks,
+    // every query_command answer arrives whole (no OrderEvent of the same command between its parts).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("syn.txt");
+        // Marketable limit larger than top_size (2) fills 2 per tick across 5 ticks!
+        std::fs::write(
+            &script,
+            "100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n100.00 2\n",
+        )
+        .unwrap();
+        let script_arg = format!("SYN={}", script.display());
+        let engine = Engine::spawn_in(dir, &["--interval-ms", "40", "--script", &script_arg]);
+        let mut c = engine.client();
+        c.expect_hello_and_first_quote();
+        c.send(&submit(ID2, "SIM-001", "buy", "10", "100.25"));
+        for _ in 0..8 {
+            c.send(&GatewayMessage::QueryCommand {
+                command_id: ID2.into(),
+                account: "SIM-001".into(),
+            });
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let all = c.read_until(Duration::from_secs(10), |m| {
+            let filled = m.iter().any(|x| {
+                matches!(
+                    x,
+                    EngineMessage::OrderEvent {
+                        command_id,
+                        event: OrderEventKind::Filled,
+                        ..
+                    } if command_id == ID2
+                )
+            });
+            let statuses = m
+                .iter()
+                .filter(|x| {
+                    matches!(
+                        x,
+                        EngineMessage::CommandStatus { command_id, .. } if command_id == ID2
+                    )
+                })
+                .count();
+            filled && statuses >= 8
+        });
+        // Every OrderSnapshot of ID2 must be immediately followed by CommandStatus of ID2 (no live event of ID2 in between).
+        let id2_lines: Vec<&EngineMessage> = all
+            .iter()
+            .filter(|m| match m {
+                EngineMessage::OrderSnapshot { command_id, .. }
+                | EngineMessage::OrderEvent { command_id, .. }
+                | EngineMessage::CommandStatus { command_id, .. }
+                | EngineMessage::CommandReceived { command_id, .. } => command_id == ID2,
+                _ => false,
+            })
+            .collect();
+        let mut snap_count = 0;
+        for (i, msg) in id2_lines.iter().enumerate() {
+            if matches!(msg, EngineMessage::OrderSnapshot { .. }) {
+                snap_count += 1;
+                assert!(
+                    matches!(
+                        id2_lines.get(i + 1),
+                        Some(EngineMessage::CommandStatus { .. })
+                    ),
+                    "live line interleaved inside query answer at {i}: {id2_lines:?}"
+                );
+            }
+        }
+        assert!(snap_count >= 1, "expected query snapshots: {id2_lines:?}");
+    }
 }

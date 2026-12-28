@@ -785,6 +785,11 @@ pub enum NodeCommand {
     ReplayBarrier {
         reply: oneshot::Sender<()>,
     },
+    /// Answers what the engine knows of a submit, close or keep command, ordered with commands and output.
+    QueryCommand {
+        command_id: String,
+        account: String,
+    },
     /// Stop the node cleanly (state saved, cache database closed), then end the thread.
     Shutdown,
 }
@@ -1918,6 +1923,54 @@ fn balance_message(
     }))
 }
 
+/// Metadata attached to a node-emitted `Error` so `Shared::forward_report` remembers which account
+/// and command kind were refused.
+#[derive(Debug, Clone)]
+pub struct RefusalMeta {
+    pub account: String,
+    pub kind: CommandKind,
+}
+
+/// Node-side facts gathered for a `query_command`, evaluated in order with commands and forwarded
+/// through `node.output` so `Shared::forward_report` combines them with remembered state and sends
+/// the answer whole without interleaving live lines.
+#[derive(Debug)]
+pub struct QueryAnswer {
+    pub command_id: String,
+    pub account: String,
+    pub is_market_query: bool,
+    /// Known in `registry.commands` for `account` as a kind other than submit, close or keep.
+    pub wrong_kind: bool,
+    /// Known in `registry.commands` as belonging to another account.
+    pub other_account: bool,
+    /// Reserved in `registry.commands` as a submit, close or keep for `account`.
+    pub reserved_for_account: bool,
+    /// An active intent leg, an active conversion (`Queued`/`Waiting`/`MarketQueued`), or an order
+    /// of the command that has not ended.
+    pub in_progress: bool,
+    /// Authoritative snapshots from NautilusTrader's cache (closed ones and `<id>.m` included).
+    pub snapshots: Vec<EngineMessage>,
+    /// `client_order_id`s of closed orders in `snapshots`.
+    pub closed_orders: Vec<String>,
+}
+
+/// Items flowing from the node thread to `Shared::forward_report` in strict FIFO order.
+#[derive(Debug)]
+pub enum NodeEvent {
+    Report(Box<NodeReport>),
+    Refusal {
+        message: Box<EngineMessage>,
+        meta: RefusalMeta,
+    },
+    Query(Box<QueryAnswer>),
+}
+
+impl From<NodeReport> for NodeEvent {
+    fn from(report: NodeReport) -> Self {
+        Self::Report(Box::new(report))
+    }
+}
+
 /// An event and its authoritative snapshot travel as one item, so reconnect cannot split them.
 #[derive(Debug)]
 pub struct NodeReport {
@@ -1942,7 +1995,7 @@ impl ReportView for NodeReport {
 
 #[derive(Clone)]
 pub enum Output {
-    Node(mpsc::UnboundedSender<NodeReport>),
+    Node(mpsc::UnboundedSender<NodeEvent>),
     #[cfg(test)]
     Test(mpsc::UnboundedSender<EngineMessage>),
 }
@@ -1953,11 +2006,11 @@ impl Output {
     fn deliver(&self, message: EngineMessage, snapshot: Option<EngineMessage>) -> Result<(), ()> {
         match self {
             Self::Node(tx) => tx
-                .send(NodeReport {
+                .send(NodeEvent::Report(Box::new(NodeReport {
                     message,
                     snapshot,
                     acknowledgement: None,
-                })
+                })))
                 .map_err(|_| ()),
             #[cfg(test)]
             Self::Test(tx) => tx.send(message).map_err(|_| ()),
@@ -1970,14 +2023,36 @@ impl Output {
     ) -> Result<(), ()> {
         match self {
             Self::Node(tx) => tx
-                .send(NodeReport {
+                .send(NodeEvent::Report(Box::new(NodeReport {
                     message,
                     snapshot: None,
                     acknowledgement: Some(reply),
-                })
+                })))
                 .map_err(|_| ()),
             #[cfg(test)]
             Self::Test(_) => panic!("settings acknowledgements require the node report queue"),
+        }
+    }
+    fn refuse(&self, message: EngineMessage, account: &str, kind: CommandKind) -> Result<(), ()> {
+        match self {
+            Self::Node(tx) => tx
+                .send(NodeEvent::Refusal {
+                    message: Box::new(message),
+                    meta: RefusalMeta {
+                        account: account.to_owned(),
+                        kind,
+                    },
+                })
+                .map_err(|_| ()),
+            #[cfg(test)]
+            Self::Test(tx) => tx.send(message).map_err(|_| ()),
+        }
+    }
+    fn query(&self, answer: QueryAnswer) -> Result<(), ()> {
+        match self {
+            Self::Node(tx) => tx.send(NodeEvent::Query(Box::new(answer))).map_err(|_| ()),
+            #[cfg(test)]
+            Self::Test(_) => Ok(()),
         }
     }
     fn report(
@@ -1996,7 +2071,7 @@ impl Output {
 pub struct NodeThread {
     pub commands: mpsc::UnboundedSender<NodeCommand>,
     /// Quotes and translated order events, in emission order.
-    pub output: mpsc::UnboundedReceiver<NodeReport>,
+    pub output: mpsc::UnboundedReceiver<NodeEvent>,
     /// Resolves when the node is running and the first quote is out, or with the startup error.
     pub ready: oneshot::Receiver<Result<(), ReadyError>>,
     /// Resolves if the node run loop ends (normally or with an error).
@@ -3250,6 +3325,20 @@ async fn driver(
                         NodeCommand::ReplayBarrier { reply } => {
                             let _ = out.deliver_acknowledged(EngineMessage::ReplayDone, reply);
                         }
+                        NodeCommand::QueryCommand {
+                            command_id,
+                            account,
+                        } => {
+                            let answer = build_query_answer(
+                                command_id,
+                                account,
+                                &commands,
+                                &cache.borrow(),
+                                &meta,
+                                &intents,
+                            );
+                            let _ = out.query(answer);
+                        }
                         NodeCommand::Shutdown => {
                             handle.stop();
                             return;
@@ -4304,19 +4393,25 @@ pub fn reject(spec: &SubmitSpec, out: &Output, message: String) {
         registry.commands.remove(&command_key(&spec.command_id));
         registry.orders.remove(&spec.client_order_id);
     }
-    let _ = out.send(EngineMessage::Error {
-        command_id: Some(spec.command_id.clone()),
-        code: ErrorCode::InvalidValue,
-        message,
-    });
+    let _ = out.refuse(
+        EngineMessage::Error {
+            command_id: Some(spec.command_id.clone()),
+            code: ErrorCode::InvalidValue,
+            message,
+        },
+        &spec.account.name,
+        CommandKind::Submit,
+    );
 }
 
 /// Answers a cancel or modify that never reached NautilusTrader with `error` and releases its reservation and
 /// its place as the order's command in flight.
+#[allow(clippy::too_many_arguments)]
 fn refuse(
     commands: &Commands,
     command_id: &str,
     client_order_id: &str,
+    account: &str,
     kind: CommandKind,
     out: &Output,
     code: ErrorCode,
@@ -4341,17 +4436,22 @@ fn refuse(
             }
         }
     }
-    let _ = out.send(EngineMessage::Error {
-        command_id: Some(command_id.to_owned()),
-        code,
-        message,
-    });
+    let _ = out.refuse(
+        EngineMessage::Error {
+            command_id: Some(command_id.to_owned()),
+            code,
+            message,
+        },
+        account,
+        kind,
+    );
 }
 
 fn refuse_if_intent(
     commands: &Commands,
     command_id: &str,
     client_order_id: &str,
+    account: &str,
     kind: CommandKind,
     out: &Output,
 ) -> bool {
@@ -4366,6 +4466,7 @@ fn refuse_if_intent(
             commands,
             command_id,
             client_order_id,
+            account,
             kind,
             out,
             ErrorCode::InvalidState,
@@ -4387,6 +4488,7 @@ fn refuse_if_converting(
     commands: &Commands,
     command_id: &str,
     client_order_id: &str,
+    account: &str,
     kind: CommandKind,
     out: &Output,
 ) -> bool {
@@ -4399,6 +4501,7 @@ fn refuse_if_converting(
             commands,
             command_id,
             client_order_id,
+            account,
             kind,
             out,
             ErrorCode::InvalidState,
@@ -4437,6 +4540,7 @@ fn cancel(
         &spec.commands,
         &spec.command_id,
         &spec.client_order_id,
+        &spec.account.name,
         CommandKind::Cancel,
         out,
     ) {
@@ -4446,6 +4550,7 @@ fn cancel(
         &spec.commands,
         &spec.command_id,
         &spec.client_order_id,
+        &spec.account.name,
         CommandKind::Cancel,
         out,
     ) {
@@ -4460,6 +4565,7 @@ fn cancel(
             &spec.commands,
             &spec.command_id,
             &spec.client_order_id,
+            &spec.account.name,
             CommandKind::Cancel,
             out,
             ErrorCode::InvalidState,
@@ -4475,6 +4581,7 @@ fn cancel(
                 &spec.commands,
                 &spec.command_id,
                 &spec.client_order_id,
+                &spec.account.name,
                 CommandKind::Cancel,
                 out,
                 code,
@@ -4661,11 +4768,15 @@ fn cancel_external(spec: &CancelSpec, authority: Authority, env: &ClxEnv) {
             registry(&spec.commands)
                 .commands
                 .remove(&command_key(&spec.command_id));
-            let _ = env.out.send(EngineMessage::Error {
-                command_id: Some(spec.command_id.clone()),
-                code,
-                message,
-            });
+            let _ = env.out.refuse(
+                EngineMessage::Error {
+                    command_id: Some(spec.command_id.clone()),
+                    code,
+                    message,
+                },
+                &spec.account.name,
+                CommandKind::CancelExternal,
+            );
             return;
         }
     };
@@ -4732,6 +4843,7 @@ fn modify(
         &spec.commands,
         &spec.command_id,
         &spec.client_order_id,
+        &spec.account.name,
         CommandKind::Modify,
         out,
     ) {
@@ -4741,6 +4853,7 @@ fn modify(
         &spec.commands,
         &spec.command_id,
         &spec.client_order_id,
+        &spec.account.name,
         CommandKind::Modify,
         out,
     ) {
@@ -4755,6 +4868,7 @@ fn modify(
             &spec.commands,
             &spec.command_id,
             &spec.client_order_id,
+            &spec.account.name,
             CommandKind::Modify,
             out,
             ErrorCode::InvalidState,
@@ -4770,6 +4884,7 @@ fn modify(
                 &spec.commands,
                 &spec.command_id,
                 &spec.client_order_id,
+                &spec.account.name,
                 CommandKind::Modify,
                 out,
                 code,
@@ -4899,6 +5014,19 @@ fn order_snapshot(order: &OrderAny, meta: &OrderMeta) -> Result<EngineMessage, S
     }
     let closes_position = closing_position(order, meta);
     let custody = custody_as_of(order);
+    let reason =
+        match order.status() {
+            OrderStatus::Denied | OrderStatus::Rejected => order
+                .events()
+                .into_iter()
+                .rev()
+                .find_map(|event| match event {
+                    OrderEventAny::Denied(e) => Some(e.reason.to_string()),
+                    OrderEventAny::Rejected(e) => Some(e.reason.to_string()),
+                    _ => None,
+                }),
+            _ => None,
+        };
     let last = order.last_event().clone().into_boxed();
     Ok(EngineMessage::OrderSnapshot {
         command_id: meta.command_id.clone(),
@@ -4944,9 +5072,250 @@ fn order_snapshot(order: &OrderAny, meta: &OrderMeta) -> Result<EngineMessage, S
         .then_some(meta.stop_in_market),
         reduce_only: order.is_reduce_only() || closes_position.is_some(),
         closes_position,
+        reason,
         ts_event: last.ts_event().as_u64(),
         ts_init: last.ts_init().as_u64(),
     })
+}
+
+fn is_conversion_active(conversion: &Conversion) -> bool {
+    matches!(
+        conversion,
+        Conversion::Queued { .. } | Conversion::Waiting { .. } | Conversion::MarketQueued { .. }
+    )
+}
+
+/// Gathers the node-side facts for a `query_command` without mutating any engine state.
+fn build_query_answer(
+    command_id: String,
+    account: String,
+    commands: &Commands,
+    cache: &nautilus_common::cache::Cache,
+    meta: &Meta,
+    intents: &[MarketIntent],
+) -> QueryAnswer {
+    let key = command_key(&command_id);
+    let base_key = key.strip_suffix(MARKET_ORDER_SUFFIX);
+    let is_market_query = base_key.is_some();
+    let market_key = (!is_market_query).then(|| format!("{key}{MARKET_ORDER_SUFFIX}"));
+
+    let (mut wrong_kind, mut other_account, mut reserved_for_account) = (false, false, false);
+    {
+        let r = registry(commands);
+        if let Some(entry) = r.commands.get(&key) {
+            match entry.kind {
+                CommandKind::Submit => {
+                    let owner = r
+                        .netting_commands
+                        .get(&key)
+                        .or_else(|| r.orders.get(&entry.client_order_id).map(|o| &o.account))
+                        .or_else(|| {
+                            r.orders
+                                .values()
+                                .find(|o| command_key(&o.command_id) == key)
+                                .map(|o| &o.account)
+                        });
+                    if owner.is_some_and(|a| a != &account) {
+                        other_account = true;
+                    } else if owner.is_some_and(|a| a == &account) {
+                        reserved_for_account = true;
+                    }
+                }
+                CommandKind::ClosePosition => {
+                    let owner = r
+                        .close_keys
+                        .get(&key)
+                        .map(|(a, _, _)| a)
+                        .or_else(|| r.netting_commands.get(&key))
+                        .or_else(|| r.orders.get(&entry.client_order_id).map(|o| &o.account))
+                        .or_else(|| {
+                            r.orders
+                                .values()
+                                .find(|o| command_key(&o.command_id) == key)
+                                .map(|o| &o.account)
+                        });
+                    if owner.is_some_and(|a| a != &account) {
+                        other_account = true;
+                    } else if owner.is_some_and(|a| a == &account) {
+                        reserved_for_account = true;
+                    }
+                }
+                CommandKind::Cancel | CommandKind::Modify => {
+                    let owner = r
+                        .orders
+                        .get(&entry.client_order_id)
+                        .map(|o| o.account.as_str());
+                    if owner == Some(account.as_str()) {
+                        wrong_kind = true;
+                    } else if owner.is_some() {
+                        other_account = true;
+                    }
+                }
+                CommandKind::CancelExternal => {
+                    let owner = serde_json::from_str::<(String, String)>(&entry.client_order_id)
+                        .ok()
+                        .map(|(a, _)| a);
+                    if owner.as_deref() == Some(account.as_str()) {
+                        wrong_kind = true;
+                    } else if owner.is_some() {
+                        other_account = true;
+                    }
+                }
+                CommandKind::PanicClose => {
+                    if let Some(accounts) = r.clx_accounts.get(&key) {
+                        if accounts.iter().any(|a| a == &account) {
+                            wrong_kind = true;
+                        } else {
+                            other_account = true;
+                        }
+                    }
+                }
+            }
+        } else if let Some(stop_key) = base_key
+            && let Some(stop_entry) = r.commands.get(stop_key)
+        {
+            let stop_owner = r
+                .orders
+                .get(&stop_entry.client_order_id)
+                .map(|o| o.account.as_str());
+            if stop_owner.is_some_and(|a| a != account.as_str()) {
+                other_account = true;
+            }
+        }
+    }
+
+    if other_account || wrong_kind {
+        return QueryAnswer {
+            command_id,
+            account,
+            is_market_query,
+            wrong_kind,
+            other_account,
+            reserved_for_account: false,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+        };
+    }
+
+    let mut in_progress = !is_market_query
+        && intents
+            .iter()
+            .any(|i| i.account.name == account && command_key(&i.command_id) == key && i.active());
+
+    let matches_cmd = |order_cmd: &str| {
+        let k = command_key(order_cmd);
+        k == key || market_key.as_deref() == Some(k.as_str())
+    };
+
+    let meta_table = meta.borrow();
+    if let Some(stop_key) = base_key
+        && meta_table.values().any(|m| {
+            m.account == account
+                && command_key(&m.command_id) == stop_key
+                && is_conversion_active(&m.conversion.borrow())
+        })
+    {
+        in_progress = true;
+    }
+
+    let mut collected: Vec<(bool, String, bool, EngineMessage)> = Vec::new();
+    for order in cache.orders(None, None, None, None, None) {
+        let cid = order.client_order_id();
+        if let Some(m) = meta_table.get(&cid) {
+            if m.account != account || !matches_cmd(&m.command_id) {
+                continue;
+            }
+            if !order.is_closed() {
+                in_progress = true;
+            }
+            if !is_market_query
+                && command_key(&m.command_id) == key
+                && is_conversion_active(&m.conversion.borrow())
+            {
+                in_progress = true;
+            }
+            if (order.status() != OrderStatus::Initialized || abandoned_primary(&order))
+                && let Ok(snap) = order_snapshot(&order, m)
+            {
+                collected.push((
+                    command_key(&m.command_id) != key,
+                    cid.to_string(),
+                    order.is_closed(),
+                    snap,
+                ));
+            }
+        } else if order.is_closed() {
+            // Closed orders restored from `cache_database` are skipped by `rebuild_orders`,
+            // so only `query_command` reads them directly from NautilusTrader's cache.
+            let Some(tags) = parse_order_tags(&order) else {
+                continue;
+            };
+            if tags.account.as_deref() != Some(account.as_str()) || !matches_cmd(&tags.command_id) {
+                continue;
+            }
+            if order.status() == OrderStatus::Initialized && !abandoned_primary(&order) {
+                continue;
+            }
+            let Ok(ty) = restored_order_type(&order) else {
+                continue;
+            };
+            let symbol = order.instrument_id().symbol.to_string();
+            let mut temp = OrderMeta::new(
+                &tags.command_id,
+                cid.as_str(),
+                commands,
+                &account,
+                &symbol,
+                ty,
+                tags.stop_in_market,
+            );
+            if held_by_emulator(&order)
+                || (order.is_primary()
+                    && order
+                        .exec_algorithm_id()
+                        .is_some_and(|id| id.as_str() == NETTING_ALGORITHM_ID))
+                || order
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, OrderEventAny::Emulated(_) | OrderEventAny::Released(_)))
+            {
+                temp = temp.held_locally();
+            }
+            temp.restored_position = cache
+                .position_id(&cid)
+                .and_then(|pid| cache.position(pid).map(|p| (pid.to_string(), p.entry)));
+            if let Ok(snap) = order_snapshot(&order, &temp) {
+                collected.push((
+                    command_key(&tags.command_id) != key,
+                    cid.to_string(),
+                    true,
+                    snap,
+                ));
+            }
+        }
+    }
+    collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut snapshots = Vec::with_capacity(collected.len());
+    let mut closed_orders = Vec::new();
+    for (_, cid, closed, snap) in collected {
+        if closed {
+            closed_orders.push(cid);
+        }
+        snapshots.push(snap);
+    }
+
+    QueryAnswer {
+        command_id,
+        account,
+        is_market_query,
+        wrong_kind,
+        other_account,
+        reserved_for_account,
+        in_progress,
+        snapshots,
+        closed_orders,
+    }
 }
 
 fn rebuild_orders(
@@ -5393,11 +5762,15 @@ fn close_refusal(
 /// Answers a `close_position` that never reached NautilusTrader with `error` and releases its reservation.
 fn refuse_close(spec: &CloseSpec, out: &Output, code: ErrorCode, message: String) {
     release_close(spec);
-    let _ = out.send(EngineMessage::Error {
-        command_id: Some(spec.command_id.clone()),
-        code,
-        message,
-    });
+    let _ = out.refuse(
+        EngineMessage::Error {
+            command_id: Some(spec.command_id.clone()),
+            code,
+            message,
+        },
+        &spec.account.name,
+        CommandKind::ClosePosition,
+    );
 }
 
 /// Releases the reservation of a close that never reached NautilusTrader.
@@ -5782,11 +6155,15 @@ fn refuse_intent(spec: &SubmitSpec, out: &Output, code: ErrorCode, message: Stri
     r.close_keys.remove(&command_key(&spec.command_id));
     r.orders.remove(&spec.client_order_id);
     drop(r);
-    let _ = out.send(EngineMessage::Error {
-        command_id: Some(spec.command_id.clone()),
-        code,
-        message,
-    });
+    let _ = out.refuse(
+        EngineMessage::Error {
+            command_id: Some(spec.command_id.clone()),
+            code,
+            message,
+        },
+        &spec.account.name,
+        CommandKind::Submit,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8386,17 +8763,23 @@ mod tests {
                     if commit { !full } else { full }
                 );
                 if commit {
-                    let projection = reports.try_recv().unwrap();
+                    let NodeEvent::Report(projection) = reports.try_recv().unwrap() else {
+                        panic!("expected report");
+                    };
                     assert!(
                         matches!(projection.message, EngineMessage::VirtualPosition { state, .. }
                         if state == if full { tickbrew_proto::VirtualState::Closed } else { tickbrew_proto::VirtualState::Open })
                     );
-                    let replay = reports.try_recv().unwrap();
+                    let NodeEvent::Report(replay) = reports.try_recv().unwrap() else {
+                        panic!("expected report");
+                    };
                     assert!(
                         matches!(replay.message, EngineMessage::PositionEvent { virtual_id, .. }
                         if virtual_id.is_some() != full)
                     );
-                    let mut committed = reports.try_recv().unwrap();
+                    let NodeEvent::Report(mut committed) = reports.try_recv().unwrap() else {
+                        panic!("expected report");
+                    };
                     assert_eq!(committed.message, EngineMessage::Pong { nonce: 42 });
                     assert!(finished.try_recv().is_err());
                     committed.acknowledgement.take().unwrap().send(()).unwrap();
@@ -10737,7 +11120,9 @@ mod tests {
             }
             let (out, mut rx) = mpsc::unbounded_channel();
             let out = Output::Test(out);
-            assert!(refuse_if_converting(&commands, "q", "O-1", kind, &out));
+            assert!(refuse_if_converting(
+                &commands, "q", "O-1", "SIM-001", kind, &out
+            ));
             match rx.try_recv().unwrap() {
                 EngineMessage::Error {
                     command_id,
@@ -10761,7 +11146,9 @@ mod tests {
                 .get_mut("O-1")
                 .unwrap()
                 .converting = false;
-            assert!(!refuse_if_converting(&commands, "q", "O-1", kind, &out));
+            assert!(!refuse_if_converting(
+                &commands, "q", "O-1", "SIM-001", kind, &out
+            ));
             assert!(rx.try_recv().is_err());
         }
     }
@@ -20769,5 +21156,576 @@ mod tests {
                 ..
             } if account == "SIM-001" && position_id == "P-restored" && virtual_id.as_deref() == Some("virtual-SYN")
         ));
+    }
+
+    #[test]
+    fn order_snapshot_carries_reason_only_for_denied_or_rejected_orders() {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        let mk_order = |client_id: &str, cmd_id: &str| {
+            let order = new_order(&OrderParams {
+                account: "SIM-001",
+                command_id: cmd_id,
+                closes_position: None,
+                stop_in_market: StopInMarket::Reject,
+                trader_id: TraderId::from("TICKBREW-001"),
+                strategy_id: StrategyId::from(STRATEGY_ID),
+                instrument_id: instrument_id("SYN", "SIM1"),
+                client_order_id: ClientOrderId::from(client_id),
+                side: OrderSide::Buy,
+                quantity: Quantity::from(1),
+                order_type: OrderType::Market,
+                price: None,
+                trigger_price: None,
+                emulation_trigger: None,
+                reduce_only: false,
+                init_id: UUID4::new(),
+                ts_init: UnixNanos::from(10u64),
+            })
+            .ok()
+            .unwrap();
+            clx.cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(ClientId::new("SIM1")), false)
+                .unwrap();
+            let m = OrderMeta::new(
+                cmd_id,
+                client_id,
+                &clx.commands,
+                "SIM-001",
+                "SYN",
+                OrderType::Market,
+                StopInMarket::Reject,
+            );
+            (order.client_order_id(), m)
+        };
+
+        let (denied_id, denied_meta) = mk_order("O-denied", "cmd-denied");
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Denied(
+                nautilus_model::events::OrderDenied::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    denied_id,
+                    "Insufficient balance".into(),
+                    UUID4::new(),
+                    UnixNanos::from(20u64),
+                    UnixNanos::from(20u64),
+                ),
+            ))
+            .unwrap();
+        let denied_snap =
+            order_snapshot(&clx.cache.borrow().order(&denied_id).unwrap(), &denied_meta).unwrap();
+        assert!(
+            matches!(
+                denied_snap,
+                EngineMessage::OrderSnapshot {
+                    status: WireStatus::Denied,
+                    reason: Some(ref r),
+                    ..
+                } if r == "Insufficient balance"
+            ),
+            "{denied_snap:?}"
+        );
+
+        let (rejected_id, rejected_meta) = mk_order("O-rejected", "cmd-rejected");
+        submitted(&clx.cache, rejected_id.as_str());
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Rejected(
+                nautilus_model::events::OrderRejected::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    rejected_id,
+                    AccountId::from("SIM1-001"),
+                    "venue refused".into(),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                    false,
+                    false,
+                ),
+            ))
+            .unwrap();
+        let rejected_snap = order_snapshot(
+            &clx.cache.borrow().order(&rejected_id).unwrap(),
+            &rejected_meta,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                rejected_snap,
+                EngineMessage::OrderSnapshot {
+                    status: WireStatus::Rejected,
+                    reason: Some(ref r),
+                    ..
+                } if r == "venue refused"
+            ),
+            "{rejected_snap:?}"
+        );
+
+        let (canceled_id, canceled_meta) = mk_order("O-canceled", "cmd-canceled");
+        submitted(&clx.cache, canceled_id.as_str());
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    canceled_id,
+                    UUID4::new(),
+                    UnixNanos::from(22u64),
+                    UnixNanos::from(22u64),
+                    false,
+                    None,
+                    Some(AccountId::from("SIM1-001")),
+                    None,
+                ),
+            ))
+            .unwrap();
+        let canceled_snap = order_snapshot(
+            &clx.cache.borrow().order(&canceled_id).unwrap(),
+            &canceled_meta,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                canceled_snap,
+                EngineMessage::OrderSnapshot {
+                    status: WireStatus::Canceled,
+                    reason: None,
+                    ..
+                }
+            ),
+            "{canceled_snap:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_command_netting_plan_running_and_reversal_with_unsent_second_leg() {
+        let _sent = capture_trading_commands();
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let clx = Clx::new(cache);
+        let out = Output::Node(out_tx);
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = crate::server::Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Arc::clone(&clx.commands),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let virtuals = intent_test_virtuals(&clx);
+        let settings = tickbrew_proto::AccountSettings {
+            reversal: tickbrew_proto::settings::Reversal::On,
+            ..Default::default()
+        };
+        const REV: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b51";
+        let mut intents = vec![];
+        start_intent(
+            &intent_test_spec(&clx, REV),
+            settings,
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &out,
+            &|| 10,
+            &|| 10,
+        );
+        // Forward all startup reports (CommandReceived + NettingPlan) with NO client connected.
+        while let Ok(ev) = out_rx.try_recv() {
+            shared.forward_report(ev);
+        }
+        // Leg 1 is Sent and submitted; leg 2 is Waiting -> plan is running (in_progress).
+        let leg1_id = intents[0].legs[0].order.client_order_id();
+        let leg2_id = intents[0].legs[1].wire.client_order_id.clone();
+        submitted(&clx.cache, leg1_id.as_str());
+
+        let (peer, socket) = tokio::net::UnixStream::pair().unwrap();
+        let owner = Arc::clone(&shared);
+        // Attach a live client slot via a channel so we read every exact wire line emitted by answer_query.
+        drop((peer, socket, owner));
+        let running = build_query_answer(
+            REV.into(),
+            "SIM-001".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &intents,
+        );
+        assert!(running.in_progress);
+        assert_eq!(running.snapshots.len(), 1);
+        let running_lines = shared.test_query_lines(running);
+        assert!(
+            matches!(
+                running_lines.as_slice(),
+                [
+                    EngineMessage::NettingPlan { command_id, legs, .. },
+                    EngineMessage::OrderSnapshot {
+                        command_id: snap_id,
+                        client_order_id,
+                        status: WireStatus::Submitted,
+                        reason: None,
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: status_id,
+                        account,
+                        state: tickbrew_proto::CommandState::InProgress,
+                        code: None,
+                        message: None,
+                    }
+                ] if command_id == REV
+                    && legs.len() == 2
+                    && snap_id == REV
+                    && client_order_id == leg1_id.as_str()
+                    && status_id == REV
+                    && account == "SIM-001"
+            ),
+            "running plan query: {running_lines:?}"
+        );
+
+        // Now leg 1 is rejected by the venue -> step_intent stops leg 2 as NotSent and drops the finished intent.
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Rejected(
+                nautilus_model::events::OrderRejected::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    leg1_id,
+                    AccountId::from("SIM1-001"),
+                    "venue refused close".into(),
+                    UUID4::new(),
+                    UnixNanos::from(21u64),
+                    UnixNanos::from(21u64),
+                    false,
+                    false,
+                ),
+            ))
+            .unwrap();
+        refresh_intents(
+            &mut intents,
+            &virtuals,
+            &clx.cache,
+            TraderId::from("TICKBREW-001"),
+            &clx.meta,
+            &out,
+            Duration::from_secs(1),
+            &|| 12,
+            &|| 12,
+            &clx.commands,
+            &Cell::new(false),
+        );
+        assert!(intents.is_empty(), "finished intent was dropped");
+        while let Ok(ev) = out_rx.try_recv() {
+            shared.forward_report(ev);
+        }
+
+        let finished = build_query_answer(
+            REV.into(),
+            "SIM-001".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &intents,
+        );
+        assert!(!finished.in_progress);
+        let finished_lines = shared.test_query_lines(finished);
+        assert!(
+            matches!(
+                finished_lines.as_slice(),
+                [
+                    EngineMessage::NettingPlan { command_id, .. },
+                    EngineMessage::OrderSnapshot {
+                        command_id: snap_id,
+                        client_order_id,
+                        status: WireStatus::Rejected,
+                        reason: Some(reason),
+                        ..
+                    },
+                    EngineMessage::NettingStatus {
+                        command_id: ns_id,
+                        legs,
+                        stopped: Some(stopped),
+                        ..
+                    },
+                    EngineMessage::CommandStatus {
+                        command_id: status_id,
+                        account,
+                        state: tickbrew_proto::CommandState::Done,
+                        code: None,
+                        message: None,
+                    }
+                ] if command_id == REV
+                    && snap_id == REV
+                    && client_order_id == leg1_id.as_str()
+                    && reason == "venue refused close"
+                    && ns_id == REV
+                    && legs.len() == 1
+                    && legs[0].client_order_id == leg2_id
+                    && legs[0].status == tickbrew_proto::NettingLegStatus::NotSent
+                    && stopped.contains("rejected")
+                    && status_id == REV
+                    && account == "SIM-001"
+            ),
+            "reversal with unsent second leg query: {finished_lines:?}"
+        );
+    }
+
+    #[test]
+    fn query_command_conversion_waiting_reports_in_progress_for_stop_and_dot_m() {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        const STOP_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b52";
+        let market_id = format!("{STOP_ID}{MARKET_ORDER_SUFFIX}");
+        let stop_cid = ClientOrderId::from("O-stop-wait");
+        let order = new_order(&OrderParams {
+            account: "SIM-001",
+            command_id: STOP_ID,
+            closes_position: None,
+            stop_in_market: StopInMarket::Market,
+            trader_id: TraderId::from("TICKBREW-001"),
+            strategy_id: StrategyId::from(STRATEGY_ID),
+            instrument_id: instrument_id("SYN", "SIM1"),
+            client_order_id: stop_cid,
+            side: OrderSide::Buy,
+            quantity: Quantity::from(1),
+            order_type: OrderType::Stop,
+            price: None,
+            trigger_price: Some(Price::from("101.00")),
+            emulation_trigger: None,
+            reduce_only: false,
+            init_id: UUID4::new(),
+            ts_init: UnixNanos::from(10u64),
+        })
+        .ok()
+        .unwrap();
+        clx.cache
+            .borrow_mut()
+            .add_order(order, None, Some(ClientId::new("SIM1")), false)
+            .unwrap();
+        submitted(&clx.cache, stop_cid.as_str());
+        // Close the stop (e.g. Canceled) so ONLY the conversion state keeps it in_progress!
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(
+                nautilus_model::events::OrderCanceled::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    stop_cid,
+                    UUID4::new(),
+                    UnixNanos::from(15u64),
+                    UnixNanos::from(15u64),
+                    false,
+                    None,
+                    Some(AccountId::from("SIM1-001")),
+                    None,
+                ),
+            ))
+            .unwrap();
+        {
+            let mut r = registry(&clx.commands);
+            r.commands.insert(
+                command_key(STOP_ID),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: stop_cid.to_string(),
+                },
+            );
+            r.orders.insert(
+                stop_cid.to_string(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: OrderType::Stop,
+                    closed: true,
+                    cancel: None,
+                    modify: None,
+                    converting: true,
+                    closes_position: None,
+                    close_origin: CloseOrigin::Client,
+                    command_id: STOP_ID.into(),
+                },
+            );
+        }
+        let m = OrderMeta::new(
+            STOP_ID,
+            stop_cid.as_str(),
+            &clx.commands,
+            "SIM-001",
+            "SYN",
+            OrderType::Stop,
+            StopInMarket::Market,
+        );
+        clx.meta.borrow_mut().insert(stop_cid, m);
+
+        for state in [
+            Conversion::Queued {
+                cause: STOP_ID.into(),
+                submit: false,
+            },
+            Conversion::Waiting {
+                cause: STOP_ID.into(),
+            },
+            Conversion::MarketQueued {
+                cause: STOP_ID.into(),
+            },
+        ] {
+            *clx.meta.borrow()[&stop_cid].conversion.borrow_mut() = state.clone();
+            let stop_ans = build_query_answer(
+                STOP_ID.into(),
+                "SIM-001".into(),
+                &clx.commands,
+                &clx.cache.borrow(),
+                &clx.meta,
+                &[],
+            );
+            assert!(
+                stop_ans.in_progress,
+                "stop must be in_progress for {state:?}"
+            );
+
+            // Querying `<command_id>.m` by itself before that order exists is also in_progress.
+            let mkt_ans = build_query_answer(
+                market_id.clone(),
+                "SIM-001".into(),
+                &clx.commands,
+                &clx.cache.borrow(),
+                &clx.meta,
+                &[],
+            );
+            assert!(
+                mkt_ans.in_progress && mkt_ans.snapshots.is_empty(),
+                ".m must be in_progress before market order exists for {state:?}: {mkt_ans:?}"
+            );
+
+            // Wrong account for `.m` never leaks conversion progress.
+            let wrong_ans = build_query_answer(
+                market_id.clone(),
+                "SIM-002".into(),
+                &clx.commands,
+                &clx.cache.borrow(),
+                &clx.meta,
+                &[],
+            );
+            assert!(wrong_ans.other_account && !wrong_ans.in_progress);
+        }
+
+        // Once conversion is Done (and no `.m` exists because aborted), stop is done and `.m` is not_received.
+        *clx.meta.borrow()[&stop_cid].conversion.borrow_mut() = Conversion::Done;
+        let stop_done = build_query_answer(
+            STOP_ID.into(),
+            "SIM-001".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &[],
+        );
+        assert!(!stop_done.in_progress);
+        let mkt_absent = build_query_answer(
+            market_id,
+            "SIM-001".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &[],
+        );
+        assert!(!mkt_absent.in_progress && mkt_absent.snapshots.is_empty());
+    }
+
+    #[test]
+    fn query_command_reads_closed_restored_orders_from_cache_without_meta_or_registry() {
+        let (cache, _) = cache_with_position(STRATEGY_ID);
+        let clx = Clx::new(cache);
+        const RESTORED_DENIED: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b53";
+        let cid = ClientOrderId::from("O-restored-denied");
+        let order = new_order(&OrderParams {
+            account: "SIM-001",
+            command_id: RESTORED_DENIED,
+            closes_position: None,
+            stop_in_market: StopInMarket::Reject,
+            trader_id: TraderId::from("TICKBREW-001"),
+            strategy_id: StrategyId::from(STRATEGY_ID),
+            instrument_id: instrument_id("SYN", "SIM1"),
+            client_order_id: cid,
+            side: OrderSide::Buy,
+            quantity: Quantity::from(1),
+            order_type: OrderType::Market,
+            price: None,
+            trigger_price: None,
+            emulation_trigger: None,
+            reduce_only: false,
+            init_id: UUID4::new(),
+            ts_init: UnixNanos::from(10u64),
+        })
+        .ok()
+        .unwrap();
+        clx.cache
+            .borrow_mut()
+            .add_order(order, None, Some(ClientId::new("SIM1")), false)
+            .unwrap();
+        clx.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Denied(
+                nautilus_model::events::OrderDenied::new(
+                    TraderId::from("TICKBREW-001"),
+                    StrategyId::from(STRATEGY_ID),
+                    instrument_id("SYN", "SIM1"),
+                    cid,
+                    "risk limit".into(),
+                    UUID4::new(),
+                    UnixNanos::from(20u64),
+                    UnixNanos::from(20u64),
+                ),
+            ))
+            .unwrap();
+        // Neither `meta` nor `registry` knows this closed order (simulating a cache_database restart).
+        assert!(clx.meta.borrow().is_empty());
+        assert!(registry(&clx.commands).commands.is_empty());
+
+        let ans = build_query_answer(
+            RESTORED_DENIED.into(),
+            "SIM-001".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &[],
+        );
+        assert!(!ans.in_progress);
+        assert!(
+            matches!(
+                ans.snapshots.as_slice(),
+                [EngineMessage::OrderSnapshot {
+                    command_id,
+                    account,
+                    status: WireStatus::Denied,
+                    reason: Some(reason),
+                    ..
+                }] if command_id == RESTORED_DENIED && account == "SIM-001" && reason == "risk limit"
+            ),
+            "{ans:?}"
+        );
+        // Wrong account sees nothing.
+        let wrong = build_query_answer(
+            RESTORED_DENIED.into(),
+            "SIM-002".into(),
+            &clx.commands,
+            &clx.cache.borrow(),
+            &clx.meta,
+            &[],
+        );
+        assert!(wrong.snapshots.is_empty() && !wrong.in_progress);
     }
 }
