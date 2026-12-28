@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, FromRequest, Request, State,
         ws::rejection::WebSocketUpgradeRejection,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
@@ -166,20 +166,15 @@ async fn ns_get(
     }
 }
 
-async fn ns_post(
-    State(gw): State<Arc<Gateway>>,
-    headers: HeaderMap,
-    uri: Uri,
-    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
-) -> Result<Response, ApiError> {
-    let caller = gw.authenticate(&headers, &uri, false)?;
-    let (module, sub, full) = gw.route(&uri)?;
-    // A module may demand a right before the body is looked at, so a malformed body cannot tell an unknown id
-    // from another user's resource.
+async fn ns_post(State(gw): State<Arc<Gateway>>, request: Request) -> Result<Response, ApiError> {
+    let caller = gw.authenticate(request.headers(), request.uri(), false)?;
+    let (module, sub, full) = gw.route(request.uri())?;
+    // A module may demand a right before the body is read or parsed, so an unauthorized caller gets 403
+    // regardless of the body and cannot tell unknown ids apart.
     if let Some(pre) = module.exec_precheck(&sub) {
         gw.access.authorize(&caller.user, &full, pre)?;
     }
-    let body = match body {
+    let body = match Bytes::from_request(request, &gw).await {
         Ok(body) => body,
         Err(error) if module.exec_body_rejection_is_invalid(&sub) => {
             return Err(ApiError::invalid(error.to_string()));

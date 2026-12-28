@@ -47,6 +47,8 @@ struct AccountEntry {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     users: Vec<User>,
+    #[serde(default)]
+    administrators: Vec<String>,
     accounts: Vec<AccountEntry>,
     instruments: Vec<InstrumentConfig>,
     #[serde(default)]
@@ -60,6 +62,8 @@ struct ConfigFile {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub users: Vec<User>,
+    /// Users allowed to administer the installation (never written to the engine's configuration).
+    pub administrators: Vec<String>,
     pub accounts: Vec<Account>,
     /// What the engine must be configured with: the accounts (without owners) and the instruments.
     pub engine: EngineConfig,
@@ -84,6 +88,7 @@ impl Config {
         let owners = ["alice", "bob"];
         Self {
             users: vec![user("alice"), user("bob")],
+            administrators: Vec::new(),
             accounts: engine
                 .accounts
                 .iter()
@@ -124,6 +129,18 @@ impl Config {
                 "duplicate token (user {})",
                 user.name
             );
+        }
+        let mut admins = std::collections::HashSet::new();
+        for admin in &file.administrators {
+            anyhow::ensure!(
+                !admin.is_empty(),
+                "administrators contains an empty user name"
+            );
+            anyhow::ensure!(
+                names.contains(admin),
+                "administrator {admin} is not a configured user"
+            );
+            anyhow::ensure!(admins.insert(admin), "duplicate administrator {admin}");
         }
         let mut ids = std::collections::HashSet::new();
         for account in &file.accounts {
@@ -192,6 +209,7 @@ impl Config {
                 .map_err(anyhow::Error::msg)?;
         }
         self.users = file.users;
+        self.administrators = file.administrators;
         self.accounts = file
             .accounts
             .iter()
@@ -593,5 +611,47 @@ mod tests {
         );
         let err = config.engine_process.handle.start().await.unwrap_err();
         assert!(!err.reason.is_empty());
+    }
+
+    #[test]
+    fn administrators_are_optional_validated_and_never_written_to_engine_config() {
+        let base = file(
+            r#"{"name":"a","token":"t1"},{"name":"b","token":"t2"}"#,
+            &acc("X", "a"),
+        );
+        let with_admins = |admins: &str| {
+            format!(
+                r#"{},"administrators":{admins}}}"#,
+                base.strip_suffix('}').unwrap()
+            )
+        };
+
+        // Absent or empty: allowed, nobody is an administrator.
+        let absent = load(&base).unwrap();
+        assert!(absent.administrators.is_empty());
+        let empty = load(&with_admins("[]")).unwrap();
+        assert!(empty.administrators.is_empty());
+
+        // Configured existing user: accepted and excluded from engine_config_json.
+        let one = load(&with_admins(r#"["a"]"#)).unwrap();
+        assert_eq!(one.administrators, vec!["a".to_owned()]);
+        let engine_json = one.engine_config_json();
+        assert!(
+            !engine_json.contains("administrators"),
+            "administrators must never reach engine config: {engine_json}"
+        );
+
+        // Unknown user, duplicate user, or empty string: configuration errors.
+        for (bad, needle) in [
+            (r#"["nobody"]"#, "nobody"),
+            (r#"["a","a"]"#, "duplicate"),
+            (r#"[""]"#, "empty"),
+        ] {
+            let err = load(&with_admins(bad)).expect_err(bad);
+            assert!(
+                format!("{err:#}").to_lowercase().contains(needle),
+                "{bad}: {err:#}"
+            );
+        }
     }
 }

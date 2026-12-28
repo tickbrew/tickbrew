@@ -24,6 +24,7 @@ use tokio::{
 use crate::{
     clx::ClxBook,
     directory::Directory,
+    engine_process::{EngineProcess, EngineProcessState},
     external_orders::ExternalOrderBook,
     market::Market,
     orders::{NewOrder, OrderBook, schedule_deadline},
@@ -777,12 +778,13 @@ fn apply_engine_line(
     false
 }
 
-/// Starts the single link owner task for the life of the Gateway.
+/// Starts the single link owner task for the life of the Gateway (unsupervised / external engine).
 ///
 /// The returned `ready` channel resolves `Ok(())` once the first matching connection finishes
 /// `replay_done`, or immediately upon a first mismatching `hello` (while the owner keeps retrying);
 /// it resolves `Err(...)` if `timing.connect_timeout` expires before either happens.
 /// Dropping the returned [`LinkHandle`] stops the owner task and any active link tasks.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_owner(
     socket: PathBuf,
@@ -795,6 +797,37 @@ pub(crate) fn spawn_owner(
     market: Arc<Market>,
     directory: Arc<Directory>,
     link: EngineLink,
+) -> (LinkHandle, oneshot::Receiver<anyhow::Result<()>>) {
+    spawn_owner_with_process(
+        socket,
+        engine_config,
+        timing,
+        order_deadline,
+        orders,
+        external_orders,
+        positions,
+        market,
+        directory,
+        link,
+        crate::engine_process::EngineProcessControl::external().watch,
+    )
+}
+
+/// Like [`spawn_owner`], enforcing peer PID matching against `engine_process` whenever the engine
+/// is managed by `serve` (any state other than [`EngineProcessState::External`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_owner_with_process(
+    socket: PathBuf,
+    engine_config: EngineConfig,
+    timing: LinkTiming,
+    order_deadline: Duration,
+    orders: Arc<OrderBook>,
+    external_orders: Arc<ExternalOrderBook>,
+    positions: Arc<PositionBook>,
+    market: Arc<Market>,
+    directory: Arc<Directory>,
+    link: EngineLink,
+    engine_process: watch::Receiver<EngineProcess>,
 ) -> (LinkHandle, oneshot::Receiver<anyhow::Result<()>>) {
     let (stop_tx, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -810,6 +843,7 @@ pub(crate) fn spawn_owner(
         market,
         directory,
         link,
+        engine_process,
         stop_rx,
         Some(ready_tx),
     ));
@@ -820,6 +854,28 @@ pub(crate) fn spawn_owner(
         },
         ready_rx,
     )
+}
+
+/// Verifies that the connected Unix socket peer belongs to the supervised engine process.
+///
+/// With [`EngineProcessState::External`] (`--no-spawn-engine`), any peer on the socket is accepted.
+/// For a supervised engine, an unknown peer PID or a PID different from `process.pid` is refused.
+fn check_peer_pid(process: &EngineProcess, peer_pid: Option<i32>) -> Result<(), String> {
+    if process.state == EngineProcessState::External {
+        return Ok(());
+    }
+    let Some(peer) = peer_pid.and_then(|pid| u32::try_from(pid).ok()) else {
+        return Err("foreign engine on socket: peer pid is unknown".to_owned());
+    };
+    match process.pid {
+        Some(expected) if expected == peer => Ok(()),
+        Some(expected) => Err(format!(
+            "foreign engine on socket: peer pid {peer} does not match supervised engine pid {expected}"
+        )),
+        None => Err(format!(
+            "foreign engine on socket: peer pid {peer} while no supervised engine is running"
+        )),
+    }
 }
 
 fn startup_connect_error(
@@ -853,6 +909,7 @@ async fn run_owner(
     market: Arc<Market>,
     directory: Arc<Directory>,
     link: EngineLink,
+    engine_process: watch::Receiver<EngineProcess>,
     mut stop_rx: watch::Receiver<bool>,
     mut ready_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
 ) {
@@ -873,10 +930,7 @@ async fn run_owner(
                 link.set_lost_on_shutdown();
                 return;
             }
-            ConnectStep::Connected(stream) => {
-                ever_connected = true;
-                stream
-            }
+            ConnectStep::Connected(stream) => stream,
             ConnectStep::Failed(err) => {
                 let err_text = err.to_string();
                 if ready_tx.is_some() {
@@ -928,6 +982,33 @@ async fn run_owner(
                 continue;
             }
         };
+
+        // 1b. When supervised by `serve`, verify the socket peer is our child before reading or
+        // sending a single byte.
+        {
+            let proc = engine_process.borrow().clone();
+            let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+            if let Err(reason) = check_peer_pid(&proc, peer_pid) {
+                drop(stream);
+                log_failure(&mut last_failure, format!("foreign:{reason}"), || {
+                    format!("tickbrew: engine link attempt failed: {reason}")
+                });
+                if !handle_startup_or_retry(
+                    &mut ready_tx,
+                    startup_deadline,
+                    timing.retry_interval,
+                    &mut stop_rx,
+                    &reason,
+                )
+                .await
+                {
+                    link.set_lost_on_shutdown();
+                    return;
+                }
+                continue;
+            }
+        }
+        ever_connected = true;
 
         // 2. Read and check `hello`.
         let (read_half, write_half) = stream.into_split();
@@ -1332,8 +1413,9 @@ mod tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             let busy_lines = stderr.lines().filter(|l| l.contains("Busy")).count();
@@ -1579,5 +1661,162 @@ mod tests {
             !race_seen.load(Ordering::Acquire),
             "orders book opened before link sender was installed at replay_done"
         );
+    }
+
+    #[test]
+    fn check_peer_pid_accepts_external_and_matching_pid_and_refuses_unknown_or_foreign() {
+        let external = EngineProcess::external();
+        assert!(check_peer_pid(&external, None).is_ok());
+        assert!(check_peer_pid(&external, Some(9999)).is_ok());
+
+        let starting = EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: Some(1234),
+        };
+        assert!(check_peer_pid(&starting, Some(1234)).is_ok());
+        assert!(
+            check_peer_pid(&starting, Some(9999))
+                .unwrap_err()
+                .contains("foreign")
+        );
+        assert!(
+            check_peer_pid(&starting, None)
+                .unwrap_err()
+                .contains("unknown")
+        );
+        assert!(
+            check_peer_pid(&starting, Some(-1))
+                .unwrap_err()
+                .contains("unknown")
+        );
+
+        let waiting = EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: Some(10),
+            pid: None,
+        };
+        assert!(
+            check_peer_pid(&waiting, Some(1234))
+                .unwrap_err()
+                .contains("foreign")
+        );
+
+        let stopped = EngineProcess {
+            state: EngineProcessState::Stopped,
+            cause: Some("stopped".into()),
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        };
+        assert!(
+            check_peer_pid(&stopped, Some(1234))
+                .unwrap_err()
+                .contains("foreign")
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_peer_is_logged_once_and_receives_no_bytes() {
+        const MARKER: &str = "TICKBREW_FOREIGN_PEER_LOG_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "link::tests::foreign_peer_is_logged_once_and_receives_no_bytes",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let foreign_lines = stderr
+                .lines()
+                .filter(|l| l.contains("foreign engine on socket"))
+                .count();
+            assert_eq!(
+                foreign_lines, 1,
+                "foreign engine must be logged once:\n{stderr}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let hub = Hub::default();
+        let access = Arc::new(AccessControl::new(HashMap::new()));
+        let directory = Arc::new(Directory::new(
+            hub.clone(),
+            access,
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        ));
+        let orders = Arc::new(OrderBook::new(hub.clone()));
+        let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
+        let positions = Arc::new(PositionBook::new(hub.clone()));
+        let market = Arc::new(Market::new(hub));
+        let link = EngineLink::detached();
+        let (_sup, control) = crate::engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: Some(std::process::id().wrapping_add(1).max(1)),
+        });
+        let timing = LinkTiming {
+            connect_timeout: Duration::from_millis(180),
+            hello_timeout: Duration::from_millis(100),
+            retry_interval: Duration::from_millis(25),
+            ping_interval: Duration::from_millis(50),
+            idle_timeout: Duration::from_secs(60),
+        };
+        let (handle, ready) = spawn_owner_with_process(
+            socket,
+            EngineConfig::dev(),
+            timing,
+            Duration::from_secs(3),
+            orders,
+            external_orders,
+            positions,
+            market,
+            directory,
+            link,
+            control.watch,
+        );
+
+        let total_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let bytes_bg = Arc::clone(&total_bytes);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        bytes_bg.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let err = ready.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("foreign"), "{err}");
+        accept_task.abort();
+        let _ = accept_task.await;
+        assert_eq!(
+            total_bytes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "foreign peer must receive zero bytes"
+        );
+        drop(handle);
     }
 }

@@ -10,6 +10,7 @@ pub mod adapter;
 mod clx;
 pub mod config;
 pub mod directory;
+pub mod engine;
 pub mod engine_process;
 pub mod error;
 pub mod external_orders;
@@ -63,7 +64,10 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
     let positions = Arc::new(PositionBook::new(hub.clone()));
     // Accounts have no owner until the engine announces them: names come from whoever delivers the object.
-    let access = Arc::new(AccessControl::new(std::collections::HashMap::new()));
+    let access = Arc::new(AccessControl::with_administrators(
+        std::collections::HashMap::new(),
+        config.administrators.clone(),
+    ));
     let directory = Arc::new(Directory::new(
         hub.clone(),
         Arc::clone(&access),
@@ -83,7 +87,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     let market = Arc::new(market::Market::new(hub));
     let link = link::EngineLink::detached();
 
-    let (link_handle, ready) = link::spawn_owner(
+    let (link_handle, ready) = link::spawn_owner_with_process(
         config.engine_socket.clone(),
         config.engine.clone(),
         config.timing,
@@ -94,6 +98,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         Arc::clone(&market),
         Arc::clone(&directory),
         link.clone(),
+        config.engine_process.watch.clone(),
     );
     ready
         .await
@@ -128,8 +133,12 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
         config.order_deadline,
         config.clx_deadline(),
     )));
-    gateway.register(Arc::new(search::Search::new(directory, access)));
+    gateway.register(Arc::new(search::Search::new(
+        directory,
+        Arc::clone(&access),
+    )));
     gateway.register(Arc::new(users::Users));
+    gateway.register(Arc::new(engine::Engine::new(config.engine_process, access)));
     Ok(http::router(Arc::new(gateway), config.static_dir))
 }
 

@@ -51,6 +51,15 @@ pub const NOT_LISTENING_CAUSE: &str = "the engine has not opened its socket afte
 /// unresponsive listener.
 const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// How long to wait before repeating a `Starting` socket probe that found a busy listener.
+const BUSY_PROBE_RETRY: Duration = Duration::from_secs(1);
+
+/// Path-free cause published when a foreign listener holds the engine socket.
+const FOREIGN_LISTENER_CAUSE: &str = "another engine is listening on the engine socket";
+
+/// Path-free cause published when spawning the engine child fails.
+const SPAWN_FAILED_CAUSE: &str = "failed to start engine";
+
 /// One recorded engine exit carrying both its wall-clock timestamp (for readers) and monotonic
 /// timestamp (for window accounting, unaffected by wall-clock adjustments).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,11 +338,26 @@ fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChi
 async fn spawn_engine_async(
     spec: &SpawnSpec,
     rotate_log: bool,
+    state_tx: &watch::Sender<EngineProcess>,
+    published_exits: Vec<EngineExit>,
 ) -> anyhow::Result<(EngineChild, bool)> {
     let spec = spec.clone();
-    tokio::task::spawn_blocking(move || spawn_engine(&spec, rotate_log))
-        .await
-        .context("engine spawn task failed")?
+    let state_tx = state_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let (child, rotated) = spawn_engine(&spec, rotate_log)?;
+        // Publish the child's pid immediately at process start, before it can listen on the socket,
+        // so the Gateway link never refuses a fast-starting good engine.
+        let _ = state_tx.send_replace(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: published_exits,
+            next_start_at: None,
+            pid: Some(child.id()),
+        });
+        Ok((child, rotated))
+    })
+    .await
+    .context("engine spawn task failed")?
 }
 
 async fn identity_async(path: &Path) -> Option<FileIdentity> {
@@ -544,6 +568,7 @@ enum Phase {
         started_at: Instant,
         not_listening_reported: bool,
         probed_identity: Option<FileIdentity>,
+        busy_probe_retry: Option<(FileIdentity, Instant)>,
     },
     Waiting(Duration),
     Stopped,
@@ -584,15 +609,8 @@ async fn run_supervisor(
     let state_tx = channels.state;
     let mut requests = Some(channels.requests);
 
-    let mut initial_child = match spawn_engine_async(&spec, false).await {
+    let mut initial_child = match spawn_engine_async(&spec, false, &state_tx, Vec::new()).await {
         Ok((child, _)) => {
-            let _ = state_tx.send_replace(EngineProcess {
-                state: EngineProcessState::Starting,
-                cause: None,
-                exits: Vec::new(),
-                next_start_at: None,
-                pid: Some(child.id()),
-            });
             let _ = initial_spawn_tx.send(Ok(()));
             child
         }
@@ -738,6 +756,7 @@ async fn run_supervisor(
                 started_at,
                 mut not_listening_reported,
                 mut probed_identity,
+                mut busy_probe_retry,
             } => loop {
                 if let Ok(Some(status)) = child.try_wait() {
                     drop(child);
@@ -746,25 +765,38 @@ async fn run_supervisor(
                 let current_id = identity_async(&spec.socket).await;
                 if current_id.is_none() {
                     probed_identity = None;
+                    busy_probe_retry = None;
                 } else if current_id != probed_identity {
-                    let probe = probe_socket(&spec.socket).await;
-                    if probe_matches_child(&probe, child.id()) {
-                        if let Ok(Some(status)) = child.try_wait() {
-                            drop(child);
-                            break handle_exit(status, &mut exits, &state_tx);
+                    let wait_busy = matches!(
+                        busy_probe_retry,
+                        Some((id, retry_at)) if Some(id) == current_id && Instant::now() < retry_at
+                    );
+                    if !wait_busy {
+                        let probe = probe_socket(&spec.socket).await;
+                        if probe_matches_child(&probe, child.id()) {
+                            if let Ok(Some(status)) = child.try_wait() {
+                                drop(child);
+                                break handle_exit(status, &mut exits, &state_tx);
+                            }
+                            socket_identity = current_id;
+                            let _ = state_tx.send_replace(EngineProcess {
+                                state: EngineProcessState::Running,
+                                cause: None,
+                                exits: active_exits(&policy, &mut exits, Instant::now()),
+                                next_start_at: None,
+                                pid: Some(child.id()),
+                            });
+                            eprintln!("tickbrew: engine listening on {}", spec.socket.display());
+                            break Phase::Running(child);
+                        } else if matches!(probe, SocketProbe::BusyListener) {
+                            busy_probe_retry =
+                                current_id.map(|id| (id, Instant::now() + BUSY_PROBE_RETRY));
+                        } else if matches!(probe, SocketProbe::Connected(_)) {
+                            probed_identity = current_id;
+                            busy_probe_retry = None;
+                        } else {
+                            busy_probe_retry = None;
                         }
-                        socket_identity = current_id;
-                        let _ = state_tx.send_replace(EngineProcess {
-                            state: EngineProcessState::Running,
-                            cause: None,
-                            exits: active_exits(&policy, &mut exits, Instant::now()),
-                            next_start_at: None,
-                            pid: Some(child.id()),
-                        });
-                        eprintln!("tickbrew: engine listening on {}", spec.socket.display());
-                        break Phase::Running(child);
-                    } else if !matches!(probe, SocketProbe::NoListener) {
-                        probed_identity = current_id;
                     }
                 }
                 if !not_listening_reported && started_at.elapsed() >= policy.start_warning {
@@ -813,31 +845,27 @@ async fn run_supervisor(
                     return;
                 }
                 if socket_has_listener(&spec.socket).await {
-                    let cause = format!("another engine is listening on {}", spec.socket.display());
                     let _ = state_tx.send_replace(EngineProcess {
                         state: EngineProcessState::Stopped,
-                        cause: Some(cause.clone()),
+                        cause: Some(FOREIGN_LISTENER_CAUSE.into()),
                         exits: active_exits(&policy, &mut exits, Instant::now()),
                         next_start_at: None,
                         pid: None,
                     });
-                    eprintln!("tickbrew: engine stopped: {cause}");
+                    eprintln!(
+                        "tickbrew: engine stopped: another engine is listening on {}",
+                        spec.socket.display()
+                    );
                     Phase::Stopped
                 } else {
                     let pre_spawn_identity = identity_async(&spec.socket).await;
-                    match spawn_engine_async(&spec, true).await {
+                    let published_exits = active_exits(&policy, &mut exits, Instant::now());
+                    match spawn_engine_async(&spec, true, &state_tx, published_exits).await {
                         Ok((child, rotated)) => {
                             if *shutdown_rx.borrow_and_update() {
                                 shutdown_cleanup(&spec, socket_identity, Some(child)).await;
                                 return;
                             }
-                            let _ = state_tx.send_replace(EngineProcess {
-                                state: EngineProcessState::Starting,
-                                cause: None,
-                                exits: active_exits(&policy, &mut exits, Instant::now()),
-                                next_start_at: None,
-                                pid: Some(child.id()),
-                            });
                             if rotated {
                                 eprintln!(
                                     "tickbrew: starting engine; previous log: {}",
@@ -851,18 +879,18 @@ async fn run_supervisor(
                                 started_at: Instant::now(),
                                 not_listening_reported: false,
                                 probed_identity: pre_spawn_identity,
+                                busy_probe_retry: None,
                             }
                         }
                         Err(e) => {
-                            let cause = format!("failed to start engine: {e:#}");
                             let _ = state_tx.send_replace(EngineProcess {
                                 state: EngineProcessState::Stopped,
-                                cause: Some(cause.clone()),
+                                cause: Some(SPAWN_FAILED_CAUSE.into()),
                                 exits: active_exits(&policy, &mut exits, Instant::now()),
                                 next_start_at: None,
                                 pid: None,
                             });
-                            eprintln!("tickbrew: engine stopped: {cause}");
+                            eprintln!("tickbrew: engine stopped: failed to start engine: {e:#}");
                             Phase::Stopped
                         }
                     }
@@ -883,23 +911,22 @@ async fn run_supervisor(
                             return;
                         }
                         if socket_has_listener(&spec.socket).await {
-                            let cause = format!(
-                                "another engine is listening on {}",
-                                spec.socket.display()
-                            );
                             let _ = state_tx.send_replace(EngineProcess {
                                 state: EngineProcessState::Stopped,
-                                cause: Some(cause.clone()),
+                                cause: Some(FOREIGN_LISTENER_CAUSE.into()),
                                 exits: active_exits(&policy, &mut exits, Instant::now()),
                                 next_start_at: None,
                                 pid: None,
                             });
-                            eprintln!("tickbrew: engine stopped: {cause}");
-                            req.respond(Err(StartRefused::new(cause)));
+                            eprintln!(
+                                "tickbrew: engine stopped: another engine is listening on {}",
+                                spec.socket.display()
+                            );
+                            req.respond(Err(StartRefused::new(FOREIGN_LISTENER_CAUSE)));
                             continue;
                         }
                         let pre_spawn_identity = identity_async(&spec.socket).await;
-                        match spawn_engine_async(&spec, true).await {
+                        match spawn_engine_async(&spec, true, &state_tx, Vec::new()).await {
                             Ok((child, rotated)) => {
                                 if *shutdown_rx.borrow_and_update() {
                                     req.respond(Err(StartRefused::new(
@@ -909,13 +936,6 @@ async fn run_supervisor(
                                     return;
                                 }
                                 exits.clear();
-                                let _ = state_tx.send_replace(EngineProcess {
-                                    state: EngineProcessState::Starting,
-                                    cause: None,
-                                    exits: Vec::new(),
-                                    next_start_at: None,
-                                    pid: Some(child.id()),
-                                });
                                 if rotated {
                                     eprintln!(
                                         "tickbrew: starting engine; previous log: {}",
@@ -930,19 +950,19 @@ async fn run_supervisor(
                                     started_at: Instant::now(),
                                     not_listening_reported: false,
                                     probed_identity: pre_spawn_identity,
+                                    busy_probe_retry: None,
                                 };
                             }
                             Err(e) => {
-                                let cause = format!("failed to start engine: {e:#}");
                                 let _ = state_tx.send_replace(EngineProcess {
                                     state: EngineProcessState::Stopped,
-                                    cause: Some(cause.clone()),
+                                    cause: Some(SPAWN_FAILED_CAUSE.into()),
                                     exits: active_exits(&policy, &mut exits, Instant::now()),
                                     next_start_at: None,
                                     pid: None,
                                 });
-                                eprintln!("tickbrew: engine stopped: {cause}");
-                                req.respond(Err(StartRefused::new(cause)));
+                                eprintln!("tickbrew: engine stopped: failed to start engine: {e:#}");
+                                req.respond(Err(StartRefused::new(SPAWN_FAILED_CAUSE)));
                             }
                         }
                     }

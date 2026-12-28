@@ -1,5 +1,6 @@
 //! `tickbrew`: one binary, several subcommands. `serve` runs the Gateway and supervises the engine child,
-//! `engine` is the NautilusTrader engine itself; `read`, `watch`, `exec` and `clx` are the CLI client.
+//! `engine` is the NautilusTrader engine itself; `read`, `watch`, `exec`, `clx`, `engine-status` and
+//! `engine-start` are the CLI client.
 
 mod client;
 mod serve;
@@ -9,12 +10,14 @@ use std::{ffi::OsString, io::Write};
 const USAGE: &str = "usage: tickbrew <command> [options]
 
 commands:
-  serve    run the Gateway and supervise the engine child process
-  engine   run the engine (all flags pass through; see tickbrew-engine)
-  read     print the JSON snapshot of a namespace path
-  watch    stream a namespace path, one JSON line per message
-  exec     send a JSON operation to a namespace path
-  clx      cancel working orders, then close positions
+  serve          run the Gateway and supervise the engine child process
+  engine         run the engine (all flags pass through; see tickbrew-engine)
+  engine-status  print the JSON status of engine:/
+  engine-start   start a stopped supervised engine
+  read           print the JSON snapshot of a namespace path
+  watch          stream a namespace path, one JSON line per message
+  exec           send a JSON operation to a namespace path
+  clx            cancel working orders, then close positions
 
 Client commands talk to a Gateway over plain http (--server or $TICKBREW_SERVER, default
 http://127.0.0.1:7600) with a token from $TICKBREW_TOKEN or --token-file. Run `tickbrew <command> --help`.";
@@ -29,7 +32,9 @@ fn main() {
     let code = match command.to_str() {
         Some("serve") => serve::main(rest),
         Some("engine") => engine(rest),
-        Some(name @ ("read" | "watch" | "exec" | "clx")) => client::main(name, rest),
+        Some(name @ ("read" | "watch" | "exec" | "clx" | "engine-status" | "engine-start")) => {
+            client::main(name, rest)
+        }
         Some("-h" | "--help" | "help") => {
             // A closed stdout (`| head -0`) ends quietly; `println!` would panic.
             let _ = writeln!(std::io::stdout(), "{USAGE}");

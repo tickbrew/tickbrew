@@ -1185,3 +1185,229 @@ fn sigkill_of_serve_with_restarted_engine_leaves_no_engine() {
     assert!(!pid_alive(pid2));
     assert_eq!(socket_peer_pid(&serve.socket()), None);
 }
+
+#[test]
+fn busy_child_socket_probe_repeats_once_per_second_and_reaches_running() {
+    const MARKER: &str = "TICKBREW_BUSY_SOCKET_CHILD_PATH";
+    if let Ok(socket_path) = std::env::var(MARKER) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let socket = PathBuf::from(socket_path);
+            let _ = std::fs::remove_file(&socket);
+            let sock = tokio::net::UnixSocket::new_stream().unwrap();
+            sock.bind(&socket).unwrap();
+            let listener = sock.listen(1).unwrap();
+            let mut fillers = Vec::new();
+            for _ in 0..32 {
+                match tokio::time::timeout(
+                    Duration::from_millis(50),
+                    tokio::net::UnixStream::connect(&socket),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => fillers.push(s),
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                    Ok(Err(e)) => panic!("unexpected backlog fill error: {e}"),
+                }
+            }
+            // Hold backlog full long enough for the supervisor's initial probe to see BusyListener.
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            drop(fillers);
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until {
+                if let Ok(Ok((stream, _))) =
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept()).await
+                {
+                    drop(stream);
+                }
+            }
+        });
+        return;
+    }
+
+    use tickbrew::engine_supervisor::{EngineSupervisor, RestartPolicy, SpawnSpec};
+    use tickbrew_gateway::engine_process::{self, EngineProcess, EngineProcessState};
+
+    const FAST_RESTART: RestartPolicy = RestartPolicy {
+        waits: &[Duration::from_millis(50)],
+        window: Duration::from_secs(600),
+        max_exits: 3,
+        start_warning: Duration::from_secs(30),
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let marker_file = dir.path().join("first-spawn-done");
+        let exe = std::env::current_exe().unwrap();
+        let wrapper = dir.path().join("busy-engine.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ ! -f '{marker}' ]; then\n  exec sleep 60\nfi\nexport {env_var}='{sock}'\nexec '{exe}' --exact busy_child_socket_probe_repeats_once_per_second_and_reaches_running --nocapture\n",
+            marker = marker_file.display(),
+            env_var = MARKER,
+            sock = socket.display(),
+            exe = exe.display(),
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (sup_channels, control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let spec = SpawnSpec {
+            executable: wrapper,
+            socket: socket.clone(),
+            engine_config: dir.path().join("engine-config.json"),
+            settings_file: dir.path().join("settings.json"),
+            extra_args: Vec::new(),
+            log: dir.path().join("engine.log"),
+        };
+        let (mut supervisor, mut startup_exit_rx) =
+            EngineSupervisor::start(spec, FAST_RESTART, sup_channels)
+                .await
+                .unwrap();
+        supervisor
+            .confirm_started(&mut startup_exit_rx)
+            .await
+            .unwrap();
+        let pid1 = control.watch.borrow().pid.unwrap();
+
+        // Switch the wrapper to the busy-socket child before killing pid1.
+        std::fs::write(&marker_file, "ready").unwrap();
+        // Kill initial child so supervisor spawns the 2nd child whose socket starts busy.
+        send_signal(pid1, "-KILL");
+        let mut watch = control.watch.clone();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let s = watch.borrow().clone();
+                if s.state == EngineProcessState::Starting && s.pid.is_some() && s.pid != Some(pid1) {
+                    break;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("timed out waiting for restarted child to enter Starting");
+        let pid2 = watch.borrow().pid.unwrap();
+        let started_at = Instant::now();
+
+        // Supervisor must repeat the busy probe (~1 s later) and reach Running.
+        if tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if watch.borrow().state == EngineProcessState::Running {
+                    break;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .is_err()
+        {
+            let log = std::fs::read_to_string(dir.path().join("engine.log")).unwrap_or_default();
+            let peer = socket_peer_pid_async(&socket).await;
+            let state = watch.borrow().clone();
+            supervisor.shutdown().await;
+            panic!(
+                "supervisor stayed Starting forever after a busy probe on the child's own socket; \
+                 state={state:?} pid2={pid2} peer={peer:?} exists={} log:\n{log}",
+                socket.exists()
+            );
+        }
+
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(850),
+            "busy probe must wait ~1 s before retrying, reached Running in {elapsed:?}"
+        );
+        assert_eq!(watch.borrow().pid, Some(pid2));
+        supervisor.shutdown().await;
+    });
+}
+
+#[test]
+fn foreign_listener_published_cause_carries_no_path() {
+    use tickbrew::engine_supervisor::{EngineSupervisor, RestartPolicy, SpawnSpec};
+    use tickbrew_gateway::engine_process::{self, EngineProcess, EngineProcessState};
+
+    const FAST_RESTART: RestartPolicy = RestartPolicy {
+        waits: &[Duration::from_millis(50)],
+        window: Duration::from_secs(600),
+        max_exits: 3,
+        start_warning: Duration::from_secs(30),
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let fake_exe = write_sleep_script(dir.path());
+        let (sup_channels, control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let spec = SpawnSpec {
+            executable: fake_exe,
+            socket: socket.clone(),
+            engine_config: dir.path().join("engine-config.json"),
+            settings_file: dir.path().join("settings.json"),
+            extra_args: Vec::new(),
+            log: dir.path().join("engine.log"),
+        };
+        let (mut supervisor, mut startup_exit_rx) =
+            EngineSupervisor::start(spec, FAST_RESTART, sup_channels)
+                .await
+                .unwrap();
+        supervisor
+            .confirm_started(&mut startup_exit_rx)
+            .await
+            .unwrap();
+        let pid1 = control.watch.borrow().pid.unwrap();
+
+        let _foreign = UnixListener::bind(&socket).unwrap();
+        send_signal(pid1, "-KILL");
+
+        let mut watch = control.watch.clone();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if watch.borrow().state == EngineProcessState::Stopped {
+                    break;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("timed out waiting for Stopped");
+
+        let cause = watch.borrow().cause.clone().expect("stopped cause");
+        assert!(
+            !cause.contains('/') && !cause.contains(&socket.display().to_string()),
+            "published cause must never contain a path: {cause:?}"
+        );
+        let refused = control.handle.start().await.unwrap_err();
+        assert!(
+            !refused.reason.contains('/')
+                && !refused.reason.contains(&socket.display().to_string()),
+            "start refusal must never contain a path: {:?}",
+            refused.reason
+        );
+        supervisor.shutdown().await;
+    });
+}
