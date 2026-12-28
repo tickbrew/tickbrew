@@ -18,7 +18,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| R0 | S1 | design: cross review of the contract by the other provider | none | reviewed by Neon, revised (L4); recheck pending |
+| R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | pending R0 |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | pending R1a |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
@@ -43,3 +43,6 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L4 (2026-12-27), R0, review of the design by Neon.** 8 blockers, 4 majors, 2 minors; all taken, the load-bearing ones read in the source first. The design was wrong in: "not known" as proof that a command never arrived (refusals are deleted, conversions and queued commands
   not seen); positions restored from `cache_database` give no event, so an absence did not mean closed; finished netting intents could not be answered; reading positions by id does not exist; the message of the link is `link`, not `link_update`; the lock of the socket does not keep out an engine started by hand; no task owned S8.
   - Decided by the orchestrator within L2: the time limit of a panic close is the earlier of its deadline and the idle timeout; settings expire too (5 s); after a freeze a netting plan does not send the legs that open exposure, but a stop being converted does place its market order.
+- **L5 (2026-12-28), recheck of R0 by Neon.** 6 of 8 blockers and the one of two engines fixed; 3 left, all in the text of the contract, corrected after it: the answer to `query_command` carries the plan and status of a netting intent and the conversions of a stop, applied as a whole; the reading and the watch of `<account>/link` of a simulated account stay as today.
+  These last corrections were not reviewed again: the reviews of R1b and R4 look at them in the code.
+  - To ask the maintainer before R5a: L2 says waits of 1, 5 and 30 s and a stop at the third exit, and with that limit the wait of 30 s never happens. Written as the stricter one: stop at the third exit. The other reading is to stop at the fourth.

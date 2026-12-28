@@ -31,7 +31,7 @@ The engine is ready for a second connection today (it accepts one client at a ti
 | `replay_done` (new) | `{"v":1,"type":"replay_done"}`, after the last replayed line of every connection (the startup denials included) and before any live line |
 | `position_event` | replayed for simulated accounts too. At startup the engine fills what it replays with every open position of NautilusTrader's cache, and not only from events: a position restored from `cache_database` that matches the venue produces no event |
 | `query_command` (new, Gateway → engine) | `{"command_id","account"}`: what the engine knows of a submit, close or keep. Read only |
-| `command_status` (new, engine → Gateway) | the answer, after one `order_snapshot` per order of that command, closed ones included. `state`: `in_progress`, `done`, `refused` (with the `code` and `message` of the refusal) or `not_received` |
+| `command_status` (new, engine → Gateway) | ends the answer (its lines are below). `state`: `in_progress`, `done`, `refused` (with the `code` and `message` of the refusal) or `not_received` |
 | `order_snapshot` | optional `reason` (denied, rejected). A terminal status is allowed as an answer to `query_command` |
 | `submit_order`, `modify_order`, `close_position`, `keep_side`, `panic_close`, `set_account_settings` | new `expires_at`, integer nanoseconds of the clock below |
 | `error` | new code `expired`: the command was not started because `expires_at` had passed |
@@ -45,6 +45,12 @@ its output, so they keep their order with the live events.
 - refusals (`command_id`, code, message): today a refusal deletes the reservation, and the command would look as if it had never arrived;
 - the plan and the last status of each finished netting intent, legs that were not sent included: today it is dropped with the intent;
 - a conversion that has started counts as `in_progress` for its market order `<command_id>.m`, before that order exists.
+
+- the conversion lines of each stop: a stop converted while nobody listened created an order that the Gateway never heard of.
+
+**The answer to `query_command`**, in this order: the `netting_plan` lines of an intent, active or finished; the `conversion` lines of a stop; one `order_snapshot` per order of the command, closed ones and `<command_id>.m`
+included; the `netting_status` when a leg is unknown or was not sent, or the plan stopped; `command_status`. It is `in_progress` while a leg, a conversion or the order it created has not ended. The Gateway applies
+the answer as a whole at `command_status`: a first leg `filled` never ends the record before its plan is known.
 
 After a restart with `cache_database`, closed orders that carry the tag `tickbrew.command` answer from NautilusTrader's cache.
 
@@ -89,13 +95,14 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 - An order that left the list is still read by its id. Positions have no reading by id today and get none here: their watchers receive the last update with its cause.
 - An `unknown` cancel or modify is settled when its order ends; while the order is still working it stays `unknown`, next to the order's real price and state.
 - The answer already given by a `panic_close` or a settings change is not rewritten: its caller got `unknown`. The positions, orders and settings show the result.
-- **The loss is taken back** on open watches with the existing message: `{"type":"link","path":"<account>","state":...}`. For a simulated account `state`, `connected` and `ts_event` are `null`: it has no link. A new watch still gets `404`.
+- **The loss is taken back** on open watches with the existing message: `{"type":"link","path":"<account>","state":...}`. For a simulated account `state`, `connected` and `ts_event` are `null`: it has no link. As today, a read gets `404` and a new watch starts with no message. The client
+  core must take the frame with nulls as "no link", and not as a failed stream.
 
 ## Starting the engine again
 
 `tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again after 1 s, 5 s and 30 s, with the same configuration, settings and arguments. The third exit within 10 minutes stops it. Exit status 2 (a configuration error) stops it at once;
+- it is started again with the same configuration, settings and arguments, after 1 s the first time and 5 s the second. The third exit within 10 minutes stops it (the wait of 30 s of L2 is never reached with this limit: L5). Exit status 2 (a configuration error) stops it at once;
 - an exit during the first startup ends `serve`, as today;
 - the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
 - nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
