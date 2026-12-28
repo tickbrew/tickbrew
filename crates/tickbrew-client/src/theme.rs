@@ -33,6 +33,7 @@ pub struct ThemeColors {
     pub text: Color32,
     pub dim_text: Color32,
     pub accent: Color32,
+    pub accent_text: Color32,
     pub up: Color32,
     pub down: Color32,
     pub warning: Color32,
@@ -58,8 +59,13 @@ pub struct ThemeSizes {
     pub brand_symbol_height: f32,
     pub divider_height: f32,
     pub account_combo_width: f32,
+    pub account_col_max_width: f32,
     pub panic_slot_width: f32,
     pub connect_card_width: f32,
+    pub search_card_width: f32,
+    pub search_list_height: f32,
+    pub strip_height: f32,
+    pub tag_height: f32,
     pub input_height: f32,
     pub min_tile_size: f32,
     pub tab_close_icon_size: f32,
@@ -103,9 +109,11 @@ pub struct Theme {
 }
 
 const ACCENT: Color32 = Color32::from_rgb(0x29, 0x62, 0xFF);
+const ACCENT_TEXT_DARK: Color32 = Color32::from_rgb(0x6B, 0x9B, 0xFF);
 const UP: Color32 = Color32::from_rgb(0x08, 0x99, 0x81);
 const DOWN: Color32 = Color32::from_rgb(0xF2, 0x36, 0x45);
-const WARNING: Color32 = Color32::from_rgb(0xF7, 0xA6, 0x00);
+const WARNING_DARK: Color32 = Color32::from_rgb(0xF7, 0xA6, 0x00);
+const WARNING_LIGHT: Color32 = Color32::from_rgb(0xB8, 0x6E, 0x00);
 const ON_ACCENT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 
 impl Theme {
@@ -128,9 +136,10 @@ impl Theme {
                 text: Color32::from_rgb(0xD1, 0xD4, 0xDC),
                 dim_text: Color32::from_rgb(0x78, 0x7B, 0x86),
                 accent: ACCENT,
+                accent_text: ACCENT_TEXT_DARK,
                 up: UP,
                 down: DOWN,
-                warning: WARNING,
+                warning: WARNING_DARK,
                 on_accent: ON_ACCENT,
                 input_bg: Color32::from_rgb(0x1E, 0x22, 0x2D),
                 scrim: Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x15, 190),
@@ -156,9 +165,10 @@ impl Theme {
                 text: Color32::from_rgb(0x13, 0x17, 0x22),
                 dim_text: Color32::from_rgb(0x6A, 0x6D, 0x78),
                 accent: ACCENT,
+                accent_text: ACCENT,
                 up: UP,
                 down: DOWN,
-                warning: WARNING,
+                warning: WARNING_LIGHT,
                 on_accent: ON_ACCENT,
                 input_bg: Color32::from_rgb(0xF8, 0xF9, 0xFD),
                 scrim: Color32::from_rgba_unmultiplied(0x13, 0x17, 0x22, 95),
@@ -187,8 +197,13 @@ impl Theme {
             brand_symbol_height: 16.0,
             divider_height: 18.0,
             account_combo_width: 124.0,
+            account_col_max_width: 340.0,
             panic_slot_width: 84.0,
             connect_card_width: 380.0,
+            search_card_width: 460.0,
+            search_list_height: 312.0,
+            strip_height: 22.0,
+            tag_height: 17.0,
             input_height: 28.0,
             min_tile_size: 120.0,
             tab_close_icon_size: 8.0,

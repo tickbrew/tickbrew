@@ -30,7 +30,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), review pending |
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), review pending |
 | K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), review pending |
-| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | pending |
+| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), review pending |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | pending |
 | K6 | S5 | panic close in the core and its button | item 4 | pending |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -67,3 +67,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   they need a GPU adapter that CI does not have.
 - **L11 (2026-12-24), K4.** `67c7ce6`, Gemini Neon, 18 min; turn skipped for quota. Observed by the orchestrator: 14 tests and the image test passed, clippy and fmt clean, both images looked at. The root `Cargo.lock` gains 260 crates of egui, eframe and the test
   renderer. K5 is split in two: the data of the modules first (K5a), then the bars and the chart (K5b). The contract gains the watchlist's symbols, relative to the selected account, and the rule for that selection.
+- **L12 (2026-12-24), K5a.** `91f95da`, Gemini Neon, 24 min; turn skipped for quota. Observed by the orchestrator: 32 tests of the client, 1 with the real Gateway (6 runs) and 8 of the core with it passed, clippy and fmt clean, images looked at.
+- **L13 (2026-12-24, maintainer, verbatim).** "AHora es navidad, con este chat cierra las labores por hoy y dejemos pendiente para mañana continuar...   cierra todo lo que puedas en refrencia a este thread y dame el handoff para reanudar mañana actividades..."
+  - Not run today: the correction batch of K1 (prompt `k1b-prompt.md`), the Sonnet reviews of K2, K3, K4 and K5a, and the full suite. The ledger rows of those four units have empty review columns until then.
+  - Next: K1 batch; reviews and their batches; K5b (bars and chart); K6 (panic close button); K7.

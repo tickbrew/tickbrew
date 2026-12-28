@@ -2383,6 +2383,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -5087,6 +5088,8 @@ name = "tickbrew"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "egui",
+ "egui_kittest",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -5094,6 +5097,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde_json",
  "tempfile",
+ "tickbrew-client",
  "tickbrew-client-core",
  "tickbrew-engine",
  "tickbrew-gateway",
@@ -5112,6 +5116,8 @@ dependencies = [
  "egui",
  "egui_kittest",
  "egui_tiles",
+ "jiff",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",

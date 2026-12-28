@@ -798,6 +798,501 @@ async fn connect_discovers_whoami_and_accounts_and_retries_after_failure() {
     assert_eq!(accounts[0].path, "adapter:/sim/TickBrew/sim/SIM-001");
 }
 
+fn sample_live_state() -> AppState {
+    use tickbrew_client::state::{AccountOption, ConnectionState, LiveData};
+    use tickbrew_client_core::{
+        AccountStore, AccountStream, QuoteStore, WatchEvent, types::Instruments,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("main.json");
+    let mut state = AppState::from_workspace_file(ws_path, connected_config(None));
+    state.show_connect_form = false;
+    state.clock_override = Some((jiff::tz::TimeZone::UTC, jiff::civil::date(2025, 12, 24)));
+
+    let acc1 = "adapter:/sim/TickBrew/sim/SIM-001";
+    let acc2 = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
+    state.connection = ConnectionState::Connected {
+        server: DEFAULT_SERVER.to_owned(),
+        user: "alice".to_owned(),
+    };
+    state.accounts = vec![
+        AccountOption {
+            path: acc1.to_owned(),
+            title: "SIM-001".to_owned(),
+            broker: Some("TickBrew".to_owned()),
+            environment: Some("sim".to_owned()),
+            currency: Some("USD".to_owned()),
+        },
+        AccountOption {
+            path: acc2.to_owned(),
+            title: "49906084".to_owned(),
+            broker: Some("Fusion Markets".to_owned()),
+            environment: Some("demo".to_owned()),
+            currency: Some("EUR".to_owned()),
+        },
+    ];
+    state.selected_account = Some(acc1.to_owned());
+
+    let mut store = AccountStore::new(acc1);
+    let instruments: Instruments = serde_json::from_value(json!({
+        "instruments": [
+            {"path": format!("{acc1}/instruments/cfd/EURUSD"), "symbol": "EURUSD", "kind": "cfd", "description": "Euro vs US Dollar", "quote_currency": "USD", "price_precision": 5, "tick_size": "0.00001", "size_increment": "1"},
+            {"path": format!("{acc1}/instruments/cfd/GBPUSD"), "symbol": "GBPUSD", "kind": "cfd", "description": "British Pound vs US Dollar", "quote_currency": "USD", "price_precision": 5, "tick_size": "0.00001", "size_increment": "1"},
+            {"path": format!("{acc1}/instruments/cfd/XAUUSD"), "symbol": "XAUUSD", "kind": "cfd", "description": "Gold Spot", "quote_currency": "USD", "price_precision": 2, "tick_size": "0.01", "size_increment": "1"}
+        ]
+    }))
+    .unwrap();
+    store.apply_instruments(Ok(instruments));
+    store.apply(
+        AccountStream::Balance,
+        WatchEvent::Message(json!({
+            "type": "balance",
+            "path": acc1,
+            "currency": "USD",
+            "balance": "100000.00",
+            "ts_event": 1_766_599_200_000_000_000_u64
+        })),
+    );
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "positions": [
+                {
+                    "position_id": "P-EUR-1",
+                    "path": acc1,
+                    "symbol": "EURUSD",
+                    "state": "open",
+                    "side": "long",
+                    "quantity": "10000",
+                    "avg_px_open": "1.08500",
+                    "unrealized_pnl": "25.40",
+                    "realized_pnl": "0.00",
+                    "currency": "USD",
+                    "owner": "external",
+                    "ts_opened": 1_766_599_200_000_000_000_u64,
+                    "ts_event": 1_766_599_200_000_000_000_u64
+                }
+            ]
+        })),
+    );
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "orders": [
+                {
+                    "command_id": "O-LOC-1",
+                    "path": acc1,
+                    "symbol": "XAUUSD",
+                    "side": "buy",
+                    "order_type": "stop",
+                    "quantity": "2",
+                    "trigger_price": "2650.00",
+                    "state": "emulated",
+                    "custody": "local",
+                    "commands": [{"command_id": "C-1", "op": "cancel", "state": "pending"}],
+                    "history": [{"state": "emulated", "ts_event": 1_766_599_210_000_000_000_u64}]
+                }
+            ]
+        })),
+    );
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({
+            "type": "snapshot",
+            "external_orders": [
+                {
+                    "path": acc1,
+                    "symbol": "GBPUSD",
+                    "order_id": "EXT-9",
+                    "owner": "external",
+                    "side": "sell",
+                    "order_type": "limit",
+                    "quantity": "5000",
+                    "filled_qty": "0",
+                    "price": "1.27000",
+                    "state": "accepted",
+                    "ts_event": 1_766_599_220_000_000_000_u64
+                }
+            ]
+        })),
+    );
+
+    let eur_path = format!("{acc1}/instruments/cfd/EURUSD");
+    let gbp_path = format!("{acc1}/instruments/cfd/GBPUSD");
+    let mut q_eur = QuoteStore::new(&format!("{eur_path}/quotes"));
+    q_eur.apply(WatchEvent::Message(json!({
+        "type": "quote",
+        "path": eur_path,
+        "bid": "1.08500",
+        "ask": "1.08520",
+        "ts_event": 1_766_599_200_000_000_000_u64
+    })));
+    let mut q_gbp = QuoteStore::new(&format!("{gbp_path}/quotes"));
+    q_gbp.apply(WatchEvent::Message(json!({
+        "type": "quote",
+        "path": gbp_path,
+        "bid": "1.26800",
+        "ask": "1.26830",
+        "ts_event": 1_766_599_200_000_000_000_u64
+    })));
+
+    let mut quotes = BTreeMap::new();
+    quotes.insert(eur_path, q_eur.view());
+    quotes.insert(gbp_path, q_gbp.view());
+
+    state.set_live_data(LiveData {
+        account_path: Some(acc1.to_owned()),
+        account_view: Some(store.view()),
+        quotes,
+    });
+    state
+}
+
+#[test]
+fn k5a_rows_and_tags_exposed_by_accessible_name() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+
+    // Watchlist row carries symbol, bid, ask, spread in its accessible name.
+    let accessible = collect_accessible_strings(&harness);
+    assert!(
+        accessible.iter().any(|s| s.contains("EURUSD")
+            && s.contains("1.08500")
+            && s.contains("1.08520")
+            && s.contains("0.00020")),
+        "watchlist row must expose symbol, bid, ask, spread; got {accessible:?}"
+    );
+    // Position row carries symbol, side, qty, unrealized PnL, and External owner tag.
+    assert!(
+        accessible.iter().any(|s| s.contains("EURUSD")
+            && s.contains("10000")
+            && s.contains("25.40")
+            && s.contains("External")),
+        "positions row must expose values and External tag; got {accessible:?}"
+    );
+
+    // Switch to Orders tab and check Local + Pending and External tags.
+    harness.get_by_label("Orders").click();
+    harness.run();
+    let orders_acc = collect_accessible_strings(&harness);
+    assert!(
+        orders_acc
+            .iter()
+            .any(|s| s.contains("XAUUSD") && s.contains("Local") && s.contains("Pending")),
+        "orders row must expose Local and Pending tags; got {orders_acc:?}"
+    );
+    assert!(
+        orders_acc
+            .iter()
+            .any(|s| s.contains("GBPUSD") && s.contains("External")),
+        "external order row must expose External tag; got {orders_acc:?}"
+    );
+}
+
+#[test]
+fn k5a_watchlist_click_binds_group_and_updates_top_bar() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+
+    assert_eq!(harness.state().state().active_link_group_symbol(), None);
+
+    // Find the GBPUSD watchlist row by accessible name and click it.
+    let gbp_row = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.contains("GBPUSD") && l.contains("1.26800"))
+        })
+        .expect("GBPUSD watchlist row must exist");
+    gbp_row.click();
+    harness.run();
+
+    assert_eq!(
+        harness.state().state().active_link_group_symbol(),
+        Some("GBPUSD")
+    );
+    let accessible = collect_accessible_strings(&harness);
+    assert!(
+        accessible
+            .iter()
+            .any(|s| s.contains("Active symbol") && s.contains("GBPUSD")),
+        "top bar active symbol button must reflect GBPUSD; got {accessible:?}"
+    );
+}
+
+#[test]
+fn k5a_symbol_search_by_keyboard_binds_and_escapes() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+
+    // Open symbol search from top bar button.
+    let sym_btn = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("Active symbol"))
+        })
+        .expect("Active symbol button must exist");
+    sym_btn.click();
+    harness.run();
+
+    assert!(harness.state().state().symbol_search.is_some());
+
+    // Type "usd", move down once with ArrowDown, press Enter -> chooses second match (GBPUSD).
+    harness
+        .state_mut()
+        .state_mut()
+        .symbol_search
+        .as_mut()
+        .unwrap()
+        .query = "usd".to_owned();
+    harness.run();
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+
+    assert!(harness.state().state().symbol_search.is_none());
+    assert_eq!(
+        harness.state().state().active_link_group_symbol(),
+        Some("GBPUSD")
+    );
+
+    // Open again and press Esc -> closes without changing binding.
+    let sym_btn = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.starts_with("Active symbol"))
+        })
+        .expect("Active symbol button must exist");
+    sym_btn.click();
+    harness.run();
+    assert!(harness.state().state().symbol_search.is_some());
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.state().state().symbol_search.is_none());
+    assert_eq!(
+        harness.state().state().active_link_group_symbol(),
+        Some("GBPUSD")
+    );
+}
+
+#[test]
+fn k5a_lost_link_shows_strip_and_keeps_rows() {
+    use std::time::Duration;
+    use tickbrew_client_core::{StreamStatus, WatchEvent};
+
+    let mut state = sample_live_state();
+    // Transition positions stream to LinkLost while keeping existing records.
+    if let Some(view) = state.live_data.account_view.as_mut() {
+        view.positions.status = StreamStatus::LinkLost {
+            cause: ClientError::ServerClosed,
+        };
+    }
+    let _ = (Duration::from_millis(1), WatchEvent::Open);
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    let accessible = collect_accessible_strings(&harness);
+    assert!(
+        accessible
+            .iter()
+            .any(|s| s.contains("Link lost - last known data")),
+        "expected S6 lost-link strip; got {accessible:?}"
+    );
+    assert!(
+        accessible
+            .iter()
+            .any(|s| s.contains("EURUSD") && s.contains("10000")),
+        "existing position row must stay visible under lost-link strip; got {accessible:?}"
+    );
+}
+
+#[test]
+fn k5a_switching_account_never_shows_rows_of_first_account() {
+    let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
+    harness.run();
+
+    // Confirm first account's position row is visible.
+    let before = collect_accessible_strings(&harness);
+    assert!(
+        before
+            .iter()
+            .any(|s| s.contains("EURUSD") && s.contains("10000")),
+        "first account position must be visible before switching"
+    );
+
+    // Switch to the second account.
+    harness.state_mut().dispatch(Action::SelectAccount(
+        "adapter:/cTrader/Fusion%20Markets/demo/49906084".to_owned(),
+    ));
+    harness.run();
+
+    let after = collect_accessible_strings(&harness);
+    assert!(
+        !after
+            .iter()
+            .any(|s| s.contains("EURUSD") && s.contains("10000")),
+        "first account's position row must NEVER appear under second account; got {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|s| s.contains("1.08500") && s.contains("1.08520")),
+        "first account's quote row must NEVER appear under second account; got {after:?}"
+    );
+}
+
+#[test]
+fn k5a_watchlist_plus_adds_and_remove_button_updates_settings() {
+    let mut state = sample_live_state();
+    // Start watchlist with just EURUSD so we can add XAUUSD via `+` search and remove EURUSD.
+    let wl_id = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "watchlist")
+        .unwrap()
+        .id
+        .clone();
+    state
+        .workspace
+        .apply(&[WorkspaceOp::SetView {
+            id: wl_id.clone(),
+            settings: Some(json!({ "symbols": ["cfd/EURUSD"] })),
+            link_group: None,
+        }])
+        .unwrap();
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    // Click `+` in watchlist header -> opens symbol search targeting AddToWatchlist.
+    harness.get_by_label("Add symbol to watchlist").click();
+    harness.run();
+    assert!(harness.state().state().symbol_search.is_some());
+
+    // Search "gold" -> picks XAUUSD by Enter.
+    harness
+        .state_mut()
+        .state_mut()
+        .symbol_search
+        .as_mut()
+        .unwrap()
+        .query = "gold".to_owned();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+
+    let settings = harness
+        .state()
+        .state()
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.id == wl_id)
+        .unwrap()
+        .settings
+        .as_ref()
+        .unwrap();
+    assert_eq!(settings["symbols"], json!(["cfd/EURUSD", "cfd/XAUUSD"]));
+
+    // Click remove button on EURUSD row.
+    harness.get_by_label("Remove EURUSD from watchlist").click();
+    harness.run();
+    let settings = harness
+        .state()
+        .state()
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.id == wl_id)
+        .unwrap()
+        .settings
+        .as_ref()
+        .unwrap();
+    assert_eq!(settings["symbols"], json!(["cfd/XAUUSD"]));
+}
+
+#[test]
+fn k5a_positions_closed_switch_and_account_module_overview() {
+    let mut state = sample_live_state();
+    // Add a closed position to the account store.
+    if let Some(view) = state.live_data.account_view.as_mut() {
+        let mut items = (*view.positions.items).clone();
+        let closed: tickbrew_client_core::types::Position = serde_json::from_value(json!({
+            "position_id": "P-CLOSED-1",
+            "path": "adapter:/sim/TickBrew/sim/SIM-001",
+            "symbol": "XAUUSD",
+            "state": "closed",
+            "side": "short",
+            "quantity": "3",
+            "avg_px_open": "2640.00",
+            "realized_pnl": "120.00",
+            "currency": "USD",
+            "owner": "tickbrew",
+            "ts_opened": 1_766_599_100_000_000_000_u64,
+            "ts_closed": 1_766_599_150_000_000_000_u64,
+            "ts_event": 1_766_599_150_000_000_000_u64
+        }))
+        .unwrap();
+        items.push(Arc::new(closed));
+        view.positions.items = Arc::new(items);
+    }
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    // Closed position is hidden by default.
+    let before = collect_accessible_strings(&harness);
+    assert!(
+        !before
+            .iter()
+            .any(|s| s.contains("Position XAUUSD") && s.contains("Closed")),
+        "closed position should be hidden until Closed switch is enabled"
+    );
+
+    // Toggle Closed switch -> closed position appears.
+    harness.get_by_label("Closed").click();
+    harness.run();
+    let after = collect_accessible_strings(&harness);
+    assert!(
+        after
+            .iter()
+            .any(|s| s.contains("Position XAUUSD") && s.contains("120.00") && s.contains("Closed")),
+        "closed position must appear after toggling Closed switch; got {after:?}"
+    );
+
+    // Switch to Account tab -> verify name, broker, environment, currency, balance, open positions, working orders.
+    harness.get_by_label("Account").click();
+    harness.run();
+    let acct = collect_accessible_strings(&harness);
+    for needle in [
+        "Account: SIM-001",
+        "Broker: TickBrew",
+        "Environment: sim",
+        "Currency: USD",
+        "Balance: 100000.00",
+        "Open positions: 1",
+        "Working orders: 2",
+    ] {
+        assert!(
+            acct.iter().any(|s| s.contains(needle)),
+            "expected {needle:?} in Account module; got {acct:?}"
+        );
+    }
+}
+
 #[test]
 fn link_group_change_from_module_menu_updates_document() {
     let dir = TempDir::new().unwrap();

@@ -18,6 +18,8 @@ egui_tiles = "0.18"
 egui_kittest = { version = "0.37", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+rust_decimal = "1"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]

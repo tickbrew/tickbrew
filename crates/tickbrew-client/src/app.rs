@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use egui_tiles::Tree;
 
@@ -9,7 +12,8 @@ use crate::{
         arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
         tree_to_arrangement,
     },
-    state::{Action, AppState, WorkspaceStatus},
+    rules::required_quote_instruments,
+    state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
     ui,
 };
@@ -70,6 +74,11 @@ impl TickBrewApp {
     fn apply_action(&mut self, action: Action, ctx: Option<&egui::Context>) {
         let now = Instant::now();
         let outcome = self.state.dispatch(action, now);
+        if outcome.feeds_reset
+            && let Some(worker) = self.worker.as_mut()
+        {
+            worker.drop_all_feeds();
+        }
         if outcome.theme_changed {
             self.theme = Theme::for_mode(self.state.theme_mode);
             self.theme_applied = false;
@@ -105,7 +114,7 @@ impl TickBrewApp {
     }
 
     fn drain_gateway_events(&mut self) {
-        let events = match self.worker.as_ref() {
+        let events = match self.worker.as_mut() {
             Some(worker) => worker.drain_events(),
             None => Vec::new(),
         };
@@ -114,6 +123,47 @@ impl TickBrewApp {
                 self.rebuild_tree(None);
             }
         }
+    }
+
+    fn sync_and_snapshot_feeds(&mut self, now: Instant) {
+        let Some(worker) = self.worker.as_mut() else {
+            self.state.apply_pending_rebind_if_ready(now);
+            return;
+        };
+
+        if !matches!(self.state.connection, ConnectionState::Connected { .. }) {
+            worker.drop_all_feeds();
+            return;
+        }
+
+        let selected = self.state.selected_account.clone();
+        worker.sync_account_feed(selected.as_deref());
+
+        let Some(account) = selected else {
+            worker.drop_all_feeds();
+            self.state.live_data = LiveData::default();
+            return;
+        };
+
+        // Read AccountFeed::view() once for this frame.
+        let account_view = worker.snapshot_account(&account);
+        self.state.live_data.account_path = Some(account.clone());
+        self.state.live_data.account_view = account_view;
+
+        // Apply any pending account-switch rebinding once the new account's instruments arrive.
+        self.state.apply_pending_rebind_if_ready(now);
+
+        let instruments = self
+            .state
+            .active_account_view()
+            .map(|v| v.instruments.items.as_slice())
+            .unwrap_or(&[]);
+        let needed_quotes =
+            required_quote_instruments(&self.state.workspace, Some(&account), instruments);
+        worker.sync_quote_feeds(&needed_quotes);
+
+        // Read each QuoteFeed::view() once for this frame.
+        self.state.live_data.quotes = worker.snapshot_quotes(&account);
     }
 
     fn sync_tree_to_workspace(&mut self) {
@@ -149,6 +199,15 @@ impl TickBrewApp {
 
         self.drain_gateway_events();
         let now = Instant::now();
+        self.sync_and_snapshot_feeds(now);
+
+        let now_secs = ctx.input(|i| i.time);
+        if let Some(quotes) = self.state.active_quotes().cloned()
+            && self.state.quote_flashes.update(&quotes, now_secs)
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
         self.state.poll_autosave(now);
         if let WorkspaceStatus::Dirty { since } = self.state.workspace_status {
             let remaining = self
@@ -161,8 +220,15 @@ impl TickBrewApp {
         let mut actions = Vec::new();
         ui::top_bar::show(ui, &self.state, &self.theme, &mut actions);
         ui::status_bar::show(ui, &self.state, &self.theme, &mut actions);
-        let tile_outcome =
-            ui::modules::show(ui, &mut self.tree, &self.state, &self.theme, &mut actions);
+        let tile_outcome = ui::modules::show(
+            ui,
+            &mut self.tree,
+            &self.state,
+            &self.theme,
+            now_secs,
+            &mut actions,
+        );
+        ui::search::show(ui, &mut self.state, &self.theme, &mut actions);
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
 
         if tile_outcome.tile_resized {

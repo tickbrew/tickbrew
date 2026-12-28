@@ -28,26 +28,40 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = theme.spacing.sm;
 
-                // Gateway connection status on the left.
-                let (dot_color, text, action_btn) = match &state.connection {
+                // Gateway connection status on the left (proportional font).
+                let (dot_color, text, text_color, action_btn) = match &state.connection {
+                    ConnectionState::Connected { server, user }
+                        if state.is_gateway_link_lost() =>
+                    {
+                        (
+                            theme.colors.warning,
+                            format!("Gateway link lost · reconnecting to {server} ({user})"),
+                            theme.colors.warning,
+                            None,
+                        )
+                    }
                     ConnectionState::Connected { server, user } => (
                         theme.colors.up,
                         format!("Gateway connected · {user} @ {server}"),
+                        theme.colors.dim_text,
                         None,
                     ),
                     ConnectionState::Connecting { server } => (
                         theme.colors.warning,
                         format!("Connecting to {server}..."),
+                        theme.colors.dim_text,
                         None,
                     ),
                     ConnectionState::Failed { server, cause } => (
                         theme.colors.down,
                         format!("Gateway error ({server}): {cause}"),
+                        theme.colors.down,
                         Some(("Retry", Action::RetryConnect)),
                     ),
                     ConnectionState::Disconnected => (
                         theme.colors.dim_text,
                         format!("Gateway disconnected ({})", state.connect_server_input),
+                        theme.colors.dim_text,
                         Some(("Connect", Action::OpenConnectForm)),
                     ),
                 };
@@ -68,11 +82,8 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
 
                 ui.label(
                     RichText::new(text)
-                        .font(theme.small_tabular_font())
-                        .color(match state.connection {
-                            ConnectionState::Failed { .. } => theme.colors.down,
-                            _ => theme.colors.dim_text,
-                        }),
+                        .font(theme.small_font())
+                        .color(text_color),
                 );
 
                 if let Some((btn_label, action)) = action_btn
@@ -91,45 +102,81 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                     actions.push(action);
                 }
 
-                // Workspace status on the right.
+                // Workspace status on the right (labels proportional, revision digits tabular).
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = theme.spacing.xs;
                     let rev = state.workspace.revision;
-                    let (ws_text, ws_color) = match &state.workspace_status {
-                        WorkspaceStatus::InMemory => (
-                            format!("Workspace in memory · rev {rev}"),
-                            theme.colors.dim_text,
-                        ),
-                        WorkspaceStatus::Clean | WorkspaceStatus::Saved => (
-                            format!("Workspace saved · rev {rev}"),
-                            theme.colors.dim_text,
-                        ),
-                        WorkspaceStatus::Dirty { .. } => (
-                            format!("Unsaved changes · rev {rev}"),
-                            theme.colors.dim_text,
-                        ),
-                        WorkspaceStatus::Conflict(msg) => (msg.clone(), theme.colors.warning),
-                        WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => (
-                            format!(
-                                "Read-only: workspace schema {schema} is newer than supported {supported}; not overwriting"
-                            ),
-                            theme.colors.warning,
-                        ),
-                        WorkspaceStatus::MovedAside { moved_to, reason } => (
-                            format!(
-                                "Workspace file moved aside to {} ({reason}); not overwriting",
-                                moved_to.display()
-                            ),
-                            theme.colors.warning,
-                        ),
-                        WorkspaceStatus::SaveError(msg) => {
-                            (format!("Workspace save error: {msg}"), theme.colors.down)
+                    match &state.workspace_status {
+                        WorkspaceStatus::InMemory => {
+                            ui.label(
+                                RichText::new(format!("{rev}"))
+                                    .font(theme.small_tabular_font())
+                                    .color(theme.colors.dim_text),
+                            );
+                            ui.label(
+                                RichText::new("Workspace in memory · rev")
+                                    .font(theme.small_font())
+                                    .color(theme.colors.dim_text),
+                            );
                         }
-                    };
-                    ui.label(
-                        RichText::new(ws_text)
-                            .font(theme.small_tabular_font())
-                            .color(ws_color),
-                    );
+                        WorkspaceStatus::Clean | WorkspaceStatus::Saved => {
+                            ui.label(
+                                RichText::new(format!("{rev}"))
+                                    .font(theme.small_tabular_font())
+                                    .color(theme.colors.dim_text),
+                            );
+                            ui.label(
+                                RichText::new("Workspace saved · rev")
+                                    .font(theme.small_font())
+                                    .color(theme.colors.dim_text),
+                            );
+                        }
+                        WorkspaceStatus::Dirty { .. } => {
+                            ui.label(
+                                RichText::new(format!("{rev}"))
+                                    .font(theme.small_tabular_font())
+                                    .color(theme.colors.dim_text),
+                            );
+                            ui.label(
+                                RichText::new("Unsaved changes · rev")
+                                    .font(theme.small_font())
+                                    .color(theme.colors.dim_text),
+                            );
+                        }
+                        WorkspaceStatus::Conflict(msg) => {
+                            ui.label(
+                                RichText::new(msg)
+                                    .font(theme.small_font())
+                                    .color(theme.colors.warning),
+                            );
+                        }
+                        WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Read-only: workspace schema {schema} is newer than supported {supported}; not overwriting"
+                                ))
+                                .font(theme.small_font())
+                                .color(theme.colors.warning),
+                            );
+                        }
+                        WorkspaceStatus::MovedAside { moved_to, reason } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Workspace file moved aside to {} ({reason}); not overwriting",
+                                    moved_to.display()
+                                ))
+                                .font(theme.small_font())
+                                .color(theme.colors.warning),
+                            );
+                        }
+                        WorkspaceStatus::SaveError(msg) => {
+                            ui.label(
+                                RichText::new(format!("Workspace save error: {msg}"))
+                                    .font(theme.small_font())
+                                    .color(theme.colors.down),
+                            );
+                        }
+                    }
                 });
             });
         });

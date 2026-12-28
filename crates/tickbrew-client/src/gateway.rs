@@ -1,8 +1,14 @@
-use std::sync::{Arc, mpsc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, mpsc},
+};
 
-use tickbrew_client_core::{Client, TokioTransport, Transport, types::Whoami};
+use tickbrew_client_core::{
+    AccountFeed, AccountView, Client, QuoteFeed, QuoteView, TokioTransport, Transport, Waits,
+    types::Whoami,
+};
 
-use crate::state::AccountOption;
+use crate::{rules::account_of_instrument, state::AccountOption};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayEvent {
@@ -17,35 +23,55 @@ pub enum GatewayEvent {
     },
 }
 
+struct WorkerMessage {
+    generation: u64,
+    event: GatewayEvent,
+    client: Option<Arc<Client<TokioTransport>>>,
+}
+
 /// Runs `whoami`, then discovers all accounts the user can read via `search:?q=&kind=account`.
+/// Best-effort reads each account record to populate currency when available.
 /// The bearer token is never included in returned errors.
 pub async fn connect_and_discover<T: Transport>(
     client: Client<T>,
+) -> Result<(Whoami, Vec<AccountOption>), String> {
+    connect_and_discover_ref(&client).await
+}
+
+async fn connect_and_discover_ref<T: Transport>(
+    client: &Client<T>,
 ) -> Result<(Whoami, Vec<AccountOption>), String> {
     let whoami = client.whoami().await.map_err(|e| e.to_string())?;
     let search = client
         .search("", Some("account"), Some(200))
         .await
         .map_err(|e| e.to_string())?;
-    let accounts = search
-        .results
-        .into_iter()
-        .filter(|r| r.kind == "account")
-        .map(|r| AccountOption {
+    let mut accounts = Vec::new();
+    for r in search.results.into_iter().filter(|r| r.kind == "account") {
+        let meta = client.account(&r.path).await.ok();
+        accounts.push(AccountOption {
             path: r.path,
             title: r.title,
-            broker: r.broker,
-            environment: r.environment,
-        })
-        .collect();
+            broker: r.broker.or_else(|| meta.as_ref().map(|a| a.broker.clone())),
+            environment: r
+                .environment
+                .or_else(|| meta.as_ref().map(|a| a.environment.clone())),
+            currency: meta.map(|a| a.currency),
+        });
+    }
     Ok((whoami, accounts))
 }
 
 pub struct GatewayWorker {
     runtime: tokio::runtime::Runtime,
-    tx: mpsc::Sender<GatewayEvent>,
-    rx: mpsc::Receiver<GatewayEvent>,
+    tx: mpsc::Sender<WorkerMessage>,
+    rx: mpsc::Receiver<WorkerMessage>,
+    generation: u64,
     active_task: Option<tokio::task::AbortHandle>,
+    client: Option<Arc<Client<TokioTransport>>>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    account_feed: Option<(String, AccountFeed)>,
+    quote_feeds: BTreeMap<String, QuoteFeed>,
 }
 
 impl GatewayWorker {
@@ -60,20 +86,37 @@ impl GatewayWorker {
             runtime,
             tx,
             rx,
+            generation: 0,
             active_task: None,
+            client: None,
+            repaint: Arc::new(|| {}),
+            account_feed: None,
+            quote_feeds: BTreeMap::new(),
         })
     }
 
     pub fn connect(&mut self, server: String, token: String, repaint: Arc<dyn Fn() + Send + Sync>) {
+        // End any previous connect attempt and all live feeds at once so old server/user data
+        // can never leak into the new session.
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
         if let Some(prev) = self.active_task.take() {
             prev.abort();
         }
+        self.drop_all_feeds();
+        self.client = None;
+        self.repaint = Arc::clone(&repaint);
+
         let client = match Client::<TokioTransport>::new(&server, &token) {
-            Ok(client) => client,
+            Ok(client) => Arc::new(client),
             Err(err) => {
-                let _ = self.tx.send(GatewayEvent::ConnectFailed {
-                    server,
-                    cause: err.to_string(),
+                let _ = self.tx.send(WorkerMessage {
+                    generation,
+                    event: GatewayEvent::ConnectFailed {
+                        server,
+                        cause: err.to_string(),
+                    },
+                    client: None,
                 });
                 repaint();
                 return;
@@ -81,22 +124,110 @@ impl GatewayWorker {
         };
         let tx = self.tx.clone();
         let handle = self.runtime.spawn(async move {
-            let event = match connect_and_discover(client).await {
-                Ok((whoami, accounts)) => GatewayEvent::Connected {
-                    server,
-                    user: whoami.user,
-                    accounts,
-                },
-                Err(cause) => GatewayEvent::ConnectFailed { server, cause },
+            let (event, connected_client) = match connect_and_discover_ref(&client).await {
+                Ok((whoami, accounts)) => (
+                    GatewayEvent::Connected {
+                        server,
+                        user: whoami.user,
+                        accounts,
+                    },
+                    Some(client),
+                ),
+                Err(cause) => (GatewayEvent::ConnectFailed { server, cause }, None),
             };
-            let _ = tx.send(event);
+            let _ = tx.send(WorkerMessage {
+                generation,
+                event,
+                client: connected_client,
+            });
             repaint();
         });
         self.active_task = Some(handle.abort_handle());
     }
 
-    pub fn drain_events(&self) -> Vec<GatewayEvent> {
-        self.rx.try_iter().collect()
+    pub fn drain_events(&mut self) -> Vec<GatewayEvent> {
+        let mut events = Vec::new();
+        for msg in self.rx.try_iter() {
+            if msg.generation != self.generation {
+                continue;
+            }
+            if let Some(client) = msg.client {
+                self.client = Some(client);
+            }
+            events.push(msg.event);
+        }
+        events
+    }
+
+    pub fn drop_all_feeds(&mut self) {
+        self.account_feed = None;
+        self.quote_feeds.clear();
+    }
+
+    /// Ensures exactly one `AccountFeed` is running for `account`, dropping any previous account's
+    /// feed and quote feeds immediately on change.
+    pub fn sync_account_feed(&mut self, account: Option<&str>) {
+        let current = self.account_feed.as_ref().map(|(path, _)| path.as_str());
+        if current == account {
+            return;
+        }
+        self.drop_all_feeds();
+
+        let (Some(account), Some(client)) = (account, self.client.as_ref()) else {
+            return;
+        };
+        let repaint = Arc::clone(&self.repaint);
+        let _guard = self.runtime.enter();
+        let feed = AccountFeed::start(Arc::clone(client), account, Waits::default(), move || {
+            repaint();
+        });
+        self.account_feed = Some((account.to_owned(), feed));
+    }
+
+    /// Reconciles active `QuoteFeed`s to match `needed`: drops feeds no longer needed and starts
+    /// feeds for new instruments.
+    pub fn sync_quote_feeds(&mut self, needed: &BTreeSet<String>) {
+        self.quote_feeds.retain(|path, _| needed.contains(path));
+
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let _guard = self.runtime.enter();
+        for instrument in needed {
+            if self.quote_feeds.contains_key(instrument) {
+                continue;
+            }
+            let repaint = Arc::clone(&self.repaint);
+            let feed = QuoteFeed::start(
+                Arc::clone(client),
+                instrument,
+                Waits::default(),
+                move || repaint(),
+            );
+            self.quote_feeds.insert(instrument.clone(), feed);
+        }
+    }
+
+    /// Reads the active `AccountFeed::view()` once for the current frame, only if it matches
+    /// `expected_account`.
+    pub fn snapshot_account(&self, expected_account: &str) -> Option<AccountView> {
+        let (path, feed) = self.account_feed.as_ref()?;
+        if path != expected_account {
+            return None;
+        }
+        Some(feed.view())
+    }
+
+    /// Reads every active `QuoteFeed::view()` once for the current frame, filtered to
+    /// `expected_account`.
+    pub fn snapshot_quotes(&self, expected_account: &str) -> BTreeMap<String, QuoteView> {
+        let mut out = BTreeMap::new();
+        for (instrument, feed) in &self.quote_feeds {
+            if account_of_instrument(instrument) == Some(expected_account) {
+                out.insert(instrument.clone(), feed.view());
+            }
+        }
+        out
     }
 }
 
@@ -105,5 +236,6 @@ impl Drop for GatewayWorker {
         if let Some(task) = self.active_task.take() {
             task.abort();
         }
+        self.drop_all_feeds();
     }
 }

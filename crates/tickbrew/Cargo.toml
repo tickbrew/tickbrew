@@ -33,4 +33,7 @@ serde_json.workspace = true
 tungstenite = "0.30"
 tickbrew-proto = { path = "../tickbrew-proto" }
 tickbrew-client-core = { path = "../tickbrew-client-core" }
+tickbrew-client = { path = "../tickbrew-client" }
+egui = { version = "0.37", default-features = false }
+egui_kittest = "0.37"
 tokio = { workspace = true, features = ["rt-multi-thread"] }

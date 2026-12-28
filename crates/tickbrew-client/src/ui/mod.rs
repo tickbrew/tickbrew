@@ -1,6 +1,8 @@
 pub mod connect;
 pub mod modules;
+pub mod search;
 pub mod status_bar;
+pub mod tables;
 pub mod top_bar;
 
 use egui::{Color32, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};

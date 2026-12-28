@@ -8,6 +8,7 @@ pub mod branding;
 pub mod config;
 pub mod gateway;
 pub mod layout;
+pub mod rules;
 pub mod state;
 pub mod theme;
 pub mod ui;
