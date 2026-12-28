@@ -455,10 +455,10 @@ record follows its own events.
 - A leg's `status` is `null` until the engine reports it, then its order's status, `unknown` (no outcome by the CLX
   deadline, or the link was lost) or `not_sent` (a stopped entry leg). An ended leg never changes again; a later
   event of an `unknown` leg updates it. When the Gateway already had the plan and a `query_command` answer reports
-  `stopped` with `command_status` `state: "done"` (for example after an engine restart with `cache_database` when
-  later legs were never sent), any leg of the plan absent from the answer that had not already ended becomes
-  `not_sent`. In an `in_progress` answer with a plan the record already had, any leg absent from the answer that link
-  loss had marked `unknown` returns to `null` (waiting to be sent).
+  `stopped` with no `netting_plan` and `command_status` `state` `"in_progress"` or `"done"` (for example after an
+  engine restart with `cache_database` when later legs were never sent), any leg of the plan absent from the answer
+  that had not already ended becomes `not_sent`. In an `in_progress` answer with a plan the record already had, any
+  leg absent from the answer that link loss had marked `unknown` returns to `null` (waiting to be sent).
 - `status` is `working` until every leg is `filled`, `canceled`, `expired`, `denied`, `rejected`, `unknown` or
   `not_sent`; then `unknown` if any leg is `unknown` (it wins), else `incomplete` if a `close` or `entry` leg is not
   `filled` or `stopped` is set (on `plan` or `netting`), else `filled`. A `cut` leg never counts.

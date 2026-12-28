@@ -3835,6 +3835,183 @@ fn restarted_cut_plan_with_existing_plan_one_and_several_snapshots() {
 }
 
 #[test]
+fn restarted_cut_plan_with_existing_plan_in_progress_ends_incomplete_after_live_fill() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&netting_settings("SIM-001"));
+    let body = json!({
+        "op": "submit",
+        "command_id": ID_1,
+        "instrument": "cfd/SYN",
+        "side": "sell",
+        "order_type": "market",
+        "quantity": "3",
+    });
+    assert_eq!(
+        http(
+            gw.addr,
+            "POST",
+            &format!("{SIM_BASE}/orders"),
+            "dev-alice",
+            Some(&body.to_string()),
+        )
+        .0,
+        202
+    );
+    let _ = c1.recv_cmd(Duration::from_secs(2));
+
+    // Gateway has the 2-leg plan [L-1, L-2]; L-1 is open before link loss.
+    c1.send(&EngineMessage::NettingPlan {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        virtual_id: "virtual-SYN".into(),
+        origin: "submit".into(),
+        side: Some(Side::Sell),
+        quantity: "3".into(),
+        legs: vec![
+            NettingLeg {
+                client_order_id: "L-1".into(),
+                kind: NettingLegKind::Close,
+                side: Side::Sell,
+                position_id: Some("P-1".into()),
+                quantity: "2".into(),
+                after_closes: false,
+            },
+            NettingLeg {
+                client_order_id: "L-2".into(),
+                kind: NettingLegKind::Entry,
+                side: Side::Sell,
+                position_id: None,
+                quantity: "1".into(),
+                after_closes: true,
+            },
+        ],
+        cut: None,
+        last: true,
+        ts_event: 50,
+    });
+    c1.send(&order_event_msg(
+        "SIM-001",
+        "SYN",
+        ID_1,
+        "L-1",
+        OrderEventKind::Accepted,
+        OrderStatus::Accepted,
+        "0",
+        51,
+    ));
+
+    wait_until(Duration::from_secs(2), "plan working", || {
+        http(
+            gw.addr,
+            "GET",
+            &format!("{SIM_BASE}/orders/{ID_1}"),
+            "dev-alice",
+            None,
+        )
+        .1["order"]["state"]
+            == "working"
+    });
+
+    let ws = WsClient::connect(gw.addr, &format!("{SIM_BASE}/orders/{ID_1}"), "dev-alice");
+    let _ = ws.recv(Duration::from_secs(2));
+
+    c1.close();
+    let unk = ws.recv_until(Duration::from_secs(2), "unknown", |m| {
+        m["type"] == "order_update" && m["order"]["state"] == "unknown"
+    });
+    assert_eq!(unk["order"]["netting"]["legs"][0]["status"], "unknown");
+    assert_eq!(unk["order"]["netting"]["legs"][1]["status"], "unknown");
+
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&netting_settings("SIM-001"));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    let stop_reason = "engine restarted before every leg was sent";
+
+    // Restarted engine with cache_database: L-1 still open, stopped netting_status with empty
+    // legs, no netting_plan, command_status in_progress.
+    let q1 = c2.recv_cmd(Duration::from_secs(2));
+    assert_eq!(q1["command_id"], ID_1);
+    c2.send(&EngineMessage::OrderSnapshot {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        client_order_id: "L-1".into(),
+        venue_order_id: Some("V-L1".into()),
+        side: Side::Sell,
+        order_type: OrderType::Market,
+        quantity: "2".into(),
+        price: None,
+        trigger_price: None,
+        status: OrderStatus::Accepted,
+        filled_qty: "0".into(),
+        avg_px: None,
+        custody: Custody::Venue,
+        stop_in_market: None,
+        reduce_only: true,
+        closes_position: Some("P-1".into()),
+        reason: None,
+        ts_event: 101,
+        ts_init: 101,
+    });
+    c2.send(&EngineMessage::NettingStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        legs: Vec::new(),
+        stopped: Some(stop_reason.into()),
+        ts_event: 102,
+    });
+    c2.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: CommandState::InProgress,
+        code: None,
+        message: None,
+    });
+
+    let up1 = ws.recv(Duration::from_secs(2));
+    assert_eq!(up1["order"]["state"], "working", "{up1}");
+    assert_eq!(up1["order"]["netting"]["status"], "working", "{up1}");
+    assert_eq!(
+        up1["order"]["netting"]["plan"]["stopped"], stop_reason,
+        "{up1}"
+    );
+    assert_eq!(up1["order"]["netting"]["legs"][0]["status"], "accepted");
+
+    // Live fill of L-1 settles the record.
+    c2.send(&order_event_msg(
+        "SIM-001",
+        "SYN",
+        ID_1,
+        "L-1",
+        OrderEventKind::Filled,
+        OrderStatus::Filled,
+        "2",
+        103,
+    ));
+
+    let up2 = ws.recv(Duration::from_secs(2));
+    assert_eq!(up2["order"]["state"], "incomplete", "{up2}");
+    assert_eq!(up2["order"]["netting"]["status"], "incomplete", "{up2}");
+    assert_eq!(
+        up2["order"]["netting"]["plan"]["stopped"], stop_reason,
+        "{up2}"
+    );
+    assert_eq!(up1["order"]["netting"]["legs"][1]["status"], "not_sent");
+    assert_eq!(up2["order"]["netting"]["legs"][0]["status"], "filled");
+    assert_eq!(up2["order"]["netting"]["legs"][1]["status"], "not_sent");
+    assert_eq!(up2["order"]["filled_quantity"], "2");
+}
+
+#[test]
 fn live_netting_status_followed_by_pong_applies_live_and_keeps_query_outstanding() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("engine.sock");

@@ -1841,50 +1841,49 @@ impl OrderBook {
         let mut dropped_account: Option<String> = None;
         if let Some(&idx) = inner.by_command.get(&key(&answer.command_id)) {
             match answer.state {
-                tickbrew_proto::CommandState::InProgress => {
+                tickbrew_proto::CommandState::InProgress | tickbrew_proto::CommandState::Done => {
                     inner.orders[idx].run_id = inner.current_run_id.clone();
-                    // In an `in_progress` answer carrying a plan the record already had, any leg
-                    // held by the plan that was not reported in this answer and was left `unknown`
-                    // by link loss is waiting to be sent: reset it to the unsent state (`None`)
-                    // that `apply_plan` gives.
-                    if !answer.plans.is_empty()
+                    if answer.plans.is_empty() && answer_stopped.is_some() {
+                        // When the record already had the plan and an `in_progress` or `done`
+                        // answer carries `stopped` with no `netting_plan` (for example after a
+                        // restart with `cache_database`), any leg absent from this answer that has
+                        // not already ended was never sent.
+                        if let Some(netting) = inner.orders[idx].netting.as_mut()
+                            && netting.plan.as_ref().is_some_and(|p| p.stopped.is_some())
+                        {
+                            let mut leg_changed = false;
+                            for leg in &mut netting.legs {
+                                if !answered_legs.contains(&leg.client_order_id)
+                                    && !leg.status.is_some_and(State::has_ended)
+                                    && leg.status != Some(State::NotSent)
+                                {
+                                    leg.status = Some(State::NotSent);
+                                    leg.unknown_reason = None;
+                                    leg_changed = true;
+                                }
+                            }
+                            if leg_changed {
+                                inner.settle(idx, last_answer_ts);
+                                if !changed.contains(&idx) {
+                                    changed.push(idx);
+                                }
+                            }
+                        }
+                    } else if answer.state == tickbrew_proto::CommandState::InProgress
+                        && !answer.plans.is_empty()
                         && let Some(netting) = inner.orders[idx].netting.as_mut()
                         && netting.plan.is_some()
                     {
+                        // In an `in_progress` answer carrying a plan the record already had, any
+                        // leg held by the plan that was not reported in this answer and was left
+                        // `unknown` by link loss is waiting to be sent: reset it to the unsent
+                        // state (`None`) that `apply_plan` gives.
                         let mut leg_changed = false;
                         for leg in &mut netting.legs {
                             if !answered_legs.contains(&leg.client_order_id)
                                 && leg.status == Some(State::Unknown)
                             {
                                 leg.status = None;
-                                leg.unknown_reason = None;
-                                leg_changed = true;
-                            }
-                        }
-                        if leg_changed {
-                            inner.settle(idx, last_answer_ts);
-                            if !changed.contains(&idx) {
-                                changed.push(idx);
-                            }
-                        }
-                    }
-                }
-                tickbrew_proto::CommandState::Done => {
-                    inner.orders[idx].run_id = inner.current_run_id.clone();
-                    // When the record already had the plan and a `done` answer carries `stopped`
-                    // (for example after a restart with `cache_database`), any leg absent from
-                    // this answer was never sent.
-                    if answer_stopped.is_some()
-                        && let Some(netting) = inner.orders[idx].netting.as_mut()
-                        && netting.plan.as_ref().is_some_and(|p| p.stopped.is_some())
-                    {
-                        let mut leg_changed = false;
-                        for leg in &mut netting.legs {
-                            if !answered_legs.contains(&leg.client_order_id)
-                                && !leg.status.is_some_and(State::has_ended)
-                                && leg.status != Some(State::NotSent)
-                            {
-                                leg.status = Some(State::NotSent);
                                 leg.unknown_reason = None;
                                 leg_changed = true;
                             }
