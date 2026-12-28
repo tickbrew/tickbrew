@@ -40,6 +40,9 @@ The engine is ready for a second connection today (it accepts one client at a ti
 node and its output. What an old connection had delivered is then either in the replay or refused. The answers to `query_command` go the same way, through the node and
 its output, so they keep their order with the live events.
 
+The barrier covers what the node has processed, not what NautilusTrader still has queued or a venue has not answered: the events of a command processed just before it can
+arrive live after `replay_done`. The Gateway therefore never reads absence from the replay as proof; it asks with `query_command`, which knows the command since it was read.
+
 **What the engine remembers**, for the life of the process, so that `query_command` never guesses:
 
 - refusals (`command_id`, code, message): today a refusal deletes the reservation, and the command would look as if it had never arrived;

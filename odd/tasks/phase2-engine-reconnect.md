@@ -19,12 +19,12 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
-| R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | in progress (Gemini) |
+| R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | written `dea244d` (Gemini); corrections R1a2 in progress |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | pending R1a |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | pending R1a |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
-| R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | pending R3 |
+| R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; corrections R5a2 in progress |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration | item 2 | pending R5a |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
@@ -48,3 +48,6 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - To ask the maintainer before R5a: L2 says waits of 1, 5 and 30 s and a stop at the third exit, and with that limit the wait of 30 s never happens. Written as the stricter one: stop at the third exit. The other reading is to stop at the fourth.
 - **L6 (2026-12-28, maintainer, verbatim), development authorized.** "Está bien, fusiona tú los PRs, no es necesario que pasen por mis ojos, ya quedó todo decidido.  También lo que requieras programar, adelante.  No te frenes si ya no hay decisiones que necesites de mi parte.  La idea es aprovechar al máximo la cuota de Gemini para poder descansar de desarrollo hasta que las cuotas se emparejen.."
   - Read as: merge the pull requests of the client (#75 on, L47 of `odd/tasks/phase2-client.md`); write this feature with Gemini as the writer until its week ends (12-28 16:11), so the turns of rule 6 are skipped for quota; Claude reviews. The pull requests of this feature are not open and wait for a word of the maintainer.
+- **L7 (2026-12-28), first runs of R1a and R5a.** R1a (`dea244d`): suite 1563 passed, 1 failed: `a_driver_panic_ends_the_engine_with_a_nonzero_status`, because the injected fault fires on any command and the barrier is one now. Review (Sonnet): 0 blockers, 1 major, 3 minors.
+  The major: the barrier covers what the node processed, not what NautilusTrader or a venue still has pending; the text of the protocol and of the contract says so now. Minors: a read error in the wait drops the lines already read; the wiring of the restored positions is proved only by a test that needs Valkey (it runs in every suite of the orchestrator, not in CI); order of the restored positions.
+  - R5a: suite 1569 passed, 0 failed. Review (Sonnet): 0 blockers, 1 major (blocking calls in the only thread of `serve`), 7 minors. Batch R5a2. It is integrated into this branch with its corrections.
