@@ -20,9 +20,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
-| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | in progress (Gemini) |
+| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini); review in progress |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
-| R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | in progress (Gemini) |
+| R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections R3b pending |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | pending R5a |
@@ -56,3 +56,6 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - no task owned a rule of the contract: with `serve`, the Gateway accepts only a socket whose peer is the process that `serve` started. `link.rs` connects to whoever listens, so an engine started by hand during a wait would be taken;
   - a probe of the child's own socket that finds it busy is not repeated and the state stays `starting`: it is repeated, slowly.
   - Not taken: `--config` or `--engine-log` pointing to a FIFO without the other end; it only hurts who does it.
+- **L10 (2026-12-28), R1b and R3 written; suite of R5a on this branch.** 1584 passed, 11 failed: 9 because `children_of` of the tests sees only what the main thread started, and the supervisor starts the engine from another; 1 was the injected fault, fixed in `43b2109`, which that run did not have;
+  1 asked that an order sent just before a reconnection be always in the replay, which L7 says is not so. Task T1 (tests only) fixes both; the second now asks for what holds: `query_command` never answers `not_received` for it, 20 times.
+  - Review of R3 (Sonnet): 0 blockers, 0 majors, 5 minors; all go to R3b. Decided by the orchestrator: a panic close that waits for the replay is sent although its HTTP client left, like one already sent.

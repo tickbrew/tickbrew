@@ -76,11 +76,11 @@ separate loop for a mismatch, and retries every 500 ms. A `busy` answer or a sil
 | State | Commands | Panic close | `<account>/link` |
 | --- | --- | --- | --- |
 | lost or connecting | `503 engine_unavailable` | `503` | `unknown` |
-| replaying | `503` | waits for `replay_done` within its own deadline, then is sent | `unknown` |
+| replaying | `503` | waits for `replay_done` within its own deadline, then is sent, also when its HTTP client has left | `unknown` |
 | asking | `503`, 3 s at most | accepted | `unknown` |
 | live | accepted | accepted | what the engine reports; none for a simulated account |
 
-At `replay_done` the positions, virtual positions and external orders are settled, and one `query_command` is sent for each command still `unknown`. With the answers, or after 3 s, ordinary commands are accepted and the
+What the replay reports is applied as it arrives, also to a record that was `unknown`: it is the word of the engine. What the replay does not report is settled only at `replay_done`, and then one `query_command` is sent for each command still `unknown`. With the answers, or after 3 s, ordinary commands are accepted and the
 links are published: nobody closes a position twice because the first close was still unknown. A link lost before `replay_done` settles nothing. `replay_done` replaces the
 guess of `ExternalOrderBook::note_other_message`, which today ends its replay at the first line that looks live.
 
