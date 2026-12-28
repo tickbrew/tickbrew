@@ -1,0 +1,57 @@
+# Phase 2: client core and the first graphic sketch, with the panic close button
+
+Objective: `tickbrew-client-core` (no egui) and a first native window on egui-charts: price, positions, orders and the panic close, in modules the user arranges.
+Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: `cargo test` (`CARGO_BUILD_JOBS=2`), in the build worktrees.
+
+## Specs
+
+- **S1 - Origin and scope.** VISION.md § Client decision and § Next phases, phase 2; `docs/client-core-contract.md`; maintainer request in L1. This is a first graphic sketch: it is meant to be used, judged and changed.
+  - Not in scope: order entry from the chart, brackets, crossed-stop policy, bars other than time bars, history from the venue, drawings and indicators, the DOM, workspaces in the Gateway, sharing, extra windows, the browser build,
+    the development control channel.
+- **S2 - Client core.** A crate with no egui: names, HTTP and WebSocket transport, the two lanes, and stores for instruments, quotes, orders, positions, balance and link state. It follows § Transport lanes of the contract: quotes are read once per frame with
+  the count folded; the strict lane loses nothing; a lost link keeps the last records with a mark; a closed watch acts by its code; nothing is ever resent. Prices are decimal strings; only the adapter converts, to paint.
+  The code of `spikes/egui/tickbrew-client` is the starting point; the spike is removed when the new client replaces it.
+- **S3 - Look: TradingView.** The first theme mimics the UX/UI of TradingView in layout, density, colors, spacing and behavior: top bar with symbol, interval and account; chart in the center with its legend and price axis; watchlist on the right;
+  account panel at the bottom with tabs; a dark and a light variant. Colors, sizes and fonts are tokens of a theme, never written in a widget. TradingView's name, logos, icons and other files are not copied: the brand is TickBrew's
+  (`assets/branding`) and the icons have a free license.
+- **S4 - Modules: Quantower.** Every part is a module (chart, watchlist, positions, orders, account) that the user adds, removes, moves by dragging, splits, stacks in tabs and resizes, as in Quantower. Views that share a link group follow the
+  same instrument. The arrangement is the `layout` of the contract's workspace document, kept in a local file until the Gateway stores it, and it comes back the same after a restart. An unknown module kind is kept and shown as a placeholder.
+- **S5 - Panic close.** A button always visible in the account's bar, never inside a module that can be closed. It follows `docs/account-authority.md` and the CLI: the confirmation states the exact scope, and
+  `warnings_confirm` off skips it. One click sends one `panic_close`; each result is shown as the Gateway gives it, `unknown` and accounts that could not be checked included, never as success. While it runs the button cannot send another.
+- **S6 - State in sight.** `account_link`, the loss of the engine link and of the Gateway, custody and unknown outcomes are shown where the data they affect is; old data is marked as old, never hidden.
+- **S7 - Tests without a screen.** The rules live in the core and are tested against a real Gateway with the simulator. The window is tested with `egui_kittest`: find by accessible name, click, drag a module, press the panic close, and
+  compare images of the dark and light themes. The client connects only to the Gateway and stores no token in a file.
+
+## Tasks
+
+| Task | Specs | Route | Risk | Status |
+| --- | --- | --- | --- | --- |
+| K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), in review |
+| K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | pending |
+| K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | pending |
+| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | pending |
+| K5 | S3, S6 | chart with time bars from live quotes, watchlist, positions, orders and account modules | none | pending |
+| K6 | S5 | panic close in the core and its button | item 4 | pending |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | pending |
+
+## Notes
+
+- Pins that match egui-charts `0.3.0-alpha.2` (egui 0.37): `egui_tiles` 0.18 or `egui_dock` 0.22, `egui_kittest` 0.37. The contract said that a docking container waits until a need appears: the maintainer's request is that need.
+- Bars: until the engine builds them, the chart makes time bars from the quotes it receives since it opened, and says so on the screen.
+
+## Log
+
+- **L1 (2026-12-24, maintainer, verbatim).** Next feature, chosen in an options window: "Base del cliente y botón CLX (Recomendado)", with the note: "De acuero, pero hay que tratarlo como un primer boceto gráfico..  No dejes la idea de que el primer "theme" a construir debe mimetizar el UX/UI de TradingView pero con la capacidad de armado dinámico de módulos como sucede en Quantower..."
+- **L2 (2026-12-24, maintainer, verbatim).** Writers, chosen in an options window: "Sonnet escribe y otro Sonnet revisa (Recomendado)", with the note: "Tienes razón, descuidamos Gemini y ahora es este el agente con el reset de cuota mas lejano.  Ve cual es la mejor manera de poder terminar la fase y dejamos en espera de lo que siga hasta el lunes.."
+  - Applied: until the Gemini weekly quota resets (Monday 2026-12-28 16:11), Sonnet writes and a fresh Sonnet that edits nothing reviews; the ledger rows note the turn skipped for quota. Gemini makes a cross review before anything is published. (Dates changed by L3.)
+  - Pushing this branch, opening a pull request and merging it need a new permission from the maintainer.
+- **L3 (2026-12-24, maintainer, verbatim).** "La idea sería que tanto Claude como Gemini tengan sus refrescos semanales a la par para que no pase lo de estos momentos.   Planifica como concluir con la fase 2 con lo que tenemos y luego ajustar los "relojes" de ambos proveedores agénticos para que no estén tan dispares y puedas controlar mucho mejor la iterancia entre sus cuotas..."
+  - Chosen in an options window: "Gemini espera al jueves 31 (Recomendado)" and "Tres entregas en orden (Recomendado)".
+  - **Clocks.** No Gemini role runs (writer, reviewer, scout, digest, verifier) until Thursday 2026-12-31 17:00, the weekly reset of Claude; its first use then should start its week. Assumption, not proven: in agy a week starts with the first use after the
+    reset (its Claude quota moved from 09:27 local on 12-11 to 14:40 on 12-25). Check on 2026-12-25 after 14:40, before any use of agy: if its Claude week already counts down without use, the premise is false and Gemini returns on Monday 12-28 at 16:11.
+  - **Phase 2 in three deliveries**, each tested by the maintainer before the next: (1) this feature; (2) brackets and the crossed-stop policy, Claude and Gemini in turns; (3) range, tick and volume bars, custody and portfolio overlays, automated control
+    of the client. Deliveries 2 and 3 get their own feature documents.
+- **L4 (2026-12-24).** Gemini's weekly quota was filled again before its date: at 17:23 `tokscale` and `agy usage` both showed 100% left, with the same reset (12-28 16:11). The turns resume until that reset, since the pause of L3 is the time between it and
+  12-31 17:00. K2 goes to Gemini Neon (the Claude session had 28% left, below the 35% floor).
+- **L5 (2026-12-24), K1.** `7c9c641`, Sonnet high, 29 min, about 1,200 new lines and 1,740 ported from the spike. Observed by the orchestrator: 11 + 26 + 17 tests passed, clippy and fmt clean. Writer: 3 tests with the real Gateway, 20 runs in a row; 22 of the
+  26 supervisor tests failed first against a supervisor that only forwarded. The real Gateway answers a watcher's pings. Decided by the writer, accepted: a `4410` whose new path cannot be composed is `Failed`; a rename before any message waits first.

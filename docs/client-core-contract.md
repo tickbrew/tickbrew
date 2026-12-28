@@ -235,6 +235,19 @@ The core keeps two lanes with different delivery rules. Neither lane ever resend
 | `4410` `renamed` | the core follows the new `path` from the closing message and watches it; it never reconnects to the old name |
 | `4403` `grant_revoked` | the core stops watching that path, drops its data, and shows `forbidden`; it does not reconnect |
 | `4404` `deleted`, `view_removed` | the core drops that workspace or view and does not reconnect |
+| normal close (`1000`, `1001`, none), any other code | as a transport drop: a server that ends is watched again |
+
+A watch that is refused before it opens has no close code. The core acts by the answer:
+
+| Refusal | Core behavior |
+| --- | --- |
+| `403` `forbidden`, `404` `not_found` | shown as "not available", records already received stay marked "link lost"; the core asks again at the longest wait. After a Gateway restart an account that the engine has not announced yet answers `403` to its own owner, so a refusal is not proof of a revoked grant: only `4403` is |
+| `401`, `400`, a missing `tickbrew.v1`, a frame that is not JSON | final: the stream ends with its error, since asking again cannot change it |
+| `503`, any other status, no connection, no answer in time | as a transport drop |
+
+- The wait before watching again starts at 250 ms, doubles up to 10 s, and returns to the start after a stream has delivered a message. Asking to watch is a read: nothing here sends a command.
+- The Gateway sends no pings to a watcher. The core pings a stream that has been silent for 5 s, and takes one with no frame at all for 15 s as dropped, so a dead link is never shown as a quiet market.
+- After `4410` the closing message carries the account's new name; the core puts it in the place of the old account name in the watched path.
 
 ## Order custody
 
