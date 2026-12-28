@@ -7,8 +7,8 @@ use crate::{
     branding::paint_symbol,
     rules::{BadgeTone, account_link_badge},
     state::{
-        Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, SymbolSearchTarget,
-        module_title,
+        Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, ReconnectAttempt,
+        SymbolSearchTarget, module_title,
     },
     theme::Theme,
     ui::{flat_icon_button, paint_dot, paint_plus_icon, paint_theme_icon, vertical_divider},
@@ -309,20 +309,31 @@ fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
                 actions.push(Action::AddModule {
                     kind: kind.to_owned(),
                 });
+                ui.close();
             }
         }
     });
 }
 
 fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
-    let (label, dot_color) = match &state.connection {
-        ConnectionState::Connected { .. } if state.is_gateway_link_lost() => {
+    let (label, dot_color) = match (&state.connection, &state.reconnect_attempt) {
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Connecting { .. }) => {
+            ("Connecting", theme.colors.warning)
+        }
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Failed { .. }) => {
+            ("Failed", theme.colors.down)
+        }
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Idle)
+            if state.is_gateway_link_lost() =>
+        {
             ("Link lost", theme.colors.warning)
         }
-        ConnectionState::Connected { .. } => ("Connected", theme.colors.up),
-        ConnectionState::Connecting { .. } => ("Connecting", theme.colors.warning),
-        ConnectionState::Failed { .. } => ("Failed", theme.colors.down),
-        ConnectionState::Disconnected => ("Offline", theme.colors.dim_text),
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Idle) => {
+            ("Connected", theme.colors.up)
+        }
+        (ConnectionState::Connecting { .. }, _) => ("Connecting", theme.colors.warning),
+        (ConnectionState::Failed { .. }, _) => ("Failed", theme.colors.down),
+        (ConnectionState::Disconnected, _) => ("Offline", theme.colors.dim_text),
     };
 
     let galley =
@@ -473,6 +484,7 @@ fn show_account_selector(ui: &mut Ui, state: &AppState, theme: &Theme, actions: 
                             .clicked()
                         {
                             actions.push(Action::SelectAccount(account.path.clone()));
+                            ui.close();
                         }
                     }
                 }

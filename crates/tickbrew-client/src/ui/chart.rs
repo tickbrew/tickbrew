@@ -14,8 +14,9 @@ use tickbrew_client_core::{BarsView, View};
 use crate::{
     adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
     rules::{
-        ChartLine, SideTone, account_of_instrument, bar_legend, bar_precision, bars_since_text,
-        chart_lines, decode_segment, interval_ns, stream_banner,
+        ChartLine, SideTone, account_link_banner, account_of_instrument, bar_legend, bar_precision,
+        bars_since_text, chart_lines, decode_segment, interval_ns, is_engine_link_lost,
+        stream_banner,
     },
     state::{AppState, display_symbol},
     theme::{Theme, ThemeMode},
@@ -49,7 +50,7 @@ impl Charts {
     }
 }
 
-fn look(theme: &Theme) -> ChartLook {
+fn look(theme: &Theme, old: bool) -> ChartLook {
     let c = &theme.colors;
     ChartLook {
         dark: theme.mode == ThemeMode::Dark,
@@ -59,8 +60,8 @@ fn look(theme: &Theme) -> ChartLook {
         crosshair: c.dim_text,
         label_background: c.crosshair_label_bg,
         label_text: c.crosshair_label_text,
-        up: c.up,
-        down: c.down,
+        up: faded(c.up, old),
+        down: faded(c.down, old),
         axis_font_size: theme.fonts.small_size,
     }
 }
@@ -199,9 +200,17 @@ fn show_in(
         .active_quotes()
         .and_then(|q| q.get(instrument))
         .filter(|_| !absent);
-    let banner = quote_view.and_then(|q| stream_banner(&q.status));
+    let engine_lost = account_view.is_some_and(is_engine_link_lost);
+    let quote_banner = quote_view.and_then(|q| stream_banner(&q.status));
+    let link_banner = if quote_banner.is_none() {
+        account_view.and_then(account_link_banner)
+    } else {
+        None
+    };
+    let banner = quote_banner.as_ref().or(link_banner.as_ref());
+    let bars_old = quote_banner.is_some() || engine_lost;
     let mut body = rect;
-    if let Some(banner) = &banner {
+    if let Some(banner) = banner {
         show_stream_banner(ui, theme, banner);
         body.min.y += theme.sizes.strip_height;
     }
@@ -225,11 +234,12 @@ fn show_in(
         .filter(|bars| bars.interval_ns == interval_ns(&state.interval))
         .filter(|bars| !bars.bars.is_empty());
     let Some(bars) = bars else {
-        let message = match (&banner, quote_view) {
+        let message = match (&quote_banner, &link_banner, quote_view) {
             _ if absent => "This account does not have this instrument",
-            (Some(banner), _) => banner.text.as_ref(),
-            (None, Some(_)) => "No quotes yet",
-            (None, None) => "Loading...",
+            (Some(banner), _, _) => banner.text.as_ref(),
+            (None, Some(banner), _) if engine_lost => banner.text.as_ref(),
+            (None, _, Some(_)) => "No quotes yet",
+            (None, _, None) => "Loading...",
         };
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             show_centered_message(ui, theme, message);
@@ -290,7 +300,7 @@ fn show_in(
         marks.push(PriceMark {
             price,
             title: None,
-            color: faded(color, banner.is_some()),
+            color: faded(color, bars_old),
             style: MarkStyle::Dashed,
         });
     }
@@ -302,14 +312,17 @@ fn show_in(
         at_latest,
     } = slot
         .pane
-        .show(ui, body, list, &marks, precision, &look(theme));
+        .show(ui, body, list, &marks, precision, &look(theme, bars_old));
 
     let bar = &list[hovered.unwrap_or(list.len() - 1)];
-    let value_color = if bar.close >= bar.open {
-        theme.colors.up
-    } else {
-        theme.colors.down
-    };
+    let value_color = faded(
+        if bar.close >= bar.open {
+            theme.colors.up
+        } else {
+            theme.colors.down
+        },
+        bars_old,
+    );
     let mut y = legend_row(
         ui,
         theme,

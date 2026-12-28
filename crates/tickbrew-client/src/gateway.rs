@@ -27,7 +27,7 @@ pub enum GatewayEvent {
 }
 
 struct WorkerMessage {
-    generation: u64,
+    attempt_id: u64,
     event: GatewayEvent,
     client: Option<Arc<Client<TokioTransport>>>,
 }
@@ -69,6 +69,7 @@ pub struct GatewayWorker {
     runtime: tokio::runtime::Runtime,
     tx: mpsc::Sender<WorkerMessage>,
     rx: mpsc::Receiver<WorkerMessage>,
+    attempt_id: u64,
     generation: u64,
     active_task: Option<tokio::task::AbortHandle>,
     client: Option<Arc<Client<TokioTransport>>>,
@@ -89,6 +90,7 @@ impl GatewayWorker {
             runtime,
             tx,
             rx,
+            attempt_id: 0,
             generation: 0,
             active_task: None,
             client: None,
@@ -98,23 +100,33 @@ impl GatewayWorker {
         })
     }
 
-    pub fn connect(&mut self, server: String, token: String, repaint: Arc<dyn Fn() + Send + Sync>) {
-        // End any previous connect attempt and all live feeds at once so old server/user data
-        // can never leak into the new session.
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+    pub fn connect(
+        &mut self,
+        server: String,
+        token: String,
+        preserve_session: bool,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        // Cancel any previous in-flight connect attempt.
+        self.attempt_id = self.attempt_id.wrapping_add(1);
+        let attempt_id = self.attempt_id;
         if let Some(prev) = self.active_task.take() {
             prev.abort();
         }
-        self.drop_all_feeds();
-        self.client = None;
+        // When connecting to another server or with another token, drop feeds and client at once
+        // so old server/user data can never leak into the new session.
+        if !preserve_session {
+            self.generation = self.generation.wrapping_add(1);
+            self.drop_all_feeds();
+            self.client = None;
+        }
         self.repaint = Arc::clone(&repaint);
 
         let client = match Client::<TokioTransport>::new(&server, &token) {
             Ok(client) => Arc::new(client),
             Err(err) => {
                 let _ = self.tx.send(WorkerMessage {
-                    generation,
+                    attempt_id,
                     event: GatewayEvent::ConnectFailed {
                         server,
                         cause: err.to_string(),
@@ -139,7 +151,7 @@ impl GatewayWorker {
                 Err(cause) => (GatewayEvent::ConnectFailed { server, cause }, None),
             };
             let _ = tx.send(WorkerMessage {
-                generation,
+                attempt_id,
                 event,
                 client: connected_client,
             });
@@ -148,19 +160,21 @@ impl GatewayWorker {
         self.active_task = Some(handle.abort_handle());
     }
 
-    /// Which session this is: it changes with every connection attempt, to the same server and user too.
+    /// Which session this is: it changes whenever a session ends or a new connection succeeds.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     pub fn drain_events(&mut self) -> Vec<GatewayEvent> {
         let mut events = Vec::new();
-        for msg in self.rx.try_iter() {
-            if msg.generation != self.generation {
+        while let Ok(msg) = self.rx.try_recv() {
+            if msg.attempt_id != self.attempt_id {
                 continue;
             }
             if let Some(client) = msg.client {
+                self.drop_all_feeds();
                 self.client = Some(client);
+                self.generation = self.generation.wrapping_add(1);
             }
             events.push(msg.event);
         }

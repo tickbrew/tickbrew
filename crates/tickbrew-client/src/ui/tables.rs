@@ -9,9 +9,9 @@ use tickbrew_client_core::StreamStatus;
 use crate::{
     rules::{
         BadgeTone, BannerTone, InstrumentIndex, OrderFilter, OrderStateTone, PnlSign,
-        PriceDirection, SideTone, StreamBanner, TagChip, TagTone, ViewCache, account_link_banner,
-        build_account_summary, build_watchlist_rows_indexed, parse_watchlist_symbols,
-        stream_banner, worst_stream_banner,
+        PriceDirection, SideTone, StreamBanner, TagChip, TagTone, ViewCache, WatchlistRow,
+        account_link_banner, build_account_summary, build_watchlist_rows_indexed,
+        is_engine_link_lost, parse_watchlist_symbols, stream_banner, worst_stream_banner,
     },
     state::{Action, AppState},
     theme::Theme,
@@ -194,6 +194,202 @@ fn paint_clipped_text(
         .galley(pos2(x, y), galley, color);
 }
 
+/// Paints `text` inside `clip`. If it does not fit within `clip.width() - 2 * pad_x`, shortens it
+/// with an ellipsis (`…`) so no character is ever painted cut, and returns `true`.
+fn paint_elided_text(
+    painter: &Painter,
+    clip: Rect,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    right_align: bool,
+    pad_x: f32,
+) -> bool {
+    let max_w = (clip.width() - pad_x * 2.0).max(0.0);
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_w + 0.5 {
+        let x = if right_align {
+            (clip.right() - pad_x - full.size().x).max(clip.left() + pad_x)
+        } else {
+            clip.left() + pad_x
+        };
+        let y = clip.center().y - full.size().y * 0.5;
+        painter.with_clip_rect(clip).galley(pos2(x, y), full, color);
+        return false;
+    }
+
+    let mut boundaries: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    boundaries.push(text.len());
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    let mut best = None;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let candidate = format!("{}…", &text[..boundaries[mid]]);
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_w + 0.5 {
+            best = Some(g);
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let galley = best.unwrap_or_else(|| painter.layout_no_wrap("…".to_owned(), font, color));
+    if galley.size().x <= clip.width() + 0.5 {
+        let x = if right_align {
+            (clip.right() - pad_x - galley.size().x).max(clip.left())
+        } else {
+            clip.left() + pad_x
+        };
+        let y = clip.center().y - galley.size().y * 0.5;
+        painter
+            .with_clip_rect(clip)
+            .galley(pos2(x, y), galley, color);
+    }
+    true
+}
+
+struct WatchlistColumns {
+    sym_w: f32,
+    bid_w: f32,
+    ask_w: f32,
+    spread_w: Option<f32>,
+    num_font: FontId,
+    num_pad: f32,
+    sym_pad: f32,
+}
+
+impl WatchlistColumns {
+    fn plan(ui: &Ui, theme: &Theme, rows: &[WatchlistRow], content_w: f32) -> Self {
+        let header_font = theme.small_font();
+        let sym_font = theme.text_font();
+        let normal_font = theme.tabular_font();
+        let small_font = theme.small_tabular_font();
+        let num_pad = theme.spacing.xs;
+        let sym_pad = theme.spacing.md;
+
+        let measure = |text: &str, font: &FontId| -> f32 {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), theme.colors.text)
+                .size()
+                .x
+                .ceil()
+        };
+
+        let sym_header_w = measure("Symbol", &header_font);
+        let bid_header_w = measure("Bid", &header_font);
+        let ask_header_w = measure("Ask", &header_font);
+        let spread_header_w = measure("Spread", &header_font);
+
+        let mut sym_content_w = sym_header_w;
+        let mut bid_normal_w = bid_header_w;
+        let mut ask_normal_w = ask_header_w;
+        let mut spread_content_w = spread_header_w;
+
+        for row in rows {
+            sym_content_w = sym_content_w.max(measure(&row.symbol, &sym_font));
+            bid_normal_w = bid_normal_w.max(measure(&row.bid, &normal_font));
+            ask_normal_w = ask_normal_w.max(measure(&row.ask, &normal_font));
+            spread_content_w = spread_content_w.max(measure(&row.spread, &small_font));
+        }
+
+        let sym_full_w = sym_content_w + sym_pad * 2.0;
+        let bid_full_w = bid_normal_w + num_pad * 2.0;
+        let ask_full_w = ask_normal_w + num_pad * 2.0;
+        let spread_full_w = spread_content_w + num_pad * 2.0;
+        let sym_min_w = sym_full_w.min(measure("AAA…", &sym_font) + sym_pad * 2.0);
+
+        // Stage 0: all 4 columns, full symbol, normal tabular font.
+        if sym_full_w + bid_full_w + ask_full_w + spread_full_w <= content_w {
+            return Self {
+                sym_w: content_w - bid_full_w - ask_full_w - spread_full_w,
+                bid_w: bid_full_w,
+                ask_w: ask_full_w,
+                spread_w: Some(spread_full_w),
+                num_font: normal_font,
+                num_pad,
+                sym_pad,
+            };
+        }
+
+        // Stage 1: drop Spread column first; symbol still full, normal tabular font.
+        if sym_full_w + bid_full_w + ask_full_w <= content_w {
+            return Self {
+                sym_w: content_w - bid_full_w - ask_full_w,
+                bid_w: bid_full_w,
+                ask_w: ask_full_w,
+                spread_w: None,
+                num_font: normal_font,
+                num_pad,
+                sym_pad,
+            };
+        }
+
+        // Stage 2: shorten symbol with ellipsis, keeping normal tabular font for Bid and Ask.
+        if sym_min_w + bid_full_w + ask_full_w <= content_w {
+            return Self {
+                sym_w: content_w - bid_full_w - ask_full_w,
+                bid_w: bid_full_w,
+                ask_w: ask_full_w,
+                spread_w: None,
+                num_font: normal_font,
+                num_pad,
+                sym_pad,
+            };
+        }
+
+        // Stage 3: only now step the font of the numbers one size down.
+        let mut bid_small_w = bid_header_w;
+        let mut ask_small_w = ask_header_w;
+        for row in rows {
+            bid_small_w = bid_small_w.max(measure(&row.bid, &small_font));
+            ask_small_w = ask_small_w.max(measure(&row.ask, &small_font));
+        }
+        let bid_w = bid_small_w + num_pad * 2.0;
+        let ask_w = ask_small_w + num_pad * 2.0;
+        if bid_w + ask_w <= content_w {
+            Self {
+                sym_w: (content_w - bid_w - ask_w).max(0.0),
+                bid_w,
+                ask_w,
+                spread_w: None,
+                num_font: small_font,
+                num_pad,
+                sym_pad,
+            }
+        } else {
+            let sym_w = (content_w * 0.25).min(sym_min_w);
+            let rem = (content_w - sym_w).max(0.0);
+            let total = (bid_w + ask_w).max(1.0);
+            Self {
+                sym_w,
+                bid_w: rem * (bid_w / total),
+                ask_w: rem * (ask_w / total),
+                spread_w: None,
+                num_font: small_font,
+                num_pad,
+                sym_pad,
+            }
+        }
+    }
+
+    fn rects(&self, row_rect: Rect) -> (Rect, Rect, Rect, Option<Rect>) {
+        let top = row_rect.top();
+        let bottom = row_rect.bottom();
+        let x0 = row_rect.left();
+        let x1 = x0 + self.sym_w;
+        let x2 = x1 + self.bid_w;
+        let x3 = x2 + self.ask_w;
+        let sym = Rect::from_min_max(pos2(x0, top), pos2(x1, bottom));
+        let bid = Rect::from_min_max(pos2(x1, top), pos2(x2, bottom));
+        let ask = Rect::from_min_max(pos2(x2, top), pos2(x3, bottom));
+        let spread = self
+            .spread_w
+            .map(|sw| Rect::from_min_max(pos2(x3, top), pos2(x3 + sw, bottom)));
+        (sym, bid, ask, spread)
+    }
+}
+
 struct ColumnSpec<'a> {
     title: &'a str,
     weight: f32,
@@ -302,17 +498,19 @@ pub fn show_watchlist_module(
         None => &empty_index,
     };
     let instruments_current = account_view.is_some_and(|v| v.instruments.status.is_current());
+    let engine_lost = account_view.is_some_and(is_engine_link_lost);
     let rows = build_watchlist_rows_indexed(
         view_settings,
         bound_instrument,
         account,
         index,
         instruments_current,
+        engine_lost,
         quotes,
     );
 
-    // Watchlist-wide strip covers only the instruments' status and a lost link; per-symbol
-    // absence or quote faults are marked on that row only.
+    // Watchlist-wide strip covers the instruments' status, a lost link, or engine link loss;
+    // per-symbol absence or quote faults are marked on that row only.
     let mut statuses: Vec<&StreamStatus> = Vec::new();
     if let Some(av) = account_view {
         statuses.push(&av.instruments.status);
@@ -324,36 +522,77 @@ pub fn show_watchlist_module(
             statuses.push(&qv.status);
         }
     }
-    let banner = worst_stream_banner(statuses);
+    let banner = worst_stream_banner(statuses).or_else(|| {
+        if engine_lost {
+            account_view.and_then(account_link_banner)
+        } else {
+            None
+        }
+    });
     let dimmed = banner.is_some();
 
     if let Some(b) = &banner {
         show_stream_banner(ui, theme, b);
     }
 
-    const COLS: &[ColumnSpec<'_>] = &[
-        ColumnSpec {
-            title: "Symbol",
-            weight: 0.34,
-            right_align: false,
-        },
-        ColumnSpec {
-            title: "Bid",
-            weight: 0.24,
-            right_align: true,
-        },
-        ColumnSpec {
-            title: "Ask",
-            weight: 0.24,
-            right_align: true,
-        },
-        ColumnSpec {
-            title: "Spread",
-            weight: 0.18,
-            right_align: true,
-        },
-    ];
-    show_table_header(ui, theme, COLS);
+    let close_slot = theme.sizes.icon_button_size;
+    let remove_reserve = close_slot + theme.spacing.xs;
+    let avail_w = ui.available_width();
+    let wl_cols = WatchlistColumns::plan(ui, theme, &rows, (avail_w - remove_reserve).max(0.0));
+
+    // Watchlist header using the same content-driven column layout.
+    {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(avail_w, theme.sizes.table_row_height), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let (sym_r, bid_r, ask_r, spread_r) = wl_cols.rects(rect);
+            paint_elided_text(
+                ui.painter(),
+                sym_r,
+                "Symbol",
+                theme.small_font(),
+                theme.colors.dim_text,
+                false,
+                wl_cols.sym_pad,
+            );
+            paint_elided_text(
+                ui.painter(),
+                bid_r,
+                "Bid",
+                theme.small_font(),
+                theme.colors.dim_text,
+                true,
+                wl_cols.num_pad,
+            );
+            paint_elided_text(
+                ui.painter(),
+                ask_r,
+                "Ask",
+                theme.small_font(),
+                theme.colors.dim_text,
+                true,
+                wl_cols.num_pad,
+            );
+            if let Some(sr) = spread_r {
+                paint_elided_text(
+                    ui.painter(),
+                    sr,
+                    "Spread",
+                    theme.small_font(),
+                    theme.colors.dim_text,
+                    true,
+                    wl_cols.num_pad,
+                );
+            }
+            ui.painter().line_segment(
+                [
+                    pos2(rect.left(), rect.bottom()),
+                    pos2(rect.right(), rect.bottom()),
+                ],
+                theme.border_stroke(),
+            );
+        }
+    }
 
     if rows.is_empty() {
         if let Some(b) = &banner {
@@ -371,7 +610,6 @@ pub fn show_watchlist_module(
     }
 
     let row_h = theme.sizes.table_row_height;
-    let close_slot = theme.sizes.icon_button_size;
     let row_sep = Stroke::new(
         theme.sizes.border_width,
         theme.colors.border.gamma_multiply(0.45),
@@ -426,6 +664,7 @@ pub fn show_watchlist_module(
                     )
                 });
 
+                let mut hover_parts: Vec<String> = Vec::new();
                 if ui.is_rect_visible(rect) {
                     if row.is_bound {
                         ui.painter().rect_filled(
@@ -446,15 +685,23 @@ pub fn show_watchlist_module(
                     }
 
                     let row_dimmed = dimmed || row.is_stale;
-                    let cols = column_rects(rect, COLS);
+                    let (sym_r, bid_r, ask_r, spread_r) = wl_cols.rects(rect);
 
-                    // Bid & Ask flash tints.
-                    let bid_flash = state
-                        .quote_flashes
-                        .bid_flash(&row.instrument_path, now_secs);
-                    let ask_flash = state
-                        .quote_flashes
-                        .ask_flash(&row.instrument_path, now_secs);
+                    // Bid & Ask flash tints (suppressed when dimmed/stale).
+                    let bid_flash = (!row_dimmed)
+                        .then(|| {
+                            state
+                                .quote_flashes
+                                .bid_flash(&row.instrument_path, now_secs)
+                        })
+                        .flatten();
+                    let ask_flash = (!row_dimmed)
+                        .then(|| {
+                            state
+                                .quote_flashes
+                                .ask_flash(&row.instrument_path, now_secs)
+                        })
+                        .flatten();
 
                     let paint_flash_bg = |col_rect: Rect, flash: Option<(PriceDirection, f32)>| {
                         if let Some((dir, intensity)) = flash {
@@ -469,8 +716,8 @@ pub fn show_watchlist_module(
                             );
                         }
                     };
-                    paint_flash_bg(cols[1], bid_flash);
-                    paint_flash_bg(cols[2], ask_flash);
+                    paint_flash_bg(bid_r, bid_flash);
+                    paint_flash_bg(ask_r, ask_flash);
 
                     let sym_color = dim_color(theme.colors.text, row_dimmed);
                     let bid_color = match bid_flash {
@@ -491,70 +738,89 @@ pub fn show_watchlist_module(
                             theme.text_font(),
                             sym_color,
                         );
-                        let left_x = cols[0].left() + theme.spacing.md;
-                        ui.painter().with_clip_rect(cols[0]).galley(
-                            pos2(left_x, cols[0].center().y - sym_galley.size().y * 0.5),
-                            sym_galley.clone(),
-                            sym_color,
-                        );
-                        let chip = TagChip {
-                            label: note.text.to_string(),
-                            tone: TagTone::Warning,
-                        };
-                        let _ = paint_tag_chip(
+                        let left_x = sym_r.left() + wl_cols.sym_pad;
+                        if left_x + sym_galley.size().x <= sym_r.right() - wl_cols.num_pad {
+                            ui.painter().with_clip_rect(sym_r).galley(
+                                pos2(left_x, sym_r.center().y - sym_galley.size().y * 0.5),
+                                sym_galley.clone(),
+                                sym_color,
+                            );
+                            let chip = TagChip {
+                                label: note.text.to_string(),
+                                tone: TagTone::Warning,
+                            };
+                            let _ = paint_tag_chip(
+                                ui.painter(),
+                                theme,
+                                left_x + sym_galley.size().x + theme.spacing.sm,
+                                sym_r.center().y,
+                                sym_r.right() - theme.spacing.xs,
+                                &chip,
+                                false,
+                            );
+                        } else if paint_elided_text(
                             ui.painter(),
-                            theme,
-                            left_x + sym_galley.size().x + theme.spacing.sm,
-                            cols[0].center().y,
-                            cols[0].right() - theme.spacing.xs,
-                            &chip,
-                            false,
-                        );
-                    } else {
-                        paint_clipped_text(
-                            ui.painter(),
-                            cols[0],
+                            sym_r,
                             &row.symbol,
                             theme.text_font(),
                             sym_color,
                             false,
-                            theme.spacing.md,
-                        );
-                    }
-                    paint_clipped_text(
+                            wl_cols.sym_pad,
+                        ) && ui.rect_contains_pointer(sym_r)
+                        {
+                            hover_parts.push(row.symbol.clone());
+                        }
+                    } else if paint_elided_text(
                         ui.painter(),
-                        cols[1],
+                        sym_r,
+                        &row.symbol,
+                        theme.text_font(),
+                        sym_color,
+                        false,
+                        wl_cols.sym_pad,
+                    ) && ui.rect_contains_pointer(sym_r)
+                    {
+                        hover_parts.push(row.symbol.clone());
+                    }
+
+                    if paint_elided_text(
+                        ui.painter(),
+                        bid_r,
                         &row.bid,
-                        theme.tabular_font(),
+                        wl_cols.num_font.clone(),
                         bid_color,
                         true,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
+                        wl_cols.num_pad,
+                    ) && ui.rect_contains_pointer(bid_r)
+                    {
+                        hover_parts.push(row.bid.clone());
+                    }
+                    if paint_elided_text(
                         ui.painter(),
-                        cols[2],
+                        ask_r,
                         &row.ask,
-                        theme.tabular_font(),
+                        wl_cols.num_font.clone(),
                         ask_color,
                         true,
-                        theme.spacing.md,
-                    );
-
-                    // Spread cell leaves room for the hover cross only while hovered.
-                    let spread_clip = if row_hovered {
-                        Rect::from_min_max(cols[3].min, pos2(remove_rect.left(), cols[3].bottom()))
-                    } else {
-                        cols[3]
-                    };
-                    paint_clipped_text(
-                        ui.painter(),
-                        spread_clip,
-                        &row.spread,
-                        theme.small_tabular_font(),
-                        spread_color,
-                        true,
-                        theme.spacing.md,
-                    );
+                        wl_cols.num_pad,
+                    ) && ui.rect_contains_pointer(ask_r)
+                    {
+                        hover_parts.push(row.ask.clone());
+                    }
+                    if let Some(sr) = spread_r
+                        && paint_elided_text(
+                            ui.painter(),
+                            sr,
+                            &row.spread,
+                            theme.small_tabular_font(),
+                            spread_color,
+                            true,
+                            wl_cols.num_pad,
+                        )
+                        && ui.rect_contains_pointer(sr)
+                    {
+                        hover_parts.push(row.spread.clone());
+                    }
 
                     if row_hovered {
                         if remove_resp.hovered() {
@@ -587,8 +853,11 @@ pub fn show_watchlist_module(
                     );
                 }
 
-                let row_resp = if let Some(note) = &row.status_note {
-                    row_resp.on_hover_text(&note.tooltip)
+                if let Some(note) = &row.status_note {
+                    hover_parts.push(note.tooltip.clone());
+                }
+                let row_resp = if !hover_parts.is_empty() {
+                    row_resp.on_hover_text(hover_parts.join("\n"))
                 } else {
                     row_resp
                 };
@@ -724,6 +993,7 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
                     WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
                 });
 
+                let mut hover_parts: Vec<String> = Vec::new();
                 if ui.is_rect_visible(rect) {
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
@@ -768,45 +1038,57 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
                         theme.spacing.md,
                     );
                     // Col 2: Quantity.
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[2],
                         &row.quantity,
                         theme.tabular_font(),
                         text_color,
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[2])
+                    {
+                        hover_parts.push(row.quantity.clone());
+                    }
                     // Col 3: Avg entry.
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[3],
                         &row.avg_entry,
                         theme.tabular_font(),
                         text_color,
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[3])
+                    {
+                        hover_parts.push(row.avg_entry.clone());
+                    }
                     // Col 4: Unrealized PnL.
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[4],
                         &row.unrealized_pnl,
                         theme.tabular_font(),
                         pnl_color(theme, row.unrealized_sign, dimmed),
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[4])
+                    {
+                        hover_parts.push(row.unrealized_pnl.clone());
+                    }
                     // Col 5: Realized PnL.
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[5],
                         &row.realized_pnl,
                         theme.tabular_font(),
                         pnl_color(theme, row.realized_sign, dimmed),
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[5])
+                    {
+                        hover_parts.push(row.realized_pnl.clone());
+                    }
                     // Col 6: Owner tag (only when not tickbrew).
                     if let Some(owner_tag) = &row.owner_tag {
                         let _ = paint_tag_chip(
@@ -820,15 +1102,18 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
                         );
                     }
                     // Col 7: Opened at.
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[7],
                         &row.opened_at,
                         theme.small_tabular_font(),
                         dim_txt,
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[7])
+                    {
+                        hover_parts.push(row.opened_at.clone());
+                    }
 
                     ui.painter().line_segment(
                         [
@@ -840,7 +1125,10 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
                 }
 
                 if let Some(tip) = &row.tooltip {
-                    resp.on_hover_text(tip);
+                    hover_parts.push(tip.clone());
+                }
+                if !hover_parts.is_empty() {
+                    resp.on_hover_text(hover_parts.join("\n"));
                 }
             }
         });
@@ -973,6 +1261,7 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
                     WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
                 });
 
+                let mut hover_parts: Vec<String> = Vec::new();
                 if ui.is_rect_visible(rect) {
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
@@ -981,15 +1270,18 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
                     let text_color = dim_color(theme.colors.text, dimmed);
                     let dim_txt = dim_color(theme.colors.dim_text, dimmed);
 
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[0],
                         &row.time,
                         theme.small_tabular_font(),
                         dim_txt,
                         false,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[0])
+                    {
+                        hover_parts.push(row.time.clone());
+                    }
                     paint_clipped_text(
                         ui.painter(),
                         cols[1],
@@ -1017,42 +1309,54 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
                         false,
                         theme.spacing.md,
                     );
-                    paint_clipped_text(
+                    if paint_elided_text(
                         ui.painter(),
                         cols[4],
                         &row.quantity,
                         theme.tabular_font(),
                         text_color,
                         true,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[4])
+                    {
+                        hover_parts.push(row.quantity.clone());
+                    }
+                    if paint_elided_text(
                         ui.painter(),
                         cols[5],
                         &row.filled,
                         theme.tabular_font(),
                         dim_txt,
                         true,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[5])
+                    {
+                        hover_parts.push(row.filled.clone());
+                    }
+                    if paint_elided_text(
                         ui.painter(),
                         cols[6],
                         &row.price,
                         theme.tabular_font(),
                         text_color,
                         true,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[6])
+                    {
+                        hover_parts.push(row.price.clone());
+                    }
+                    if paint_elided_text(
                         ui.painter(),
                         cols[7],
                         &row.trigger,
                         theme.tabular_font(),
                         dim_txt,
                         true,
-                        theme.spacing.md,
-                    );
+                        theme.spacing.sm,
+                    ) && ui.rect_contains_pointer(cols[7])
+                    {
+                        hover_parts.push(row.trigger.clone());
+                    }
                     paint_clipped_text(
                         ui.painter(),
                         cols[8],
@@ -1087,7 +1391,10 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
                 }
 
                 if let Some(tip) = &row.tooltip {
-                    resp.on_hover_text(tip);
+                    hover_parts.push(tip.clone());
+                }
+                if !hover_parts.is_empty() {
+                    resp.on_hover_text(hover_parts.join("\n"));
                 }
             }
         });
@@ -1108,7 +1415,10 @@ pub fn show_account_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
     }
 
     let summary = build_account_summary(selected_meta, account_view);
-    let dimmed = summary.banner.is_some();
+    let dimmed = summary
+        .banner
+        .as_ref()
+        .is_some_and(|b| b.tone != BannerTone::Quiet);
 
     if let Some(b) = &summary.banner {
         show_stream_banner(ui, theme, b);
@@ -1191,9 +1501,22 @@ pub fn show_account_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
                                 } else {
                                     theme.text_font()
                                 };
-                                paint_clipped_text(
+                                let label_w = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        label.to_owned(),
+                                        theme.small_font(),
+                                        theme.colors.dim_text,
+                                    )
+                                    .size()
+                                    .x;
+                                let val_rect = Rect::from_min_max(
+                                    pos2(rect.left() + label_w + theme.spacing.sm, rect.top()),
+                                    rect.max,
+                                );
+                                let truncated = paint_elided_text(
                                     ui.painter(),
-                                    rect,
+                                    val_rect,
                                     value,
                                     val_font,
                                     val_color,
@@ -1207,6 +1530,9 @@ pub fn show_account_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
                                     ],
                                     row_sep,
                                 );
+                                if truncated {
+                                    resp.on_hover_text(value);
+                                }
                             }
                         }
                     });

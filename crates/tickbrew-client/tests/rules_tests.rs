@@ -246,11 +246,11 @@ fn rule2_account_link_badge_quiet_warning_lost_gateway_and_none_reported() {
 
     // Broker account: current -> quiet; catching_up / incomplete / unknown -> warning.
     let mut broker_store = AccountStore::new(ACC_B);
-    for (state, connected, expected_tone) in [
-        ("current", true, BadgeTone::Quiet),
-        ("catching_up", true, BadgeTone::Warning),
-        ("incomplete", true, BadgeTone::Warning),
-        ("unknown", false, BadgeTone::Warning),
+    for (state, connected, expected_tone, expected_text) in [
+        ("current", true, BadgeTone::Quiet, "current"),
+        ("catching_up", true, BadgeTone::Warning, "catching_up"),
+        ("incomplete", true, BadgeTone::Warning, "incomplete"),
+        ("unknown", false, BadgeTone::Warning, "Engine link lost"),
     ] {
         broker_store.apply(
             AccountStream::Link,
@@ -264,11 +264,7 @@ fn rule2_account_link_badge_quiet_warning_lost_gateway_and_none_reported() {
         );
         let badge = account_link_badge(Some(&broker_store.view())).expect("link badge");
         assert_eq!(badge.tone, expected_tone, "state={state}");
-        assert!(
-            badge.text.contains(state),
-            "text={} state={state}",
-            badge.text
-        );
+        assert_eq!(badge.text, expected_text, "state={state}");
         assert!(!badge.tooltip.is_empty());
     }
 }
@@ -1196,7 +1192,12 @@ fn item12_account_link_banner_tones_and_causes() {
             "disconnected",
         ),
         ("incomplete", true, Some(BannerTone::Warning), "incomplete"),
-        ("unknown", true, Some(BannerTone::Warning), "unknown"),
+        (
+            "unknown",
+            true,
+            Some(BannerTone::Warning),
+            "engine link lost",
+        ),
         ("current", false, Some(BannerTone::Warning), "disconnected"),
     ] {
         store.apply(

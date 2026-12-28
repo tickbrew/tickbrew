@@ -10,11 +10,11 @@ use crate::{
     config::CliConfig,
     gateway::GatewayWorker,
     layout::{
-        arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
-        tree_has_container_in_tabs, tree_to_arrangement_with_prev,
+        arrangement_to_tree, capture_active_views, pane_sizes_from_tree, restore_active_views,
+        stabilize_weights, tree_has_container_in_tabs, tree_to_arrangement_with_prev,
     },
     rules::{ViewBuildCounts, ViewCache, interval_ns, required_quote_instruments},
-    state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
+    state::{Action, AppState, ConnectRequest, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
     ui::{self, chart::Charts},
 };
@@ -109,12 +109,12 @@ impl TickBrewApp {
         if outcome.tree_needs_rebuild {
             self.rebuild_tree(outcome.focus_view.as_deref());
         }
-        if let Some((server, token)) = outcome.connect_request {
-            self.start_connect(server, token, ctx);
+        if let Some(req) = outcome.connect_request {
+            self.start_connect(req, ctx);
         }
     }
 
-    fn start_connect(&mut self, server: String, token: String, ctx: Option<&egui::Context>) {
+    fn start_connect(&mut self, req: ConnectRequest, ctx: Option<&egui::Context>) {
         let Some(worker) = self.worker.as_mut() else {
             return;
         };
@@ -122,7 +122,7 @@ impl TickBrewApp {
             Some(ctx) => Arc::new(move || ctx.request_repaint()),
             None => Arc::new(|| {}),
         };
-        worker.connect(server, token, repaint);
+        worker.connect(req.server, req.token, req.preserve_session, repaint);
     }
 
     fn rebuild_tree(&mut self, focus_view: Option<&str>) {
@@ -167,6 +167,7 @@ impl TickBrewApp {
             return;
         };
 
+        let was_link_lost = self.state.is_gateway_link_lost();
         // Read AccountFeed::view() once for this frame.
         let account_view = worker.snapshot_account(&account);
         let account = if let Some(view) = account_view.as_ref()
@@ -182,6 +183,7 @@ impl TickBrewApp {
         };
         self.state.live_data.account_path = Some(account.clone());
         self.state.live_data.account_view = account_view;
+        self.state.note_stream_health(was_link_lost);
 
         // Apply any pending account-switch rebinding once the new account's instruments arrive.
         self.state.apply_pending_rebind_if_ready(now);
@@ -285,6 +287,7 @@ impl TickBrewApp {
             &mut actions,
         );
         self.charts.retain(&self.state.workspace.layout.views);
+        self.state.set_pane_sizes(pane_sizes_from_tree(&self.tree));
         ui::search::show(
             ui,
             &mut self.state,

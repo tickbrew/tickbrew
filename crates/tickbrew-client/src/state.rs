@@ -6,19 +6,20 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    AccountView, ArrangementNode, BarsView, QuoteView, View, WORKSPACE_SCHEMA, Workspace,
-    WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, BarsView, QuoteView, SplitAxis, View, WORKSPACE_SCHEMA,
+    Workspace, WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
     config::{CliConfig, config_base_dir},
     gateway::GatewayEvent,
-    layout::{largest_tabs_path, tabs_path_for_view},
+    layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
         canonical_instrument_path, extract_group_symbol_targets, initial_selected_account,
-        kind_symbol_of_instrument, parse_watchlist_symbols, rebind_ops_for_account,
-        unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
+        is_engine_link_lost, kind_symbol_of_instrument, parse_watchlist_symbols,
+        rebind_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
+        watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
 };
@@ -97,6 +98,21 @@ pub enum ConnectionState {
     Failed { server: String, cause: String },
 }
 
+/// State of a manual reconnect attempt made to the same server with the same token while a session
+/// already exists (preserving the session, its marked rows, and its automatic reconnection).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReconnectAttempt {
+    #[default]
+    Idle,
+    Connecting {
+        server: String,
+    },
+    Failed {
+        server: String,
+        cause: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceStatus {
     InMemory,
@@ -163,11 +179,27 @@ pub enum Action {
     SetOrderFilter(OrderFilter),
 }
 
+pub struct ConnectRequest {
+    pub server: String,
+    pub token: String,
+    pub preserve_session: bool,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .field("preserve_session", &self.preserve_session)
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DispatchOutcome {
     pub tree_needs_rebuild: bool,
     pub focus_view: Option<String>,
-    pub connect_request: Option<(String, String)>,
+    pub connect_request: Option<ConnectRequest>,
     pub theme_changed: bool,
     pub feeds_reset: bool,
 }
@@ -182,6 +214,7 @@ pub struct AppState {
     pub active_link_group: Option<String>,
     pub interval: String,
     pub connection: ConnectionState,
+    pub reconnect_attempt: ReconnectAttempt,
     pub accounts: Vec<AccountOption>,
     pub selected_account: Option<String>,
     pub show_connect_form: bool,
@@ -202,6 +235,10 @@ pub struct AppState {
     pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
     loaded_workspace_owner: Option<(String, String)>,
     last_connect_token: Option<String>,
+    session_token: Option<String>,
+    pending_connect_token: Option<String>,
+    connect_form_from_reconnect_failure: bool,
+    pane_sizes: BTreeMap<String, (f32, f32)>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -213,6 +250,7 @@ impl std::fmt::Debug for AppState {
             .field("save_blocked", &self.save_blocked)
             .field("theme_mode", &self.theme_mode)
             .field("connection", &self.connection)
+            .field("reconnect_attempt", &self.reconnect_attempt)
             .field("selected_account", &self.selected_account)
             .field("connect_token_input", &"<redacted>")
             .finish()
@@ -265,6 +303,7 @@ impl AppState {
             active_link_group,
             interval,
             connection: ConnectionState::Disconnected,
+            reconnect_attempt: ReconnectAttempt::Idle,
             accounts: Vec::new(),
             selected_account: None,
             show_connect_form: !has_token,
@@ -285,6 +324,10 @@ impl AppState {
             pending_account_rebind: None,
             loaded_workspace_owner: None,
             last_connect_token: config.token,
+            session_token: None,
+            pending_connect_token: None,
+            connect_form_from_reconnect_failure: false,
+            pane_sizes: BTreeMap::new(),
         }
     }
 
@@ -369,6 +412,83 @@ impl AppState {
             view.balance.status,
             tickbrew_client_core::StreamStatus::LinkLost { .. }
         )
+    }
+
+    /// True when the Gateway reports `state == "unknown"` on `<account>/link` (engine link lost).
+    pub fn is_engine_link_lost(&self) -> bool {
+        self.active_account_view().is_some_and(is_engine_link_lost)
+    }
+
+    /// Records the last rendered screen dimensions `(width, height)` of each view's containing pane.
+    pub fn set_pane_sizes(&mut self, sizes: BTreeMap<String, (f32, f32)>) {
+        self.pane_sizes = sizes;
+    }
+
+    /// Clears a prior same-session manual reconnect failure when the preserved session recovers on
+    /// its own after the Gateway returns.
+    pub fn note_stream_health(&mut self, was_link_lost: bool) {
+        if !was_link_lost || self.is_gateway_link_lost() {
+            return;
+        }
+        let Some(view) = self.active_account_view() else {
+            return;
+        };
+        if !(view.orders.status.is_current()
+            || view.positions.status.is_current()
+            || view.balance.status.is_current())
+        {
+            return;
+        }
+        if matches!(self.reconnect_attempt, ReconnectAttempt::Failed { .. }) {
+            self.reconnect_attempt = ReconnectAttempt::Idle;
+            if self.connect_form_from_reconnect_failure {
+                let same_server = match &self.connection {
+                    ConnectionState::Connected { server, .. } => {
+                        normalize_server(&self.connect_server_input) == normalize_server(server)
+                    }
+                    _ => false,
+                };
+                if same_server {
+                    self.show_connect_form = false;
+                }
+                self.connect_form_from_reconnect_failure = false;
+            }
+        }
+    }
+
+    fn is_same_session(&self, server: &str, token: &str) -> bool {
+        let ConnectionState::Connected {
+            server: current_server,
+            ..
+        } = &self.connection
+        else {
+            return false;
+        };
+        let Some(current_token) = self
+            .session_token
+            .as_deref()
+            .or(self.last_connect_token.as_deref())
+        else {
+            return false;
+        };
+        !token.is_empty()
+            && normalize_server(server) == normalize_server(current_server)
+            && token == current_token
+    }
+
+    pub fn can_retry_same_server(&self, server_input: &str) -> bool {
+        let Some(token) = self.last_connect_token.as_deref() else {
+            return false;
+        };
+        if token.is_empty() {
+            return false;
+        }
+        let target = normalize_server(server_input);
+        match (&self.connection, &self.reconnect_attempt) {
+            (_, ReconnectAttempt::Failed { server, .. })
+            | (ConnectionState::Failed { server, .. }, _) => normalize_server(server) == target,
+            _ => false,
+        }
     }
 
     pub fn display_clock(&self) -> (jiff::tz::TimeZone, jiff::civil::Date) {
@@ -639,6 +759,9 @@ impl AppState {
                     .as_deref()
                     .and_then(|vid| tabs_path_for_view(&window.arrangement, vid))
                     .unwrap_or_else(|| largest_tabs_path(&window.arrangement));
+                let target_tabs = tabs_at_path(&window.arrangement, &path)
+                    .map(|t| t.to_vec())
+                    .unwrap_or_default();
 
                 let link_group = if matches!(kind.as_str(), "chart" | "watchlist") {
                     self.active_link_group.clone()
@@ -654,15 +777,34 @@ impl AppState {
                     settings: None,
                     extra: BTreeMap::new(),
                 };
-                if self
-                    .workspace
-                    .apply(&[WorkspaceOp::AddView {
+                let ops = if target_tabs.is_empty() {
+                    vec![WorkspaceOp::AddView {
                         view,
                         window: window_id,
                         path,
-                    }])
-                    .is_ok()
-                {
+                    }]
+                } else {
+                    let pane_size = target_tabs
+                        .iter()
+                        .find_map(|vid| self.pane_sizes.get(vid).copied());
+                    let axis = match pane_size {
+                        Some((w, h)) if h > w => SplitAxis::Vertical,
+                        _ => SplitAxis::Horizontal,
+                    };
+                    let arranged = split_tabs_at(&window.arrangement, &path, &new_id, axis);
+                    vec![
+                        WorkspaceOp::AddView {
+                            view,
+                            window: window_id.clone(),
+                            path,
+                        },
+                        WorkspaceOp::Arrange {
+                            window: window_id,
+                            arrangement: arranged,
+                        },
+                    ]
+                };
+                if self.workspace.apply(&ops).is_ok() {
                     self.active_view_id = Some(new_id.clone());
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
@@ -832,24 +974,17 @@ impl AppState {
                     return outcome;
                 }
                 self.connect_form_error = None;
+                let preserve_session = self.is_same_session(&server, &token);
                 self.last_connect_token = Some(token.clone());
-                self.connection = ConnectionState::Connecting {
-                    server: server.clone(),
-                };
-                self.accounts.clear();
-                self.selected_account = None;
-                self.live_data = LiveData::default();
-                self.quote_flashes.clear();
-                self.symbol_search = None;
-                self.pending_account_rebind = None;
-                outcome.feeds_reset = true;
-                outcome.connect_request = Some((server, token));
-            }
-
-            Action::RetryConnect => {
-                self.connect_form_error = None;
-                if let Some(token) = self.last_connect_token.clone() {
-                    let server = self.connect_server_input.trim().to_owned();
+                self.pending_connect_token = Some(token.clone());
+                if preserve_session {
+                    self.reconnect_attempt = ReconnectAttempt::Connecting {
+                        server: server.clone(),
+                    };
+                } else {
+                    self.session_token = None;
+                    self.reconnect_attempt = ReconnectAttempt::Idle;
+                    self.connect_form_from_reconnect_failure = false;
                     self.connection = ConnectionState::Connecting {
                         server: server.clone(),
                     };
@@ -860,7 +995,44 @@ impl AppState {
                     self.symbol_search = None;
                     self.pending_account_rebind = None;
                     outcome.feeds_reset = true;
-                    outcome.connect_request = Some((server, token));
+                }
+                outcome.connect_request = Some(ConnectRequest {
+                    server,
+                    token,
+                    preserve_session,
+                });
+            }
+
+            Action::RetryConnect => {
+                self.connect_form_error = None;
+                if let Some(token) = self.last_connect_token.clone() {
+                    let server = self.connect_server_input.trim().to_owned();
+                    let preserve_session = self.is_same_session(&server, &token);
+                    self.pending_connect_token = Some(token.clone());
+                    if preserve_session {
+                        self.reconnect_attempt = ReconnectAttempt::Connecting {
+                            server: server.clone(),
+                        };
+                    } else {
+                        self.session_token = None;
+                        self.reconnect_attempt = ReconnectAttempt::Idle;
+                        self.connect_form_from_reconnect_failure = false;
+                        self.connection = ConnectionState::Connecting {
+                            server: server.clone(),
+                        };
+                        self.accounts.clear();
+                        self.selected_account = None;
+                        self.live_data = LiveData::default();
+                        self.quote_flashes.clear();
+                        self.symbol_search = None;
+                        self.pending_account_rebind = None;
+                        outcome.feeds_reset = true;
+                    }
+                    outcome.connect_request = Some(ConnectRequest {
+                        server,
+                        token,
+                        preserve_session,
+                    });
                 } else {
                     self.show_connect_form = true;
                 }
@@ -868,11 +1040,13 @@ impl AppState {
 
             Action::OpenConnectForm => {
                 self.connect_form_error = None;
+                self.connect_form_from_reconnect_failure = false;
                 self.show_connect_form = true;
             }
 
             Action::CloseConnectForm => {
                 self.connect_form_error = None;
+                self.connect_form_from_reconnect_failure = false;
                 self.show_connect_form = false;
             }
 
@@ -1065,7 +1239,22 @@ impl AppState {
                 user,
                 accounts,
             } => {
+                let same_owner = matches!(
+                    &self.connection,
+                    ConnectionState::Connected {
+                        server: prev_server,
+                        user: prev_user,
+                    } if normalize_server(prev_server) == normalize_server(&server)
+                        && prev_user == &user
+                );
+                let prev_selected = same_owner.then(|| self.selected_account.clone()).flatten();
                 self.connect_form_error = None;
+                self.reconnect_attempt = ReconnectAttempt::Idle;
+                self.connect_form_from_reconnect_failure = false;
+                self.session_token = self
+                    .pending_connect_token
+                    .take()
+                    .or_else(|| self.last_connect_token.clone());
                 self.connection = ConnectionState::Connected {
                     server: server.clone(),
                     user: user.clone(),
@@ -1124,7 +1313,9 @@ impl AppState {
                     rebuilt = true;
                 }
 
-                let selected = initial_selected_account(&self.workspace, &self.accounts);
+                let selected = prev_selected
+                    .filter(|sel| !rebuilt && self.accounts.iter().any(|a| a.path == *sel))
+                    .or_else(|| initial_selected_account(&self.workspace, &self.accounts));
                 self.selected_account = selected.clone();
                 self.live_data = LiveData {
                     account_path: selected,
@@ -1134,6 +1325,18 @@ impl AppState {
             }
             GatewayEvent::ConnectFailed { server, cause } => {
                 self.connect_form_error = None;
+                self.pending_connect_token = None;
+                if matches!(self.connection, ConnectionState::Connected { .. })
+                    && matches!(self.reconnect_attempt, ReconnectAttempt::Connecting { .. })
+                {
+                    self.reconnect_attempt = ReconnectAttempt::Failed { server, cause };
+                    self.connect_form_from_reconnect_failure = true;
+                    self.show_connect_form = true;
+                    return false;
+                }
+                self.session_token = None;
+                self.reconnect_attempt = ReconnectAttempt::Idle;
+                self.connect_form_from_reconnect_failure = false;
                 self.connection = ConnectionState::Failed { server, cause };
                 self.accounts.clear();
                 self.selected_account = None;

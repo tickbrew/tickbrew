@@ -582,6 +582,144 @@ fn find_largest(
     }
 }
 
+/// Returns the tab view ids at `path`, if `path` points to a `Tabs` node.
+pub fn tabs_at_path<'a>(arrangement: &'a ArrangementNode, path: &[usize]) -> Option<&'a [String]> {
+    let mut cur = arrangement;
+    for &idx in path {
+        match cur {
+            ArrangementNode::Split { children, .. } => cur = children.get(idx)?,
+            ArrangementNode::Tabs { .. } => return None,
+        }
+    }
+    match cur {
+        ArrangementNode::Tabs { tabs, .. } => Some(tabs.as_slice()),
+        ArrangementNode::Split { .. } => None,
+    }
+}
+
+/// Returns a copy of `arrangement` where the `Tabs` pane at `path` is split in halves along `axis`,
+/// placing `new_id` in its own `Tabs` pane second (right or below). Flattens into the parent `Split`
+/// when the parent shares `axis` so the document matches `egui_tiles`' canonical tree.
+pub fn split_tabs_at(
+    arrangement: &ArrangementNode,
+    path: &[usize],
+    new_id: &str,
+    axis: SplitAxis,
+) -> ArrangementNode {
+    match (arrangement, path) {
+        (
+            ArrangementNode::Tabs {
+                weight,
+                tabs,
+                extra,
+            },
+            [],
+        ) => ArrangementNode::Split {
+            split: axis,
+            weight: weight.clone(),
+            children: vec![
+                ArrangementNode::Tabs {
+                    weight: Some("0.5".to_owned()),
+                    tabs: tabs.clone(),
+                    extra: extra.clone(),
+                },
+                ArrangementNode::Tabs {
+                    weight: Some("0.5".to_owned()),
+                    tabs: vec![new_id.to_owned()],
+                    extra: BTreeMap::new(),
+                },
+            ],
+            extra: BTreeMap::new(),
+        },
+        (
+            ArrangementNode::Split {
+                split,
+                weight,
+                children,
+                extra,
+            },
+            [idx],
+        ) if *split == axis && matches!(children.get(*idx), Some(ArrangementNode::Tabs { .. })) => {
+            let mut next_children = Vec::with_capacity(children.len() + 1);
+            for (i, child) in children.iter().enumerate() {
+                if i == *idx {
+                    let ArrangementNode::Tabs {
+                        weight: child_weight,
+                        tabs,
+                        extra: child_extra,
+                    } = child
+                    else {
+                        unreachable!();
+                    };
+                    let half = format_weight(parse_weight(child_weight.as_deref()) * 0.5);
+                    next_children.push(ArrangementNode::Tabs {
+                        weight: Some(half.clone()),
+                        tabs: tabs.clone(),
+                        extra: child_extra.clone(),
+                    });
+                    next_children.push(ArrangementNode::Tabs {
+                        weight: Some(half),
+                        tabs: vec![new_id.to_owned()],
+                        extra: BTreeMap::new(),
+                    });
+                } else {
+                    next_children.push(child.clone());
+                }
+            }
+            ArrangementNode::Split {
+                split: *split,
+                weight: weight.clone(),
+                children: next_children,
+                extra: extra.clone(),
+            }
+        }
+        (
+            ArrangementNode::Split {
+                split,
+                weight,
+                children,
+                extra,
+            },
+            [first, rest @ ..],
+        ) => {
+            let mut next_children = children.clone();
+            if let Some(child) = next_children.get_mut(*first) {
+                *child = split_tabs_at(child, rest, new_id, axis);
+            }
+            ArrangementNode::Split {
+                split: *split,
+                weight: weight.clone(),
+                children: next_children,
+                extra: extra.clone(),
+            }
+        }
+        _ => arrangement.clone(),
+    }
+}
+
+/// Captures each view's containing `Tabs` pane dimensions `(width, height)` on screen.
+pub fn pane_sizes_from_tree(tree: &Tree<String>) -> BTreeMap<String, (f32, f32)> {
+    let mut out = BTreeMap::new();
+    for (&tile_id, tile) in tree.tiles.iter() {
+        let Tile::Container(Container::Tabs(tabs)) = tile else {
+            continue;
+        };
+        let Some(rect) = tree.tiles.rect(tile_id) else {
+            continue;
+        };
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            continue;
+        }
+        let size = (rect.width(), rect.height());
+        for &child_id in &tabs.children {
+            if let Some(Tile::Pane(view_id)) = tree.tiles.get(child_id) {
+                out.insert(view_id.clone(), size);
+            }
+        }
+    }
+    out
+}
+
 /// Captures the active view id of each tab stack in `tree`, keyed by the first pane id or member set.
 pub fn capture_active_views(tree: &Tree<String>) -> HashMap<String, String> {
     let mut active = HashMap::new();

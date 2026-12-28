@@ -187,6 +187,16 @@ impl ModuleBehavior<'_> {
 impl Behavior<String> for ModuleBehavior<'_> {
     fn pane_ui(&mut self, ui: &mut Ui, _tile_id: TileId, pane: &mut String) -> UiResponse {
         let rect = ui.max_rect();
+        if let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            && ui.input(|i| i.pointer.any_pressed())
+            && rect.contains(pos)
+            && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+            && self.state.active_view_id.as_deref() != Some(pane.as_str())
+        {
+            self.actions.push(Action::FocusView {
+                view_id: pane.clone(),
+            });
+        }
         let r = self.theme.radius.md as u8;
         ui.painter().rect_filled(
             rect,
@@ -463,6 +473,7 @@ impl Behavior<String> for ModuleBehavior<'_> {
                     view_id: view_id.clone(),
                     link_group: None,
                 });
+                ui.close();
             }
             for group in &groups {
                 let is_active = current_group.as_deref() == Some(group.id.as_str());
@@ -492,6 +503,7 @@ impl Behavior<String> for ModuleBehavior<'_> {
                         view_id: view_id.clone(),
                         link_group: Some(group.id.clone()),
                     });
+                    ui.close();
                 }
             }
         });

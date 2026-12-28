@@ -2729,11 +2729,11 @@ fn item10_account_switch_defers_unbind_until_new_instruments_are_current() {
 
 #[test]
 fn item12_positions_and_orders_show_account_link_strip_with_cause() {
-    for (link_state, connected, expected_fragment) in [
-        ("unknown", true, "unknown"),
-        ("incomplete", true, "incomplete"),
-        ("current", false, "disconnected"),
-        ("catching_up", true, "catching up"),
+    for (link_state, connected, expected_fragment, badge_text) in [
+        ("unknown", true, "engine link lost", "Engine link lost"),
+        ("incomplete", true, "incomplete", "incomplete"),
+        ("current", false, "disconnected", "current"),
+        ("catching_up", true, "catching up", "catching_up"),
     ] {
         let mut state = sample_live_state();
         let mut store = AccountStore::new(SIM);
@@ -2765,12 +2765,12 @@ fn item12_positions_and_orders_show_account_link_strip_with_cause() {
         harness.run();
 
         // Positions tab is active by default: must show the thin strip with the cause
-        // (distinct from the top-bar badge "Account link: <state>").
+        // (distinct from the top-bar badge "Account link: <badge_text>").
         let pos_strings = collect_accessible_strings(&harness);
         assert!(
             pos_strings.iter().any(|l| {
                 l.to_ascii_lowercase().contains(expected_fragment)
-                    && l != &format!("Account link: {link_state}")
+                    && l != &format!("Account link: {badge_text}")
             }),
             "Positions must carry its own link strip with cause for ({link_state}, {connected}); strings={pos_strings:?}"
         );
@@ -2782,7 +2782,7 @@ fn item12_positions_and_orders_show_account_link_strip_with_cause() {
         assert!(
             ord_strings.iter().any(|l| {
                 l.to_ascii_lowercase().contains(expected_fragment)
-                    && l != &format!("Account link: {link_state}")
+                    && l != &format!("Account link: {badge_text}")
             }),
             "Orders must carry its own link strip with cause for ({link_state}, {connected}); strings={ord_strings:?}"
         );
