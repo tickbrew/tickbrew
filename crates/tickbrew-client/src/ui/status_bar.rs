@@ -33,6 +33,26 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                     &state.connection,
                     &state.reconnect_attempt,
                 ) {
+                    (ConnectionState::Connected { server, user }, _)
+                        if state.is_gateway_link_lost() =>
+                    {
+                        (
+                            theme.colors.warning,
+                            format!("Gateway link lost · reconnecting to {server} ({user})"),
+                            theme.colors.warning,
+                            None,
+                        )
+                    }
+                    (ConnectionState::Connected { server, user }, _)
+                        if state.is_engine_link_lost() =>
+                    {
+                        (
+                            theme.colors.warning,
+                            format!("Engine link lost · {user} @ {server}"),
+                            theme.colors.warning,
+                            None,
+                        )
+                    }
                     (
                         ConnectionState::Connected { .. },
                         ReconnectAttempt::Connecting { server },
@@ -51,26 +71,6 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                         theme.colors.down,
                         Some(("Retry", Action::RetryConnect)),
                     ),
-                    (ConnectionState::Connected { server, user }, ReconnectAttempt::Idle)
-                        if state.is_gateway_link_lost() =>
-                    {
-                        (
-                            theme.colors.warning,
-                            format!("Gateway link lost · reconnecting to {server} ({user})"),
-                            theme.colors.warning,
-                            None,
-                        )
-                    }
-                    (ConnectionState::Connected { server, user }, ReconnectAttempt::Idle)
-                        if state.is_engine_link_lost() =>
-                    {
-                        (
-                            theme.colors.warning,
-                            format!("Engine link lost · {user} @ {server}"),
-                            theme.colors.warning,
-                            None,
-                        )
-                    }
                     (ConnectionState::Connected { server, user }, ReconnectAttempt::Idle) => (
                         theme.colors.up,
                         format!("Gateway connected · {user} @ {server}"),

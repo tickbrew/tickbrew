@@ -223,8 +223,9 @@ impl ChartPane {
                 .iter()
                 .map(|mark| {
                     let mut line = PriceLine::new(float(mark.price), mark.color);
-                    // Indented off the edge of the pane, like the legend.
-                    line.title = mark.title.as_ref().map(|title| format!("  {title}"));
+                    // Titles are painted by `ui::chart` after the legend so they never hide
+                    // behind it; the library draws the horizontal line and right-axis tag only.
+                    line.title = None;
                     line.style = match mark.style {
                         MarkStyle::Solid => LineStyle::Solid,
                         MarkStyle::Dashed => LineStyle::Dashed,

@@ -230,7 +230,7 @@ impl Theme {
             strip_height: 22.0,
             tag_height: 17.0,
             input_height: 28.0,
-            min_tile_size: 120.0,
+            min_tile_size: 220.0,
             tab_close_icon_size: 8.0,
         }
     }

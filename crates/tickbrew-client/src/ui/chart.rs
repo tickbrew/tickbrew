@@ -94,6 +94,7 @@ fn line_mark(theme: &Theme, line: &ChartLine) -> PriceMark {
 }
 
 /// One row of the legend: painted over the chart, named for accessibility, and taking no clicks.
+/// Returns the painted background rect (including horizontal padding).
 fn legend_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -102,18 +103,70 @@ fn legend_row(
     text: &str,
     font: FontId,
     color: Color32,
-) -> f32 {
+) -> Rect {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     let rect = Rect::from_min_size(pos, galley.size());
-    ui.painter().rect_filled(
-        rect.expand2(vec2(theme.spacing.xs, 0.0)),
-        theme.radius.sm,
-        theme.colors.panel,
-    );
+    let bg = rect.expand2(vec2(theme.spacing.xs, 0.0));
+    ui.painter()
+        .rect_filled(bg, theme.radius.sm, theme.colors.panel);
     ui.painter().galley(pos, galley, color);
     ui.interact(rect, id, Sense::hover())
         .widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
-    rect.bottom() + theme.spacing.xs * 0.5
+    bg
+}
+
+/// Chooses a readable rect inside `plot` for a price-line label at `line_y` that never overlaps
+/// `occupied` (the legend and previously placed line labels): tries left side on the line first,
+/// then right side on the line, then below the legend.
+fn place_line_label(
+    plot: Rect,
+    legend: Rect,
+    line_y: f32,
+    size: egui::Vec2,
+    pad_x: f32,
+    gap_y: f32,
+    occupied: &[Rect],
+) -> Rect {
+    let min_x = plot.left() + pad_x;
+    let max_x = (plot.right() - pad_x - size.x).max(min_x);
+    let min_y = plot.top() + 2.0;
+    let max_y = (plot.bottom() - size.y - 2.0).max(min_y);
+
+    let above_y = line_y - size.y - 2.0;
+    let line_label_y = if above_y >= min_y {
+        above_y.min(max_y)
+    } else {
+        (line_y + 2.0).clamp(min_y, max_y)
+    };
+
+    let fits = |candidate: Rect| {
+        let padded = candidate.expand(1.5);
+        !occupied.iter().any(|occ| occ.intersects(padded))
+    };
+
+    // 1. Default: left edge on the line itself.
+    let left_cand = Rect::from_min_size(pos2(min_x, line_label_y), size);
+    if fits(left_cand) {
+        return left_cand;
+    }
+
+    // 2. Other side (right edge of the plot) on the same line.
+    let right_cand = Rect::from_min_size(pos2(max_x, line_label_y), size);
+    if fits(right_cand) {
+        return right_cand;
+    }
+
+    // 3. Below the legend (stepping past any already-placed labels).
+    let mut y = (legend.bottom() + gap_y).clamp(min_y, max_y);
+    for _ in 0..=occupied.len() {
+        let cand = Rect::from_min_size(pos2(min_x, y), size);
+        if let Some(hit) = occupied.iter().find(|occ| occ.intersects(cand.expand(1.5))) {
+            y = (hit.bottom() + gap_y).min(max_y);
+        } else {
+            return cand;
+        }
+    }
+    Rect::from_min_size(pos2(min_x, y), size)
 }
 
 pub fn show(
@@ -202,12 +255,12 @@ fn show_in(
         .filter(|_| !absent);
     let engine_lost = account_view.is_some_and(is_engine_link_lost);
     let quote_banner = quote_view.and_then(|q| stream_banner(&q.status));
-    let link_banner = if quote_banner.is_none() {
-        account_view.and_then(account_link_banner)
+    let link_banner = account_view.and_then(account_link_banner);
+    let banner = if engine_lost {
+        link_banner.as_ref().or(quote_banner.as_ref())
     } else {
-        None
+        quote_banner.as_ref().or(link_banner.as_ref())
     };
-    let banner = quote_banner.as_ref().or(link_banner.as_ref());
     let bars_old = quote_banner.is_some() || engine_lost;
     let mut body = rect;
     if let Some(banner) = banner {
@@ -236,15 +289,15 @@ fn show_in(
     let Some(bars) = bars else {
         let message = match (&quote_banner, &link_banner, quote_view) {
             _ if absent => "This account does not have this instrument",
+            (_, Some(banner), _) if engine_lost => banner.text.as_ref(),
             (Some(banner), _, _) => banner.text.as_ref(),
-            (None, Some(banner), _) if engine_lost => banner.text.as_ref(),
             (None, _, Some(_)) => "No quotes yet",
             (None, _, None) => "Loading...",
         };
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             show_centered_message(ui, theme, message);
         });
-        legend_row(
+        let _ = legend_row(
             ui,
             theme,
             title_id,
@@ -323,7 +376,8 @@ fn show_in(
         },
         bars_old,
     );
-    let mut y = legend_row(
+    let row_gap = theme.spacing.xs * 0.5;
+    let title_rect = legend_row(
         ui,
         theme,
         title_id,
@@ -332,11 +386,11 @@ fn show_in(
         theme.heading_font(),
         theme.colors.text,
     );
-    y = legend_row(
+    let values_rect = legend_row(
         ui,
         theme,
         title_id.with("values"),
-        pos2(legend_at.x, y),
+        pos2(legend_at.x, title_rect.bottom() + row_gap),
         &bar_legend(
             bar,
             entry.map_or_else(|| bar_precision(bar), |e| e.price_precision),
@@ -344,28 +398,51 @@ fn show_in(
         theme.tabular_font(),
         value_color,
     );
+    let mut legend_rect = title_rect.union(values_rect);
     if let Some(since) = *since_ns {
-        legend_row(
+        let since_rect = legend_row(
             ui,
             theme,
             title_id.with("since"),
-            pos2(legend_at.x, y),
+            pos2(legend_at.x, values_rect.bottom() + row_gap),
             &bars_since_text(since, price_side, &tz, today),
             theme.small_font(),
             theme.colors.dim_text,
         );
+        legend_rect = legend_rect.union(since_rect);
     }
 
+    let mut occupied = vec![legend_rect];
     for (index, line) in lines.iter().enumerate() {
-        let height = theme.sizes.tag_height;
-        let line_y = slot
-            .pane
-            .price_y(line.price)
-            .clamp(plot.top(), (plot.bottom() - height).max(plot.top()));
-        let area = Rect::from_min_size(
-            pos2(plot.left(), line_y - height * 0.5),
-            vec2(plot.width() * 0.25, height),
-        );
+        let raw_y = slot.pane.price_y(line.price);
+        let mark_color = line_mark(theme, line).color;
+        let area = if raw_y >= plot.top() && raw_y <= plot.bottom() && plot.width() > 0.0 {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(line.title.clone(), theme.small_font(), mark_color);
+            let label_rect = place_line_label(
+                plot,
+                legend_rect,
+                raw_y,
+                galley.size(),
+                theme.spacing.md,
+                theme.spacing.xs,
+                &occupied,
+            );
+            let bg = label_rect.expand2(vec2(theme.spacing.xs, 0.0));
+            let clipped = ui.painter().with_clip_rect(plot);
+            clipped.rect_filled(bg, theme.radius.sm, theme.colors.panel);
+            clipped.galley(label_rect.min, galley, mark_color);
+            occupied.push(bg);
+            bg
+        } else {
+            let height = theme.sizes.tag_height;
+            let clamped_y = raw_y.clamp(plot.top(), (plot.bottom() - height).max(plot.top()));
+            Rect::from_min_size(
+                pos2(plot.left(), clamped_y - height * 0.5),
+                vec2(plot.width() * 0.25, height),
+            )
+        };
         ui.interact(area, title_id.with(("line", index)), Sense::hover())
             .widget_info(|| WidgetInfo::labeled(Role::Label, true, &line.accessible_name));
     }

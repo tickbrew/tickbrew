@@ -317,16 +317,17 @@ fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
 
 fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
     let (label, dot_color) = match (&state.connection, &state.reconnect_attempt) {
+        (ConnectionState::Connected { .. }, _) if state.is_gateway_link_lost() => {
+            ("Link lost", theme.colors.warning)
+        }
+        (ConnectionState::Connected { .. }, _) if state.is_engine_link_lost() => {
+            ("Engine link lost", theme.colors.warning)
+        }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Connecting { .. }) => {
             ("Connecting", theme.colors.warning)
         }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Failed { .. }) => {
             ("Failed", theme.colors.down)
-        }
-        (ConnectionState::Connected { .. }, ReconnectAttempt::Idle)
-            if state.is_gateway_link_lost() =>
-        {
-            ("Link lost", theme.colors.warning)
         }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Idle) => {
             ("Connected", theme.colors.up)

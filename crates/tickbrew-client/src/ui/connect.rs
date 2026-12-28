@@ -132,9 +132,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                         || matches!(state.reconnect_attempt, ReconnectAttempt::Connecting { .. });
                     let failed = matches!(state.connection, ConnectionState::Failed { .. })
                         || matches!(state.reconnect_attempt, ReconnectAttempt::Failed { .. });
+                    let can_retry =
+                        failed && state.can_retry_same_server(&state.connect_server_input);
                     let primary_label = if connecting {
                         "Connecting..."
-                    } else if failed {
+                    } else if can_retry {
                         "Retry"
                     } else {
                         "Connect"
@@ -154,10 +156,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                             .min_size(vec2(theme.sizes.panic_slot_width, theme.sizes.input_height)),
                         );
                         if connect_resp.clicked() || (enter_pressed && !connecting) {
-                            if failed
-                                && state.connect_token_input.trim().is_empty()
-                                && state.can_retry_same_server(&state.connect_server_input)
-                            {
+                            if can_retry && state.connect_token_input.trim().is_empty() {
                                 actions.push(Action::RetryConnect);
                             } else {
                                 actions.push(Action::SubmitConnect {

@@ -17,9 +17,9 @@ use crate::{
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
         canonical_instrument_path, extract_group_symbol_targets, initial_selected_account,
-        is_engine_link_lost, kind_symbol_of_instrument, parse_watchlist_symbols,
-        rebind_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
-        watchlist_remove_symbol_settings,
+        is_account_view_healthy, is_engine_link_lost, kind_symbol_of_instrument,
+        parse_watchlist_symbols, rebind_ops_for_account, unbind_other_account_ops,
+        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
     theme::ThemeMode,
 };
@@ -234,6 +234,7 @@ pub struct AppState {
     pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
     pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
     loaded_workspace_owner: Option<(String, String)>,
+    last_connect_server: Option<String>,
     last_connect_token: Option<String>,
     session_token: Option<String>,
     pending_connect_token: Option<String>,
@@ -292,6 +293,7 @@ impl AppState {
         let active_link_group = workspace.layout.link_groups.first().map(|g| g.id.clone());
         let interval = read_chart_interval(&workspace).unwrap_or_else(|| "1m".to_owned());
         let has_token = config.token.as_ref().is_some_and(|t| !t.is_empty());
+        let last_connect_server = has_token.then(|| config.server.trim().to_owned());
 
         Self {
             workspace,
@@ -323,6 +325,7 @@ impl AppState {
             clock_override: None,
             pending_account_rebind: None,
             loaded_workspace_owner: None,
+            last_connect_server,
             last_connect_token: config.token,
             session_token: None,
             pending_connect_token: None,
@@ -419,24 +422,22 @@ impl AppState {
         self.active_account_view().is_some_and(is_engine_link_lost)
     }
 
+    /// True when the active account's core streams are healthy (`orders`, `positions`, and
+    /// `balance` are `Current`, or `balance` has not been reported by the Gateway yet).
+    pub fn is_session_healthy(&self) -> bool {
+        self.active_account_view()
+            .is_some_and(is_account_view_healthy)
+    }
+
     /// Records the last rendered screen dimensions `(width, height)` of each view's containing pane.
     pub fn set_pane_sizes(&mut self, sizes: BTreeMap<String, (f32, f32)>) {
         self.pane_sizes = sizes;
     }
 
-    /// Clears a prior same-session manual reconnect failure when the preserved session recovers on
-    /// its own after the Gateway returns.
-    pub fn note_stream_health(&mut self, was_link_lost: bool) {
-        if !was_link_lost || self.is_gateway_link_lost() {
-            return;
-        }
-        let Some(view) = self.active_account_view() else {
-            return;
-        };
-        if !(view.orders.status.is_current()
-            || view.positions.status.is_current()
-            || view.balance.status.is_current())
-        {
+    /// Clears a prior same-session manual reconnect failure whenever the preserved session is
+    /// healthy (level-triggered on orders, positions, and balance).
+    pub fn note_stream_health(&mut self) {
+        if !self.is_session_healthy() {
             return;
         }
         if matches!(self.reconnect_attempt, ReconnectAttempt::Failed { .. }) {
@@ -454,6 +455,15 @@ impl AppState {
                 self.connect_form_from_reconnect_failure = false;
             }
         }
+    }
+
+    fn last_submitted_credentials(&self) -> Option<(&str, &str)> {
+        let server = self.last_connect_server.as_deref()?;
+        let token = self.last_connect_token.as_deref()?;
+        if server.is_empty() || token.is_empty() {
+            return None;
+        }
+        Some((server, token))
     }
 
     fn is_same_session(&self, server: &str, token: &str) -> bool {
@@ -477,13 +487,13 @@ impl AppState {
     }
 
     pub fn can_retry_same_server(&self, server_input: &str) -> bool {
-        let Some(token) = self.last_connect_token.as_deref() else {
+        let Some((submitted_server, _)) = self.last_submitted_credentials() else {
             return false;
         };
-        if token.is_empty() {
+        let target = normalize_server(server_input);
+        if normalize_server(submitted_server) != target {
             return false;
         }
-        let target = normalize_server(server_input);
         match (&self.connection, &self.reconnect_attempt) {
             (_, ReconnectAttempt::Failed { server, .. })
             | (ConnectionState::Failed { server, .. }, _) => normalize_server(server) == target,
@@ -540,10 +550,8 @@ impl AppState {
     }
 
     pub fn initial_connect_credentials(&self) -> Option<(String, String)> {
-        self.last_connect_token
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .map(|t| (self.connect_server_input.clone(), t.clone()))
+        self.last_submitted_credentials()
+            .map(|(server, token)| (server.to_owned(), token.to_owned()))
     }
 
     pub fn follow_account_rename(&mut self, old: &str, new: &str, now: Instant) {
@@ -975,6 +983,7 @@ impl AppState {
                 }
                 self.connect_form_error = None;
                 let preserve_session = self.is_same_session(&server, &token);
+                self.last_connect_server = Some(server.clone());
                 self.last_connect_token = Some(token.clone());
                 self.pending_connect_token = Some(token.clone());
                 if preserve_session {
@@ -1005,8 +1014,24 @@ impl AppState {
 
             Action::RetryConnect => {
                 self.connect_form_error = None;
-                if let Some(token) = self.last_connect_token.clone() {
-                    let server = self.connect_server_input.trim().to_owned();
+                let failed_server = match (&self.connection, &self.reconnect_attempt) {
+                    (_, ReconnectAttempt::Failed { server, .. })
+                    | (ConnectionState::Failed { server, .. }, _) => Some(server.as_str()),
+                    _ => None,
+                };
+                let retry_target =
+                    self.last_submitted_credentials()
+                        .and_then(|(submitted_server, token)| match failed_server {
+                            Some(failed)
+                                if normalize_server(failed)
+                                    == normalize_server(submitted_server) =>
+                            {
+                                Some((failed.to_owned(), token.to_owned()))
+                            }
+                            Some(_) => None,
+                            None => Some((submitted_server.to_owned(), token.to_owned())),
+                        });
+                if let Some((server, token)) = retry_target {
                     let preserve_session = self.is_same_session(&server, &token);
                     self.pending_connect_token = Some(token.clone());
                     if preserve_session {
@@ -1248,6 +1273,7 @@ impl AppState {
                         && prev_user == &user
                 );
                 let prev_selected = same_owner.then(|| self.selected_account.clone()).flatten();
+                let was_healthy = same_owner && self.is_session_healthy();
                 self.connect_form_error = None;
                 self.reconnect_attempt = ReconnectAttempt::Idle;
                 self.connect_form_from_reconnect_failure = false;
@@ -1262,7 +1288,6 @@ impl AppState {
                 self.accounts = accounts;
                 self.show_connect_form = false;
                 self.symbol_search = None;
-                self.quote_flashes.clear();
                 self.pending_account_rebind = None;
 
                 // Load the (server, user)'s default workspace file before picking the initial
@@ -1316,11 +1341,18 @@ impl AppState {
                 let selected = prev_selected
                     .filter(|sel| !rebuilt && self.accounts.iter().any(|a| a.path == *sel))
                     .or_else(|| initial_selected_account(&self.workspace, &self.accounts));
+                let keep_live_data = was_healthy
+                    && !rebuilt
+                    && selected.is_some()
+                    && selected == self.live_data.account_path;
                 self.selected_account = selected.clone();
-                self.live_data = LiveData {
-                    account_path: selected,
-                    ..LiveData::default()
-                };
+                if !keep_live_data {
+                    self.live_data = LiveData {
+                        account_path: selected,
+                        ..LiveData::default()
+                    };
+                    self.quote_flashes.clear();
+                }
                 rebuilt
             }
             GatewayEvent::ConnectFailed { server, cause } => {
@@ -1329,9 +1361,16 @@ impl AppState {
                 if matches!(self.connection, ConnectionState::Connected { .. })
                     && matches!(self.reconnect_attempt, ReconnectAttempt::Connecting { .. })
                 {
-                    self.reconnect_attempt = ReconnectAttempt::Failed { server, cause };
-                    self.connect_form_from_reconnect_failure = true;
-                    self.show_connect_form = true;
+                    if self.is_session_healthy() {
+                        self.reconnect_attempt = ReconnectAttempt::Idle;
+                        self.connect_form_error = Some(cause);
+                        self.connect_form_from_reconnect_failure = false;
+                        self.show_connect_form = true;
+                    } else {
+                        self.reconnect_attempt = ReconnectAttempt::Failed { server, cause };
+                        self.connect_form_from_reconnect_failure = true;
+                        self.show_connect_form = true;
+                    }
                     return false;
                 }
                 self.session_token = None;
@@ -1408,7 +1447,7 @@ impl AppState {
     }
 }
 
-fn normalize_server(server: &str) -> String {
+pub(crate) fn normalize_server(server: &str) -> String {
     server.trim().trim_end_matches('/').to_owned()
 }
 

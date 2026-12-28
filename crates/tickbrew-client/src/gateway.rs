@@ -9,8 +9,11 @@ use tickbrew_client_core::{
 };
 
 use crate::{
-    rules::{account_of_instrument, canonical_instrument_path, kind_symbol_of_instrument},
-    state::AccountOption,
+    rules::{
+        account_of_instrument, canonical_instrument_path, is_account_view_healthy,
+        kind_symbol_of_instrument,
+    },
+    state::{AccountOption, normalize_server},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub enum GatewayEvent {
 
 struct WorkerMessage {
     attempt_id: u64,
+    preserve_session: bool,
     event: GatewayEvent,
     client: Option<Arc<Client<TokioTransport>>>,
 }
@@ -127,6 +131,7 @@ impl GatewayWorker {
             Err(err) => {
                 let _ = self.tx.send(WorkerMessage {
                     attempt_id,
+                    preserve_session,
                     event: GatewayEvent::ConnectFailed {
                         server,
                         cause: err.to_string(),
@@ -152,6 +157,7 @@ impl GatewayWorker {
             };
             let _ = tx.send(WorkerMessage {
                 attempt_id,
+                preserve_session,
                 event,
                 client: connected_client,
             });
@@ -165,16 +171,36 @@ impl GatewayWorker {
         self.generation
     }
 
-    pub fn drain_events(&mut self) -> Vec<GatewayEvent> {
+    fn has_healthy_account_feed(&self) -> bool {
+        self.account_feed
+            .as_ref()
+            .is_some_and(|(_, feed)| is_account_view_healthy(&feed.view()))
+    }
+
+    pub fn drain_events(&mut self, current_session: Option<(&str, &str)>) -> Vec<GatewayEvent> {
         let mut events = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             if msg.attempt_id != self.attempt_id {
                 continue;
             }
             if let Some(client) = msg.client {
-                self.drop_all_feeds();
-                self.client = Some(client);
-                self.generation = self.generation.wrapping_add(1);
+                let same_owner = matches!(
+                    (&msg.event, current_session),
+                    (
+                        GatewayEvent::Connected { server, user, .. },
+                        Some((prev_server, prev_user)),
+                    ) if normalize_server(prev_server) == normalize_server(server)
+                        && prev_user == user
+                );
+                let keep_existing = msg.preserve_session
+                    && same_owner
+                    && self.client.is_some()
+                    && self.has_healthy_account_feed();
+                if !keep_existing {
+                    self.drop_all_feeds();
+                    self.client = Some(client);
+                    self.generation = self.generation.wrapping_add(1);
+                }
             }
             events.push(msg.event);
         }

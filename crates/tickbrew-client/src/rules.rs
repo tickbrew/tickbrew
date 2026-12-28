@@ -988,6 +988,14 @@ pub fn stream_banner(status: &StreamStatus) -> Option<StreamBanner> {
     }
 }
 
+/// True when the account's core streams are current (a balance the Gateway has not reported yet
+/// does not block health).
+pub fn is_account_view_healthy(view: &AccountView) -> bool {
+    let balance_ok = view.balance.status.is_current()
+        || (view.balance.value.is_none() && view.balance.status == StreamStatus::Loading);
+    view.orders.status.is_current() && view.positions.status.is_current() && balance_ok
+}
+
 /// True when `<account>/link` currently reports `unknown` — the Gateway is its only producer,
 /// emitted when it loses the engine link.
 pub fn is_engine_link_lost(view: &AccountView) -> bool {
@@ -1810,13 +1818,18 @@ pub fn build_account_summary(
                 (state_label, state_tone, conn, conn_tone)
             }
             AccountLink::Stale { link, .. } => {
+                let state_label = if link.state == "unknown" {
+                    "Engine link lost"
+                } else {
+                    link.state.as_str()
+                };
                 let conn = if link.connected {
                     "Up (stale)".to_owned()
                 } else {
                     "Down (stale)".to_owned()
                 };
                 (
-                    format!("{} (stale)", link.state),
+                    format!("{state_label} (stale)"),
                     BadgeTone::Warning,
                     conn,
                     SideTone::Warning,

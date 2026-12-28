@@ -235,17 +235,17 @@ fn paint_elided_text(
         }
     }
     let galley = best.unwrap_or_else(|| painter.layout_no_wrap("…".to_owned(), font, color));
-    if galley.size().x <= clip.width() + 0.5 {
-        let x = if right_align {
-            (clip.right() - pad_x - galley.size().x).max(clip.left())
-        } else {
-            clip.left() + pad_x
-        };
-        let y = clip.center().y - galley.size().y * 0.5;
-        painter
-            .with_clip_rect(clip)
-            .galley(pos2(x, y), galley, color);
-    }
+    let x = if galley.size().x >= clip.width() {
+        clip.left()
+    } else if right_align {
+        (clip.right() - pad_x - galley.size().x).max(clip.left())
+    } else {
+        (clip.left() + pad_x).min(clip.right() - galley.size().x)
+    };
+    let y = clip.center().y - galley.size().y * 0.5;
+    painter
+        .with_clip_rect(clip)
+        .galley(pos2(x, y), galley, color);
     true
 }
 
@@ -396,15 +396,60 @@ struct ColumnSpec<'a> {
     right_align: bool,
 }
 
-fn column_rects(row_rect: Rect, specs: &[ColumnSpec<'_>]) -> Vec<Rect> {
-    let total_w: f32 = specs.iter().map(|c| c.weight).sum::<f32>().max(1.0);
+fn measure_text(ui: &Ui, theme: &Theme, text: &str, font: &FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), theme.colors.text)
+        .size()
+        .x
+        .ceil()
+}
+
+fn measure_tag_chip(ui: &Ui, theme: &Theme, tag: &TagChip) -> f32 {
+    measure_text(ui, theme, &tag.label, &theme.small_font()) + theme.spacing.sm * 2.0
+}
+
+/// Computes column widths that always fit each column's `min_widths` without cutting or eliding.
+/// When `avail_w` has room for all proportional widths, the result matches the exact proportional
+/// layout; when `avail_w` is narrower than the sum of `min_widths`, the table expands to that sum
+/// so the horizontal `ScrollArea` scrolls header and rows together.
+fn plan_table_columns(
+    specs: &[ColumnSpec<'_>],
+    min_widths: &[f32],
+    avail_w: f32,
+) -> (Vec<f32>, f32) {
+    let total_weight: f32 = specs.iter().map(|c| c.weight).sum::<f32>().max(1.0);
+    let min_sum: f32 = min_widths.iter().sum();
+    if min_sum >= avail_w {
+        return (min_widths.to_vec(), min_sum);
+    }
+    let extra = avail_w - min_sum;
+    let desired: Vec<f32> = specs
+        .iter()
+        .zip(min_widths.iter())
+        .map(|(c, &m)| (avail_w * (c.weight / total_weight) - m).max(0.0))
+        .collect();
+    let desired_sum: f32 = desired.iter().sum();
+    let widths = if desired_sum > 0.0 {
+        let scale = extra / desired_sum;
+        min_widths
+            .iter()
+            .zip(desired.iter())
+            .map(|(&m, &d)| m + d * scale)
+            .collect()
+    } else {
+        min_widths.to_vec()
+    };
+    (widths, avail_w)
+}
+
+fn column_rects_from_widths(row_rect: Rect, widths: &[f32]) -> Vec<Rect> {
     let mut x = row_rect.left();
-    let mut out = Vec::with_capacity(specs.len());
-    for (i, col) in specs.iter().enumerate() {
-        let next_x = if i + 1 == specs.len() {
+    let mut out = Vec::with_capacity(widths.len());
+    for (i, &w) in widths.iter().enumerate() {
+        let next_x = if i + 1 == widths.len() {
             row_rect.right()
         } else {
-            x + row_rect.width() * (col.weight / total_w)
+            x + w
         };
         out.push(Rect::from_min_max(
             pos2(x, row_rect.top()),
@@ -415,13 +460,19 @@ fn column_rects(row_rect: Rect, specs: &[ColumnSpec<'_>]) -> Vec<Rect> {
     out
 }
 
-fn show_table_header(ui: &mut Ui, theme: &Theme, specs: &[ColumnSpec<'_>]) {
+fn show_table_header_widths(
+    ui: &mut Ui,
+    theme: &Theme,
+    specs: &[ColumnSpec<'_>],
+    widths: &[f32],
+    table_width: f32,
+) {
     let (rect, _) = ui.allocate_exact_size(
-        vec2(ui.available_width(), theme.sizes.table_row_height),
+        vec2(table_width, theme.sizes.table_row_height),
         Sense::hover(),
     );
     if ui.is_rect_visible(rect) {
-        let rects = column_rects(rect, specs);
+        let rects = column_rects_from_widths(rect, widths);
         for (col_rect, spec) in rects.iter().zip(specs.iter()) {
             paint_clipped_text(
                 ui.painter(),
@@ -951,8 +1002,6 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
             right_align: true,
         },
     ];
-    show_table_header(ui, theme, COLS);
-
     let (tz, today) = state.display_clock();
     let rows = cache.position_rows(
         &account_view.positions.items,
@@ -961,7 +1010,67 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
         today,
     );
 
+    let header_font = theme.small_font();
+    let text_font = theme.text_font();
+    let tabular_font = theme.tabular_font();
+    let small_tabular = theme.small_tabular_font();
+    let mut min_widths: Vec<f32> = COLS
+        .iter()
+        .map(|c| measure_text(ui, theme, c.title, &header_font) + theme.spacing.md * 2.0 + 1.0)
+        .collect();
+    for row in rows {
+        let mut sym_w =
+            theme.spacing.md + measure_text(ui, theme, &row.symbol, &text_font) + theme.spacing.md;
+        if !row.kind_tags.is_empty() {
+            sym_w = theme.spacing.md
+                + measure_text(ui, theme, &row.symbol, &text_font)
+                + theme.spacing.sm;
+            for tag in &row.kind_tags {
+                sym_w += measure_tag_chip(ui, theme, tag) + theme.spacing.xs;
+            }
+            sym_w += theme.spacing.xs;
+        }
+        min_widths[0] = min_widths[0].max(sym_w + 1.0);
+        min_widths[1] = min_widths[1].max(
+            measure_text(ui, theme, &row.side_label, &text_font) + theme.spacing.md * 2.0 + 1.0,
+        );
+        min_widths[2] = min_widths[2].max(
+            measure_text(ui, theme, &row.quantity, &tabular_font) + theme.spacing.sm * 2.0 + 1.0,
+        );
+        min_widths[3] = min_widths[3].max(
+            measure_text(ui, theme, &row.avg_entry, &tabular_font) + theme.spacing.sm * 2.0 + 1.0,
+        );
+        min_widths[4] = min_widths[4].max(
+            measure_text(ui, theme, &row.unrealized_pnl, &tabular_font)
+                + theme.spacing.sm * 2.0
+                + 1.0,
+        );
+        min_widths[5] = min_widths[5].max(
+            measure_text(ui, theme, &row.realized_pnl, &tabular_font)
+                + theme.spacing.sm * 2.0
+                + 1.0,
+        );
+        if let Some(owner_tag) = &row.owner_tag {
+            let owner_w =
+                theme.spacing.md + measure_tag_chip(ui, theme, owner_tag) + theme.spacing.xs + 1.0;
+            min_widths[6] = min_widths[6].max(owner_w);
+        }
+        min_widths[7] = min_widths[7].max(
+            measure_text(ui, theme, &row.opened_at, &small_tabular) + theme.spacing.sm * 2.0 + 1.0,
+        );
+    }
+
+    let avail_w = ui.available_width();
+    let (col_widths, table_width) = plan_table_columns(COLS, &min_widths, avail_w);
+
     if rows.is_empty() {
+        ScrollArea::horizontal()
+            .id_salt("positions_hscroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                show_table_header_widths(ui, theme, COLS, &col_widths, table_width);
+            });
         if let Some(b) = &stream_b {
             show_centered_message(ui, theme, b.text.as_ref());
         } else if *status == StreamStatus::Loading {
@@ -980,157 +1089,148 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
         theme.colors.border.gamma_multiply(0.45),
     );
 
-    ScrollArea::vertical()
-        .id_salt("positions_rows")
+    ScrollArea::horizontal()
+        .id_salt("positions_hscroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows.len(), |ui, range| {
+        .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for idx in range {
-                let row = &rows[idx];
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
-                resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
+            ui.set_min_width(table_width);
+            ui.set_max_width(table_width);
+            show_table_header_widths(ui, theme, COLS, &col_widths, table_width);
+
+            ScrollArea::vertical()
+                .id_salt("positions_rows")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in range {
+                        let row = &rows[idx];
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(table_width, row_h), Sense::hover());
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
+                        });
+
+                        if ui.is_rect_visible(rect) {
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
+                            }
+                            let cols = column_rects_from_widths(rect, &col_widths);
+                            let text_color = dim_color(theme.colors.text, dimmed);
+                            let dim_txt = dim_color(theme.colors.dim_text, dimmed);
+
+                            // Col 0: Symbol + kind tags (Virtual / Mixed / Unknown / Closed).
+                            let sym_galley = ui.painter().layout_no_wrap(
+                                row.symbol.clone(),
+                                theme.text_font(),
+                                text_color,
+                            );
+                            let mut cur_x = cols[0].left() + theme.spacing.md;
+                            ui.painter().with_clip_rect(cols[0]).galley(
+                                pos2(cur_x, cols[0].center().y - sym_galley.size().y * 0.5),
+                                sym_galley.clone(),
+                                text_color,
+                            );
+                            cur_x += sym_galley.size().x + theme.spacing.sm;
+                            for tag in &row.kind_tags {
+                                cur_x = paint_tag_chip(
+                                    ui.painter(),
+                                    theme,
+                                    cur_x,
+                                    cols[0].center().y,
+                                    cols[0].right() - theme.spacing.xs,
+                                    tag,
+                                    dimmed,
+                                );
+                            }
+
+                            // Col 1: Side.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[1],
+                                &row.side_label,
+                                theme.text_font(),
+                                side_color(theme, row.side_tone, dimmed),
+                                false,
+                                theme.spacing.md,
+                            );
+                            // Col 2: Quantity.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[2],
+                                &row.quantity,
+                                theme.tabular_font(),
+                                text_color,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            // Col 3: Avg entry.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[3],
+                                &row.avg_entry,
+                                theme.tabular_font(),
+                                text_color,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            // Col 4: Unrealized PnL.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[4],
+                                &row.unrealized_pnl,
+                                theme.tabular_font(),
+                                pnl_color(theme, row.unrealized_sign, dimmed),
+                                true,
+                                theme.spacing.sm,
+                            );
+                            // Col 5: Realized PnL.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[5],
+                                &row.realized_pnl,
+                                theme.tabular_font(),
+                                pnl_color(theme, row.realized_sign, dimmed),
+                                true,
+                                theme.spacing.sm,
+                            );
+                            // Col 6: Owner tag (only when not tickbrew).
+                            if let Some(owner_tag) = &row.owner_tag {
+                                let _ = paint_tag_chip(
+                                    ui.painter(),
+                                    theme,
+                                    cols[6].left() + theme.spacing.md,
+                                    cols[6].center().y,
+                                    cols[6].right() - theme.spacing.xs,
+                                    owner_tag,
+                                    dimmed,
+                                );
+                            }
+                            // Col 7: Opened at.
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[7],
+                                &row.opened_at,
+                                theme.small_tabular_font(),
+                                dim_txt,
+                                true,
+                                theme.spacing.sm,
+                            );
+
+                            ui.painter().line_segment(
+                                [
+                                    pos2(rect.left(), rect.bottom()),
+                                    pos2(rect.right(), rect.bottom()),
+                                ],
+                                row_sep,
+                            );
+                        }
+
+                        if let Some(tip) = &row.tooltip {
+                            resp.on_hover_text(tip);
+                        }
+                    }
                 });
-
-                let mut hover_parts: Vec<String> = Vec::new();
-                if ui.is_rect_visible(rect) {
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
-                    }
-                    let cols = column_rects(rect, COLS);
-                    let text_color = dim_color(theme.colors.text, dimmed);
-                    let dim_txt = dim_color(theme.colors.dim_text, dimmed);
-
-                    // Col 0: Symbol + kind tags (Virtual / Mixed / Unknown / Closed).
-                    let sym_galley = ui.painter().layout_no_wrap(
-                        row.symbol.clone(),
-                        theme.text_font(),
-                        text_color,
-                    );
-                    let mut cur_x = cols[0].left() + theme.spacing.md;
-                    ui.painter().with_clip_rect(cols[0]).galley(
-                        pos2(cur_x, cols[0].center().y - sym_galley.size().y * 0.5),
-                        sym_galley.clone(),
-                        text_color,
-                    );
-                    cur_x += sym_galley.size().x + theme.spacing.sm;
-                    for tag in &row.kind_tags {
-                        cur_x = paint_tag_chip(
-                            ui.painter(),
-                            theme,
-                            cur_x,
-                            cols[0].center().y,
-                            cols[0].right() - theme.spacing.xs,
-                            tag,
-                            dimmed,
-                        );
-                    }
-
-                    // Col 1: Side.
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[1],
-                        &row.side_label,
-                        theme.text_font(),
-                        side_color(theme, row.side_tone, dimmed),
-                        false,
-                        theme.spacing.md,
-                    );
-                    // Col 2: Quantity.
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[2],
-                        &row.quantity,
-                        theme.tabular_font(),
-                        text_color,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[2])
-                    {
-                        hover_parts.push(row.quantity.clone());
-                    }
-                    // Col 3: Avg entry.
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[3],
-                        &row.avg_entry,
-                        theme.tabular_font(),
-                        text_color,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[3])
-                    {
-                        hover_parts.push(row.avg_entry.clone());
-                    }
-                    // Col 4: Unrealized PnL.
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[4],
-                        &row.unrealized_pnl,
-                        theme.tabular_font(),
-                        pnl_color(theme, row.unrealized_sign, dimmed),
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[4])
-                    {
-                        hover_parts.push(row.unrealized_pnl.clone());
-                    }
-                    // Col 5: Realized PnL.
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[5],
-                        &row.realized_pnl,
-                        theme.tabular_font(),
-                        pnl_color(theme, row.realized_sign, dimmed),
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[5])
-                    {
-                        hover_parts.push(row.realized_pnl.clone());
-                    }
-                    // Col 6: Owner tag (only when not tickbrew).
-                    if let Some(owner_tag) = &row.owner_tag {
-                        let _ = paint_tag_chip(
-                            ui.painter(),
-                            theme,
-                            cols[6].left() + theme.spacing.md,
-                            cols[6].center().y,
-                            cols[6].right() - theme.spacing.xs,
-                            owner_tag,
-                            dimmed,
-                        );
-                    }
-                    // Col 7: Opened at.
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[7],
-                        &row.opened_at,
-                        theme.small_tabular_font(),
-                        dim_txt,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[7])
-                    {
-                        hover_parts.push(row.opened_at.clone());
-                    }
-
-                    ui.painter().line_segment(
-                        [
-                            pos2(rect.left(), rect.bottom()),
-                            pos2(rect.right(), rect.bottom()),
-                        ],
-                        row_sep,
-                    );
-                }
-
-                if let Some(tip) = &row.tooltip {
-                    hover_parts.push(tip.clone());
-                }
-                if !hover_parts.is_empty() {
-                    resp.on_hover_text(hover_parts.join("\n"));
-                }
-            }
         });
 }
 
@@ -1214,8 +1314,6 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
             right_align: false,
         },
     ];
-    show_table_header(ui, theme, COLS);
-
     let (tz, today) = state.display_clock();
     let rows = cache.order_rows(
         &account_view.orders.items,
@@ -1225,7 +1323,62 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
         today,
     );
 
+    let header_font = theme.small_font();
+    let text_font = theme.text_font();
+    let tabular_font = theme.tabular_font();
+    let small_tabular = theme.small_tabular_font();
+    let mut min_widths: Vec<f32> = COLS
+        .iter()
+        .map(|c| measure_text(ui, theme, c.title, &header_font) + theme.spacing.md * 2.0 + 1.0)
+        .collect();
+    for row in rows {
+        min_widths[0] = min_widths[0]
+            .max(measure_text(ui, theme, &row.time, &small_tabular) + theme.spacing.sm * 2.0 + 1.0);
+        min_widths[1] = min_widths[1]
+            .max(measure_text(ui, theme, &row.symbol, &text_font) + theme.spacing.md * 2.0 + 1.0);
+        min_widths[2] = min_widths[2].max(
+            measure_text(ui, theme, &row.side_label, &text_font) + theme.spacing.md * 2.0 + 1.0,
+        );
+        min_widths[3] = min_widths[3].max(
+            measure_text(ui, theme, &row.order_type, &text_font) + theme.spacing.md * 2.0 + 1.0,
+        );
+        min_widths[4] = min_widths[4].max(
+            measure_text(ui, theme, &row.quantity, &tabular_font) + theme.spacing.sm * 2.0 + 1.0,
+        );
+        min_widths[5] = min_widths[5].max(
+            measure_text(ui, theme, &row.filled, &tabular_font) + theme.spacing.sm * 2.0 + 1.0,
+        );
+        min_widths[6] = min_widths[6]
+            .max(measure_text(ui, theme, &row.price, &tabular_font) + theme.spacing.sm * 2.0 + 1.0);
+        min_widths[7] = min_widths[7].max(
+            measure_text(ui, theme, &row.trigger, &tabular_font) + theme.spacing.sm * 2.0 + 1.0,
+        );
+        min_widths[8] = min_widths[8].max(
+            measure_text(ui, theme, &row.state, &header_font)
+                + theme.spacing.lg
+                + theme.spacing.md
+                + 1.0,
+        );
+        if !row.tags.is_empty() {
+            let mut tags_w = theme.spacing.md;
+            for tag in &row.tags {
+                tags_w += measure_tag_chip(ui, theme, tag) + theme.spacing.xs;
+            }
+            min_widths[9] = min_widths[9].max(tags_w + theme.spacing.xs + 1.0);
+        }
+    }
+
+    let avail_w = ui.available_width();
+    let (col_widths, table_width) = plan_table_columns(COLS, &min_widths, avail_w);
+
     if rows.is_empty() {
+        ScrollArea::horizontal()
+            .id_salt("orders_hscroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                show_table_header_widths(ui, theme, COLS, &col_widths, table_width);
+            });
         if let Some(b) = &stream_b {
             show_centered_message(ui, theme, b.text.as_ref());
         } else if !account_view.orders.status.is_current()
@@ -1248,155 +1401,146 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
         theme.colors.border.gamma_multiply(0.45),
     );
 
-    ScrollArea::vertical()
-        .id_salt("orders_rows")
+    ScrollArea::horizontal()
+        .id_salt("orders_hscroll")
         .auto_shrink([false, false])
-        .show_rows(ui, row_h, rows.len(), |ui, range| {
+        .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for idx in range {
-                let row = &rows[idx];
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
-                resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
+            ui.set_min_width(table_width);
+            ui.set_max_width(table_width);
+            show_table_header_widths(ui, theme, COLS, &col_widths, table_width);
+
+            ScrollArea::vertical()
+                .id_salt("orders_rows")
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, rows.len(), |ui, range| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for idx in range {
+                        let row = &rows[idx];
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(table_width, row_h), Sense::hover());
+                        resp.widget_info(|| {
+                            WidgetInfo::labeled(Role::Label, ui.is_enabled(), &row.accessible_name)
+                        });
+
+                        if ui.is_rect_visible(rect) {
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
+                            }
+                            let cols = column_rects_from_widths(rect, &col_widths);
+                            let text_color = dim_color(theme.colors.text, dimmed);
+                            let dim_txt = dim_color(theme.colors.dim_text, dimmed);
+
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[0],
+                                &row.time,
+                                theme.small_tabular_font(),
+                                dim_txt,
+                                false,
+                                theme.spacing.sm,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[1],
+                                &row.symbol,
+                                theme.text_font(),
+                                text_color,
+                                false,
+                                theme.spacing.md,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[2],
+                                &row.side_label,
+                                theme.text_font(),
+                                side_color(theme, row.side_tone, dimmed),
+                                false,
+                                theme.spacing.md,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[3],
+                                &row.order_type,
+                                theme.text_font(),
+                                text_color,
+                                false,
+                                theme.spacing.md,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[4],
+                                &row.quantity,
+                                theme.tabular_font(),
+                                text_color,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[5],
+                                &row.filled,
+                                theme.tabular_font(),
+                                dim_txt,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[6],
+                                &row.price,
+                                theme.tabular_font(),
+                                text_color,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[7],
+                                &row.trigger,
+                                theme.tabular_font(),
+                                dim_txt,
+                                true,
+                                theme.spacing.sm,
+                            );
+                            paint_clipped_text(
+                                ui.painter(),
+                                cols[8],
+                                &row.state,
+                                theme.small_font(),
+                                order_state_color(theme, row.state_tone, dimmed),
+                                false,
+                                theme.spacing.lg,
+                            );
+
+                            // Col 9: Custody / Outcome / External tags.
+                            let mut tag_x = cols[9].left() + theme.spacing.md;
+                            for tag in &row.tags {
+                                tag_x = paint_tag_chip(
+                                    ui.painter(),
+                                    theme,
+                                    tag_x,
+                                    cols[9].center().y,
+                                    cols[9].right() - theme.spacing.xs,
+                                    tag,
+                                    dimmed,
+                                );
+                            }
+
+                            ui.painter().line_segment(
+                                [
+                                    pos2(rect.left(), rect.bottom()),
+                                    pos2(rect.right(), rect.bottom()),
+                                ],
+                                row_sep,
+                            );
+                        }
+
+                        if let Some(tip) = &row.tooltip {
+                            resp.on_hover_text(tip);
+                        }
+                    }
                 });
-
-                let mut hover_parts: Vec<String> = Vec::new();
-                if ui.is_rect_visible(rect) {
-                    if resp.hovered() {
-                        ui.painter().rect_filled(rect, 0.0, theme.colors.raised);
-                    }
-                    let cols = column_rects(rect, COLS);
-                    let text_color = dim_color(theme.colors.text, dimmed);
-                    let dim_txt = dim_color(theme.colors.dim_text, dimmed);
-
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[0],
-                        &row.time,
-                        theme.small_tabular_font(),
-                        dim_txt,
-                        false,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[0])
-                    {
-                        hover_parts.push(row.time.clone());
-                    }
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[1],
-                        &row.symbol,
-                        theme.text_font(),
-                        text_color,
-                        false,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[2],
-                        &row.side_label,
-                        theme.text_font(),
-                        side_color(theme, row.side_tone, dimmed),
-                        false,
-                        theme.spacing.md,
-                    );
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[3],
-                        &row.order_type,
-                        theme.text_font(),
-                        text_color,
-                        false,
-                        theme.spacing.md,
-                    );
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[4],
-                        &row.quantity,
-                        theme.tabular_font(),
-                        text_color,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[4])
-                    {
-                        hover_parts.push(row.quantity.clone());
-                    }
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[5],
-                        &row.filled,
-                        theme.tabular_font(),
-                        dim_txt,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[5])
-                    {
-                        hover_parts.push(row.filled.clone());
-                    }
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[6],
-                        &row.price,
-                        theme.tabular_font(),
-                        text_color,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[6])
-                    {
-                        hover_parts.push(row.price.clone());
-                    }
-                    if paint_elided_text(
-                        ui.painter(),
-                        cols[7],
-                        &row.trigger,
-                        theme.tabular_font(),
-                        dim_txt,
-                        true,
-                        theme.spacing.sm,
-                    ) && ui.rect_contains_pointer(cols[7])
-                    {
-                        hover_parts.push(row.trigger.clone());
-                    }
-                    paint_clipped_text(
-                        ui.painter(),
-                        cols[8],
-                        &row.state,
-                        theme.small_font(),
-                        order_state_color(theme, row.state_tone, dimmed),
-                        false,
-                        theme.spacing.lg,
-                    );
-
-                    // Col 9: Custody / Outcome / External tags.
-                    let mut tag_x = cols[9].left() + theme.spacing.md;
-                    for tag in &row.tags {
-                        tag_x = paint_tag_chip(
-                            ui.painter(),
-                            theme,
-                            tag_x,
-                            cols[9].center().y,
-                            cols[9].right() - theme.spacing.xs,
-                            tag,
-                            dimmed,
-                        );
-                    }
-
-                    ui.painter().line_segment(
-                        [
-                            pos2(rect.left(), rect.bottom()),
-                            pos2(rect.right(), rect.bottom()),
-                        ],
-                        row_sep,
-                    );
-                }
-
-                if let Some(tip) = &row.tooltip {
-                    hover_parts.push(tip.clone());
-                }
-                if !hover_parts.is_empty() {
-                    resp.on_hover_text(hover_parts.join("\n"));
-                }
-            }
         });
 }
 

@@ -133,8 +133,12 @@ impl TickBrewApp {
     }
 
     fn drain_gateway_events(&mut self) {
+        let current_session = match &self.state.connection {
+            ConnectionState::Connected { server, user } => Some((server.as_str(), user.as_str())),
+            _ => None,
+        };
         let events = match self.worker.as_mut() {
-            Some(worker) => worker.drain_events(),
+            Some(worker) => worker.drain_events(current_session),
             None => Vec::new(),
         };
         for event in events {
@@ -154,6 +158,7 @@ impl TickBrewApp {
         }
 
         let Some(worker) = self.worker.as_mut() else {
+            self.state.note_stream_health();
             self.state.apply_pending_rebind_if_ready(now);
             return;
         };
@@ -167,7 +172,6 @@ impl TickBrewApp {
             return;
         };
 
-        let was_link_lost = self.state.is_gateway_link_lost();
         // Read AccountFeed::view() once for this frame.
         let account_view = worker.snapshot_account(&account);
         let account = if let Some(view) = account_view.as_ref()
@@ -183,7 +187,7 @@ impl TickBrewApp {
         };
         self.state.live_data.account_path = Some(account.clone());
         self.state.live_data.account_view = account_view;
-        self.state.note_stream_health(was_link_lost);
+        self.state.note_stream_health();
 
         // Apply any pending account-switch rebinding once the new account's instruments arrive.
         self.state.apply_pending_rebind_if_ready(now);
