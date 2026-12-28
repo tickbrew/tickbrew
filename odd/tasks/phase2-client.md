@@ -36,7 +36,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
 | K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch `6ce63fe`, reviewed |
 | K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer has not used the last version yet; permission to publish pending |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer used the last version (L46); permission to publish pending |
 
 ## Notes
 
@@ -178,3 +178,9 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
     "Engine link lost" is said twice in the top bar; a loss of `external_orders` alone does not reach the bars; literal sizes in the panel of the panic close; those of L32 and L33 not taken yet. Probes in the reports of the verifier.
   - The test server was stopped at the request of the maintainer.
 - **L45, to decide with the maintainer in the next chat:** (1) permission to push and open the pull request; (2) the order of what follows, proposed: reconnection of the Gateway to its engine, control channel for agents, configurable bar with Control Center, brackets (it changes VISION.md § Next phases); (3) rule 6 of CLAUDE.md on agy's Claude quota (L26).
+- **L46 (2026-12-27, maintainer, verbatim), the last version used.** "Ya lo corrí, no hice mas pruebas de CLX, solo me abstuve a ver el comportamiento nuevo de UI/UX. Ya está todo mejor, añadir módulos los pone en su propio pane, lo único que no pude hacer es crear un nuevo "Link group" para poder monitorear 2 graficos a la vez de distintos tickers, cabe mencionar que el Link del lienzo principal no tiene siquiera selector. Entiendo que no hay aún código para modificar grupos y sus colores, pero solo te transcribo lo que ví y experimenté, como sea vamos a rediseñar todo esto cuando lleguemos a la fase propuesta de la barra de menús y el centro de control como nuestro módulo de configuración general."
+  - "Dicho esto, si ya no vas a hacer mas correcciones en esta sesion y chat, propongo que cuando concluyas con los pendientes que aún arrogen mis comentarios, el siguiente handoff sea intermitente para analizar el proyecto que te dí sobre tradelocal.ai, concluyendo el mismo continuariamos con el handoff del flujo de desarrollo normal de TickBrew."
+  - Checked in the source: two charts with different symbols are not possible today. The core can create, color and remove groups (`WorkspaceOp::SetLinkGroup`) and bind one view (`WorkspaceOp::Bind`), but the client calls the first from nowhere, and an unlinked chart has no way to choose its symbol (only an unlinked watchlist binds itself).
+    The top bar follows the active group and offers no choice of group.
+  - Not corrected in this delivery. To decide with L45: (4) a small unit before the redesign, that is, "New group" with its color in the menu of the module, a selector of the group in the top bar, and the search of a symbol for an unlinked chart; or all of it with the configurable bar and the Control Center.
+  - Order of the chats: first the research on Tradelocal, then the normal flow.
