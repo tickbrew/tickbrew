@@ -5,37 +5,13 @@
 
 mod common;
 
-use std::{process::Command, time::Instant};
+use std::time::Instant;
 
-use common::{ID_A, ID_B, ID_C, SERIAL, Server, children_of, states_of};
+use common::{Frozen, ID_A, ID_B, ID_C, SERIAL, Server, children_of, states_of};
 use serde_json::{Value, json};
 use tickbrew_proto::ORDER_DEADLINE;
 
 const ORDERS: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/orders";
-
-/// The engine stopped with `SIGSTOP`; it goes on when this is dropped, also when the test fails.
-struct Frozen(u32);
-
-impl Frozen {
-    fn new(pid: u32) -> Self {
-        signal(pid, "-STOP");
-        Self(pid)
-    }
-}
-
-impl Drop for Frozen {
-    fn drop(&mut self) {
-        signal(self.0, "-CONT");
-    }
-}
-
-fn signal(pid: u32, signal: &str) {
-    let status = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "kill {signal} {pid} failed: {status}");
-}
 
 #[test]
 fn a_submit_left_in_a_frozen_engine_expires_and_the_cancel_behind_it_acts() {

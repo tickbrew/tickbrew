@@ -434,3 +434,83 @@ pub fn children_of(pid: u32) -> Vec<u32> {
     out.dedup();
     out
 }
+
+/// Sends `signal` (`-KILL`, `-STOP`, ...) to `pid` with `kill`.
+pub fn send_signal(pid: u32, signal: &str) {
+    let status = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill {signal} {pid} failed: {status}");
+}
+
+/// A process stopped with `SIGSTOP`; it goes on when this is dropped, also when the test fails.
+pub struct Frozen(u32);
+
+impl Frozen {
+    pub fn new(pid: u32) -> Self {
+        send_signal(pid, "-STOP");
+        Self(pid)
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        send_signal(self.0, "-CONT");
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pid_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => false,
+        Ok(stat) => !stat
+            .rsplit(')')
+            .next()
+            .is_some_and(|r| r.trim_start().starts_with('Z')),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn socket_peer_pid_async(socket: &Path) -> Option<u32> {
+    let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok()
+}
+
+/// The process that listens on the Unix socket.
+#[cfg(target_os = "linux")]
+pub fn socket_peer_pid(socket: &Path) -> Option<u32> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    rt.block_on(socket_peer_pid_async(socket))
+}
+
+/// Waits for a live child of `parent`, other than `exclude`, that listens on `socket`. On timeout the error
+/// holds the children seen last.
+#[cfg(target_os = "linux")]
+pub fn engine_child(
+    parent: u32,
+    socket: &Path,
+    exclude: Option<u32>,
+    timeout: Duration,
+) -> Result<u32, Vec<u32>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let kids: Vec<u32> = children_of(parent)
+            .into_iter()
+            .filter(|&p| Some(p) != exclude && pid_alive(p))
+            .collect();
+        if let Some(&pid) = kids.first()
+            && socket_peer_pid(socket) == Some(pid)
+        {
+            return Ok(pid);
+        }
+        if Instant::now() >= deadline {
+            return Err(kids);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

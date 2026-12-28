@@ -18,7 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::children_of;
+use common::{
+    children_of, engine_child, pid_alive, send_signal, socket_peer_pid, socket_peer_pid_async,
+};
 
 struct SupervisedServe {
     child: Child,
@@ -179,24 +181,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn send_signal(pid: u32, signal: &str) {
-    let status = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "kill {signal} {pid} failed: {status}");
-}
-
-fn pid_alive(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => false,
-        Ok(stat) => !stat
-            .rsplit(')')
-            .next()
-            .is_some_and(|r| r.trim_start().starts_with('Z')),
-    }
-}
-
 fn cmdline_of(pid: u32) -> Vec<String> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).expect("read /proc/<pid>/cmdline");
     raw.split(|&b| b == 0)
@@ -213,40 +197,13 @@ fn mode(path: &Path) -> u32 {
         & 0o777
 }
 
-async fn socket_peer_pid_async(socket: &Path) -> Option<u32> {
-    let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
-    let pid = stream.peer_cred().ok()?.pid()?;
-    u32::try_from(pid).ok()
-}
-
-fn socket_peer_pid(socket: &Path) -> Option<u32> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .unwrap();
-    rt.block_on(socket_peer_pid_async(socket))
-}
-
 fn wait_for_engine_pid(serve: &SupervisedServe, exclude: Option<u32>, timeout: Duration) -> u32 {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let kids: Vec<u32> = children_of(serve.pid())
-            .into_iter()
-            .filter(|&p| Some(p) != exclude && pid_alive(p))
-            .collect();
-        if let Some(&pid) = kids.first()
-            && socket_peer_pid(&serve.socket()) == Some(pid)
-        {
-            return pid;
-        }
-        if Instant::now() >= deadline {
-            let err = serve.stderr_snapshot().join("\n");
-            panic!(
-                "timed out waiting for listening engine child (exclude={exclude:?}, children={kids:?}); stderr:\n{err}"
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    engine_child(serve.pid(), &serve.socket(), exclude, timeout).unwrap_or_else(|kids| {
+        let err = serve.stderr_snapshot().join("\n");
+        panic!(
+            "timed out waiting for listening engine child (exclude={exclude:?}, children={kids:?}); stderr:\n{err}"
+        );
+    })
 }
 
 fn wait_until_no_children(serve: &SupervisedServe, timeout: Duration) {
