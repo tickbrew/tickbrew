@@ -55,7 +55,8 @@ arrive live after `replay_done`. The Gateway therefore never reads absence from 
 included; the `netting_status` when a leg is unknown or was not sent, or the plan stopped; `command_status`. It is `in_progress` while a leg, a conversion or the order it created has not ended. The Gateway applies
 the answer as a whole at `command_status`: a first leg `filled` never ends the record before its plan is known.
 
-After a restart with `cache_database`, closed orders that carry the tag `tickbrew.command` answer from NautilusTrader's cache.
+After a restart with `cache_database`, closed orders that carry the tag `tickbrew.command` answer from NautilusTrader's cache. A plan is not remembered then: each leg is saved with the number of legs of its plan,
+and when some were never sent the answer says so, with `stopped`.
 
 **Clock.** `expires_at` uses a clock of the host that nobody adjusts and that goes on while the machine is suspended (`CLOCK_BOOTTIME` on Linux, the continuous clock on macOS). The socket is
 local, so both sides read the same one. A machine that sleeps with an order in the socket refuses it when it wakes; the answer is certain, and the user can send it again.

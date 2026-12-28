@@ -20,7 +20,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
-| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini); review in progress |
+| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections R1b2 pending |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections R3b pending |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
@@ -59,3 +59,5 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L10 (2026-12-28), R1b and R3 written; suite of R5a on this branch.** 1584 passed, 11 failed: 9 because `children_of` of the tests sees only what the main thread started, and the supervisor starts the engine from another; 1 was the injected fault, fixed in `43b2109`, which that run did not have;
   1 asked that an order sent just before a reconnection be always in the replay, which L7 says is not so. Task T1 (tests only) fixes both; the second now asks for what holds: `query_command` never answers `not_received` for it, 20 times.
   - Review of R3 (Sonnet): 0 blockers, 0 majors, 5 minors; all go to R3b. Decided by the orchestrator: a panic close that waits for the replay is sent although its HTTP client left, like one already sent.
+- **L11 (2026-12-28), review of R1b by Sonnet.** 0 blockers, 1 major, 4 minors; all go to R1b2. In the same process no window was found where a command that was read answers `not_received`.
+  The major: with `cache_database`, a reversal whose second leg was never sent answers `done` after a restart. Decided by the orchestrator: a tag with the number of legs, saved with each leg, so that the answer says that the plan was stopped by the restart. It is a new tag, not a change of one: older orders answer as before.
