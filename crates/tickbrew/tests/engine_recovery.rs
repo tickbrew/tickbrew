@@ -27,6 +27,10 @@ use serde_json::{Value, json};
 
 const ID_E: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e";
 const ID_F: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0f";
+/// A second resting order, the submit and the cancel of it that are left in a frozen engine.
+const RESTING_2: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10";
+const LATE_SUBMIT: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
+const LATE_CANCEL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
 const SIM_1: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
 const SIM_2: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-002";
 const ALICE: &str = "dev-alice";
@@ -75,6 +79,20 @@ impl Watch {
                 }
                 other => panic!("watch got {other:?}; seen: {:?}", self.seen),
             }
+        }
+    }
+
+    /// The order of `command_id` in `state`, from an update already received or from a later one. For
+    /// updates of several orders, which come in no order that a test may assume.
+    fn has_order(&mut self, command_id: &str, state: &str) -> Value {
+        let is = |v: &Value| {
+            v["type"] == "order_update"
+                && v["order"]["command_id"] == command_id
+                && v["order"]["state"] == state
+        };
+        match self.seen.iter().find(|v| is(v)) {
+            Some(v) => v["order"].clone(),
+            None => self.order(command_id, state),
         }
     }
 
@@ -174,8 +192,8 @@ fn engine_lines(log: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// No `command_id` of a submit, modify, close, cancel or panic close was read twice by the engine; each of
-/// `expected` was read once.
+/// No `command_id` of a command that acts (submit, modify, close, keep side, cancel, settings change, panic
+/// close) was read twice by the engine; each of `expected` was read once.
 fn assert_no_command_twice(log: &Path, expected: &[&str]) {
     let mut count: HashMap<String, usize> = HashMap::new();
     for line in engine_lines(log) {
@@ -185,6 +203,8 @@ fn assert_no_command_twice(log: &Path, expected: &[&str]) {
                 "submit_order"
                     | "modify_order"
                     | "close_position"
+                    | "keep_side"
+                    | "set_account_settings"
                     | "cancel_order"
                     | "cancel_external_order"
                     | "panic_close"
@@ -324,10 +344,19 @@ fn unix_ns() -> u64 {
 }
 
 #[test]
-fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
+fn commands_left_in_a_frozen_engine_expire_and_only_the_cancel_acts() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::real(None);
     let (_, resting, position) = position_and_resting_order(&server);
+    submit(
+        &server,
+        SIM_1,
+        ALICE,
+        RESTING_2,
+        "buy",
+        json!({"order_type":"limit","price":"99.00"}),
+    );
+    wait_state(&server, SIM_1, ALICE, RESTING_2, "accepted");
     let settings_path = format!("{SIM_1}/settings");
     let (status, settings) = server.get(&settings_path, Some(ALICE));
     assert_eq!(status, 200, "{settings}");
@@ -348,8 +377,21 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
     )
     .expect("the engine of serve");
     let frozen = Frozen::new(engine);
+    let (status, body) = server.post(
+        &format!("{SIM_1}/orders"),
+        ALICE,
+        &json!({"op":"submit","command_id":LATE_SUBMIT,"instrument":"cfd/SYN","side":"buy",
+            "quantity":"1","order_type":"market"}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let (status, body) = server.post(
+        &format!("{SIM_1}/orders/{RESTING_2}"),
+        ALICE,
+        &json!({"op":"cancel","command_id":LATE_CANCEL}),
+    );
+    assert_eq!(status, 202, "{body}");
     let panic = json!({"op":"panic_close","command_id":ID_D});
-    let (set_reply, panic_reply, posted) = std::thread::scope(|scope| {
+    let (set_reply, panic_reply, sent_by) = std::thread::scope(|scope| {
         let set = scope.spawn(|| {
             server.post(
                 &settings_path,
@@ -357,17 +399,27 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
                 &json!({"op":"set","command_id":ID_C,"settings":{"warnings_confirm":other}}),
             )
         });
-        let close = scope.spawn(|| server.post(SIM_1, ALICE, &panic));
-        let posted = Instant::now();
-        (set.join().unwrap(), close.join().unwrap(), posted)
+        // The same panic close twice: one is taken and written to the engine, and only then can the other
+        // be refused as in flight. That refusal bounds the time of the write, however late the threads run.
+        let (tx, replies) = mpsc::channel();
+        for tx in [tx.clone(), tx] {
+            let (server, panic) = (&server, &panic);
+            scope.spawn(move || tx.send(server.post(SIM_1, ALICE, panic)).unwrap());
+        }
+        let in_flight = replies.recv().unwrap();
+        let sent_by = Instant::now();
+        assert_eq!(in_flight.0, 409, "{}", in_flight.1);
+        (set.join().unwrap(), replies.recv().unwrap(), sent_by)
     });
     assert_eq!(set_reply.0, 202, "{}", set_reply.1);
     assert_eq!(set_reply.1["state"], "unknown", "{}", set_reply.1);
     assert_eq!(panic_reply.0, 200, "{}", panic_reply.1);
     assert_eq!(panic_reply.1["complete"], false, "{}", panic_reply.1);
     link.until(|v| v["type"] == "link" && v["state"] == "unknown");
-    // Both lines were written before the replies; a panic close expires at most one idle timeout (10 s) later.
-    let expired = posted + Duration::from_millis(10_500);
+    // The panic close was written before `sent_by` and expires at most one idle timeout (10 s) after that;
+    // the other limits are shorter (3 s and 5 s). The 500 ms cover the difference between the clock of this
+    // wait and the one of the limits, not the threads.
+    let expired = sent_by + Duration::from_millis(10_500);
     std::thread::sleep(expired.saturating_duration_since(Instant::now()));
     drop(frozen);
 
@@ -377,16 +429,24 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
     positions.position(|p| p["state"] == "open");
     orders.order(ID_B, "unknown");
     orders.order(ID_B, "accepted");
+    let expired = "expired: the command expired before the engine started it";
+    let refused = orders.has_order(LATE_SUBMIT, "refused");
+    assert_eq!(refused["reason"], expired, "{refused}");
+    assert_eq!(refused["client_order_id"], Value::Null, "{refused}");
+    orders.has_order(RESTING_2, "canceled");
 
-    // Both waited in the socket with their limit, and neither acted.
+    // All waited in the socket, each with its limit except the cancel, which alone acted.
     let lines = engine_lines(&server.command_log());
-    for id in [ID_C, ID_D] {
-        let line = lines.iter().find(|l| l["command_id"] == id);
-        assert!(
-            line.is_some_and(|l| l["expires_at"].is_u64()),
-            "{id}: {lines:?}"
-        );
+    let line = |id: &str| {
+        lines
+            .iter()
+            .find(|l| l["command_id"] == id)
+            .unwrap_or_else(|| panic!("the engine never read {id}: {lines:?}"))
+    };
+    for id in [LATE_SUBMIT, ID_C, ID_D] {
+        assert!(line(id)["expires_at"].is_u64(), "{id}: {lines:?}");
     }
+    assert!(line(LATE_CANCEL).get("expires_at").is_none(), "{lines:?}");
     assert_eq!(
         server.get(&settings_path, Some(ALICE)),
         (200, settings.clone())
@@ -401,7 +461,30 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
         ),
         (&position["position_id"], &json!("open"), &json!("1"))
     );
-    assert_eq!(list(&server, SIM_1, ALICE, "orders").len(), 2);
+    let listed = list(&server, SIM_1, ALICE, "orders");
+    let states: Vec<_> = listed
+        .iter()
+        .map(|o| (o["command_id"].as_str(), o["state"].as_str()))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (Some(ID_A), Some("filled")),
+            (Some(ID_B), Some("accepted")),
+            (Some(RESTING_2), Some("canceled")),
+            (Some(LATE_SUBMIT), Some("refused")),
+        ],
+        "{listed:?}"
+    );
+    let refused = record(&server, SIM_1, ALICE, LATE_SUBMIT);
+    assert_eq!(refused["state"], "refused", "{refused}");
+    assert_eq!(refused["reason"], expired, "{refused}");
+    assert_eq!(refused["client_order_id"], Value::Null, "{refused}");
+    let canceled = record(&server, SIM_1, ALICE, RESTING_2);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+    // The engine's `canceled` event went to the lost connection and a snapshot names no command, so the
+    // cancel is settled by the end of its order and not reported as `applied`.
+    assert_eq!(canceled["commands"][0]["state"], "superseded", "{canceled}");
     let order = record(&server, SIM_1, ALICE, ID_B);
     assert_eq!(order["state"], "accepted", "{order}");
     assert_eq!(order["client_order_id"], resting["client_order_id"]);
@@ -420,10 +503,11 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
     wait_state(&server, SIM_1, ALICE, ID_E, "filled");
     orders.order(ID_E, "filled");
     assert!(
-        !orders
+        orders
             .seen
             .iter()
-            .any(|v| v["order"]["state"] == "canceled"),
+            .filter(|v| v["order"]["state"] == "canceled")
+            .all(|v| v["order"]["command_id"] == RESTING_2),
         "{:?}",
         orders.seen
     );
@@ -443,7 +527,19 @@ fn a_settings_change_and_a_panic_close_left_in_a_frozen_engine_are_refused() {
         "{:?}",
         watched_settings.seen
     );
-    assert_no_command_twice(&server.command_log(), &[ID_A, ID_B, ID_D, ID_E]);
+    assert_no_command_twice(
+        &server.command_log(),
+        &[
+            ID_A,
+            ID_B,
+            RESTING_2,
+            LATE_SUBMIT,
+            LATE_CANCEL,
+            ID_C,
+            ID_D,
+            ID_E,
+        ],
+    );
 }
 
 #[test]
