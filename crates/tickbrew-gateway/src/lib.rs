@@ -51,6 +51,27 @@ impl Gateway {
 /// Delay between connection attempts while the engine's `hello` does not match the configuration.
 const MISMATCH_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Checks an engine's `hello`: required UUID `run_id` plus configured accounts and instruments.
+fn check_hello(
+    engine: &tickbrew_proto::config::EngineConfig,
+    info: &link::EngineInfo,
+) -> Result<(), String> {
+    let mut diffs = Vec::new();
+    if info.run_id.is_empty() {
+        diffs.push("run_id: missing".to_owned());
+    } else if !tickbrew_proto::is_uuid(&info.run_id) {
+        diffs.push(format!("run_id: {:?} is not a UUID", info.run_id));
+    }
+    if let Err(diff) = engine.check_hello(&info.accounts, &info.instruments) {
+        diffs.push(diff);
+    }
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        Err(diffs.join("; "))
+    }
+}
+
 /// Logs a `hello` that does not match the configuration: both sides, once per distinct difference.
 fn log_mismatch(config: &Config, info: &link::EngineInfo, diff: &str, last: &mut Option<String>) {
     if last.as_deref() == Some(diff) {
@@ -58,9 +79,10 @@ fn log_mismatch(config: &Config, info: &link::EngineInfo, diff: &str, last: &mut
     }
     eprintln!(
         "tickbrew: the engine's hello does not match the configuration; the engine stays unavailable.\n  {diff}\n  \
-         configuration: accounts {:?}, instruments {:?}\n  hello: accounts {:?}, instruments {:?}",
+         configuration: accounts {:?}, instruments {:?}\n  hello: run_id {:?}, accounts {:?}, instruments {:?}",
         config.engine.account_infos(),
         config.engine.instrument_infos(),
+        info.run_id,
         info.accounts,
         info.instruments,
     );
@@ -101,10 +123,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
     let market = Arc::new(market::Market::new(hub));
     let link = link::EngineLink::detached();
     let mut last_diff = None;
-    match config
-        .engine
-        .check_hello(&handshake.info.accounts, &handshake.info.instruments)
-    {
+    match check_hello(&config.engine, &handshake.info) {
         Ok(()) => handshake.run(
             config.timing,
             config.order_deadline,
@@ -139,8 +158,7 @@ pub async fn build(config: Config) -> anyhow::Result<Router> {
                     let Ok(handshake) = link::handshake(&socket, timing).await else {
                         continue;
                     };
-                    match engine.check_hello(&handshake.info.accounts, &handshake.info.instruments)
-                    {
+                    match check_hello(&engine, &handshake.info) {
                         Ok(()) => {
                             handshake.run(
                                 timing,
@@ -198,4 +216,34 @@ pub use axum::Router;
 /// Serves `router` on `listener` until the future is dropped.
 pub async fn serve(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
     axum::serve(listener, router).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_hello_requires_a_uuid_run_id() {
+        let engine = tickbrew_proto::config::EngineConfig::dev();
+        let base = link::EngineInfo {
+            run_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a".into(),
+            accounts: engine.account_infos(),
+            instruments: engine.instrument_infos(),
+        };
+        assert!(check_hello(&engine, &base).is_ok());
+
+        let missing = link::EngineInfo {
+            run_id: String::new(),
+            ..base.clone()
+        };
+        let err = check_hello(&engine, &missing).unwrap_err();
+        assert!(err.contains("run_id"), "{err}");
+
+        let invalid = link::EngineInfo {
+            run_id: "not-a-uuid".into(),
+            ..base
+        };
+        let err = check_hello(&engine, &invalid).unwrap_err();
+        assert!(err.contains("run_id"), "{err}");
+    }
 }

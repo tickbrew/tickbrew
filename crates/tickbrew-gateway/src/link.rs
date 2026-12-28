@@ -54,6 +54,7 @@ impl Default for LinkTiming {
 /// What `hello` told us.
 #[derive(Debug, Clone)]
 pub struct EngineInfo {
+    pub run_id: String,
     pub accounts: Vec<AccountInfo>,
     pub instruments: Vec<InstrumentInfo>,
 }
@@ -196,6 +197,37 @@ pub struct Handshake {
     pub info: EngineInfo,
 }
 
+/// Recovers `accounts` and `instruments` from a `v: 1` `hello` that omitted `run_id`, so the Gateway can log
+/// it as a mismatch and keep retrying instead of aborting startup.
+fn hello_without_run_id(text: &str) -> Option<EngineInfo> {
+    let mut value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let obj = value.as_object_mut()?;
+    if obj.get("v").and_then(serde_json::Value::as_u64) != Some(tickbrew_proto::PROTOCOL_VERSION)
+        || obj.get("type").and_then(serde_json::Value::as_str) != Some("hello")
+    {
+        return None;
+    }
+    match obj.get("run_id") {
+        None | Some(serde_json::Value::Null) => {
+            obj.insert("run_id".into(), serde_json::Value::String(String::new()));
+        }
+        Some(_) => return None,
+    }
+    obj.remove("v");
+    match serde_json::from_value::<EngineMessage>(value).ok()? {
+        EngineMessage::Hello {
+            accounts,
+            instruments,
+            ..
+        } => Some(EngineInfo {
+            run_id: String::new(),
+            accounts,
+            instruments,
+        }),
+        _ => None,
+    }
+}
+
 /// Connects (retrying while the engine starts) and reads `hello`.
 pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Handshake> {
     let stream = connect_socket(socket, timing.connect_timeout).await?;
@@ -207,19 +239,25 @@ pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Hand
     let Line::Text(text) = first else {
         bail!("engine closed the connection before hello");
     };
-    let info = match decode_engine(&text).map_err(|e| anyhow::anyhow!("{e}"))? {
-        EngineMessage::Hello {
+    let info = match decode_engine(&text) {
+        Ok(EngineMessage::Hello {
+            run_id,
             accounts,
             instruments,
             ..
-        } => EngineInfo {
+        }) => EngineInfo {
+            run_id,
             accounts,
             instruments,
         },
-        EngineMessage::Error { code, message, .. } => {
+        Ok(EngineMessage::Error { code, message, .. }) => {
             bail!("engine refused the connection: {code:?}: {message}")
         }
-        other => bail!("expected hello, got {other:?}"),
+        Ok(other) => bail!("expected hello, got {other:?}"),
+        Err(err) => match hello_without_run_id(&text) {
+            Some(info) => info,
+            None => bail!("{err}"),
+        },
     };
     Ok(Handshake {
         reader,
@@ -569,6 +607,7 @@ impl Handshake {
                             });
                         }
                     }
+                    Ok(EngineMessage::ReplayDone) => {}
                     Ok(EngineMessage::Pong { .. }) => {
                         external_orders.note_other_message(false);
                     }

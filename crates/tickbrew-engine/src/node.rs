@@ -781,6 +781,10 @@ pub enum NodeCommand {
     Modify(ModifySpec),
     ClosePosition(CloseSpec),
     PanicClose(PanicSpec),
+    /// Passes a barrier through the node's command and output queues for a connecting client before replay.
+    ReplayBarrier {
+        reply: oneshot::Sender<()>,
+    },
     /// Stop the node cleanly (state saved, cache database closed), then end the thread.
     Shutdown,
 }
@@ -1802,7 +1806,8 @@ fn virtual_pnl(
     }
 }
 
-/// Open cache positions used only as tracker inputs, never emitted as synthetic position events.
+/// Open cache positions used as virtual-tracker inputs and, at startup, to retain restored open positions
+/// that produced no startup `position_event`.
 fn virtual_members(
     cache: &nautilus_common::cache::Cache,
     account: &AccountDef,
@@ -2994,8 +2999,10 @@ async fn driver(
         }
     }
     let mut initial_virtuals = Vec::new();
+    let mut cache_open_positions = Vec::new();
     for account in &accounts {
         let members = virtual_members(&cache.borrow(), account, &commands);
+        cache_open_positions.extend(members.iter().map(|(msg, _)| msg.clone()));
         let lines = virtuals.borrow_mut().apply(
             &account.name,
             config.settings[&account.name],
@@ -3006,7 +3013,7 @@ async fn driver(
         initial_virtuals.extend(lines);
     }
     // Reconciliation may publish positions before the driver runs. Classify the complete cache first,
-    // then annotate those original events without replaying older quantities into the tracker.
+    // then annotate those original events and retain open cache positions that produced no event.
     let startup_events = startup_positions.borrow_mut().take().unwrap_or_default();
     // Every position open now has its owner: what appears from here on was seen opening.
     {
@@ -3019,8 +3026,9 @@ async fn driver(
             .collect();
         registry.ownership.started = true;
     }
-    for mut message in startup_events {
-        virtuals.borrow().annotate(&mut message);
+    for message in
+        startup_position_messages(startup_events, cache_open_positions, &virtuals.borrow())
+    {
         let _ = out.send(message);
     }
     for line in initial_virtuals {
@@ -3236,6 +3244,9 @@ async fn driver(
                             if let Err(e) = run_queued_jobs(&mut jobs_rx, &cache, trader_id, &meta, &accounts, &out, &under_clx) {
                                 fatal.raise(e);
                             }
+                        }
+                        NodeCommand::ReplayBarrier { reply } => {
+                            let _ = out.deliver_acknowledged(EngineMessage::ReplayDone, reply);
                         }
                         NodeCommand::Shutdown => {
                             handle.stop();
@@ -3603,6 +3614,58 @@ fn drive_releases(
             monotonic,
         );
     }
+}
+
+/// Combines startup `position_event` lines emitted during reconciliation with open positions restored
+/// from NautilusTrader's cache that produced no startup event (for example from `cache_database`).
+/// Each position cycle `(account, position_id, ts_opened)` is emitted at most once, annotated with its
+/// current `virtual_id`, and never duplicated when reconciliation already emitted an event for it.
+fn startup_position_messages(
+    startup_events: Vec<EngineMessage>,
+    cache_open: Vec<EngineMessage>,
+    virtuals: &crate::virtual_position::Tracker,
+) -> Vec<EngineMessage> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(startup_events.len() + cache_open.len());
+    for mut message in startup_events {
+        if let EngineMessage::PositionEvent {
+            account,
+            position_id,
+            ts_opened,
+            ..
+        } = &message
+        {
+            seen.insert((account.clone(), position_id.clone(), *ts_opened));
+        }
+        virtuals.annotate(&mut message);
+        out.push(message);
+    }
+    let mut restored: Vec<(u64, String, String, EngineMessage)> = Vec::new();
+    for mut message in cache_open {
+        let EngineMessage::PositionEvent {
+            account,
+            position_id,
+            ts_opened,
+            ..
+        } = &message
+        else {
+            continue;
+        };
+        let key = (account.clone(), position_id.clone(), *ts_opened);
+        if !seen.insert(key) {
+            continue;
+        }
+        let (ts, acc, id) = (*ts_opened, account.clone(), position_id.clone());
+        virtuals.annotate(&mut message);
+        restored.push((ts, acc, id, message));
+    }
+    restored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    out.extend(restored.into_iter().map(|(_, _, _, message)| message));
+    out
 }
 
 /// Advances intents before dispatching a queued command; false ends the driver.
@@ -9414,7 +9477,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("registry.sock");
         let listener = crate::server::bind(&path).unwrap();
-        let task = tokio::spawn(crate::server::accept_loop(listener, shared));
+        let task = tokio::spawn(crate::server::accept_loop(listener, Arc::clone(&shared)));
         let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
@@ -9424,6 +9487,18 @@ mod tests {
             tickbrew_proto::decode_engine(&line).unwrap(),
             EngineMessage::Hello { .. }
         ));
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(5), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected replay barrier");
+        };
+        shared.forward_report(NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply),
+        });
         for account in ["SIM-001", "SIM-002"] {
             line.clear();
             tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
@@ -9440,6 +9515,15 @@ mod tests {
                 }
             );
         }
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tickbrew_proto::decode_engine(&line).unwrap(),
+            EngineMessage::ReplayDone
+        );
         let cancel = tickbrew_proto::GatewayMessage::CancelOrder {
             command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b03".into(),
             account: "SIM-001".into(),
@@ -9618,7 +9702,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("restored.sock");
         let listener = crate::server::bind(&path).unwrap();
-        let task = tokio::spawn(crate::server::accept_loop(listener, shared));
+        let task = tokio::spawn(crate::server::accept_loop(listener, Arc::clone(&shared)));
         let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut read = BufReader::new(read);
@@ -9631,6 +9715,18 @@ mod tests {
             tickbrew_proto::decode_engine(&line).unwrap(),
             EngineMessage::Hello { .. }
         ));
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(5), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected replay barrier");
+        };
+        shared.forward_report(NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply),
+        });
         for account in ["SIM-001", "SIM-002"] {
             line.clear();
             tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
@@ -9647,6 +9743,15 @@ mod tests {
                 }
             );
         }
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), read.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tickbrew_proto::decode_engine(&line).unwrap(),
+            EngineMessage::ReplayDone
+        );
         for (message, cause, kind, status, times) in [
             (
                 GatewayMessage::ModifyOrder {
@@ -20456,5 +20561,102 @@ mod tests {
     #[tokio::test]
     async fn restart_unknown_leg_denies_a_trigger_without_sending() {
         pending_algorithm_proof(OrderType::Stop, 20).await;
+    }
+
+    #[test]
+    fn startup_position_messages_retains_cache_open_positions_once_without_duplicating_events() {
+        let make = |account: &str, id: &str, owner: Owner, ts_opened: u64, qty: &str| {
+            EngineMessage::PositionEvent {
+                owner,
+                event: PositionEventKind::Opened,
+                account: account.into(),
+                symbol: "SYN".into(),
+                position_id: id.into(),
+                virtual_id: None,
+                side: WireSide::Long,
+                quantity: qty.into(),
+                avg_px_open: "100.25".into(),
+                venue_avg_px_open: None,
+                avg_px_close: None,
+                realized_pnl: "0.00".into(),
+                currency: "USD".into(),
+                ts_opened,
+                ts_closed: None,
+                ts_event: ts_opened,
+                ts_init: ts_opened,
+            }
+        };
+        // Position A produced a startup event (reconciled); position B was restored from cache_database
+        // with no startup event. Account SIM-001 is netting so both get virtual_id annotations.
+        let reconciled = make("SIM-001", "P-reconciled", Owner::Tickbrew, 10, "1");
+        let restored_netting = make("SIM-001", "P-restored", Owner::Tickbrew, 20, "2");
+        let restored_raw = make("SIM-002", "P-raw", Owner::Unknown, 15, "3");
+
+        let mut virtuals = crate::virtual_position::Tracker::default();
+        let netting = tickbrew_proto::AccountSettings {
+            position_mode: tickbrew_proto::settings::PositionMode::Netting,
+            ..Default::default()
+        };
+        let _ = virtuals.apply(
+            "SIM-001",
+            netting,
+            vec![(reconciled.clone(), true), (restored_netting.clone(), true)],
+            100,
+            &mut |_, _| None,
+        );
+        let _ = virtuals.apply(
+            "SIM-002",
+            tickbrew_proto::AccountSettings::default(),
+            vec![(restored_raw.clone(), false)],
+            100,
+            &mut |_, _| None,
+        );
+
+        let messages = startup_position_messages(
+            vec![reconciled.clone()],
+            vec![
+                restored_netting.clone(),
+                reconciled.clone(),
+                restored_raw.clone(),
+            ],
+            &virtuals,
+        );
+
+        // Reconciled position appears ONCE (not duplicated by cache_open), and both restored positions
+        // appear ONCE each with their owner, virtual_id, and ts_opened.
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(matches!(
+            &messages[0],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                owner: Owner::Tickbrew,
+                virtual_id,
+                ts_opened: 10,
+                ..
+            } if account == "SIM-001" && position_id == "P-reconciled" && virtual_id.as_deref() == Some("virtual-SYN")
+        ));
+        assert!(matches!(
+            &messages[1],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                owner: Owner::Unknown,
+                virtual_id: None,
+                ts_opened: 15,
+                ..
+            } if account == "SIM-002" && position_id == "P-raw"
+        ));
+        assert!(matches!(
+            &messages[2],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                owner: Owner::Tickbrew,
+                virtual_id,
+                ts_opened: 20,
+                ..
+            } if account == "SIM-001" && position_id == "P-restored" && virtual_id.as_deref() == Some("virtual-SYN")
+        ));
     }
 }

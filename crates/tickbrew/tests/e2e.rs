@@ -456,6 +456,7 @@ impl Stub {
                 engine: "stub".into(),
                 version: "0".into(),
                 nautilus: "0".into(),
+                run_id: "00000000-0000-4000-8000-000000000001".into(),
                 accounts: EngineConfig::dev().account_infos(),
                 instruments: EngineConfig::dev().instrument_infos(),
             };
@@ -6530,4 +6531,200 @@ fn cli_reads_and_watches_venue_link_after_an_account_rename() {
         watch.child.try_wait().unwrap().is_none(),
         "watch exited unexpectedly"
     );
+}
+
+#[test]
+fn a_gateway_starting_against_a_running_engine_shows_existing_simulated_positions_once() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let mut engine = std::process::Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .arg("engine")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--interval-ms", "50"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn engine");
+
+    // Wait for the engine socket and connect as a raw client before the Gateway starts.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let stream = loop {
+        if let Ok(s) = UnixStream::connect(&socket) {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "engine socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut read_until = |pred: &dyn Fn(&[EngineMessage]) -> bool| -> Vec<EngineMessage> {
+        let mut all = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(15);
+        let mut line = String::new();
+        while Instant::now() < limit {
+            match reader.read_line(&mut line) {
+                Ok(n) if n > 0 && line.ends_with('\n') => {
+                    all.push(tickbrew_proto::decode_engine(&line).unwrap());
+                    line.clear();
+                    if pred(&all) {
+                        return all;
+                    }
+                }
+                _ => {}
+            }
+        }
+        all
+    };
+    let send = |w: &mut UnixStream, msg: &tickbrew_proto::GatewayMessage| {
+        writeln!(w, "{}", tickbrew_proto::encode_gateway(msg).unwrap()).unwrap();
+    };
+    read_until(&|m| m.iter().any(|x| matches!(x, EngineMessage::Quote { .. })));
+
+    // Open a position on SIM-001 (stays open) and open+close a position on SIM-002.
+    let market =
+        |id: &str, account: &str, side: &str| tickbrew_proto::GatewayMessage::SubmitOrder {
+            command_id: id.into(),
+            account: account.into(),
+            symbol: "SYN".into(),
+            side: side.into(),
+            order_type: "market".into(),
+            quantity: "1".into(),
+            price: None,
+            trigger_price: None,
+            stop_in_market: tickbrew_proto::StopInMarket::Reject,
+            custody: tickbrew_proto::Custody::Venue,
+        };
+    send(&mut writer, &market(ID_A, "SIM-001", "buy"));
+    let opened1 = read_until(&|m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::PositionEvent {
+                    account,
+                    event: tickbrew_proto::PositionEventKind::Opened,
+                    ..
+                } if account == "SIM-001"
+            )
+        })
+    });
+    assert!(opened1.iter().any(|x| matches!(
+        x,
+        EngineMessage::PositionEvent {
+            account,
+            event: tickbrew_proto::PositionEventKind::Opened,
+            ..
+        } if account == "SIM-001"
+    )));
+    send(&mut writer, &market(ID_B, "SIM-002", "buy"));
+    read_until(&|m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::PositionEvent {
+                    account,
+                    event: tickbrew_proto::PositionEventKind::Opened,
+                    ..
+                } if account == "SIM-002"
+            )
+        })
+    });
+    send(&mut writer, &market(ID_C, "SIM-002", "sell"));
+    let closed2 = read_until(&|m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::PositionEvent {
+                    account,
+                    event: tickbrew_proto::PositionEventKind::Closed,
+                    ..
+                } if account == "SIM-002"
+            )
+        })
+    });
+    assert!(closed2.iter().any(|x| matches!(
+        x,
+        EngineMessage::PositionEvent {
+            account,
+            event: tickbrew_proto::PositionEventKind::Closed,
+            ..
+        } if account == "SIM-002"
+    )));
+    drop(reader);
+    drop(writer);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Now start the Gateway against the already-running engine.
+    let server = Server::start(&[
+        "--no-spawn-engine".into(),
+        "--engine-socket".into(),
+        socket.to_str().unwrap().into(),
+    ]);
+    let sim1_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001/positions";
+    let sim2_path = "/v1/ns/adapter/sim/TickBrew/sim/SIM-002/positions";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let sim1 = loop {
+        let (status, body) = server.get(sim1_path, Some("dev-alice"));
+        if status == 200 && !body["positions"].as_array().is_some_and(Vec::is_empty)
+            || Instant::now() >= deadline
+        {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sim1_list = sim1["positions"].as_array().unwrap();
+    assert_eq!(
+        sim1_list.len(),
+        1,
+        "expected 1 SIM-001 position once: {sim1}"
+    );
+    assert_eq!(sim1_list[0]["state"], "open");
+    assert_eq!(sim1_list[0]["side"], "long");
+    assert_eq!(sim1_list[0]["quantity"], "1");
+
+    let (status, sim2) = server.get(sim2_path, Some("dev-bob"));
+    assert_eq!(status, 200, "{sim2}");
+    let sim2_list = sim2["positions"].as_array().unwrap();
+    assert_eq!(
+        sim2_list.len(),
+        1,
+        "expected 1 closed SIM-002 position: {sim2}"
+    );
+    assert_eq!(
+        sim2_list[0]["state"], "closed",
+        "closed position must never show as open: {sim2}"
+    );
+    assert_eq!(sim2_list[0]["side"], "flat");
+    assert_eq!(sim2_list[0]["quantity"], "0");
+
+    // Closing SIM-001 through the Gateway updates the same record without creating a duplicate.
+    let pos_id = sim1_list[0]["position_id"].as_str().unwrap().to_owned();
+    let close_id = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b99";
+    let (status, body) = server.post(
+        &format!("{sim1_path}/{pos_id}"),
+        "dev-alice",
+        &json!({"op":"close","command_id":close_id}),
+    );
+    assert_eq!(status, 202, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        let (_, body) = server.get(sim1_path, Some("dev-alice"));
+        if body["positions"]
+            .as_array()
+            .is_some_and(|p| p.len() == 1 && p[0]["state"] == "closed")
+            || Instant::now() >= deadline
+        {
+            break body;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(after["positions"].as_array().unwrap().len(), 1, "{after}");
+    assert_eq!(after["positions"][0]["state"], "closed", "{after}");
+
+    let _ = engine.kill();
+    let _ = engine.wait();
 }

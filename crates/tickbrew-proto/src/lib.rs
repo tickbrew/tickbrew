@@ -610,9 +610,12 @@ pub enum EngineMessage {
         engine: String,
         version: String,
         nautilus: String,
+        run_id: String,
         accounts: Vec<AccountInfo>,
         instruments: Vec<InstrumentInfo>,
     },
+    /// Marks the end of the initial state replay on a connection, before any live line.
+    ReplayDone,
     /// An account announced after `hello` (or an announced one whose parts changed), with its instruments.
     AccountUpdate {
         account: AccountInfo,
@@ -1482,6 +1485,7 @@ mod tests {
             engine: "tickbrew-engine".into(),
             version: "0.2.0".into(),
             nautilus: "0.69.0".into(),
+            run_id: ID.into(),
             accounts: vec![account_info("SIM-001", "netting")],
             instruments: vec![instrument_info("SYN")],
         };
@@ -1618,12 +1622,14 @@ mod tests {
                 engine: "tickbrew-engine".into(),
                 version: "0.1.0".into(),
                 nautilus: "0.69.0".into(),
+                run_id: ID.into(),
                 accounts: vec![
                     account_info("SIM-001", "netting"),
                     account_info("SIM-002", "hedging"),
                 ],
                 instruments: vec![instrument_info("SYN")],
             },
+            EngineMessage::ReplayDone,
             EngineMessage::AccountUpdate {
                 account: account_info("CT-1", "hedging"),
                 instruments: vec![InstrumentInfo {
@@ -2928,5 +2934,21 @@ mod netting_tests {
             assert_eq!(error.code, code);
             assert!(error.message.contains(text), "{error:?}");
         }
+    }
+
+    #[test]
+    fn hello_requires_run_id() {
+        let missing = r#"{"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0","accounts":[],"instruments":[]}"#;
+        let err = decode_engine(missing).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+        assert!(err.message.contains("run_id"), "{err:?}");
+    }
+
+    #[test]
+    fn replay_done_wire_shape_round_trips() {
+        let line = r#"{"v":1,"type":"replay_done"}"#;
+        let decoded = decode_engine(line).unwrap();
+        assert_eq!(decoded, EngineMessage::ReplayDone);
+        assert_eq!(encode_engine(&decoded).unwrap(), line);
     }
 }

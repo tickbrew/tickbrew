@@ -7612,3 +7612,248 @@ fn external_cancel_reused_command_precedes_unknown_account() {
     });
     assert!(kinds(&messages).contains(&OrderEventKind::Canceled));
 }
+
+#[test]
+fn hello_carries_a_uuid_run_id_stable_across_connections_and_fresh_after_restart() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let read_hello_run_id = |engine: &Engine| -> String {
+        let mut c = engine.client();
+        let mut line = String::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            match c.reader.read_line(&mut line) {
+                Ok(n) if n > 0 && line.ends_with('\n') => break,
+                _ => {}
+            }
+        }
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid hello JSON");
+        assert_eq!(v["type"], "hello", "{v}");
+        let run_id = v["run_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("hello missing string run_id: {v}"));
+        assert!(tickbrew_proto::is_uuid(run_id), "not a UUID: {run_id:?}");
+        run_id.to_owned()
+    };
+
+    let engine1 = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "50"]);
+    let first = read_hello_run_id(&engine1);
+    std::thread::sleep(Duration::from_millis(100));
+    let second = read_hello_run_id(&engine1);
+    assert_eq!(
+        first, second,
+        "run_id must stay the same within one engine process"
+    );
+    drop(engine1);
+
+    let engine2 = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "50"]);
+    let after_restart = read_hello_run_id(&engine2);
+    assert_ne!(
+        first, after_restart,
+        "a new engine process must produce a fresh run_id"
+    );
+}
+
+#[test]
+fn simulated_positions_opened_and_closed_while_disconnected_are_in_replay() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("syn.txt");
+    // Hold 100.00 (ask 100.25) long enough to place resting orders, then drop to 99.50 (ask 99.75) to fill
+    // SIM-002's buy limit, then rise to 100.50 (bid 100.50) to fill SIM-001's sell limit while disconnected.
+    let mut text = "100.00\n".repeat(12);
+    text.push_str(&"99.50\n".repeat(4));
+    text.push_str(&"100.50\n".repeat(20));
+    std::fs::write(&script, text).unwrap();
+    let arg = format!("SYN={}", script.display());
+    let engine = Engine::spawn_in(dir, &["--interval-ms", "150", "--script", &arg]);
+
+    let mut c = engine.client();
+    c.expect_hello_and_first_quote();
+
+    // Open SIM-001 long 1 at market.
+    let open_sim1 = GatewayMessage::SubmitOrder {
+        command_id: ID1.into(),
+        account: "SIM-001".into(),
+        symbol: "SYN".into(),
+        side: "buy".into(),
+        order_type: "market".into(),
+        quantity: "1".into(),
+        price: None,
+        trigger_price: None,
+        stop_in_market: StopInMarket::Reject,
+        custody: Custody::Venue,
+    };
+    c.send(&open_sim1);
+    let opened = c.read_until(Duration::from_secs(10), |m| {
+        m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::PositionEvent {
+                    account,
+                    event: PositionEventKind::Opened,
+                    ..
+                } if account == "SIM-001"
+            )
+        })
+    });
+    assert!(
+        opened.iter().any(|x| matches!(
+            x,
+            EngineMessage::PositionEvent {
+                account,
+                event: PositionEventKind::Opened,
+                ..
+            } if account == "SIM-001"
+        )),
+        "SIM-001 did not open: {opened:?}"
+    );
+
+    // Place resting limit sell on SIM-001 at 100.50 (will close SIM-001 once bid reaches 100.50)
+    // and resting limit buy on SIM-002 at 99.75 (will open SIM-002 once ask reaches 99.75).
+    c.send(&submit(ID2, "SIM-001", "sell", "1", "100.50"));
+    c.send(&submit(ID3, "SIM-002", "buy", "1", "99.75"));
+    let accepted = c.read_until(Duration::from_secs(10), |m| {
+        let ok2 = m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Accepted,
+                    ..
+                } if command_id == ID2
+            )
+        });
+        let ok3 = m.iter().any(|x| {
+            matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    command_id,
+                    event: OrderEventKind::Accepted,
+                    ..
+                } if command_id == ID3
+            )
+        });
+        ok2 && ok3
+    });
+    assert_eq!(
+        accepted
+            .iter()
+            .filter(|x| matches!(
+                x,
+                EngineMessage::OrderEvent {
+                    event: OrderEventKind::Accepted,
+                    ..
+                }
+            ))
+            .count(),
+        2,
+        "resting orders not accepted before disconnect: {accepted:?}"
+    );
+
+    // Disconnect while both resting orders trigger and fill on the scripted quotes.
+    drop(c);
+    std::thread::sleep(Duration::from_millis(3000));
+
+    let mut c2 = engine.client();
+    let replay = c2.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::ReplayDone)
+    });
+    assert_eq!(
+        replay
+            .iter()
+            .filter(|m| matches!(m, EngineMessage::ReplayDone))
+            .count(),
+        1,
+        "replay_done must appear once: {replay:?}"
+    );
+    assert_eq!(
+        replay.last(),
+        Some(&EngineMessage::ReplayDone),
+        "replay_done must end the replay: {replay:?}"
+    );
+    let sim1_closed = replay.iter().any(|m| {
+        matches!(
+            m,
+            EngineMessage::PositionEvent {
+                account,
+                event: PositionEventKind::Closed,
+                side: PositionSide::Flat,
+                ..
+            } if account == "SIM-001"
+        )
+    });
+    let sim2_open = replay.iter().any(|m| {
+        matches!(
+            m,
+            EngineMessage::PositionEvent {
+                account,
+                event: PositionEventKind::Opened,
+                side: PositionSide::Long,
+                quantity,
+                ..
+            } if account == "SIM-002" && quantity == "1"
+        )
+    });
+    assert!(
+        sim1_closed,
+        "closed SIM-001 position missing from replay: {replay:?}"
+    );
+    assert!(
+        sim2_open,
+        "opened SIM-002 position missing from replay: {replay:?}"
+    );
+}
+
+#[test]
+fn submit_from_closing_connection_is_in_next_replay_and_never_live_after_replay_done() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::spawn_in(tempfile::tempdir().unwrap(), &["--interval-ms", "100"]);
+
+    // Wait until the engine is quoting, then send a resting submit and close immediately.
+    let mut c1 = engine.client();
+    c1.expect_hello_and_first_quote();
+    c1.send(&submit(ID1, "SIM-001", "buy", "1", "50.00"));
+    drop(c1);
+
+    // Reconnect right away (retrying busy while the engine cleans up c1).
+    let mut c2 = loop {
+        let mut candidate = engine.client();
+        let first = candidate.next(Duration::from_secs(5)).expect("first line");
+        match first {
+            EngineMessage::Error {
+                code: ErrorCode::Busy,
+                ..
+            } => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            EngineMessage::Hello { .. } => break candidate,
+            other => panic!("unexpected first line: {other:?}"),
+        }
+    };
+    c2.send(&GatewayMessage::Ping { nonce: 99 });
+    let msgs = c2.read_until(Duration::from_secs(10), |m| {
+        m.contains(&EngineMessage::Pong { nonce: 99 })
+    });
+    let done_pos = msgs
+        .iter()
+        .position(|m| matches!(m, EngineMessage::ReplayDone))
+        .unwrap_or_else(|| panic!("missing replay_done: {msgs:?}"));
+    let before = &msgs[..done_pos];
+    let after = &msgs[done_pos + 1..];
+    assert!(
+        before.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderSnapshot { command_id, .. } if command_id == ID1
+        )),
+        "submitted order from closing connection must be in replay before replay_done: {msgs:?}"
+    );
+    assert!(
+        !after.iter().any(|m| matches!(
+            m,
+            EngineMessage::CommandReceived { command_id, .. }
+                | EngineMessage::OrderEvent { command_id, .. }
+                if command_id == ID1
+        )),
+        "order from old connection must never arrive as live news after replay_done: {after:?}"
+    );
+}

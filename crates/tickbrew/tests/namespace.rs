@@ -81,6 +81,7 @@ fn hello() -> EngineMessage {
         engine: "stub".into(),
         version: "0".into(),
         nautilus: "0".into(),
+        run_id: "00000000-0000-4000-8000-000000000001".into(),
         accounts: vec![
             account("CT-1", "cTrader", "Fusion Markets", "demo", "10161651"),
             account("CT-2", "cTrader", "Fusion Markets", "demo", "20000002"),

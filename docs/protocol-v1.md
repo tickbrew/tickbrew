@@ -196,12 +196,16 @@ Sent once, first, after a connection is accepted.
 
 ```json
 {"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0",
+ "run_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a",
  "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim","number":"SIM-001",
               "oms":"netting","currency":"USD"}],
  "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.25","price_precision":2,"size_increment":"1",
                  "size_precision":0,"quote_currency":"USD","accounts":["SIM-001"]}]}
 ```
 
+- `run_id` is a UUID generated once when the engine process starts: identical on every connection to the same
+  engine process and different in every new process. It is required; a Gateway treats a `hello` without a valid
+  UUID `run_id` as a mismatch and refuses the engine.
 - Each account carries its name parts: `adapter` (`sim`, `cTrader`), `broker` as delivered (`TickBrew` for
   simulated accounts), `environment` (`sim`, `demo` or `live`) and `number`, the account number the broker shows
   (the configured id for simulated accounts). `account` is the wire id used by every other message.
@@ -211,6 +215,27 @@ Sent once, first, after a connection is accepted.
   configuration reports them.
 - Accounts whose name parts are known only after connecting (cTrader) are not in `hello`; they arrive in
   `account_update`.
+
+### `replay_done`
+
+Sent once per connection, after the last replayed line (startup `stopped: restart` denials included) and before
+any live line.
+
+```json
+{"v":1,"type":"replay_done"}
+```
+
+- The replay order after `hello` is fixed: every retained `account_update`, every `account_balance`, every
+  `account_link`, every retained `position_event`, every retained `virtual_position`, every `account_settings`
+  (`command_id: null`), every open `order_snapshot`, every working `external_order`, every retained startup
+  `stopped: restart` denial pair (`order_snapshot` then `order_event`), and then `replay_done`.
+- `replay_done` is a barrier: after sending `hello`, the engine passes a mark through the node's command queue
+  and output forwarder before taking the replay, sending `replay_done`, and registering the connection for live
+  events. Commands delivered by a previous connection are therefore already reflected in the replay (or refused)
+  before `replay_done`, and never arrive after it as live news. Lines sent by the new client while the engine
+  waits on the barrier are buffered and handled after `replay_done`. Passing the barrier never waits for an
+  in-progress conversion, netting plan or panic close. If the node stops before the barrier completes, the
+  connection closes without `replay_done`.
 
 ### `account_update`
 
@@ -387,13 +412,14 @@ becomes a market order:
 After `hello` (and the retained `account_update`, `account_balance`, `account_link`, `position_event`, `virtual_position` and `account_settings`
 messages), on every
 connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
-(not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
-the wire; none is lost or sent twice between them. An engine with no such order sends none.
+(not `initialized`): its state when the connection is established. Events reported after the snapshot follow
+`replay_done` on the wire; none is lost or sent twice between them. An engine with no such order sends none.
 
 Orders denied during engine startup with reason `stopped: restart` are an exception:
 the engine retains their snapshot from before the denial and the subsequent `denied` event. Every connection
-receives both, in that order, in this `order_snapshot` portion of the replay. Open sibling legs of the same command
-keep their own snapshots. Other terminal orders and historical events are not retained for replay.
+receives both, in that order, after any replayed `external_order` lines and before `replay_done`. Open sibling
+legs of the same command keep their own snapshots. Other terminal orders and historical events are not retained
+for replay.
 
 ```json
 {"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
@@ -420,9 +446,10 @@ keep their own snapshots. Other terminal orders and historical events are not re
 
 The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
 connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
-retained `account_update`, every `account_balance`, every `account_link`, every retained `position_event`, every retained `virtual_position`, every `account_settings`, then
-every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
-command's `command_id`: it is the answer to the command.
+retained `account_update`, every `account_balance`, every `account_link`, every retained `position_event`, every
+retained `virtual_position`, every `account_settings`, every `order_snapshot`, every working `external_order`, every
+retained startup `stopped: restart` denial pair, and then `replay_done`. Then, after each successful
+`set_account_settings`, one line for its account with that command's `command_id`: it is the answer to the command.
 
 ```json
 {"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
@@ -494,10 +521,13 @@ apply the new membership before the real-position annotations.
   average; virtual averages and PnL calculations keep using NautilusTrader's values.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
-- For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of
-  each position, closed ones included, and sends them again on every new connection, right after the retained
-  `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
-  Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
+- For every account (simulated and cTrader alike), the engine keeps the last `position_event` of each position
+  cycle, closed ones included, indexed by (`account`, `position_id`, `ts_opened`) in first-seen order, and sends
+  them again on every new connection, right after the retained `account_update`, `account_balance` and
+  `account_link` lines. At startup, after loading the cache database and running reconciliation, the engine also
+  retains an `opened` `position_event` (with its resolved `owner`, `virtual_id` and `ts_opened`) for every open
+  position in NautilusTrader's cache that produced no startup event — for example, a position restored from
+  `cache_database` that matched the venue — once per position, for replay only.
 
 ### `virtual_position`
 
@@ -531,7 +561,8 @@ Closed cycles have quantity `"0"`, side `flat` and unrealized PnL `null`.
 
 The latest record of every cycle is retained for all accounts by
 (`account`, `virtual_id`, `ts_opened`). Replay order after `hello` is `account_update`,
-`account_balance`, `position_event`, `virtual_position`, `account_settings`, `order_snapshot`.
+`account_balance`, `account_link`, `position_event`, `virtual_position`, `account_settings`,
+`order_snapshot`, `external_order`, startup `stopped: restart` denials, `replay_done`.
 A switch with more than 200 open members in one instrument is refused with `unsupported_setting`.
 Startup classifies all restored open positions before readiness, without applying this bound.
 Applying `netting` emits virtual records before its settings reply. Returning to `raw` emits
