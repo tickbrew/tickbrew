@@ -33,7 +33,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L33; session of the maintainer pending |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L34; S6 reopened by L34, opinions of the maintainer pending |
 
 ## Notes
 
@@ -124,3 +124,9 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - Minors kept for one batch together with the feedback of the maintainer: with the venue link degraded and the streams current, the chart does not say it (the top bar, positions, orders and account do; checked in the source, the closest to S6); the image tests only prove that the images differ, with no baseline;
     one lost quote stream dims the whole watchlist; the Gateway badge looks at three streams only; the confirm button says "Close everything" when the authority is not known; one icon font size outside the tokens; an extra read of the instruments while closing; `settings` of a chart that is not an object.
   - The probes it proposes (15) are in its reports, to be given to the writer of that batch.
+- **L34 (2026-12-27, maintainer, verbatim), guided session.** "Estos fueron los commandos que ejecuté mientras el cliente esta corriendo, aún sigue corriendo..  solo que ya no tengo servidor activo..  :" followed by the commands and their output, all as expected: `orders.sh`, `orders.sh SIM-003`, `orders.sh` twice, `freeze.sh`,
+  `freeze.sh off` and the stop of the Gateway. The maintainer has not yet given an opinion, nor said what each step showed.
+  - **S6 reopened.** With the Gateway stopped, the window of that session showed the connection form over empty modules ("No account selected"), not the last data marked as old. Cause, read in the source: any manual attempt to connect (the form or "Retry") drops the feeds and the client first
+    (`GatewayWorker::connect`), and `sync_and_snapshot_feeds` clears the data unless the state is `Connected`. If the attempt fails, the data is gone and nothing retries by itself. The runs of L31-L33 did not see it.
+  - Expected: a failed attempt to the same server with the same token keeps the last data, marked, and the automatic reconnection goes on; another server or token clears it. Test first, then the fix; it is the first item of the batch.
+  - The window was connected again 10 s after the Gateway came back; it is not known whether by itself or by a click on "Retry".
