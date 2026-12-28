@@ -387,11 +387,11 @@ impl ClxBook {
                     );
                     receiver
                 }
-                EngineLinkState::Live => {
+                EngineLinkState::Asking | EngineLinkState::Live => {
                     if !orders.reserve_clx(&key) {
                         return Err(conflict());
                     }
-                    if !link.send_line(line) {
+                    if !link.send_clx_line(line) {
                         orders.release_clx(&key);
                         return Err(ApiError::engine_unavailable(
                             "the engine link is down; the command was not forwarded",
@@ -446,15 +446,10 @@ impl ClxBook {
         cancel_waiting(&mut inner);
     }
 
-    /// Ends all waiting tasks and pending deadline timers when the Gateway is dropped.
+    /// Ends all waiting tasks and pending commands when the Gateway is dropped, answering callers
+    /// just as a lost link does.
     pub fn shutdown(&self) {
-        let mut inner = self.lock();
-        cancel_waiting(&mut inner);
-        for pending in inner.pending.values_mut() {
-            if let Some(timer) = pending.timer.take() {
-                timer.abort();
-            }
-        }
+        self.link_lost();
     }
 
     /// The CLX transport acknowledgement and result lines never enter the order book.
@@ -620,7 +615,7 @@ async fn wait_replay_and_send(
                 return false;
             }
             match status.state {
-                EngineLinkState::Live => return true,
+                EngineLinkState::Asking | EngineLinkState::Live => return true,
                 EngineLinkState::Lost => return false,
                 EngineLinkState::Replaying => {}
             }
@@ -643,7 +638,7 @@ async fn wait_replay_and_send(
         return;
     }
     let waiting = inner.waiting.remove(&key).expect("checked generation");
-    if !became_live || link.status().conn_id != conn_id || !link.send_line(line) {
+    if !became_live || link.status().conn_id != conn_id || !link.send_clx_line(line) {
         orders.release_clx(&key);
         let _ = waiting.reply.send(Err(ApiError::engine_unavailable(
             "the engine link is down; the command was not forwarded",
@@ -1614,5 +1609,28 @@ mod tests {
         let ok = timeout(WAIT, req_ok).await.unwrap().unwrap().unwrap();
         assert_eq!(ok["complete"], true);
         assert!(lines.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_pending_commands_like_link_lost() {
+        let mut fixture = Fixture::new();
+        let request = fixture.start("shut-1", Duration::from_secs(60)).await;
+        fixture.plan("shut-1", vec![position("P-1", "shut-1.1")]);
+
+        fixture.link.clx().shutdown();
+
+        let body = timeout(Duration::from_millis(200), request)
+            .await
+            .expect("shutdown must answer pending callers promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body["complete"], false, "{body}");
+        assert!(
+            body["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("engine link lost")),
+            "{body}"
+        );
+        assert_eq!(body["results"][0]["outcome"], "unknown");
     }
 }

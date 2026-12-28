@@ -47,6 +47,11 @@ impl DirAccount {
         [&self.adapter, &self.broker, &self.environment, &self.number]
     }
 
+    /// Whether this account is backed by the local simulator rather than a broker venue.
+    pub fn is_simulated(&self) -> bool {
+        self.adapter == tickbrew_proto::config::SIM_ADAPTER
+    }
+
     /// The canonical name of one of this account's instruments.
     pub fn instrument_key(&self, kind: &str, symbol: &str) -> String {
         format!(
@@ -273,6 +278,10 @@ impl Directory {
             .cloned()
     }
 
+    pub fn by_key(&self, key: &str) -> Option<DirAccount> {
+        self.read().accounts.iter().find(|a| a.key == key).cloned()
+    }
+
     /// Retain exactly the engine's values by wire id; canonical names can change.
     pub(crate) fn set_settings(
         &self,
@@ -367,29 +376,34 @@ impl Directory {
     }
 
     /// Stores and publishes the venue link state the engine reported for the account `wire_id`; a repeat of the
-    /// stored value publishes nothing. While replaying, stores only and waits for [`Directory::replay_done`].
-    pub fn set_link(&self, wire_id: &str, state: LinkState, connected: bool, ts_event: u64) {
+    /// stored value publishes nothing. While replaying or asking, stores only and waits for
+    /// [`Directory::replay_done`]. Returns the account's canonical key when a live link was published as
+    /// `current` and connected.
+    pub fn set_link(
+        &self,
+        wire_id: &str,
+        state: LinkState,
+        connected: bool,
+        ts_event: u64,
+    ) -> Option<String> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let Some(key) = inner
+        let key = inner
             .accounts
             .iter()
             .find(|a| a.wire_id == wire_id)
-            .map(|a| a.key.clone())
-        else {
-            return;
-        };
+            .map(|a| a.key.clone())?;
         let value = json!({"state": state, "connected": connected, "ts_event": ts_event});
         if inner.replaying {
             inner.staged_links.insert(wire_id.to_owned(), value);
-            return;
+            return None;
         }
-        if inner.links.get(wire_id) == Some(&value) {
-            return;
+        if inner.links.get(wire_id) != Some(&value) {
+            let message = link_message(&key, &value);
+            inner.links.insert(wire_id.to_owned(), value);
+            // Published under the lock so a watch that subscribes and reads the link never misses one.
+            self.hub.publish(&link_topic(wire_id), message);
         }
-        let message = link_message(&key, &value);
-        inner.links.insert(wire_id.to_owned(), value);
-        // Published under the lock so a watch that subscribes and reads the link never misses one.
-        self.hub.publish(&link_topic(wire_id), message);
+        (state == LinkState::Current && connected).then_some(key)
     }
 
     /// Without the engine nothing is known about any account: the link of each one becomes `unknown` and not
@@ -429,11 +443,12 @@ impl Directory {
         inner.staged_links.clear();
     }
 
-    /// Ends a replay: clears any prior loss and publishes the resulting link state on open watches.
+    /// Ends replay/asking and publishes the resulting link state on open watches.
     /// Accounts with a venue link publish what the engine reported; simulated accounts publish
     /// explicit `null` fields to take back a prior loss while reads still answer `404` and new
-    /// watches start with no message.
-    pub(crate) fn replay_done(&self) {
+    /// watches start with no message. Returns the canonical keys of accounts whose published link is
+    /// `current` and connected.
+    pub(crate) fn replay_done(&self) -> Vec<String> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.replaying = false;
         let was_lost = inner.lost_at.take().is_some();
@@ -443,12 +458,16 @@ impl Directory {
             .iter()
             .map(|a| (a.wire_id.clone(), a.key.clone()))
             .collect();
+        let mut current_connected = Vec::new();
         for (wire_id, key) in accounts {
             if let Some(value) = staged.get(&wire_id) {
                 if inner.links.get(&wire_id) != Some(value) {
                     let message = link_message(&key, value);
                     inner.links.insert(wire_id.clone(), value.clone());
                     self.hub.publish(&link_topic(&wire_id), message);
+                }
+                if value["state"] == "current" && value["connected"] == true {
+                    current_connected.push(key);
                 }
             } else if was_lost && !inner.links.contains_key(&wire_id) {
                 let message = json!({
@@ -459,8 +478,14 @@ impl Directory {
                     "ts_event": Value::Null,
                 });
                 self.hub.publish(&link_topic(&wire_id), message);
+            } else if let Some(existing) = inner.links.get(&wire_id)
+                && existing["state"] == "current"
+                && existing["connected"] == true
+            {
+                current_connected.push(key);
             }
         }
+        current_connected
     }
 
     /// The `link` field of the account's read bodies.

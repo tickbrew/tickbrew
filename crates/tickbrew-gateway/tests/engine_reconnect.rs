@@ -732,10 +732,23 @@ fn hello_that_stops_matching_refuses_until_it_matches_again() {
         assert!(c.commands.try_recv().is_err());
     }
 
-    // Matching hello again -> commands succeed.
+    // Matching hello again -> Gateway asks about unknown ID_1, then commands succeed.
     let mut c4 = accept_conn(&listener, Duration::from_secs(3));
     c4.send_raw(&hello_line(&good, RUN_B)).unwrap();
     c4.send_raw(&replay_done_line()).unwrap();
+    let q = c4
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("query_command for unknown ID_1");
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+    c4.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: tickbrew_proto::CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
     wait_until(Duration::from_secs(2), "submit after match", || {
         submit(gw.addr, ID_2, "99.75").0 == 202
     });
@@ -883,6 +896,19 @@ fn silent_engine_after_accepting_retries_until_engine_speaks() {
     let mut c3 = accept_conn(&listener, Duration::from_secs(3));
     c3.send_raw(&hello_line(&good, RUN_B)).unwrap();
     c3.send_raw(&replay_done_line()).unwrap();
+    let q = c3
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("query_command for unknown ID_1");
+    assert_eq!(q["type"], "query_command");
+    assert_eq!(q["command_id"], ID_1);
+    c3.send(&EngineMessage::CommandStatus {
+        command_id: ID_1.into(),
+        account: "SIM-001".into(),
+        state: tickbrew_proto::CommandState::NotReceived,
+        code: None,
+        message: None,
+    });
     wait_until(
         Duration::from_secs(2),
         "submit after silent reconnect",
@@ -1007,7 +1033,7 @@ async fn build_startup_errors_report_exact_cause() {
         );
     }
 
-    // 5. Oversized line mid-replay -> must say line exceeds limit, not closed.
+    // 5. Oversized line mid-replay -> must say line exceeds limit, not closed or short hello wait.
     {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("long.sock");
@@ -1017,11 +1043,14 @@ async fn build_startup_errors_report_exact_cause() {
             let mut oversized = "a".repeat(tickbrew_proto::MAX_LINE_BYTES + 16);
             oversized.push('\n');
             while let Ok((mut stream, _)) = listener.accept().await {
-                use tokio::io::AsyncWriteExt;
-                let _ = stream.write_all(format!("{hello}\n").as_bytes()).await;
-                let _ = stream.write_all(oversized.as_bytes()).await;
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                drop(stream);
+                let hello = hello.clone();
+                let oversized = oversized.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = stream.write_all(format!("{hello}\n").as_bytes()).await;
+                    let _ = stream.write_all(oversized.as_bytes()).await;
+                    drop(stream);
+                });
             }
         });
         let mut cfg = Config::dev(socket);

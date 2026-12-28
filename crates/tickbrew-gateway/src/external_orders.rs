@@ -20,7 +20,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     module::Hub,
-    orders::{ExternalCancelReservation, OrderBook},
+    orders::{ExternalCancelReservation, OrderBook, UnknownReason},
 };
 
 /// State of an external order record: engine states plus `unknown` when the engine link is lost.
@@ -132,6 +132,8 @@ pub struct ExternalOrderRecord {
     pub reduce_only: bool,
     pub cancel: Option<ExternalCancelRecord>,
     pub ts_event: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<UnknownReason>,
 }
 
 /// Outcome of [`ExternalOrderBook::cancel`].
@@ -165,6 +167,10 @@ struct Entry {
     /// `command_id` of an `unknown` cancel replaced by the current cancel, restored if the engine
     /// refuses the retry with `invalid_state` while the first cancel still has no answer.
     prior_unknown_cancel: Option<String>,
+    /// `run_id` of the connection on which this order was last reported.
+    run_id: Option<String>,
+    /// Marked at `replay_done` on a cTrader account; drops once the account link is `current` and connected.
+    drop_on_current: bool,
 }
 
 #[derive(Default)]
@@ -180,6 +186,7 @@ struct Inner {
     by_cancel: HashMap<String, (String, String)>,
     next_seq: u64,
     link_up: bool,
+    current_run_id: Option<String>,
     replaying: Option<ReplayState>,
 }
 
@@ -282,10 +289,11 @@ impl ExternalOrderBook {
         Some((entry.record.clone(), rx))
     }
 
-    /// Begins tracking reconnect replay when `unknown` records need settling. Cancels stay refused
-    /// until [`ExternalOrderBook::finish_replay`] runs at `replay_done`.
-    pub fn begin_replay(&self) {
+    /// Begins tracking reconnect replay on a connection with `run_id`. Cancels stay refused
+    /// until [`ExternalOrderBook::set_link_up`] runs when the link becomes live.
+    pub fn begin_replay(&self, run_id: String) {
         let mut inner = self.lock();
+        inner.current_run_id = Some(run_id);
         if inner
             .entries
             .values()
@@ -297,14 +305,17 @@ impl ExternalOrderBook {
         }
     }
 
-    /// Ends the replay at `replay_done`: removes every still-`unknown` order the engine no longer
-    /// reported and allows new cancels again.
-    pub fn finish_replay(&self) {
+    /// Settles `unknown` external orders absent from the replay at `replay_done`:
+    /// - simulated accounts: absent orders leave the list (with `unknown_reason = engine_restarted`
+    ///   when the engine `run_id` changed);
+    /// - cTrader accounts: absent orders stay listed as `unknown` until
+    ///   [`ExternalOrderBook::account_link_current`] fires on `current` and connected.
+    pub(crate) fn settle_replay(&self, is_simulated: impl Fn(&str) -> bool) {
         let mut inner = self.lock();
-        inner.link_up = true;
         let Some(replay) = inner.replaying.take() else {
             return;
         };
+        let current_run = inner.current_run_id.clone();
         let mut affected: HashSet<String> = HashSet::new();
         let mut dropped = Vec::new();
         for (key, entry) in &mut inner.entries {
@@ -312,10 +323,19 @@ impl ExternalOrderBook {
                 && entry.record.state == ExternalOrderRecordState::Unknown
                 && !replay.seen.contains(key)
             {
-                entry.listed = false;
-                entry.dropped = true;
-                affected.insert(entry.record.account.clone());
-                dropped.push(entry.record.clone());
+                if is_simulated(&entry.record.account) {
+                    let same_run = current_run.is_some() && entry.run_id == current_run;
+                    if !same_run {
+                        entry.record.unknown_reason = Some(UnknownReason::EngineRestarted);
+                    }
+                    entry.listed = false;
+                    entry.dropped = true;
+                    entry.drop_on_current = false;
+                    affected.insert(entry.record.account.clone());
+                    dropped.push(entry.record.clone());
+                } else {
+                    entry.drop_on_current = true;
+                }
             }
         }
         for record in &dropped {
@@ -327,6 +347,39 @@ impl ExternalOrderBook {
         for account in affected {
             self.publish_snapshot(&inner, &account);
         }
+    }
+
+    /// Removes cTrader external orders waiting for `account`'s link to report `current` and connected.
+    pub(crate) fn account_link_current(&self, account: &str) {
+        let mut inner = self.lock();
+        let mut dropped = Vec::new();
+        for entry in inner.entries.values_mut() {
+            if entry.record.account == account
+                && entry.listed
+                && entry.record.state == ExternalOrderRecordState::Unknown
+                && entry.drop_on_current
+            {
+                entry.listed = false;
+                entry.dropped = true;
+                entry.drop_on_current = false;
+                dropped.push(entry.record.clone());
+            }
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        for record in &dropped {
+            self.hub.publish(
+                &single_topic(&record.account, &record.order_id),
+                update_message(record),
+            );
+        }
+        self.publish_snapshot(&inner, account);
+    }
+
+    /// Allows new external-order cancels once the link is live.
+    pub(crate) fn set_link_up(&self) {
+        self.lock().link_up = true;
     }
 
     /// From here new cancels are refused as with the link down. Nothing is marked or published: that is
@@ -343,12 +396,14 @@ impl ExternalOrderBook {
         inner.replaying = None;
         let mut updates = Vec::new();
         for entry in inner.entries.values_mut() {
+            entry.drop_on_current = false;
             if !entry.listed {
                 continue;
             }
             let mut changed = false;
             if entry.record.state == ExternalOrderRecordState::Working {
                 entry.record.state = ExternalOrderRecordState::Unknown;
+                entry.record.unknown_reason = Some(UnknownReason::EngineLinkLost);
                 changed = true;
             }
             if let Some(cancel) = entry.record.cancel.as_mut()
@@ -395,6 +450,7 @@ impl ExternalOrderBook {
         }
         let incoming_state = ExternalOrderRecordState::from(*state);
         let new_listed = !incoming_state.is_terminal();
+        let current_run_id = inner.current_run_id.clone();
 
         if let Some(entry) = inner.entries.get_mut(&entry_key) {
             let (next_state, next_listed) = if entry.record.state.is_terminal() {
@@ -464,11 +520,14 @@ impl ExternalOrderBook {
                 reduce_only: *reduce_only,
                 cancel: merged_cancel,
                 ts_event: *ts_event,
+                unknown_reason: None,
             };
             let changed = entry.record != record || entry.listed != next_listed || entry.dropped;
             entry.record = record;
             entry.listed = next_listed;
             entry.dropped = false;
+            entry.run_id = current_run_id;
+            entry.drop_on_current = false;
             if changed {
                 let published = entry.record.clone();
                 self.publish(&published);
@@ -492,6 +551,7 @@ impl ExternalOrderBook {
                 reduce_only: *reduce_only,
                 cancel: cancel.as_ref().map(ExternalCancelRecord::from_untracked),
                 ts_event: *ts_event,
+                unknown_reason: None,
             };
             inner.entries.insert(
                 entry_key,
@@ -503,6 +563,8 @@ impl ExternalOrderBook {
                     dropped: false,
                     superseded_cancels: HashSet::new(),
                     prior_unknown_cancel: None,
+                    run_id: current_run_id,
+                    drop_on_current: false,
                 },
             );
             self.publish(&record);
