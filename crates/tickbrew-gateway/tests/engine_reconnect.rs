@@ -163,13 +163,17 @@ struct TestGateway {
 }
 
 impl TestGateway {
-    fn start(mut config: Config) -> Self {
+    fn start(config: Config) -> Self {
+        Self::start_with_idle(config, Duration::from_millis(200))
+    }
+
+    fn start_with_idle(mut config: Config, idle_timeout: Duration) -> Self {
         config.timing = LinkTiming {
             connect_timeout: Duration::from_secs(5),
             hello_timeout: Duration::from_millis(200),
             retry_interval: Duration::from_millis(20),
             ping_interval: Duration::from_secs(60),
-            idle_timeout: Duration::from_millis(200),
+            idle_timeout,
         };
         let (addr_tx, addr_rx) = mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -396,6 +400,7 @@ fn link_cut_and_restored_orders_before_and_after_and_503_while_lost() {
         status: OrderStatus::Accepted,
         filled_qty: "0".into(),
         avg_px: None,
+        reason: None,
         ts_event: 100,
         ts_init: 100,
     });
@@ -740,8 +745,11 @@ fn hello_that_stops_matching_refuses_until_it_matches_again() {
     );
 }
 
+/// Proves that after `idle_timeout` declares loss, the Gateway closes the old socket (even when
+/// the engine keeps its end open), so a line written on that socket afterwards cannot deliver a
+/// balance update.
 #[test]
-fn no_line_of_old_link_reaches_books_after_loss_is_declared() {
+fn idle_link_is_closed_when_loss_is_declared() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("engine.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -811,7 +819,8 @@ fn no_line_of_old_link_reaches_books_after_loss_is_declared() {
         },
     );
 
-    // Now try writing a balance and order update on the OLD socket c1.
+    // Writing on the old socket after idle loss cannot deliver an update because the Gateway
+    // already closed its end of the socket.
     let stale_balance = encode_engine(&EngineMessage::AccountBalance {
         account: "SIM-001".into(),
         currency: "USD".into(),
@@ -821,7 +830,6 @@ fn no_line_of_old_link_reaches_books_after_loss_is_declared() {
     .unwrap();
     let _ = c1.send_raw(&stale_balance);
     std::thread::sleep(Duration::from_millis(80));
-    // Old link's line must never have reached the books, and old link must have been closed.
     assert_eq!(
         http(
             gw.addr,
@@ -832,11 +840,11 @@ fn no_line_of_old_link_reaches_books_after_loss_is_declared() {
         )
         .0,
         404,
-        "a line of an old link must never reach the books after loss"
+        "writing to the closed old socket after loss must not deliver a balance"
     );
     c1.closed
         .recv_timeout(Duration::from_secs(2))
-        .expect("old link closed before next connection");
+        .expect("old socket closed when loss was declared");
 }
 
 #[test]
@@ -884,4 +892,290 @@ fn silent_engine_after_accepting_retries_until_engine_speaks() {
         c3.commands.recv_timeout(Duration::from_secs(2)).unwrap()["command_id"],
         ID_2
     );
+}
+
+fn send_panic_close_raw(addr: SocketAddr, id: &str) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let body = json!({"op": "panic_close", "command_id": id}).to_string();
+    let request = format!(
+        "POST {SIM_ACCOUNT} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer dev-alice\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    stream
+}
+
+#[tokio::test]
+async fn build_startup_errors_report_exact_cause() {
+    let good = EngineConfig::dev();
+    let short_timing = LinkTiming {
+        connect_timeout: Duration::from_millis(160),
+        hello_timeout: Duration::from_millis(100),
+        retry_interval: Duration::from_millis(20),
+        ping_interval: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(60),
+    };
+
+    // 1. No connection ever made -> "never became connectable".
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("missing.sock");
+        let mut cfg = Config::dev(socket);
+        cfg.timing = short_timing;
+        let err = tickbrew_gateway::build(cfg).await.unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("never became connectable"),
+            "missing socket must say never became connectable: {full}"
+        );
+    }
+
+    // 2. One connection was made, then socket disappeared -> must NOT say "never became connectable".
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("vanish.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let socket_rm = socket.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+            drop(listener);
+            let _ = std::fs::remove_file(&socket_rm);
+        });
+        let mut cfg = Config::dev(socket);
+        cfg.timing = short_timing;
+        let err = tickbrew_gateway::build(cfg).await.unwrap_err();
+        server.await.unwrap();
+        let full = format!("{err:#}");
+        assert!(
+            !full.contains("never became connectable"),
+            "after a connection was made, error must not say never became connectable: {full}"
+        );
+    }
+
+    // 3. Engine closes connection before replay_done -> "engine closed the connection before replay_done".
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("eof.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hello = hello_line(&good, RUN_A);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream.write_all(format!("{hello}\n").as_bytes()).await;
+                drop(stream);
+            }
+        });
+        let mut cfg = Config::dev(socket);
+        cfg.timing = short_timing;
+        let err = tickbrew_gateway::build(cfg).await.unwrap_err();
+        server.abort();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("engine closed the connection before replay_done"),
+            "EOF before replay_done must say engine closed the connection before replay_done: {full}"
+        );
+    }
+
+    // 4. Time limit expires mid-replay while socket stays open -> must say timeout, not closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("slow.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hello = hello_line(&good, RUN_A);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            use tokio::io::AsyncWriteExt;
+            let _ = stream.write_all(format!("{hello}\n").as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(stream);
+        });
+        let mut cfg = Config::dev(socket);
+        cfg.timing = short_timing;
+        let err = tickbrew_gateway::build(cfg).await.unwrap_err();
+        server.abort();
+        let full = format!("{err:#}");
+        assert!(
+            !full.contains("engine closed the connection before replay_done"),
+            "timeout mid-replay must not say closed: {full}"
+        );
+        assert!(
+            full.contains("replay_done")
+                && (full.contains("timeout") || full.contains("timed out")),
+            "timeout mid-replay must report timeout before replay_done: {full}"
+        );
+    }
+
+    // 5. Oversized line mid-replay -> must say line exceeds limit, not closed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("long.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hello = hello_line(&good, RUN_A);
+        let server = tokio::spawn(async move {
+            let mut oversized = "a".repeat(tickbrew_proto::MAX_LINE_BYTES + 16);
+            oversized.push('\n');
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream.write_all(format!("{hello}\n").as_bytes()).await;
+                let _ = stream.write_all(oversized.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(stream);
+            }
+        });
+        let mut cfg = Config::dev(socket);
+        cfg.timing = short_timing;
+        let err = tickbrew_gateway::build(cfg).await.unwrap_err();
+        server.abort();
+        let full = format!("{err:#}");
+        assert!(
+            !full.contains("engine closed the connection before replay_done"),
+            "oversized line must not say closed: {full}"
+        );
+        assert!(
+            full.contains("exceeds"),
+            "oversized line must report the line length limit: {full}"
+        );
+    }
+}
+
+#[test]
+fn aborted_panic_close_during_replay_is_sent_once_on_replay_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+
+    let cfg = Config::dev(socket);
+    let gw_thread =
+        std::thread::spawn(move || TestGateway::start_with_idle(cfg, Duration::from_secs(5)));
+    let mut c1 = accept_conn(&listener, Duration::from_secs(5));
+    c1.send_raw(&hello_line(&good, RUN_A)).unwrap();
+    c1.send_raw(&replay_done_line()).unwrap();
+    let gw = gw_thread.join().unwrap();
+
+    // Lose link and reconnect, holding in Replaying.
+    c1.close();
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_A)).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+
+    // Send panic_close and wait until Gateway has reserved ID_1 while waiting.
+    let client = send_panic_close_raw(gw.addr, ID_1);
+    wait_until(
+        Duration::from_secs(2),
+        "ID_1 reserved while waiting",
+        || panic_close(gw.addr, ID_1).0 == 409,
+    );
+
+    // Abort the HTTP client while the link is still replaying.
+    let _ = client.shutdown(std::net::Shutdown::Both);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(50));
+
+    // command_id stays reserved while waiting, and nothing was sent yet.
+    assert_eq!(
+        panic_close(gw.addr, ID_1).0,
+        409,
+        "command_id must stay reserved after HTTP client aborts during replay"
+    );
+    assert!(
+        c2.commands.try_recv().is_err(),
+        "panic_close must not be sent before replay_done"
+    );
+
+    // Finish replay: engine must receive the panic_close exactly once.
+    c2.send_raw(&replay_done_line()).unwrap();
+    let forwarded = c2
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("aborted panic_close must still be sent on replay_done");
+    assert_eq!(forwarded["type"], "panic_close");
+    assert_eq!(forwarded["command_id"], ID_1);
+    c2.send(&EngineMessage::ClxSummary {
+        command_id: ID_1.into(),
+        results: vec![],
+        incomplete_accounts: vec![],
+        last: true,
+    });
+
+    // Next command proves ID_1 was sent once; repeating ID_1 returns the cached 200 without resending.
+    assert_eq!(submit(gw.addr, ID_2, "99.75").0, 202);
+    let next = c2
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("follow-up submit");
+    assert_eq!(next["command_id"], ID_2);
+    let (status, body) = panic_close(gw.addr, ID_1);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["complete"], true);
+    assert!(c2.commands.try_recv().is_err());
+}
+
+#[test]
+fn aborted_panic_close_lost_before_replay_done_sends_nothing_and_releases_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+
+    let cfg = Config::dev(socket);
+    let gw_thread =
+        std::thread::spawn(move || TestGateway::start_with_idle(cfg, Duration::from_secs(5)));
+    let mut c1 = accept_conn(&listener, Duration::from_secs(5));
+    c1.send_raw(&hello_line(&good, RUN_A)).unwrap();
+    c1.send_raw(&replay_done_line()).unwrap();
+    let gw = gw_thread.join().unwrap();
+
+    // Lose link and reconnect, holding in Replaying.
+    c1.close();
+    let c2 = accept_conn(&listener, Duration::from_secs(3));
+    let mut c2 = c2;
+    c2.send_raw(&hello_line(&good, RUN_A)).unwrap();
+    std::thread::sleep(Duration::from_millis(40));
+
+    // Send panic_close, wait until it is waiting, then abort the HTTP client.
+    let client = send_panic_close_raw(gw.addr, ID_1);
+    wait_until(
+        Duration::from_secs(2),
+        "ID_1 reserved while waiting",
+        || panic_close(gw.addr, ID_1).0 == 409,
+    );
+    let _ = client.shutdown(std::net::Shutdown::Both);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        panic_close(gw.addr, ID_1).0,
+        409,
+        "command_id must stay reserved while waiting after client aborts"
+    );
+
+    // Lose the link before replay_done: nothing may be sent and ID_1 must be released.
+    let c2_commands = c2.commands;
+    let _ = c2.writer.shutdown(std::net::Shutdown::Both);
+    drop(c2.writer);
+
+    let mut c3 = accept_conn(&listener, Duration::from_secs(3));
+    c3.send_raw(&hello_line(&good, RUN_A)).unwrap();
+    c3.send_raw(&replay_done_line()).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        c2_commands.try_recv().is_err(),
+        "aborted panic_close must not be sent on the lost link"
+    );
+    assert!(
+        c3.commands.try_recv().is_err(),
+        "aborted panic_close from lost replay must not be sent on next link"
+    );
+
+    // The same command_id can now be used again.
+    let (status, body) = submit(gw.addr, ID_1, "99.75");
+    assert_eq!(status, 202, "released command_id must be reusable: {body}");
+    let forwarded = c3
+        .commands
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reused command_id forwarded");
+    assert_eq!(forwarded["type"], "submit_order");
+    assert_eq!(forwarded["command_id"], ID_1);
 }

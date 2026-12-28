@@ -329,7 +329,7 @@ impl Adapter {
             custody: new.custody,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        self.forward_order(self.orders.submit(new), line)
+        self.forward_order(|| self.orders.submit(new), line)
     }
 
     async fn panic_close(
@@ -384,7 +384,7 @@ impl Adapter {
             self.orders
                 .existing_submission(command_id, &account.key, Some(position_id))
         {
-            return self.forward_order(existing, line);
+            return self.forward_order(|| existing, line);
         }
         let position = position
             .ok_or_else(|| ApiError::not_found(format!("unknown position {position_id}")))?;
@@ -416,7 +416,7 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: Some(position_id.to_owned()),
         };
-        self.forward_order(self.orders.submit(new), line)
+        self.forward_order(|| self.orders.submit(new), line)
     }
 
     fn keep(
@@ -486,7 +486,7 @@ impl Adapter {
             self.orders
                 .existing_virtual_submission(command_id, &account.key, &target)
         {
-            return self.forward_order(existing, line);
+            return self.forward_order(|| existing, line);
         }
         let record = self
             .positions
@@ -536,12 +536,17 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: target.closes_position(),
         };
-        self.forward_order(self.orders.submit_virtual(new, target), line)
+        self.forward_order(|| self.orders.submit_virtual(new, target), line)
     }
 
     /// A submit and a position close share forwarding, the reply and the order deadline.
-    fn forward_order(&self, submitted: Submitted, line: String) -> Result<ExecReply, ApiError> {
-        match submitted {
+    fn forward_order(
+        &self,
+        record: impl FnOnce() -> Submitted,
+        line: String,
+    ) -> Result<ExecReply, ApiError> {
+        let _gate = self.engine.send_gate();
+        match record() {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
                 body: json!({"order": order}),
@@ -554,10 +559,12 @@ impl Adapter {
             )),
             Submitted::LinkDown => Err(link_down()),
             Submitted::New(order) => {
-                // One write, never repeated: a failed or lost write ends as `unknown`. The books refuse from the
-                // moment a write fails; a record taken just before may find its line not queued, and ends
-                // `unknown` too, as its 202 allows. The same holds for the commands and cancels below.
-                self.engine.send_line(line);
+                // One write, never repeated: a failed or lost socket write ends as `unknown`.
+                // `send_gate` serializes recording and queueing against link transitions, which
+                // install the sender before opening the books and close the books before detaching
+                // the sender, so `send_line` cannot return `false` here. The same holds below.
+                let sent = self.engine.send_line(line);
+                debug_assert!(sent, "order recorded while engine link had no sender");
                 let orders = Arc::clone(&self.orders);
                 let id = order.command_id.clone();
                 schedule_deadline(self.deadline, move || {
@@ -636,6 +643,7 @@ impl Adapter {
         let line = encode_gateway(&message).map_err(|e| {
             ApiError::invalid(format!("the command is too large for the engine: {e}"))
         })?;
+        let _gate = self.engine.send_gate();
         match self
             .orders
             .dispatch(&account.key, order_command_id, op, command_id, requested)
@@ -653,7 +661,8 @@ impl Adapter {
             Dispatched::Refused(why) => Err(ApiError::conflict(why)),
             Dispatched::LinkDown => Err(link_down()),
             Dispatched::New(order, command) => {
-                self.engine.send_line(line);
+                let sent = self.engine.send_line(line);
+                debug_assert!(sent, "command recorded while engine link had no sender");
                 let orders = Arc::clone(&self.orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
@@ -683,6 +692,7 @@ impl Adapter {
             order_id: order_id.to_owned(),
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        let _gate = self.engine.send_gate();
         match self
             .external_orders
             .cancel(&self.orders, &account.key, order_id, command_id)
@@ -700,7 +710,11 @@ impl Adapter {
             CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
             CancelDispatched::LinkDown => Err(link_down()),
             CancelDispatched::New(record) => {
-                self.engine.send_line(line);
+                let sent = self.engine.send_line(line);
+                debug_assert!(
+                    sent,
+                    "external cancel recorded while engine link had no sender"
+                );
                 let external_orders = Arc::clone(&self.external_orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
@@ -1208,6 +1222,8 @@ mod tests {
             &[],
         );
         let orders = Arc::new(OrderBook::new(hub.clone()));
+        let link = EngineLink::detached();
+        let _lines = link.attach_for_test();
         orders.set_link_up();
         let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
         let positions = Arc::new(PositionBook::new(hub.clone()));
@@ -1220,7 +1236,7 @@ mod tests {
             external_orders,
             positions.clone(),
             Arc::new(Market::new(hub)),
-            EngineLink::detached(),
+            link,
             Duration::from_secs(3),
             Duration::from_secs(21),
         );

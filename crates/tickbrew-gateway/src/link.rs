@@ -5,7 +5,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -96,11 +96,13 @@ pub struct EngineInfo {
 /// Owns the lifetime of the link owner task: dropping it stops the owner and any active link tasks.
 pub(crate) struct LinkHandle {
     stop: watch::Sender<bool>,
+    link: EngineLink,
 }
 
 impl Drop for LinkHandle {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+        self.link.shutdown();
     }
 }
 
@@ -109,6 +111,7 @@ impl Drop for LinkHandle {
 #[derive(Clone)]
 pub struct EngineLink {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    gate: Arc<RwLock<()>>,
     status: Arc<watch::Sender<LinkStatus>>,
     clx: Arc<ClxBook>,
     settings: Arc<crate::settings::SettingsBook>,
@@ -119,6 +122,7 @@ impl Default for EngineLink {
         let (status, _) = watch::channel(LinkStatus::default());
         Self {
             tx: Arc::new(Mutex::new(None)),
+            gate: Arc::new(RwLock::new(())),
             status: Arc::new(status),
             clx: Arc::new(ClxBook::default()),
             settings: Arc::new(crate::settings::SettingsBook::default()),
@@ -152,6 +156,16 @@ impl EngineLink {
         self.status.subscribe()
     }
 
+    /// Shared lock held across book recording and `send_line` so link teardown cannot detach `tx`
+    /// between a book accepting a command and queueing its wire line.
+    pub(crate) fn send_gate(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.gate.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn transition_gate(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.gate.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn set_replaying(&self, run_id: String) {
         let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
@@ -162,12 +176,20 @@ impl EngineLink {
         });
     }
 
-    fn set_live(&self, tx: mpsc::UnboundedSender<String>) {
-        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(tx);
+    fn attach_tx(&self, tx: mpsc::UnboundedSender<String>) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    fn publish_live(&self) {
         self.status.send_modify(|s| {
             s.state = EngineLinkState::Live;
         });
+    }
+
+    #[cfg(test)]
+    fn set_live(&self, tx: mpsc::UnboundedSender<String>) {
+        self.attach_tx(tx);
+        self.publish_live();
     }
 
     fn detach_tx(&self) {
@@ -175,11 +197,18 @@ impl EngineLink {
     }
 
     fn set_lost_on_shutdown(&self) {
-        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
-        self.status.send_modify(|s| {
-            s.state = EngineLinkState::Lost;
-        });
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            self.status.send_modify(|s| {
+                s.state = EngineLinkState::Lost;
+            });
+        }
+        self.clx.shutdown();
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.set_lost_on_shutdown();
     }
 
     #[cfg(test)]
@@ -266,37 +295,52 @@ const DRAIN_QUIET: Duration = Duration::from_millis(20);
 /// The longest the lines are read after a failed write, even if the engine keeps sending.
 const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
-/// The next engine line, or `None` when the link is lost: EOF, a read error, an oversized line, silence for
+enum NextLine {
+    Text(String),
+    Eof,
+    IdleTimeout,
+    ReadError(anyhow::Error),
+    WriteFailed,
+}
+
+/// The next engine line, or why reading ended: EOF, a read error, an oversized line, silence for
 /// `idle`, or, once `write_failed` was notified (which sets `drain_until`), no further line at hand.
 async fn next_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     idle: Duration,
     write_failed: &Notify,
     drain_until: &mut Option<tokio::time::Instant>,
-) -> Option<String> {
+) -> NextLine {
     use tokio::time::{Instant, timeout, timeout_at};
-    // A read dropped half-way loses the bytes it took: it is only dropped when `None` follows.
+    // A read dropped half-way loses the bytes it took: it is only dropped when loss follows.
     let read = read_line(reader);
     tokio::pin!(read);
     if drain_until.is_none() {
         tokio::select! {
             biased;
             () = write_failed.notified() => *drain_until = Some(Instant::now() + DRAIN_LIMIT),
-            line = timeout(idle, &mut read) => return text(line.ok()?),
+            line = timeout(idle, &mut read) => {
+                return match line {
+                    Err(_) => NextLine::IdleTimeout,
+                    Ok(Ok(Line::Text(text))) => NextLine::Text(text),
+                    Ok(Ok(Line::Eof)) => NextLine::Eof,
+                    Ok(Err(err)) => NextLine::ReadError(err),
+                };
+            }
         }
     }
-    let until = (*drain_until)?;
+    let Some(until) = *drain_until else {
+        return NextLine::WriteFailed;
+    };
     let now = Instant::now();
     if now >= until {
-        return None;
+        return NextLine::WriteFailed;
     }
-    text(timeout_at(until.min(now + DRAIN_QUIET), read).await.ok()?)
-}
-
-fn text(line: anyhow::Result<Line>) -> Option<String> {
-    match line {
-        Ok(Line::Text(line)) => Some(line),
-        Ok(Line::Eof) | Err(_) => None,
+    match timeout_at(until.min(now + DRAIN_QUIET), read).await {
+        Err(_) => NextLine::WriteFailed,
+        Ok(Ok(Line::Text(text))) => NextLine::Text(text),
+        Ok(Ok(Line::Eof)) => NextLine::Eof,
+        Ok(Err(err)) => NextLine::ReadError(err),
     }
 }
 
@@ -463,10 +507,13 @@ fn spawn_writer(
             {
                 // The books first, so that no command is recorded that cannot be sent; then the queue,
                 // closed before the reader hears of it: from there every send reports the failure.
-                orders.set_link_down();
-                external_orders.set_link_down();
-                link.detach_tx();
-                rx.close();
+                {
+                    let _gate = link.transition_gate();
+                    orders.set_link_down();
+                    external_orders.set_link_down();
+                    link.detach_tx();
+                    rx.close();
+                }
                 write_failed.notify_one();
                 return;
             }
@@ -751,6 +798,7 @@ pub(crate) fn spawn_owner(
 ) -> (LinkHandle, oneshot::Receiver<anyhow::Result<()>>) {
     let (stop_tx, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
+    let handle_link = link.clone();
     tokio::spawn(run_owner(
         socket,
         engine_config,
@@ -765,7 +813,32 @@ pub(crate) fn spawn_owner(
         stop_rx,
         Some(ready_tx),
     ));
-    (LinkHandle { stop: stop_tx }, ready_rx)
+    (
+        LinkHandle {
+            stop: stop_tx,
+            link: handle_link,
+        },
+        ready_rx,
+    )
+}
+
+fn startup_connect_error(
+    socket: &Path,
+    ever_connected: bool,
+    err: std::io::Error,
+) -> anyhow::Error {
+    let context = if ever_connected {
+        format!(
+            "engine socket {} became unreachable during startup",
+            socket.display()
+        )
+    } else {
+        format!(
+            "engine socket {} never became connectable",
+            socket.display()
+        )
+    };
+    anyhow::Error::new(err).context(context)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,10 +891,8 @@ async fn run_owner(
                     let now = tokio::time::Instant::now();
                     if now >= startup_deadline {
                         if let Some(tx) = ready_tx.take() {
-                            let _ = tx.send(Err(anyhow::Error::new(err).context(format!(
-                                "engine socket {} never became connectable",
-                                socket.display()
-                            ))));
+                            let _ =
+                                tx.send(Err(startup_connect_error(&socket, ever_connected, err)));
                         }
                         return;
                     }
@@ -837,10 +908,8 @@ async fn run_owner(
                     }
                     if tokio::time::Instant::now() >= startup_deadline {
                         if let Some(tx) = ready_tx.take() {
-                            let _ = tx.send(Err(anyhow::Error::new(err).context(format!(
-                                "engine socket {} never became connectable",
-                                socket.display()
-                            ))));
+                            let _ =
+                                tx.send(Err(startup_connect_error(&socket, ever_connected, err)));
                         }
                         return;
                     }
@@ -963,6 +1032,7 @@ async fn run_owner(
         let mut replaying = true;
         let mut drain_until = None;
         let mut stopped = false;
+        let mut replay_loss: Option<String> = None;
         loop {
             // A buffered burst never touches the socket, so tokio's cooperative budget would
             // not force this task off the current-thread runtime and watch sessions (and their
@@ -976,7 +1046,10 @@ async fn run_owner(
                         stopped = true;
                         break;
                     }
-                    () = tokio::time::sleep_until(startup_deadline) => None,
+                    () = tokio::time::sleep_until(startup_deadline) => {
+                        replay_loss = Some("startup timeout before replay_done".to_owned());
+                        break;
+                    }
                     line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
                 }
             } else {
@@ -989,8 +1062,26 @@ async fn run_owner(
                     line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
                 }
             };
-            let Some(line) = next else {
-                break;
+            let line = match next {
+                NextLine::Text(line) => line,
+                NextLine::Eof => {
+                    replay_loss =
+                        Some("engine closed the connection before replay_done".to_owned());
+                    break;
+                }
+                NextLine::IdleTimeout => {
+                    replay_loss = Some("engine went idle before replay_done".to_owned());
+                    break;
+                }
+                NextLine::ReadError(err) => {
+                    replay_loss = Some(format!("reading engine replay: {err}"));
+                    break;
+                }
+                NextLine::WriteFailed => {
+                    replay_loss =
+                        Some("writing to the engine failed before replay_done".to_owned());
+                    break;
+                }
             };
             let is_replay_done = apply_engine_line(
                 &line,
@@ -1003,23 +1094,30 @@ async fn run_owner(
                 order_deadline,
             );
             if is_replay_done && replaying && drain_until.is_none() {
-                replaying = false;
-                last_failure = None;
-                external_orders.finish_replay();
-                directory.replay_done();
-                orders.set_link_up();
-                link.set_live(tx.clone());
-                if let Some(ready) = ready_tx.take() {
-                    let _ = ready.send(Ok(()));
+                let _gate = link.transition_gate();
+                if !tx.is_closed() {
+                    replaying = false;
+                    last_failure = None;
+                    link.attach_tx(tx.clone());
+                    external_orders.finish_replay();
+                    directory.replay_done();
+                    orders.set_link_up();
+                    link.publish_live();
+                    if let Some(ready) = ready_tx.take() {
+                        let _ = ready.send(Ok(()));
+                    }
                 }
             }
         }
 
         // 5. End every task of the old link before declaring loss or starting the next connection.
         // Both books refuse before either marks anything: no command is recorded in between.
-        orders.set_link_down();
-        external_orders.set_link_down();
-        link.detach_tx();
+        {
+            let _gate = link.transition_gate();
+            orders.set_link_down();
+            external_orders.set_link_down();
+            link.detach_tx();
+        }
         drop(tx);
         drop(reader);
         pinger.abort();
@@ -1040,7 +1138,9 @@ async fn run_owner(
         link.link_lost();
 
         if replaying {
-            let reason = "engine closed the connection before replay_done";
+            let reason = replay_loss
+                .as_deref()
+                .unwrap_or("engine link lost before replay_done");
             log_failure(&mut last_failure, format!("replay_lost:{reason}"), || {
                 format!("tickbrew: {reason}")
             });
@@ -1348,5 +1448,136 @@ mod tests {
         .await
         .unwrap();
         drop(handle);
+    }
+
+    #[tokio::test]
+    async fn replay_done_installs_sender_before_opening_books() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let hub = Hub::default();
+        let access = Arc::new(AccessControl::new(HashMap::new()));
+        let directory = Arc::new(Directory::new(
+            hub.clone(),
+            access,
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        ));
+        let orders = Arc::new(OrderBook::new(hub.clone()));
+        let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
+        let positions = Arc::new(PositionBook::new(hub.clone()));
+        let market = Arc::new(Market::new(hub));
+        let link = EngineLink::detached();
+
+        let timing = LinkTiming {
+            connect_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_millis(500),
+            retry_interval: Duration::from_millis(5),
+            ping_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(60),
+        };
+        let (handle, ready) = spawn_owner(
+            socket,
+            EngineConfig::dev(),
+            timing,
+            Duration::from_secs(3),
+            Arc::clone(&orders),
+            Arc::clone(&external_orders),
+            positions,
+            market,
+            Arc::clone(&directory),
+            link.clone(),
+        );
+
+        let (mut s0, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        s0.write_all(
+            format!(
+                "{}\n{{\"v\":1,\"type\":\"replay_done\"}}\n",
+                dev_hello(RUN_1)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        ready.await.unwrap().unwrap();
+        drop(s0);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let stop_spinner = Arc::new(AtomicBool::new(false));
+        let race_seen = Arc::new(AtomicBool::new(false));
+        let spinner = {
+            let armed = Arc::clone(&armed);
+            let stop_spinner = Arc::clone(&stop_spinner);
+            let race_seen = Arc::clone(&race_seen);
+            let orders = Arc::clone(&orders);
+            let link = link.clone();
+            std::thread::spawn(move || {
+                while !stop_spinner.load(Ordering::Relaxed) {
+                    if armed.load(Ordering::Acquire) && orders.link_is_up() {
+                        if !link.send_line("{\"v\":1,\"type\":\"ping\",\"nonce\":1}".into()) {
+                            race_seen.store(true, Ordering::Release);
+                        }
+                        armed.store(false, Ordering::Release);
+                    }
+                    std::hint::spin_loop();
+                }
+            })
+        };
+
+        let mut status_rx = link.subscribe_status();
+        for _ in 0..80 {
+            let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            s.write_all(format!("{}\n", dev_hello(RUN_1)).as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while status_rx.borrow_and_update().state != EngineLinkState::Replaying {
+                    status_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!orders.link_is_up());
+
+            armed.store(true, Ordering::Release);
+            s.write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while status_rx.borrow_and_update().state != EngineLinkState::Live {
+                    status_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            armed.store(false, Ordering::Release);
+            if race_seen.load(Ordering::Acquire) {
+                break;
+            }
+            drop(s);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while status_rx.borrow_and_update().state != EngineLinkState::Lost {
+                    status_rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        stop_spinner.store(true, Ordering::Release);
+        spinner.join().unwrap();
+        drop(handle);
+        assert!(
+            !race_seen.load(Ordering::Acquire),
+            "orders book opened before link sender was installed at replay_done"
+        );
     }
 }

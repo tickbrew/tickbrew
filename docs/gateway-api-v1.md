@@ -664,7 +664,8 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   and message in `reason`. If the engine link is lost, the reply is `503 engine_unavailable` at once. If a panic
   close arrives while the link is replaying, it waits for `replay_done` within its own reply deadline and is then
   sent once; if the link is lost or the deadline expires while it waits, the reply is `503 engine_unavailable` and
-  nothing was sent. If the line could not be queued, the reply is `503 engine_unavailable`.
+  nothing was sent. That wait and send continue even if the HTTP client disconnects; its `command_id` stays reserved
+  while it waits and is released when the wait ends without sending. If the line could not be queued, the reply is `503 engine_unavailable`.
 - Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command
   registry, every reserved CLX id keeps its original caller and account selection. An in-flight id or a conflicting
   reuse (including a different caller or account selection) returns `409 conflict` without sending a command or

@@ -46,8 +46,15 @@ struct Pending {
     incomplete_accounts: Vec<IncompleteAccount>,
     received: bool,
     generation: u64,
-    reply: oneshot::Sender<Value>,
+    reply: oneshot::Sender<Result<Value, ApiError>>,
     timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct Waiting {
+    generation: u64,
+    orders: Arc<OrderBook>,
+    reply: oneshot::Sender<Result<Value, ApiError>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 fn same_target(a: &ClxAction, b: &ClxAction) -> bool {
@@ -142,7 +149,7 @@ impl Pending {
         let body = self
             .reservation
             .body(results, incomplete_accounts, final_reason.as_deref());
-        let _ = self.reply.send(body.clone());
+        let _ = self.reply.send(Ok(body.clone()));
         Finished {
             id: self.reservation.id.to_ascii_lowercase(),
             body,
@@ -186,8 +193,8 @@ struct Finished {
 #[derive(Default)]
 struct Inner {
     pending: HashMap<String, Pending>,
-    /// Command ids waiting for `replay_done` before being forwarded.
-    waiting: HashSet<String>,
+    /// Command ids waiting for `replay_done` in their own detached task before being forwarded.
+    waiting: HashMap<String, Waiting>,
     generation: u64,
     // Command ids and their scopes outlive the bounded reply cache, like OrderBook's CLX ids.
     reserved: HashMap<String, Arc<Reservation>>,
@@ -264,7 +271,7 @@ impl ClxBook {
     pub async fn execute(
         &self,
         link: &EngineLink,
-        orders: &OrderBook,
+        orders: &Arc<OrderBook>,
         user: &str,
         id: &str,
         accounts: Vec<DirAccount>,
@@ -277,11 +284,11 @@ impl ClxBook {
             accounts: accounts.into_iter().map(|a| (a.wire_id, a.key)).collect(),
         };
         let mut status_rx = link.subscribe_status();
-        let (line, wait_conn_id) = {
+        let receiver = {
             let mut inner = self.lock();
             let conflict =
                 || ApiError::conflict("command_id is already in use for another command");
-            if inner.pending.contains_key(&key) || inner.waiting.contains(&key) {
+            if inner.pending.contains_key(&key) || inner.waiting.contains_key(&key) {
                 return Err(ApiError::conflict(
                     "panic_close with this command_id is in flight",
                 ));
@@ -343,114 +350,73 @@ impl ClxBook {
                     if !orders.reserve_clx(&key) {
                         return Err(conflict());
                     }
-                    inner.waiting.insert(key.clone());
-                    (line, Some(status.conn_id))
+                    let (reply, receiver) = oneshot::channel();
+                    inner.generation += 1;
+                    let generation = inner.generation;
+                    let task_link = link.clone();
+                    let task_orders = Arc::clone(orders);
+                    let task_id = id.to_owned();
+                    let task_key = key.clone();
+                    let conn_id = status.conn_id;
+                    // Owns the wait and send independently of the HTTP request, bounded by the
+                    // command deadline and stopped when the link is lost or the Gateway drops.
+                    let task = tokio::spawn(async move {
+                        wait_replay_and_send(
+                            task_link,
+                            task_orders,
+                            task_id,
+                            task_key,
+                            scope,
+                            line,
+                            conn_id,
+                            generation,
+                            status_rx,
+                            deadline,
+                            deadline_at,
+                        )
+                        .await;
+                    });
+                    inner.waiting.insert(
+                        key,
+                        Waiting {
+                            generation,
+                            orders: Arc::clone(orders),
+                            reply,
+                            task: Some(task),
+                        },
+                    );
+                    receiver
                 }
                 EngineLinkState::Live => {
                     if !orders.reserve_clx(&key) {
                         return Err(conflict());
                     }
-                    inner.waiting.insert(key.clone());
-                    (line, None)
+                    if !link.send_line(line) {
+                        orders.release_clx(&key);
+                        return Err(ApiError::engine_unavailable(
+                            "the engine link is down; the command was not forwarded",
+                        ));
+                    }
+                    let (reply, receiver) = oneshot::channel();
+                    insert_pending(
+                        &mut inner,
+                        link,
+                        id.to_owned(),
+                        key,
+                        scope,
+                        reply,
+                        deadline,
+                        deadline_at,
+                    );
+                    receiver
                 }
             }
         };
-
-        struct WaitingGuard<'a> {
-            book: &'a ClxBook,
-            orders: &'a OrderBook,
-            key: String,
-            armed: bool,
-        }
-        impl Drop for WaitingGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.book.lock().waiting.remove(&self.key);
-                    self.orders.release_clx(&self.key);
-                }
-            }
-        }
-        let mut guard = WaitingGuard {
-            book: self,
-            orders,
-            key: key.clone(),
-            armed: true,
-        };
-
-        if let Some(conn_id) = wait_conn_id {
-            let wait = async {
-                loop {
-                    if status_rx.changed().await.is_err() {
-                        return false;
-                    }
-                    let status = status_rx.borrow_and_update().clone();
-                    if status.conn_id != conn_id {
-                        return false;
-                    }
-                    match status.state {
-                        EngineLinkState::Live => return true,
-                        EngineLinkState::Lost => return false,
-                        EngineLinkState::Replaying => {}
-                    }
-                }
-            };
-            let became_live = match deadline_at {
-                Some(at) => tokio::time::timeout_at(at, wait).await.unwrap_or(false),
-                None => wait.await,
-            };
-            if !became_live {
-                return Err(ApiError::engine_unavailable(
-                    "the engine link is down; the command was not forwarded",
-                ));
-            }
-        }
-
-        let receiver = {
-            let mut inner = self.lock();
-            inner.waiting.remove(&key);
-            if !link.send_line(line) {
-                return Err(ApiError::engine_unavailable(
-                    "the engine link is down; the command was not forwarded",
-                ));
-            }
-            guard.armed = false;
-            let reservation = Arc::new(Reservation {
-                id: id.to_owned(),
-                scope,
-            });
-            inner.reserved.insert(key.clone(), reservation.clone());
-            let (reply, receiver) = oneshot::channel();
-            inner.generation += 1;
-            let generation = inner.generation;
-            inner.pending.insert(
-                key.clone(),
-                Pending {
-                    reservation,
-                    actions: Vec::new(),
-                    results: Vec::new(),
-                    incomplete_accounts: Vec::new(),
-                    received: false,
-                    generation,
-                    reply,
-                    timer: None,
-                },
-            );
-            let clx = link.clone();
-            let id = key.clone();
-            // This timer owns the command's lifetime even when the HTTP client disconnects.
-            let timer = tokio::spawn(async move {
-                match deadline_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => tokio::time::sleep(deadline).await,
-                }
-                clx.clx().deadline(&id, generation);
-            });
-            inner.pending.get_mut(&key).expect("just inserted").timer = Some(timer);
-            receiver
-        };
-        Ok(receiver
-            .await
-            .expect("CLX waiter is finished by the link or its deadline"))
+        receiver.await.unwrap_or_else(|_| {
+            Err(ApiError::engine_unavailable(
+                "the engine link is down; the command was not forwarded",
+            ))
+        })
     }
 
     fn deadline(&self, id: &str, generation: u64) {
@@ -476,6 +442,18 @@ impl ClxBook {
                 "engine link lost before command_received and final clx_summary"
             };
             inner.finish(&id, Some(reason));
+        }
+        cancel_waiting(&mut inner);
+    }
+
+    /// Ends all waiting tasks and pending deadline timers when the Gateway is dropped.
+    pub fn shutdown(&self) {
+        let mut inner = self.lock();
+        cancel_waiting(&mut inner);
+        for pending in inner.pending.values_mut() {
+            if let Some(timer) = pending.timer.take() {
+                timer.abort();
+            }
         }
     }
 
@@ -566,6 +544,122 @@ impl ClxBook {
         );
         self.lock().closing_orders.remove(&key);
     }
+}
+
+fn cancel_waiting(inner: &mut Inner) {
+    for (key, mut waiting) in inner.waiting.drain() {
+        if let Some(task) = waiting.task.take() {
+            task.abort();
+        }
+        waiting.orders.release_clx(&key);
+        let _ = waiting.reply.send(Err(ApiError::engine_unavailable(
+            "the engine link is down; the command was not forwarded",
+        )));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_pending(
+    inner: &mut Inner,
+    link: &EngineLink,
+    id: String,
+    key: String,
+    scope: Scope,
+    reply: oneshot::Sender<Result<Value, ApiError>>,
+    deadline: Duration,
+    deadline_at: Option<tokio::time::Instant>,
+) {
+    let reservation = Arc::new(Reservation { id, scope });
+    inner.reserved.insert(key.clone(), reservation.clone());
+    inner.generation += 1;
+    let generation = inner.generation;
+    inner.pending.insert(
+        key.clone(),
+        Pending {
+            reservation,
+            actions: Vec::new(),
+            results: Vec::new(),
+            incomplete_accounts: Vec::new(),
+            received: false,
+            generation,
+            reply,
+            timer: None,
+        },
+    );
+    let clx = link.clone();
+    let timer_key = key.clone();
+    // This timer owns the command's lifetime even when the HTTP client disconnects.
+    let timer = tokio::spawn(async move {
+        match deadline_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => tokio::time::sleep(deadline).await,
+        }
+        clx.clx().deadline(&timer_key, generation);
+    });
+    inner.pending.get_mut(&key).expect("just inserted").timer = Some(timer);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_replay_and_send(
+    link: EngineLink,
+    orders: Arc<OrderBook>,
+    id: String,
+    key: String,
+    scope: Scope,
+    line: String,
+    conn_id: u64,
+    generation: u64,
+    mut status_rx: tokio::sync::watch::Receiver<crate::link::LinkStatus>,
+    deadline: Duration,
+    deadline_at: Option<tokio::time::Instant>,
+) {
+    let wait = async {
+        loop {
+            let status = status_rx.borrow_and_update().clone();
+            if status.conn_id != conn_id {
+                return false;
+            }
+            match status.state {
+                EngineLinkState::Live => return true,
+                EngineLinkState::Lost => return false,
+                EngineLinkState::Replaying => {}
+            }
+            if status_rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    };
+    let became_live = match deadline_at {
+        Some(at) => tokio::time::timeout_at(at, wait).await.unwrap_or(false),
+        None => wait.await,
+    };
+
+    let mut inner = link.clx().lock();
+    if !inner
+        .waiting
+        .get(&key)
+        .is_some_and(|w| w.generation == generation)
+    {
+        return;
+    }
+    let waiting = inner.waiting.remove(&key).expect("checked generation");
+    if !became_live || link.status().conn_id != conn_id || !link.send_line(line) {
+        orders.release_clx(&key);
+        let _ = waiting.reply.send(Err(ApiError::engine_unavailable(
+            "the engine link is down; the command was not forwarded",
+        )));
+        return;
+    }
+    insert_pending(
+        &mut inner,
+        &link,
+        id,
+        key,
+        scope,
+        waiting.reply,
+        deadline,
+        deadline_at,
+    );
 }
 
 #[cfg(test)]
