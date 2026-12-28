@@ -22,7 +22,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections R1b2 pending |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
-| R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections R3b pending |
+| R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | pending R5a |
@@ -64,3 +64,5 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L12 (2026-12-28), suite of R1a, R1b, R3, R5a and T1 together (`d22ccaa`).** 1623 passed, 0 failed; the 9 tests with Valkey pass. A test of R3 needed one line to compile with the field `reason` of R1b (`crates/tickbrew-gateway/tests/engine_reconnect.rs:400`): it was added only in the worktree of the run and comes to the branch with R3b.
   T1: 20 reconnections right behind a submit, never `not_received`.
   - The 5 h window of Gemini ended at 02:04 and opens again at 05:41. Next, in this order: R3b (cut, partly written) and R1b2; R2 and R5b at the same time; R4; R6; R7; R8. The prompts are written.
+- **L13 (2026-12-28), R3b closed.** `c22da0f`: the run of Gemini was cut by the quota at 02:04 with the five items written; the orchestrator only applied `cargo fmt`. Suite: 1627 passed, 0 failed; the 9 tests with Valkey pass. There is no report of the writer, so the messages of the tests that failed first are not known.
+  A `send_line` that fails after a command was recorded cannot happen now: recording and queueing hold a gate that every transition of the link takes. The prompt of R4 is written.
