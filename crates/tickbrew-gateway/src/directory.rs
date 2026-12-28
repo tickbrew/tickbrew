@@ -96,9 +96,15 @@ struct Inner {
     /// Last venue link state (`state`, `connected`, `ts_event`) by the account id of the wire, so it follows
     /// a rename: the engine sends it again only when it changes.
     links: HashMap<String, Value>,
-    /// When the engine link was lost, until there is a new one. It is the link of every account that has no
-    /// venue link; it is not stored in `links` because no engine would ever replace it there.
+    /// When the engine link was lost, until the next replay finishes (`replay_done`). It is the link
+    /// of every account that has no venue link; it is not stored in `links` because no engine would
+    /// ever replace it there.
     lost_at: Option<u64>,
+    /// True between a matching `hello` and `replay_done`: `set_link` stores in `staged_links`
+    /// without publishing so `<account>/link` stays `unknown` until the replay ends.
+    replaying: bool,
+    /// Venue links reported during the current replay, keyed by wire id.
+    staged_links: HashMap<String, Value>,
 }
 
 impl Inner {
@@ -361,7 +367,7 @@ impl Directory {
     }
 
     /// Stores and publishes the venue link state the engine reported for the account `wire_id`; a repeat of the
-    /// stored value publishes nothing.
+    /// stored value publishes nothing. While replaying, stores only and waits for [`Directory::replay_done`].
     pub fn set_link(&self, wire_id: &str, state: LinkState, connected: bool, ts_event: u64) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let Some(key) = inner
@@ -373,6 +379,10 @@ impl Directory {
             return;
         };
         let value = json!({"state": state, "connected": connected, "ts_event": ts_event});
+        if inner.replaying {
+            inner.staged_links.insert(wire_id.to_owned(), value);
+            return;
+        }
         if inner.links.get(wire_id) == Some(&value) {
             return;
         }
@@ -387,6 +397,8 @@ impl Directory {
     /// of the loss. Calling it again publishes nothing.
     pub fn links_lost(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.replaying = false;
+        inner.staged_links.clear();
         if inner.lost_at.is_some() {
             return;
         }
@@ -409,12 +421,46 @@ impl Directory {
         }
     }
 
-    /// There is an engine link again: an account without a venue link has no link any more.
-    pub(crate) fn engine_connected(&self) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .lost_at = None;
+    /// Starts a replay: keeps any existing loss visible until [`Directory::replay_done`] and stages
+    /// venue links reported during the replay instead of publishing them early.
+    pub(crate) fn begin_replay(&self) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.replaying = true;
+        inner.staged_links.clear();
+    }
+
+    /// Ends a replay: clears any prior loss and publishes the resulting link state on open watches.
+    /// Accounts with a venue link publish what the engine reported; simulated accounts publish
+    /// explicit `null` fields to take back a prior loss while reads still answer `404` and new
+    /// watches start with no message.
+    pub(crate) fn replay_done(&self) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.replaying = false;
+        let was_lost = inner.lost_at.take().is_some();
+        let staged = std::mem::take(&mut inner.staged_links);
+        let accounts: Vec<(String, String)> = inner
+            .accounts
+            .iter()
+            .map(|a| (a.wire_id.clone(), a.key.clone()))
+            .collect();
+        for (wire_id, key) in accounts {
+            if let Some(value) = staged.get(&wire_id) {
+                if inner.links.get(&wire_id) != Some(value) {
+                    let message = link_message(&key, value);
+                    inner.links.insert(wire_id.clone(), value.clone());
+                    self.hub.publish(&link_topic(&wire_id), message);
+                }
+            } else if was_lost && !inner.links.contains_key(&wire_id) {
+                let message = json!({
+                    "type": "link",
+                    "path": key,
+                    "state": Value::Null,
+                    "connected": Value::Null,
+                    "ts_event": Value::Null,
+                });
+                self.hub.publish(&link_topic(&wire_id), message);
+            }
+        }
     }
 
     /// The `link` field of the account's read bodies.

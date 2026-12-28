@@ -2117,3 +2117,52 @@ async fn reopened_link_watch_with_fresh_link_keeps_it_current() {
         AccountLink::Current(l) if l.state == "unknown" && !l.connected && l.ts_event == 20
     ));
 }
+
+#[test]
+fn null_link_frame_clears_engine_link_lost_without_failing_stream() {
+    let mut store = AccountStore::new(ACCOUNT);
+
+    // Gateway announces engine link lost on a simulated account.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    ));
+    assert!(matches!(
+        store.view().account_link(),
+        AccountLink::Current(l) if l.state == "unknown" && !l.connected && l.ts_event == 10
+    ));
+
+    // Gateway reconnects and takes back the loss with nulls on the open watch.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    ));
+    let v = store.view();
+    assert_eq!(v.account_link(), AccountLink::NoneReported);
+    assert!(v.link.value.is_none());
+    assert_eq!(v.link.status, StreamStatus::Loading);
+    assert!(!v.account_link().is_fault());
+    assert!(!v.account_link().is_stale());
+
+    // A partial-null frame is still a decode error (Failed).
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": true,
+            "ts_event": null,
+        })),
+    ));
+    assert!(matches!(
+        store.view().link.status,
+        StreamStatus::Failed { .. }
+    ));
+}

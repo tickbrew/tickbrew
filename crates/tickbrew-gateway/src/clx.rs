@@ -14,7 +14,12 @@ use tickbrew_proto::{
 };
 use tokio::sync::oneshot;
 
-use crate::{directory::DirAccount, error::ApiError, link::EngineLink, orders::OrderBook};
+use crate::{
+    directory::DirAccount,
+    error::ApiError,
+    link::{EngineLink, EngineLinkState},
+    orders::OrderBook,
+};
 
 const FINISHED_LIMIT: usize = 64;
 
@@ -181,6 +186,8 @@ struct Finished {
 #[derive(Default)]
 struct Inner {
     pending: HashMap<String, Pending>,
+    /// Command ids waiting for `replay_done` before being forwarded.
+    waiting: HashSet<String>,
     generation: u64,
     // Command ids and their scopes outlive the bounded reply cache, like OrderBook's CLX ids.
     reserved: HashMap<String, Arc<Reservation>>,
@@ -263,16 +270,18 @@ impl ClxBook {
         accounts: Vec<DirAccount>,
         deadline: Duration,
     ) -> Result<Value, ApiError> {
+        let deadline_at = tokio::time::Instant::now().checked_add(deadline);
         let key = id.to_ascii_lowercase();
         let scope = Scope {
             user: user.to_owned(),
             accounts: accounts.into_iter().map(|a| (a.wire_id, a.key)).collect(),
         };
-        let receiver = {
+        let mut status_rx = link.subscribe_status();
+        let (line, wait_conn_id) = {
             let mut inner = self.lock();
             let conflict =
                 || ApiError::conflict("command_id is already in use for another command");
-            if inner.pending.contains_key(&key) {
+            if inner.pending.contains_key(&key) || inner.waiting.contains(&key) {
                 return Err(ApiError::conflict(
                     "panic_close with this command_id is in flight",
                 ));
@@ -310,19 +319,106 @@ impl ClxBook {
                     })?,
                 )
             };
-            // Reserve against submit, close, cancel and modify under the order book's command-id lock.
-            if !orders.reserve_clx(&key) {
-                return Err(conflict());
+            let Some(line) = line else {
+                // Reserve against submit, close, cancel and modify under the order book's command-id lock.
+                if !orders.reserve_clx(&key) {
+                    return Err(conflict());
+                }
+                let reservation = Arc::new(Reservation {
+                    id: id.to_owned(),
+                    scope,
+                });
+                inner.reserved.insert(key, reservation.clone());
+                // The empty reply can always be reconstructed from the reservation.
+                return Ok(reservation.body(vec![], vec![], None));
+            };
+            let status = status_rx.borrow_and_update().clone();
+            match status.state {
+                EngineLinkState::Lost => {
+                    return Err(ApiError::engine_unavailable(
+                        "the engine link is down; the command was not forwarded",
+                    ));
+                }
+                EngineLinkState::Replaying => {
+                    if !orders.reserve_clx(&key) {
+                        return Err(conflict());
+                    }
+                    inner.waiting.insert(key.clone());
+                    (line, Some(status.conn_id))
+                }
+                EngineLinkState::Live => {
+                    if !orders.reserve_clx(&key) {
+                        return Err(conflict());
+                    }
+                    inner.waiting.insert(key.clone());
+                    (line, None)
+                }
             }
+        };
+
+        struct WaitingGuard<'a> {
+            book: &'a ClxBook,
+            orders: &'a OrderBook,
+            key: String,
+            armed: bool,
+        }
+        impl Drop for WaitingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.book.lock().waiting.remove(&self.key);
+                    self.orders.release_clx(&self.key);
+                }
+            }
+        }
+        let mut guard = WaitingGuard {
+            book: self,
+            orders,
+            key: key.clone(),
+            armed: true,
+        };
+
+        if let Some(conn_id) = wait_conn_id {
+            let wait = async {
+                loop {
+                    if status_rx.changed().await.is_err() {
+                        return false;
+                    }
+                    let status = status_rx.borrow_and_update().clone();
+                    if status.conn_id != conn_id {
+                        return false;
+                    }
+                    match status.state {
+                        EngineLinkState::Live => return true,
+                        EngineLinkState::Lost => return false,
+                        EngineLinkState::Replaying => {}
+                    }
+                }
+            };
+            let became_live = match deadline_at {
+                Some(at) => tokio::time::timeout_at(at, wait).await.unwrap_or(false),
+                None => wait.await,
+            };
+            if !became_live {
+                return Err(ApiError::engine_unavailable(
+                    "the engine link is down; the command was not forwarded",
+                ));
+            }
+        }
+
+        let receiver = {
+            let mut inner = self.lock();
+            inner.waiting.remove(&key);
+            if !link.send_line(line) {
+                return Err(ApiError::engine_unavailable(
+                    "the engine link is down; the command was not forwarded",
+                ));
+            }
+            guard.armed = false;
             let reservation = Arc::new(Reservation {
                 id: id.to_owned(),
                 scope,
             });
             inner.reserved.insert(key.clone(), reservation.clone());
-            let Some(line) = line else {
-                // The empty reply can always be reconstructed from the reservation.
-                return Ok(reservation.body(vec![], vec![], None));
-            };
             let (reply, receiver) = oneshot::channel();
             inner.generation += 1;
             let generation = inner.generation;
@@ -339,20 +435,11 @@ impl ClxBook {
                     timer: None,
                 },
             );
-            let at = tokio::time::Instant::now().checked_add(deadline);
-            if !link.send_line(line) {
-                inner.pending.remove(&key);
-                inner.reserved.remove(&key);
-                orders.release_clx(&key);
-                return Err(ApiError::engine_unavailable(
-                    "the engine link is down; the command was not forwarded",
-                ));
-            }
             let clx = link.clone();
             let id = key.clone();
             // This timer owns the command's lifetime even when the HTTP client disconnects.
             let timer = tokio::spawn(async move {
-                match at {
+                match deadline_at {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => tokio::time::sleep(deadline).await,
                 }
@@ -1357,5 +1444,81 @@ mod tests {
         assert!(body.get("incomplete_accounts").is_none(), "{body}");
         assert_eq!(body["complete"], true, "{body}");
         assert!(body.get("reason").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn panic_close_during_replay_waits_and_handles_loss_deadline_and_duplicate() {
+        let link = EngineLink::detached();
+        let orders = std::sync::Arc::new(OrderBook::new(Hub::default()));
+        link.set_replaying_for_test();
+
+        // 1. Link lost while waiting for replay_done -> 503, nothing sent, id released.
+        let l1 = link.clone();
+        let o1 = orders.clone();
+        let req_lost = tokio::spawn(async move {
+            l1.clx()
+                .execute(&l1, &o1, "alice", "clx-lost", vec![account(ACCOUNT)], WAIT)
+                .await
+        });
+        tokio::task::yield_now().await;
+        // Concurrent duplicate while waiting gets 409 conflict.
+        let dup = link
+            .clx()
+            .execute(
+                &link,
+                &orders,
+                "alice",
+                "clx-lost",
+                vec![account(ACCOUNT)],
+                WAIT,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dup.status, StatusCode::CONFLICT);
+        link.set_lost_for_test();
+        let err = timeout(WAIT, req_lost).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.code, "engine_unavailable");
+
+        // 2. Deadline expires while still replaying -> 503, nothing sent, id released.
+        link.set_replaying_for_test();
+        let err = link
+            .clx()
+            .execute(
+                &link,
+                &orders,
+                "alice",
+                "clx-lost",
+                vec![account(ACCOUNT)],
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Replaying -> Live sends once and completes with summary.
+        let l2 = link.clone();
+        let o2 = orders.clone();
+        let req_ok = tokio::spawn(async move {
+            l2.clx()
+                .execute(&l2, &o2, "alice", "clx-lost", vec![account(ACCOUNT)], WAIT)
+                .await
+        });
+        tokio::task::yield_now().await;
+        let mut lines = link.set_live_for_test();
+        let sent = timeout(WAIT, lines.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&sent).unwrap()["command_id"],
+            "clx-lost"
+        );
+        link.clx().apply_engine(&EngineMessage::ClxSummary {
+            command_id: "clx-lost".into(),
+            results: vec![],
+            incomplete_accounts: vec![],
+            last: true,
+        });
+        let ok = timeout(WAIT, req_ok).await.unwrap().unwrap().unwrap();
+        assert_eq!(ok["complete"], true);
+        assert!(lines.try_recv().is_err());
     }
 }

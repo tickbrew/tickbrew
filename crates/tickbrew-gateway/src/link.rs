@@ -1,24 +1,24 @@
-//! The engine link: connect to the engine socket, read `hello`, ping, forward commands and map engine
-//! messages. NautilusTrader (through the engine) is the only authority; a lost link makes orders `unknown`.
+//! The engine link: one owner task connects to the engine socket, checks `hello` against the
+//! configuration, replays state until `replay_done`, serves live messages, declares loss when the
+//! connection ends, and retries every `LinkTiming::retry_interval` for the life of the Gateway.
+//! NautilusTrader (through the engine) is the only authority; a lost link makes orders `unknown`.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
 use tickbrew_proto::{
     AccountInfo, EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, PositionSide,
-    decode_engine, encode_gateway,
+    config::EngineConfig, decode_engine, encode_gateway,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{
-        UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    sync::{Notify, mpsc},
+    net::{UnixStream, unix::OwnedWriteHalf},
+    sync::{Notify, mpsc, oneshot, watch},
+    task::JoinHandle,
 };
 
 use crate::{
@@ -33,8 +33,12 @@ use crate::{
 /// Timing of the link; the defaults match `docs/gateway-api-v1.md`.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkTiming {
-    /// How long to retry the socket while the engine starts.
+    /// How long to wait for the first connection and replay during startup.
     pub connect_timeout: Duration,
+    /// How long to wait for `hello` after the Unix socket connects.
+    pub hello_timeout: Duration,
+    /// Delay between failed connection, mismatch, or reconnect attempts.
+    pub retry_interval: Duration,
     /// Interval between `ping` messages.
     pub ping_interval: Duration,
     /// Silence (no engine line at all) after which the link is declared lost.
@@ -45,8 +49,38 @@ impl Default for LinkTiming {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(180),
+            hello_timeout: Duration::from_secs(30),
+            retry_interval: Duration::from_millis(500),
             ping_interval: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Lifecycle state of the Gateway's link to the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineLinkState {
+    Lost,
+    Replaying,
+    Live,
+}
+
+/// Shared state of the engine link, readable as one value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub state: EngineLinkState,
+    /// `run_id` of the latest matching `hello`, kept across losses.
+    pub run_id: Option<String>,
+    /// Monotonic connection number, incremented each time a matching `hello` begins replay.
+    pub(crate) conn_id: u64,
+}
+
+impl Default for LinkStatus {
+    fn default() -> Self {
+        Self {
+            state: EngineLinkState::Lost,
+            run_id: None,
+            conn_id: 0,
         }
     }
 }
@@ -59,13 +93,37 @@ pub struct EngineInfo {
     pub instruments: Vec<InstrumentInfo>,
 }
 
-/// Write side of the link. It starts detached (no engine connected yet, or none whose `hello` matched the
-/// configuration) and is attached by [`Handshake::run`].
-#[derive(Clone, Default)]
+/// Owns the lifetime of the link owner task: dropping it stops the owner and any active link tasks.
+pub(crate) struct LinkHandle {
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for LinkHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+/// Write side and observable state of the link. Starts detached (`EngineLinkState::Lost`) until the
+/// link owner finishes a replay (`replay_done`).
+#[derive(Clone)]
 pub struct EngineLink {
     tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    status: Arc<watch::Sender<LinkStatus>>,
     clx: Arc<ClxBook>,
     settings: Arc<crate::settings::SettingsBook>,
+}
+
+impl Default for EngineLink {
+    fn default() -> Self {
+        let (status, _) = watch::channel(LinkStatus::default());
+        Self {
+            tx: Arc::new(Mutex::new(None)),
+            status: Arc::new(status),
+            clx: Arc::new(ClxBook::default()),
+            settings: Arc::new(crate::settings::SettingsBook::default()),
+        }
+    }
 }
 
 impl EngineLink {
@@ -74,15 +132,79 @@ impl EngineLink {
         Self::default()
     }
 
-    fn attach(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    /// Current link state and latest `run_id`.
+    pub fn status(&self) -> LinkStatus {
+        self.status.borrow().clone()
+    }
+
+    /// Current lifecycle state (`Lost`, `Replaying`, or `Live`).
+    pub fn state(&self) -> EngineLinkState {
+        self.status.borrow().state
+    }
+
+    /// `run_id` of the latest matching `hello`, if any.
+    pub fn run_id(&self) -> Option<String> {
+        self.status.borrow().run_id.clone()
+    }
+
+    /// Subscribes to transitions of the link state.
+    pub fn subscribe_status(&self) -> watch::Receiver<LinkStatus> {
+        self.status.subscribe()
+    }
+
+    fn set_replaying(&self, run_id: String) {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.status.send_modify(|s| {
+            s.state = EngineLinkState::Replaying;
+            s.run_id = Some(run_id);
+            s.conn_id += 1;
+        });
+    }
+
+    fn set_live(&self, tx: mpsc::UnboundedSender<String>) {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(tx);
+        self.status.send_modify(|s| {
+            s.state = EngineLinkState::Live;
+        });
+    }
+
+    fn detach_tx(&self) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn set_lost_on_shutdown(&self) {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.status.send_modify(|s| {
+            s.state = EngineLinkState::Lost;
+        });
     }
 
     #[cfg(test)]
     pub(crate) fn attach_for_test(&self) -> mpsc::UnboundedReceiver<String> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.attach(tx);
+        self.set_replaying("00000000-0000-4000-8000-000000000000".into());
+        self.set_live(tx);
         rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_replaying_for_test(&self) {
+        self.set_replaying("00000000-0000-4000-8000-000000000000".into());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_for_test(&self) -> mpsc::UnboundedReceiver<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.set_live(tx);
+        rx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_lost_for_test(&self) {
+        self.link_lost();
     }
 
     pub(crate) fn clx(&self) -> &ClxBook {
@@ -94,7 +216,13 @@ impl EngineLink {
     }
 
     fn link_lost(&self) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            self.status.send_modify(|s| {
+                s.state = EngineLinkState::Lost;
+            });
+        }
         self.settings.link_lost();
         self.clx.link_lost();
     }
@@ -172,29 +300,22 @@ fn text(line: anyhow::Result<Line>) -> Option<String> {
     }
 }
 
-async fn connect_socket(path: &Path, timeout: Duration) -> anyhow::Result<UnixStream> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match UnixStream::connect(path).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) if Instant::now() < deadline => {
-                let _ = e;
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("engine socket {} never became connectable", path.display())
-                });
-            }
-        }
+/// Checks an engine's `hello`: required UUID `run_id` plus configured accounts and instruments.
+pub(crate) fn check_hello(engine: &EngineConfig, info: &EngineInfo) -> Result<(), String> {
+    let mut diffs = Vec::new();
+    if info.run_id.is_empty() {
+        diffs.push("run_id: missing".to_owned());
+    } else if !tickbrew_proto::is_uuid(&info.run_id) {
+        diffs.push(format!("run_id: {:?} is not a UUID", info.run_id));
     }
-}
-
-/// A connected engine that has said `hello` but is not being served yet.
-pub struct Handshake {
-    reader: BufReader<OwnedReadHalf>,
-    write_half: OwnedWriteHalf,
-    pub info: EngineInfo,
+    if let Err(diff) = engine.check_hello(&info.accounts, &info.instruments) {
+        diffs.push(diff);
+    }
+    if diffs.is_empty() {
+        Ok(())
+    } else {
+        Err(diffs.join("; "))
+    }
 }
 
 /// Recovers `accounts` and `instruments` from a `v: 1` `hello` that omitted `run_id`, so the Gateway can log
@@ -228,42 +349,35 @@ fn hello_without_run_id(text: &str) -> Option<EngineInfo> {
     }
 }
 
-/// Connects (retrying while the engine starts) and reads `hello`.
-pub async fn handshake(socket: &Path, timing: LinkTiming) -> anyhow::Result<Handshake> {
-    let stream = connect_socket(socket, timing.connect_timeout).await?;
-    let (read_half, write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let first = tokio::time::timeout(Duration::from_secs(30), read_line(&mut reader))
-        .await
-        .context("engine did not send hello")??;
-    let Line::Text(text) = first else {
-        bail!("engine closed the connection before hello");
+fn parse_hello_attempt(
+    first: Result<anyhow::Result<Line>, tokio::time::error::Elapsed>,
+) -> Result<EngineInfo, String> {
+    let line = match first {
+        Err(_) => return Err("engine did not send hello".to_owned()),
+        Ok(Err(err)) => return Err(format!("reading hello: {err}")),
+        Ok(Ok(Line::Eof)) => return Err("engine closed the connection before hello".to_owned()),
+        Ok(Ok(Line::Text(text))) => text,
     };
-    let info = match decode_engine(&text) {
+    match decode_engine(&line) {
         Ok(EngineMessage::Hello {
             run_id,
             accounts,
             instruments,
             ..
-        }) => EngineInfo {
+        }) => Ok(EngineInfo {
             run_id,
             accounts,
             instruments,
+        }),
+        Ok(EngineMessage::Error { code, message, .. }) => Err(format!(
+            "engine refused the connection: {code:?}: {message}"
+        )),
+        Ok(other) => Err(format!("expected hello, got {other:?}")),
+        Err(err) => match hello_without_run_id(&line) {
+            Some(info) => Ok(info),
+            None => Err(err.to_string()),
         },
-        Ok(EngineMessage::Error { code, message, .. }) => {
-            bail!("engine refused the connection: {code:?}: {message}")
-        }
-        Ok(other) => bail!("expected hello, got {other:?}"),
-        Err(err) => match hello_without_run_id(&text) {
-            Some(info) => info,
-            None => bail!("{err}"),
-        },
-    };
-    Ok(Handshake {
-        reader,
-        write_half,
-        info,
-    })
+    }
 }
 
 /// Tells the position book which engine account goes by which canonical name, as the directory accepted it.
@@ -273,358 +387,966 @@ fn name_account(directory: &Directory, positions: &PositionBook, wire_id: &str) 
     }
 }
 
-impl Handshake {
-    /// Announces the accounts of `hello` in `directory`, starts the link tasks and attaches them to `link`.
-    /// Engine `account_update` and `account_balance` messages feed `directory`; `quote`, `command_received`,
-    /// `order_event`, `position_event` and `error` messages are applied to `market`, `orders` and `positions`
-    /// (the books file by the account's canonical name); when the connection ends every non-terminal order and
-    /// every open position becomes `unknown`. The reader task alone declares that loss, once, after the last line
-    /// it applied; a failed write only makes new commands be refused and tells the reader to finish. A market
-    /// order a conversion creates gets the same `order_deadline` as a submit, counted from its creation.
-    #[allow(clippy::too_many_arguments)]
-    pub fn run(
-        self,
-        timing: LinkTiming,
-        order_deadline: Duration,
-        orders: Arc<OrderBook>,
-        external_orders: Arc<ExternalOrderBook>,
-        positions: Arc<PositionBook>,
-        market: Arc<Market>,
-        directory: Arc<Directory>,
-        link: &EngineLink,
-    ) {
-        let Self {
-            mut reader,
-            mut write_half,
-            info,
-        } = self;
-        directory.engine_connected();
+async fn wait_stop(stop_rx: &mut watch::Receiver<bool>) {
+    while !*stop_rx.borrow_and_update() {
+        if stop_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Sleeps `dur`, returning `false` if the Gateway was dropped first.
+async fn sleep_retry(dur: Duration, stop_rx: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        () = wait_stop(stop_rx) => false,
+        () = tokio::time::sleep(dur) => true,
+    }
+}
+
+fn log_failure(
+    last_failure: &mut Option<String>,
+    key: String,
+    format_msg: impl FnOnce() -> String,
+) {
+    if last_failure.as_deref() != Some(&key) {
+        eprintln!("{}", format_msg());
+        *last_failure = Some(key);
+    }
+}
+
+async fn handle_startup_or_retry(
+    ready_tx: &mut Option<oneshot::Sender<anyhow::Result<()>>>,
+    startup_deadline: tokio::time::Instant,
+    retry_interval: Duration,
+    stop_rx: &mut watch::Receiver<bool>,
+    reason: &str,
+) -> bool {
+    if ready_tx.is_some() {
+        let now = tokio::time::Instant::now();
+        if now >= startup_deadline {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(anyhow::anyhow!("{reason}")));
+            }
+            return false;
+        }
+        let wait = retry_interval.min(startup_deadline.saturating_duration_since(now));
+        if !sleep_retry(wait, stop_rx).await {
+            return false;
+        }
+        if tokio::time::Instant::now() >= startup_deadline {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(anyhow::anyhow!("{reason}")));
+            }
+            return false;
+        }
+        true
+    } else {
+        sleep_retry(retry_interval, stop_rx).await
+    }
+}
+
+fn spawn_writer(
+    mut write_half: OwnedWriteHalf,
+    mut rx: mpsc::UnboundedReceiver<String>,
+    orders: Arc<OrderBook>,
+    external_orders: Arc<ExternalOrderBook>,
+    link: EngineLink,
+    write_failed: Arc<Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            if write_half
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                // The books first, so that no command is recorded that cannot be sent; then the queue,
+                // closed before the reader hears of it: from there every send reports the failure.
+                orders.set_link_down();
+                external_orders.set_link_down();
+                link.detach_tx();
+                rx.close();
+                write_failed.notify_one();
+                return;
+            }
+        }
+    })
+}
+
+fn spawn_pinger(tx: mpsc::UnboundedSender<String>, ping_interval: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut nonce = 0u64;
+        let mut tick = tokio::time::interval(ping_interval);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            nonce += 1;
+            let Ok(line) = encode_gateway(&GatewayMessage::Ping { nonce }) else {
+                return;
+            };
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Applies one decoded engine line to the books; returns `true` when the line is `replay_done`.
+#[allow(clippy::too_many_arguments)]
+fn apply_engine_line(
+    line: &str,
+    reader_link: &EngineLink,
+    orders: &Arc<OrderBook>,
+    external_orders: &Arc<ExternalOrderBook>,
+    positions: &Arc<PositionBook>,
+    market: &Arc<Market>,
+    directory: &Arc<Directory>,
+    order_deadline: Duration,
+) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
+    // Decode the wire JSON once. Settings inspect the same value before typed routing,
+    // so future setting keys and error codes survive without reparsing quote traffic.
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return false;
+    };
+    if !value.is_object() || value["v"].as_u64() != Some(1) {
+        return false;
+    }
+    if reader_link
+        .settings()
+        .apply_value(&value, directory, positions)
+    {
+        return false;
+    }
+    value.as_object_mut().expect("checked object").remove("v");
+    match serde_json::from_value::<EngineMessage>(value) {
+        Ok(ref msg @ EngineMessage::ExternalOrder { ref account, .. }) => {
+            if let Some(known) = directory.by_wire(account) {
+                external_orders.apply_engine(&known.key, msg);
+            }
+        }
+        Ok(msg @ EngineMessage::Quote { .. }) => {
+            market.apply_engine(&msg, directory);
+        }
+        Ok(EngineMessage::AccountUpdate {
+            account,
+            instruments,
+        }) => {
+            directory.announce(&account, &instruments);
+            name_account(directory, positions, &account.account);
+        }
+        Ok(EngineMessage::AccountBalance {
+            account,
+            currency,
+            balance,
+            ts_event,
+        }) => {
+            directory.set_balance(&account, &currency, &balance, ts_event);
+        }
+        Ok(EngineMessage::AccountLink {
+            account,
+            state,
+            connected,
+            ts_event,
+        }) => {
+            directory.set_link(&account, state, connected, ts_event);
+        }
+        Ok(EngineMessage::PositionEvent {
+            virtual_id,
+            account: wire_id,
+            event,
+            symbol,
+            position_id,
+            owner,
+            side,
+            quantity,
+            avg_px_open,
+            venue_avg_px_open,
+            avg_px_close,
+            realized_pnl,
+            currency,
+            ts_opened,
+            ts_closed,
+            ts_event,
+            ts_init,
+        }) => {
+            // The book files positions by the account's canonical name.
+            if let Some(account) = directory.by_wire(&wire_id) {
+                positions.apply_engine(&EngineMessage::PositionEvent {
+                    virtual_id,
+                    account: account.key,
+                    event,
+                    symbol,
+                    position_id,
+                    owner,
+                    side,
+                    quantity,
+                    avg_px_open,
+                    venue_avg_px_open,
+                    avg_px_close,
+                    realized_pnl,
+                    currency,
+                    ts_opened,
+                    ts_closed,
+                    ts_event,
+                    ts_init,
+                });
+            }
+        }
+        Ok(mut msg @ EngineMessage::VirtualPosition { .. }) => {
+            if let EngineMessage::VirtualPosition { account, .. } = &mut msg
+                && let Some(known) = directory.by_wire(account)
+            {
+                *account = known.key;
+                positions.apply_virtual(&msg);
+            }
+        }
+        Ok(msg @ (EngineMessage::NettingPlan { .. } | EngineMessage::NettingStatus { .. })) => {
+            orders.apply_engine(&msg);
+        }
+        Ok(msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. })) => {
+            reader_link.clx().apply_engine(&msg);
+        }
+        Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
+            if let EngineMessage::OrderSnapshot {
+                account,
+                command_id,
+                symbol,
+                side,
+                order_type,
+                quantity,
+                price,
+                trigger_price,
+                stop_in_market,
+                custody,
+                closes_position,
+                ..
+            } = &msg
+            {
+                let reported = directory.by_wire(account).map(|account| {
+                    let kind = account
+                        .instruments
+                        .iter()
+                        .find(|i| i.symbol == *symbol)
+                        .map(|i| i.kind.clone())
+                        .unwrap_or_default();
+                    NewOrder {
+                        command_id: command_id.clone(),
+                        account: account.key,
+                        symbol: symbol.clone(),
+                        kind,
+                        side: match side {
+                            tickbrew_proto::Side::Buy => "buy",
+                            tickbrew_proto::Side::Sell => "sell",
+                        }
+                        .into(),
+                        order_type: order_type.as_str().into(),
+                        quantity: quantity.clone(),
+                        price: price.clone(),
+                        trigger_price: trigger_price.clone(),
+                        stop_in_market: *stop_in_market,
+                        custody: *custody,
+                        closes_position: closes_position.clone(),
+                    }
+                });
+                orders.apply_engine_with_close(&msg, reported);
+            }
+        }
+        Ok(msg @ EngineMessage::OrderEvent { .. }) => {
+            if let EngineMessage::OrderEvent {
+                account,
+                command_id,
+                symbol,
+                closes_position,
+                custody,
+                ..
+            } = &msg
+            {
+                let close = closes_position
+                    .clone()
+                    .inspect(|position| {
+                        reader_link
+                            .clx()
+                            .closing_position(account, command_id, position);
+                    })
+                    .and_then(|position_id| {
+                        let account = directory.by_wire(account)?;
+                        let side = positions
+                            .position_of_account(&account.key, &position_id)
+                            .map(|p| match p.side {
+                                PositionSide::Long => "sell",
+                                PositionSide::Short => "buy",
+                                PositionSide::Flat => "",
+                            })
+                            .unwrap_or_default();
+                        let kind = account
+                            .instruments
+                            .iter()
+                            .find(|i| i.symbol == *symbol)
+                            .map(|i| i.kind.clone())
+                            .unwrap_or_default();
+                        Some(NewOrder {
+                            command_id: command_id.clone(),
+                            account: account.key,
+                            symbol: symbol.clone(),
+                            kind,
+                            side: side.to_owned(),
+                            order_type: "market".into(),
+                            quantity: String::new(),
+                            price: None,
+                            trigger_price: None,
+                            stop_in_market: None,
+                            custody: *custody,
+                            closes_position: Some(position_id),
+                        })
+                    });
+                orders.apply_engine_with_close(&msg, close);
+            }
+        }
+        Ok(
+            msg @ (EngineMessage::CommandReceived { .. }
+            | EngineMessage::Conversion { .. }
+            | EngineMessage::Error { .. }),
+        ) => {
+            if reader_link.clx().apply_engine(&msg) {
+                return false;
+            }
+            if external_orders.apply_error(&msg) {
+                return false;
+            }
+            for id in orders.apply_engine(&msg) {
+                let orders = Arc::clone(orders);
+                schedule_deadline(order_deadline, move || {
+                    orders.deadline_expired(&id);
+                });
+            }
+        }
+        Ok(EngineMessage::ReplayDone) => return true,
+        Ok(EngineMessage::Pong { .. }) | Ok(_) | Err(_) => {}
+    }
+    false
+}
+
+/// Starts the single link owner task for the life of the Gateway.
+///
+/// The returned `ready` channel resolves `Ok(())` once the first matching connection finishes
+/// `replay_done`, or immediately upon a first mismatching `hello` (while the owner keeps retrying);
+/// it resolves `Err(...)` if `timing.connect_timeout` expires before either happens.
+/// Dropping the returned [`LinkHandle`] stops the owner task and any active link tasks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_owner(
+    socket: PathBuf,
+    engine_config: EngineConfig,
+    timing: LinkTiming,
+    order_deadline: Duration,
+    orders: Arc<OrderBook>,
+    external_orders: Arc<ExternalOrderBook>,
+    positions: Arc<PositionBook>,
+    market: Arc<Market>,
+    directory: Arc<Directory>,
+    link: EngineLink,
+) -> (LinkHandle, oneshot::Receiver<anyhow::Result<()>>) {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = oneshot::channel();
+    tokio::spawn(run_owner(
+        socket,
+        engine_config,
+        timing,
+        order_deadline,
+        orders,
+        external_orders,
+        positions,
+        market,
+        directory,
+        link,
+        stop_rx,
+        Some(ready_tx),
+    ));
+    (LinkHandle { stop: stop_tx }, ready_rx)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_owner(
+    socket: PathBuf,
+    engine_config: EngineConfig,
+    timing: LinkTiming,
+    order_deadline: Duration,
+    orders: Arc<OrderBook>,
+    external_orders: Arc<ExternalOrderBook>,
+    positions: Arc<PositionBook>,
+    market: Arc<Market>,
+    directory: Arc<Directory>,
+    link: EngineLink,
+    mut stop_rx: watch::Receiver<bool>,
+    mut ready_tx: Option<oneshot::Sender<anyhow::Result<()>>>,
+) {
+    let startup_deadline = tokio::time::Instant::now() + timing.connect_timeout;
+    let mut last_failure: Option<String> = None;
+    let mut last_run_id: Option<String> = None;
+    let mut ever_connected = false;
+
+    loop {
+        if *stop_rx.borrow_and_update() {
+            link.set_lost_on_shutdown();
+            return;
+        }
+
+        // 1. Connect to the engine Unix socket.
+        let stream = match connect_once(&socket, &mut stop_rx).await {
+            ConnectStep::Stopped => {
+                link.set_lost_on_shutdown();
+                return;
+            }
+            ConnectStep::Connected(stream) => {
+                ever_connected = true;
+                stream
+            }
+            ConnectStep::Failed(err) => {
+                let err_text = err.to_string();
+                if ready_tx.is_some() {
+                    if ever_connected {
+                        log_failure(&mut last_failure, format!("connect:{err_text}"), || {
+                            format!(
+                                "tickbrew: engine link attempt failed ({}): {err_text}",
+                                socket.display()
+                            )
+                        });
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= startup_deadline {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(anyhow::Error::new(err).context(format!(
+                                "engine socket {} never became connectable",
+                                socket.display()
+                            ))));
+                        }
+                        return;
+                    }
+                    let step = if ever_connected {
+                        timing.retry_interval
+                    } else {
+                        timing.retry_interval.min(Duration::from_millis(100))
+                    };
+                    let wait = step.min(startup_deadline.saturating_duration_since(now));
+                    if !sleep_retry(wait, &mut stop_rx).await {
+                        link.set_lost_on_shutdown();
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= startup_deadline {
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(Err(anyhow::Error::new(err).context(format!(
+                                "engine socket {} never became connectable",
+                                socket.display()
+                            ))));
+                        }
+                        return;
+                    }
+                } else {
+                    log_failure(&mut last_failure, format!("connect:{err_text}"), || {
+                        format!(
+                            "tickbrew: engine link attempt failed ({}): {err_text}",
+                            socket.display()
+                        )
+                    });
+                    if !sleep_retry(timing.retry_interval, &mut stop_rx).await {
+                        link.set_lost_on_shutdown();
+                        return;
+                    }
+                }
+                continue;
+            }
+        };
+
+        // 2. Read and check `hello`.
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let hello_wait = if ready_tx.is_some() {
+            timing
+                .hello_timeout
+                .min(startup_deadline.saturating_duration_since(tokio::time::Instant::now()))
+        } else {
+            timing.hello_timeout
+        };
+        let first = tokio::select! {
+            biased;
+            () = wait_stop(&mut stop_rx) => {
+                drop(reader);
+                drop(write_half);
+                link.set_lost_on_shutdown();
+                return;
+            }
+            res = tokio::time::timeout(hello_wait, read_line(&mut reader)) => res,
+        };
+        let info = match parse_hello_attempt(first) {
+            Ok(info) => info,
+            Err(reason) => {
+                drop(reader);
+                drop(write_half);
+                log_failure(&mut last_failure, format!("handshake:{reason}"), || {
+                    format!("tickbrew: engine link attempt failed: {reason}")
+                });
+                if !handle_startup_or_retry(
+                    &mut ready_tx,
+                    startup_deadline,
+                    timing.retry_interval,
+                    &mut stop_rx,
+                    &reason,
+                )
+                .await
+                {
+                    link.set_lost_on_shutdown();
+                    return;
+                }
+                continue;
+            }
+        };
+        if let Err(diff) = check_hello(&engine_config, &info) {
+            drop(reader);
+            drop(write_half);
+            log_failure(&mut last_failure, format!("mismatch:{diff}"), || {
+                format!(
+                    "tickbrew: the engine's hello does not match the configuration; the engine stays unavailable.\n  {diff}\n  \
+                     configuration: accounts {:?}, instruments {:?}\n  hello: run_id {:?}, accounts {:?}, instruments {:?}",
+                    engine_config.account_infos(),
+                    engine_config.instrument_infos(),
+                    info.run_id,
+                    info.accounts,
+                    info.instruments,
+                )
+            });
+            // On a first mismatching `hello`, `build` returns at once while the owner keeps trying.
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
+            if !sleep_retry(timing.retry_interval, &mut stop_rx).await {
+                link.set_lost_on_shutdown();
+                return;
+            }
+            continue;
+        }
+
+        // 3. Matching `hello`: note any new `run_id`, announce accounts, enter `Replaying`.
+        if let Some(prev) = &last_run_id
+            && prev != &info.run_id
+        {
+            eprintln!(
+                "tickbrew: engine reconnected with a new run_id {} (previous {})",
+                info.run_id, prev
+            );
+        }
+        last_run_id = Some(info.run_id.clone());
+
+        directory.begin_replay();
         directory.announce_hello(&info.accounts, &info.instruments);
         for account in &info.accounts {
             name_account(&directory, &positions, &account.account);
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        link.attach(tx.clone());
-        orders.set_link_up();
         external_orders.begin_replay();
+        link.set_replaying(info.run_id);
 
-        let reader_link = link.clone();
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
         let write_failed = Arc::new(Notify::new());
-        let report_failure = Arc::clone(&write_failed);
-        let writer_orders = Arc::clone(&orders);
-        let writer_external_orders = Arc::clone(&external_orders);
-        let writer = tokio::spawn(async move {
-            while let Some(line) = rx.recv().await {
-                if write_half
-                    .write_all(format!("{line}\n").as_bytes())
-                    .await
-                    .is_err()
-                {
-                    // The books first, so that no command is recorded that cannot be sent; then the queue,
-                    // closed before the reader hears of it: from there every send reports the failure.
-                    writer_orders.set_link_down();
-                    writer_external_orders.set_link_down();
-                    rx.close();
-                    report_failure.notify_one();
-                    return;
-                }
-            }
-        });
+        let writer = spawn_writer(
+            write_half,
+            rx,
+            Arc::clone(&orders),
+            Arc::clone(&external_orders),
+            link.clone(),
+            Arc::clone(&write_failed),
+        );
+        let pinger = spawn_pinger(tx.clone(), timing.ping_interval);
 
-        let pinger_tx = tx.clone();
-        let pinger = tokio::spawn(async move {
-            let mut nonce = 0u64;
-            let mut tick = tokio::time::interval(timing.ping_interval);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                nonce += 1;
-                let Ok(line) = encode_gateway(&GatewayMessage::Ping { nonce }) else {
-                    return;
-                };
-                if pinger_tx.send(line).is_err() {
-                    return;
+        // 4. Reader loop runs inline in the owner task: replay -> `replay_done` -> live -> lost.
+        let mut replaying = true;
+        let mut drain_until = None;
+        let mut stopped = false;
+        loop {
+            // A buffered burst never touches the socket, so tokio's cooperative budget would
+            // not force this task off the current-thread runtime and watch sessions (and their
+            // conflation timers) would starve. Spend one budget unit per line: the task yields
+            // when the budget runs out, in order and without dropping or resending anything.
+            tokio::task::coop::consume_budget().await;
+            let next = if ready_tx.is_some() {
+                tokio::select! {
+                    biased;
+                    () = wait_stop(&mut stop_rx) => {
+                        stopped = true;
+                        break;
+                    }
+                    () = tokio::time::sleep_until(startup_deadline) => None,
+                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    () = wait_stop(&mut stop_rx) => {
+                        stopped = true;
+                        break;
+                    }
+                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
+                }
+            };
+            let Some(line) = next else {
+                break;
+            };
+            let is_replay_done = apply_engine_line(
+                &line,
+                &link,
+                &orders,
+                &external_orders,
+                &positions,
+                &market,
+                &directory,
+                order_deadline,
+            );
+            if is_replay_done && replaying && drain_until.is_none() {
+                replaying = false;
+                last_failure = None;
+                external_orders.finish_replay();
+                directory.replay_done();
+                orders.set_link_up();
+                link.set_live(tx.clone());
+                if let Some(ready) = ready_tx.take() {
+                    let _ = ready.send(Ok(()));
                 }
             }
-        });
+        }
 
-        tokio::spawn(async move {
-            let mut drain_until = None;
-            loop {
-                // A buffered burst never touches the socket, so tokio's cooperative budget would
-                // not force this task off the current-thread runtime and watch sessions (and their
-                // conflation timers) would starve. Spend one budget unit per line: the task yields
-                // when the budget runs out, in order and without dropping or resending anything.
-                tokio::task::coop::consume_budget().await;
-                let next = next_line(
-                    &mut reader,
-                    timing.idle_timeout,
-                    &write_failed,
-                    &mut drain_until,
-                );
-                let Some(line) = next.await else {
-                    break;
-                };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                // Decode the wire JSON once. Settings inspect the same value before typed routing,
-                // so future setting keys and error codes survive without reparsing quote traffic.
-                let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                if !value.is_object() || value["v"].as_u64() != Some(1) {
-                    continue;
-                }
-                let is_settings_replay = value["type"].as_str() == Some("account_settings")
-                    && value
-                        .get("command_id")
-                        .is_none_or(serde_json::Value::is_null);
-                if reader_link
-                    .settings()
-                    .apply_value(&value, &directory, &positions)
-                {
-                    external_orders.note_other_message(is_settings_replay);
-                    continue;
-                }
-                value.as_object_mut().expect("checked object").remove("v");
-                match serde_json::from_value::<EngineMessage>(value) {
-                    Ok(ref msg @ EngineMessage::ExternalOrder { ref account, .. }) => {
-                        if let Some(known) = directory.by_wire(account) {
-                            external_orders.apply_engine(&known.key, msg);
-                        }
-                    }
-                    Ok(msg @ EngineMessage::Quote { .. }) => {
-                        external_orders.note_other_message(false);
-                        market.apply_engine(&msg, &directory);
-                    }
-                    Ok(EngineMessage::AccountUpdate {
-                        account,
-                        instruments,
-                    }) => {
-                        external_orders.note_other_message(true);
-                        directory.announce(&account, &instruments);
-                        name_account(&directory, &positions, &account.account);
-                    }
-                    Ok(EngineMessage::AccountBalance {
-                        account,
-                        currency,
-                        balance,
-                        ts_event,
-                    }) => {
-                        external_orders.note_other_message(true);
-                        directory.set_balance(&account, &currency, &balance, ts_event);
-                    }
-                    Ok(EngineMessage::AccountLink {
-                        account,
-                        state,
-                        connected,
-                        ts_event,
-                    }) => {
-                        // Part of the replay, before the external orders, like the balance.
-                        external_orders.note_other_message(true);
-                        directory.set_link(&account, state, connected, ts_event);
-                    }
-                    Ok(EngineMessage::PositionEvent {
-                        virtual_id,
-                        account: wire_id,
-                        event,
-                        symbol,
-                        position_id,
-                        owner,
-                        side,
-                        quantity,
-                        avg_px_open,
-                        venue_avg_px_open,
-                        avg_px_close,
-                        realized_pnl,
-                        currency,
-                        ts_opened,
-                        ts_closed,
-                        ts_event,
-                        ts_init,
-                    }) => {
-                        external_orders.note_other_message(true);
-                        // The book files positions by the account's canonical name.
-                        if let Some(account) = directory.by_wire(&wire_id) {
-                            positions.apply_engine(&EngineMessage::PositionEvent {
-                                virtual_id,
-                                account: account.key,
-                                event,
-                                symbol,
-                                position_id,
-                                owner,
-                                side,
-                                quantity,
-                                avg_px_open,
-                                venue_avg_px_open,
-                                avg_px_close,
-                                realized_pnl,
-                                currency,
-                                ts_opened,
-                                ts_closed,
-                                ts_event,
-                                ts_init,
-                            });
-                        }
-                    }
-                    Ok(mut msg @ EngineMessage::VirtualPosition { .. }) => {
-                        external_orders.note_other_message(true);
-                        if let EngineMessage::VirtualPosition { account, .. } = &mut msg
-                            && let Some(known) = directory.by_wire(account)
-                        {
-                            *account = known.key;
-                            positions.apply_virtual(&msg);
-                        }
-                    }
-                    Ok(
-                        msg @ (EngineMessage::NettingPlan { .. }
-                        | EngineMessage::NettingStatus { .. }),
-                    ) => {
-                        external_orders.note_other_message(false);
-                        orders.apply_engine(&msg);
-                    }
-                    Ok(
-                        msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. }),
-                    ) => {
-                        external_orders.note_other_message(false);
-                        reader_link.clx().apply_engine(&msg);
-                    }
-                    Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
-                        external_orders.note_other_message(true);
-                        if let EngineMessage::OrderSnapshot {
-                            account,
-                            command_id,
-                            symbol,
-                            side,
-                            order_type,
-                            quantity,
-                            price,
-                            trigger_price,
-                            stop_in_market,
-                            custody,
-                            closes_position,
-                            ..
-                        } = &msg
-                        {
-                            let reported = directory.by_wire(account).map(|account| {
-                                let kind = account
-                                    .instruments
-                                    .iter()
-                                    .find(|i| i.symbol == *symbol)
-                                    .map(|i| i.kind.clone())
-                                    .unwrap_or_default();
-                                NewOrder {
-                                    command_id: command_id.clone(),
-                                    account: account.key,
-                                    symbol: symbol.clone(),
-                                    kind,
-                                    side: match side {
-                                        tickbrew_proto::Side::Buy => "buy",
-                                        tickbrew_proto::Side::Sell => "sell",
-                                    }
-                                    .into(),
-                                    order_type: order_type.as_str().into(),
-                                    quantity: quantity.clone(),
-                                    price: price.clone(),
-                                    trigger_price: trigger_price.clone(),
-                                    stop_in_market: *stop_in_market,
-                                    custody: *custody,
-                                    closes_position: closes_position.clone(),
-                                }
-                            });
-                            orders.apply_engine_with_close(&msg, reported);
-                        }
-                    }
-                    Ok(msg @ EngineMessage::OrderEvent { .. }) => {
-                        external_orders.note_other_message(false);
-                        if let EngineMessage::OrderEvent {
-                            account,
-                            command_id,
-                            symbol,
-                            closes_position,
-                            custody,
-                            ..
-                        } = &msg
-                        {
-                            let close = closes_position
-                                .clone()
-                                .inspect(|position| {
-                                    reader_link
-                                        .clx()
-                                        .closing_position(account, command_id, position);
-                                })
-                                .and_then(|position_id| {
-                                    let account = directory.by_wire(account)?;
-                                    let side = positions
-                                        .position_of_account(&account.key, &position_id)
-                                        .map(|p| match p.side {
-                                            PositionSide::Long => "sell",
-                                            PositionSide::Short => "buy",
-                                            PositionSide::Flat => "",
-                                        })
-                                        .unwrap_or_default();
-                                    let kind = account
-                                        .instruments
-                                        .iter()
-                                        .find(|i| i.symbol == *symbol)
-                                        .map(|i| i.kind.clone())
-                                        .unwrap_or_default();
-                                    Some(NewOrder {
-                                        command_id: command_id.clone(),
-                                        account: account.key,
-                                        symbol: symbol.clone(),
-                                        kind,
-                                        side: side.to_owned(),
-                                        order_type: "market".into(),
-                                        quantity: String::new(),
-                                        price: None,
-                                        trigger_price: None,
-                                        stop_in_market: None,
-                                        custody: *custody,
-                                        closes_position: Some(position_id),
-                                    })
-                                });
-                            orders.apply_engine_with_close(&msg, close);
-                        }
-                    }
-                    Ok(
-                        msg @ (EngineMessage::CommandReceived { .. }
-                        | EngineMessage::Conversion { .. }
-                        | EngineMessage::Error { .. }),
-                    ) => {
-                        external_orders.note_other_message(false);
-                        if reader_link.clx().apply_engine(&msg) {
-                            continue;
-                        }
-                        if external_orders.apply_error(&msg) {
-                            continue;
-                        }
-                        for id in orders.apply_engine(&msg) {
-                            let orders = Arc::clone(&orders);
-                            schedule_deadline(order_deadline, move || {
-                                orders.deadline_expired(&id);
-                            });
-                        }
-                    }
-                    Ok(EngineMessage::ReplayDone | EngineMessage::CommandStatus { .. }) => {}
-                    Ok(EngineMessage::Pong { .. }) => {
-                        external_orders.note_other_message(false);
-                    }
-                    Ok(_) | Err(_) => {}
-                }
+        // 5. End every task of the old link before declaring loss or starting the next connection.
+        // Both books refuse before either marks anything: no command is recorded in between.
+        orders.set_link_down();
+        external_orders.set_link_down();
+        link.detach_tx();
+        drop(tx);
+        drop(reader);
+        pinger.abort();
+        writer.abort();
+        let _ = pinger.await;
+        let _ = writer.await;
+
+        if stopped {
+            link.set_lost_on_shutdown();
+            return;
+        }
+
+        // The account link first: whoever sees a record turn `unknown` already reads the account as unknown.
+        directory.links_lost();
+        orders.link_lost();
+        external_orders.link_lost();
+        positions.link_lost();
+        link.link_lost();
+
+        if replaying {
+            let reason = "engine closed the connection before replay_done";
+            log_failure(&mut last_failure, format!("replay_lost:{reason}"), || {
+                format!("tickbrew: {reason}")
+            });
+            if !handle_startup_or_retry(
+                &mut ready_tx,
+                startup_deadline,
+                timing.retry_interval,
+                &mut stop_rx,
+                reason,
+            )
+            .await
+            {
+                link.set_lost_on_shutdown();
+                return;
             }
-            // Both books refuse before either marks anything: no command is recorded in between.
-            orders.set_link_down();
-            external_orders.set_link_down();
-            // The account link first: whoever sees a record turn `unknown` already reads the account as unknown.
-            directory.links_lost();
-            orders.link_lost();
-            external_orders.link_lost();
-            positions.link_lost();
-            reader_link.link_lost();
-            pinger.abort();
-            writer.abort();
-        });
+        } else if !sleep_retry(timing.retry_interval, &mut stop_rx).await {
+            link.set_lost_on_shutdown();
+            return;
+        }
+    }
+}
+
+enum ConnectStep {
+    Connected(UnixStream),
+    Failed(std::io::Error),
+    Stopped,
+}
+
+async fn connect_once(path: &Path, stop_rx: &mut watch::Receiver<bool>) -> ConnectStep {
+    tokio::select! {
+        biased;
+        () = wait_stop(stop_rx) => ConnectStep::Stopped,
+        res = UnixStream::connect(path) => match res {
+            Ok(stream) => ConnectStep::Connected(stream),
+            Err(err) => ConnectStep::Failed(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{access::AccessControl, module::Hub};
+    use std::collections::HashMap;
+    use tickbrew_proto::{ErrorCode, encode_engine};
+    use tokio::net::UnixListener;
+
+    const RUN_1: &str = "11111111-1111-4111-8111-111111111111";
+    const RUN_2: &str = "22222222-2222-4222-8222-222222222222";
+
+    fn dev_hello(run_id: &str) -> String {
+        let cfg = EngineConfig::dev();
+        encode_engine(&EngineMessage::Hello {
+            engine: "fake".into(),
+            version: "0".into(),
+            nautilus: "0".into(),
+            run_id: run_id.into(),
+            accounts: cfg.account_infos(),
+            instruments: cfg.instrument_infos(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn link_state_transitions_run_id_and_first_replay_refuses_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let hub = Hub::default();
+        let access = Arc::new(AccessControl::new(HashMap::new()));
+        let directory = Arc::new(Directory::new(
+            hub.clone(),
+            access,
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        ));
+        let orders = Arc::new(OrderBook::new(hub.clone()));
+        let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
+        let positions = Arc::new(PositionBook::new(hub.clone()));
+        let market = Arc::new(Market::new(hub));
+        let link = EngineLink::detached();
+        assert_eq!(link.state(), EngineLinkState::Lost);
+        assert_eq!(link.run_id(), None);
+
+        let timing = LinkTiming {
+            connect_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_millis(200),
+            retry_interval: Duration::from_millis(15),
+            ping_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(60),
+        };
+        let (handle, ready) = spawn_owner(
+            socket,
+            EngineConfig::dev(),
+            timing,
+            Duration::from_secs(3),
+            Arc::clone(&orders),
+            Arc::clone(&external_orders),
+            positions,
+            market,
+            directory,
+            link.clone(),
+        );
+
+        let (mut s1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        s1.write_all(format!("{}\n", dev_hello(RUN_1)).as_bytes())
+            .await
+            .unwrap();
+
+        let mut status_rx = link.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while status_rx.borrow_and_update().state != EngineLinkState::Replaying {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.run_id().as_deref(), Some(RUN_1));
+        assert!(
+            !orders.link_is_up(),
+            "ordinary commands must be refused during first connection replay"
+        );
+        assert!(!link.send_line("{}".into()));
+
+        // Send replay_done -> Live and `ready` resolves.
+        s1.write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.state(), EngineLinkState::Live);
+        assert_eq!(link.run_id().as_deref(), Some(RUN_1));
+        assert!(orders.link_is_up());
+
+        // Cut link -> Lost (keeps last run_id), reconnect with RUN_2 -> Replaying -> Live.
+        drop(s1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while status_rx.borrow_and_update().state != EngineLinkState::Lost {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.run_id().as_deref(), Some(RUN_1));
+
+        let (mut s2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        s2.write_all(
+            format!(
+                "{}\n{{\"v\":1,\"type\":\"replay_done\"}}\n",
+                dev_hello(RUN_2)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while status_rx.borrow_and_update().state != EngineLinkState::Live {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(link.run_id().as_deref(), Some(RUN_2));
+
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn failed_attempts_log_once_per_cause_and_new_run_id_is_logged() {
+        const MARKER: &str = "TICKBREW_LINK_LOG_DEDUP_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "link::tests::failed_attempts_log_once_per_cause_and_new_run_id_is_logged",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let busy_lines = stderr.lines().filter(|l| l.contains("Busy")).count();
+            let silent_lines = stderr
+                .lines()
+                .filter(|l| l.contains("did not send hello"))
+                .count();
+            let missing_lines = stderr
+                .lines()
+                .filter(|l| l.contains("No such file") || l.contains("engine.sock"))
+                .count();
+            assert_eq!(busy_lines, 1, "busy must log once:\n{stderr}");
+            assert_eq!(silent_lines, 1, "silent engine must log once:\n{stderr}");
+            assert_eq!(missing_lines, 1, "missing socket must log once:\n{stderr}");
+            assert!(
+                stderr.contains(RUN_2) && stderr.contains(RUN_1),
+                "new run_id must be logged:\n{stderr}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let hub = Hub::default();
+        let access = Arc::new(AccessControl::new(HashMap::new()));
+        let directory = Arc::new(Directory::new(
+            hub.clone(),
+            access,
+            HashMap::from([("SIM-001".into(), "alice".into())]),
+        ));
+        let orders = Arc::new(OrderBook::new(hub.clone()));
+        let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
+        let positions = Arc::new(PositionBook::new(hub.clone()));
+        let market = Arc::new(Market::new(hub));
+        let link = EngineLink::detached();
+        let timing = LinkTiming {
+            connect_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_millis(60),
+            retry_interval: Duration::from_millis(20),
+            ping_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(60),
+        };
+        let (handle, ready) = spawn_owner(
+            socket.clone(),
+            EngineConfig::dev(),
+            timing,
+            Duration::from_secs(3),
+            orders,
+            external_orders,
+            positions,
+            market,
+            directory,
+            link.clone(),
+        );
+
+        // 3 consecutive `busy` answers -> should log ONCE.
+        let busy = encode_engine(&EngineMessage::Error {
+            command_id: None,
+            code: ErrorCode::Busy,
+            message: "busy".into(),
+        })
+        .unwrap();
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(format!("{busy}\n").as_bytes()).await.unwrap();
+        }
+        // 2 consecutive silent connections -> should log ONCE.
+        for _ in 0..2 {
+            let (s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(s);
+        }
+        // Good connection with RUN_1.
+        let (mut s1, _) = listener.accept().await.unwrap();
+        s1.write_all(
+            format!(
+                "{}\n{{\"v\":1,\"type\":\"replay_done\"}}\n",
+                dev_hello(RUN_1)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        ready.await.unwrap().unwrap();
+
+        // Remove socket and cut connection -> multiple missing-socket retries should log ONCE.
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        drop(s1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Rebind and send RUN_2 -> new run_id must be logged.
+        let listener2 = UnixListener::bind(&socket).unwrap();
+        let (mut s2, _) = listener2.accept().await.unwrap();
+        s2.write_all(
+            format!(
+                "{}\n{{\"v\":1,\"type\":\"replay_done\"}}\n",
+                dev_hello(RUN_2)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut rx = link.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while rx.borrow_and_update().state != EngineLinkState::Live {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        drop(handle);
     }
 }

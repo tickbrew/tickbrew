@@ -170,7 +170,6 @@ struct Entry {
 #[derive(Default)]
 struct ReplayState {
     seen: HashSet<(String, String)>,
-    saw_external: bool,
 }
 
 #[derive(Default)]
@@ -283,10 +282,10 @@ impl ExternalOrderBook {
         Some((entry.record.clone(), rx))
     }
 
-    /// Marks the link up and begins tracking reconnect replay when `unknown` records need settling.
+    /// Begins tracking reconnect replay when `unknown` records need settling. Cancels stay refused
+    /// until [`ExternalOrderBook::finish_replay`] runs at `replay_done`.
     pub fn begin_replay(&self) {
         let mut inner = self.lock();
-        inner.link_up = true;
         if inner
             .entries
             .values()
@@ -298,25 +297,11 @@ impl ExternalOrderBook {
         }
     }
 
-    /// Observes a non-`external_order` engine message to detect the end of reconnect replay.
-    ///
-    /// `is_phase1_replay` is `true` for messages the engine replays before `external_order`
-    /// (`account_update`, `account_balance`, `position_event`, `virtual_position`,
-    /// `account_settings` with `command_id: null`, `order_snapshot`). Receiving any post-replay
-    /// message, or a phase-1 message after at least one `external_order` was replayed, finishes
-    /// the replay and removes every still-`unknown` order the engine no longer reported.
-    pub fn note_other_message(&self, is_phase1_replay: bool) {
+    /// Ends the replay at `replay_done`: removes every still-`unknown` order the engine no longer
+    /// reported and allows new cancels again.
+    pub fn finish_replay(&self) {
         let mut inner = self.lock();
-        let should_finish = inner
-            .replaying
-            .as_ref()
-            .is_some_and(|r| !is_phase1_replay || r.saw_external);
-        if should_finish {
-            self.finish_replay(&mut inner);
-        }
-    }
-
-    fn finish_replay(&self, inner: &mut Inner) {
+        inner.link_up = true;
         let Some(replay) = inner.replaying.take() else {
             return;
         };
@@ -340,7 +325,7 @@ impl ExternalOrderBook {
             );
         }
         for account in affected {
-            self.publish_snapshot(inner, &account);
+            self.publish_snapshot(&inner, &account);
         }
     }
 
@@ -407,7 +392,6 @@ impl ExternalOrderBook {
         let entry_key = (account_key.to_owned(), order_id.clone());
         if let Some(replay) = inner.replaying.as_mut() {
             replay.seen.insert(entry_key.clone());
-            replay.saw_external = true;
         }
         let incoming_state = ExternalOrderRecordState::from(*state);
         let new_listed = !incoming_state.is_terminal();

@@ -113,6 +113,12 @@ impl Stub {
             };
             let mut writer = stream.try_clone().unwrap();
             writeln!(writer, "{}", encode_engine(&hello()).unwrap()).unwrap();
+            writeln!(
+                writer,
+                "{}",
+                encode_engine(&EngineMessage::ReplayDone).unwrap()
+            )
+            .unwrap();
             let (ctx, crx) = mpsc::channel();
             tx.send(Stub {
                 commands: crx,

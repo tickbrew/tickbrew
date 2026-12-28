@@ -461,6 +461,12 @@ impl Stub {
                 instruments: EngineConfig::dev().instrument_infos(),
             };
             writeln!(writer, "{}", encode_engine(&hello).unwrap()).unwrap();
+            writeln!(
+                writer,
+                "{}",
+                encode_engine(&EngineMessage::ReplayDone).unwrap()
+            )
+            .unwrap();
             let (ctx, crx) = mpsc::channel();
             tx.send(Stub {
                 commands: crx,

@@ -58,6 +58,24 @@ pub struct Link {
     pub ts_event: u64,
 }
 
+impl Link {
+    /// Decodes a `link` watch frame: either a reported [`Link`] or explicit `null` values for
+    /// `state`, `connected`, and `ts_event` (taking back a link-loss mark on an account without a
+    /// venue link).
+    pub(crate) fn from_watch_value(value: serde_json::Value) -> Result<Option<Self>, String> {
+        if let Some(obj) = value.as_object()
+            && obj.get("state") == Some(&serde_json::Value::Null)
+            && obj.get("connected") == Some(&serde_json::Value::Null)
+            && obj.get("ts_event") == Some(&serde_json::Value::Null)
+        {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// `adapter:/<adapter>/<broker>/<environment>/<account>`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Account {

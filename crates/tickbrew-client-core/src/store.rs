@@ -569,10 +569,17 @@ impl AccountStore {
                 true
             }
             EventEffect::KeepData { changed } => changed,
-            EventEffect::Message(value) => match decode_typed::<Link>(value, "link") {
-                Ok(link) => {
+            EventEffect::Message(value) => match decode_link_message(value) {
+                Ok(Some(link)) => {
                     self.link.set(link);
                     true
+                }
+                Ok(None) => {
+                    let changed =
+                        self.link.value.is_some() || self.link.status != StreamStatus::Loading;
+                    self.link.clear();
+                    self.link.status = StreamStatus::Loading;
+                    changed
                 }
                 Err(cause) => {
                     self.link.status = StreamStatus::Failed { cause };
@@ -581,6 +588,16 @@ impl AccountStore {
             },
         }
     }
+}
+
+fn decode_link_message(value: Value) -> Result<Option<Link>, ClientError> {
+    let actual = decode_type(&value)?;
+    if actual != "link" {
+        return Err(ClientError::Decode(format!(
+            "expected \"link\" message, got {actual:?}"
+        )));
+    }
+    Link::from_watch_value(value).map_err(ClientError::Decode)
 }
 
 enum OrderMessage {

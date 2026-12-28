@@ -52,16 +52,17 @@ fn fake_engine(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let line = hello(if matching.load(Ordering::SeqCst) {
-                &good
-            } else {
-                &bad
-            });
+            let is_good = matching.load(Ordering::SeqCst);
+            let line = hello(if is_good { &good } else { &bad });
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 let _ = tx.send(Seen::Connection);
                 writeln!(writer, "{line}").unwrap();
+                if is_good {
+                    let done = encode_engine(&EngineMessage::ReplayDone).unwrap();
+                    let _ = writeln!(writer, "{done}");
+                }
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line)
                         && v["type"] == "submit_order"
@@ -287,7 +288,8 @@ fn a_hello_without_run_id_is_refused_until_one_with_run_id_connects() {
     let (tx, seen) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let line = if flag.load(Ordering::SeqCst) {
+            let is_good = flag.load(Ordering::SeqCst);
+            let line = if is_good {
                 json!({
                     "v": 1,
                     "type": "hello",
@@ -316,6 +318,10 @@ fn a_hello_without_run_id_is_refused_until_one_with_run_id_connects() {
                 let mut writer = stream.try_clone().unwrap();
                 let _ = tx.send(Seen::Connection);
                 writeln!(writer, "{line}").unwrap();
+                if is_good {
+                    let done = encode_engine(&EngineMessage::ReplayDone).unwrap();
+                    let _ = writeln!(writer, "{done}");
+                }
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line)
                         && v["type"] == "submit_order"
