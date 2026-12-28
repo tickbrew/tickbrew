@@ -199,15 +199,17 @@ Positions keep their last known state while the cTrader link is down, so the pic
   state above, `connected` whether the venue link is up. Only accounts with a venue link have one: simulated accounts never do. Sent when either value changes,
   never repeated without a change; the engine keeps the last one of each account and sends it after `hello` and the `account_update` on every new connection.
   A link that goes down is announced at once: it does not wait for a position, an order or a comparison.
-- Gateway: `<account>/link`, read and watch like `<account>/balance` (right `read`; `404` until reported, so also for a simulated account):
+- Gateway: `<account>/link`, read and watch like `<account>/balance` (right `read`; `404` until the account has one, so also for a simulated
+  account while the engine link holds):
   `{"path":"<account>","state":"current","connected":true,"ts_event":<ns>}`; the watch message has `"type":"link"`. The read bodies of the account,
   `positions`, `raw_positions` and `orders` carry the same `"link":{"state","connected","ts_event"}` when the account has one, and omit it otherwise.
-- With the engine link lost the Gateway knows nothing: `state` becomes `unknown` and `connected` false.
+- With the engine link lost the Gateway knows nothing: every account, also a simulated one, says `state` `unknown` and `connected` false.
+  Only the Gateway reports `unknown`, and only for the loss of its engine.
 - It is information: what is refused while catching up does not change.
 
 ## Limits
 
-- Simulated accounts have no link and are always `current`.
+- Simulated accounts have no venue link and are `current` while the engine link holds. Its loss makes them `unknown`, like every account.
 - On a natively netted account, a position closed between the startup's deal list and its snapshot has its opening left out, and the close then arrives
   live and opens the opposite side. On any account, a position opened before the window and closed while the startup reads does the same. The comparison after that fill ends `incomplete`; a restart takes the venue's picture.
 - An account whose fills keep arriving closer together than one read plus the comparison's 2 s wait postpones the verdict of the comparison until they
