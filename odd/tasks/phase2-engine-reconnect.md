@@ -21,8 +21,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
 | R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16), `00bc732` (R1b3, L19) |
-| R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | in progress: Sonnet, high (L21) |
-| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | pending R2a |
+| R2a | S2 | protocol crate and engine: the clock, `expires_at`, `expired`, the freeze in the middle of a netting plan | items 3, 4 | written `ebc26e7` (Sonnet), suite clean (L22); review by Gemini after 16:11 |
+| R2b | S2 | Gateway: it sets `expires_at`, takes `expired`; the deadline of a panic close that waited (L14); the real engine frozen | items 3, 4 | in progress: Sonnet, high |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
@@ -92,3 +92,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - The pull requests: "Después de R2 (Recomendado)": without the expiry, an engine that wakes from a freeze could run late orders behind a Gateway that now reconnects by itself. The push still needs its own permission.
   - Decided by the orchestrator: R2 is split in two units, each with its commit (rule 9): R2a and R2b. The old prompt left out `link.rs` and `lib.rs`, where the idle timeout lives, and did not say that the driver only turns every 10 ms while a netting intent is active: without that, plain idleness would count as a freeze.
   - Quotas at 08:00: Claude 63% of the 5 h window and 81% of the week; Gemini 0% of the week until 16:11. So R2 is written by Sonnet and reviewed by Gemini after 16:11.
+- **L22 (2026-12-28), R2a written.** `ebc26e7`: suite 1695 passed, 0 failed; the 10 tests with Valkey pass; clippy and fmt clean. The orchestrator read the code against the prompt; the review by the other provider waits for the week of Gemini.
+  - As written: settings are checked by the server right before it saves them, because the file is their first effect; `query_command` keeps to submit, close and keep, as the contract says; an expired repeat of settings already applied gets `expired`, because settings never had an answer for duplicates.
+  - Known limit, not changed: a held order whose trigger fired and that waits behind another plan has no plan of its own yet, so after a freeze it still starts one, like a held stop that was crossed while the engine was down.
+  - Not proven yet: the real driver through a freeze (R2b and R7).
+  - Prompts written: `r2b.md` (with R5c, which goes apart after it), `r6.md`, `r7.md` in `/var/tmp/tickbrew-client/k9/`.
