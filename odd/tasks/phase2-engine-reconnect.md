@@ -27,9 +27,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
-| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | pending: prompt `r5c.md` |
+| R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25) |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
-| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R5c: prompt `r7.md` |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | running (Sonnet), prompt `r7.md` |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
@@ -109,3 +109,6 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Order: the reconnection first; the module contract is designed with the agents delivery, tried first on a simple module such as search; CLX moves last, under its present tests; the profiles are designed after the contract.
   - Queued after R8, its own feature: recovery of the Gateway. Today a dead Gateway takes its engine down (`--exit-on-stdin-eof`) and nobody starts them again; nothing detects a frozen one. A small portable watchdog in its own process, over a contract that systemd, launchd or another module can also fulfil: a health object, exit codes, and a restart that never sends an order again. It also observes the process from outside, because its work begins when the Gateway does not answer.
   - Candidate for the conversation pane of delivery 6: ACP (Agent Client Protocol) to show an external agent's conversation; MCP stays the way an agent reaches TickBrew. Evaluated when that delivery is designed.
+- **L25 (2026-12-28), R5c taken.** `4541d7a`: suite 1704 passed, 0 failed; the 10 tests with Valkey pass; clippy and fmt clean. Diff read by the orchestrator, inside its surfaces.
+  - The tests with the real binary now wait the real 30 s, because no policy can be injected into it: `engine_restart` and `engine_admin` take about 38 s each.
+  - Quotas at 11:17: Claude 97% of the 5 h window and 78% of the week; Gemini 0% of the week until 16:11. R7 follows with Sonnet.
