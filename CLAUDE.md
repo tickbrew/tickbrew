@@ -17,7 +17,7 @@ explorer/writer/reviewer assignments of the installed ODD orchestrator **for thi
 | Orchestrator / architect | Claude Opus (this session) | Orchestration artifacts only: `odd/tasks/*.md`, `docs/*.md` design contracts, `CLAUDE.md`, `.claude/**`, `tools/agy/**`, git commits |
 | Explorer / context scout | `tools/agy/scout.sh` (Gemini Hydrogen low, plan mode, read-only; `TICKBREW_SCOUT_MODEL=gemini-4-hydrogen-medium` when an answer comes back incomplete) | Nothing; returns a compact summary |
 | Digest | `tools/agy/digest.sh FILE... -- QUESTION` (Gemini Hydrogen low through the scout, read-only) | Nothing; returns a short table of counts and values from long outputs |
-| Code writer, turn A | Claude Sonnet: `tools/agy/write.sh` while agy has Claude quota, else the `tickbrew-writer` sub-agent | Source code and tests inside its allowed edit surfaces |
+| Code writer, turn A | Claude Sonnet: the `tickbrew-writer` sub-agent | Source code and tests inside its allowed edit surfaces |
 | Code writer, turn B | Gemini Neon high: `TICKBREW_WRITER_MODEL=gemini-4-neon-high tools/agy/write.sh` | Same surfaces and prompt |
 | Boilerplate writer | `tools/agy/boilerplate.sh` (Gemini Hydrogen, auto mode) | Only already-specified repetitive code, schemas or test suites, inside declared surfaces |
 | Reviewer / cross auditor | The other provider: `tools/agy/review.sh` (Gemini Neon, plan mode, read-only) for turn A; a fresh Claude Sonnet sub-agent told to edit nothing for turn B | Nothing; returns findings on a diff |
@@ -52,9 +52,9 @@ Rules:
      command with its output and the hypotheses already discarded.
    - One row per unit and per correction batch in `docs/progress/writer-units.csv`, in the commit that records the task. Only observed values; what was
      not measured stays empty. No conclusion before 10 units per writer, and never across classes.
-   - Turn A runs on agy first: it spends the agy Claude quota before the Claude Pro window. If it exits nonzero (no answer, no `## Report`, quota
-     spent), check the diff it left, then relaunch the unit, or its remainder, on `tickbrew-writer`. agy's `--sandbox` does not confine writes:
-     check every diff against the declared surfaces.
+   - agy's Claude quota is for read-only cross reviews of code written by Gemini (Sonnet medium); turn A writes on `tickbrew-writer`. When it is
+     spent, the review runs on a Claude Sonnet sub-agent (L47 of `odd/tasks/phase2-client.md`). agy's `--sandbox` does not confine writes: check
+     every diff of `tools/agy/write.sh` against the declared surfaces.
    - Codex is retired (2026-12-24, L106): its sign-in no longer works. `tools/codex/` stays only as a record.
    Sonnet writes at **medium** effort by default (L83 of `odd/tasks/phase2-clx-netting.md`), in `tickbrew-writer` and in
    `tools/agy/write.sh`. Raise one launch to high (`effort: high` on the Agent call, or

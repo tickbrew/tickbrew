@@ -14,8 +14,9 @@ use tickbrew_client_core::{BarsView, View};
 use crate::{
     adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
     rules::{
-        ChartLine, SideTone, account_of_instrument, bar_legend, bar_precision, bars_since_text,
-        chart_lines, decode_segment, interval_ns, stream_banner,
+        ChartLine, SideTone, account_link_banner, account_of_instrument, bar_legend, bar_precision,
+        bars_since_text, chart_lines, decode_segment, interval_ns, is_engine_link_lost,
+        stream_banner,
     },
     state::{AppState, display_symbol},
     theme::{Theme, ThemeMode},
@@ -49,7 +50,7 @@ impl Charts {
     }
 }
 
-fn look(theme: &Theme) -> ChartLook {
+fn look(theme: &Theme, old: bool) -> ChartLook {
     let c = &theme.colors;
     ChartLook {
         dark: theme.mode == ThemeMode::Dark,
@@ -59,8 +60,8 @@ fn look(theme: &Theme) -> ChartLook {
         crosshair: c.dim_text,
         label_background: c.crosshair_label_bg,
         label_text: c.crosshair_label_text,
-        up: c.up,
-        down: c.down,
+        up: faded(c.up, old),
+        down: faded(c.down, old),
         axis_font_size: theme.fonts.small_size,
     }
 }
@@ -93,6 +94,7 @@ fn line_mark(theme: &Theme, line: &ChartLine) -> PriceMark {
 }
 
 /// One row of the legend: painted over the chart, named for accessibility, and taking no clicks.
+/// Returns the painted background rect (including horizontal padding).
 fn legend_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -101,18 +103,70 @@ fn legend_row(
     text: &str,
     font: FontId,
     color: Color32,
-) -> f32 {
+) -> Rect {
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     let rect = Rect::from_min_size(pos, galley.size());
-    ui.painter().rect_filled(
-        rect.expand2(vec2(theme.spacing.xs, 0.0)),
-        theme.radius.sm,
-        theme.colors.panel,
-    );
+    let bg = rect.expand2(vec2(theme.spacing.xs, 0.0));
+    ui.painter()
+        .rect_filled(bg, theme.radius.sm, theme.colors.panel);
     ui.painter().galley(pos, galley, color);
     ui.interact(rect, id, Sense::hover())
         .widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
-    rect.bottom() + theme.spacing.xs * 0.5
+    bg
+}
+
+/// Chooses a readable rect inside `plot` for a price-line label at `line_y` that never overlaps
+/// `occupied` (the legend and previously placed line labels): tries left side on the line first,
+/// then right side on the line, then below the legend.
+fn place_line_label(
+    plot: Rect,
+    legend: Rect,
+    line_y: f32,
+    size: egui::Vec2,
+    pad_x: f32,
+    gap_y: f32,
+    occupied: &[Rect],
+) -> Rect {
+    let min_x = plot.left() + pad_x;
+    let max_x = (plot.right() - pad_x - size.x).max(min_x);
+    let min_y = plot.top() + 2.0;
+    let max_y = (plot.bottom() - size.y - 2.0).max(min_y);
+
+    let above_y = line_y - size.y - 2.0;
+    let line_label_y = if above_y >= min_y {
+        above_y.min(max_y)
+    } else {
+        (line_y + 2.0).clamp(min_y, max_y)
+    };
+
+    let fits = |candidate: Rect| {
+        let padded = candidate.expand(1.5);
+        !occupied.iter().any(|occ| occ.intersects(padded))
+    };
+
+    // 1. Default: left edge on the line itself.
+    let left_cand = Rect::from_min_size(pos2(min_x, line_label_y), size);
+    if fits(left_cand) {
+        return left_cand;
+    }
+
+    // 2. Other side (right edge of the plot) on the same line.
+    let right_cand = Rect::from_min_size(pos2(max_x, line_label_y), size);
+    if fits(right_cand) {
+        return right_cand;
+    }
+
+    // 3. Below the legend (stepping past any already-placed labels).
+    let mut y = (legend.bottom() + gap_y).clamp(min_y, max_y);
+    for _ in 0..=occupied.len() {
+        let cand = Rect::from_min_size(pos2(min_x, y), size);
+        if let Some(hit) = occupied.iter().find(|occ| occ.intersects(cand.expand(1.5))) {
+            y = (hit.bottom() + gap_y).min(max_y);
+        } else {
+            return cand;
+        }
+    }
+    Rect::from_min_size(pos2(min_x, y), size)
 }
 
 pub fn show(
@@ -142,18 +196,73 @@ fn show_in(
 ) {
     ui.spacing_mut().item_spacing.y = 0.0;
     let Some(instrument) = state.workspace.instrument_of(view_id) else {
-        show_centered_message(ui, theme, "No instrument - choose a symbol in the top bar");
+        if state.is_view_pending_rebind(view_id) {
+            if let Some(banner) = state
+                .active_account_view()
+                .and_then(|v| stream_banner(&v.instruments.status))
+            {
+                show_stream_banner(ui, theme, &banner);
+                let mut body = rect;
+                body.min.y += theme.sizes.strip_height;
+                ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                    show_centered_message(ui, theme, banner.text.as_ref());
+                });
+            } else {
+                show_centered_message(ui, theme, "Loading...");
+            }
+            return;
+        }
+        let is_unlinked = state
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .is_some_and(|v| v.link_group.is_none());
+        let empty_msg = if is_unlinked {
+            "No instrument - use the search button in the chart header to choose a symbol"
+        } else {
+            "No instrument - choose a symbol in the top bar"
+        };
+        show_centered_message(ui, theme, empty_msg);
         return;
     };
     let Some(account) = state.selected_account.as_deref() else {
         show_centered_message(ui, theme, "No account selected");
         return;
     };
+    let account_view = state.active_account_view();
     if account_of_instrument(instrument) != Some(account) && state.is_pending_account_rebind() {
-        show_centered_message(ui, theme, "Loading...");
+        if let Some(banner) = account_view.and_then(|v| stream_banner(&v.instruments.status)) {
+            show_stream_banner(ui, theme, &banner);
+            let mut body = rect;
+            body.min.y += theme.sizes.strip_height;
+            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+                let r = ui.available_rect_before_wrap();
+                let (_, resp) = ui.allocate_exact_size(
+                    r.size()
+                        .max(vec2(theme.sizes.border_width, theme.sizes.table_row_height)),
+                    Sense::hover(),
+                );
+                resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Label, ui.is_enabled(), banner.text.as_ref())
+                });
+                if r.height() >= theme.sizes.table_row_height {
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        banner.text.as_ref(),
+                        theme.small_font(),
+                        theme.colors.dim_text,
+                    );
+                }
+                resp.on_hover_text(&banner.tooltip);
+            });
+        } else {
+            show_centered_message(ui, theme, "Loading...");
+        }
         return;
     }
-    let account_view = state.active_account_view();
     let entry = account_view.and_then(|view| {
         view.instruments
             .items
@@ -172,9 +281,17 @@ fn show_in(
         .active_quotes()
         .and_then(|q| q.get(instrument))
         .filter(|_| !absent);
-    let banner = quote_view.and_then(|q| stream_banner(&q.status));
+    let engine_lost = account_view.is_some_and(is_engine_link_lost);
+    let quote_banner = quote_view.and_then(|q| stream_banner(&q.status));
+    let link_banner = account_view.and_then(account_link_banner);
+    let banner = if engine_lost {
+        link_banner.as_ref().or(quote_banner.as_ref())
+    } else {
+        quote_banner.as_ref().or(link_banner.as_ref())
+    };
+    let bars_old = quote_banner.is_some() || engine_lost;
     let mut body = rect;
-    if let Some(banner) = &banner {
+    if let Some(banner) = banner {
         show_stream_banner(ui, theme, banner);
         body.min.y += theme.sizes.strip_height;
     }
@@ -198,16 +315,17 @@ fn show_in(
         .filter(|bars| bars.interval_ns == interval_ns(&state.interval))
         .filter(|bars| !bars.bars.is_empty());
     let Some(bars) = bars else {
-        let message = match (&banner, quote_view) {
+        let message = match (&quote_banner, &link_banner, quote_view) {
             _ if absent => "This account does not have this instrument",
-            (Some(banner), _) => banner.text.as_ref(),
-            (None, Some(_)) => "No quotes yet",
-            (None, None) => "Loading...",
+            (_, Some(banner), _) if engine_lost => banner.text.as_ref(),
+            (Some(banner), _, _) => banner.text.as_ref(),
+            (None, _, Some(_)) => "No quotes yet",
+            (None, _, None) => "Loading...",
         };
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             show_centered_message(ui, theme, message);
         });
-        legend_row(
+        let _ = legend_row(
             ui,
             theme,
             title_id,
@@ -263,7 +381,7 @@ fn show_in(
         marks.push(PriceMark {
             price,
             title: None,
-            color: faded(color, banner.is_some()),
+            color: faded(color, bars_old),
             style: MarkStyle::Dashed,
         });
     }
@@ -275,15 +393,19 @@ fn show_in(
         at_latest,
     } = slot
         .pane
-        .show(ui, body, list, &marks, precision, &look(theme));
+        .show(ui, body, list, &marks, precision, &look(theme, bars_old));
 
     let bar = &list[hovered.unwrap_or(list.len() - 1)];
-    let value_color = if bar.close >= bar.open {
-        theme.colors.up
-    } else {
-        theme.colors.down
-    };
-    let mut y = legend_row(
+    let value_color = faded(
+        if bar.close >= bar.open {
+            theme.colors.up
+        } else {
+            theme.colors.down
+        },
+        bars_old,
+    );
+    let row_gap = theme.spacing.xs * 0.5;
+    let title_rect = legend_row(
         ui,
         theme,
         title_id,
@@ -292,11 +414,11 @@ fn show_in(
         theme.heading_font(),
         theme.colors.text,
     );
-    y = legend_row(
+    let values_rect = legend_row(
         ui,
         theme,
         title_id.with("values"),
-        pos2(legend_at.x, y),
+        pos2(legend_at.x, title_rect.bottom() + row_gap),
         &bar_legend(
             bar,
             entry.map_or_else(|| bar_precision(bar), |e| e.price_precision),
@@ -304,28 +426,51 @@ fn show_in(
         theme.tabular_font(),
         value_color,
     );
+    let mut legend_rect = title_rect.union(values_rect);
     if let Some(since) = *since_ns {
-        legend_row(
+        let since_rect = legend_row(
             ui,
             theme,
             title_id.with("since"),
-            pos2(legend_at.x, y),
+            pos2(legend_at.x, values_rect.bottom() + row_gap),
             &bars_since_text(since, price_side, &tz, today),
             theme.small_font(),
             theme.colors.dim_text,
         );
+        legend_rect = legend_rect.union(since_rect);
     }
 
+    let mut occupied = vec![legend_rect];
     for (index, line) in lines.iter().enumerate() {
-        let height = theme.sizes.tag_height;
-        let line_y = slot
-            .pane
-            .price_y(line.price)
-            .clamp(plot.top(), (plot.bottom() - height).max(plot.top()));
-        let area = Rect::from_min_size(
-            pos2(plot.left(), line_y - height * 0.5),
-            vec2(plot.width() * 0.25, height),
-        );
+        let raw_y = slot.pane.price_y(line.price);
+        let mark_color = line_mark(theme, line).color;
+        let area = if raw_y >= plot.top() && raw_y <= plot.bottom() && plot.width() > 0.0 {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(line.title.clone(), theme.small_font(), mark_color);
+            let label_rect = place_line_label(
+                plot,
+                legend_rect,
+                raw_y,
+                galley.size(),
+                theme.spacing.md,
+                theme.spacing.xs,
+                &occupied,
+            );
+            let bg = label_rect.expand2(vec2(theme.spacing.xs, 0.0));
+            let clipped = ui.painter().with_clip_rect(plot);
+            clipped.rect_filled(bg, theme.radius.sm, theme.colors.panel);
+            clipped.galley(label_rect.min, galley, mark_color);
+            occupied.push(bg);
+            bg
+        } else {
+            let height = theme.sizes.tag_height;
+            let clamped_y = raw_y.clamp(plot.top(), (plot.bottom() - height).max(plot.top()));
+            Rect::from_min_size(
+                pos2(plot.left(), clamped_y - height * 0.5),
+                vec2(plot.width() * 0.25, height),
+            )
+        };
         ui.interact(area, title_id.with(("line", index)), Sense::hover())
             .widget_info(|| WidgetInfo::labeled(Role::Label, true, &line.accessible_name));
     }

@@ -19,7 +19,7 @@ use crate::{
     WatchEvent,
     follow::{SHORTEST_WAIT, follow},
     store::status_for_read_error,
-    types::Instruments,
+    types::{Account, Instruments},
 };
 
 enum InstrumentsSignal {
@@ -63,31 +63,43 @@ impl AccountFeed {
             let store = Arc::clone(&store);
             let notify = Arc::clone(&on_change);
             let inst_tx = inst_tx.clone();
-            tasks.push(tokio::spawn(async move {
-                while let Some(event) = watch.next().await {
-                    let signal = signal_for_instruments(stream, &event);
-                    let changed = {
-                        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                        let mut changed = guard.apply(stream, event);
-                        match &signal {
-                            Some(InstrumentsSignal::Forbidden) => {
-                                changed |= guard.apply_instruments_event(WatchEvent::Forbidden);
+            if stream == AccountStream::Link {
+                let link_client = Arc::clone(&client);
+                tasks.push(tokio::spawn(run_link_watch(
+                    link_client,
+                    watch,
+                    waits,
+                    store,
+                    notify,
+                    inst_tx,
+                )));
+            } else {
+                tasks.push(tokio::spawn(async move {
+                    while let Some(event) = watch.next().await {
+                        let signal = signal_for_instruments(stream, &event);
+                        let changed = {
+                            let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut changed = guard.apply(stream, event);
+                            match &signal {
+                                Some(InstrumentsSignal::Forbidden) => {
+                                    changed |= guard.apply_instruments_event(WatchEvent::Forbidden);
+                                }
+                                Some(InstrumentsSignal::Removed) => {
+                                    changed |= guard.apply_instruments_event(WatchEvent::Removed);
+                                }
+                                _ => {}
                             }
-                            Some(InstrumentsSignal::Removed) => {
-                                changed |= guard.apply_instruments_event(WatchEvent::Removed);
-                            }
-                            _ => {}
+                            changed
+                        };
+                        if let Some(sig) = signal {
+                            let _ = inst_tx.send(sig);
                         }
-                        changed
-                    };
-                    if let Some(sig) = signal {
-                        let _ = inst_tx.send(sig);
+                        if changed {
+                            notify();
+                        }
                     }
-                    if changed {
-                        notify();
-                    }
-                }
-            }));
+                }));
+            }
         }
 
         tasks.push(tokio::spawn(run_instruments(
@@ -112,6 +124,108 @@ impl Drop for AccountFeed {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
+        }
+    }
+}
+
+async fn run_link_watch<T: Transport + Send + Sync + 'static>(
+    client: Arc<Client<T>>,
+    mut watch: crate::Follow,
+    waits: Waits,
+    store: Arc<Mutex<AccountStore>>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    inst_tx: mpsc::UnboundedSender<InstrumentsSignal>,
+) {
+    type AccountProbe = Pin<Box<dyn Future<Output = Result<Account, ClientError>> + Send>>;
+
+    let start_probe = |client: &Arc<Client<T>>, account: &str| -> AccountProbe {
+        let client = Arc::clone(client);
+        let target = account.to_owned();
+        Box::pin(async move { client.account(&target).await })
+    };
+
+    let mut probe: Option<AccountProbe> = None;
+    let mut probe_account = String::new();
+    let mut probe_backoff = waits.first;
+    let mut probe_retry_armed = false;
+    let probe_retry = sleep(Duration::ZERO);
+    tokio::pin!(probe_retry);
+
+    loop {
+        tokio::select! {
+            event = watch.next() => {
+                let Some(event) = event else {
+                    return;
+                };
+                // Any watch event supersedes an earlier open-session link probe.
+                probe = None;
+                probe_retry_armed = false;
+
+                let is_open = matches!(event, WatchEvent::Open);
+                let signal = signal_for_instruments(AccountStream::Link, &event);
+                let (changed, needs_probe) = {
+                    let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut changed = guard.apply(AccountStream::Link, event);
+                    match &signal {
+                        Some(InstrumentsSignal::Forbidden) => {
+                            changed |= guard.apply_instruments_event(WatchEvent::Forbidden);
+                        }
+                        Some(InstrumentsSignal::Removed) => {
+                            changed |= guard.apply_instruments_event(WatchEvent::Removed);
+                        }
+                        _ => {}
+                    }
+                    let probe_target = if is_open {
+                        let view = guard.view();
+                        (view.link.value.is_some()
+                            && matches!(
+                                view.link.status,
+                                StreamStatus::LinkLost { .. } | StreamStatus::NotAvailable { .. }
+                            ))
+                        .then_some(view.account)
+                    } else {
+                        None
+                    };
+                    (changed, probe_target)
+                };
+                if let Some(sig) = signal {
+                    let _ = inst_tx.send(sig);
+                }
+                if changed {
+                    notify();
+                }
+                if let Some(account) = needs_probe {
+                    probe_account = account;
+                    probe_backoff = waits.first;
+                    probe = Some(start_probe(&client, &probe_account));
+                }
+            }
+            res = async { probe.as_mut().expect("guarded by probe.is_some()").await }, if probe.is_some() => {
+                probe = None;
+                match res {
+                    Ok(account) => {
+                        if account.link.is_none() {
+                            let changed = {
+                                let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.clear_stale_link()
+                            };
+                            if changed {
+                                notify();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(delay) = retry_wait(&error, &mut probe_backoff, waits) {
+                            probe_retry.as_mut().reset(Instant::now() + delay);
+                            probe_retry_armed = true;
+                        }
+                    }
+                }
+            }
+            () = &mut probe_retry, if probe_retry_armed => {
+                probe_retry_armed = false;
+                probe = Some(start_probe(&client, &probe_account));
+            }
         }
     }
 }
@@ -171,7 +285,7 @@ async fn run_instruments<T: Transport + Send + Sync + 'static>(
                 match res {
                     Ok(instruments) => {
                         backoff = waits.first;
-                        let changed = {
+                        let applied = {
                             let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
                             let applied = guard.apply_instruments(Ok(instruments));
                             if applied && let Some(cause) = link_lost {
@@ -182,8 +296,11 @@ async fn run_instruments<T: Transport + Send + Sync + 'static>(
                             }
                             applied
                         };
-                        if changed {
+                        if applied {
                             notify();
+                            if refresh {
+                                fetch = Some(start_fetch(&client, &account));
+                            }
                         }
                     }
                     Err(error) => {

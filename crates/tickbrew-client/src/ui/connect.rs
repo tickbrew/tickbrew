@@ -5,7 +5,7 @@ use egui::{
 
 use crate::{
     branding::paint_symbol,
-    state::{Action, AppState, ConnectionState},
+    state::{Action, AppState, ConnectionState, ReconnectAttempt},
     theme::Theme,
 };
 
@@ -108,14 +108,18 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                     let enter_pressed = (server_edit.lost_focus() || token_edit.lost_focus())
                         && ui.input(|i| i.key_pressed(Key::Enter));
 
-                    // Show form validation error first, else connection error cause if failed.
-                    let form_error = state.connect_form_error.as_deref().or(
-                        if let ConnectionState::Failed { cause, .. } = &state.connection {
-                            Some(cause.as_str())
-                        } else {
-                            None
-                        },
-                    );
+                    // Show form validation error first, else connection or reconnect failure cause.
+                    let form_error = state
+                        .connect_form_error
+                        .as_deref()
+                        .or(match &state.reconnect_attempt {
+                            ReconnectAttempt::Failed { cause, .. } => Some(cause.as_str()),
+                            _ => None,
+                        })
+                        .or(match &state.connection {
+                            ConnectionState::Failed { cause, .. } => Some(cause.as_str()),
+                            _ => None,
+                        });
                     if let Some(cause) = form_error {
                         ui.label(
                             RichText::new(cause)
@@ -124,11 +128,18 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                         );
                     }
 
-                    let connecting = matches!(state.connection, ConnectionState::Connecting { .. });
-                    let primary_label = match state.connection {
-                        ConnectionState::Connecting { .. } => "Connecting...",
-                        ConnectionState::Failed { .. } => "Retry",
-                        _ => "Connect",
+                    let connecting = matches!(state.connection, ConnectionState::Connecting { .. })
+                        || matches!(state.reconnect_attempt, ReconnectAttempt::Connecting { .. });
+                    let failed = matches!(state.connection, ConnectionState::Failed { .. })
+                        || matches!(state.reconnect_attempt, ReconnectAttempt::Failed { .. });
+                    let can_retry =
+                        failed && state.can_retry_same_server(&state.connect_server_input);
+                    let primary_label = if connecting {
+                        "Connecting..."
+                    } else if can_retry {
+                        "Retry"
+                    } else {
+                        "Connect"
                     };
 
                     ui.horizontal(|ui| {
@@ -145,10 +156,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState, theme: &Theme, actions: &mut Vec<
                             .min_size(vec2(theme.sizes.panic_slot_width, theme.sizes.input_height)),
                         );
                         if connect_resp.clicked() || (enter_pressed && !connecting) {
-                            actions.push(Action::SubmitConnect {
-                                server: state.connect_server_input.clone(),
-                                token: state.connect_token_input.clone(),
-                            });
+                            if can_retry && state.connect_token_input.trim().is_empty() {
+                                actions.push(Action::RetryConnect);
+                            } else {
+                                actions.push(Action::SubmitConnect {
+                                    server: state.connect_server_input.clone(),
+                                    token: state.connect_token_input.clone(),
+                                });
+                            }
                         }
 
                         let offline_resp = ui.add(

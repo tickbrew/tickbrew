@@ -150,8 +150,8 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
 ### Account `adapter:/<adapter>/<broker>/<environment>/<account>`
 - read → `{"path":"adapter:/sim/TickBrew/sim/SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim",
   "account":"SIM-001","owner":"alice","oms":"netting","currency":"USD","grants":[{"user":"bob","rights":["read"]}]}`
-  (`account` is the number the broker shows; `grants` only for the owner). With a venue link, `"link"` too
-  (§ `<account>/link`).
+  (`account` is the number the broker shows; `grants` only for the owner). When the account has a link, `"link"`
+  too (§ `<account>/link`).
 - exec `{"op":"grant","user":"bob","rights":["read"]}` → `200 {"path":...,"grants":[...]}` (owner only).
 - exec `{"op":"revoke","user":"bob"}` → `200 {"path":...,"grants":[...]}` (owner only).
 - exec `{"op":"panic_close","command_id":"<uuid>"}` → `200` with the actions and their outcomes (§ Panic close).
@@ -163,15 +163,19 @@ gone (`404`), without aliases. Every record carries `path`, the canonical name o
 - watch → the last balance first (when known), then `{"type":"balance", ...}` on every change.
 
 ### `<account>/link`
-The engine's link to the broker, so that a reader knows how old the account's picture can be. Only an account with a
-venue link has one; a simulated account never does.
+The engine's link to the broker, so that a reader knows how old the account's picture can be. The engine reports it
+only for an account with a venue link; a simulated account has none until the Gateway loses its engine (below).
 - read → `{"path":<account name>,"state":"current","connected":true,"ts_event":…}`; `404` `not_found` until the
-  engine reported one. `state`: `current` (the engine knows what the venue knows), `catching_up` (something may be
+  account has one. `state`: `current` (the engine knows what the venue knows), `catching_up` (something may be
   missing), `incomplete` (a difference is known and retrying cannot fix it) or `unknown` (below). `connected`: whether
   the venue link is up. The two are reported as the engine says them. `ts_event`: when the engine saw the change.
 - watch → the last value first (when known), then `{"type":"link", ...}` with the same fields on every change.
-- With the engine link lost the Gateway knows nothing: every known link becomes `state` `unknown` and `connected`
-  `false`, keeping its last `ts_event`, until a new engine connection reports it again.
+- With the engine link lost the Gateway knows nothing: every account reports `state` `unknown` and `connected`
+  `false`. Only the Gateway reports `unknown`, and only for the loss of its engine.
+  - A venue link keeps its last `ts_event`.
+  - An account without a venue link gets one, with the time of the loss as `ts_event`.
+  - It lasts until the Gateway has an engine link again. Today the Gateway does not connect again after a loss, so
+    that takes a Gateway restart.
 - Right: `read` on the account, like `<account>/balance`.
 - When the account has a link, the read bodies of the account, `<account>/orders`, `<account>/positions` and
   `<account>/raw_positions` carry `"link":{"state","connected","ts_event"}`; they omit it otherwise. Their watch
@@ -203,7 +207,8 @@ venue link has one; a simulated account never does.
   `read` with `conflate_ms` is `400` `invalid` ("conflate_ms applies to watch only").
 
 ### `<account>/orders`
-- read → `{"orders":[<order>...]}` in submission order, plus `"link"` with a venue link (§ `<account>/link`).
+- read → `{"orders":[<order>...]}` in submission order, plus `"link"` when the account has one
+  (§ `<account>/link`).
 - watch → first `{"type":"snapshot","orders":[...]}`, then `{"type":"order_update","order":<order>}` on every
   change of an order or of one of its commands.
 - exec `{"op":"submit","command_id":"<uuid>","instrument":"cfd/SYN","side":"buy","order_type":"stop_limit",
@@ -467,7 +472,7 @@ record follows its own events.
 
 ### `<account>/positions`
 - read → `{"positions":[<position>...]}`, one record per position cycle, open and closed, in opening order, plus
-  `"link"` with a venue link (§ `<account>/link`).
+  `"link"` when the account has one (§ `<account>/link`).
 - watch → first `{"type":"snapshot","positions":[...]}`, then `{"type":"position_update","position":<position>}` on
   every change.
 - Right: `read` on the account, like orders.
@@ -502,7 +507,7 @@ record follows its own events.
 
 ### `<account>/raw_positions`
 - read and watch, as `<account>/positions` on a `raw` account: the real positions in that form, in both
-  `position_mode` values. The read body carries `"link"` with a venue link (§ `<account>/link`). Right: `read`.
+  `position_mode` values. The read body carries `"link"` when the account has one (§ `<account>/link`). Right: `read`.
 
 ### Virtual positions
 

@@ -23,6 +23,48 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkGroupColor {
+    pub name: &'static str,
+    pub hex: &'static str,
+    pub color: Color32,
+}
+
+/// Theme link-group color palette: at least six colors readable on both dark and light surfaces,
+/// with the first group keeping `#3b82f6`.
+pub const LINK_GROUP_COLORS: &[LinkGroupColor] = &[
+    LinkGroupColor {
+        name: "blue",
+        hex: "#3b82f6",
+        color: Color32::from_rgb(0x3B, 0x82, 0xF6),
+    },
+    LinkGroupColor {
+        name: "orange",
+        hex: "#ea580c",
+        color: Color32::from_rgb(0xEA, 0x58, 0x0C),
+    },
+    LinkGroupColor {
+        name: "green",
+        hex: "#16a34a",
+        color: Color32::from_rgb(0x16, 0xA3, 0x4A),
+    },
+    LinkGroupColor {
+        name: "red",
+        hex: "#ef4444",
+        color: Color32::from_rgb(0xEF, 0x44, 0x44),
+    },
+    LinkGroupColor {
+        name: "purple",
+        hex: "#8b5cf6",
+        color: Color32::from_rgb(0x8B, 0x5C, 0xF6),
+    },
+    LinkGroupColor {
+        name: "teal",
+        hex: "#0d9488",
+        color: Color32::from_rgb(0x0D, 0x94, 0x88),
+    },
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeColors {
     pub background: Color32,
@@ -45,6 +87,7 @@ pub struct ThemeColors {
     pub chart_grid: Color32,
     pub crosshair_label_bg: Color32,
     pub crosshair_label_text: Color32,
+    pub link_group_palette: &'static [LinkGroupColor],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +123,8 @@ pub struct ThemeSizes {
     pub input_height: f32,
     pub min_tile_size: f32,
     pub tab_close_icon_size: f32,
+    pub swatch_size: f32,
+    pub swatch_dot_radius: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +204,7 @@ impl Theme {
                 chart_grid: Color32::from_rgb(0x1F, 0x23, 0x2E),
                 crosshair_label_bg: Color32::from_rgb(0x36, 0x3A, 0x45),
                 crosshair_label_text: ON_ACCENT,
+                link_group_palette: LINK_GROUP_COLORS,
             },
             sizes: Self::default_sizes(),
             spacing: Self::default_spacing(),
@@ -191,6 +237,7 @@ impl Theme {
                 chart_grid: Color32::from_rgb(0xF0, 0xF2, 0xF5),
                 crosshair_label_bg: Color32::from_rgb(0x13, 0x17, 0x22),
                 crosshair_label_text: ON_ACCENT,
+                link_group_palette: LINK_GROUP_COLORS,
             },
             sizes: Self::default_sizes(),
             spacing: Self::default_spacing(),
@@ -230,8 +277,10 @@ impl Theme {
             strip_height: 22.0,
             tag_height: 17.0,
             input_height: 28.0,
-            min_tile_size: 120.0,
+            min_tile_size: 220.0,
             tab_close_icon_size: 8.0,
+            swatch_size: 18.0,
+            swatch_dot_radius: 6.0,
         }
     }
 

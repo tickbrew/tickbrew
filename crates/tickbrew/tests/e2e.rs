@@ -2580,6 +2580,62 @@ fn next_position_update(ws: &mut Ws, pred: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
+/// S6: a Gateway that lost its engine says so for every account, also a simulated one, which has no venue link.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_engine_makes_the_link_of_a_simulated_account_unknown() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = Server::real(None);
+    let (alice, bob) = ("dev-alice", "dev-bob");
+    let account = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
+    let path = "adapter:/sim/TickBrew/sim/SIM-001";
+    let link = format!("{account}/link");
+    let unix_ns = || {
+        u64::try_from(
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .expect("clock after 1970")
+                .as_nanos(),
+        )
+        .unwrap()
+    };
+    assert_eq!(server.get(&link, Some(alice)).0, 404);
+    let mut early = server.ws(&link, alice);
+
+    let before = unix_ns();
+    kill_engine_of(&server);
+    let message = early.next_of_type("link", Duration::from_secs(5));
+    let after = unix_ns();
+    let ts = message["ts_event"].as_u64().unwrap();
+    assert!((before..=after).contains(&ts), "time of the loss: {ts}");
+    let told = json!({"type":"link","path":path,"state":"unknown","connected":false,"ts_event":ts});
+    assert_eq!(message, told);
+
+    assert_eq!(
+        server.get(&link, Some(alice)),
+        (
+            200,
+            json!({"path":path,"state":"unknown","connected":false,"ts_event":ts})
+        )
+    );
+    let mut late = server.ws(&link, alice);
+    assert_eq!(late.next_of_type("link", Duration::from_secs(5)), told);
+    let lost = json!({"state":"unknown","connected":false,"ts_event":ts});
+    for below in ["", "/orders", "/positions", "/raw_positions"] {
+        let (status, body) = server.get(&format!("{account}{below}"), Some(alice));
+        assert_eq!((status, &body["link"]), (200, &lost), "{below}: {body}");
+    }
+    assert_eq!(server.get(&link, Some(bob)).0, 403);
+
+    let cli = cli_run(server.addr, alice, &["read", &format!("{path}/link")]);
+    assert_eq!(cli.status.code(), Some(0), "{cli:?}");
+    assert!(cli.stderr.is_empty(), "{cli:?}");
+    assert_eq!(
+        one_json_line(&cli.stdout, "stdout"),
+        json!({"path":path,"state":"unknown","connected":false,"ts_event":ts})
+    );
+}
+
 #[test]
 fn a_simulated_account_has_no_venue_link() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

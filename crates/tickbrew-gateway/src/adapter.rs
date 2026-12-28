@@ -4327,6 +4327,140 @@ mod netting_tests {
     }
 
     #[tokio::test]
+    async fn a_lost_engine_link_is_told_once_for_an_account_without_a_venue_link() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        // Before any loss a simulated account has no link at all.
+        let missing = f
+            .adapter
+            .read(&caller, &format!("{BASE}/link"), "")
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status.as_u16(), 404);
+        for body in f.bodies_with_link().await {
+            assert!(body.get("link").is_none(), "{body}");
+        }
+        let mut early = f.watch("link").await;
+        assert!(early.initial.is_empty());
+
+        let before = crate::orders::now_ns();
+        f.lose_link().await;
+        let after = crate::orders::now_ns();
+
+        let message = early.rx.try_recv().expect("the loss is published");
+        let ts = message["ts_event"].as_u64().unwrap();
+        assert!((before..=after).contains(&ts), "time of the loss: {ts}");
+        assert_eq!(*message, link_message("unknown", false, ts));
+        assert!(early.rx.try_recv().is_err(), "published once");
+        assert_eq!(
+            f.read("link").await,
+            json!({"path":ACCOUNT,"state":"unknown","connected":false,"ts_event":ts})
+        );
+        let mut late = f.watch("link").await;
+        assert_eq!(late.initial, vec![link_message("unknown", false, ts)]);
+        let lost = json!({"state":"unknown","connected":false,"ts_event":ts});
+        for body in f.bodies_with_link().await {
+            assert_eq!(body["link"], lost, "{body}");
+        }
+
+        f.directory.links_lost();
+        assert!(early.rx.try_recv().is_err(), "a second call is silent");
+        assert!(late.rx.try_recv().is_err(), "a second call is silent");
+        assert_eq!(f.directory.link("SIM-001"), Some(lost));
+    }
+
+    #[tokio::test]
+    async fn a_new_engine_connection_ends_the_link_told_at_a_loss() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        f.lose_link().await;
+        assert_eq!(f.read("link").await["state"], "unknown");
+
+        f.reconnect().await;
+        f.engine(&[]).await;
+        let missing = f
+            .adapter
+            .read(&caller, &format!("{BASE}/link"), "")
+            .await
+            .unwrap_err();
+        assert_eq!(missing.status.as_u16(), 404);
+        for body in f.bodies_with_link().await {
+            assert!(body.get("link").is_none(), "{body}");
+        }
+        let mut watch = f.watch("link").await;
+        assert!(watch.initial.is_empty());
+
+        // The next loss is told again, with its own time.
+        let before = crate::orders::now_ns();
+        f.lose_link().await;
+        let message = watch.rx.try_recv().expect("the loss is published");
+        let ts = message["ts_event"].as_u64().unwrap();
+        assert!(ts >= before, "time of the second loss: {ts}");
+        assert_eq!(*message, link_message("unknown", false, ts));
+    }
+
+    #[tokio::test]
+    async fn the_link_told_at_a_loss_follows_renames_before_and_after_it() {
+        let mut f = Fixture::new().await;
+        let caller = Caller {
+            user: "alice".into(),
+        };
+        let rename = |directory: &Directory, number: &str| {
+            let info = tickbrew_proto::AccountInfo {
+                account: "SIM-001".into(),
+                adapter: "sim".into(),
+                broker: "TickBrew".into(),
+                environment: "sim".into(),
+                number: number.into(),
+                oms: "hedging".into(),
+                currency: "USD".into(),
+            };
+            directory.announce(&info, &[]);
+        };
+        rename(&f.directory, "BEFORE");
+        let before_path = "adapter:/sim/TickBrew/sim/BEFORE";
+        let mut watch = f
+            .adapter
+            .watch(&caller, "/sim/TickBrew/sim/BEFORE/link")
+            .await
+            .unwrap();
+
+        f.lose_link().await;
+        let message = watch.rx.try_recv().expect("the loss is published");
+        let ts = message["ts_event"].as_u64().unwrap();
+        assert_eq!(
+            *message,
+            json!({"type":"link","path":before_path,"state":"unknown","connected":false,"ts_event":ts})
+        );
+        assert!(watch.rx.try_recv().is_err(), "published once");
+
+        rename(&f.directory, "AFTER");
+        let after_path = "adapter:/sim/TickBrew/sim/AFTER";
+        assert_eq!(
+            f.adapter
+                .read(&caller, "/sim/TickBrew/sim/AFTER/link", "")
+                .await
+                .unwrap(),
+            json!({"path":after_path,"state":"unknown","connected":false,"ts_event":ts})
+        );
+        let renamed = f
+            .adapter
+            .watch(&caller, "/sim/TickBrew/sim/AFTER/link")
+            .await
+            .unwrap();
+        assert_eq!(
+            renamed.initial,
+            vec![
+                json!({"type":"link","path":after_path,"state":"unknown","connected":false,"ts_event":ts})
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn the_link_follows_an_account_rename() {
         let mut f = Fixture::new().await;
         let caller = Caller {

@@ -10,11 +10,11 @@ use crate::{
     config::CliConfig,
     gateway::GatewayWorker,
     layout::{
-        arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
-        tree_has_container_in_tabs, tree_to_arrangement_with_prev,
+        arrangement_to_tree, capture_active_views, pane_sizes_from_tree, restore_active_views,
+        stabilize_weights, tree_has_container_in_tabs, tree_to_arrangement_with_prev,
     },
     rules::{ViewBuildCounts, ViewCache, interval_ns, required_quote_instruments},
-    state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
+    state::{Action, AppState, ConnectRequest, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
     ui::{self, chart::Charts},
 };
@@ -109,12 +109,12 @@ impl TickBrewApp {
         if outcome.tree_needs_rebuild {
             self.rebuild_tree(outcome.focus_view.as_deref());
         }
-        if let Some((server, token)) = outcome.connect_request {
-            self.start_connect(server, token, ctx);
+        if let Some(req) = outcome.connect_request {
+            self.start_connect(req, ctx);
         }
     }
 
-    fn start_connect(&mut self, server: String, token: String, ctx: Option<&egui::Context>) {
+    fn start_connect(&mut self, req: ConnectRequest, ctx: Option<&egui::Context>) {
         let Some(worker) = self.worker.as_mut() else {
             return;
         };
@@ -122,7 +122,7 @@ impl TickBrewApp {
             Some(ctx) => Arc::new(move || ctx.request_repaint()),
             None => Arc::new(|| {}),
         };
-        worker.connect(server, token, repaint);
+        worker.connect(req.server, req.token, req.preserve_session, repaint);
     }
 
     fn rebuild_tree(&mut self, focus_view: Option<&str>) {
@@ -133,8 +133,12 @@ impl TickBrewApp {
     }
 
     fn drain_gateway_events(&mut self) {
+        let current_session = match &self.state.connection {
+            ConnectionState::Connected { server, user } => Some((server.as_str(), user.as_str())),
+            _ => None,
+        };
         let events = match self.worker.as_mut() {
-            Some(worker) => worker.drain_events(),
+            Some(worker) => worker.drain_events(current_session),
             None => Vec::new(),
         };
         for event in events {
@@ -154,6 +158,7 @@ impl TickBrewApp {
         }
 
         let Some(worker) = self.worker.as_mut() else {
+            self.state.note_stream_health();
             self.state.apply_pending_rebind_if_ready(now);
             return;
         };
@@ -169,8 +174,20 @@ impl TickBrewApp {
 
         // Read AccountFeed::view() once for this frame.
         let account_view = worker.snapshot_account(&account);
+        let account = if let Some(view) = account_view.as_ref()
+            && view.account != account
+        {
+            let new_account = view.account.clone();
+            worker.follow_account_rename(&account, &new_account);
+            self.state
+                .follow_account_rename(&account, &new_account, now);
+            new_account
+        } else {
+            account
+        };
         self.state.live_data.account_path = Some(account.clone());
         self.state.live_data.account_view = account_view;
+        self.state.note_stream_health();
 
         // Apply any pending account-switch rebinding once the new account's instruments arrive.
         self.state.apply_pending_rebind_if_ready(now);
@@ -202,12 +219,13 @@ impl TickBrewApp {
             .collect();
     }
 
-    fn sync_tree_to_workspace(&mut self) {
+    fn sync_tree_to_workspace(&mut self, dragged_view: Option<&str>) {
         let Some(window) = self.state.workspace.layout.windows.first() else {
             return;
         };
         let needs_rebuild = tree_has_container_in_tabs(&self.tree);
-        let mut candidate = tree_to_arrangement_with_prev(&self.tree, Some(&window.arrangement));
+        let mut candidate =
+            tree_to_arrangement_with_prev(&self.tree, Some(&window.arrangement), dragged_view);
         if stabilize_weights(&window.arrangement, &mut candidate) {
             self.apply_action(
                 Action::ApplyArrangement {
@@ -273,6 +291,7 @@ impl TickBrewApp {
             &mut actions,
         );
         self.charts.retain(&self.state.workspace.layout.views);
+        self.state.set_pane_sizes(pane_sizes_from_tree(&self.tree));
         ui::search::show(
             ui,
             &mut self.state,
@@ -301,7 +320,7 @@ impl TickBrewApp {
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         if tile_outcome.tile_dropped || (self.pending_resize_commit && !pointer_down) {
             self.pending_resize_commit = false;
-            self.sync_tree_to_workspace();
+            self.sync_tree_to_workspace(tile_outcome.dropped_view.as_deref());
         }
 
         for action in actions {

@@ -6,20 +6,23 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    AccountView, ArrangementNode, BarsView, QuoteView, View, WORKSPACE_SCHEMA, Workspace,
-    WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, BarsView, QuoteView, SplitAxis, View, WORKSPACE_SCHEMA,
+    Workspace, WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
     config::{CliConfig, config_base_dir},
     gateway::GatewayEvent,
-    layout::{largest_tabs_path, tabs_path_for_view},
+    layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
     rules::{
-        OrderFilter, QuoteFlashState, account_of_instrument, extract_group_symbol_targets,
-        initial_selected_account, rebind_ops_for_account, unbind_other_account_ops,
-        watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
+        OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
+        can_follow_link_group, canonical_instrument_path, extract_group_symbol_targets,
+        extract_view_symbol_targets, initial_selected_account, is_account_view_healthy,
+        is_engine_link_lost, kind_symbol_of_instrument, next_link_group_color, next_link_group_id,
+        parse_watchlist_symbols, rebind_ops_for_account, rebind_view_ops_for_account,
+        unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
-    theme::ThemeMode,
+    theme::{LINK_GROUP_COLORS, ThemeMode},
 };
 
 pub const INTERVALS: &[&str] = &["1m", "5m", "15m", "1h", "4h", "1D"];
@@ -77,6 +80,7 @@ pub struct LiveData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SymbolSearchTarget {
     BindLinkGroup { group_id: String },
+    BindView { view_id: String },
     AddToWatchlist { view_id: String },
 }
 
@@ -94,6 +98,21 @@ pub enum ConnectionState {
     Connecting { server: String },
     Connected { server: String, user: String },
     Failed { server: String, cause: String },
+}
+
+/// State of a manual reconnect attempt made to the same server with the same token while a session
+/// already exists (preserving the session, its marked rows, and its automatic reconnection).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ReconnectAttempt {
+    #[default]
+    Idle,
+    Connecting {
+        server: String,
+    },
+    Failed {
+        server: String,
+        cause: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +139,11 @@ pub enum Action {
         view_id: String,
         link_group: Option<String>,
     },
+    CreateLinkGroup {
+        view_id: String,
+        color: Option<String>,
+    },
+    SelectLinkGroup(String),
     SetInterval {
         interval: String,
     },
@@ -162,13 +186,41 @@ pub enum Action {
     SetOrderFilter(OrderFilter),
 }
 
+pub struct ConnectRequest {
+    pub server: String,
+    pub token: String,
+    pub preserve_session: bool,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("server", &self.server)
+            .field("token", &"<redacted>")
+            .field("preserve_session", &self.preserve_session)
+            .finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DispatchOutcome {
     pub tree_needs_rebuild: bool,
     pub focus_view: Option<String>,
-    pub connect_request: Option<(String, String)>,
+    pub connect_request: Option<ConnectRequest>,
     pub theme_changed: bool,
     pub feeds_reset: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AccountRebindTargets {
+    groups: BTreeMap<String, String>,
+    views: BTreeMap<String, String>,
+}
+
+impl AccountRebindTargets {
+    fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.views.is_empty()
+    }
 }
 
 pub struct AppState {
@@ -181,6 +233,7 @@ pub struct AppState {
     pub active_link_group: Option<String>,
     pub interval: String,
     pub connection: ConnectionState,
+    pub reconnect_attempt: ReconnectAttempt,
     pub accounts: Vec<AccountOption>,
     pub selected_account: Option<String>,
     pub show_connect_form: bool,
@@ -189,6 +242,7 @@ pub struct AppState {
     pub connect_form_error: Option<String>,
     pub explicit_workspace_path: Option<PathBuf>,
     pub workspace_base_dir: Option<PathBuf>,
+    pub moved_aside: Option<(PathBuf, String)>,
     pub previous_workspace_notice: Option<String>,
     pub save_debounce: Duration,
     pub live_data: LiveData,
@@ -197,9 +251,14 @@ pub struct AppState {
     pub symbol_search: Option<SymbolSearchState>,
     pub quote_flashes: QuoteFlashState,
     pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
-    pending_account_rebind: Option<(String, BTreeMap<String, String>)>,
+    pending_account_rebind: Option<(String, AccountRebindTargets)>,
     loaded_workspace_owner: Option<(String, String)>,
+    last_connect_server: Option<String>,
     last_connect_token: Option<String>,
+    session_token: Option<String>,
+    pending_connect_token: Option<String>,
+    connect_form_from_reconnect_failure: bool,
+    pane_sizes: BTreeMap<String, (f32, f32)>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -211,6 +270,7 @@ impl std::fmt::Debug for AppState {
             .field("save_blocked", &self.save_blocked)
             .field("theme_mode", &self.theme_mode)
             .field("connection", &self.connection)
+            .field("reconnect_attempt", &self.reconnect_attempt)
             .field("selected_account", &self.selected_account)
             .field("connect_token_input", &"<redacted>")
             .finish()
@@ -252,6 +312,7 @@ impl AppState {
         let active_link_group = workspace.layout.link_groups.first().map(|g| g.id.clone());
         let interval = read_chart_interval(&workspace).unwrap_or_else(|| "1m".to_owned());
         let has_token = config.token.as_ref().is_some_and(|t| !t.is_empty());
+        let last_connect_server = has_token.then(|| config.server.trim().to_owned());
 
         Self {
             workspace,
@@ -263,6 +324,7 @@ impl AppState {
             active_link_group,
             interval,
             connection: ConnectionState::Disconnected,
+            reconnect_attempt: ReconnectAttempt::Idle,
             accounts: Vec::new(),
             selected_account: None,
             show_connect_form: !has_token,
@@ -271,6 +333,7 @@ impl AppState {
             connect_form_error: None,
             explicit_workspace_path: config.workspace_path,
             workspace_base_dir: None,
+            moved_aside: None,
             previous_workspace_notice: None,
             save_debounce: Duration::from_secs(1),
             live_data: LiveData::default(),
@@ -281,7 +344,12 @@ impl AppState {
             clock_override: None,
             pending_account_rebind: None,
             loaded_workspace_owner: None,
+            last_connect_server,
             last_connect_token: config.token,
+            session_token: None,
+            pending_connect_token: None,
+            connect_form_from_reconnect_failure: false,
+            pane_sizes: BTreeMap::new(),
         }
     }
 
@@ -351,6 +419,46 @@ impl AppState {
             .is_some_and(|(target, _)| self.selected_account.as_deref() == Some(target.as_str()))
     }
 
+    /// True when `view_id` (or its link group) has a symbol awaiting rebind after an account switch.
+    pub fn is_view_pending_rebind(&self, view_id: &str) -> bool {
+        let Some((target, targets)) = self.pending_account_rebind.as_ref() else {
+            return false;
+        };
+        if self.selected_account.as_deref() != Some(target.as_str()) {
+            return false;
+        }
+        let Some(view) = self.workspace.layout.views.iter().find(|v| v.id == view_id) else {
+            return false;
+        };
+        match view.link_group.as_deref() {
+            Some(group) => targets.groups.contains_key(group),
+            None => targets.views.contains_key(view_id),
+        }
+    }
+
+    fn pending_symbol_target_of(&self, view_id: &str) -> Option<String> {
+        let (target, targets) = self.pending_account_rebind.as_ref()?;
+        if self.selected_account.as_deref() != Some(target.as_str()) {
+            return None;
+        }
+        let view = self
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)?;
+        match view.link_group.as_deref() {
+            Some(group) => targets.groups.get(group).cloned(),
+            None => targets.views.get(view_id).cloned(),
+        }
+        .or_else(|| {
+            self.workspace
+                .instrument_of(view_id)
+                .and_then(kind_symbol_of_instrument)
+                .map(str::to_owned)
+        })
+    }
+
     /// True when the active account's primary streams report `StreamStatus::LinkLost`.
     pub fn is_gateway_link_lost(&self) -> bool {
         let Some(view) = self.active_account_view() else {
@@ -366,6 +474,90 @@ impl AppState {
             view.balance.status,
             tickbrew_client_core::StreamStatus::LinkLost { .. }
         )
+    }
+
+    /// True when the Gateway reports `state == "unknown"` on `<account>/link` (engine link lost).
+    pub fn is_engine_link_lost(&self) -> bool {
+        self.active_account_view().is_some_and(is_engine_link_lost)
+    }
+
+    /// True when the active account's core streams are healthy (`orders`, `positions`, and
+    /// `balance` are `Current`, or `balance` has not been reported by the Gateway yet).
+    pub fn is_session_healthy(&self) -> bool {
+        self.active_account_view()
+            .is_some_and(is_account_view_healthy)
+    }
+
+    /// Records the last rendered screen dimensions `(width, height)` of each view's containing pane.
+    pub fn set_pane_sizes(&mut self, sizes: BTreeMap<String, (f32, f32)>) {
+        self.pane_sizes = sizes;
+    }
+
+    /// Clears a prior same-session manual reconnect failure whenever the preserved session is
+    /// healthy (level-triggered on orders, positions, and balance).
+    pub fn note_stream_health(&mut self) {
+        if !self.is_session_healthy() {
+            return;
+        }
+        if matches!(self.reconnect_attempt, ReconnectAttempt::Failed { .. }) {
+            self.reconnect_attempt = ReconnectAttempt::Idle;
+            if self.connect_form_from_reconnect_failure {
+                let same_server = match &self.connection {
+                    ConnectionState::Connected { server, .. } => {
+                        normalize_server(&self.connect_server_input) == normalize_server(server)
+                    }
+                    _ => false,
+                };
+                if same_server {
+                    self.show_connect_form = false;
+                }
+                self.connect_form_from_reconnect_failure = false;
+            }
+        }
+    }
+
+    fn last_submitted_credentials(&self) -> Option<(&str, &str)> {
+        let server = self.last_connect_server.as_deref()?;
+        let token = self.last_connect_token.as_deref()?;
+        if server.is_empty() || token.is_empty() {
+            return None;
+        }
+        Some((server, token))
+    }
+
+    fn is_same_session(&self, server: &str, token: &str) -> bool {
+        let ConnectionState::Connected {
+            server: current_server,
+            ..
+        } = &self.connection
+        else {
+            return false;
+        };
+        let Some(current_token) = self
+            .session_token
+            .as_deref()
+            .or(self.last_connect_token.as_deref())
+        else {
+            return false;
+        };
+        !token.is_empty()
+            && normalize_server(server) == normalize_server(current_server)
+            && token == current_token
+    }
+
+    pub fn can_retry_same_server(&self, server_input: &str) -> bool {
+        let Some((submitted_server, _)) = self.last_submitted_credentials() else {
+            return false;
+        };
+        let target = normalize_server(server_input);
+        if normalize_server(submitted_server) != target {
+            return false;
+        }
+        match (&self.connection, &self.reconnect_attempt) {
+            (_, ReconnectAttempt::Failed { server, .. })
+            | (ConnectionState::Failed { server, .. }, _) => normalize_server(server) == target,
+            _ => false,
+        }
     }
 
     pub fn display_clock(&self) -> (jiff::tz::TimeZone, jiff::civil::Date) {
@@ -397,14 +589,26 @@ impl AppState {
         if self.is_read_only() {
             return;
         }
-        let mut ops = rebind_ops_for_account(&self.workspace, &targets, &target_acc, &instruments);
+        let mut ops =
+            rebind_ops_for_account(&self.workspace, &targets.groups, &target_acc, &instruments);
+        ops.extend(rebind_view_ops_for_account(
+            &self.workspace,
+            &targets.views,
+            &target_acc,
+            &instruments,
+        ));
         for unbind_op in unbind_other_account_ops(&self.workspace, &target_acc) {
             let already_handled = match &unbind_op {
                 WorkspaceOp::Bind {
                     group: Some(g),
                     view: None,
                     ..
-                } => targets.contains_key(g),
+                } => targets.groups.contains_key(g),
+                WorkspaceOp::Bind {
+                    group: None,
+                    view: Some(v),
+                    ..
+                } => targets.views.contains_key(v),
                 _ => false,
             };
             if !already_handled {
@@ -417,13 +621,80 @@ impl AppState {
     }
 
     pub fn initial_connect_credentials(&self) -> Option<(String, String)> {
-        self.last_connect_token
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .map(|t| (self.connect_server_input.clone(), t.clone()))
+        self.last_submitted_credentials()
+            .map(|(server, token)| (server.to_owned(), token.to_owned()))
+    }
+
+    pub fn follow_account_rename(&mut self, old: &str, new: &str, now: Instant) {
+        if old == new {
+            return;
+        }
+        if self.selected_account.as_deref() == Some(old) {
+            self.selected_account = Some(new.to_owned());
+        }
+        if self.live_data.account_path.as_deref() == Some(old) {
+            self.live_data.account_path = Some(new.to_owned());
+        }
+        if let Some((target, _)) = self.pending_account_rebind.as_mut()
+            && target == old
+        {
+            *target = new.to_owned();
+        }
+        if self.accounts.iter().any(|a| a.path == new) {
+            self.accounts.retain(|a| a.path != old);
+        } else if let Some(acc) = self.accounts.iter_mut().find(|a| a.path == old) {
+            let (broker, env, name) = account_parts_from_path(new);
+            acc.path = new.to_owned();
+            if let Some(name) = name {
+                acc.title = name;
+            }
+            if broker.is_some() {
+                acc.broker = broker;
+            }
+            if env.is_some() {
+                acc.environment = env;
+            }
+        }
+
+        if !self.is_read_only() {
+            let mut ops = Vec::new();
+            for (group_id, instrument) in &self.workspace.live.bindings {
+                if account_of_instrument(instrument) == Some(old)
+                    && let Some(key) = kind_symbol_of_instrument(instrument)
+                {
+                    ops.push(WorkspaceOp::Bind {
+                        group: Some(group_id.clone()),
+                        view: None,
+                        instrument: Some(canonical_instrument_path(new, key)),
+                    });
+                }
+            }
+            for (view_id, live) in &self.workspace.live.views {
+                if let Some(instrument) = &live.instrument
+                    && account_of_instrument(instrument) == Some(old)
+                    && let Some(key) = kind_symbol_of_instrument(instrument)
+                    && self
+                        .workspace
+                        .layout
+                        .views
+                        .iter()
+                        .any(|v| v.id == *view_id && v.link_group.is_none())
+                {
+                    ops.push(WorkspaceOp::Bind {
+                        group: None,
+                        view: Some(view_id.clone()),
+                        instrument: Some(canonical_instrument_path(new, key)),
+                    });
+                }
+            }
+            if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
+                self.mark_dirty(now);
+            }
+        }
     }
 
     pub fn load_workspace_file(&mut self, path: PathBuf, owner: &str) {
+        self.moved_aside = None;
         match WorkspaceFile::load(&path) {
             Ok((file, WorkspaceLoad::Loaded(ws))) => {
                 self.workspace = ws;
@@ -467,8 +738,9 @@ impl AppState {
             Ok((file, WorkspaceLoad::MovedAside { moved_to, reason })) => {
                 self.workspace = Workspace::first(owner, "main");
                 self.workspace_file = Some(file);
+                self.moved_aside = Some((moved_to.clone(), reason.clone()));
                 self.workspace_status = WorkspaceStatus::MovedAside { moved_to, reason };
-                self.save_blocked = true;
+                self.save_blocked = false;
             }
             Err(err) => {
                 self.workspace = Workspace::first(owner, "main");
@@ -512,15 +784,63 @@ impl AppState {
         }
     }
 
-    pub fn active_link_group_symbol(&self) -> Option<&str> {
-        let group = self.active_link_group.as_deref()?;
-        let instrument = self.workspace.live.bindings.get(group)?;
+    pub fn link_group_symbol(&self, group_id: &str) -> Option<&str> {
+        let instrument = self.workspace.live.bindings.get(group_id)?;
         if let Some(selected) = self.selected_account.as_deref()
             && account_of_instrument(instrument) != Some(selected)
         {
             return None;
         }
         Some(display_symbol(instrument))
+    }
+
+    /// Returns a warning message when the open symbol search cannot apply to its target.
+    pub fn symbol_search_target_warning(&self) -> Option<&'static str> {
+        let search = self.symbol_search.as_ref()?;
+        if self.is_read_only() {
+            return Some("Workspace is read-only");
+        }
+        match &search.target {
+            SymbolSearchTarget::BindLinkGroup { group_id } => {
+                if self
+                    .workspace
+                    .layout
+                    .link_groups
+                    .iter()
+                    .any(|g| g.id == *group_id)
+                {
+                    None
+                } else {
+                    Some("No link group in workspace")
+                }
+            }
+            SymbolSearchTarget::BindView { view_id } => match self
+                .workspace
+                .layout
+                .views
+                .iter()
+                .find(|v| v.id == *view_id)
+            {
+                None => Some("Module is no longer open"),
+                Some(v) if v.link_group.is_some() => Some("Module is linked to a group"),
+                Some(_) => None,
+            },
+            SymbolSearchTarget::AddToWatchlist { view_id } => {
+                if self.workspace.layout.views.iter().any(|v| v.id == *view_id) {
+                    None
+                } else {
+                    Some("Module is no longer open")
+                }
+            }
+        }
+    }
+
+    fn clear_bind_view_search(&mut self, view_id: &str) {
+        if self.symbol_search.as_ref().is_some_and(
+            |s| matches!(&s.target, SymbolSearchTarget::BindView { view_id: id } if id == view_id),
+        ) {
+            self.symbol_search = None;
+        }
     }
 
     pub fn active_link_group_color(&self) -> Option<&str> {
@@ -566,8 +886,11 @@ impl AppState {
                     .as_deref()
                     .and_then(|vid| tabs_path_for_view(&window.arrangement, vid))
                     .unwrap_or_else(|| largest_tabs_path(&window.arrangement));
+                let target_tabs = tabs_at_path(&window.arrangement, &path)
+                    .map(|t| t.to_vec())
+                    .unwrap_or_default();
 
-                let link_group = if matches!(kind.as_str(), "chart" | "watchlist") {
+                let link_group = if can_follow_link_group(&kind) {
                     self.active_link_group.clone()
                 } else {
                     None
@@ -581,15 +904,34 @@ impl AppState {
                     settings: None,
                     extra: BTreeMap::new(),
                 };
-                if self
-                    .workspace
-                    .apply(&[WorkspaceOp::AddView {
+                let ops = if target_tabs.is_empty() {
+                    vec![WorkspaceOp::AddView {
                         view,
                         window: window_id,
                         path,
-                    }])
-                    .is_ok()
-                {
+                    }]
+                } else {
+                    let pane_size = target_tabs
+                        .iter()
+                        .find_map(|vid| self.pane_sizes.get(vid).copied());
+                    let axis = match pane_size {
+                        Some((w, h)) if h > w => SplitAxis::Vertical,
+                        _ => SplitAxis::Horizontal,
+                    };
+                    let arranged = split_tabs_at(&window.arrangement, &path, &new_id, axis);
+                    vec![
+                        WorkspaceOp::AddView {
+                            view,
+                            window: window_id.clone(),
+                            path,
+                        },
+                        WorkspaceOp::Arrange {
+                            window: window_id,
+                            arrangement: arranged,
+                        },
+                    ]
+                };
+                if self.workspace.apply(&ops).is_ok() {
                     self.active_view_id = Some(new_id.clone());
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
@@ -603,9 +945,24 @@ impl AppState {
                 }
                 if self
                     .workspace
-                    .apply(&[WorkspaceOp::RemoveView { id: view_id }])
+                    .apply(&[WorkspaceOp::RemoveView {
+                        id: view_id.clone(),
+                    }])
                     .is_ok()
                 {
+                    if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                        targets.views.remove(&view_id);
+                    }
+                    if self.symbol_search.as_ref().is_some_and(|s| {
+                        matches!(
+                            &s.target,
+                            SymbolSearchTarget::BindView { view_id: id }
+                                | SymbolSearchTarget::AddToWatchlist { view_id: id }
+                                if id == &view_id
+                        )
+                    }) {
+                        self.symbol_search = None;
+                    }
                     self.sync_derived_from_workspace();
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
@@ -619,16 +976,194 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
+                let view_info = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .find(|v| v.id == view_id)
+                    .map(|v| (v.kind.clone(), v.link_group.clone()));
+                let Some((view_kind, prev_group)) = view_info else {
+                    return outcome;
+                };
+                match link_group {
+                    None => {
+                        if prev_group.is_none() {
+                            return outcome;
+                        }
+                        let keeps_instrument = can_follow_link_group(&view_kind);
+                        let current_inst = keeps_instrument
+                            .then(|| self.workspace.instrument_of(&view_id).map(str::to_owned))
+                            .flatten();
+                        let mut bind_instrument = None;
+                        let mut pending_target = None;
+                        if keeps_instrument {
+                            match current_inst {
+                                Some(inst) => match self.selected_account.as_deref() {
+                                    Some(sel) if account_of_instrument(&inst) != Some(sel) => {
+                                        if self.is_pending_account_rebind() {
+                                            pending_target =
+                                                self.pending_symbol_target_of(&view_id);
+                                        }
+                                    }
+                                    _ => bind_instrument = Some(inst),
+                                },
+                                None if self.is_pending_account_rebind() => {
+                                    pending_target = self.pending_symbol_target_of(&view_id);
+                                }
+                                None => {}
+                            }
+                        }
+                        // Unlink first, then bind in the same apply (core rejects Bind on a linked view).
+                        let mut ops = vec![WorkspaceOp::SetView {
+                            id: view_id.clone(),
+                            settings: None,
+                            link_group: Some(None),
+                        }];
+                        if let Some(inst) = bind_instrument {
+                            ops.push(WorkspaceOp::Bind {
+                                group: None,
+                                view: Some(view_id.clone()),
+                                instrument: Some(inst),
+                            });
+                        }
+                        if self.workspace.apply(&ops).is_ok() {
+                            if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                if let Some(sym_key) = pending_target {
+                                    targets.views.insert(view_id, sym_key);
+                                } else {
+                                    targets.views.remove(&view_id);
+                                }
+                            }
+                            self.mark_dirty(now);
+                        }
+                    }
+                    Some(target_group) => {
+                        let had_unlinked_binding = prev_group.is_none()
+                            && self
+                                .workspace
+                                .live
+                                .views
+                                .get(&view_id)
+                                .is_some_and(|l| l.instrument.is_some());
+                        let mut ops = Vec::with_capacity(2);
+                        if had_unlinked_binding {
+                            ops.push(WorkspaceOp::Bind {
+                                group: None,
+                                view: Some(view_id.clone()),
+                                instrument: None,
+                            });
+                        }
+                        ops.push(WorkspaceOp::SetView {
+                            id: view_id.clone(),
+                            settings: None,
+                            link_group: Some(Some(target_group)),
+                        });
+                        if self.workspace.apply(&ops).is_ok() {
+                            if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                                targets.views.remove(&view_id);
+                            }
+                            self.clear_bind_view_search(&view_id);
+                            self.mark_dirty(now);
+                        }
+                    }
+                }
+            }
+
+            Action::CreateLinkGroup { view_id, color } => {
+                if self.is_read_only() {
+                    return outcome;
+                }
+                let Some(view) = self.workspace.layout.views.iter().find(|v| v.id == view_id)
+                else {
+                    return outcome;
+                };
+                if !can_follow_link_group(&view.kind) {
+                    return outcome;
+                }
+                let had_unlinked_binding = view.link_group.is_none()
+                    && self
+                        .workspace
+                        .live
+                        .views
+                        .get(&view_id)
+                        .is_some_and(|l| l.instrument.is_some());
+                let color_hex = match color {
+                    Some(c) => c,
+                    None => {
+                        next_link_group_color(&self.workspace.layout.link_groups, LINK_GROUP_COLORS)
+                            .hex
+                            .to_owned()
+                    }
+                };
+                let new_group_id = next_link_group_id(&self.workspace.layout.link_groups);
+                let current_inst = self.workspace.instrument_of(&view_id).map(str::to_owned);
+
+                let mut bind_instrument = None;
+                let mut pending_target = None;
+                match current_inst {
+                    Some(inst) => match self.selected_account.as_deref() {
+                        Some(sel) if account_of_instrument(&inst) != Some(sel) => {
+                            if self.is_pending_account_rebind() {
+                                pending_target = self.pending_symbol_target_of(&view_id);
+                            }
+                        }
+                        _ => bind_instrument = Some(inst),
+                    },
+                    None if self.is_pending_account_rebind() => {
+                        pending_target = self.pending_symbol_target_of(&view_id);
+                    }
+                    None => {}
+                }
+
+                let mut ops = Vec::with_capacity(4);
+                ops.push(WorkspaceOp::SetLinkGroup {
+                    id: new_group_id.clone(),
+                    color: Some(color_hex),
+                });
+                if had_unlinked_binding {
+                    ops.push(WorkspaceOp::Bind {
+                        group: None,
+                        view: Some(view_id.clone()),
+                        instrument: None,
+                    });
+                }
+                ops.push(WorkspaceOp::SetView {
+                    id: view_id.clone(),
+                    settings: None,
+                    link_group: Some(Some(new_group_id.clone())),
+                });
+                if let Some(inst) = bind_instrument {
+                    ops.push(WorkspaceOp::Bind {
+                        group: Some(new_group_id.clone()),
+                        view: None,
+                        instrument: Some(inst),
+                    });
+                }
+
+                if self.workspace.apply(&ops).is_ok() {
+                    self.active_link_group = Some(new_group_id.clone());
+                    if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                        targets.views.remove(&view_id);
+                        if let Some(sym_key) = pending_target {
+                            targets.groups.insert(new_group_id, sym_key);
+                        }
+                    }
+                    self.clear_bind_view_search(&view_id);
+                    self.sync_derived_from_workspace();
+                    self.mark_dirty(now);
+                }
+            }
+
+            Action::SelectLinkGroup(group_id) => {
                 if self
                     .workspace
-                    .apply(&[WorkspaceOp::SetView {
-                        id: view_id,
-                        settings: None,
-                        link_group: Some(link_group),
-                    }])
-                    .is_ok()
+                    .layout
+                    .link_groups
+                    .iter()
+                    .any(|g| g.id == group_id)
                 {
-                    self.mark_dirty(now);
+                    self.active_link_group = Some(group_id);
                 }
             }
 
@@ -637,43 +1172,40 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
-                let target_chart = self
-                    .active_view_id
-                    .as_deref()
-                    .and_then(|id| {
-                        self.workspace
-                            .layout
-                            .views
-                            .iter()
-                            .find(|v| v.id == id && v.kind == "chart")
-                    })
-                    .or_else(|| {
-                        self.workspace
-                            .layout
-                            .views
-                            .iter()
-                            .find(|v| v.kind == "chart")
-                    })
-                    .cloned();
-                if let Some(chart) = target_chart {
-                    let mut settings = chart.settings.unwrap_or_else(|| json!({}));
-                    if let Some(obj) = settings.as_object_mut() {
-                        obj.insert(
-                            "bars".to_owned(),
-                            json!({ "type": "time", "size": interval }),
-                        );
-                    }
-                    if self
-                        .workspace
-                        .apply(&[WorkspaceOp::SetView {
-                            id: chart.id,
+                let ops: Vec<WorkspaceOp> = self
+                    .workspace
+                    .layout
+                    .views
+                    .iter()
+                    .filter(|v| v.kind == "chart")
+                    .map(|chart| {
+                        let mut settings = chart.settings.clone().unwrap_or_else(|| json!({}));
+                        if let Some(obj) = settings.as_object_mut() {
+                            match obj
+                                .get_mut("bars")
+                                .and_then(serde_json::Value::as_object_mut)
+                            {
+                                Some(bars) => {
+                                    bars.insert("type".to_owned(), json!("time"));
+                                    bars.insert("size".to_owned(), json!(interval));
+                                }
+                                None => {
+                                    obj.insert(
+                                        "bars".to_owned(),
+                                        json!({ "type": "time", "size": interval }),
+                                    );
+                                }
+                            }
+                        }
+                        WorkspaceOp::SetView {
+                            id: chart.id.clone(),
                             settings: Some(settings),
                             link_group: None,
-                        }])
-                        .is_ok()
-                    {
-                        self.mark_dirty(now);
-                    }
+                        }
+                    })
+                    .collect();
+                if !ops.is_empty() && self.workspace.apply(&ops).is_ok() {
+                    self.mark_dirty(now);
                 }
             }
 
@@ -728,11 +1260,14 @@ impl AppState {
                 if self.selected_account.as_deref() == Some(path.as_str()) {
                     return outcome;
                 }
-                let group_targets = self
+                let targets = self
                     .pending_account_rebind
                     .take()
                     .map(|(_, targets)| targets)
-                    .unwrap_or_else(|| extract_group_symbol_targets(&self.workspace));
+                    .unwrap_or_else(|| AccountRebindTargets {
+                        groups: extract_group_symbol_targets(&self.workspace),
+                        views: extract_view_symbol_targets(&self.workspace),
+                    });
 
                 self.selected_account = Some(path.clone());
                 self.live_data = LiveData {
@@ -747,8 +1282,8 @@ impl AppState {
                 // instruments list is Current (rebind or unbind only then).
                 let has_other_bindings =
                     !unbind_other_account_ops(&self.workspace, &path).is_empty();
-                if !group_targets.is_empty() || has_other_bindings {
-                    self.pending_account_rebind = Some((path, group_targets));
+                if !targets.is_empty() || has_other_bindings {
+                    self.pending_account_rebind = Some((path, targets));
                 }
             }
 
@@ -762,24 +1297,18 @@ impl AppState {
                     return outcome;
                 }
                 self.connect_form_error = None;
+                let preserve_session = self.is_same_session(&server, &token);
+                self.last_connect_server = Some(server.clone());
                 self.last_connect_token = Some(token.clone());
-                self.connection = ConnectionState::Connecting {
-                    server: server.clone(),
-                };
-                self.accounts.clear();
-                self.selected_account = None;
-                self.live_data = LiveData::default();
-                self.quote_flashes.clear();
-                self.symbol_search = None;
-                self.pending_account_rebind = None;
-                outcome.feeds_reset = true;
-                outcome.connect_request = Some((server, token));
-            }
-
-            Action::RetryConnect => {
-                self.connect_form_error = None;
-                if let Some(token) = self.last_connect_token.clone() {
-                    let server = self.connect_server_input.trim().to_owned();
+                self.pending_connect_token = Some(token.clone());
+                if preserve_session {
+                    self.reconnect_attempt = ReconnectAttempt::Connecting {
+                        server: server.clone(),
+                    };
+                } else {
+                    self.session_token = None;
+                    self.reconnect_attempt = ReconnectAttempt::Idle;
+                    self.connect_form_from_reconnect_failure = false;
                     self.connection = ConnectionState::Connecting {
                         server: server.clone(),
                     };
@@ -790,7 +1319,60 @@ impl AppState {
                     self.symbol_search = None;
                     self.pending_account_rebind = None;
                     outcome.feeds_reset = true;
-                    outcome.connect_request = Some((server, token));
+                }
+                outcome.connect_request = Some(ConnectRequest {
+                    server,
+                    token,
+                    preserve_session,
+                });
+            }
+
+            Action::RetryConnect => {
+                self.connect_form_error = None;
+                let failed_server = match (&self.connection, &self.reconnect_attempt) {
+                    (_, ReconnectAttempt::Failed { server, .. })
+                    | (ConnectionState::Failed { server, .. }, _) => Some(server.as_str()),
+                    _ => None,
+                };
+                let retry_target =
+                    self.last_submitted_credentials()
+                        .and_then(|(submitted_server, token)| match failed_server {
+                            Some(failed)
+                                if normalize_server(failed)
+                                    == normalize_server(submitted_server) =>
+                            {
+                                Some((failed.to_owned(), token.to_owned()))
+                            }
+                            Some(_) => None,
+                            None => Some((submitted_server.to_owned(), token.to_owned())),
+                        });
+                if let Some((server, token)) = retry_target {
+                    let preserve_session = self.is_same_session(&server, &token);
+                    self.pending_connect_token = Some(token.clone());
+                    if preserve_session {
+                        self.reconnect_attempt = ReconnectAttempt::Connecting {
+                            server: server.clone(),
+                        };
+                    } else {
+                        self.session_token = None;
+                        self.reconnect_attempt = ReconnectAttempt::Idle;
+                        self.connect_form_from_reconnect_failure = false;
+                        self.connection = ConnectionState::Connecting {
+                            server: server.clone(),
+                        };
+                        self.accounts.clear();
+                        self.selected_account = None;
+                        self.live_data = LiveData::default();
+                        self.quote_flashes.clear();
+                        self.symbol_search = None;
+                        self.pending_account_rebind = None;
+                        outcome.feeds_reset = true;
+                    }
+                    outcome.connect_request = Some(ConnectRequest {
+                        server,
+                        token,
+                        preserve_session,
+                    });
                 } else {
                     self.show_connect_form = true;
                 }
@@ -798,11 +1380,13 @@ impl AppState {
 
             Action::OpenConnectForm => {
                 self.connect_form_error = None;
+                self.connect_form_from_reconnect_failure = false;
                 self.show_connect_form = true;
             }
 
             Action::CloseConnectForm => {
                 self.connect_form_error = None;
+                self.connect_form_from_reconnect_failure = false;
                 self.show_connect_form = false;
             }
 
@@ -828,7 +1412,7 @@ impl AppState {
                 instrument,
             } => {
                 if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
-                    targets.remove(&group_id);
+                    targets.groups.remove(&group_id);
                 }
                 if self
                     .workspace
@@ -859,6 +1443,9 @@ impl AppState {
                 view_id,
                 instrument,
             } => {
+                if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
+                    targets.views.remove(&view_id);
+                }
                 if self.is_read_only() {
                     return outcome;
                 }
@@ -889,6 +1476,14 @@ impl AppState {
                     .iter()
                     .find(|v| v.id == view_id)
                     .and_then(|v| v.settings.clone());
+                let instruments_current = self
+                    .active_account_view()
+                    .is_some_and(|v| v.instruments.status.is_current());
+                if parse_watchlist_symbols(existing_settings.as_ref()).is_none()
+                    && !instruments_current
+                {
+                    return outcome;
+                }
                 let instruments = self
                     .active_account_view()
                     .map(|v| v.instruments.items.as_slice())
@@ -925,6 +1520,14 @@ impl AppState {
                     .iter()
                     .find(|v| v.id == view_id)
                     .and_then(|v| v.settings.clone());
+                let instruments_current = self
+                    .active_account_view()
+                    .is_some_and(|v| v.instruments.status.is_current());
+                if parse_watchlist_symbols(existing_settings.as_ref()).is_none()
+                    && !instruments_current
+                {
+                    return outcome;
+                }
                 let instruments = self
                     .active_account_view()
                     .map(|v| v.instruments.items.as_slice())
@@ -979,7 +1582,23 @@ impl AppState {
                 user,
                 accounts,
             } => {
+                let same_owner = matches!(
+                    &self.connection,
+                    ConnectionState::Connected {
+                        server: prev_server,
+                        user: prev_user,
+                    } if normalize_server(prev_server) == normalize_server(&server)
+                        && prev_user == &user
+                );
+                let prev_selected = same_owner.then(|| self.selected_account.clone()).flatten();
+                let was_healthy = same_owner && self.is_session_healthy();
                 self.connect_form_error = None;
+                self.reconnect_attempt = ReconnectAttempt::Idle;
+                self.connect_form_from_reconnect_failure = false;
+                self.session_token = self
+                    .pending_connect_token
+                    .take()
+                    .or_else(|| self.last_connect_token.clone());
                 self.connection = ConnectionState::Connected {
                     server: server.clone(),
                     user: user.clone(),
@@ -987,7 +1606,6 @@ impl AppState {
                 self.accounts = accounts;
                 self.show_connect_form = false;
                 self.symbol_search = None;
-                self.quote_flashes.clear();
                 self.pending_account_rebind = None;
 
                 // Load the (server, user)'s default workspace file before picking the initial
@@ -998,6 +1616,7 @@ impl AppState {
                     && self.loaded_workspace_owner.as_ref() != Some(&owner_key)
                 {
                     self.previous_workspace_notice = None;
+                    let mut tried_save = false;
                     if self.workspace_file.is_some()
                         && !self.save_blocked
                         && matches!(
@@ -1005,19 +1624,22 @@ impl AppState {
                             WorkspaceStatus::Dirty { .. } | WorkspaceStatus::SaveError(_)
                         )
                     {
+                        tried_save = true;
                         self.save_workspace_now();
-                        match &self.workspace_status {
-                            WorkspaceStatus::SaveError(msg) | WorkspaceStatus::Conflict(msg) => {
-                                self.previous_workspace_notice =
-                                    Some(format!("Previous workspace could not be saved: {msg}"));
-                            }
-                            WorkspaceStatus::ReadOnlyNewerSchema { schema, supported } => {
-                                self.previous_workspace_notice = Some(format!(
-                                    "Previous workspace could not be saved (schema {schema} > {supported})"
-                                ));
-                            }
-                            _ => {}
+                    }
+                    match &self.workspace_status {
+                        WorkspaceStatus::SaveError(msg) | WorkspaceStatus::Conflict(msg) => {
+                            self.previous_workspace_notice =
+                                Some(format!("Previous workspace could not be saved: {msg}"));
                         }
+                        WorkspaceStatus::ReadOnlyNewerSchema { schema, supported }
+                            if tried_save =>
+                        {
+                            self.previous_workspace_notice = Some(format!(
+                                "Previous workspace could not be saved (schema {schema} > {supported})"
+                            ));
+                        }
+                        _ => {}
                     }
 
                     if let Some(path) = self.default_workspace_path_for(&server, &user) {
@@ -1025,6 +1647,7 @@ impl AppState {
                     } else {
                         self.workspace = Workspace::first(&user, "main");
                         self.workspace_file = None;
+                        self.moved_aside = None;
                         self.workspace_status = WorkspaceStatus::InMemory;
                         self.save_blocked = false;
                         self.sync_derived_from_workspace();
@@ -1033,16 +1656,44 @@ impl AppState {
                     rebuilt = true;
                 }
 
-                let selected = initial_selected_account(&self.workspace, &self.accounts);
+                let selected = prev_selected
+                    .filter(|sel| !rebuilt && self.accounts.iter().any(|a| a.path == *sel))
+                    .or_else(|| initial_selected_account(&self.workspace, &self.accounts));
+                let keep_live_data = was_healthy
+                    && !rebuilt
+                    && selected.is_some()
+                    && selected == self.live_data.account_path;
                 self.selected_account = selected.clone();
-                self.live_data = LiveData {
-                    account_path: selected,
-                    ..LiveData::default()
-                };
+                if !keep_live_data {
+                    self.live_data = LiveData {
+                        account_path: selected,
+                        ..LiveData::default()
+                    };
+                    self.quote_flashes.clear();
+                }
                 rebuilt
             }
             GatewayEvent::ConnectFailed { server, cause } => {
                 self.connect_form_error = None;
+                self.pending_connect_token = None;
+                if matches!(self.connection, ConnectionState::Connected { .. })
+                    && matches!(self.reconnect_attempt, ReconnectAttempt::Connecting { .. })
+                {
+                    if self.is_session_healthy() {
+                        self.reconnect_attempt = ReconnectAttempt::Idle;
+                        self.connect_form_error = Some(cause);
+                        self.connect_form_from_reconnect_failure = false;
+                        self.show_connect_form = true;
+                    } else {
+                        self.reconnect_attempt = ReconnectAttempt::Failed { server, cause };
+                        self.connect_form_from_reconnect_failure = true;
+                        self.show_connect_form = true;
+                    }
+                    return false;
+                }
+                self.session_token = None;
+                self.reconnect_attempt = ReconnectAttempt::Idle;
+                self.connect_form_from_reconnect_failure = false;
                 self.connection = ConnectionState::Failed { server, cause };
                 self.accounts.clear();
                 self.selected_account = None;
@@ -1114,13 +1765,17 @@ impl AppState {
     }
 }
 
-fn normalize_server(server: &str) -> String {
+pub(crate) fn normalize_server(server: &str) -> String {
     server.trim().trim_end_matches('/').to_owned()
 }
 
 fn safe_path_segment(segment: &str) -> String {
-    if segment.is_empty() || segment == "." || segment == ".." {
-        return "default".to_owned();
+    match segment {
+        // The Gateway rejects empty user names (crates/tickbrew-gateway/src/config.rs:108).
+        "" => return "default".to_owned(),
+        "." => return "%2E".to_owned(),
+        ".." => return "%2E%2E".to_owned(),
+        _ => {}
     }
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {

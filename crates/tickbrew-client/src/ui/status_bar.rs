@@ -1,7 +1,7 @@
 use egui::{Align, Button, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::{
-    state::{Action, AppState, ConnectionState, WorkspaceStatus},
+    state::{Action, AppState, ConnectionState, ReconnectAttempt, WorkspaceStatus},
     theme::Theme,
     ui::paint_dot,
 };
@@ -28,9 +28,12 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = theme.spacing.sm;
 
-                // Gateway connection status on the left (proportional font).
-                let (dot_color, text, text_color, action_btn) = match &state.connection {
-                    ConnectionState::Connected { server, user }
+                // Gateway / engine connection status on the left (proportional font).
+                let (dot_color, text, text_color, action_btn) = match (
+                    &state.connection,
+                    &state.reconnect_attempt,
+                ) {
+                    (ConnectionState::Connected { server, user }, _)
                         if state.is_gateway_link_lost() =>
                     {
                         (
@@ -40,25 +43,53 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                             None,
                         )
                     }
-                    ConnectionState::Connected { server, user } => (
-                        theme.colors.up,
-                        format!("Gateway connected · {user} @ {server}"),
-                        theme.colors.dim_text,
-                        None,
-                    ),
-                    ConnectionState::Connecting { server } => (
+                    (ConnectionState::Connected { server, user }, _)
+                        if state.is_engine_link_lost() =>
+                    {
+                        (
+                            theme.colors.warning,
+                            format!("Engine link lost · {user} @ {server}"),
+                            theme.colors.warning,
+                            None,
+                        )
+                    }
+                    (
+                        ConnectionState::Connected { .. },
+                        ReconnectAttempt::Connecting { server },
+                    ) => (
                         theme.colors.warning,
                         format!("Connecting to {server}..."),
                         theme.colors.dim_text,
                         None,
                     ),
-                    ConnectionState::Failed { server, cause } => (
+                    (
+                        ConnectionState::Connected { .. },
+                        ReconnectAttempt::Failed { server, cause },
+                    ) => (
                         theme.colors.down,
                         format!("Gateway error ({server}): {cause}"),
                         theme.colors.down,
                         Some(("Retry", Action::RetryConnect)),
                     ),
-                    ConnectionState::Disconnected => (
+                    (ConnectionState::Connected { server, user }, ReconnectAttempt::Idle) => (
+                        theme.colors.up,
+                        format!("Gateway connected · {user} @ {server}"),
+                        theme.colors.dim_text,
+                        None,
+                    ),
+                    (ConnectionState::Connecting { server }, _) => (
+                        theme.colors.warning,
+                        format!("Connecting to {server}..."),
+                        theme.colors.dim_text,
+                        None,
+                    ),
+                    (ConnectionState::Failed { server, cause }, _) => (
+                        theme.colors.down,
+                        format!("Gateway error ({server}): {cause}"),
+                        theme.colors.down,
+                        Some(("Retry", Action::RetryConnect)),
+                    ),
+                    (ConnectionState::Disconnected, _) => (
                         theme.colors.dim_text,
                         format!("Gateway disconnected ({})", state.connect_server_input),
                         theme.colors.dim_text,
@@ -162,7 +193,7 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                         WorkspaceStatus::MovedAside { moved_to, reason } => {
                             ui.label(
                                 RichText::new(format!(
-                                    "Workspace file moved aside to {} ({reason}); not overwriting",
+                                    "Workspace file moved aside to {} ({reason})",
                                     moved_to.display()
                                 ))
                                 .font(theme.small_font())
@@ -176,6 +207,19 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                                     .color(theme.colors.down),
                             );
                         }
+                    }
+                    if !matches!(state.workspace_status, WorkspaceStatus::MovedAside { .. })
+                        && let Some((moved_to, reason)) = &state.moved_aside
+                    {
+                        ui.add_space(theme.spacing.sm);
+                        ui.label(
+                            RichText::new(format!(
+                                "Workspace file moved aside to {} ({reason})",
+                                moved_to.display()
+                            ))
+                            .font(theme.small_font())
+                            .color(theme.colors.warning),
+                        );
                     }
                     if let Some(notice) = &state.previous_workspace_notice {
                         ui.add_space(theme.spacing.sm);

@@ -260,6 +260,7 @@ impl Handshake {
             mut write_half,
             info,
         } = self;
+        directory.engine_connected();
         directory.announce_hello(&info.accounts, &info.instruments);
         for account in &info.accounts {
             name_account(&directory, &positions, &account.account);
@@ -577,10 +578,11 @@ impl Handshake {
             // Both books refuse before either marks anything: no command is recorded in between.
             orders.set_link_down();
             external_orders.set_link_down();
+            // The account link first: whoever sees a record turn `unknown` already reads the account as unknown.
+            directory.links_lost();
             orders.link_lost();
             external_orders.link_lost();
             positions.link_lost();
-            directory.links_lost();
             reader_link.link_lost();
             pinger.abort();
             writer.abort();

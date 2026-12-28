@@ -18,6 +18,7 @@ use crate::{
     access::AccessControl,
     module::Hub,
     names::{adapter_name, encode_segment},
+    orders::now_ns,
 };
 
 /// An announced account.
@@ -95,6 +96,22 @@ struct Inner {
     /// Last venue link state (`state`, `connected`, `ts_event`) by the account id of the wire, so it follows
     /// a rename: the engine sends it again only when it changes.
     links: HashMap<String, Value>,
+    /// When the engine link was lost, until there is a new one. It is the link of every account that has no
+    /// venue link; it is not stored in `links` because no engine would ever replace it there.
+    lost_at: Option<u64>,
+}
+
+impl Inner {
+    /// The link of the account `wire_id`: its venue link or, without the engine, the one of the loss.
+    fn link(&self, wire_id: &str) -> Option<Value> {
+        self.links.get(wire_id).cloned().or_else(|| {
+            let lost_at = self.lost_at?;
+            self.accounts
+                .iter()
+                .any(|a| a.wire_id == wire_id)
+                .then(|| unknown_link(lost_at))
+        })
+    }
 }
 
 pub struct Directory {
@@ -111,6 +128,11 @@ fn balance_topic(key: &str) -> String {
 
 fn link_topic(wire_id: &str) -> String {
     format!("link:{wire_id}")
+}
+
+/// The link of an account without a venue link when the engine link was lost at `lost_at`.
+fn unknown_link(lost_at: u64) -> Value {
+    json!({"state": "unknown", "connected": false, "ts_event": lost_at})
 }
 
 /// `<account>/link`: the stored link state with the account's path.
@@ -360,32 +382,44 @@ impl Directory {
         self.hub.publish(&link_topic(wire_id), message);
     }
 
-    /// Without the engine nothing is known about any venue link: each known one becomes `unknown` and not
-    /// connected, keeping its `ts_event`. Calling it again publishes nothing.
+    /// Without the engine nothing is known about any account: the link of each one becomes `unknown` and not
+    /// connected. A venue link keeps its `ts_event`; an account without one (a simulated account) gets the time
+    /// of the loss. Calling it again publishes nothing.
     pub fn links_lost(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if inner.lost_at.is_some() {
+            return;
+        }
+        let lost_at = now_ns();
+        inner.lost_at = Some(lost_at);
         let Inner {
             accounts, links, ..
         } = &mut *inner;
         for account in accounts.iter() {
-            let Some(link) = links.get_mut(&account.wire_id) else {
-                continue;
+            let message = match links.get_mut(&account.wire_id) {
+                Some(link) if link["state"] == "unknown" => continue,
+                Some(link) => {
+                    link["state"] = json!("unknown");
+                    link["connected"] = json!(false);
+                    link_message(&account.key, link)
+                }
+                None => link_message(&account.key, &unknown_link(lost_at)),
             };
-            if link["state"] == "unknown" {
-                continue;
-            }
-            link["state"] = json!("unknown");
-            link["connected"] = json!(false);
-            self.hub.publish(
-                &link_topic(&account.wire_id),
-                link_message(&account.key, link),
-            );
+            self.hub.publish(&link_topic(&account.wire_id), message);
         }
+    }
+
+    /// There is an engine link again: an account without a venue link has no link any more.
+    pub(crate) fn engine_connected(&self) {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .lost_at = None;
     }
 
     /// The `link` field of the account's read bodies.
     pub fn link(&self, wire_id: &str) -> Option<Value> {
-        self.read().links.get(wire_id).cloned()
+        self.read().link(wire_id)
     }
 
     /// The last link state (as a watch message) and a subscription, taken together.
@@ -396,7 +430,7 @@ impl Directory {
     ) -> (Option<Value>, broadcast::Receiver<Arc<Value>>) {
         let inner = self.read();
         let rx = self.hub.subscribe(&link_topic(wire_id));
-        let last = inner.links.get(wire_id).map(|link| link_message(key, link));
+        let last = inner.link(wire_id).map(|link| link_message(key, &link));
         (last, rx)
     }
 }

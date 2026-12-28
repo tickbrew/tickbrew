@@ -1,14 +1,14 @@
 use egui::{
-    Align, Button, ComboBox, Frame, Layout, Margin, Popup, RichText, Role, Sense, Stroke, Ui,
-    WidgetInfo, pos2, vec2,
+    Align, Button, ComboBox, Frame, Layout, Margin, Popup, RichText, Role, ScrollArea, Sense,
+    Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 
 use crate::{
     branding::paint_symbol,
     rules::{BadgeTone, account_link_badge},
     state::{
-        Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, SymbolSearchTarget,
-        module_title,
+        Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, ReconnectAttempt,
+        SymbolSearchTarget, module_title,
     },
     theme::Theme,
     ui::{flat_icon_button, paint_dot, paint_plus_icon, paint_theme_icon, vertical_divider},
@@ -178,66 +178,236 @@ fn show_active_symbol_button(
                 .map(|g| g.id.as_str())
         });
 
-    let (symbol_text, text_color) = match active_group {
-        None => ("No link group", theme.colors.dim_text),
-        Some(_) => match state.active_link_group_symbol() {
-            Some(sym) => (sym, theme.colors.text),
-            None => ("No symbol", theme.colors.dim_text),
-        },
+    let Some(group_id) = active_group else {
+        let symbol_text = "No link group";
+        let text_color = theme.colors.dim_text;
+        let galley =
+            ui.painter()
+                .layout_no_wrap(symbol_text.to_owned(), theme.text_font(), text_color);
+        let width = theme.spacing.md
+            + theme.sizes.dot_radius * 2.0
+            + theme.spacing.sm
+            + galley.size().x
+            + theme.spacing.md;
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(width, theme.sizes.top_bar_button_height),
+            Sense::hover(),
+        );
+        let accessible = format!("Active symbol: {symbol_text}");
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, false, &accessible));
+        if ui.is_rect_visible(rect) {
+            let dot_center = pos2(
+                rect.left() + theme.spacing.md + theme.sizes.dot_radius,
+                rect.center().y,
+            );
+            paint_dot(
+                ui.painter(),
+                dot_center,
+                theme.sizes.dot_radius,
+                theme.colors.dim_text,
+            );
+            let text_pos = pos2(
+                dot_center.x + theme.sizes.dot_radius + theme.spacing.sm,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, text_color);
+        }
+        response.on_hover_text("No link group in workspace");
+        return;
     };
-    let dot_color = active_group
-        .and_then(|id| state.link_group_color(id))
+
+    let dot_color = state
+        .link_group_color(group_id)
         .map(|hex| theme.parse_hex_color(hex))
         .unwrap_or(theme.colors.dim_text);
 
-    let galley = ui
-        .painter()
-        .layout_no_wrap(symbol_text.to_owned(), theme.text_font(), text_color);
-    let width = theme.spacing.md
-        + theme.sizes.dot_radius * 2.0
-        + theme.spacing.sm
-        + galley.size().x
-        + theme.spacing.md;
-    let sense = if active_group.is_some() {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, theme.sizes.top_bar_button_height), sense);
-    let accessible = format!("Active symbol: {symbol_text}");
-    let enabled = ui.is_enabled() && active_group.is_some();
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &accessible));
-
-    if ui.is_rect_visible(rect) {
-        if active_group.is_some() && (response.hovered() || response.is_pointer_button_down_on()) {
+    // Separate group-selector control on the color dot.
+    let dot_w = theme.sizes.icon_button_size;
+    let (dot_rect, dot_resp) = ui.allocate_exact_size(
+        vec2(dot_w, theme.sizes.top_bar_button_height),
+        Sense::click(),
+    );
+    let dot_accessible = format!("Active link group: {group_id}");
+    dot_resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &dot_accessible));
+    if ui.is_rect_visible(dot_rect) {
+        if dot_resp.hovered() || dot_resp.is_pointer_button_down_on() {
             ui.painter()
-                .rect_filled(rect, theme.corner_radius_md(), theme.colors.raised);
+                .rect_filled(dot_rect, theme.corner_radius_md(), theme.colors.raised);
         }
-        let dot_center = pos2(
-            rect.left() + theme.spacing.md + theme.sizes.dot_radius,
-            rect.center().y,
+        paint_dot(
+            ui.painter(),
+            dot_rect.center(),
+            theme.sizes.dot_radius,
+            dot_color,
         );
-        paint_dot(ui.painter(), dot_center, theme.sizes.dot_radius, dot_color);
-        let text_pos = pos2(
-            dot_center.x + theme.sizes.dot_radius + theme.spacing.sm,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(text_pos, galley, text_color);
     }
+    let dot_resp = dot_resp.on_hover_text(format!("Switch active link group (Group {group_id})"));
 
-    if let Some(group_id) = active_group {
-        let hover_tip = format!("Search symbol for Link group {group_id}");
-        let response = response.on_hover_text(hover_tip);
-        if response.clicked() {
-            actions.push(Action::OpenSymbolSearch(
-                SymbolSearchTarget::BindLinkGroup {
-                    group_id: group_id.to_owned(),
-                },
-            ));
+    Popup::menu(&dot_resp).show(|ui| {
+        let mut max_name_w: f32 = 0.0;
+        let mut max_sym_w: f32 = 0.0;
+        for group in &state.workspace.layout.link_groups {
+            let name_w = ui
+                .painter()
+                .layout_no_wrap(
+                    format!("Group {}", group.id),
+                    theme.text_font(),
+                    theme.colors.text,
+                )
+                .size()
+                .x;
+            let sym = state.link_group_symbol(&group.id).unwrap_or("No symbol");
+            let sym_w = ui
+                .painter()
+                .layout_no_wrap(sym.to_owned(), theme.small_font(), theme.colors.dim_text)
+                .size()
+                .x;
+            max_name_w = max_name_w.max(name_w);
+            max_sym_w = max_sym_w.max(sym_w);
         }
-    } else {
-        response.on_hover_text("No link group in workspace");
+        let min_w = theme.sizes.account_combo_width.max(
+            theme.spacing.md
+                + theme.sizes.dot_radius * 2.0
+                + theme.spacing.sm
+                + max_name_w
+                + theme.spacing.lg
+                + max_sym_w
+                + theme.spacing.md,
+        );
+        ui.set_min_width(min_w);
+
+        ui.label(
+            RichText::new("Link groups")
+                .font(theme.small_font())
+                .color(theme.colors.dim_text),
+        );
+
+        ScrollArea::vertical()
+            .id_salt("top_bar_link_groups")
+            .max_height(theme.sizes.search_list_height)
+            .show(ui, |ui| {
+                for group in &state.workspace.layout.link_groups {
+                    let is_active = group.id == group_id;
+                    let group_color = theme.parse_hex_color(&group.color);
+                    let sym = state.link_group_symbol(&group.id);
+                    let sym_text = sym.unwrap_or("No symbol");
+                    let row_label = format!("Group {} · {sym_text}", group.id);
+                    let row_h = theme.sizes.table_row_height;
+                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width().max(min_w), row_h),
+                        Sense::click(),
+                    );
+                    row_resp.widget_info(|| {
+                        WidgetInfo::selected(Role::Button, ui.is_enabled(), is_active, &row_label)
+                    });
+
+                    if ui.is_rect_visible(row_rect) {
+                        if is_active {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                theme.corner_radius_md(),
+                                theme.colors.accent.gamma_multiply(0.16),
+                            );
+                            let bar = egui::Rect::from_min_max(
+                                row_rect.min,
+                                pos2(
+                                    row_rect.left() + theme.sizes.selection_bar_width,
+                                    row_rect.bottom(),
+                                ),
+                            );
+                            ui.painter().rect_filled(bar, 0.0, theme.colors.accent);
+                        } else if row_resp.hovered() || row_resp.is_pointer_button_down_on() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                theme.corner_radius_md(),
+                                theme.colors.raised,
+                            );
+                        }
+
+                        let center = pos2(
+                            row_rect.left() + theme.spacing.md + theme.sizes.dot_radius,
+                            row_rect.center().y,
+                        );
+                        paint_dot(ui.painter(), center, theme.sizes.dot_radius, group_color);
+
+                        let name_galley = ui.painter().layout_no_wrap(
+                            format!("Group {}", group.id),
+                            theme.text_font(),
+                            theme.colors.text,
+                        );
+                        let name_x = center.x + theme.sizes.dot_radius + theme.spacing.sm;
+                        ui.painter().galley(
+                            pos2(name_x, row_rect.center().y - name_galley.size().y * 0.5),
+                            name_galley,
+                            theme.colors.text,
+                        );
+
+                        let sym_color = if sym.is_some() {
+                            theme.colors.text
+                        } else {
+                            theme.colors.dim_text
+                        };
+                        let sym_galley = ui.painter().layout_no_wrap(
+                            sym_text.to_owned(),
+                            theme.small_font(),
+                            sym_color,
+                        );
+                        let sym_x = row_rect.right() - theme.spacing.md - sym_galley.size().x;
+                        ui.painter().galley(
+                            pos2(sym_x, row_rect.center().y - sym_galley.size().y * 0.5),
+                            sym_galley,
+                            sym_color,
+                        );
+                    }
+
+                    if row_resp.clicked() {
+                        actions.push(Action::SelectLinkGroup(group.id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+    });
+
+    // Rest of the button: opens symbol search for the active group.
+    let (symbol_text, text_color) = match state.link_group_symbol(group_id) {
+        Some(sym) => (sym, theme.colors.text),
+        None => ("No symbol", theme.colors.dim_text),
+    };
+    let read_only = state.is_read_only();
+    let response = ui
+        .add_enabled_ui(!read_only, |ui| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(symbol_text.to_owned(), theme.text_font(), text_color);
+            let width = theme.spacing.sm + galley.size().x + theme.spacing.md;
+            let (rect, response) = ui.allocate_exact_size(
+                vec2(width, theme.sizes.top_bar_button_height),
+                Sense::click(),
+            );
+            let accessible = format!("Active symbol: {symbol_text}");
+            response
+                .widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &accessible));
+
+            if ui.is_rect_visible(rect) {
+                if ui.is_enabled() && (response.hovered() || response.is_pointer_button_down_on()) {
+                    ui.painter()
+                        .rect_filled(rect, theme.corner_radius_md(), theme.colors.raised);
+                }
+                let text_pos = pos2(
+                    rect.left() + theme.spacing.sm,
+                    rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().galley(text_pos, galley, text_color);
+            }
+            response.on_hover_text(format!("Search symbol for Link group {group_id}"))
+        })
+        .inner;
+    if response.clicked() {
+        actions.push(Action::OpenSymbolSearch(
+            SymbolSearchTarget::BindLinkGroup {
+                group_id: group_id.to_owned(),
+            },
+        ));
     }
 }
 
@@ -309,20 +479,32 @@ fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
                 actions.push(Action::AddModule {
                     kind: kind.to_owned(),
                 });
+                ui.close();
             }
         }
     });
 }
 
 fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
-    let (label, dot_color) = match &state.connection {
-        ConnectionState::Connected { .. } if state.is_gateway_link_lost() => {
+    let (label, dot_color) = match (&state.connection, &state.reconnect_attempt) {
+        (ConnectionState::Connected { .. }, _) if state.is_gateway_link_lost() => {
             ("Link lost", theme.colors.warning)
         }
-        ConnectionState::Connected { .. } => ("Connected", theme.colors.up),
-        ConnectionState::Connecting { .. } => ("Connecting", theme.colors.warning),
-        ConnectionState::Failed { .. } => ("Failed", theme.colors.down),
-        ConnectionState::Disconnected => ("Offline", theme.colors.dim_text),
+        (ConnectionState::Connected { .. }, _) if state.is_engine_link_lost() => {
+            ("Engine link lost", theme.colors.warning)
+        }
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Connecting { .. }) => {
+            ("Connecting", theme.colors.warning)
+        }
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Failed { .. }) => {
+            ("Failed", theme.colors.down)
+        }
+        (ConnectionState::Connected { .. }, ReconnectAttempt::Idle) => {
+            ("Connected", theme.colors.up)
+        }
+        (ConnectionState::Connecting { .. }, _) => ("Connecting", theme.colors.warning),
+        (ConnectionState::Failed { .. }, _) => ("Failed", theme.colors.down),
+        (ConnectionState::Disconnected, _) => ("Offline", theme.colors.dim_text),
     };
 
     let galley =
@@ -473,6 +655,7 @@ fn show_account_selector(ui: &mut Ui, state: &AppState, theme: &Theme, actions: 
                             .clicked()
                         {
                             actions.push(Action::SelectAccount(account.path.clone()));
+                            ui.close();
                         }
                     }
                 }

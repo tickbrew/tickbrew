@@ -533,6 +533,23 @@ impl AccountStore {
         }
     }
 
+    /// Clears a stale cached link after a reopened link watch confirmed the Gateway has no link
+    /// reported for this account (for example, a simulated account after a Gateway restart).
+    pub fn clear_stale_link(&mut self) -> bool {
+        if self.link.value.is_some()
+            && matches!(
+                self.link.status,
+                StreamStatus::LinkLost { .. } | StreamStatus::NotAvailable { .. }
+            )
+        {
+            self.link.clear();
+            self.link.status = StreamStatus::Loading;
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_link(&mut self, event: WatchEvent) -> bool {
         // A simulated account never sends a link frame; reopening with no cached link clears a transient fault
         // back to `Loading` ("no link reported") without claiming `Current`.

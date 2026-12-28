@@ -8,7 +8,13 @@ use tickbrew_client_core::{
     Waits, types::Whoami,
 };
 
-use crate::{rules::account_of_instrument, state::AccountOption};
+use crate::{
+    rules::{
+        account_of_instrument, canonical_instrument_path, is_account_view_healthy,
+        kind_symbol_of_instrument,
+    },
+    state::{AccountOption, normalize_server},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatewayEvent {
@@ -24,7 +30,8 @@ pub enum GatewayEvent {
 }
 
 struct WorkerMessage {
-    generation: u64,
+    attempt_id: u64,
+    preserve_session: bool,
     event: GatewayEvent,
     client: Option<Arc<Client<TokioTransport>>>,
 }
@@ -66,6 +73,7 @@ pub struct GatewayWorker {
     runtime: tokio::runtime::Runtime,
     tx: mpsc::Sender<WorkerMessage>,
     rx: mpsc::Receiver<WorkerMessage>,
+    attempt_id: u64,
     generation: u64,
     active_task: Option<tokio::task::AbortHandle>,
     client: Option<Arc<Client<TokioTransport>>>,
@@ -86,6 +94,7 @@ impl GatewayWorker {
             runtime,
             tx,
             rx,
+            attempt_id: 0,
             generation: 0,
             active_task: None,
             client: None,
@@ -95,23 +104,34 @@ impl GatewayWorker {
         })
     }
 
-    pub fn connect(&mut self, server: String, token: String, repaint: Arc<dyn Fn() + Send + Sync>) {
-        // End any previous connect attempt and all live feeds at once so old server/user data
-        // can never leak into the new session.
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+    pub fn connect(
+        &mut self,
+        server: String,
+        token: String,
+        preserve_session: bool,
+        repaint: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        // Cancel any previous in-flight connect attempt.
+        self.attempt_id = self.attempt_id.wrapping_add(1);
+        let attempt_id = self.attempt_id;
         if let Some(prev) = self.active_task.take() {
             prev.abort();
         }
-        self.drop_all_feeds();
-        self.client = None;
+        // When connecting to another server or with another token, drop feeds and client at once
+        // so old server/user data can never leak into the new session.
+        if !preserve_session {
+            self.generation = self.generation.wrapping_add(1);
+            self.drop_all_feeds();
+            self.client = None;
+        }
         self.repaint = Arc::clone(&repaint);
 
         let client = match Client::<TokioTransport>::new(&server, &token) {
             Ok(client) => Arc::new(client),
             Err(err) => {
                 let _ = self.tx.send(WorkerMessage {
-                    generation,
+                    attempt_id,
+                    preserve_session,
                     event: GatewayEvent::ConnectFailed {
                         server,
                         cause: err.to_string(),
@@ -136,7 +156,8 @@ impl GatewayWorker {
                 Err(cause) => (GatewayEvent::ConnectFailed { server, cause }, None),
             };
             let _ = tx.send(WorkerMessage {
-                generation,
+                attempt_id,
+                preserve_session,
                 event,
                 client: connected_client,
             });
@@ -145,19 +166,41 @@ impl GatewayWorker {
         self.active_task = Some(handle.abort_handle());
     }
 
-    /// Which session this is: it changes with every connection attempt, to the same server and user too.
+    /// Which session this is: it changes whenever a session ends or a new connection succeeds.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
-    pub fn drain_events(&mut self) -> Vec<GatewayEvent> {
+    fn has_healthy_account_feed(&self) -> bool {
+        self.account_feed
+            .as_ref()
+            .is_some_and(|(_, feed)| is_account_view_healthy(&feed.view()))
+    }
+
+    pub fn drain_events(&mut self, current_session: Option<(&str, &str)>) -> Vec<GatewayEvent> {
         let mut events = Vec::new();
-        for msg in self.rx.try_iter() {
-            if msg.generation != self.generation {
+        while let Ok(msg) = self.rx.try_recv() {
+            if msg.attempt_id != self.attempt_id {
                 continue;
             }
             if let Some(client) = msg.client {
-                self.client = Some(client);
+                let same_owner = matches!(
+                    (&msg.event, current_session),
+                    (
+                        GatewayEvent::Connected { server, user, .. },
+                        Some((prev_server, prev_user)),
+                    ) if normalize_server(prev_server) == normalize_server(server)
+                        && prev_user == user
+                );
+                let keep_existing = msg.preserve_session
+                    && same_owner
+                    && self.client.is_some()
+                    && self.has_healthy_account_feed();
+                if !keep_existing {
+                    self.drop_all_feeds();
+                    self.client = Some(client);
+                    self.generation = self.generation.wrapping_add(1);
+                }
             }
             events.push(msg.event);
         }
@@ -208,6 +251,41 @@ impl GatewayWorker {
             repaint();
         });
         self.account_feed = Some((account.to_owned(), feed));
+    }
+
+    /// Follows an account rename (`4410`) without restarting the running `AccountFeed`.
+    /// Quote feeds of the old account that have already followed the rename are re-keyed;
+    /// any still watching the old path are dropped so `sync_quote_feeds` starts them under the new name.
+    pub fn follow_account_rename(&mut self, old_account: &str, new_account: &str) {
+        if old_account == new_account {
+            return;
+        }
+        if let Some((path, _)) = self.account_feed.as_mut()
+            && path == old_account
+        {
+            *path = new_account.to_owned();
+        }
+
+        let old_keys: Vec<String> = self
+            .quote_feeds
+            .keys()
+            .filter(|inst| account_of_instrument(inst) == Some(old_account))
+            .cloned()
+            .collect();
+        for old_inst in old_keys {
+            let Some(feed) = self.quote_feeds.remove(&old_inst) else {
+                continue;
+            };
+            let Some(key) = kind_symbol_of_instrument(&old_inst) else {
+                continue;
+            };
+            let new_inst = canonical_instrument_path(new_account, key);
+            if feed.view().path == format!("{new_inst}/quotes")
+                && !self.quote_feeds.contains_key(&new_inst)
+            {
+                self.quote_feeds.insert(new_inst, feed);
+            }
+        }
     }
 
     /// Reconciles active `QuoteFeed`s to match `needed`: drops feeds no longer needed and starts

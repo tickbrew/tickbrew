@@ -5,9 +5,10 @@ use egui::{
 
 use crate::{
     rules::{
-        SYMBOL_SEARCH_LIMIT, ViewCache, instrument_key, kind_symbol_of_instrument, stream_banner,
+        SYMBOL_SEARCH_LIMIT, ViewCache, account_of_instrument, canonical_instrument_path,
+        instrument_key, kind_symbol_of_instrument, stream_banner,
     },
-    state::{Action, AppState, SymbolSearchTarget},
+    state::{Action, AppState, SymbolSearchTarget, module_title},
     theme::Theme,
 };
 
@@ -30,14 +31,27 @@ pub fn show(
         .active_account_view()
         .map(|v| v.instruments.status.clone());
 
-    let link_group_missing = match state.symbol_search.as_ref().map(|s| &s.target) {
-        Some(SymbolSearchTarget::BindLinkGroup { group_id }) => !state
-            .workspace
-            .layout
-            .link_groups
-            .iter()
-            .any(|g| g.id == *group_id),
-        _ => false,
+    let target_invalid_msg = state.symbol_search_target_warning();
+    let target_invalid = target_invalid_msg.is_some();
+
+    let heading = match state.symbol_search.as_ref().map(|s| &s.target) {
+        Some(SymbolSearchTarget::BindLinkGroup { group_id }) => {
+            format!("Symbol search · Link group {group_id}")
+        }
+        Some(SymbolSearchTarget::BindView { view_id }) => {
+            let title = state
+                .workspace
+                .layout
+                .views
+                .iter()
+                .find(|v| v.id == *view_id)
+                .map(|v| module_title(&v.kind))
+                .unwrap_or_else(|| "Module".to_owned());
+            format!("Symbol search · {title}")
+        }
+        Some(SymbolSearchTarget::AddToWatchlist { .. }) | None => {
+            "Add symbol to Watchlist".to_owned()
+        }
     };
 
     let screen = ui.ctx().content_rect();
@@ -88,20 +102,11 @@ pub fn show(
                     return;
                 }
 
-                let heading = match &search.target {
-                    SymbolSearchTarget::BindLinkGroup { group_id } => {
-                        format!("Symbol search · Link group {group_id}")
-                    }
-                    SymbolSearchTarget::AddToWatchlist { .. } => {
-                        "Add symbol to Watchlist".to_owned()
-                    }
-                };
-
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = theme.spacing.md;
 
                     ui.label(
-                        RichText::new(heading)
+                        RichText::new(&heading)
                             .font(theme.heading_font())
                             .color(theme.colors.text),
                     );
@@ -131,9 +136,9 @@ pub fn show(
                         search.selected_index = 0;
                     }
 
-                    if link_group_missing {
+                    if let Some(msg) = target_invalid_msg {
                         ui.label(
-                            RichText::new("No link group in workspace")
+                            RichText::new(msg)
                                 .font(theme.small_font())
                                 .color(theme.colors.warning),
                         );
@@ -150,7 +155,7 @@ pub fn show(
                         }
                         search.selected_index = search.selected_index.min(hits.len() - 1);
 
-                        if enter && !link_group_missing {
+                        if enter && !target_invalid {
                             let entry = &hits[search.selected_index];
                             let key = kind_symbol_of_instrument(&entry.path)
                                 .map(str::to_owned)
@@ -301,7 +306,7 @@ pub fn show(
                                         }
                                     }
 
-                                    if resp.clicked() && !link_group_missing {
+                                    if resp.clicked() && !target_invalid {
                                         let key = kind_symbol_of_instrument(&entry.path)
                                             .map(str::to_owned)
                                             .unwrap_or_else(|| {
@@ -328,9 +333,27 @@ pub fn show(
     if let Some((target, path, key)) = chosen {
         match target {
             SymbolSearchTarget::BindLinkGroup { group_id } => {
+                let instrument = match state.selected_account.as_deref() {
+                    Some(acc) if account_of_instrument(&path) != Some(acc) => {
+                        canonical_instrument_path(acc, &key)
+                    }
+                    _ => path,
+                };
                 actions.push(Action::BindLinkGroup {
                     group_id,
-                    instrument: Some(path),
+                    instrument: Some(instrument),
+                });
+            }
+            SymbolSearchTarget::BindView { view_id } => {
+                let instrument = match state.selected_account.as_deref() {
+                    Some(acc) if account_of_instrument(&path) != Some(acc) => {
+                        canonical_instrument_path(acc, &key)
+                    }
+                    _ => path,
+                };
+                actions.push(Action::BindView {
+                    view_id,
+                    instrument: Some(instrument),
                 });
             }
             SymbolSearchTarget::AddToWatchlist { view_id } => {

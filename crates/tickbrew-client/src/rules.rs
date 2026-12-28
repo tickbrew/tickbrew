@@ -11,11 +11,12 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, Bar, ListView, QuoteView, StreamStatus, Workspace, WorkspaceOp,
+    AccountLink, AccountView, Bar, LinkGroup, ListView, QuoteView, StreamStatus, Workspace,
+    WorkspaceOp,
     types::{ExternalOrder, InstrumentEntry, Order, OrderCustody, OrderOutcome, Position},
 };
 
-use crate::state::AccountOption;
+use crate::{state::AccountOption, theme::LinkGroupColor};
 
 pub const WATCHLIST_DEFAULT_LIMIT: usize = 20;
 pub const SYMBOL_SEARCH_LIMIT: usize = 50;
@@ -546,12 +547,77 @@ pub fn initial_selected_account(
     accounts.first().map(|a| a.path.clone())
 }
 
+/// Returns true for module kinds that can follow a link group's instrument.
+pub fn can_follow_link_group(kind: &str) -> bool {
+    matches!(kind, "chart" | "watchlist")
+}
+
+/// Returns the first unused link group id in order `A..=Z`, then `A1..=Z1`, `A2..=Z2`, ...
+pub fn next_link_group_id(existing: &[LinkGroup]) -> String {
+    let used: BTreeSet<&str> = existing.iter().map(|g| g.id.as_str()).collect();
+    for c in b'A'..=b'Z' {
+        let candidate = (c as char).to_string();
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    for suffix in 1u64.. {
+        for c in b'A'..=b'Z' {
+            let candidate = format!("{}{suffix}", c as char);
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Returns the first color token from `palette` not currently used by any link group in `existing`
+/// (case-insensitive hex match), wrapping around deterministically once all palette colors are used.
+pub fn next_link_group_color<'a>(
+    existing: &[LinkGroup],
+    palette: &'a [LinkGroupColor],
+) -> &'a LinkGroupColor {
+    assert!(
+        !palette.is_empty(),
+        "link group color palette must not be empty"
+    );
+    if let Some(unused) = palette.iter().find(|token| {
+        !existing
+            .iter()
+            .any(|g| g.color.trim().eq_ignore_ascii_case(token.hex))
+    }) {
+        return unused;
+    }
+    &palette[existing.len() % palette.len()]
+}
+
 /// Captures each bound link group's `<kind>/<encoded_symbol>` before switching accounts.
 pub fn extract_group_symbol_targets(workspace: &Workspace) -> BTreeMap<String, String> {
     let mut targets = BTreeMap::new();
     for (group_id, instrument) in &workspace.live.bindings {
         if let Some(kind_sym) = kind_symbol_of_instrument(instrument) {
             targets.insert(group_id.clone(), kind_sym.to_owned());
+        }
+    }
+    targets
+}
+
+/// Captures each bound unlinked view's `<kind>/<encoded_symbol>` before switching accounts.
+pub fn extract_view_symbol_targets(workspace: &Workspace) -> BTreeMap<String, String> {
+    let mut targets = BTreeMap::new();
+    for view in &workspace.layout.views {
+        if view.link_group.is_some() {
+            continue;
+        }
+        if let Some(instrument) = workspace
+            .live
+            .views
+            .get(&view.id)
+            .and_then(|live| live.instrument.as_deref())
+            && let Some(kind_sym) = kind_symbol_of_instrument(instrument)
+        {
+            targets.insert(view.id.clone(), kind_sym.to_owned());
         }
     }
     targets
@@ -627,6 +693,51 @@ pub fn rebind_ops_for_account(
     ops
 }
 
+/// Binds each unlinked view in `view_targets` to the same `<kind>/<symbol>` on `target_account`,
+/// or unbinds it when `target_account` does not have that instrument.
+pub fn rebind_view_ops_for_account(
+    workspace: &Workspace,
+    view_targets: &BTreeMap<String, String>,
+    target_account: &str,
+    target_instruments: &[Arc<InstrumentEntry>],
+) -> Vec<WorkspaceOp> {
+    let by_key: BTreeMap<String, &str> = target_instruments
+        .iter()
+        .map(|entry| {
+            let key = kind_symbol_of_instrument(&entry.path)
+                .map(str::to_owned)
+                .unwrap_or_else(|| instrument_key(&entry.kind, &entry.symbol));
+            (key, entry.path.as_str())
+        })
+        .collect();
+
+    let mut ops = Vec::new();
+    for view in &workspace.layout.views {
+        if view.link_group.is_some() {
+            continue;
+        }
+        let Some(target_key) = view_targets.get(&view.id) else {
+            continue;
+        };
+        let desired = by_key.get(target_key).map(|p| (*p).to_owned());
+        let current = workspace
+            .live
+            .views
+            .get(&view.id)
+            .and_then(|live| live.instrument.as_ref());
+        let desired_for_account =
+            desired.filter(|p| account_of_instrument(p) == Some(target_account));
+        if current != desired_for_account.as_ref() {
+            ops.push(WorkspaceOp::Bind {
+                group: None,
+                view: Some(view.id.clone()),
+                instrument: desired_for_account,
+            });
+        }
+    }
+    ops
+}
+
 /// Exact set of canonical instrument paths that need a live `QuoteFeed` for `selected_account`.
 pub fn required_quote_instruments(
     workspace: &Workspace,
@@ -643,9 +754,14 @@ pub fn required_quote_instruments(
             needed.insert(binding.clone());
         }
     }
-    for live in workspace.live.views.values() {
+    for (view_id, live) in &workspace.live.views {
         if let Some(binding) = &live.instrument
             && account_of_instrument(binding) == Some(account)
+            && workspace
+                .layout
+                .views
+                .iter()
+                .any(|v| v.id == *view_id && v.link_group.is_none())
         {
             needed.insert(binding.clone());
         }
@@ -666,6 +782,8 @@ pub fn required_quote_instruments(
                 for entry in account_instruments.iter().take(WATCHLIST_DEFAULT_LIMIT) {
                     if account_of_instrument(&entry.path) == Some(account) {
                         needed.insert(entry.path.clone());
+                    } else if let Some(key) = kind_symbol_of_instrument(&entry.path) {
+                        needed.insert(canonical_instrument_path(account, key));
                     }
                 }
             }
@@ -835,6 +953,7 @@ pub fn build_watchlist_rows(
         selected_account,
         &index,
         false,
+        false,
         quotes,
     )
 }
@@ -845,6 +964,7 @@ pub fn build_watchlist_rows_indexed(
     selected_account: &str,
     index: &InstrumentIndex,
     instruments_current: bool,
+    engine_link_lost: bool,
     quotes: &BTreeMap<String, QuoteView>,
 ) -> Vec<WatchlistRow> {
     let keys = parse_watchlist_symbols(view_settings).unwrap_or_else(|| index.default_keys.clone());
@@ -852,7 +972,14 @@ pub fn build_watchlist_rows_indexed(
     let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
         let (instrument_path, symbol, in_account_list) = match index.by_key.get(&key) {
-            Some(entry) => (entry.path.clone(), entry.symbol.clone(), true),
+            Some(entry) => {
+                let path = if account_of_instrument(&entry.path) == Some(selected_account) {
+                    entry.path.clone()
+                } else {
+                    canonical_instrument_path(selected_account, &key)
+                };
+                (path, entry.symbol.clone(), true)
+            }
             None => {
                 let path = canonical_instrument_path(selected_account, &key);
                 let sym = key
@@ -888,7 +1015,9 @@ pub fn build_watchlist_rows_indexed(
         };
 
         let is_bound = bound_instrument == Some(instrument_path.as_str());
-        let is_stale = quote_view.is_some_and(|qv| qv.status.is_stale()) || status_note.is_some();
+        let is_stale = engine_link_lost
+            || quote_view.is_some_and(|qv| qv.status.is_stale())
+            || status_note.is_some();
 
         let mut accessible = format!("{symbol} bid {bid} ask {ask} spread {spread}");
         if is_bound {
@@ -975,14 +1104,36 @@ pub fn stream_banner(status: &StreamStatus) -> Option<StreamBanner> {
     }
 }
 
-/// S6 account link strip for modules whose data depends on the venue link (Positions, Orders).
-/// `catching_up` (while connected) is quiet but visible; `unknown`, `incomplete`, and
-/// `connected: false` carry a warning strip with the cause.
+/// True when the account's core streams are current (a balance the Gateway has not reported yet
+/// does not block health).
+pub fn is_account_view_healthy(view: &AccountView) -> bool {
+    let balance_ok = view.balance.status.is_current()
+        || (view.balance.value.is_none() && view.balance.status == StreamStatus::Loading);
+    view.orders.status.is_current() && view.positions.status.is_current() && balance_ok
+}
+
+/// True when `<account>/link` currently reports `unknown` — the Gateway is its only producer,
+/// emitted when it loses the engine link.
+pub fn is_engine_link_lost(view: &AccountView) -> bool {
+    matches!(
+        view.account_link(),
+        AccountLink::Current(link) if link.state == "unknown"
+    )
+}
+
+/// S6 account link strip for modules whose data depends on the venue/engine link.
+/// `catching_up` (while connected) is quiet but visible; `unknown` (engine link lost),
+/// `incomplete`, and `connected: false` carry a warning strip with the cause.
 pub fn account_link_banner(view: &AccountView) -> Option<StreamBanner> {
     match view.account_link() {
         AccountLink::NoneReported => None,
         AccountLink::Current(link) => match (link.state.as_str(), link.connected) {
             ("current", true) => None,
+            ("unknown", _) => Some(StreamBanner {
+                text: Cow::Borrowed("Engine link lost - last known data"),
+                tooltip: "Gateway lost the engine link; showing last known data.".to_owned(),
+                tone: BannerTone::Warning,
+            }),
             ("catching_up", true) => Some(StreamBanner {
                 text: Cow::Borrowed("Account link: catching up"),
                 tooltip: "Venue link is catching up; some updates may be missing (connected)."
@@ -1005,16 +1156,6 @@ pub fn account_link_banner(view: &AccountView) -> Option<StreamBanner> {
                 text: Cow::Borrowed("Account link: incomplete — disconnected"),
                 tooltip: "Venue link is incomplete; state differs from venue (disconnected)."
                     .to_owned(),
-                tone: BannerTone::Warning,
-            }),
-            ("unknown", true) => Some(StreamBanner {
-                text: Cow::Borrowed("Account link: unknown — venue state unconfirmed"),
-                tooltip: "Venue link is unknown (connected).".to_owned(),
-                tone: BannerTone::Warning,
-            }),
-            ("unknown", false) => Some(StreamBanner {
-                text: Cow::Borrowed("Account link: unknown — disconnected"),
-                tooltip: "Venue link is unknown (disconnected).".to_owned(),
                 tone: BannerTone::Warning,
             }),
             ("current", false) => Some(StreamBanner {
@@ -1088,16 +1229,19 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
             })
         }
         AccountLink::Current(link) => {
-            let (tone, tooltip) = match (link.state.as_str(), link.connected) {
+            let (text, tone, tooltip) = match (link.state.as_str(), link.connected) {
                 ("current", true) => (
+                    link.state.clone(),
                     BadgeTone::Quiet,
                     "Venue link is current and connected.".to_owned(),
                 ),
                 ("current", false) => (
+                    link.state.clone(),
                     BadgeTone::Warning,
                     "Venue link state is current, but the connection is down.".to_owned(),
                 ),
                 ("catching_up", conn) => (
+                    link.state.clone(),
                     BadgeTone::Warning,
                     format!(
                         "Venue link is catching up; some updates may be missing ({}).",
@@ -1105,20 +1249,20 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
                     ),
                 ),
                 ("incomplete", conn) => (
+                    link.state.clone(),
                     BadgeTone::Warning,
                     format!(
                         "Venue link is incomplete; state differs from venue ({}).",
                         if conn { "connected" } else { "disconnected" }
                     ),
                 ),
-                ("unknown", conn) => (
+                ("unknown", _) => (
+                    "Engine link lost".to_owned(),
                     BadgeTone::Warning,
-                    format!(
-                        "Venue link is unknown ({}).",
-                        if conn { "connected" } else { "disconnected" }
-                    ),
+                    "Gateway lost the engine link; showing last known data.".to_owned(),
                 ),
                 (other, conn) => (
+                    link.state.clone(),
                     BadgeTone::Warning,
                     format!(
                         "Venue link state: {other} ({}).",
@@ -1126,7 +1270,6 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
                     ),
                 ),
             };
-            let text = link.state.clone();
             Some(AccountLinkBadge {
                 accessible_name: format!("Account link: {text}"),
                 text,
@@ -1773,6 +1916,11 @@ pub fn build_account_summary(
                 SideTone::Neutral,
             ),
             AccountLink::Current(link) => {
+                let state_label = if link.state == "unknown" {
+                    "Engine link lost".to_owned()
+                } else {
+                    link.state.clone()
+                };
                 let state_tone = if link.state == "current" && link.connected {
                     BadgeTone::Quiet
                 } else {
@@ -1783,16 +1931,21 @@ pub fn build_account_summary(
                 } else {
                     ("Down".to_owned(), SideTone::Down)
                 };
-                (link.state.clone(), state_tone, conn, conn_tone)
+                (state_label, state_tone, conn, conn_tone)
             }
             AccountLink::Stale { link, .. } => {
+                let state_label = if link.state == "unknown" {
+                    "Engine link lost"
+                } else {
+                    link.state.as_str()
+                };
                 let conn = if link.connected {
                     "Up (stale)".to_owned()
                 } else {
                     "Down (stale)".to_owned()
                 };
                 (
-                    format!("{} (stale)", link.state),
+                    format!("{state_label} (stale)"),
                     BadgeTone::Warning,
                     conn,
                     SideTone::Warning,
@@ -1827,7 +1980,8 @@ pub fn build_account_summary(
         &view.positions.status,
         &view.orders.status,
         &view.external_orders.status,
-    ]);
+    ])
+    .or_else(|| account_link_banner(view));
 
     let is_loading = banner.is_none()
         && view.balance.value.is_none()
@@ -1989,8 +2143,9 @@ fn with_tags(mut title: String, tags: &[&TagChip]) -> String {
 /// Entries of the open positions and prices of the working orders of `symbol`, with the tags of the tables.
 pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date) -> Vec<ChartLine> {
     let mut lines = Vec::new();
+    let engine_lost = is_engine_link_lost(view);
 
-    let old = !view.positions.status.is_current();
+    let old = !view.positions.status.is_current() || engine_lost;
     for row in build_position_rows(&view.positions.items, false, tz, today) {
         if row.symbol != symbol {
             continue;
@@ -2061,7 +2216,7 @@ pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date)
             BTreeSet::new(),
         ),
     ] {
-        let old = !status.is_current();
+        let old = !status.is_current() || engine_lost;
         for row in rows.iter().filter(|row| row.symbol == symbol) {
             let tags: Vec<&TagChip> = row.tags.iter().collect();
             let unsettled = has_unknown_tag(&tags)
