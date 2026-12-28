@@ -35,3 +35,6 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-27,K9,bounded,unit,gemini-neon,high,2412,14,,pass,claude-sonnet,0,0,4,fa16ac1,link groups; turn skipped to spend the Gemini week; about half of the lines are tests
 2026-12-28,K9,bounded,batch,gemini-neon,high,559,6,,pass,,,,,c3439b6,findings of the review of K9
 2026-12-28,R1a,delicate,unit,gemini-neon,high,1874,21,,fail,claude-sonnet,0,1,3,dea244d,turn skipped to spend the Gemini week; one test of an injected fault failed; a first run cut by the network is not counted
+2026-12-28,R1a,delicate,batch,gemini-neon,high,305,7,,pass,,,,,43b2109,findings of the review of R1a and the failed test
+2026-12-28,R5a,delicate,unit,gemini-neon,high,,15,,pass,claude-sonnet,0,1,7,f3321cc,turn skipped to spend the Gemini week
+2026-12-28,R5a,delicate,batch,gemini-neon,high,1236,15,,,claude-sonnet,,,,8428969,findings of the review of R5a
