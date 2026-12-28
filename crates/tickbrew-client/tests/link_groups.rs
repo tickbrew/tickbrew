@@ -11,8 +11,14 @@ use tempfile::TempDir;
 use tickbrew_client::{
     app::TickBrewApp,
     config::{CliConfig, DEFAULT_SERVER},
-    rules::{next_link_group_color, next_link_group_id, required_quote_instruments},
-    state::{AccountOption, Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
+    rules::{
+        can_follow_link_group, next_link_group_color, next_link_group_id,
+        required_quote_instruments,
+    },
+    state::{
+        AccountOption, Action, AppState, ConnectionState, LiveData, SymbolSearchTarget,
+        WorkspaceStatus,
+    },
     theme::{LINK_GROUP_COLORS, Theme},
 };
 use tickbrew_client_core::{
@@ -1079,7 +1085,35 @@ fn read_only_workspace_disables_controls_and_changes_nothing() {
         "Choose symbol for Chart must be disabled in read-only workspace"
     );
 
-    // Direct action dispatches also mutate nothing.
+    // Direct action dispatches also mutate nothing, and failed actions do not clear symbol_search.
+    harness
+        .state_mut()
+        .dispatch(Action::OpenSymbolSearch(SymbolSearchTarget::BindView {
+            view_id: "v-unlinked-chart".to_owned(),
+        }));
+    harness.run();
+    assert_eq!(
+        harness.state().state().symbol_search_target_warning(),
+        Some("Workspace is read-only")
+    );
+    harness.state_mut().dispatch(Action::CreateLinkGroup {
+        view_id: "v-unlinked-chart".to_owned(),
+        color: Some("#16a34a".to_owned()),
+    });
+    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
+        view_id: "v-unlinked-chart".to_owned(),
+        link_group: Some("A".to_owned()),
+    });
+    harness.state_mut().dispatch(Action::CloseModule {
+        view_id: "v-unlinked-chart".to_owned(),
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_some(),
+        "failed read-only actions must not clear symbol_search"
+    );
+    harness.state_mut().dispatch(Action::CloseSymbolSearch);
+
     harness.state_mut().dispatch(Action::CreateLinkGroup {
         view_id: chart_id.clone(),
         color: Some("#16a34a".to_owned()),
@@ -1145,7 +1179,26 @@ fn next_free_group_id_and_closed_or_linked_view_with_search_open() {
         Some("B1")
     );
 
-    // Now test a view closed or linked while its symbol search is open.
+    // Now test a view closed, linked, or put in a new group while its symbol search is open.
+    let type_query_and_assert_eur_hit = |harness: &mut Harness<'_, TickBrewApp>| {
+        harness
+            .state_mut()
+            .state_mut()
+            .symbol_search
+            .as_mut()
+            .expect("symbol search must be open")
+            .query = "EUR".to_owned();
+        harness.run();
+        assert!(
+            harness.query_all_by_role(egui::Role::Button).any(|n| {
+                n.accesskit_node()
+                    .label()
+                    .is_some_and(|l| l.contains("EURUSD (cfd)"))
+            }),
+            "query \"EUR\" must render a real EURUSD (cfd) hit"
+        );
+    };
+
     harness.state_mut().dispatch(Action::AddModule {
         kind: "chart".to_owned(),
     });
@@ -1168,27 +1221,244 @@ fn next_free_group_id_and_closed_or_linked_view_with_search_open() {
     });
     harness.run();
 
-    // Open search on the unlinked chart.
+    // Case A: link the chart to Group A while search is open with a real hit -> search closes
+    // and nothing is bound.
     harness
         .query_by_label("Choose symbol for Chart")
         .expect("Choose symbol for Chart must exist")
         .click();
     harness.run();
-    assert!(harness.state().state().symbol_search.is_some());
+    type_query_and_assert_eur_hit(&mut harness);
 
-    // Case A: link the chart to Group A while search is open -> choosing does nothing wrong.
+    // Failed SetModuleLinkGroup (non-existent group) must NOT close the search.
+    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
+        view_id: chart2.clone(),
+        link_group: Some("NO-SUCH-GROUP".to_owned()),
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_some(),
+        "failed SetModuleLinkGroup must leave symbol_search open"
+    );
+
     harness.state_mut().dispatch(Action::SetModuleLinkGroup {
         view_id: chart2.clone(),
         link_group: Some("A".to_owned()),
     });
     harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_none(),
+        "linking a view to a group must close its BindView symbol search"
+    );
     let rev_linked = harness.state().state().workspace.revision;
     harness.key_press(egui::Key::Enter);
     harness.run();
     assert_eq!(
         harness.state().state().workspace.revision,
         rev_linked,
-        "pressing Enter when target view became linked must not mutate workspace"
+        "pressing Enter after search closed on link must not mutate workspace"
+    );
+    assert!(
+        !harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .views
+            .contains_key(&chart2)
+    );
+    assert_eq!(
+        harness.state().state().workspace.live.bindings.get("A"),
+        None,
+        "Group A must not be bound"
+    );
+
+    // Case B: put the unlinked chart in a new group while search is open with a real hit ->
+    // search closes and nothing is bound.
+    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
+        view_id: chart2.clone(),
+        link_group: None,
+    });
+    harness.run();
+    harness.get_by_label("Choose symbol for Chart").click();
+    harness.run();
+    type_query_and_assert_eur_hit(&mut harness);
+
+    harness.state_mut().dispatch(Action::CreateLinkGroup {
+        view_id: chart2.clone(),
+        color: None,
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_none(),
+        "creating a link group for a view must close its BindView symbol search"
+    );
+    let created_group = harness
+        .state()
+        .state()
+        .active_link_group
+        .clone()
+        .expect("new group must become active");
+    let rev_created = harness.state().state().workspace.revision;
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().state().workspace.revision, rev_created);
+    assert!(
+        !harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .views
+            .contains_key(&chart2)
+    );
+    assert_eq!(
+        harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .bindings
+            .get(&created_group),
+        None,
+        "new group must not be bound"
+    );
+
+    // Case C: unlink again, open search with a real hit, then close the chart -> search closes
+    // and nothing is bound.
+    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
+        view_id: chart2.clone(),
+        link_group: None,
+    });
+    harness.run();
+    harness.get_by_label("Choose symbol for Chart").click();
+    harness.run();
+    type_query_and_assert_eur_hit(&mut harness);
+
+    // Failed CloseModule (missing view) and CloseModule on an unrelated view must NOT close search.
+    let account_view_id = harness
+        .state()
+        .state()
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "account")
+        .unwrap()
+        .id
+        .clone();
+    harness.state_mut().dispatch(Action::CloseModule {
+        view_id: "v-does-not-exist".to_owned(),
+    });
+    harness.state_mut().dispatch(Action::CloseModule {
+        view_id: account_view_id,
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_some(),
+        "failed or unrelated CloseModule must leave symbol_search open"
+    );
+
+    harness.state_mut().dispatch(Action::CloseModule {
+        view_id: chart2.clone(),
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_none(),
+        "closing a view must close its BindView symbol search"
+    );
+    let rev_closed = harness.state().state().workspace.revision;
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        harness.state().state().workspace.revision,
+        rev_closed,
+        "pressing Enter after search closed on module close must do nothing"
+    );
+    assert!(
+        !harness
+            .state()
+            .state()
+            .workspace
+            .live
+            .views
+            .contains_key(&chart2)
+    );
+
+    // Case D: closing a watchlist closes its AddToWatchlist symbol search, while linking it does not.
+    let wl_id = harness
+        .state()
+        .state()
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "watchlist")
+        .unwrap()
+        .id
+        .clone();
+    harness.state_mut().dispatch(Action::OpenSymbolSearch(
+        SymbolSearchTarget::AddToWatchlist {
+            view_id: wl_id.clone(),
+        },
+    ));
+    harness.run();
+    type_query_and_assert_eur_hit(&mut harness);
+
+    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
+        view_id: wl_id.clone(),
+        link_group: Some("A".to_owned()),
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_some(),
+        "linking a watchlist must keep AddToWatchlist search open"
+    );
+
+    harness.state_mut().dispatch(Action::CloseModule {
+        view_id: wl_id.clone(),
+    });
+    harness.run();
+    assert!(
+        harness.state().state().symbol_search.is_none(),
+        "closing a watchlist must close its AddToWatchlist symbol search"
+    );
+
+    // Case E: safety net in ui/search.rs when a search is open on an already-closed view:
+    // typing a query shows a real EURUSD (cfd) hit and warning, and clicking it + Enter binds nothing.
+    harness
+        .state_mut()
+        .dispatch(Action::OpenSymbolSearch(SymbolSearchTarget::BindView {
+            view_id: chart2.clone(),
+        }));
+    harness.run();
+    type_query_and_assert_eur_hit(&mut harness);
+    assert_eq!(
+        harness.state().state().symbol_search_target_warning(),
+        Some("Module is no longer open")
+    );
+    let rev_safety = harness.state().state().workspace.revision;
+    let acc = collect_accessible_strings(&harness);
+    assert!(
+        acc.iter().any(|s| s.contains("Module is no longer open")),
+        "search safety net must display warning for closed view; got {acc:?}"
+    );
+    let eur_hit = harness
+        .query_all_by_role(egui::Role::Button)
+        .find(|n| {
+            n.accesskit_node()
+                .label()
+                .is_some_and(|l| l.contains("EURUSD (cfd)"))
+        })
+        .expect("EURUSD (cfd) hit must exist in search safety net test");
+    eur_hit.click();
+    harness.run();
+    harness.key_press(egui::Key::Enter);
+    harness.run();
+    assert_eq!(
+        harness.state().state().workspace.revision,
+        rev_safety,
+        "clicking hit or pressing Enter on invalid search target must not mutate workspace"
     );
     assert!(
         !harness
@@ -1202,56 +1472,46 @@ fn next_free_group_id_and_closed_or_linked_view_with_search_open() {
     harness.key_press(egui::Key::Escape);
     harness.run();
 
-    // Case B: unlink again, open search, then close the chart while search is open.
-    harness.state_mut().dispatch(Action::SetModuleLinkGroup {
-        view_id: chart2.clone(),
-        link_group: None,
-    });
-    harness.run();
-    harness.get_by_label("Choose symbol for Chart").click();
-    harness.run();
-    assert!(harness.state().state().symbol_search.is_some());
-
-    harness.state_mut().dispatch(Action::CloseModule {
-        view_id: chart2.clone(),
-    });
-    harness.run();
-    let rev_closed = harness.state().state().workspace.revision;
-
-    // Try clicking a symbol result AND pressing Enter -> nothing mutates, no panic.
-    let has_hit = {
-        let hit = harness.query_all_by_role(egui::Role::Button).find(|n| {
-            n.accesskit_node()
-                .label()
-                .is_some_and(|l| l.contains("EURUSD"))
-        });
-        if let Some(hit) = hit {
-            hit.click();
-            true
-        } else {
-            false
-        }
-    };
-    if has_hit {
-        harness.run();
-    }
-    harness.key_press(egui::Key::Enter);
-    harness.run();
-
+    // AppState::symbol_search_target_warning covers remaining target cases too.
+    assert_eq!(harness.state().state().symbol_search_target_warning(), None);
+    harness.state_mut().dispatch(Action::OpenSymbolSearch(
+        SymbolSearchTarget::BindLinkGroup {
+            group_id: "NO-SUCH-GROUP".to_owned(),
+        },
+    ));
     assert_eq!(
-        harness.state().state().workspace.revision,
-        rev_closed,
-        "choosing a symbol after view was closed must do nothing"
+        harness.state().state().symbol_search_target_warning(),
+        Some("No link group in workspace")
     );
-    assert!(
-        !harness
-            .state()
-            .state()
-            .workspace
-            .live
-            .views
-            .contains_key(&chart2)
+    let linked_chart = harness
+        .state()
+        .state()
+        .workspace
+        .layout
+        .views
+        .iter()
+        .find(|v| v.kind == "chart" && v.link_group.is_some())
+        .unwrap()
+        .id
+        .clone();
+    harness
+        .state_mut()
+        .dispatch(Action::OpenSymbolSearch(SymbolSearchTarget::BindView {
+            view_id: linked_chart,
+        }));
+    assert_eq!(
+        harness.state().state().symbol_search_target_warning(),
+        Some("Module is linked to a group")
     );
+    harness.state_mut().dispatch(Action::OpenSymbolSearch(
+        SymbolSearchTarget::AddToWatchlist { view_id: wl_id },
+    ));
+    assert_eq!(
+        harness.state().state().symbol_search_target_warning(),
+        Some("Module is no longer open")
+    );
+    harness.state_mut().dispatch(Action::CloseSymbolSearch);
+    harness.run();
 
     // Pure id & color rules: gap filling, A..Z -> A1..Z1 -> A2, theme palette >= 6 colors, first keeps #3b82f6.
     assert!(LINK_GROUP_COLORS.len() >= 6);
@@ -1307,4 +1567,84 @@ fn next_free_group_id_and_closed_or_linked_view_with_search_open() {
         "CreateLinkGroup with missing view must roll back atomically"
     );
     assert_eq!(harness.state().state().workspace.revision, rev_before_bad);
+}
+
+#[test]
+fn create_link_group_refuses_non_instrument_views() {
+    let dir = TempDir::new().unwrap();
+    let ws_path = dir.path().join("refuse.json");
+    let mut state = live_state_in_dir(ws_path);
+    state
+        .workspace
+        .apply(&[WorkspaceOp::AddView {
+            view: tickbrew_client_core::View {
+                id: "v-unknown".to_owned(),
+                kind: "dom".to_owned(),
+                link_group: None,
+                settings: None,
+                extra: BTreeMap::new(),
+            },
+            window: "w-main".to_owned(),
+            path: vec![0, 0],
+        }])
+        .unwrap();
+
+    assert!(can_follow_link_group("chart"));
+    assert!(can_follow_link_group("watchlist"));
+    assert!(!can_follow_link_group("positions"));
+    assert!(!can_follow_link_group("orders"));
+    assert!(!can_follow_link_group("account"));
+    assert!(!can_follow_link_group("dom"));
+
+    let non_instrument_views: Vec<(String, String)> = state
+        .workspace
+        .layout
+        .views
+        .iter()
+        .filter(|v| !can_follow_link_group(&v.kind))
+        .map(|v| (v.id.clone(), v.kind.clone()))
+        .collect();
+    assert!(
+        non_instrument_views.iter().any(|(_, k)| k == "positions")
+            && non_instrument_views.iter().any(|(_, k)| k == "orders")
+            && non_instrument_views.iter().any(|(_, k)| k == "account")
+            && non_instrument_views.iter().any(|(_, k)| k == "dom"),
+        "expected positions, orders, account, and unknown views; got {non_instrument_views:?}"
+    );
+
+    let mut harness = build_harness(TickBrewApp::with_state(state));
+    harness.run();
+
+    let groups_before = harness.state().state().workspace.layout.link_groups.clone();
+    let rev_before = harness.state().state().workspace.revision;
+    let active_before = harness.state().state().active_link_group.clone();
+
+    for (view_id, kind) in non_instrument_views {
+        harness.state_mut().dispatch(Action::CreateLinkGroup {
+            view_id: view_id.clone(),
+            color: Some("#ea580c".to_owned()),
+        });
+        harness.run();
+        let st = harness.state().state();
+        assert_eq!(
+            st.workspace.layout.link_groups, groups_before,
+            "CreateLinkGroup must refuse {kind} view without creating a group"
+        );
+        assert_eq!(
+            st.workspace.revision, rev_before,
+            "CreateLinkGroup must refuse {kind} view without bumping revision"
+        );
+        assert_eq!(st.active_link_group, active_before);
+        let view = st
+            .workspace
+            .layout
+            .views
+            .iter()
+            .find(|v| v.id == view_id)
+            .unwrap();
+        assert_eq!(
+            view.link_group, None,
+            "CreateLinkGroup must not link {kind} view"
+        );
+    }
 }

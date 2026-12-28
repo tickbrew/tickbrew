@@ -547,6 +547,11 @@ pub fn initial_selected_account(
     accounts.first().map(|a| a.path.clone())
 }
 
+/// Returns true for module kinds that can follow a link group's instrument.
+pub fn can_follow_link_group(kind: &str) -> bool {
+    matches!(kind, "chart" | "watchlist")
+}
+
 /// Returns the first unused link group id in order `A..=Z`, then `A1..=Z1`, `A2..=Z2`, ...
 pub fn next_link_group_id(existing: &[LinkGroup]) -> String {
     let used: BTreeSet<&str> = existing.iter().map(|g| g.id.as_str()).collect();

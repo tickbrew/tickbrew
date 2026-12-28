@@ -31,51 +31,7 @@ pub fn show(
         .active_account_view()
         .map(|v| v.instruments.status.clone());
 
-    let read_only = state.is_read_only();
-    let target_invalid_msg = if read_only {
-        Some("Workspace is read-only")
-    } else {
-        match state.symbol_search.as_ref().map(|s| &s.target) {
-            Some(SymbolSearchTarget::BindLinkGroup { group_id }) => {
-                if state
-                    .workspace
-                    .layout
-                    .link_groups
-                    .iter()
-                    .any(|g| g.id == *group_id)
-                {
-                    None
-                } else {
-                    Some("No link group in workspace")
-                }
-            }
-            Some(SymbolSearchTarget::BindView { view_id }) => match state
-                .workspace
-                .layout
-                .views
-                .iter()
-                .find(|v| v.id == *view_id)
-            {
-                None => Some("Module is no longer open"),
-                Some(v) if v.link_group.is_some() => Some("Module is linked to a group"),
-                Some(_) => None,
-            },
-            Some(SymbolSearchTarget::AddToWatchlist { view_id }) => {
-                if state
-                    .workspace
-                    .layout
-                    .views
-                    .iter()
-                    .any(|v| v.id == *view_id)
-                {
-                    None
-                } else {
-                    Some("Module is no longer open")
-                }
-            }
-            None => None,
-        }
-    };
+    let target_invalid_msg = state.symbol_search_target_warning();
     let target_invalid = target_invalid_msg.is_some();
 
     let heading = match state.symbol_search.as_ref().map(|s| &s.target) {

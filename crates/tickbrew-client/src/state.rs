@@ -16,9 +16,9 @@ use crate::{
     layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
     rules::{
         OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
-        canonical_instrument_path, extract_group_symbol_targets, extract_view_symbol_targets,
-        initial_selected_account, is_account_view_healthy, is_engine_link_lost,
-        kind_symbol_of_instrument, next_link_group_color, next_link_group_id,
+        can_follow_link_group, canonical_instrument_path, extract_group_symbol_targets,
+        extract_view_symbol_targets, initial_selected_account, is_account_view_healthy,
+        is_engine_link_lost, kind_symbol_of_instrument, next_link_group_color, next_link_group_id,
         parse_watchlist_symbols, rebind_ops_for_account, rebind_view_ops_for_account,
         unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
     },
@@ -794,9 +794,53 @@ impl AppState {
         Some(display_symbol(instrument))
     }
 
-    pub fn active_link_group_symbol(&self) -> Option<&str> {
-        let group = self.active_link_group.as_deref()?;
-        self.link_group_symbol(group)
+    /// Returns a warning message when the open symbol search cannot apply to its target.
+    pub fn symbol_search_target_warning(&self) -> Option<&'static str> {
+        let search = self.symbol_search.as_ref()?;
+        if self.is_read_only() {
+            return Some("Workspace is read-only");
+        }
+        match &search.target {
+            SymbolSearchTarget::BindLinkGroup { group_id } => {
+                if self
+                    .workspace
+                    .layout
+                    .link_groups
+                    .iter()
+                    .any(|g| g.id == *group_id)
+                {
+                    None
+                } else {
+                    Some("No link group in workspace")
+                }
+            }
+            SymbolSearchTarget::BindView { view_id } => match self
+                .workspace
+                .layout
+                .views
+                .iter()
+                .find(|v| v.id == *view_id)
+            {
+                None => Some("Module is no longer open"),
+                Some(v) if v.link_group.is_some() => Some("Module is linked to a group"),
+                Some(_) => None,
+            },
+            SymbolSearchTarget::AddToWatchlist { view_id } => {
+                if self.workspace.layout.views.iter().any(|v| v.id == *view_id) {
+                    None
+                } else {
+                    Some("Module is no longer open")
+                }
+            }
+        }
+    }
+
+    fn clear_bind_view_search(&mut self, view_id: &str) {
+        if self.symbol_search.as_ref().is_some_and(
+            |s| matches!(&s.target, SymbolSearchTarget::BindView { view_id: id } if id == view_id),
+        ) {
+            self.symbol_search = None;
+        }
     }
 
     pub fn active_link_group_color(&self) -> Option<&str> {
@@ -846,7 +890,7 @@ impl AppState {
                     .map(|t| t.to_vec())
                     .unwrap_or_default();
 
-                let link_group = if matches!(kind.as_str(), "chart" | "watchlist") {
+                let link_group = if can_follow_link_group(&kind) {
                     self.active_link_group.clone()
                 } else {
                     None
@@ -909,6 +953,16 @@ impl AppState {
                     if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
                         targets.views.remove(&view_id);
                     }
+                    if self.symbol_search.as_ref().is_some_and(|s| {
+                        matches!(
+                            &s.target,
+                            SymbolSearchTarget::BindView { view_id: id }
+                                | SymbolSearchTarget::AddToWatchlist { view_id: id }
+                                if id == &view_id
+                        )
+                    }) {
+                        self.symbol_search = None;
+                    }
                     self.sync_derived_from_workspace();
                     self.mark_dirty(now);
                     outcome.tree_needs_rebuild = true;
@@ -937,7 +991,7 @@ impl AppState {
                         if prev_group.is_none() {
                             return outcome;
                         }
-                        let keeps_instrument = matches!(view_kind.as_str(), "chart" | "watchlist");
+                        let keeps_instrument = can_follow_link_group(&view_kind);
                         let current_inst = keeps_instrument
                             .then(|| self.workspace.instrument_of(&view_id).map(str::to_owned))
                             .flatten();
@@ -1009,6 +1063,7 @@ impl AppState {
                             if let Some((_, targets)) = self.pending_account_rebind.as_mut() {
                                 targets.views.remove(&view_id);
                             }
+                            self.clear_bind_view_search(&view_id);
                             self.mark_dirty(now);
                         }
                     }
@@ -1019,6 +1074,20 @@ impl AppState {
                 if self.is_read_only() {
                     return outcome;
                 }
+                let Some(view) = self.workspace.layout.views.iter().find(|v| v.id == view_id)
+                else {
+                    return outcome;
+                };
+                if !can_follow_link_group(&view.kind) {
+                    return outcome;
+                }
+                let had_unlinked_binding = view.link_group.is_none()
+                    && self
+                        .workspace
+                        .live
+                        .views
+                        .get(&view_id)
+                        .is_some_and(|l| l.instrument.is_some());
                 let color_hex = match color {
                     Some(c) => c,
                     None => {
@@ -1029,18 +1098,6 @@ impl AppState {
                 };
                 let new_group_id = next_link_group_id(&self.workspace.layout.link_groups);
                 let current_inst = self.workspace.instrument_of(&view_id).map(str::to_owned);
-                let had_unlinked_binding = self
-                    .workspace
-                    .layout
-                    .views
-                    .iter()
-                    .any(|v| v.id == view_id && v.link_group.is_none())
-                    && self
-                        .workspace
-                        .live
-                        .views
-                        .get(&view_id)
-                        .is_some_and(|l| l.instrument.is_some());
 
                 let mut bind_instrument = None;
                 let mut pending_target = None;
@@ -1092,6 +1149,7 @@ impl AppState {
                             targets.groups.insert(new_group_id, sym_key);
                         }
                     }
+                    self.clear_bind_view_search(&view_id);
                     self.sync_derived_from_workspace();
                     self.mark_dirty(now);
                 }

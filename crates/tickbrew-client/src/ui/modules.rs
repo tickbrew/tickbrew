@@ -10,7 +10,7 @@ use egui_tiles::{
 };
 
 use crate::{
-    rules::{OrderFilter, ViewCache},
+    rules::{OrderFilter, ViewCache, can_follow_link_group},
     state::{Action, AppState, SymbolSearchTarget, module_placeholder_copy, module_title},
     theme::Theme,
     ui::{
@@ -516,7 +516,7 @@ impl Behavior<String> for ModuleBehavior<'_> {
                     });
             });
 
-            if matches!(kind.as_str(), "chart" | "watchlist") {
+            if can_follow_link_group(&kind) {
                 ui.separator();
                 ui.label(
                     RichText::new("New group")

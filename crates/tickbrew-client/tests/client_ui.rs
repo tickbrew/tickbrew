@@ -1056,7 +1056,7 @@ fn k5a_watchlist_click_binds_group_and_updates_top_bar() {
     let mut harness = build_harness(TickBrewApp::with_state(sample_live_state()));
     harness.run();
 
-    assert_eq!(harness.state().state().active_link_group_symbol(), None);
+    assert_eq!(harness.state().state().link_group_symbol("A"), None);
 
     // Find the GBPUSD watchlist row by accessible name and click it.
     let gbp_row = harness
@@ -1071,7 +1071,7 @@ fn k5a_watchlist_click_binds_group_and_updates_top_bar() {
     harness.run();
 
     assert_eq!(
-        harness.state().state().active_link_group_symbol(),
+        harness.state().state().link_group_symbol("A"),
         Some("GBPUSD")
     );
     let accessible = collect_accessible_strings(&harness);
@@ -1118,7 +1118,7 @@ fn k5a_symbol_search_by_keyboard_binds_and_escapes() {
 
     assert!(harness.state().state().symbol_search.is_none());
     assert_eq!(
-        harness.state().state().active_link_group_symbol(),
+        harness.state().state().link_group_symbol("A"),
         Some("GBPUSD")
     );
 
@@ -1138,7 +1138,7 @@ fn k5a_symbol_search_by_keyboard_binds_and_escapes() {
     harness.run();
     assert!(harness.state().state().symbol_search.is_none());
     assert_eq!(
-        harness.state().state().active_link_group_symbol(),
+        harness.state().state().link_group_symbol("A"),
         Some("GBPUSD")
     );
 }
