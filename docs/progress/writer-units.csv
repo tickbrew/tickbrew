@@ -28,4 +28,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-25,K5b-K6,delicate,batch,claude-sonnet,high,1220,16.2,,,,,,,49bbf31,one batch for both units; first 10.5 min on agy until its quota ended; 187k tokens on Pro after
 2026-12-25,K4-K5a,delicate,batch,gemini-neon,high,2590,22,,pass,claude-sonnet,0,1,6,cc77d62,one batch for both units; about 19 min plus 3 min for the merge over 49bbf31
 2026-12-27,K4-K5a,delicate,batch,gemini-neon,high,833,8.6,,pass,claude-sonnet,0,0,0,57d7847,second batch; reviewed on agy
-2026-12-27,K2-K5a,delicate,batch,gemini-neon,high,1437,12,,pass,,,,,6102cb5,findings of the verifier; time without a suspension of the machine in between
+2026-12-27,K2-K5a,delicate,batch,gemini-neon,high,1437,12,,pass,claude-sonnet,0,0,3,6102cb5,findings of the verifier; time without a suspension of the machine in between

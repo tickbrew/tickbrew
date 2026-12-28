@@ -29,11 +29,11 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K1 | S2 | core crate: names, transport, lanes and closes | item 4 | written `7c9c641` (Sonnet), reviewed; batch `8121aa9` |
 | K2 | S2, S6 | core stores: quotes, orders, positions, balance, link | item 4 | written `aa88c98` (Gemini), reviewed; batch `bc306d7` |
 | K3 | S4 | core workspace document: layout tree, link groups, local file, round trip | item 1 (the user's file) | written `02bf62f` (Gemini), reviewed; batch `bc306d7` |
-| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; batches `cc77d62`, `57d7847`, reviewed; `6102cb5`, its recheck pending |
-| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, reviewed; `6102cb5`, its recheck pending |
+| K4 | S3, S4, S7 | app shell: theme tokens, modules, docking, headless tests | none | written `67c7ce6` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
+| K5a | S3, S6 | live data in the watchlist, positions, orders and account modules; symbol and account selection | none | written `91f95da` (Gemini), reviewed; batches `cc77d62`, `57d7847`, `6102cb5`, reviewed |
 | K5b | S3, S6 | time bars from the quotes in the core, the egui-charts adapter and the chart module | none | written `75057a7` (Sonnet), reviewed; batch `49bbf31` |
 | K6 | S5 | panic close in the core and its button | item 4 | written `2f941a7` (Sonnet), reviewed; batch `49bbf31` |
-| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L31 |
+| K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | in progress: L28-L32 |
 
 ## Notes
 
@@ -116,3 +116,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   Gateway, the images, clippy and fmt pass; diff read. Full suite on it: 1520 passed, 0 failed; 7 of 7 with Valkey. Its recheck is pending, and S2 and S4 stay FAIL until then.
   - Not taken: a file edited by hand without a new `revision`, unknown fields of a split that collapses, the active tab of a stack (not in the schema).
   - The run of Helium over S1-S7 gave no verdict: the model called an invented command and agy cancelled it. To repeat on the final code in three shorter runs.
+- **L32 (2026-12-27), recheck of `6102cb5`** by Sonnet medium on agy, read-only; diff read by the orchestrator. The four points of L31 are fixed; no blocker or major, 3 minors. With a rename, a confirmation in progress is given up and the old path is never sent; a panic close already sent keeps its path and shows its result;
+  no quote feed is doubled; bindings of other accounts are untouched. Quota: 16 points of agy's 5 hour window, 8 of its week.
+  - Not taken now: the confirmation closes without a notice when the account is renamed (safe; to be judged after the session of the maintainer); a rejected batch of bindings would not be reported (no way to reach it was found); the bars of a feed that had not followed the rename are rebuilt.
+  - Release binaries of this code: the window test of L29 repeated with them, same three results.
