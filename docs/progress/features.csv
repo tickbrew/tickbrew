@@ -44,7 +44,7 @@ client,vela,order states display,verified,odd/tasks/gateway-v1.md#S10,client/src
 client,workspace,dark and light theme,verified,odd/tasks/phase2-client.md#S3,crates/tickbrew-client/src/theme.rs,
 client,workspace,egui-charts adapter,verified,odd/tasks/phase2-client.md#S3,crates/tickbrew-client/src/adapter/mod.rs,
 client,workspace,first operable workspace,verified,odd/tasks/phase2-client.md#S4,crates/tickbrew-client/src/app.rs;crates/tickbrew-client/src/layout.rs;crates/tickbrew-client/src/ui/modules.rs,
-client,workspace,link groups made and chosen by the user,incomplete,odd/tasks/phase2-client.md#S4,crates/tickbrew-client-core/src/workspace/ops.rs;crates/tickbrew-client/src/ui/modules.rs,
+client,workspace,link groups made and chosen by the user,unverified,odd/tasks/phase2-client.md#S4,crates/tickbrew-client-core/src/workspace/ops.rs;crates/tickbrew-client/src/ui/modules.rs,
 client,workspace,local workspace file per server and user,verified,odd/tasks/phase2-client.md#S4,crates/tickbrew-client-core/src/workspace_file.rs,
 client,workspace,lost links and old data marked,verified,odd/tasks/phase2-client.md#S6,crates/tickbrew-client/src/rules.rs;crates/tickbrew-client/src/ui/status_bar.rs,
 client,workspace,privacy masking,missing,docs/client-core-contract.md#privacy-masking,,

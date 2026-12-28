@@ -37,7 +37,7 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
 | K8a | S3, S4, S6 | client: L34, engine link loss, chart link strip, watchlist widths, place of a new module | item 4 | written `cdffb53` (Gemini), reviewed; batch `6ce63fe`, reviewed |
 | K8b | S6 | Gateway: `<account>/link` tells the loss of the engine link for every account | item 3 | written `c742cbc` (Sonnet), reviewed |
 | K7 | S1-S7 | cross reviews, verifier, session for the maintainer | none | done: S1-S7 PASS (L33, L44); the maintainer used the last version (L46); publishing authorized (L47) |
-| K9 | S4 | client: new link group with its color, group selector in the top bar, symbol of an unlinked chart (L47) | none | in progress |
+| K9 | S4 | client: new link group with its color, group selector in the top bar, symbol of an unlinked chart (L47) | none | done: `fa16ac1` (Gemini), reviewed; batch `c3439b6` (L49) |
 
 ## Notes
 
@@ -192,3 +192,8 @@ Branch: `feat/phase2-client` from `main`. Delivery: `ask-on-risk`. Test runner: 
   - (d) Link groups: "Ahora, unidad pequeña (Recomendado)": K9, before the redesign: "New group" with its color in the menu of the module, a selector of the group in the top bar, and the search of a symbol for an unlinked chart.
 - **L48 (2026-12-27, maintainer, verbatim), Tradelocal scouting closed; it is not reopened.** "Lo que realmetne me gustó de su modelo es como integra los agentes en casi todo lo que la supuesta terminal hace, fuera de esto no veo nada novedoso en su propuesta. Toma apuntes de esto y los otros puntos clave que encontraste que pueden servirnos de utilidad para continuar con nuestro diseño."
   - The notes are in Engram, topic `design/agent-integration` (#232; evidence in #230). They are input for the control channel, the configurable bar and the agents delivery. The translation to TickBrew is a proposal of the orchestrator, decided with the design of each delivery. Ideas only: no code of theirs is copied (closed license).
+- **L49 (2026-12-28), K9.** `fa16ac1`, Gemini Neon high, 14 min; review by Sonnet medium on agy: no blocker or major, 4 minors, all fixed in `c3439b6` (6 min). Seen in a real window: two charts with GOLDX and EURX, the selector of the group, the same arrangement after a restart, a chart unlinked with its symbol kept.
+  - Known: a group cannot be deleted or given another color from the client yet (the core can); it goes with the configurable bar. The picker offers a color already in use.
+- **L50 (2026-12-28), publishing.** Slices stacked to `main`, branches `phase2-client/NN-<name>`: 1 `client-core-transport` (ends `db8b156`, #75), 2 `client-core-stores` (`ef7951b`, #76), 3 `client-window` (`781931d`, #77), 4 `client-live-data` (`0f85d3d`, #78), 5 `client-chart-clx` (`2c04c4f`, #79), 6 `client-review-fixes` (`a899b46`, #80), 7 `client-close` (branch head).
+  Each boundary passes fmt, clippy and the whole suite on its own (1321 to 1508 passed, 0 failed).
+  - The maintainer authorized the merges (verbatim): "Está bien, fusiona tú los PRs, no es necesario que pasen por mis ojos, ya quedó todo decidido." In order, each with its checks green and the noreply address.

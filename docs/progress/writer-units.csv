@@ -32,3 +32,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-27,K8b,delicate,unit,claude-sonnet,high,291,5.7,149,pass,gemini-neon,0,0,1,c742cbc,engine link loss told on every account
 2026-12-27,K8a,delicate,unit,gemini-neon,high,3206,21.5,,pass,claude-sonnet,0,1,4,cdffb53,findings of the guided session; about half of the lines are tests
 2026-12-27,K8c,delicate,batch,gemini-neon,high,2306,15.5,,pass,claude-sonnet,0,0,4,6ce63fe,corrections of K8a; a first run cancelled by a denied command is not counted
+2026-12-27,K9,bounded,unit,gemini-neon,high,2412,14,,pass,claude-sonnet,0,0,4,fa16ac1,link groups; turn skipped to spend the Gemini week; about half of the lines are tests
+2026-12-28,K9,bounded,batch,gemini-neon,high,559,6,,pass,,,,,c3439b6,findings of the review of K9
