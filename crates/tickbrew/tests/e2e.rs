@@ -2472,9 +2472,9 @@ fn commands_in_flight_refuse_a_second_one_of_the_same_kind_and_an_unanswered_one
     assert_eq!(order["commands"][0]["state"], "applied");
     assert_eq!(order["commands"][0]["late"], true);
     // The cancel c2 (still open) and the modify m1 (unknown) cannot be told apart from "no effect": the order
-    // reached a terminal state, so the open one is superseded; an unknown one stays unknown.
+    // reached a terminal state, so both are superseded.
     assert_eq!(order["commands"][2]["state"], "superseded", "{order}");
-    assert_eq!(order["commands"][1]["state"], "unknown");
+    assert_eq!(order["commands"][1]["state"], "superseded", "{order}");
 }
 
 #[test]

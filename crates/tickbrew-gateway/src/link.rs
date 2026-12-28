@@ -303,22 +303,31 @@ enum Line {
     Eof,
 }
 
+/// Reads one line of at most [`MAX_LINE_BYTES`] bytes into `buf`, preserving bytes already read if
+/// an earlier call was cancelled mid-line.
+async fn read_line_into<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Line> {
+    let limit = (MAX_LINE_BYTES + 2).saturating_sub(buf.len()) as u64;
+    let n = reader.take(limit).read_until(b'\n', buf).await?;
+    if n == 0 && buf.is_empty() {
+        return Ok(Line::Eof);
+    }
+    if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE_BYTES {
+        buf.clear();
+        bail!("engine line exceeds {MAX_LINE_BYTES} bytes");
+    }
+    let bytes = std::mem::take(buf);
+    Ok(Line::Text(
+        String::from_utf8(bytes).context("engine line is not UTF-8")?,
+    ))
+}
+
 /// Reads one line of at most [`MAX_LINE_BYTES`] bytes.
 async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> anyhow::Result<Line> {
     let mut buf = Vec::new();
-    let n = reader
-        .take(MAX_LINE_BYTES as u64 + 2)
-        .read_until(b'\n', &mut buf)
-        .await?;
-    if n == 0 {
-        return Ok(Line::Eof);
-    }
-    if buf.last() != Some(&b'\n') && n > MAX_LINE_BYTES {
-        bail!("engine line exceeds {MAX_LINE_BYTES} bytes");
-    }
-    Ok(Line::Text(
-        String::from_utf8(buf).context("engine line is not UTF-8")?,
-    ))
+    read_line_into(reader, &mut buf).await
 }
 
 /// After a failed write, the lines already received are still read; none for this long means none is left. It is
@@ -337,15 +346,17 @@ enum NextLine {
 
 /// The next engine line, or why reading ended: EOF, a read error, an oversized line, silence for
 /// `idle`, or, once `write_failed` was notified (which sets `drain_until`), no further line at hand.
+/// Any bytes already read into `buf` survive if the caller cancels this future (for example at the
+/// `asking` deadline); `buf` is dropped only when the link ends.
 async fn next_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     idle: Duration,
     write_failed: &Notify,
     drain_until: &mut Option<tokio::time::Instant>,
 ) -> NextLine {
     use tokio::time::{Instant, timeout, timeout_at};
-    // A read dropped half-way loses the bytes it took: it is only dropped when loss follows.
-    let read = read_line(reader);
+    let read = read_line_into(reader, buf);
     tokio::pin!(read);
     if drain_until.is_none() {
         tokio::select! {
@@ -576,6 +587,10 @@ struct PendingAnswer {
     command_id: String,
     is_simulated: bool,
     answer_started: bool,
+    /// `netting_plan`, `conversion`, or `netting_status` lines seen before any `order_snapshot`
+    /// or `command_status`. Because `answer_query` emits an answer uninterrupted, any other line
+    /// arriving before `command_status` proves these were live events to apply in arrival order.
+    speculative: Vec<EngineMessage>,
     plans: Vec<EngineMessage>,
     conversions: Vec<EngineMessage>,
     live_before: Vec<(EngineMessage, Option<NewOrder>)>,
@@ -590,12 +605,66 @@ impl PendingAnswer {
             command_id,
             is_simulated,
             answer_started: false,
+            speculative: Vec::new(),
             plans: Vec::new(),
             conversions: Vec::new(),
             live_before: Vec::new(),
             snapshots: Vec::new(),
             netting_statuses: Vec::new(),
             live_during: Vec::new(),
+        }
+    }
+}
+
+fn answer_phase(msg: &EngineMessage) -> Option<u8> {
+    match msg {
+        EngineMessage::NettingPlan { .. } => Some(1),
+        EngineMessage::Conversion { .. } => Some(2),
+        EngineMessage::OrderSnapshot { .. } => Some(3),
+        EngineMessage::NettingStatus { .. } => Some(4),
+        EngineMessage::CommandStatus { .. } => Some(5),
+        _ => None,
+    }
+}
+
+fn flush_speculative(
+    pending: &mut PendingAnswer,
+    orders: &Arc<OrderBook>,
+    order_deadline: Duration,
+) {
+    if pending.speculative.is_empty() {
+        return;
+    }
+    for live_msg in std::mem::take(&mut pending.speculative) {
+        for id in orders.apply_engine(&live_msg) {
+            let orders = Arc::clone(orders);
+            schedule_deadline(order_deadline, move || {
+                orders.deadline_expired(&id);
+            });
+        }
+    }
+}
+
+fn flush_other_speculative(
+    outstanding: &mut HashMap<String, PendingAnswer>,
+    keep_key: Option<&str>,
+    orders: &Arc<OrderBook>,
+    order_deadline: Duration,
+) {
+    for (k, pending) in outstanding.iter_mut() {
+        if keep_key != Some(k.as_str()) {
+            flush_speculative(pending, orders, order_deadline);
+        }
+    }
+}
+
+fn promote_speculative(pending: &mut PendingAnswer) {
+    for msg in std::mem::take(&mut pending.speculative) {
+        match msg {
+            EngineMessage::NettingPlan { .. } => pending.plans.push(msg),
+            EngineMessage::Conversion { .. } => pending.conversions.push(msg),
+            EngineMessage::NettingStatus { .. } => pending.netting_statuses.push(msg),
+            _ => {}
         }
     }
 }
@@ -752,6 +821,20 @@ fn apply_engine_line(
     if !value.is_object() || value["v"].as_u64() != Some(1) {
         return LineOutcome::Other;
     }
+    if !replaying
+        && !matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some(
+                "netting_plan"
+                    | "conversion"
+                    | "order_snapshot"
+                    | "netting_status"
+                    | "command_status"
+            )
+        )
+    {
+        flush_other_speculative(outstanding, None, orders, order_deadline);
+    }
     if reader_link
         .settings()
         .apply_value(&value, directory, positions)
@@ -759,7 +842,50 @@ fn apply_engine_line(
         return LineOutcome::Other;
     }
     value.as_object_mut().expect("checked object").remove("v");
-    match serde_json::from_value::<EngineMessage>(value) {
+    let decoded = serde_json::from_value::<EngineMessage>(value);
+    if !replaying {
+        let answer_key = decoded.as_ref().ok().and_then(|msg| match msg {
+            EngineMessage::NettingPlan { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 1u8))
+            }
+            EngineMessage::Conversion {
+                order_command_id, ..
+            } => {
+                let k = order_command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 2u8))
+            }
+            EngineMessage::OrderSnapshot { command_id, .. } => {
+                snapshot_target_key(outstanding, command_id).map(|k| (k, 3u8))
+            }
+            EngineMessage::NettingStatus { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 4u8))
+            }
+            EngineMessage::CommandStatus { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 5u8))
+            }
+            _ => None,
+        });
+        flush_other_speculative(
+            outstanding,
+            answer_key.as_ref().map(|(k, _)| k.as_str()),
+            orders,
+            order_deadline,
+        );
+        if let Some((ref k, phase)) = answer_key
+            && let Some(pending) = outstanding.get_mut(k)
+            && pending
+                .speculative
+                .last()
+                .and_then(answer_phase)
+                .is_some_and(|prev| prev > phase)
+        {
+            flush_speculative(pending, orders, order_deadline);
+        }
+    }
+    match decoded {
         Ok(ref msg @ EngineMessage::ExternalOrder { ref account, .. }) => {
             if let Some(known) = directory.by_wire(account) {
                 external_orders.apply_engine(&known.key, msg);
@@ -849,8 +975,11 @@ fn apply_engine_line(
                 && let EngineMessage::NettingPlan { ref command_id, .. } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
             {
-                pending.answer_started = true;
-                pending.plans.push(msg);
+                if pending.answer_started {
+                    pending.plans.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
                 return LineOutcome::Other;
             }
             orders.apply_engine(&msg);
@@ -860,8 +989,11 @@ fn apply_engine_line(
                 && let EngineMessage::NettingStatus { ref command_id, .. } = msg
                 && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
             {
-                pending.answer_started = true;
-                pending.netting_statuses.push(msg);
+                if pending.answer_started {
+                    pending.netting_statuses.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
                 return LineOutcome::Other;
             }
             orders.apply_engine(&msg);
@@ -876,6 +1008,7 @@ fn apply_engine_line(
                 && let Some(target_key) = snapshot_target_key(outstanding, command_id)
                 && let Some(pending) = outstanding.get_mut(&target_key)
             {
+                promote_speculative(pending);
                 pending.answer_started = true;
                 pending.snapshots.push((msg, reported));
                 return LineOutcome::Other;
@@ -907,8 +1040,11 @@ fn apply_engine_line(
                 } = msg
                 && let Some(pending) = outstanding.get_mut(&order_command_id.to_ascii_lowercase())
             {
-                pending.answer_started = true;
-                pending.conversions.push(msg);
+                if pending.answer_started {
+                    pending.conversions.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
                 return LineOutcome::Other;
             }
             for id in orders.apply_engine(&msg) {
@@ -926,8 +1062,9 @@ fn apply_engine_line(
             ..
         }) => {
             if !replaying
-                && let Some(pending) = outstanding.remove(&command_id.to_ascii_lowercase())
+                && let Some(mut pending) = outstanding.remove(&command_id.to_ascii_lowercase())
             {
+                promote_speculative(&mut pending);
                 let qa = QueryAnswer {
                     command_id: pending.command_id,
                     is_simulated: pending.is_simulated,
@@ -1368,6 +1505,7 @@ async fn run_owner(
         let mut stopped = false;
         let mut replay_loss: Option<String> = None;
         let mut replay_loss_truncated = false;
+        let mut line_buf = Vec::new();
         loop {
             // A buffered burst never touches the socket, so tokio's cooperative budget would
             // not force this task off the current-thread runtime and watch sessions (and their
@@ -1386,7 +1524,7 @@ async fn run_owner(
                         replay_loss_truncated = true;
                         break;
                     }
-                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
                 }
             } else if let Some(deadline) = asking_deadline {
                 tokio::select! {
@@ -1396,7 +1534,7 @@ async fn run_owner(
                         break;
                     }
                     () = tokio::time::sleep_until(deadline) => None,
-                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
                 }
             } else {
                 tokio::select! {
@@ -1405,7 +1543,7 @@ async fn run_owner(
                         stopped = true;
                         break;
                     }
-                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
                 }
             };
             let Some(next) = next else {

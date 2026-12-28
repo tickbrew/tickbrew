@@ -486,6 +486,7 @@ async fn supervised_link_ignores_foreign_engine_during_wait_and_reconnects_to_ne
                     let reader = stream.try_clone().unwrap();
                     let _ = reader.set_read_timeout(Some(Duration::from_millis(50)));
                     let mut buf = [0u8; 256];
+                    let mut line_buf = Vec::new();
                     loop {
                         if close_rx.try_recv().is_ok() {
                             break;
@@ -495,6 +496,29 @@ async fn supervised_link_ignores_foreign_engine_during_wait_and_reconnects_to_ne
                             Ok(n) => {
                                 if foreign_bg.load(Ordering::SeqCst) {
                                     bytes_bg.fetch_add(n, Ordering::SeqCst);
+                                } else {
+                                    line_buf.extend_from_slice(&buf[..n]);
+                                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n')
+                                    {
+                                        let line: Vec<u8> = line_buf.drain(..=pos).collect();
+                                        if let Ok(v) = serde_json::from_slice::<Value>(&line)
+                                            && v["type"] == "query_command"
+                                            && let (Some(command_id), Some(account)) =
+                                                (v["command_id"].as_str(), v["account"].as_str())
+                                            && let Ok(reply) =
+                                                encode_engine(&EngineMessage::CommandStatus {
+                                                    command_id: command_id.into(),
+                                                    account: account.into(),
+                                                    state:
+                                                        tickbrew_proto::CommandState::NotReceived,
+                                                    code: None,
+                                                    message: None,
+                                                })
+                                        {
+                                            let _ =
+                                                writer.write_all(format!("{reply}\n").as_bytes());
+                                        }
+                                    }
                                 }
                             }
                             Err(_) => {}

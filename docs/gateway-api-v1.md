@@ -271,9 +271,10 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   At least one of `quantity`, `price`, `trigger_price`, each valid for the order's type and instrument (`400`
   `invalid`). A market order cannot be modified (`400` `invalid`).
 - Refused with `409` `conflict` and not forwarded: cancel or modify of an order in a terminal state (`filled`,
-  `canceled`, `expired`, `denied`, `rejected`, `refused`); modify of an `unknown` order; a cancel while another cancel
-  of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order is
-  forwarded: cancelling never adds exposure.
+  `canceled`, `expired`, `denied`, `rejected`, `refused`) or an order that left `<account>/orders`
+  (`engine_restarted`); modify of an `unknown` order; a cancel while another cancel
+  of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order that is
+  still listed is forwarded: cancelling never adds exposure.
 
 ### Stop moved or placed into the market
 
@@ -306,17 +307,19 @@ into the market describes. The Gateway never checks a trigger against quotes.
   returning to the list. Any other later line for an ended order is ignored.
 - Record: the engine's `external_order` fields (`docs/protocol-v1.md` § `external_order`) with `path` as the
   account's canonical name (replacing `account`): `path`, `symbol`, `order_id`, `venue_order_id`, `owner`, `side`,
-  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
+  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel`, `ts_event`, and
+  optional `unknown_reason` (omitted when not `unknown`).
 - `<account>/orders` does not list external orders and is unchanged.
-- When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
-  `cancel.state: "unknown"`). A record first seen with `cancel.state = "pending"` (for example after a Gateway
-  restart) has no deadline timer in this Gateway and is shown as `cancel.state = "unknown"` at once. When the
-  Gateway reconnects and the engine finishes its replay (`replay_done`), a replayed order returns to its reported
-  state. An order absent from the replay on a simulated account leaves the list (with `unknown_reason:
-  "engine_restarted"` on a new engine `run_id`): list watchers receive a fresh `snapshot`, and the dropped order's
-  own watchers receive one last `external_order_update` with `state: "unknown"`, then nothing. On a cTrader
-  account, an absent order stays listed as `unknown` until the account's link is reported `current` and connected,
-  and leaves the list then. A link lost before `replay_done` settles nothing.
+- When the engine link is lost, listed records become `state: "unknown"` with `unknown_reason: "engine_link_lost"`
+  (and any `pending` cancel becomes `cancel.state: "unknown"`). A record first seen with `cancel.state = "pending"`
+  (for example after a Gateway restart) has no deadline timer in this Gateway and is shown as
+  `cancel.state = "unknown"` at once. When the Gateway reconnects and the engine finishes its replay (`replay_done`),
+  a replayed order returns to its reported state (clearing `unknown_reason`). An order absent from the replay on a
+  simulated account leaves the list (with `unknown_reason: "engine_restarted"` on a new engine `run_id`): list
+  watchers receive a fresh `snapshot`, and the dropped order's own watchers receive one last `external_order_update`
+  with `state: "unknown"`, then nothing. On a cTrader account, an absent order stays listed as `unknown` until the
+  account's link is reported `current` and connected, and leaves the list then. A link lost before `replay_done`
+  settles nothing.
 
 ### `<account>/external_orders/<order_id>`
 - read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
@@ -446,13 +449,19 @@ record follows its own events.
 ```
 
 - `netting` is omitted before the plan and on `raw` accounts, except as below. `plan` is the engine's `netting_plan` with its values
-  unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped.
+  unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped. When a
+  record has no `plan` (`"plan": null`) and receives a `netting_status` with `stopped`, no plan is made up and
+  `netting` itself carries `"stopped": "<reason>"` (omitted otherwise).
 - A leg's `status` is `null` until the engine reports it, then its order's status, `unknown` (no outcome by the CLX
   deadline, or the link was lost) or `not_sent` (a stopped entry leg). An ended leg never changes again; a later
-  event of an `unknown` leg updates it.
+  event of an `unknown` leg updates it. When the Gateway already had the plan and a `query_command` answer reports
+  `stopped` with `command_status` `state: "done"` (for example after an engine restart with `cache_database` when
+  later legs were never sent), any leg of the plan absent from the answer that had not already ended becomes
+  `not_sent`. In an `in_progress` answer with a plan the record already had, any leg absent from the answer that link
+  loss had marked `unknown` returns to `null` (waiting to be sent).
 - `status` is `working` until every leg is `filled`, `canceled`, `expired`, `denied`, `rejected`, `unknown` or
   `not_sent`; then `unknown` if any leg is `unknown` (it wins), else `incomplete` if a `close` or `entry` leg is not
-  `filled` or the plan stopped, else `filled`. A `cut` leg never counts.
+  `filled` or `stopped` is set (on `plan` or `netting`), else `filled`. A `cut` leg never counts.
 - From the plan on, the record's `state` equals `netting.status`, `side` is the plan's (`null` for a close of both
   sides), `quantity` the plan's, and `filled_quantity` the sum of the filled quantities of the `close` and `entry`
   legs. `fills` holds the fills of every leg.
@@ -463,10 +472,13 @@ record follows its own events.
   that field to identify each adopted close leg and reserve its position, even when several legs share a command id.
   An event without that field for an unknown order is ignored.
 - Several child orders without a plan (the engine does not replay plans, so after a Gateway or engine restart, or
-  for closes a panic close adopted from a command the Gateway does not know): from the second distinct
-  `client_order_id` of one `command_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`
+  for closes a panic close adopted from a command the Gateway does not know), or even a single child order whose
+  `query_command` answer carries a `netting_status` with `stopped` and no `netting_plan` (after a restart with
+  `cache_database` when fewer legs than `tickbrew.legs` were sent): the record carries
+  `"netting":{"plan":null,"legs":[...],"status":<s>}` (plus `"stopped":"<reason>"` when stopped; no plan is made up)
   with one leg per child order, `close` when the engine names the position it closes, else `entry`. `state` and
-  `filled_quantity` follow the rules above, even if the first child had already ended. `side` is the legs' common
+  `filled_quantity` follow the rules above, even if the first child had already ended, ending `incomplete` once the
+  known orders end when `stopped` is set. `side` is the legs' common
   side, else `null`; `quantity` is their sum, or `""` while a leg's quantity is not known; `avg_px` is `null` (each
   leg has its own). A leg's `side` is `null` when no line named it.
 - While a `close` leg of a record is open (not ended, `unknown` or `not_sent`), a `close` of that real position is
