@@ -6,9 +6,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 ## Specs
 
 - **S1 - Origin and design.** L37 of `odd/tasks/phase2-client.md` ("Entrega propia, enseguida (Recomendado)") and the decisions of L2 below. Contract: `docs/engine-reconnect.md`; its § Not in this feature is out of scope.
-- **S2 - Engine.** `run_id`, `replay_done`, positions of simulated accounts replayed, `query_command` answered from memory, `expires_at` checked by the node before it starts a command, `expired`. Cancels never expire.
-- **S3 - Link of the Gateway.** One task connects, replays and reconnects for the life of the Gateway. Commands are refused until `replay_done`; a link lost before it settles nothing. Nothing is ever sent again.
-- **S4 - Outcomes.** Each `unknown` record ends as the table "What an absence means" says. What cannot be established stays `unknown` and listed. In simulated accounts of a new engine, positions and orders leave the lists with a last state "unknown" and the cause "engine restarted", and are still read by id.
+- **S2 - Engine.** `run_id`, `replay_done` behind a barrier, every open position replayed, `query_command` answered from what the engine remembers, `expires_at` checked by the node before it starts a command, `expired`. Cancels never expire.
+- **S3 - Link of the Gateway.** One task connects, replays and reconnects for the life of the Gateway. Ordinary commands are refused until the replay and the queries end; a panic close waits only for `replay_done`; a link lost before it settles nothing. Nothing is ever sent again.
+- **S4 - Outcomes.** Each `unknown` record ends as the table "What an absence means" says. What cannot be established stays `unknown` and listed. In simulated accounts of a new engine, positions and orders leave the lists with a last state "unknown" and the cause "engine restarted"; orders are still read by id.
 - **S5 - The loss is taken back** on open watches of every account, simulated ones included.
 - **S6 - Starting the engine.** After 1, 5 and 30 s; it stops at 3 exits in 10 minutes, shows it, and waits for a named operation (client, CLI or agent).
 - **S7 - Client.** The marks of the loss go away by themselves, with the arrangement, bars and zoom kept; engine stopped and "Start engine"; records lost by a restart are told once.
@@ -18,14 +18,17 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| R0 | S1 | design: cross review of the contract by the other provider | none | in progress |
-| R1 | S2 | engine and protocol crate: `run_id`, `replay_done`, positions, `query_command` | items 3, 4 | pending R0 |
-| R2 | S2 | engine and Gateway: `expires_at` and `expired` | items 3, 4 | pending R1 |
-| R3 | S3, S5 | Gateway: the link task and its states | item 4 | pending R1 |
-| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R3 |
-| R5 | S6 | `serve`: starts the engine again; `engine:/` and the CLI | items 2, 4 | pending R3 |
-| R6 | S7 | client core and client | item 4 | pending R4, R5 |
-| R7 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
+| R0 | S1 | design: cross review of the contract by the other provider | none | reviewed by Neon, revised (L4); recheck pending |
+| R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | pending R0 |
+| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | pending R1a |
+| R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
+| R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | pending R1a |
+| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
+| R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | pending R3 |
+| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration | item 2 | pending R5a |
+| R6 | S7 | client core and client | item 4 | pending R4, R5b |
+| R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
+| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
 
 ## Log
 
@@ -37,3 +40,6 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L3 (2026-12-27), facts under the design**, from two scouts and read in the source at `7ab4073`: `Handshake::run` is called once (`link.rs:247`); the engine keeps running and accepts again (`server.rs:464`); no end of replay, no run id;
   live lines without a client are dropped, `NettingStatus` is not retained; closed orders stay in the registry and in NautilusTrader's cache (no purge); the socket is bound only after the node is ready, with the venue reconciled (`lib.rs:178`); the child is watched only during startup (`serve.rs:416`).
   - Decided by the orchestrator, to be looked at in R0: `engine:/`, who may start the engine ("administrators" in the configuration, nobody by default), and the reasons `not_received` and `engine_restarted`.
+- **L4 (2026-12-27), R0, review of the design by Neon.** 8 blockers, 4 majors, 2 minors; all taken, the load-bearing ones read in the source first. The design was wrong in: "not known" as proof that a command never arrived (refusals are deleted, conversions and queued commands
+  not seen); positions restored from `cache_database` give no event, so an absence did not mean closed; finished netting intents could not be answered; reading positions by id does not exist; the message of the link is `link`, not `link_update`; the lock of the socket does not keep out an engine started by hand; no task owned S8.
+  - Decided by the orchestrator within L2: the time limit of a panic close is the earlier of its deadline and the idle timeout; settings expire too (5 s); after a freeze a netting plan does not send the legs that open exposure, but a stop being converted does place its market order.

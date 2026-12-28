@@ -1,6 +1,6 @@
 # Reconnection of the Gateway to its engine
 
-Status: design, before its cross review. Source: L37 and L38 of `odd/tasks/phase2-client.md`; decisions of the maintainer in L2 of
+Status: design, revised after a Neon review (L4 of the feature document). Source: L37 and L38 of `odd/tasks/phase2-client.md`; decisions of the maintainer in L2 of
 `odd/tasks/phase2-engine-reconnect.md`.
 
 ## Problem
@@ -28,65 +28,87 @@ The engine is ready for a second connection today (it accepts one client at a ti
 | Message | Change |
 | --- | --- |
 | `hello` | new `run_id`: a UUID made at the start of each engine process. Required: a `hello` without it is a mismatch, told in the log |
-| `replay_done` (new) | `{"v":1,"type":"replay_done"}`, after the last replayed line of every connection and before any live line |
-| `position_event` | replayed for simulated accounts too, as for cTrader ones today |
-| `query_command` (new, Gateway → engine) | `{"command_id","account"}`: what the engine knows of that command. Read only, answered from memory |
-| `command_status` (new, engine → Gateway) | after the `order_snapshot` lines of each order of that command, closed ones included: `known: true` or `known: false` |
-| `submit_order`, `modify_order`, `close_position`, `keep_side`, `panic_close` | new `expires_at` (integer nanoseconds, the clock of the host: the socket is local) |
+| `replay_done` (new) | `{"v":1,"type":"replay_done"}`, after the last replayed line of every connection (the startup denials included) and before any live line |
+| `position_event` | replayed for simulated accounts too. At startup the engine fills what it replays with every open position of NautilusTrader's cache, and not only from events: a position restored from `cache_database` that matches the venue produces no event |
+| `query_command` (new, Gateway → engine) | `{"command_id","account"}`: what the engine knows of a submit, close or keep. Read only |
+| `command_status` (new, engine → Gateway) | the answer, after one `order_snapshot` per order of that command, closed ones included. `state`: `in_progress`, `done`, `refused` (with the `code` and `message` of the refusal) or `not_received` |
+| `order_snapshot` | optional `reason` (denied, rejected). A terminal status is allowed as an answer to `query_command` |
+| `submit_order`, `modify_order`, `close_position`, `keep_side`, `panic_close`, `set_account_settings` | new `expires_at`, integer nanoseconds of the clock below |
 | `error` | new code `expired`: the command was not started because `expires_at` had passed |
 
-- `order_snapshot` may carry a terminal status, only as an answer to `query_command`.
-- A finished netting intent is dropped from the engine's memory (`node.rs`, `intents.retain`), but its orders stay in the registry and in
-  NautilusTrader's cache. The answer is the snapshot of each leg; the Gateway groups them under the command as it does after a restart.
-- **Where `expires_at` is checked:** by the node, immediately before it starts the command, and not only when the line is read: the process
-  can freeze between both. A command that started is not stopped by it: a netting plan or a panic close under way ends as today.
-- `cancel_order` and `cancel_external_order` never expire: a late cancel opens no risk.
-- `expires_at` is the instant at which the Gateway would show the command as `unknown` (`order_deadline`; for `panic_close`, its reply deadline).
+**The end of the replay is a barrier.** A new connection is registered, and `replay_done` sent, only after the engine has passed a mark through the commands already read, the
+node and its output. What an old connection had delivered is then either in the replay or refused. The answers to `query_command` go the same way, through the node and
+its output, so they keep their order with the live events.
+
+**What the engine remembers**, for the life of the process, so that `query_command` never guesses:
+
+- refusals (`command_id`, code, message): today a refusal deletes the reservation, and the command would look as if it had never arrived;
+- the plan and the last status of each finished netting intent, legs that were not sent included: today it is dropped with the intent;
+- a conversion that has started counts as `in_progress` for its market order `<command_id>.m`, before that order exists.
+
+After a restart with `cache_database`, closed orders that carry the tag `tickbrew.command` answer from NautilusTrader's cache.
+
+**Clock.** `expires_at` uses a clock of the host that nobody adjusts and that goes on while the machine is suspended (`CLOCK_BOOTTIME` on Linux, the continuous clock on macOS). The socket is
+local, so both sides read the same one. A machine that sleeps with an order in the socket refuses it when it wakes; the answer is certain, and the user can send it again.
+
+**When a command expires.** At the instant at which the Gateway would show it as `unknown`: `order_deadline` (3 s) for orders, 5 s for settings, and for `panic_close` the earlier of its reply deadline (21 s) and
+the idle timeout of the link (10 s). `cancel_order` and `cancel_external_order` never expire: a late cancel opens no risk.
+
+- The node checks it immediately before it starts the command, and not only when the line is read.
+- A netting plan or a panic close that started goes on. But if the node finds that it was itself stopped for longer than `order_deadline`, the legs of a netting plan that open exposure and were not sent yet are not sent: the plan stops, with the
+  existing "not sent" state and the reason `expired`. A stop being converted to a market order does place it: its stop is already canceled, and without it the position would be left unprotected.
+- Not covered: the idle timeout counts from the last line received, so a panic close sent just before a freeze can be shown as `unknown` some seconds before it expires.
 
 ## Gateway
 
 One task owns the link for the life of the Gateway: connect, `hello`, replay, live, lost, and again. It replaces the one-time call and the
 separate loop for a mismatch, and retries every 500 ms. A `busy` answer or a silent `hello` is one more failed attempt.
 
-| State | Commands | `<account>/link` |
-| --- | --- | --- |
-| lost or connecting | `503 engine_unavailable` | `unknown` |
-| replaying | `503 engine_unavailable` | `unknown` |
-| live | accepted | what the engine reports; none for a simulated account |
-
-At `replay_done`, in this order: positions, virtual positions and external orders are settled; commands are accepted; the links are published; then one `query_command` is sent
-for each command that is still `unknown`. A panic close never waits for those queries. A link lost before `replay_done` settles nothing.
-
-**What an absence means**
-
-| Record `unknown` and not replayed | Same `run_id` | New `run_id`, cTrader | New `run_id`, simulated |
+| State | Commands | Panic close | `<account>/link` |
 | --- | --- | --- | --- |
-| position | closed: the replay carries its closing event | not open at the venue (the engine reconciles before it opens its socket): leaves the list, last update `unknown` | leaves the list, last update `unknown`, cause `engine_restarted` |
-| order, `known: true` | takes the state of its snapshots | the same | the same (with `cache_database`) |
-| order, `known: false` | never reached the engine: `refused`, cause `not_received` | stays listed as `unknown` | leaves the list, last update `unknown`, cause `engine_restarted` |
+| lost or connecting | `503 engine_unavailable` | `503` | `unknown` |
+| replaying | `503` | waits for `replay_done` within its own deadline, then is sent | `unknown` |
+| asking | `503`, 3 s at most | accepted | `unknown` |
+| live | accepted | accepted | what the engine reports; none for a simulated account |
 
-- `known: false` in the same run is conclusive: the engine serves one connection at a time, so it has read or dropped every line of the
-  old one before it accepts the new one.
-- A record that left a list is still read by its id.
+At `replay_done` the positions, virtual positions and external orders are settled, and one `query_command` is sent for each command still `unknown`. With the answers, or after 3 s, ordinary commands are accepted and the
+links are published: nobody closes a position twice because the first close was still unknown. A link lost before `replay_done` settles nothing. `replay_done` replaces the
+guess of `ExternalOrderBook::note_other_message`, which today ends its replay at the first line that looks live.
+
+**What each record ends as**
+
+| Record `unknown` | Same `run_id` | New `run_id`, cTrader | New `run_id`, simulated |
+| --- | --- | --- | --- |
+| position in the replay | takes its state, closed included | the same | the same |
+| position not in the replay | stays `unknown` (it should not happen; logged) | leaves the list only with the account's link `current` and connected; until then it stays `unknown` | leaves the list, cause `engine_restarted` |
+| order: `in_progress` or `done` | takes the state of its snapshots | the same | the same |
+| order: `refused` | refused, with its code and message | does not occur | does not occur |
+| order: `not_received` | refused, cause `not_received` | stays listed as `unknown` | leaves the list, last update `unknown`, cause `engine_restarted` |
+
+- `not_received` in the same run is conclusive only because of the barrier and of the refusals that the engine remembers.
+- An order that left the list is still read by its id. Positions have no reading by id today and get none here: their watchers receive the last update with its cause.
+- An `unknown` cancel or modify is settled when its order ends; while the order is still working it stays `unknown`, next to the order's real price and state.
 - The answer already given by a `panic_close` or a settings change is not rewritten: its caller got `unknown`. The positions, orders and settings show the result.
-- **The loss is taken back** on open watches: a simulated account publishes `link_update` with `"link": null`; the other accounts publish the link that the engine reported.
+- **The loss is taken back** on open watches with the existing message: `{"type":"link","path":"<account>","state":...}`. For a simulated account `state`, `connected` and `ts_event` are `null`: it has no link. A new watch still gets `404`.
 
 ## Starting the engine again
 
-`tickbrew serve` watches the engine it started. When it exits:
+`tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again after 1 s, 5 s and 30 s, with the same configuration, settings and arguments. The third exit within 10 minutes stops it;
-- the log of the previous process is kept (`engine.log.1`): the cause of the exit is in it;
-- nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop
-  that was crossed meanwhile follows the policy of its order;
-- a child is replaced only after it was waited for, and the lock of the socket is held all the time, so two engines never run at once;
+- it is started again after 1 s, 5 s and 30 s, with the same configuration, settings and arguments. The third exit within 10 minutes stops it. Exit status 2 (a configuration error) stops it at once;
+- an exit during the first startup ends `serve`, as today;
+- the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
+- nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
+- a child is replaced only after it was waited for, and only if nobody listens on the socket. The Gateway accepts only its own child there (the peer's process id): the lock of the socket keeps out another `serve`, not an engine started by
+  hand. A foreign engine on the socket stops the restarts and is told;
 - an engine that is frozen is not killed: it may be holding orders at work. It is told as a lost link;
 - with `--no-spawn-engine` the Gateway only reconnects.
 
-`engine:/` is the resource: `read` and `watch` give `{"state":"running|starting|stopped|external","exits":[{"at","status"}],"next_start_at"}` to every
-authenticated user, with no path or argument of the process. `exec {"op":"start"}` starts a stopped engine and clears the count; it is an act of
-administration of the installation, not of trading. There is no administrator role yet: the configuration names who may do it (`"administrators": ["alice"]`); without
-it nobody can, and the answer is `403`. CLI: `tickbrew engine-status` and `tickbrew engine-start`.
+`engine:/` is the resource. `read` and `watch` give every authenticated user `{"path":"engine:/","state":"running|starting|stopped|external","exits":[{"at","status"}],"next_start_at","can_start"}`, with no path or argument of the process;
+`can_start` says whether the caller may start it. `exec {"op":"start"}` starts a stopped engine and clears the count.
+
+Starting it is an act of administration of the installation, not of trading, so it is a requirement of its own in `AccessControl`, checked before the body is read, and `execute` on an account never implies it. There is no administrator role yet: the
+configuration names who may do it (`"administrators": ["alice"]`, users that exist; never written to the engine's configuration); without it nobody can, and the answer is `403`. CLI: `tickbrew engine-status` and `tickbrew engine-start`.
 
 ## Client
 
@@ -101,7 +123,7 @@ Resuming a netting plan across engine processes; more than one engine per Gatewa
 ## How it is proven
 
 With the real engine and the simulator: the link cut and restored; the engine frozen with `SIGSTOP` longer than the idle timeout, with a
-submit, a cancel and a panic close in its socket, then `SIGCONT`; an order that fills and a position that closes while nobody listens; the engine
-killed with and without `cache_database`; three exits in a row and a start by operation; the link cut in the middle of the replay; two Gateways
+submit, a cancel, a settings change and a panic close in its socket, then `SIGCONT`; the same in the middle of a netting reversal; an order that fills and a position that closes while nobody listens; the engine
+killed with and without `cache_database`; three exits in a row and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
 on one engine. Each case reads the lists, the record by id, the open watch and the engine's command log: no command appears twice. cTrader paths run against
 the test venue; a demo run only with permission.
