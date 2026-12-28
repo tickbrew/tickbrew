@@ -24,8 +24,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | in progress (Gemini) |
 | R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
-| R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; recheck in progress |
-| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration | item 2 | pending R5a |
+| R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
+| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | pending R5a |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -52,3 +52,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   The major: the barrier covers what the node processed, not what NautilusTrader or a venue still has pending; the text of the protocol and of the contract says so now. Minors: a read error in the wait drops the lines already read; the wiring of the restored positions is proved only by a test that needs Valkey (it runs in every suite of the orchestrator, not in CI); order of the restored positions.
   - R5a: suite 1569 passed, 0 failed. Review (Sonnet): 0 blockers, 1 major (blocking calls in the only thread of `serve`), 7 minors. Batch R5a2. It is integrated into this branch with its corrections.
 - **L8 (2026-12-28), R1a closed.** `43b2109`: suite 1565 passed, 0 failed; the 8 tests with Valkey pass. Corrections read against the findings by the orchestrator; no blocker had to be rechecked.
+- **L9 (2026-12-28), recheck of R5a by Sonnet.** The major and the minors it was asked about are fixed; no new blocker or major (read, not run). Taken into R5b:
+  - no task owned a rule of the contract: with `serve`, the Gateway accepts only a socket whose peer is the process that `serve` started. `link.rs` connects to whoever listens, so an engine started by hand during a wait would be taken;
+  - a probe of the child's own socket that finds it busy is not repeated and the state stays `starting`: it is repeated, slowly.
+  - Not taken: `--config` or `--engine-log` pointing to a FIFO without the other end; it only hurts who does it.
