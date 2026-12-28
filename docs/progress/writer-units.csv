@@ -48,3 +48,4 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R4,delicate,unit,gemini-neon,high,,,,fail,claude-sonnet,1,1,6,3c94871,turn skipped to spend the Gemini week; the failed test expected what the contract changed
 2026-12-28,R4,delicate,batch,gemini-neon,high,1618,,,pass,claude-sonnet,0,1,0,098f79f,findings of the review of R4
 2026-12-28,R4,delicate,batch,gemini-neon,high,252,,,,,,,,8de99c6,second correction: one variant of the major
+2026-12-28,R1b,delicate,batch,gemini-neon,high,,14,,pass,claude-sonnet,0,1,3,00bc732,second correction: held stop; cut by the quota with the work written; one line not asked for was taken out
