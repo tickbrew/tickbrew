@@ -3189,7 +3189,9 @@ async fn driver(
             cmd = cmd_rx.recv() => match cmd {
                 Some(command) => {
                     sample_recovery(&commands, &ctrader, &out);
-                    if injected == Injected::DriverPanic {
+                    if injected == Injected::DriverPanic
+                        && !matches!(command, NodeCommand::ReplayBarrier { .. })
+                    {
                         panic!("injected fault: driver panic");
                     }
                     if let NodeCommand::PanicClose(spec) = &command {
@@ -3618,16 +3620,18 @@ fn drive_releases(
 
 /// Combines startup `position_event` lines emitted during reconciliation with open positions restored
 /// from NautilusTrader's cache that produced no startup event (for example from `cache_database`).
-/// Each position cycle `(account, position_id, ts_opened)` is emitted at most once, annotated with its
-/// current `virtual_id`, and never duplicated when reconciliation already emitted an event for it.
+/// Cycles are ordered by `(ts_opened, account, position_id)`, with the events of one cycle kept
+/// together in their own order, annotated with `virtual_id`, and never duplicated from `cache_open`.
 fn startup_position_messages(
     startup_events: Vec<EngineMessage>,
     cache_open: Vec<EngineMessage>,
     virtuals: &crate::virtual_position::Tracker,
 ) -> Vec<EngineMessage> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(startup_events.len() + cache_open.len());
+    let mut cycles: std::collections::BTreeMap<(u64, String, String), Vec<EngineMessage>> =
+        std::collections::BTreeMap::new();
+    let mut other = Vec::new();
     for mut message in startup_events {
+        virtuals.annotate(&mut message);
         if let EngineMessage::PositionEvent {
             account,
             position_id,
@@ -3635,12 +3639,12 @@ fn startup_position_messages(
             ..
         } = &message
         {
-            seen.insert((account.clone(), position_id.clone(), *ts_opened));
+            let key = (*ts_opened, account.clone(), position_id.clone());
+            cycles.entry(key).or_default().push(message);
+        } else {
+            other.push(message);
         }
-        virtuals.annotate(&mut message);
-        out.push(message);
     }
-    let mut restored: Vec<(u64, String, String, EngineMessage)> = Vec::new();
     for mut message in cache_open {
         let EngineMessage::PositionEvent {
             account,
@@ -3651,20 +3655,18 @@ fn startup_position_messages(
         else {
             continue;
         };
-        let key = (account.clone(), position_id.clone(), *ts_opened);
-        if !seen.insert(key) {
+        let key = (*ts_opened, account.clone(), position_id.clone());
+        if cycles.contains_key(&key) {
             continue;
         }
-        let (ts, acc, id) = (*ts_opened, account.clone(), position_id.clone());
         virtuals.annotate(&mut message);
-        restored.push((ts, acc, id, message));
+        cycles.insert(key, vec![message]);
     }
-    restored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    out.extend(restored.into_iter().map(|(_, _, _, message)| message));
+    let mut out = Vec::with_capacity(cycles.values().map(Vec::len).sum::<usize>() + other.len());
+    for (_, events) in cycles {
+        out.extend(events);
+    }
+    out.extend(other);
     out
 }
 
@@ -20565,10 +20567,16 @@ mod tests {
 
     #[test]
     fn startup_position_messages_retains_cache_open_positions_once_without_duplicating_events() {
-        let make = |account: &str, id: &str, owner: Owner, ts_opened: u64, qty: &str| {
+        let make = |account: &str,
+                    id: &str,
+                    event: PositionEventKind,
+                    owner: Owner,
+                    ts_opened: u64,
+                    ts_event: u64,
+                    qty: &str| {
             EngineMessage::PositionEvent {
                 owner,
-                event: PositionEventKind::Opened,
+                event,
                 account: account.into(),
                 symbol: "SYN".into(),
                 position_id: id.into(),
@@ -20582,15 +20590,67 @@ mod tests {
                 currency: "USD".into(),
                 ts_opened,
                 ts_closed: None,
-                ts_event: ts_opened,
-                ts_init: ts_opened,
+                ts_event,
+                ts_init: ts_event,
             }
         };
-        // Position A produced a startup event (reconciled); position B was restored from cache_database
-        // with no startup event. Account SIM-001 is netting so both get virtual_id annotations.
-        let reconciled = make("SIM-001", "P-reconciled", Owner::Tickbrew, 10, "1");
-        let restored_netting = make("SIM-001", "P-restored", Owner::Tickbrew, 20, "2");
-        let restored_raw = make("SIM-002", "P-raw", Owner::Unknown, 15, "3");
+        // Restored `P-older` is older than reconciled `P-reconciled` (which has two events
+        // interleaved with `P-later` in `startup_events`). Account SIM-001 is netting so its
+        // positions get virtual_id annotations.
+        let restored_older = make(
+            "SIM-001",
+            "P-older",
+            PositionEventKind::Opened,
+            Owner::Tickbrew,
+            5,
+            5,
+            "1",
+        );
+        let reconciled_open = make(
+            "SIM-001",
+            "P-reconciled",
+            PositionEventKind::Opened,
+            Owner::Tickbrew,
+            10,
+            10,
+            "1",
+        );
+        let reconciled_changed = make(
+            "SIM-001",
+            "P-reconciled",
+            PositionEventKind::Changed,
+            Owner::Tickbrew,
+            10,
+            14,
+            "2",
+        );
+        let reconciled_later = make(
+            "SIM-001",
+            "P-later",
+            PositionEventKind::Opened,
+            Owner::Tickbrew,
+            12,
+            12,
+            "1",
+        );
+        let restored_raw = make(
+            "SIM-002",
+            "P-raw",
+            PositionEventKind::Opened,
+            Owner::Unknown,
+            15,
+            15,
+            "3",
+        );
+        let restored_netting = make(
+            "SIM-001",
+            "P-restored",
+            PositionEventKind::Opened,
+            Owner::Tickbrew,
+            20,
+            20,
+            "2",
+        );
 
         let mut virtuals = crate::virtual_position::Tracker::default();
         let netting = tickbrew_proto::AccountSettings {
@@ -20600,7 +20660,12 @@ mod tests {
         let _ = virtuals.apply(
             "SIM-001",
             netting,
-            vec![(reconciled.clone(), true), (restored_netting.clone(), true)],
+            vec![
+                (restored_older.clone(), true),
+                (reconciled_changed.clone(), true),
+                (reconciled_later.clone(), true),
+                (restored_netting.clone(), true),
+            ],
             100,
             &mut |_, _| None,
         );
@@ -20613,34 +20678,79 @@ mod tests {
         );
 
         let messages = startup_position_messages(
-            vec![reconciled.clone()],
+            vec![
+                reconciled_open.clone(),
+                reconciled_later.clone(),
+                reconciled_changed.clone(),
+            ],
             vec![
                 restored_netting.clone(),
-                reconciled.clone(),
+                reconciled_open.clone(),
                 restored_raw.clone(),
+                restored_older.clone(),
             ],
             &virtuals,
         );
 
-        // Reconciled position appears ONCE (not duplicated by cache_open), and both restored positions
-        // appear ONCE each with their owner, virtual_id, and ts_opened.
-        assert_eq!(messages.len(), 3, "{messages:?}");
+        // Ordered by (ts_opened, account, position_id), with events of one cycle kept together
+        // in their own order, no duplicates from cache_open, and virtual_id annotations applied.
+        assert_eq!(messages.len(), 6, "{messages:?}");
         assert!(matches!(
             &messages[0],
             EngineMessage::PositionEvent {
                 account,
                 position_id,
+                event: PositionEventKind::Opened,
                 owner: Owner::Tickbrew,
                 virtual_id,
-                ts_opened: 10,
+                ts_opened: 5,
                 ..
-            } if account == "SIM-001" && position_id == "P-reconciled" && virtual_id.as_deref() == Some("virtual-SYN")
+            } if account == "SIM-001" && position_id == "P-older" && virtual_id.as_deref() == Some("virtual-SYN")
         ));
         assert!(matches!(
             &messages[1],
             EngineMessage::PositionEvent {
                 account,
                 position_id,
+                event: PositionEventKind::Opened,
+                owner: Owner::Tickbrew,
+                virtual_id,
+                ts_opened: 10,
+                ts_event: 10,
+                ..
+            } if account == "SIM-001" && position_id == "P-reconciled" && virtual_id.as_deref() == Some("virtual-SYN")
+        ));
+        assert!(matches!(
+            &messages[2],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                event: PositionEventKind::Changed,
+                owner: Owner::Tickbrew,
+                virtual_id,
+                ts_opened: 10,
+                ts_event: 14,
+                ..
+            } if account == "SIM-001" && position_id == "P-reconciled" && virtual_id.as_deref() == Some("virtual-SYN")
+        ));
+        assert!(matches!(
+            &messages[3],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                event: PositionEventKind::Opened,
+                owner: Owner::Tickbrew,
+                virtual_id,
+                ts_opened: 12,
+                ..
+            } if account == "SIM-001" && position_id == "P-later" && virtual_id.as_deref() == Some("virtual-SYN")
+        ));
+        assert!(matches!(
+            &messages[4],
+            EngineMessage::PositionEvent {
+                account,
+                position_id,
+                event: PositionEventKind::Opened,
                 owner: Owner::Unknown,
                 virtual_id: None,
                 ts_opened: 15,
@@ -20648,10 +20758,11 @@ mod tests {
             } if account == "SIM-002" && position_id == "P-raw"
         ));
         assert!(matches!(
-            &messages[2],
+            &messages[5],
             EngineMessage::PositionEvent {
                 account,
                 position_id,
+                event: PositionEventKind::Opened,
                 owner: Owner::Tickbrew,
                 virtual_id,
                 ts_opened: 20,

@@ -646,7 +646,7 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             }
             read = read_half.read(&mut read_buf), if !read_eof && pre_read.len() <= MAX_LINE_BYTES => {
                 match read {
-                    Ok(0) => {
+                    Ok(0) | Err(_) => {
                         if pre_read.is_empty() {
                             abort_connection = true;
                             break;
@@ -654,10 +654,6 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
                         read_eof = true;
                     }
                     Ok(n) => pre_read.extend_from_slice(&read_buf[..n]),
-                    Err(_) => {
-                        abort_connection = true;
-                        break;
-                    }
                 }
             }
         }
@@ -675,7 +671,8 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             let _ = tx.send(line);
         }
     };
-    let mut reader = BufReader::new(std::io::Cursor::new(pre_read).chain(read_half));
+    let tail = read_half.take(if read_eof { 0 } else { u64::MAX });
+    let mut reader = BufReader::new(std::io::Cursor::new(pre_read).chain(tail));
     loop {
         // A buffered burst never touches the socket, so tokio's cooperative budget would not force
         // this task off the current-thread runtime. Spend one budget unit per line: the task yields
@@ -4324,5 +4321,104 @@ mod settings_order_tests {
         assert_eq!(with_denials[len - 2], primary_denied);
         assert_eq!(with_denials[len - 1], EngineMessage::ReplayDone);
         driver.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_order_buffered_before_reset_during_barrier_is_handled() {
+        const ORDER: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0f";
+        const CANCEL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        const CLIENT_ORDER: &str = "O-1";
+
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        {
+            let mut registry = shared.registry();
+            registry.commands.insert(
+                node::command_key(ORDER),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: CLIENT_ORDER.into(),
+                },
+            );
+            registry.orders.insert(
+                CLIENT_ORDER.into(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: tickbrew_proto::OrderType::Limit,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: None,
+                    close_origin: CloseOrigin::Client,
+                    command_id: ORDER.into(),
+                },
+            );
+        }
+        let owner = Arc::clone(&shared);
+        let (mut peer, socket) = UnixStream::pair().unwrap();
+        let conn = tokio::spawn(async move { handle_connection(socket, &owner).await });
+
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected barrier command");
+        };
+        // Wait until `hello` is sitting unread in the peer's receive buffer so closing the peer
+        // delivers ECONNRESET rather than a clean EOF after the buffered cancel line.
+        tokio::time::timeout(Duration::from_secs(3), peer.readable())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cancel = tickbrew_proto::encode_gateway(&GatewayMessage::CancelOrder {
+            command_id: CANCEL.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+        })
+        .unwrap();
+        peer.write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+        drop(peer);
+
+        // Let the connection task read both the cancel line and the reset error before the barrier passes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        shared.forward_report(node::NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply),
+        });
+
+        let cmd = tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+            .await
+            .expect("cancel_order must be dispatched after barrier")
+            .expect("node channel stays open");
+        assert!(
+            matches!(
+                cmd,
+                NodeCommand::Cancel(ref spec)
+                    if spec.command_id == CANCEL && spec.client_order_id == CLIENT_ORDER
+            ),
+            "expected NodeCommand::Cancel for {CANCEL}/{CLIENT_ORDER}, got {cmd:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), conn)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

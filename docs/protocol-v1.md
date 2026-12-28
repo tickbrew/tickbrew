@@ -231,11 +231,15 @@ any live line.
   `stopped: restart` denial pair (`order_snapshot` then `order_event`), and then `replay_done`.
 - `replay_done` is a barrier: after sending `hello`, the engine passes a mark through the node's command queue
   and output forwarder before taking the replay, sending `replay_done`, and registering the connection for live
-  events. Commands delivered by a previous connection are therefore already reflected in the replay (or refused)
-  before `replay_done`, and never arrive after it as live news. Lines sent by the new client while the engine
-  waits on the barrier are buffered and handled after `replay_done`. Passing the barrier never waits for an
-  in-progress conversion, netting plan or panic close. If the node stops before the barrier completes, the
-  connection closes without `replay_done`.
+  events. The barrier orders the commands that the node has processed and the lines it has already emitted: every
+  retained update emitted before the mark is in the replay, and live lines emitted after the mark arrive only
+  after `replay_done`. Outcomes that NautilusTrader still has in its queues, or that a venue has not answered
+  yet, for a command processed before the barrier can still arrive after `replay_done` as live lines (an
+  `order_snapshot` or `order_event` of an order that was not in the replay, a `position_event`, or a
+  `virtual_position`). A client must therefore not read absence from the replay as proof that a command never
+  arrived. Lines sent by the new client while the engine waits on the barrier are buffered and handled after
+  `replay_done`. Passing the barrier never waits for an in-progress conversion, netting plan or panic close. If
+  the node stops before the barrier completes, the connection closes without `replay_done`.
 
 ### `account_update`
 
