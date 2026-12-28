@@ -10,8 +10,9 @@ use crate::{
     rules::{
         BadgeTone, BannerTone, InstrumentIndex, OrderFilter, OrderStateTone, PnlSign,
         PriceDirection, SideTone, StreamBanner, TagChip, TagTone, ViewCache, WatchlistRow,
-        account_link_banner, build_account_summary, build_watchlist_rows_indexed,
-        is_engine_link_lost, parse_watchlist_symbols, stream_banner, worst_stream_banner,
+        account_link_banner_with_engine, build_account_summary_with_engine,
+        build_watchlist_rows_indexed, is_engine_link_lost, parse_watchlist_symbols, stream_banner,
+        worst_stream_banner,
     },
     state::{Action, AppState},
     theme::Theme,
@@ -549,7 +550,8 @@ pub fn show_watchlist_module(
         None => &empty_index,
     };
     let instruments_current = account_view.is_some_and(|v| v.instruments.status.is_current());
-    let engine_lost = account_view.is_some_and(is_engine_link_lost);
+    let engine_lost =
+        account_view.is_some_and(is_engine_link_lost) || state.is_engine_stopped_or_starting();
     let rows = build_watchlist_rows_indexed(
         view_settings,
         bound_instrument,
@@ -575,7 +577,8 @@ pub fn show_watchlist_module(
     }
     let banner = worst_stream_banner(statuses).or_else(|| {
         if engine_lost {
-            account_view.and_then(account_link_banner)
+            account_view
+                .and_then(|v| account_link_banner_with_engine(v, state.engine_view.as_ref()))
         } else {
             None
         }
@@ -949,7 +952,7 @@ pub fn show_positions_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache
     let status = &account_view.positions.status;
     let stream_b = stream_banner(status);
     let link_b = if stream_b.is_none() {
-        account_link_banner(account_view)
+        account_link_banner_with_engine(account_view, state.engine_view.as_ref())
     } else {
         None
     };
@@ -1251,7 +1254,7 @@ pub fn show_orders_module(ui: &mut Ui, theme: &Theme, state: &AppState, cache: &
         &account_view.external_orders.status,
     ]);
     let link_b = if stream_b.is_none() {
-        account_link_banner(account_view)
+        account_link_banner_with_engine(account_view, state.engine_view.as_ref())
     } else {
         None
     };
@@ -1558,7 +1561,8 @@ pub fn show_account_module(ui: &mut Ui, theme: &Theme, state: &AppState) {
         return;
     }
 
-    let summary = build_account_summary(selected_meta, account_view);
+    let summary =
+        build_account_summary_with_engine(selected_meta, account_view, state.engine_view.as_ref());
     let dimmed = summary
         .banner
         .as_ref()

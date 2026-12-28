@@ -9,14 +9,14 @@ use egui::{
 };
 use jiff::tz::TimeZone;
 use rust_decimal::Decimal;
-use tickbrew_client_core::{BarsView, View};
+use tickbrew_client_core::{BarsView, StreamStatus, View};
 
 use crate::{
     adapter::{ChartLook, ChartPane, Drawn, MarkStyle, PriceMark},
     rules::{
-        ChartLine, SideTone, account_link_banner, account_of_instrument, bar_legend, bar_precision,
-        bars_since_text, chart_lines, decode_segment, interval_ns, is_engine_link_lost,
-        stream_banner,
+        ChartLine, SideTone, account_link_banner_with_engine, account_of_instrument, bar_legend,
+        bar_precision, bars_since_text, chart_lines_with_engine, decode_segment, interval_ns,
+        is_engine_link_lost, stream_banner,
     },
     state::{AppState, display_symbol},
     theme::{Theme, ThemeMode},
@@ -281,10 +281,16 @@ fn show_in(
         .active_quotes()
         .and_then(|q| q.get(instrument))
         .filter(|_| !absent);
-    let engine_lost = account_view.is_some_and(is_engine_link_lost);
+    let engine_lost =
+        account_view.is_some_and(is_engine_link_lost) || state.is_engine_stopped_or_starting();
     let quote_banner = quote_view.and_then(|q| stream_banner(&q.status));
-    let link_banner = account_view.and_then(account_link_banner);
-    let banner = if engine_lost {
+    let link_banner =
+        account_view.and_then(|v| account_link_banner_with_engine(v, state.engine_view.as_ref()));
+    let gateway_lost = state.is_gateway_link_lost()
+        || quote_view.is_some_and(|q| matches!(q.status, StreamStatus::LinkLost { .. }));
+    let banner = if gateway_lost {
+        quote_banner.as_ref().or(link_banner.as_ref())
+    } else if engine_lost {
         link_banner.as_ref().or(quote_banner.as_ref())
     } else {
         quote_banner.as_ref().or(link_banner.as_ref())
@@ -365,7 +371,7 @@ fn show_in(
     let last = &list[list.len() - 1];
     let precision = entry.map_or_else(|| bar_precision(last), |e| e.price_precision);
     let lines = account_view
-        .map(|view| chart_lines(view, &symbol, &tz, today))
+        .map(|view| chart_lines_with_engine(view, state.engine_view.as_ref(), &symbol, &tz, today))
         .unwrap_or_default();
 
     let mut marks = Vec::with_capacity(lines.len() + 1);

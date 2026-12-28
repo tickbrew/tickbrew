@@ -2166,3 +2166,186 @@ fn null_link_frame_clears_engine_link_lost_without_failing_stream() {
         StreamStatus::Failed { .. }
     ));
 }
+
+#[test]
+fn engine_restarted_records_are_grouped_at_end_of_link_loss_and_not_repeated_on_reconnect() {
+    use tickbrew_client_core::EngineRestartLoss;
+
+    let mut store = AccountStore::new(ACCOUNT);
+
+    // 1. Engine link drops on a simulated account.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    ));
+
+    // Records marked only `unknown` (engine_link_lost or no reason) must NOT be counted.
+    let mut pos_lost = real_position_json("P-only-lost", 100, "unknown", "1");
+    pos_lost["unknown_reason"] = json!("engine_link_lost");
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "position_update", "position": pos_lost})),
+    );
+    let mut ord_lost = order_json("O-only-lost", "unknown");
+    ord_lost["unknown_reason"] = json!("engine_link_lost");
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "order_update", "order": ord_lost})),
+    );
+
+    // External orders are NOT counted even if an update carries `engine_restarted`.
+    let mut ext_gone = external_order_json("E-1", "unknown");
+    ext_gone["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "external_order_update", "external_order": ext_gone})),
+    );
+    store.apply(
+        AccountStream::ExternalOrders,
+        WatchEvent::Message(json!({"type": "snapshot", "external_orders": []})),
+    );
+
+    // Two positions leave with `engine_restarted` before their list snapshot.
+    for (id, ts) in [("P-1", 100), ("P-2", 200)] {
+        let mut p = real_position_json(id, ts, "unknown", "2");
+        p["unknown_reason"] = json!("engine_restarted");
+        store.apply(
+            AccountStream::Positions,
+            WatchEvent::Message(json!({"type": "position_update", "position": p})),
+        );
+    }
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": []})),
+    );
+
+    // One order leaves with `engine_restarted` before its list snapshot.
+    let mut o1 = order_json("O-1", "unknown");
+    o1["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "order_update", "order": o1})),
+    );
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+
+    // Still grouped while engine link loss has not ended yet!
+    assert_eq!(store.view().restart_loss, None);
+
+    // End of the loss on a simulated account (null link frame) publishes the grouped count once.
+    assert!(store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    ));
+    assert_eq!(
+        store.view().restart_loss,
+        Some(EngineRestartLoss {
+            restart_id: 1,
+            positions: 2,
+            orders: 1,
+        })
+    );
+
+    // Gateway reconnect (Resyncing -> Open -> fresh snapshots) never bumps or repeats the loss.
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Resyncing {
+            cause: ClientError::ServerClosed,
+            wait: Duration::from_secs(1),
+        },
+    );
+    store.apply(AccountStream::Orders, WatchEvent::Open);
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "snapshot", "orders": []})),
+    );
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "snapshot", "positions": []})),
+    );
+    assert_eq!(
+        store.view().restart_loss,
+        Some(EngineRestartLoss {
+            restart_id: 1,
+            positions: 2,
+            orders: 1,
+        })
+    );
+}
+
+#[test]
+fn engine_restarted_late_update_after_link_clear_merges_into_same_restart_episode() {
+    use tickbrew_client_core::EngineRestartLoss;
+
+    let mut store = AccountStore::new(ACCOUNT);
+
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(link_json("unknown", false, 10)),
+    );
+    let mut p1 = real_position_json("P-1", 100, "unknown", "2");
+    p1["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::Positions,
+        WatchEvent::Message(json!({"type": "position_update", "position": p1})),
+    );
+    // Link clears before the order watch delivers its `engine_restarted` update.
+    store.apply(
+        AccountStream::Link,
+        WatchEvent::Message(json!({
+            "type": "link",
+            "path": ACCOUNT,
+            "state": null,
+            "connected": null,
+            "ts_event": null,
+        })),
+    );
+    assert_eq!(
+        store.view().restart_loss,
+        Some(EngineRestartLoss {
+            restart_id: 1,
+            positions: 1,
+            orders: 0,
+        })
+    );
+
+    // Order update arrives from the same restart: merges into the same `restart_id` (1).
+    let mut o1 = order_json("O-1", "unknown");
+    o1["unknown_reason"] = json!("engine_restarted");
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "order_update", "order": o1})),
+    );
+    assert_eq!(
+        store.view().restart_loss,
+        Some(EngineRestartLoss {
+            restart_id: 1,
+            positions: 1,
+            orders: 1,
+        })
+    );
+
+    // Plain `unknown` after recovery is NOT counted.
+    let mut o2 = order_json("O-2", "unknown");
+    o2["unknown_reason"] = json!("deadline_expired");
+    store.apply(
+        AccountStream::Orders,
+        WatchEvent::Message(json!({"type": "order_update", "order": o2})),
+    );
+    assert_eq!(
+        store.view().restart_loss,
+        Some(EngineRestartLoss {
+            restart_id: 1,
+            positions: 1,
+            orders: 1,
+        })
+    );
+}

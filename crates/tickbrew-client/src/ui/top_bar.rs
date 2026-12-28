@@ -5,7 +5,7 @@ use egui::{
 
 use crate::{
     branding::paint_symbol,
-    rules::{BadgeTone, account_link_badge},
+    rules::{BadgeTone, EngineNotice, account_link_badge_with_engine, engine_restart_loss_text},
     state::{
         Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, ReconnectAttempt,
         SymbolSearchTarget, module_title,
@@ -485,26 +485,120 @@ fn show_add_module_menu(ui: &mut Ui, theme: &Theme, actions: &mut Vec<Action>) {
     });
 }
 
+/// Dismissible single-line notice shown once per simulated engine restart that removed records.
+pub fn show_restart_notice(
+    ui: &mut Ui,
+    state: &AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) {
+    let Some(loss) = state.visible_restart_loss() else {
+        return;
+    };
+    let Some(text) = engine_restart_loss_text(loss.positions, loss.orders) else {
+        return;
+    };
+    let fill = theme.colors.warning.gamma_multiply(0.14);
+    let border = Stroke::new(
+        theme.sizes.border_width,
+        theme.colors.warning.gamma_multiply(0.45),
+    );
+    let frame = Frame::NONE
+        .fill(fill)
+        .inner_margin(Margin::symmetric(theme.spacing.md as i8, 0));
+
+    egui::Panel::top("tickbrew_engine_restart_notice")
+        .exact_size(theme.sizes.strip_height)
+        .frame(frame)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let full_rect = ui.max_rect();
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = theme.spacing.sm;
+                let (dot_rect, _) = ui.allocate_exact_size(
+                    vec2(
+                        theme.sizes.status_dot_radius * 2.0,
+                        theme.sizes.strip_height,
+                    ),
+                    Sense::hover(),
+                );
+                paint_dot(
+                    ui.painter(),
+                    dot_rect.center(),
+                    theme.sizes.status_dot_radius * 0.85,
+                    theme.colors.warning,
+                );
+                ui.label(
+                    RichText::new(&text)
+                        .font(theme.small_font())
+                        .color(theme.colors.warning),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let dismiss = ui.add(
+                        Button::new(
+                            RichText::new("Dismiss")
+                                .font(theme.small_font())
+                                .color(theme.colors.text),
+                        )
+                        .fill(theme.colors.raised)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(theme.corner_radius_md()),
+                    );
+                    if dismiss.clicked() {
+                        actions.push(Action::DismissRestartNotice);
+                    }
+                });
+            });
+            ui.painter().line_segment(
+                [
+                    pos2(full_rect.left() - theme.spacing.md, full_rect.bottom()),
+                    pos2(full_rect.right() + theme.spacing.md, full_rect.bottom()),
+                ],
+                border,
+            );
+        });
+}
+
 fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
-    let (label, dot_color) = match (&state.connection, &state.reconnect_attempt) {
+    let engine_notice = state.engine_notice();
+    let (label, dot_color, tooltip) = match (&state.connection, &state.reconnect_attempt) {
         (ConnectionState::Connected { .. }, _) if state.is_gateway_link_lost() => {
-            ("Link lost", theme.colors.warning)
+            ("Link lost", theme.colors.warning, None)
+        }
+        (ConnectionState::Connected { .. }, _)
+            if matches!(engine_notice, Some(EngineNotice::Stopped { .. })) =>
+        {
+            (
+                "Engine stopped",
+                theme.colors.warning,
+                state.engine_tooltip(),
+            )
+        }
+        (ConnectionState::Connected { .. }, _)
+            if matches!(engine_notice, Some(EngineNotice::Starting { .. })) =>
+        {
+            (
+                "Engine starting",
+                theme.colors.warning,
+                state.engine_tooltip(),
+            )
         }
         (ConnectionState::Connected { .. }, _) if state.is_engine_link_lost() => {
-            ("Engine link lost", theme.colors.warning)
+            ("Engine link lost", theme.colors.warning, None)
         }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Connecting { .. }) => {
-            ("Connecting", theme.colors.warning)
+            ("Connecting", theme.colors.warning, None)
         }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Failed { .. }) => {
-            ("Failed", theme.colors.down)
+            ("Failed", theme.colors.down, None)
         }
         (ConnectionState::Connected { .. }, ReconnectAttempt::Idle) => {
-            ("Connected", theme.colors.up)
+            ("Connected", theme.colors.up, None)
         }
-        (ConnectionState::Connecting { .. }, _) => ("Connecting", theme.colors.warning),
-        (ConnectionState::Failed { .. }, _) => ("Failed", theme.colors.down),
-        (ConnectionState::Disconnected, _) => ("Offline", theme.colors.dim_text),
+        (ConnectionState::Connecting { .. }, _) => ("Connecting", theme.colors.warning, None),
+        (ConnectionState::Failed { .. }, _) => ("Failed", theme.colors.down, None),
+        (ConnectionState::Disconnected, _) => ("Offline", theme.colors.dim_text, None),
     };
 
     let galley =
@@ -545,13 +639,21 @@ fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &m
         ui.painter().galley(text_pos, galley, theme.colors.text);
     }
 
+    let response = if let Some(tip) = tooltip {
+        response.on_hover_text(tip)
+    } else {
+        response
+    };
+
     if response.clicked() {
         actions.push(Action::OpenConnectForm);
     }
 }
 
 fn show_account_link_badge(ui: &mut Ui, state: &AppState, theme: &Theme) {
-    let Some(badge) = account_link_badge(state.active_account_view()) else {
+    let Some(badge) =
+        account_link_badge_with_engine(state.active_account_view(), state.engine_view.as_ref())
+    else {
         return;
     };
     let (text_color, dot_color, fill) = match badge.tone {

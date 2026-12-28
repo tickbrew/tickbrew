@@ -16,8 +16,8 @@ use tickbrew_client::{
     theme::ThemeMode,
 };
 use tickbrew_client_core::{
-    AccountStore, AccountStream, ClientError, CloseResult, IncompleteAccount, PanicCloseOutcome,
-    PanicCloseReport, QuoteStore, WatchEvent, WorkspaceOp, types::Instruments,
+    AccountStore, AccountStream, ClientError, CloseResult, EngineStore, IncompleteAccount,
+    PanicCloseOutcome, PanicCloseReport, QuoteStore, WatchEvent, WorkspaceOp, types::Instruments,
 };
 
 const ACC: &str = "adapter:/cTrader/Fusion%20Markets/demo/49906084";
@@ -597,4 +597,35 @@ fn panic_close_snapshots_confirmation_done_and_unknown_1440x900() {
     for (n, image) in images.iter().enumerate() {
         assert!(images[n + 1..].iter().all(|other| other != image));
     }
+}
+
+#[test]
+fn engine_stopped_with_start_button_snapshots_1440x900() {
+    let snapshot_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
+    std::fs::create_dir_all(&snapshot_dir).expect("create snapshots dir");
+
+    let mut engine_store = EngineStore::new();
+    engine_store.apply(WatchEvent::Message(json!({
+        "path": "engine:/",
+        "state": "stopped",
+        "cause": "engine exited 4 times within 10 minutes",
+        "exits": [
+            {"at": 1_766_599_000_000_000_000u64, "status": "signal 9"}
+        ],
+        "next_start_at": null,
+        "can_start": true
+    })));
+    let engine_view = engine_store.view();
+
+    let mut images = Vec::new();
+    for (mode, suffix) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+        let mut app = populated_app(mode, false);
+        app.state_mut().engine_view = Some(engine_view.clone());
+        images.push(render_to(
+            app,
+            None,
+            snapshot_dir.join(format!("engine_stopped_{suffix}.png")),
+        ));
+    }
+    assert_ne!(images[0], images[1]);
 }

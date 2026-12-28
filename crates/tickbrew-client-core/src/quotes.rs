@@ -53,6 +53,15 @@ impl QuoteFeed {
             .unwrap_or_else(|e| e.into_inner())
             .bars(interval_ns)
     }
+
+    /// Marks a gap in the bar series while keeping the quote watch open (for example when only the
+    /// engine link is lost). Returns `true` when a bar was newly marked partial.
+    pub fn link_lost(&self) -> bool {
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .link_lost()
+    }
 }
 
 impl Drop for QuoteFeed {

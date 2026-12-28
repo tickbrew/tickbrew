@@ -103,6 +103,17 @@ impl AccountLink<'_> {
     }
 }
 
+/// Records of a simulated account reported gone with `unknown_reason = "engine_restarted"` during
+/// one engine restart, grouped without a timer (held until the engine link loss ends, and updated
+/// in place if a late update for the same restart arrives). External orders are not counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineRestartLoss {
+    /// Monotonic sequence number incremented once per restart that lost records.
+    pub restart_id: u64,
+    pub positions: usize,
+    pub orders: usize,
+}
+
 /// Consistent snapshot of all streams of one account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountView {
@@ -113,6 +124,7 @@ pub struct AccountView {
     pub balance: ValueView<Balance>,
     pub link: ValueView<Link>,
     pub instruments: ListView<InstrumentEntry>,
+    pub restart_loss: Option<EngineRestartLoss>,
 }
 
 impl AccountView {
@@ -297,6 +309,11 @@ pub struct AccountStore {
     balance: ValueStore<Balance>,
     link: ValueStore<Link>,
     instruments: ListStore<InstrumentEntry>,
+    restart_episode: u64,
+    restart_loss_published: bool,
+    restarted_positions: HashSet<(String, u64)>,
+    restarted_orders: HashSet<String>,
+    restart_loss: Option<EngineRestartLoss>,
 }
 
 impl AccountStore {
@@ -311,6 +328,11 @@ impl AccountStore {
             link: ValueStore::new(format!("{base}/link")),
             instruments: ListStore::new(format!("{base}/instruments")),
             account: base,
+            restart_episode: 0,
+            restart_loss_published: false,
+            restarted_positions: HashSet::new(),
+            restarted_orders: HashSet::new(),
+            restart_loss: None,
         }
     }
 
@@ -323,6 +345,48 @@ impl AccountStore {
             balance: self.balance.view(),
             link: self.link.view(),
             instruments: self.instruments.view(),
+            restart_loss: self.restart_loss.clone(),
+        }
+    }
+
+    fn is_engine_link_unknown(&self) -> bool {
+        matches!(self.link.status, StreamStatus::Current)
+            && self
+                .link
+                .value
+                .as_ref()
+                .is_some_and(|l| l.state == "unknown")
+    }
+
+    fn begin_restart_episode(&mut self) {
+        self.restart_episode += 1;
+        self.restart_loss_published = false;
+        self.restarted_positions.clear();
+        self.restarted_orders.clear();
+    }
+
+    fn flush_restart_loss(&mut self) -> bool {
+        let positions = self.restarted_positions.len();
+        let orders = self.restarted_orders.len();
+        if positions == 0 && orders == 0 {
+            return false;
+        }
+        if !self.restart_loss_published {
+            if self.restart_episode == 0 {
+                self.restart_episode = 1;
+            }
+            self.restart_loss_published = true;
+        }
+        let next = Some(EngineRestartLoss {
+            restart_id: self.restart_episode,
+            positions,
+            orders,
+        });
+        if self.restart_loss != next {
+            self.restart_loss = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -398,6 +462,13 @@ impl AccountStore {
                     true
                 }
                 Ok(OrderMessage::Update(entry)) => {
+                    if entry.state == "unknown"
+                        && entry.unknown_reason.as_deref() == Some("engine_restarted")
+                        && self.restarted_orders.insert(entry.command_id.clone())
+                        && !self.is_engine_link_unknown()
+                    {
+                        self.flush_restart_loss();
+                    }
                     let items = Arc::make_mut(&mut self.orders.items);
                     if let Some(slot) = items.iter_mut().find(|o| o.command_id == entry.command_id)
                     {
@@ -487,6 +558,15 @@ impl AccountStore {
                     true
                 }
                 Ok(PositionMessage::Update(entry)) => {
+                    if entry.state == "unknown"
+                        && entry.unknown_reason.as_deref() == Some("engine_restarted")
+                        && self
+                            .restarted_positions
+                            .insert((entry.position_id.clone(), entry.ts_opened))
+                        && !self.is_engine_link_unknown()
+                    {
+                        self.flush_restart_loss();
+                    }
                     let items = Arc::make_mut(&mut self.positions.items);
                     if entry.is_virtual {
                         // Matches the Gateway's virtual cycle replacement rule (`docs/gateway-api-v1.md` § Virtual positions).
@@ -544,6 +624,7 @@ impl AccountStore {
         {
             self.link.clear();
             self.link.status = StreamStatus::Loading;
+            self.flush_restart_loss();
             true
         } else {
             false
@@ -566,19 +647,30 @@ impl AccountStore {
         match apply_lifecycle(&mut self.link.path, &mut self.link.status, event) {
             EventEffect::DropData => {
                 self.link.clear();
+                self.restarted_positions.clear();
+                self.restarted_orders.clear();
+                self.restart_loss = None;
                 true
             }
             EventEffect::KeepData { changed } => changed,
             EventEffect::Message(value) => match decode_link_message(value) {
                 Ok(Some(link)) => {
+                    let was_unknown = self.is_engine_link_unknown();
+                    let now_unknown = link.state == "unknown";
                     self.link.set(link);
+                    if now_unknown && !was_unknown {
+                        self.begin_restart_episode();
+                    } else if !now_unknown {
+                        self.flush_restart_loss();
+                    }
                     true
                 }
                 Ok(None) => {
-                    let changed =
+                    let mut changed =
                         self.link.value.is_some() || self.link.status != StreamStatus::Loading;
                     self.link.clear();
                     self.link.status = StreamStatus::Loading;
+                    changed |= self.flush_restart_loss();
                     changed
                 }
                 Err(cause) => {
@@ -706,6 +798,13 @@ impl QuoteStore {
     /// The time bars of every quote applied so far, aggregated to `interval_ns`.
     pub fn bars(&mut self, interval_ns: u64) -> BarsView {
         self.bars.view(interval_ns)
+    }
+
+    /// Marks a gap in the bar series (for example when the engine link is lost while the quote watch
+    /// stays open): the bar in progress and the next bar after quotes resume are partial, without
+    /// changing the quote stream's status. Returns `true` when a bar was newly marked partial.
+    pub fn link_lost(&mut self) -> bool {
+        self.bars.link_lost()
     }
 
     pub fn view(&self) -> QuoteView {

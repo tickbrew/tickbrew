@@ -334,3 +334,43 @@ fn a_rename_keeps_the_bars_and_a_revoked_or_removed_stream_drops_them() {
         assert_eq!(view.since_ns, None);
     }
 }
+
+#[test]
+fn engine_link_lost_leaves_a_gap_without_closing_the_quote_watch() {
+    let mut s = store();
+    for minute in 0..3 {
+        quote(&mut s, "100", T0 + minute * MIN);
+    }
+    let _ = s.bars(MIN);
+    assert!(s.view().status.is_current());
+
+    // Only the engine link is lost: the quote watch stays open (status stays Current),
+    // yet the bar store records a gap so no candle is invented and both sides are partial.
+    assert!(s.link_lost());
+    assert!(
+        !s.link_lost(),
+        "repeated signal while gap is open is a no-op"
+    );
+    assert!(s.view().status.is_current());
+
+    // A duplicate of the last quote does not clear the gap.
+    quote(&mut s, "100", T0 + 2 * MIN);
+    quote(&mut s, "101", T0 + 10 * MIN);
+    quote(&mut s, "102", T0 + 11 * MIN);
+
+    let got: Vec<(u64, bool)> = bars(&mut s, MIN)
+        .iter()
+        .map(|b| ((b.start_ns - T0) / MIN, b.partial))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(0, true), (1, false), (2, true), (10, true), (11, false)]
+    );
+    assert_eq!(
+        bars(&mut s, 5 * MIN)
+            .iter()
+            .map(|b| b.partial)
+            .collect::<Vec<_>>(),
+        vec![true, true]
+    );
+}
