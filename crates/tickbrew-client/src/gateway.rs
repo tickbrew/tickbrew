@@ -4,8 +4,8 @@ use std::{
 };
 
 use tickbrew_client_core::{
-    AccountFeed, AccountView, Client, QuoteFeed, QuoteView, TokioTransport, Transport, Waits,
-    types::Whoami,
+    AccountFeed, AccountView, BarsView, Client, QuoteFeed, QuoteView, TokioTransport, Transport,
+    Waits, types::Whoami,
 };
 
 use crate::{rules::account_of_instrument, state::AccountOption};
@@ -159,6 +159,27 @@ impl GatewayWorker {
         events
     }
 
+    /// Runs `work` with the session's client, outside every feed: a feed reset, a reconnection or a change of account
+    /// never aborts it. The window is repainted when it ends. `false` without a session.
+    pub(crate) fn detached<F>(
+        &self,
+        work: impl FnOnce(Arc<Client<TokioTransport>>) -> F + Send + 'static,
+    ) -> bool
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let Some(client) = self.client.clone() else {
+            return false;
+        };
+        let repaint = Arc::clone(&self.repaint);
+        let work = work(client);
+        self.runtime.spawn(async move {
+            work.await;
+            repaint();
+        });
+        true
+    }
+
     pub fn drop_all_feeds(&mut self) {
         self.account_feed = None;
         self.quote_feeds.clear();
@@ -216,6 +237,11 @@ impl GatewayWorker {
             return None;
         }
         Some(feed.view())
+    }
+
+    /// The bars of one instrument's feed.
+    pub fn snapshot_bars(&self, instrument: &str, interval_ns: u64) -> Option<BarsView> {
+        Some(self.quote_feeds.get(instrument)?.bars(interval_ns))
     }
 
     /// Reads every active `QuoteFeed::view()` once for the current frame, filtered to

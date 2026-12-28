@@ -4,20 +4,26 @@ mod fake;
 
 use std::{
     collections::VecDeque,
+    future::{Future, poll_fn},
+    pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
-use fake::{Conn, Fake, Seen, Step, serve, text, within, ws};
+use fake::{BOUND, Conn, Fake, Seen, Step, serve, text, within, ws};
 use serde_json::{Value, json};
 use tickbrew_client_core::{
     ANSWER_LIMIT, Client, ClientError, Follow, HttpReply, MessageStream, Target, TokioTransport,
     Transport, Waits, WatchEvent, follow,
 };
-use tokio::time::Instant;
+use tokio::{
+    sync::Notify,
+    time::{Instant, advance, sleep, timeout},
+};
 
 const ACCOUNT: &str = "adapter:/sim/TickBrew/sim/SIM-001";
 const RENAMED: &str = "adapter:/sim/TickBrew/sim/SIM-009";
@@ -226,11 +232,23 @@ async fn a_renamed_account_is_followed_under_its_new_name() {
 
 #[tokio::test]
 async fn a_rename_that_cannot_be_followed_is_final() {
-    for (account, frame) in [
+    let unusable = [
         (Some(ACCOUNT), None),
         (None, Some(RENAMED)),
         (Some("adapter:/sim/TickBrew/sim/SIM-00"), Some(RENAMED)),
-    ] {
+    ];
+    // New names that are not canonical account names.
+    let malformed = [
+        "",
+        "adapter:/sim/TickBrew/sim/SIM-009/",
+        "adapter:/sim/TickBrew/sim",
+        "adapter:/sim/TickBrew/sim/SIM-009/orders",
+        "adapter:/sim//sim/SIM-009",
+        "adapter:/sim/TickBrew/sim/SIM-009?limit=1",
+        "/adapter/sim/TickBrew/sim/SIM-009",
+    ]
+    .map(|name| (Some(ACCOUNT), Some(name)));
+    for (account, frame) in unusable.into_iter().chain(malformed) {
         let mut steps: Vec<Step> = frame.map(renamed_frame).into_iter().collect();
         steps.push(Step::Close(4410, "renamed"));
         let server = serve(vec![ws(steps)]).await;
@@ -284,6 +302,19 @@ async fn a_refusal_as_forbidden_or_not_found_is_asked_again_at_the_longest_wait(
         assert_eq!(next(&mut watch).await, WatchEvent::Open);
         expect_message(&mut watch, 1).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_403_and_404_the_longest_wait_is_really_waited() {
+    let refused = |status| Open::Refused(ClientError::from_status(status, b""));
+    let (script, client) = memory(vec![
+        refused(403),
+        refused(404),
+        Open::Stream(vec![Item::Text(message(1).to_string())]),
+    ]);
+    let (_client, mut watch) = watch_of(client, Waits::default());
+    while !matches!(eventually(&mut watch).await, WatchEvent::Message(_)) {}
+    assert_eq!(gaps(&script), [10_000, 10_000]);
 }
 
 #[tokio::test]
@@ -496,6 +527,22 @@ async fn the_wait_doubles_up_to_ten_seconds_and_starts_again_after_a_message() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_first_wait_of_zero_does_not_spin() {
+    let refused = || Open::Refused(ClientError::Connect("no".into()));
+    let (script, client) = memory((0..5).map(|_| refused()).collect());
+    let waits = Waits {
+        first: Duration::ZERO,
+        longest: Duration::from_millis(5),
+    };
+    let (_client, mut watch) = watch_of(client, waits);
+    for _ in 0..5 {
+        eventually(&mut watch).await;
+    }
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(gaps(&script), [1, 2, 4, 5, 5]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_rename_without_a_message_waits_before_it_is_followed() {
     let renames = |to: &str| {
         Open::Stream(vec![
@@ -612,7 +659,7 @@ async fn a_consumer_that_goes_away_during_a_wait_ends_the_task() {
 // Liveness.
 
 const PING_AFTER: Duration = Duration::from_millis(100);
-const SILENCE: Duration = Duration::from_millis(600);
+const SILENCE: Duration = Duration::from_secs(1);
 
 fn pinging(url: &str, ping_after: Duration, silence_limit: Duration) -> Client {
     let transport = TokioTransport {
@@ -654,42 +701,112 @@ async fn a_silent_stream_that_answers_pings_stays_open() {
 #[tokio::test]
 async fn a_stream_without_any_frame_is_dropped() {
     let server = serve(vec![ws(vec![msg(1), Step::Mute]), ws(vec![msg(2)])]).await;
+    // Taken before the watch exists: the silence cannot start earlier, so no delay of a task can shorten it.
+    let started = Instant::now();
     let (_client, mut watch) = watch_of(pinging(&server.url, PING_AFTER, SILENCE), SHORT);
     expect_message(&mut watch, 1).await;
-    let started = Instant::now();
     let (cause, _) = resyncing(&mut watch).await;
     assert!(matches!(cause, ClientError::Transport(_)), "{cause:?}");
-    assert!(started.elapsed() >= SILENCE - PING_AFTER);
+    assert!(started.elapsed() >= SILENCE);
     assert_eq!(next(&mut watch).await, WatchEvent::Open);
     expect_message(&mut watch, 2).await;
 }
 
 #[tokio::test]
+async fn a_ping_time_not_below_the_silence_limit_does_not_drop_a_live_link() {
+    let limit = Duration::from_secs(2);
+    let mut server = serve(vec![ws(vec![msg(1)])]).await;
+    let (_client, mut watch) = watch_of(pinging(&server.url, limit, limit), SHORT);
+    expect_message(&mut watch, 1).await;
+    server.request().await;
+    // The second ping comes only if the pong to the first one arrived in time.
+    for _ in 0..2 {
+        assert_eq!(server.next().await, Seen::Ping);
+    }
+    let quiet = timeout(Duration::from_millis(1), watch.next()).await;
+    assert!(quiet.is_err(), "the stream was dropped: {quiet:?}");
+}
+
+#[tokio::test]
+async fn a_next_text_cancelled_while_it_pings_pings_again() {
+    let mut server = serve(vec![ws(vec![msg(1)])]).await;
+    let transport = TokioTransport {
+        ping_after: PING_AFTER,
+        silence_limit: SILENCE,
+    };
+    let target = Target {
+        authority: server.url.strip_prefix("http://").unwrap(),
+        path: "/v1/ns/x",
+        token: "t",
+    };
+    let mut stream = within(transport.open(&target)).await.unwrap();
+    let first = within(stream.next_text()).await;
+    assert_eq!(first, Ok(Some(message(1).to_string())));
+    // The silence starts, and a ping becomes due while nobody is waiting.
+    assert!(timeout(PING_AFTER / 2, stream.next_text()).await.is_err());
+    sleep(PING_AFTER * 2).await;
+    // With one unit left of the 128 that tokio gives a task per poll, the elapsed timer takes it and the write of the
+    // ping has to wait: the call is dropped there.
+    tokio::task::yield_now().await;
+    for _ in 0..127 {
+        tokio::task::consume_budget().await;
+    }
+    {
+        let mut call = pin!(stream.next_text());
+        let polled = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "{polled:?}");
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert!(!server.drain().contains(&Seen::Ping), "no ping was sent");
+    tokio::select! {
+        end = stream.next_text() => panic!("a live link was dropped: {end:?}"),
+        () = async { while server.next().await != Seen::Ping {} } => {}
+    }
+    assert!(timeout(SILENCE * 2, stream.next_text()).await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stream_with_traffic_is_not_pinged() {
+    let gate = Arc::new(Notify::new());
     let mut steps = Vec::new();
     for n in 0..30 {
-        steps.extend([Step::Pause(Duration::from_millis(20)), msg(n)]);
+        steps.extend([Step::Gate(gate.clone()), msg(n)]);
     }
     steps.push(Step::Close(1013, "lagged"));
     let mut server = serve(vec![ws(steps), Conn::Hang]).await;
     let quiet = Duration::from_millis(400);
     let (_client, mut watch) = watch_of(pinging(&server.url, quiet, quiet * 3), SHORT);
+    // While this blocking task runs, only `advance` moves the paused clock. It gives up after `BOUND` of real time, so
+    // that the bounded waits of a stuck test still end.
+    let (_hold, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv_timeout(BOUND));
+    // Seven times `quiet` of traffic in all, never more than a quarter of it between two messages.
     for n in 0..30 {
+        advance(quiet / 4).await;
+        gate.notify_one();
         expect_message(&mut watch, n).await;
     }
     resyncing(&mut watch).await;
-    server.request().await;
-    assert!(!server.drain().contains(&Seen::Ping));
+    // All that the server saw of this connection.
+    let mut seen = Vec::new();
+    while seen.last() != Some(&Seen::Gone) {
+        seen.push(server.next().await);
+    }
+    assert!(!seen.contains(&Seen::Ping), "{seen:?}");
 }
 
 #[tokio::test]
 async fn a_slow_consumer_is_not_taken_for_a_dead_link() {
-    let steps = (0..200).map(msg).collect();
+    // One taken, 64 held and one waiting for room: after the stall nothing is left to read.
+    let steps = (0..66).map(msg).collect();
     let server = serve(vec![ws(steps)]).await;
     let (_client, mut watch) = watch_of(pinging(&server.url, PING_AFTER, SILENCE), SHORT);
     expect_message(&mut watch, 0).await;
-    tokio::time::sleep(SILENCE * 2).await;
-    for n in 1..200 {
+    sleep(SILENCE * 2).await;
+    for n in 1..66 {
         expect_message(&mut watch, n).await;
     }
+    // The supervisor now waits on an empty socket.
+    let quiet = timeout(PING_AFTER * 3, watch.next()).await;
+    assert!(quiet.is_err(), "the stall counted as silence: {quiet:?}");
 }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::task::JoinHandle;
 
-use crate::{Client, QuoteStore, QuoteView, Transport, Waits, follow};
+use crate::{BarsView, Client, QuoteStore, QuoteView, Transport, Waits, follow};
 
 /// Runs the supervised quote watch for one instrument. Dropping it ends its task and socket.
 pub struct QuoteFeed {
@@ -44,6 +44,14 @@ impl QuoteFeed {
     /// Cheap snapshot of the last quote, status, and cumulative count of quotes received.
     pub fn view(&self) -> QuoteView {
         self.store.lock().unwrap_or_else(|e| e.into_inner()).view()
+    }
+
+    /// The time bars built from every quote received, not only those a `view` saw.
+    pub fn bars(&self, interval_ns: u64) -> BarsView {
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bars(interval_ns)
     }
 }
 

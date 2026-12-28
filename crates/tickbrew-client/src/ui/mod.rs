@@ -1,3 +1,5 @@
+pub mod chart;
+pub mod clx;
 pub mod connect;
 pub mod modules;
 pub mod search;

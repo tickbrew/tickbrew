@@ -10,7 +10,7 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, QuoteView, StreamStatus, Workspace, WorkspaceOp,
+    AccountLink, AccountView, Bar, QuoteView, StreamStatus, Workspace, WorkspaceOp,
     types::{ExternalOrder, InstrumentEntry, Order, OrderCustody, OrderOutcome, Position},
 };
 
@@ -1574,4 +1574,172 @@ pub fn build_account_summary(
         banner,
         is_loading,
     }
+}
+
+/// Length of one bar of a top bar interval such as `5m`, `4h` or `1D`; one minute when it cannot be read.
+pub fn interval_ns(interval: &str) -> u64 {
+    let digits = interval.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let seconds = match &interval[digits.len()..] {
+        "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "D" => 24 * 60 * 60,
+        _ => 0,
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .map(|n| n.saturating_mul(seconds).saturating_mul(1_000_000_000))
+        .filter(|ns| *ns > 0)
+        .unwrap_or(60 * 1_000_000_000)
+}
+
+/// Legend values of one bar, with its own change from open to close.
+pub fn bar_legend(bar: &Bar, precision: u8) -> String {
+    let p = usize::from(precision);
+    let change = bar.close - bar.open;
+    let sign = if change.is_sign_negative() { "" } else { "+" };
+    let percent = change
+        .checked_div(bar.open)
+        .map(|ratio| {
+            format!(
+                " ({sign}{:.2}%)",
+                (ratio * Decimal::ONE_HUNDRED).round_dp(2)
+            )
+        })
+        .unwrap_or_default();
+    let partial = if bar.partial { "  Partial bar" } else { "" };
+    format!(
+        "O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$}  {sign}{change:.p$}{percent}{partial}",
+        bar.open, bar.high, bar.low, bar.close
+    )
+}
+
+pub fn bars_since_text(since_ns: u64, price_side: &str, tz: &TimeZone) -> String {
+    let time = i64::try_from(since_ns)
+        .ok()
+        .and_then(|ns| Timestamp::from_nanosecond(i128::from(ns)).ok())
+        .map(|ts| ts.to_zoned(tz.clone()).strftime("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "—".to_owned());
+    format!("Bars since {time} - {price_side}")
+}
+
+/// One price of the selected account on the chart of an instrument. It only informs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartLine {
+    pub price: Decimal,
+    pub title: String,
+    pub tone: SideTone,
+    /// An order that is unknown, pending or inactive: not shown as working.
+    pub unsettled: bool,
+    /// Its stream is not current.
+    pub old: bool,
+    pub accessible_name: String,
+}
+
+fn chart_line(
+    price: &str,
+    title: String,
+    tone: SideTone,
+    unsettled: bool,
+    old: bool,
+) -> Option<ChartLine> {
+    let decimal = Decimal::from_str_exact(price.trim()).ok()?;
+    let mark = if old { " old data" } else { "" };
+    Some(ChartLine {
+        price: decimal,
+        accessible_name: format!("Chart line {title} at {price}{mark}"),
+        title,
+        tone: if unsettled { SideTone::Warning } else { tone },
+        unsettled,
+        old,
+    })
+}
+
+fn with_tags(mut title: String, tags: &[&TagChip]) -> String {
+    for tag in tags {
+        title.push_str(" · ");
+        title.push_str(&tag.label);
+    }
+    title
+}
+
+/// Entries of the open positions and prices of the working orders of `symbol`, with the tags of the tables.
+pub fn chart_lines(view: &AccountView, symbol: &str, tz: &TimeZone, today: Date) -> Vec<ChartLine> {
+    let mut lines = Vec::new();
+
+    let old = !view.positions.status.is_current();
+    for row in build_position_rows(&view.positions.items, false, tz, today) {
+        if row.symbol != symbol {
+            continue;
+        }
+        let tags: Vec<&TagChip> = row.kind_tags.iter().chain(&row.owner_tag).collect();
+        let sides = view
+            .positions
+            .items
+            .iter()
+            .find(|p| p.position_id == row.key.0 && p.ts_opened == row.key.1)
+            .and_then(|p| p.sides.as_ref());
+        match sides {
+            Some(sides) => {
+                for (label, tone, side) in [
+                    ("Long", SideTone::Up, &sides.long),
+                    ("Short", SideTone::Down, &sides.short),
+                ] {
+                    if let Some(price) = &side.avg_px_open {
+                        let title = with_tags(format!("{label} {}", side.quantity), &tags);
+                        lines.extend(chart_line(price, title, tone, false, old));
+                    }
+                }
+            }
+            None => {
+                let title = with_tags(format!("{} {}", row.side_label, row.quantity), &tags);
+                lines.extend(chart_line(&row.avg_entry, title, row.side_tone, false, old));
+            }
+        }
+    }
+
+    for (rows, status) in [
+        (
+            build_order_rows(&view.orders.items, &[], OrderFilter::Working, tz, today),
+            &view.orders.status,
+        ),
+        (
+            build_order_rows(
+                &[],
+                &view.external_orders.items,
+                OrderFilter::Working,
+                tz,
+                today,
+            ),
+            &view.external_orders.status,
+        ),
+    ] {
+        let old = !status.is_current();
+        for row in rows.iter().filter(|row| row.symbol == symbol) {
+            let tags: Vec<&TagChip> = row.tags.iter().collect();
+            let unsettled = tags
+                .iter()
+                .any(|tag| matches!(tag.label.as_str(), "Unknown" | "Pending" | "Local inactive"));
+            let title = with_tags(
+                format!("{} {} {}", row.side_label, row.order_type, row.quantity),
+                &tags,
+            );
+            let both = row.price != "—" && row.trigger != "—";
+            let trigger_title = if both {
+                format!("{title} (trigger)")
+            } else {
+                title.clone()
+            };
+            lines.extend(chart_line(&row.price, title, row.side_tone, unsettled, old));
+            lines.extend(chart_line(
+                &row.trigger,
+                trigger_title,
+                row.side_tone,
+                unsettled,
+                old,
+            ));
+        }
+    }
+    lines
 }

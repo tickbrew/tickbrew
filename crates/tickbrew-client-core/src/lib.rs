@@ -1,10 +1,13 @@
 //! The client core of TickBrew, without any UI (`docs/client-core-contract.md`): canonical names, `read` over HTTP and
 //! `watch` over WebSocket (`docs/gateway-api-v1.md`), pure stores, background account/quote feeds, and the workspace
-//! document with its local file. There is no `exec` and no POST: nothing here can place, cancel or modify anything.
+//! document with its local file. The one `exec` is the panic close of an account (`Client::panic_close`): nothing
+//! else here can place, cancel or modify anything.
 //! [`follow`] keeps a watch open and says what happened to its link.
 
 mod account;
+mod bars;
 mod client;
+mod clx;
 mod error;
 mod follow;
 mod frame;
@@ -18,7 +21,12 @@ mod workspace;
 mod workspace_file;
 
 pub use account::AccountFeed;
+pub use bars::{BASE_BAR_LIMIT, Bar, BarsView};
 pub use client::{ANSWER_LIMIT, Client, Watch};
+pub use clx::{
+    Authority, CLX_LIMIT, CloseResult, CloseVerdict, ClxSettings, IncompleteAccount, PanicClose,
+    PanicCloseOutcome, PanicCloseReport,
+};
 pub use error::{ApiError, ClientError};
 pub use follow::{Follow, Waits, WatchEvent, follow};
 pub use native::TokioTransport;
@@ -27,7 +35,7 @@ pub use store::{
     AccountLink, AccountStore, AccountStream, AccountView, ListView, QuoteStore, QuoteView,
     StreamStatus, ValueView,
 };
-pub use transport::{HttpReply, MessageStream, Target, Transport};
+pub use transport::{HttpReply, MessageStream, PostError, Target, Transport};
 pub use workspace::{
     ArrangementNode, Layout, LinkGroup, Live, Privacy, SplitAxis, View, ViewLive, VisibleRange,
     WORKSPACE_SCHEMA, Window, Workspace, WorkspaceError, WorkspaceOp,

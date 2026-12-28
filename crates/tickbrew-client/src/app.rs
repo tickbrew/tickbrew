@@ -6,22 +6,25 @@ use std::{
 use egui_tiles::Tree;
 
 use crate::{
+    clx::Clx,
     config::CliConfig,
     gateway::GatewayWorker,
     layout::{
         arrangement_to_tree, capture_active_views, restore_active_views, stabilize_weights,
         tree_to_arrangement,
     },
-    rules::required_quote_instruments,
+    rules::{interval_ns, required_quote_instruments},
     state::{Action, AppState, ConnectionState, LiveData, WorkspaceStatus},
     theme::Theme,
-    ui,
+    ui::{self, chart::Charts},
 };
 
 pub struct TickBrewApp {
     state: AppState,
     theme: Theme,
     tree: Tree<String>,
+    charts: Charts,
+    clx: Clx,
     worker: Option<GatewayWorker>,
     theme_applied: bool,
     initial_connect_sent: bool,
@@ -44,6 +47,8 @@ impl TickBrewApp {
             state,
             theme,
             tree,
+            charts: Charts::default(),
+            clx: Clx::default(),
             worker: None,
             theme_applied: false,
             initial_connect_sent: false,
@@ -65,6 +70,14 @@ impl TickBrewApp {
 
     pub fn tree(&self) -> &Tree<String> {
         &self.tree
+    }
+
+    pub fn charts(&self) -> &Charts {
+        &self.charts
+    }
+
+    pub fn clx_mut(&mut self) -> &mut Clx {
+        &mut self.clx
     }
 
     pub fn dispatch(&mut self, action: Action) {
@@ -164,6 +177,19 @@ impl TickBrewApp {
 
         // Read each QuoteFeed::view() once for this frame.
         self.state.live_data.quotes = worker.snapshot_quotes(&account);
+        let interval = interval_ns(&self.state.interval);
+        let workspace = &self.state.workspace;
+        self.state.live_data.bars = workspace
+            .layout
+            .views
+            .iter()
+            .filter(|view| view.kind == "chart")
+            .filter_map(|view| workspace.instrument_of(&view.id))
+            .filter_map(|instrument| {
+                let bars = worker.snapshot_bars(instrument, interval)?;
+                Some((instrument.to_owned(), bars))
+            })
+            .collect();
     }
 
     fn sync_tree_to_workspace(&mut self) {
@@ -200,6 +226,8 @@ impl TickBrewApp {
         self.drain_gateway_events();
         let now = Instant::now();
         self.sync_and_snapshot_feeds(now);
+        self.clx.poll(&self.state, self.worker.as_ref());
+        self.clx.guard_close(&ctx);
 
         let now_secs = ctx.input(|i| i.time);
         if let Some(quotes) = self.state.active_quotes().cloned()
@@ -218,7 +246,7 @@ impl TickBrewApp {
         }
 
         let mut actions = Vec::new();
-        ui::top_bar::show(ui, &self.state, &self.theme, &mut actions);
+        let clx_slot = ui::top_bar::show(ui, &self.state, &self.theme, &mut actions);
         ui::status_bar::show(ui, &self.state, &self.theme, &mut actions);
         let tile_outcome = ui::modules::show(
             ui,
@@ -226,10 +254,24 @@ impl TickBrewApp {
             &self.state,
             &self.theme,
             now_secs,
+            &mut self.charts,
             &mut actions,
         );
+        self.charts.retain(&self.state.workspace.layout.views);
         ui::search::show(ui, &mut self.state, &self.theme, &mut actions);
         ui::connect::show(ui, &mut self.state, &self.theme, &mut actions);
+        // Last, so that it stays on top of everything that covers the window.
+        if let Some(slot) = clx_slot {
+            ui::clx::show(
+                ui,
+                &mut self.clx,
+                &self.state,
+                self.worker.as_ref(),
+                &self.theme,
+                slot,
+                &mut actions,
+            );
+        }
 
         if tile_outcome.tile_resized {
             self.pending_resize_commit = true;

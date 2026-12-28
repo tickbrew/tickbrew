@@ -15,11 +15,12 @@ use crate::{
 /// How long a `read` or the opening of a watch may take before it is [`ClientError::Timeout`].
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
-/// A read-only Gateway client. It has `read` and `watch` only: there is no POST and no `exec`.
+/// A Gateway client. It has `read`, `watch` and one `exec`, the panic close ([`Client::panic_close`]): it cannot submit,
+/// modify or close anything else.
 pub struct Client<T: Transport = TokioTransport> {
     authority: String,
     token: String,
-    transport: T,
+    pub(crate) transport: T,
 }
 
 impl Client<TokioTransport> {
@@ -39,7 +40,7 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    fn target<'a>(&'a self, path: &'a str) -> Target<'a> {
+    pub(crate) fn target<'a>(&'a self, path: &'a str) -> Target<'a> {
         Target {
             authority: &self.authority,
             path,

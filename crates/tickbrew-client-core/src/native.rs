@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -14,7 +14,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
-    ClientError, HttpReply, MessageStream, Target, Transport,
+    ClientError, HttpReply, MessageStream, PostError, Target, Transport,
     frame::{Decoder, Frame, check_selected, subprotocol_header},
     path::check_token,
 };
@@ -23,7 +23,8 @@ use crate::{
 /// only. Both are the CLI's choices.
 ///
 /// The Gateway sends no pings to a watcher, so a watch pings a stream that has been silent for `ping_after` and takes
-/// one with no frame at all for `silence_limit` as dropped. Only the time spent waiting for a frame counts.
+/// one with no frame at all for `silence_limit` as dropped. Only the time spent waiting for a frame counts. A
+/// `ping_after` above half of `silence_limit` counts as that half.
 #[derive(Debug, Clone, Copy)]
 pub struct TokioTransport {
     pub ping_after: Duration,
@@ -70,6 +71,58 @@ impl Transport for TokioTransport {
             status,
             body: body.to_bytes().to_vec(),
         })
+    }
+
+    async fn post(
+        &self,
+        target: &Target<'_>,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> Result<HttpReply, PostError> {
+        let deadline = Instant::now() + limit;
+        // Everything that can be wrong with the request is found before anything is connected.
+        check_token(target.token).map_err(PostError::NotSent)?;
+        let request = Request::builder()
+            .method("POST")
+            .uri(target.path)
+            .header("Host", target.authority)
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Connection", "close")
+            .header("Authorization", format!("Bearer {}", target.token))
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| PostError::NotSent(ClientError::InvalidPath(e.to_string())))?;
+        let connect = TcpStream::connect(target.authority);
+        let stream = timeout_at(deadline, connect)
+            .await
+            .map_err(|_| PostError::NotSent(ClientError::Timeout))?
+            .map_err(|e| {
+                PostError::NotSent(ClientError::Connect(format!("{}: {e}", target.authority)))
+            })?;
+        // From here on the request may have left: every failure is `Lost`.
+        let lost = |e: hyper::Error| {
+            PostError::Lost(ClientError::Transport(format!(
+                "no complete reply from {}: {e}",
+                target.authority
+            )))
+        };
+        let exchange = async {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(lost)?;
+            tokio::spawn(connection);
+            let response = sender.send_request(request).await.map_err(lost)?;
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await.map_err(lost)?;
+            Ok(HttpReply {
+                status,
+                body: body.to_bytes().to_vec(),
+            })
+        };
+        timeout_at(deadline, exchange)
+            .await
+            .map_err(|_| PostError::Lost(ClientError::Timeout))?
     }
 
     async fn open(&self, target: &Target<'_>) -> Result<TokioStream, ClientError> {
@@ -133,6 +186,8 @@ impl TokioStream {
             ping_after,
             silence_limit,
         } = self.liveness;
+        // A ping needs time for its pong.
+        let ping_after = ping_after.min(silence_limit / 2);
         let since = *self.quiet_since.get_or_insert_with(Instant::now);
         let dead = || ClientError::Transport(format!("no frame for {silence_limit:?}"));
         loop {
@@ -149,12 +204,13 @@ impl TokioStream {
             if self.pinged {
                 return Err(dead());
             }
-            self.pinged = true;
             let ping = self.socket.send(Message::Ping(Bytes::new()));
             timeout_at(since + silence_limit, ping)
                 .await
                 .map_err(|_| dead())?
                 .map_err(|e| ClientError::Transport(e.to_string()))?;
+            // Marked only once it is written: a caller who drops this call in the write gets a second ping.
+            self.pinged = true;
         }
     }
 }

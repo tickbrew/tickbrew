@@ -14,7 +14,14 @@ use crate::{
     ui::{flat_icon_button, paint_dot, paint_plus_icon, paint_theme_icon, vertical_divider},
 };
 
-pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
+/// Draws the top bar; returns the place it keeps for the panic close button, which [`crate::ui::clx`] draws.
+pub fn show(
+    ui: &mut Ui,
+    state: &AppState,
+    theme: &Theme,
+    actions: &mut Vec<Action>,
+) -> Option<egui::Rect> {
+    let mut clx_slot = None;
     let frame = Frame::NONE
         .fill(theme.colors.panel)
         .inner_margin(Margin::symmetric(
@@ -114,14 +121,15 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                     // Gateway connection button.
                     show_gateway_button(ui, state, theme, actions);
 
-                    // Fixed reserved room for K6's panic close button.
-                    let _ = ui.allocate_exact_size(
+                    // The panic close keeps a fixed place from the right edge.
+                    let (slot, _) = ui.allocate_exact_size(
                         vec2(
                             theme.sizes.panic_slot_width,
                             theme.sizes.top_bar_button_height,
                         ),
                         Sense::hover(),
                     );
+                    clx_slot = Some(slot);
 
                     // Account link state badge beside the account selector (hidden when none reported).
                     show_account_link_badge(ui, state, theme);
@@ -141,6 +149,7 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                 theme.border_stroke(),
             );
         });
+    clx_slot
 }
 
 fn show_active_symbol_button(

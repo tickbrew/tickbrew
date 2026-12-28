@@ -15,6 +15,8 @@ tickbrew-client-core = { path = "../tickbrew-client-core" }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard", "x11", "wayland", "accesskit"] }
 egui = { version = "0.37", default-features = false }
 egui_tiles = "0.18"
+egui-charts = { version = "=0.3.0-alpha.2", default-features = false, features = ["widget"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 egui_kittest = { version = "0.37", optional = true }
 serde.workspace = true
 serde_json.workspace = true

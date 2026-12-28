@@ -228,7 +228,7 @@ fn show_table_header(ui: &mut Ui, theme: &Theme, specs: &[ColumnSpec<'_>]) {
     }
 }
 
-fn show_centered_message(ui: &mut Ui, theme: &Theme, message: &str) {
+pub(crate) fn show_centered_message(ui: &mut Ui, theme: &Theme, message: &str) {
     let rect = ui.available_rect_before_wrap();
     let (_, resp) = ui.allocate_exact_size(rect.size().max(vec2(1.0, 26.0)), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), message));

@@ -14,7 +14,10 @@ use crate::{Client, ClientError, Transport};
 /// Events held for the consumer. When they are full the supervisor stops reading the watch.
 const HELD_EVENTS: usize = 64;
 
-/// The waits before watching again: `first`, doubling up to `longest`.
+/// The floor of a growing wait, so that a `first` of zero does not spin.
+const SHORTEST_WAIT: Duration = Duration::from_millis(1);
+
+/// The waits before watching again: `first`, doubling up to `longest`, never below [`SHORTEST_WAIT`].
 #[derive(Debug, Clone, Copy)]
 pub struct Waits {
     pub first: Duration,
@@ -61,8 +64,8 @@ impl Follow {
     }
 }
 
-/// Watches `path` on a task of the current tokio runtime. `account` is the canonical name of the account `path` belongs to, needed to
-/// follow a rename.
+/// Watches `path` on a task of the current tokio runtime. `account` is the name of the account `path` belongs to, needed
+/// to follow a rename. Both are canonical names (`adapter:/...`): a rename replaces the prefix `account` of `path`.
 pub fn follow<T>(client: Arc<Client<T>>, path: &str, account: Option<&str>, waits: Waits) -> Follow
 where
     T: Transport + Send + Sync + 'static,
@@ -91,6 +94,9 @@ struct Watched {
 impl Watched {
     /// Puts `new_name` in the place of the account name; the old and the new path.
     fn rename(&mut self, new_name: &str) -> Option<(String, String)> {
+        if !is_account_name(new_name) {
+            return None;
+        }
         let below = self.path.strip_prefix(self.account.as_deref()?)?;
         if !(below.is_empty() || below.starts_with(['/', '?'])) {
             return None;
@@ -99,6 +105,14 @@ impl Watched {
         self.account = Some(new_name.to_owned());
         Some((std::mem::replace(&mut self.path, to.clone()), to))
     }
+}
+
+/// A canonical `adapter:/<adapter>/<venue>/<environment>/<account>` name.
+fn is_account_name(name: &str) -> bool {
+    name.strip_prefix("adapter:/").is_some_and(|rest| {
+        let segments = rest.split('/');
+        segments.clone().count() == 4 && segments.clone().all(|s| !s.is_empty())
+    }) && !name.contains(['?', '#'])
 }
 
 async fn supervise<T: Transport>(
@@ -177,7 +191,7 @@ async fn supervise<T: Transport>(
 
 /// The wait to use now; the next one is twice as long.
 fn grow(backoff: &mut Duration, longest: Duration) -> Duration {
-    let wait = (*backoff).min(longest);
+    let wait = (*backoff).min(longest).max(SHORTEST_WAIT);
     *backoff = wait.saturating_mul(2).min(longest);
     wait
 }
