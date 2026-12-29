@@ -16,7 +16,7 @@ use crate::{
     rules::{
         ChartLine, SideTone, account_link_banner_with_engine, account_of_instrument, bar_legend,
         bar_precision, bars_since_text, chart_lines_with_engine, decode_segment, interval_ns,
-        is_engine_link_lost, stream_banner,
+        stream_banner,
     },
     state::{AppState, display_symbol},
     theme::{Theme, ThemeMode},
@@ -281,8 +281,7 @@ fn show_in(
         .active_quotes()
         .and_then(|q| q.get(instrument))
         .filter(|_| !absent);
-    let engine_lost =
-        account_view.is_some_and(is_engine_link_lost) || state.is_engine_stopped_or_starting();
+    let engine_lost = state.is_engine_down();
     let quote_banner = quote_view.and_then(|q| stream_banner(&q.status));
     let link_banner =
         account_view.and_then(|v| account_link_banner_with_engine(v, state.engine_view.as_ref()));

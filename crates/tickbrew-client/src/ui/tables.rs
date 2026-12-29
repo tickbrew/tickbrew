@@ -11,8 +11,7 @@ use crate::{
         BadgeTone, BannerTone, InstrumentIndex, OrderFilter, OrderStateTone, PnlSign,
         PriceDirection, SideTone, StreamBanner, TagChip, TagTone, ViewCache, WatchlistRow,
         account_link_banner_with_engine, build_account_summary_with_engine,
-        build_watchlist_rows_indexed, is_engine_link_lost, parse_watchlist_symbols, stream_banner,
-        worst_stream_banner,
+        build_watchlist_rows_indexed, parse_watchlist_symbols, stream_banner, worst_stream_banner,
     },
     state::{Action, AppState},
     theme::Theme,
@@ -550,8 +549,7 @@ pub fn show_watchlist_module(
         None => &empty_index,
     };
     let instruments_current = account_view.is_some_and(|v| v.instruments.status.is_current());
-    let engine_lost =
-        account_view.is_some_and(is_engine_link_lost) || state.is_engine_stopped_or_starting();
+    let engine_lost = state.is_engine_down();
     let rows = build_watchlist_rows_indexed(
         view_settings,
         bound_instrument,

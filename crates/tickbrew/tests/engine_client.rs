@@ -1,14 +1,10 @@
-//! S7: the real client app against a real `serve` and engine, through an engine restart, a stopped engine and
-//! "Start engine".
+//! S7: the real client app against a real `serve` and engine, through an engine restart.
 
 #![cfg(target_os = "linux")]
 
 mod common;
 
-use std::{
-    os::unix::net::UnixListener,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use common::{
     ALICE, ID_A, ID_B, SERIAL, SIM_1, Server, engine_child, list, send_signal, wait_until,
@@ -80,7 +76,7 @@ const CONFIG: &str = r#"{
 }"#;
 
 #[test]
-fn client_recovers_from_an_engine_restart_and_starts_a_stopped_engine() {
+fn client_recovers_from_an_engine_restart() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::configured(CONFIG, &"100.00\n".repeat(20000));
     wait_until("the account", || server.get(SIM_1, Some(ALICE)).0 == 200);
@@ -161,50 +157,35 @@ fn client_recovers_from_an_engine_restart_and_starts_a_stopped_engine() {
     let socket = server.dir.path().join("rt/engine.sock");
     let first = engine_child(server.pid(), &socket, None, BOUND).unwrap();
     send_signal(first, "-KILL");
-    // "Engine starting" lasts about a second and may fall between two frames: not waited for.
+    let down = wait_ui(&mut h, "Engine link lost after kill", |_, s| {
+        s.iter().any(|l| l == "Gateway Engine link lost")
+            && s.iter().any(|l| l.contains("Engine link lost · alice @"))
+            && s.iter().any(|l| l == "Engine link lost - last known data")
+    });
+    assert!(
+        !down.iter().any(|l| {
+            l.contains("Engine stopped")
+                || l.contains("Engine starting")
+                || l.contains("Start engine")
+        }),
+        "only Engine link lost may be shown while engine is down: {down:?}"
+    );
     let s = wait_ui(&mut h, "restart notice and no marks", |_, s| {
         s.iter().any(|l| l.contains("restarted"))
             && !s.iter().any(|l| {
-                l.contains("Engine starting")
+                l.contains("Engine stopped")
+                    || l.contains("Engine starting")
+                    || l.contains("Start engine")
                     || l.contains("Engine link lost")
                     || l.contains("last known")
             })
+            && server.get("/v1/ns/engine", Some(ALICE)).1["state"] == "running"
     });
     assert!(
         s.iter()
             .any(|l| l == "The simulated engine restarted: 1 position and 1 order are gone"),
         "{s:?}"
     );
-
-    // Stopped: a foreign listener takes the socket. It does so before the kill, so the restart cannot win it.
-    let second = engine_child(server.pid(), &socket, Some(first), BOUND).unwrap();
-    std::fs::remove_file(&socket).unwrap();
-    let foreign = UnixListener::bind(&socket).unwrap();
-    send_signal(second, "-KILL");
-    wait_ui(&mut h, "stopped", |_, s| {
-        s.iter().any(|l| l.contains("Start engine"))
-    });
-    drop(foreign);
-    std::fs::remove_file(&socket).unwrap();
-    // Nothing starts it by itself.
-    let until = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < until {
-        h.step();
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert_eq!(
-        server.get("/v1/ns/engine", Some(ALICE)).1["state"],
-        "stopped"
-    );
-    h.get_by_label("Start engine").click();
-    let s = wait_ui(&mut h, "running again", |_, s| {
-        !s.iter().any(|l| {
-            l.contains("Start engine")
-                || l.contains("Engine st")
-                || l.contains("Engine link lost")
-                || l.contains("last known")
-        }) && server.get("/v1/ns/engine", Some(ALICE)).1["state"] == "running"
-    });
     let zoom_after = h.state().charts().visible_bars(&chart).unwrap();
     assert!((zoom_after - zoom).abs() < 0.05, "{zoom} -> {zoom_after}");
     assert_eq!(tree_to_arrangement(h.state().tree()), arrangement);

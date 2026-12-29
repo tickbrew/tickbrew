@@ -1226,3 +1226,100 @@ fn item12_account_link_banner_tones_and_causes() {
         }
     }
 }
+
+#[test]
+fn engine_is_down_and_single_notice_for_stopped_and_starting() {
+    use tickbrew_client::rules::{
+        ENGINE_LINK_LOST_TOOLTIP, account_link_badge_with_engine, account_link_banner_with_engine,
+        build_account_summary_with_engine, engine_is_down,
+    };
+    use tickbrew_client_core::{ApiError, ClientError, EngineStore};
+
+    let make_view = |payload: serde_json::Value| {
+        let mut store = EngineStore::new();
+        store.apply(WatchEvent::Message(payload));
+        store.view()
+    };
+
+    assert!(!engine_is_down(None));
+
+    // Loading and 404 are not down.
+    let loading = EngineStore::new().view();
+    assert!(!engine_is_down(Some(&loading)));
+    let mut not_found = EngineStore::new();
+    not_found.apply(WatchEvent::Failed(ClientError::NotFound(ApiError {
+        code: "not_found".to_owned(),
+        message: "unknown scheme".to_owned(),
+    })));
+    assert!(!engine_is_down(Some(&not_found.view())));
+
+    // Running (no scheduled restart) and external are not down.
+    let running = make_view(json!({
+        "path": "engine:/",
+        "state": "running",
+        "exits": [],
+        "next_start_at": null,
+        "can_start": true
+    }));
+    assert!(!engine_is_down(Some(&running)));
+
+    let external = make_view(json!({
+        "path": "engine:/",
+        "state": "external",
+        "exits": [],
+        "next_start_at": null,
+        "can_start": false
+    }));
+    assert!(!engine_is_down(Some(&external)));
+
+    // Stopped, starting, and running with a scheduled restart are down and show the single notice.
+    let account_store = AccountStore::new(ACC_B);
+    let account_view = account_store.view();
+    for (state, cause, next_start_at) in [
+        ("stopped", Some("exited 4 times in 10 minutes"), None),
+        (
+            "starting",
+            Some("restarting after signal 9"),
+            Some(1_766_599_300_000_000_000_u64),
+        ),
+        ("running", None, Some(1_766_599_300_000_000_000_u64)),
+    ] {
+        let mut payload = json!({
+            "path": "engine:/",
+            "state": state,
+            "exits": [{"at": 1_766_599_000_000_000_000_u64, "status": "signal 9"}],
+            "next_start_at": next_start_at,
+            "can_start": true
+        });
+        if let Some(c) = cause {
+            payload["cause"] = json!(c);
+        }
+        let eng_view = make_view(payload);
+        assert!(engine_is_down(Some(&eng_view)), "state={state}");
+
+        let banner = account_link_banner_with_engine(&account_view, Some(&eng_view))
+            .expect("engine down banner");
+        assert_eq!(banner.text, "Engine link lost - last known data");
+        assert_eq!(banner.tooltip, ENGINE_LINK_LOST_TOOLTIP);
+        assert_eq!(banner.tone, BannerTone::Warning);
+
+        let badge = account_link_badge_with_engine(Some(&account_view), Some(&eng_view))
+            .expect("engine down badge");
+        assert_eq!(badge.text, "Engine link lost");
+        assert_eq!(badge.accessible_name, "Account link: Engine link lost");
+        assert_eq!(badge.tooltip, ENGINE_LINK_LOST_TOOLTIP);
+        assert_eq!(badge.tone, BadgeTone::Warning);
+
+        let summary = build_account_summary_with_engine(None, Some(&account_view), Some(&eng_view));
+        assert_eq!(summary.link_state, "Engine link lost");
+        assert_eq!(summary.link_connection, "Down");
+        assert_eq!(
+            summary.banner.as_ref().map(|b| b.text.as_ref()),
+            Some("Engine link lost - last known data")
+        );
+        assert_eq!(
+            summary.banner.as_ref().map(|b| b.tooltip.as_str()),
+            Some(ENGINE_LINK_LOST_TOOLTIP)
+        );
+    }
+}

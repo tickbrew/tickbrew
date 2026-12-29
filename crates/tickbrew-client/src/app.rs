@@ -1,10 +1,9 @@
 use std::{
-    sync::{Arc, mpsc},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use egui_tiles::Tree;
-use tickbrew_client_core::StartEngineOutcome;
 
 use crate::{
     clx::Clx,
@@ -28,9 +27,6 @@ pub struct TickBrewApp {
     clx: Clx,
     view_cache: ViewCache,
     worker: Option<GatewayWorker>,
-    engine_start_attempt: u64,
-    engine_start_tx: mpsc::Sender<(u64, StartEngineOutcome)>,
-    engine_start_rx: mpsc::Receiver<(u64, StartEngineOutcome)>,
     theme_applied: bool,
     initial_connect_sent: bool,
     pending_resize_commit: bool,
@@ -48,7 +44,6 @@ impl TickBrewApp {
     pub fn with_state(state: AppState) -> Self {
         let theme = Theme::for_mode(state.theme_mode);
         let tree = build_tree_from_state(&state);
-        let (engine_start_tx, engine_start_rx) = mpsc::channel();
         Self {
             state,
             theme,
@@ -57,9 +52,6 @@ impl TickBrewApp {
             clx: Clx::default(),
             view_cache: ViewCache::default(),
             worker: None,
-            engine_start_attempt: 0,
-            engine_start_tx,
-            engine_start_rx,
             theme_applied: false,
             initial_connect_sent: false,
             pending_resize_commit: false,
@@ -102,7 +94,6 @@ impl TickBrewApp {
         let now = Instant::now();
         let outcome = self.state.dispatch(action, now);
         if outcome.feeds_reset {
-            self.engine_start_attempt = self.engine_start_attempt.wrapping_add(1);
             if let Some(worker) = self.worker.as_mut() {
                 worker.drop_all_feeds();
             }
@@ -124,37 +115,6 @@ impl TickBrewApp {
         }
         if let Some(req) = outcome.connect_request {
             self.start_connect(req, ctx);
-        }
-        if outcome.start_engine {
-            self.dispatch_start_engine();
-        }
-    }
-
-    fn dispatch_start_engine(&mut self) {
-        self.engine_start_attempt = self.engine_start_attempt.wrapping_add(1);
-        let attempt = self.engine_start_attempt;
-        let tx = self.engine_start_tx.clone();
-        let sent = self.worker.as_ref().is_some_and(|worker| {
-            worker.detached(move |client| async move {
-                let outcome = client.start_engine().await;
-                let _ = tx.send((attempt, outcome));
-            })
-        });
-        if !sent && self.worker.is_some() {
-            let _ = self.engine_start_tx.send((
-                attempt,
-                StartEngineOutcome::Unknown {
-                    cause: "not connected to a Gateway".to_owned(),
-                },
-            ));
-        }
-    }
-
-    fn poll_engine_start(&mut self) {
-        while let Ok((attempt, outcome)) = self.engine_start_rx.try_recv() {
-            if attempt == self.engine_start_attempt {
-                self.state.apply_engine_start_outcome(outcome);
-            }
         }
     }
 
@@ -198,7 +158,7 @@ impl TickBrewApp {
                 worker.drop_all_feeds();
             }
             self.state.live_data = LiveData::default();
-            self.state.sync_engine_view(None);
+            self.state.engine_view = None;
             return;
         }
 
@@ -209,7 +169,7 @@ impl TickBrewApp {
         };
 
         worker.sync_engine_feed();
-        self.state.sync_engine_view(worker.snapshot_engine());
+        self.state.engine_view = worker.snapshot_engine();
 
         let selected = self.state.selected_account.clone();
         worker.sync_account_feed(selected.as_deref());
@@ -307,7 +267,6 @@ impl TickBrewApp {
         }
 
         self.drain_gateway_events();
-        self.poll_engine_start();
         let now = Instant::now();
         self.sync_and_snapshot_feeds(now);
         self.clx.poll(&self.state, self.worker.as_ref());
