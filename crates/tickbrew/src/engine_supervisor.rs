@@ -127,12 +127,9 @@ pub fn decide_restart(
         };
     }
 
-    let count = kept.len();
-    let delay = if count == 0 || policy.waits.is_empty() {
-        Duration::ZERO
-    } else {
-        let idx = (count - 1).min(policy.waits.len() - 1);
-        policy.waits[idx]
+    let delay = match kept.len() {
+        0 => Duration::ZERO,
+        count => wait_after(policy, count),
     };
     let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
     RestartDecision {
@@ -141,6 +138,22 @@ pub fn decide_restart(
             start_at: now_wall_ns.saturating_add(delay_ns),
             delay,
         },
+    }
+}
+
+/// The repeated wait when the policy names none or zero: it has no limit of tries, so it must not be zero.
+const FALLBACK_REPEATED_WAIT: Duration = Duration::from_secs(60);
+
+/// Wait after the `count`th exit (from 1). Past the list, and for its last entry, the repeated wait.
+fn wait_after(policy: &RestartPolicy, count: usize) -> Duration {
+    match policy.waits.get(count.saturating_sub(1)) {
+        Some(wait) if count < policy.waits.len() => *wait,
+        _ => policy
+            .waits
+            .last()
+            .copied()
+            .filter(|wait| !wait.is_zero())
+            .unwrap_or(FALLBACK_REPEATED_WAIT),
     }
 }
 
@@ -384,11 +397,7 @@ struct Retry {
 impl Retry {
     /// The last wait of the policy from now.
     fn after_last_wait(policy: &RestartPolicy) -> Self {
-        let delay = policy
-            .waits
-            .last()
-            .copied()
-            .unwrap_or(Duration::from_secs(60));
+        let delay = wait_after(policy, usize::MAX);
         let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
         Self {
             at: Instant::now() + delay,
@@ -415,6 +424,13 @@ fn publish_blocked(
     if told.replace(blocked.cause) != Some(blocked.cause) {
         eprintln!("tickbrew: engine stopped: {}", blocked.line);
     }
+}
+
+/// The armed try if it is still to come, otherwise a new one.
+fn armed_or_new(armed: Option<Retry>, policy: &RestartPolicy) -> Retry {
+    armed
+        .filter(|retry| retry.at > Instant::now())
+        .unwrap_or_else(|| Retry::after_last_wait(policy))
 }
 
 async fn wait_retry(retry: Option<Retry>) {
@@ -912,12 +928,14 @@ async fn run_supervisor(
                     return;
                 }
                 let published_exits = active_exits(&policy, &mut exits, Instant::now());
-                match check_and_spawn(&spec, &state_tx, published_exits).await {
+                let started = check_and_spawn(&spec, &state_tx, published_exits).await;
+                if *shutdown_rx.borrow_and_update() {
+                    let child = started.ok().map(|(child, ..)| child);
+                    shutdown_cleanup(&spec, socket_identity, child).await;
+                    return;
+                }
+                match started {
                     Ok((child, rotated, pre_spawn_identity)) => {
-                        if *shutdown_rx.borrow_and_update() {
-                            shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                            return;
-                        }
                         told = None;
                         log_start(&spec, rotated);
                         Phase::Starting {
@@ -952,15 +970,15 @@ async fn run_supervisor(
                             shutdown_cleanup(&spec, socket_identity, None).await;
                             return;
                         }
-                        match check_and_spawn(&spec, &state_tx, Vec::new()).await {
+                        let started = check_and_spawn(&spec, &state_tx, Vec::new()).await;
+                        if *shutdown_rx.borrow_and_update() {
+                            req.respond(Err(StartRefused::new("engine supervisor is stopping")));
+                            let child = started.ok().map(|(child, ..)| child);
+                            shutdown_cleanup(&spec, socket_identity, child).await;
+                            return;
+                        }
+                        match started {
                             Ok((child, rotated, pre_spawn_identity)) => {
-                                if *shutdown_rx.borrow_and_update() {
-                                    req.respond(Err(StartRefused::new(
-                                        "engine supervisor is stopping",
-                                    )));
-                                    shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                                    return;
-                                }
                                 exits.clear();
                                 told = None;
                                 log_start(&spec, rotated);
@@ -974,9 +992,8 @@ async fn run_supervisor(
                                 };
                             }
                             Err(blocked) => {
-                                // An armed try stays where it was.
-                                let next =
-                                    retry.unwrap_or_else(|| Retry::after_last_wait(&policy));
+                                // An armed try still to come stays where it was.
+                                let next = armed_or_new(retry, &policy);
                                 retry = Some(next);
                                 let published_exits =
                                     active_exits(&policy, &mut exits, Instant::now());
@@ -1217,6 +1234,54 @@ mod tests {
                 delay: Duration::from_secs(1),
             }
         );
+    }
+
+    #[test]
+    fn the_repeated_wait_is_never_zero() {
+        const EMPTY: &[Duration] = &[];
+        const ZERO_LAST: &[Duration] = &[Duration::from_millis(5), Duration::ZERO];
+        let with = |waits| RestartPolicy {
+            waits,
+            ..DEFAULT_POLICY
+        };
+        let minute = Duration::from_secs(60);
+        for count in [1, 2, 9, usize::MAX] {
+            assert_eq!(wait_after(&with(EMPTY), count), minute, "{count}");
+        }
+        assert_eq!(wait_after(&with(ZERO_LAST), 1), Duration::from_millis(5));
+        for count in [2, 9, usize::MAX] {
+            assert_eq!(wait_after(&with(ZERO_LAST), count), minute, "{count}");
+        }
+
+        let m0 = Instant::now();
+        let d = decide_restart(&with(EMPTY), &[recorded_signaled(m0, T0, 9)], m0, T0);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: T0 + 60 * SEC,
+                delay: minute,
+            }
+        );
+    }
+
+    #[test]
+    fn a_passed_retry_is_armed_again() {
+        let ahead = Retry {
+            at: Instant::now() + Duration::from_secs(3600),
+            wall: 7,
+        };
+        assert_eq!(armed_or_new(Some(ahead), &DEFAULT_POLICY).wall, 7);
+
+        let passed = Retry {
+            at: Instant::now(),
+            wall: 7,
+        };
+        for armed in [Some(passed), None] {
+            let before = now_ns();
+            let next = armed_or_new(armed, &DEFAULT_POLICY);
+            assert!(next.at > Instant::now());
+            assert!(next.wall >= before + 60 * SEC);
+        }
     }
 
     #[test]

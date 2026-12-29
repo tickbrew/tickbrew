@@ -494,7 +494,7 @@ fn exit_status_two_stops_immediately() {
 }
 
 #[test]
-fn foreign_listener_on_socket_stops_restarts_and_is_not_removed_on_shutdown() {
+fn foreign_listener_on_socket_blocks_starts_and_is_not_removed_on_shutdown() {
     let mut serve = SupervisedServe::start(&[]);
     let pid1 = wait_for_engine_pid(&serve, None, Duration::from_secs(10));
 
@@ -1666,11 +1666,6 @@ async fn engine_that_cannot_be_created_is_tried_again() {
     .await;
     assert_eq!(again.state, EngineProcessState::Stopped, "{again:?}");
 
-    // A start by hand fails the same way and leaves the next try where it was.
-    let refused = control.handle.start().await.unwrap_err();
-    assert_eq!(refused.reason, "failed to start engine");
-    assert_eq!(watch.borrow().next_start_at, again.next_start_at);
-
     std::fs::rename(&away, &wrapper).unwrap();
     let running = wait_process(&mut watch, "the engine to run", |p| {
         p.state == EngineProcessState::Running
@@ -1682,5 +1677,55 @@ async fn engine_that_cannot_be_created_is_tried_again() {
         socket_peer_pid_async(&dir.path().join("engine.sock")).await,
         running.pid
     );
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn start_by_hand_with_a_retry_armed() {
+    use tickbrew_gateway::engine_process::EngineProcessState;
+
+    // The armed try is far away, so it cannot meet the starts made by hand.
+    const FAR_RETRY: tickbrew::engine_supervisor::RestartPolicy =
+        tickbrew::engine_supervisor::RestartPolicy {
+            waits: &[Duration::from_millis(50), Duration::from_secs(600)],
+            window: Duration::from_secs(600),
+            start_warning: Duration::from_secs(30),
+        };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, control) = supervisor_over_counted_engine(dir.path(), FAR_RETRY).await;
+    let mut watch = control.watch.clone();
+    let pid1 = watch.borrow().pid.unwrap();
+
+    let wrapper = dir.path().join("engine.sh");
+    let away = dir.path().join("engine.away");
+    std::fs::rename(&wrapper, &away).unwrap();
+    send_signal(pid1, "-KILL");
+    let blocked = wait_process(&mut watch, "the failed start", |p| {
+        p.state == EngineProcessState::Stopped
+    })
+    .await;
+    assert!(blocked.next_start_at.is_some(), "{blocked:?}");
+    assert_eq!(blocked.exits.len(), 1);
+
+    // A start by hand fails the same way and leaves the next try where it was.
+    let refused = control.handle.start().await.unwrap_err();
+    assert_eq!(refused.reason, "failed to start engine");
+    assert_eq!(watch.borrow().next_start_at, blocked.next_start_at);
+
+    // One that succeeds starts one engine at once.
+    std::fs::rename(&away, &wrapper).unwrap();
+    control.handle.start().await.unwrap();
+    let starting = watch.borrow().clone();
+    assert!(starting.exits.is_empty(), "{starting:?}");
+    assert_eq!(starting.next_start_at, None);
+    let running = wait_process(&mut watch, "the engine to run", |p| {
+        p.state == EngineProcessState::Running
+    })
+    .await;
+    assert_eq!(starts_in(dir.path()), 2);
+    assert!(running.exits.is_empty(), "{running:?}");
+    assert_eq!(running.cause, None);
+    assert_eq!(running.next_start_at, None);
     supervisor.shutdown().await;
 }

@@ -15,13 +15,14 @@ pub enum EngineProcessState {
     Running,
     /// A supervised child process is starting or waiting to restart.
     Starting,
-    /// Automatic restarts stopped; an explicit `start` is required.
+    /// No child and none being started. After a configuration error an explicit `start` is required;
+    /// a start blocked by a foreign listener or a failed spawn is also tried again at `next_start_at`.
     Stopped,
     /// The Gateway connects to an external engine (`--no-spawn-engine`).
     External,
 }
 
-/// One recorded engine exit that still counts toward the restart limit.
+/// One recorded engine exit recent enough to count toward the wait before the next restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineExit {
     /// Wall-clock timestamp of the exit, in integer nanoseconds since the Unix epoch.
