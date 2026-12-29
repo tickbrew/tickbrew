@@ -1,0 +1,32 @@
+# User systemd unit for `tickbrew serve` (replaces `tickbrew guard`).
+#
+# Install:
+#   install -Dm755 target/release/tickbrew ~/.local/bin/tickbrew
+#   install -Dm644 examples/systemd/tickbrew.service ~/.config/systemd/user/tickbrew.service
+#   # Create ~/.config/tickbrew/gateway.json (or remove --config for the built-in dev setup).
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now tickbrew.service
+#
+# Exit status 2 means an argument, configuration, or directory problem that needs
+# a person to fix; RestartPreventExitStatus=2 keeps systemd from retrying it.
+# systemd only watches process exit and does not detect or report a frozen server.
+
+[Unit]
+Description=TickBrew Gateway and trading engine
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/tickbrew serve --config %h/.config/tickbrew/gateway.json
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=5
+KillMode=mixed
+# On shutdown `serve` kills and reaps its engine child directly (engine_supervisor.rs
+# has no extra grace wait), while the engine's own graceful stop waits up to 10 s for
+# the node to save state and close its cache database (stop_node in
+# crates/tickbrew-engine/src/lib.rs). 30 s leaves margin above that 10 s close limit
+# before systemd sends SIGKILL to any remaining process in the cgroup.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

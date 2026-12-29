@@ -60,6 +60,9 @@ CARGO_BUILD_JOBS=2 cargo build --release -p tickbrew
 ./target/release/tickbrew serve        # Gateway on 127.0.0.1:7600, simulated accounts, no broker
 ```
 
+To keep the server running across crashes without resending orders, run `./target/release/tickbrew guard` instead of
+`serve` directly (or replace it with systemd or a container; see [Gateway recovery](docs/gateway-recovery.md)).
+
 In another terminal, as the built-in development user:
 
 ```sh

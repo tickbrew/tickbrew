@@ -86,8 +86,8 @@ ends with `2` for them never says `starting`. To each connection it writes one l
 
 ### Without the guard
 
-- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`.
-- A container: its restart policy, and `tickbrew health` as its check.
+- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed` (see [`examples/systemd/tickbrew.service`](../examples/systemd/tickbrew.service)).
+- A container: its restart policy, and `tickbrew health` as its check (see [`examples/container/Containerfile`](../examples/container/Containerfile)).
 
 ## Not in this feature
 

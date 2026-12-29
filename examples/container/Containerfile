@@ -1,0 +1,49 @@
+# Minimal container image for `tickbrew serve` (replaces `tickbrew guard`).
+#
+# The glibc of the base image must not be older than the glibc of the machine
+# that built `tickbrew`, or the binary will not start.
+#
+# Build from the repository root after `cargo build --release -p tickbrew`:
+#   podman build --format docker -f examples/container/Containerfile -t tickbrew .
+# Pass `--build-arg BIN=<path>` if the binary sits elsewhere in the build context.
+# Podman defaults to the OCI image format, which drops HEALTHCHECK unless
+# `--format docker` is given.
+#
+# Run with `--restart on-failure` so the container runtime restarts a dead server:
+#   podman run -d --name tickbrew --restart on-failure \
+#     -p 127.0.0.1:7600:7600 \
+#     -v tickbrew-state:/var/lib/tickbrew \
+#     -v ./gateway.json:/etc/tickbrew/gateway.json:ro,Z \
+#     tickbrew --config /etc/tickbrew/gateway.json
+#
+# Container restart policies do not tell exit status 2 apart from other failures,
+# so a wrong configuration will be retried until a person inspects the logs.
+# `--listen 0.0.0.0:7600` binds inside the container network namespace so `-p`
+# forwarding works; publishing the port outside the machine (for example
+# `-p 7600:7600` instead of `-p 127.0.0.1:7600:7600`) is a decision of whoever
+# installs it. Keep any secret or token in a mounted file (such as gateway.json)
+# and never bake it into the image.
+
+ARG BASE=registry.fedoraproject.org/fedora-minimal:45
+FROM ${BASE}
+
+ARG BIN=target/release/tickbrew
+COPY --chmod=0755 ${BIN} /usr/local/bin/tickbrew
+
+RUN mkdir -p /tmp/tickbrew /var/lib/tickbrew \
+    && chown 10001:10001 /tmp/tickbrew /var/lib/tickbrew \
+    && chmod 0700 /tmp/tickbrew /var/lib/tickbrew
+
+ENV PATH="/usr/local/bin:/usr/bin:/bin"
+
+USER 10001:10001
+
+EXPOSE 7600
+
+# Container healthchecks only understand 0 (healthy) and 1 (unhealthy), so every
+# non-zero exit status from `tickbrew health` (1, 2, 3, 4, 5) is turned into 1.
+# `--start-period=180s` covers the first engine replay, which can take up to 180 s.
+HEALTHCHECK --interval=10s --timeout=10s --start-period=180s --retries=3 \
+    CMD tickbrew health --runtime-dir /tmp/tickbrew || exit 1
+
+ENTRYPOINT ["tickbrew", "serve", "--runtime-dir", "/tmp/tickbrew", "--state-dir", "/var/lib/tickbrew", "--listen", "0.0.0.0:7600"]

@@ -254,17 +254,22 @@ impl Guard {
         self.child.try_wait().unwrap().is_none()
     }
 
+    fn try_exit(&mut self) -> Option<Option<i32>> {
+        let status = self.child.try_wait().unwrap()?;
+        // Its last lines may still be on the way. A server left running keeps the pipe open: ask
+        // for those lines with `wait_told`.
+        let drained = Instant::now() + Duration::from_secs(2);
+        while !self.read.load(Ordering::SeqCst) && Instant::now() < drained {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some(status.code())
+    }
+
     fn wait_exit(&mut self, timeout: Duration) -> Option<i32> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                // Its last lines may still be on the way. A server left running keeps the pipe open: ask
-                // for those lines with `wait_told`.
-                let drained = Instant::now() + Duration::from_secs(2);
-                while !self.read.load(Ordering::SeqCst) && Instant::now() < drained {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                return status.code();
+            if let Some(code) = self.try_exit() {
+                return code;
             }
             assert!(
                 Instant::now() < deadline,
@@ -798,5 +803,87 @@ fn a_program_missing_for_a_while_is_tried_again_and_never_stops_the_guard() {
         STARTUP,
     );
     assert_eq!(guard.stop(), Some(0), "{}", guard.all());
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn two_guards_at_once_leave_one_guard_and_one_server() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = Sandbox::new();
+    let args = sandbox.serve_args(free_addr());
+
+    let mut first = sandbox.guard(&args);
+    let mut second = sandbox.guard(&args);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (loser, loser_code, mut winner) = loop {
+        if let Some(code) = first.try_exit() {
+            break (first, code, second);
+        }
+        if let Some(code) = second.try_exit() {
+            break (second, code, first);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "neither guard ended;\nfirst:\n{}\nsecond:\n{}",
+            first.all(),
+            second.all()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(loser_code, Some(1), "{}", loser.all());
+    assert_eq!(
+        loser.told("another tickbrew guard already watches").len(),
+        1,
+        "{}",
+        loser.all()
+    );
+    assert!(
+        loser.told("started the server").is_empty(),
+        "{}",
+        loser.all()
+    );
+    assert!(
+        winner.running(),
+        "both guards ended;\nwinner:\n{}\nloser:\n{}",
+        winner.all(),
+        loser.all()
+    );
+
+    let server = sandbox.wait_ready(None);
+    assert!(
+        winner.running(),
+        "survivor ended unexpectedly:\n{}",
+        winner.all()
+    );
+    winner.wait_told(
+        &format!("started the server (process {server})"),
+        1,
+        STARTUP,
+    );
+    assert_eq!(
+        winner.told("started the server").len(),
+        1,
+        "{}",
+        winner.all()
+    );
+    let (health_code, health_line) = sandbox.health();
+    assert_eq!(health_code, Some(0), "{health_line}");
+    assert_eq!(
+        health_line["pid"].as_u64(),
+        Some(u64::from(server)),
+        "{health_line}"
+    );
+    let engine = engine_of(&sandbox, server);
+    let mut alive = processes_of(sandbox.dir.path());
+    alive.sort_unstable();
+    let mut expected = vec![winner.pid(), server, engine];
+    expected.sort_unstable();
+    assert_eq!(alive, expected, "only one guard, one server and one engine");
+
+    drop(loser);
+    assert_eq!(winner.stop(), Some(0), "{}", winner.all());
+    assert!(!pid_alive(server) && !pid_alive(engine));
     sandbox.assert_no_process_left();
 }
