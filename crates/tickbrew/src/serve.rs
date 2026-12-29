@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use tickbrew::{
-    engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener},
+    engine_supervisor::{
+        DEFAULT_POLICY, EngineSupervisor, ProgramNotStarted, SpawnSpec, socket_has_listener,
+    },
     health::{
         DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
         find_io_error, is_permanent_io_error, lock_file, lock_path_for, parent_of, resolve_path,
@@ -57,7 +59,7 @@ struct Options {
 
 /// Typed exit-status classification for `run` (`docs/gateway-recovery.md` § Exit status).
 #[derive(Debug)]
-enum ServeError {
+pub(crate) enum ServeError {
     /// Cannot work until a person changes something (exit status 2).
     Permanent(anyhow::Error),
     /// Transient or runtime failure that a watcher may retry (exit status 1).
@@ -65,14 +67,14 @@ enum ServeError {
 }
 
 impl ServeError {
-    fn code(&self) -> i32 {
+    pub(crate) fn code(&self) -> i32 {
         match self {
             Self::Permanent(_) => 2,
             Self::Transient(_) => 1,
         }
     }
 
-    fn error(&self) -> &anyhow::Error {
+    pub(crate) fn error(&self) -> &anyhow::Error {
         match self {
             Self::Permanent(e) | Self::Transient(e) => e,
         }
@@ -97,7 +99,7 @@ impl From<HealthOpenError> for ServeError {
 /// Classifies an error from `private_dir` or `Config::load_file`: I/O errors are routed through
 /// [`is_permanent_io_error`] so transient conditions (such as ENOSPC, EDQUOT, EIO, ENOMEM, EMFILE)
 /// stay status `1`, while non-I/O errors (invalid JSON/config, wrong owner, symlink) stay `2`.
-fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
+pub(crate) fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
     match find_io_error(&err) {
         Some(io) if !is_permanent_io_error(io) => ServeError::Transient(err),
         _ => ServeError::Permanent(err),
@@ -106,10 +108,13 @@ fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
 
 /// Classifies startup failures whose non-I/O errors (such as a held lock or supervisor exit) stay
 /// transient (status `1`), while a permanent `std::io::Error` in the chain (for example a missing
-/// or unwritable directory, `ELOOP`, `ENAMETOOLONG`, or a missing engine executable) becomes
-/// permanent (status `2`).
-fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
-    if find_io_error(&err).is_some_and(is_permanent_io_error) {
+/// or unwritable directory, `ELOOP` or `ENAMETOOLONG`) becomes permanent (status `2`). The engine
+/// program that could not be started is transient whatever the I/O error: it is always this one, so an
+/// update replacing it is the doubtful case that is tried again.
+pub(crate) fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
+    if !err.chain().any(|cause| cause.is::<ProgramNotStarted>())
+        && find_io_error(&err).is_some_and(is_permanent_io_error)
+    {
         ServeError::Permanent(err)
     } else {
         ServeError::Transient(err)
@@ -219,7 +224,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
 }
 
 /// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
-fn private_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> anyhow::Result<()> {
     // lstat follows a symlink with a trailing slash. Preserve non-UTF-8 paths and root.
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
@@ -248,6 +253,16 @@ fn private_dir(path: &Path) -> anyhow::Result<()> {
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .with_context(|| format!("setting permissions on {}", path.display()))?;
     Ok(())
+}
+
+/// After an update on disk Linux names the running program `<path> (deleted)`: the new one is at `<path>`.
+/// While nothing is there, starting it fails and is tried again. Shared with `tickbrew guard`.
+pub(crate) fn program_path(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    match exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) if !exe.exists() => OsString::from_vec(path.to_vec()).into(),
+        _ => exe,
+    }
 }
 
 /// Resolve from supplied values, so tests never consult or mutate the user's environment.
@@ -317,14 +332,14 @@ fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
 /// Signal streams installed once at the start of `run` and reused until exit, so a SIGTERM or
 /// SIGINT arriving between `select!` blocks (for example during `confirm_started` or `bind`) is
 /// never dropped.
-struct ShutdownSignals {
+pub(crate) struct ShutdownSignals {
     sigterm: tokio::signal::unix::Signal,
     sigint: tokio::signal::unix::Signal,
     received: bool,
 }
 
 impl ShutdownSignals {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             sigterm: signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
@@ -349,6 +364,11 @@ impl ShutdownSignals {
         if self.received {
             return;
         }
+        self.next().await;
+    }
+
+    /// The next SIGTERM or SIGINT, also after an earlier one: `tickbrew guard` tells a second stop apart.
+    pub(crate) async fn next(&mut self) {
         tokio::select! {
             _ = self.sigterm.recv() => {}
             _ = self.sigint.recv() => {}
@@ -478,10 +498,13 @@ async fn run_with_health(
             pid: None,
         });
         config.engine_process = control;
-        let spec = SpawnSpec {
-            executable: std::env::current_exe()
+        let executable = program_path(
+            std::env::current_exe()
                 .context("locating the tickbrew executable")
                 .map_err(classify_transient_or_permanent_io)?,
+        );
+        let spec = SpawnSpec {
+            executable,
             socket: socket.to_path_buf(),
             engine_config,
             settings_file,
@@ -937,7 +960,9 @@ mod tests {
         let cfg_err = write_engine_config(&rt, &cfg).unwrap_err();
         assert_eq!(classify_transient_or_permanent_io(cfg_err).code(), 2);
 
-        // 8. Missing engine executable in EngineSupervisor::start -> 2.
+        // 8. Missing engine executable in EngineSupervisor::start -> 1, also when an update has put it
+        // back by the time the error is classified: the program is always this one.
+        let replaced = dir.path().join("replaced-tickbrew-binary");
         let (sup_channels, _control) = engine_process::channel(EngineProcess {
             state: EngineProcessState::Starting,
             cause: None,
@@ -947,7 +972,7 @@ mod tests {
         });
         let missing_exe_err = EngineSupervisor::start(
             SpawnSpec {
-                executable: dir.path().join("no-such-tickbrew-binary"),
+                executable: replaced.clone(),
                 socket: sock.clone(),
                 engine_config: rt.join("engine-config.json"),
                 settings_file: dir.path().join("settings.json"),
@@ -960,9 +985,10 @@ mod tests {
         .await
         .err()
         .expect("missing executable must fail");
+        std::fs::write(&replaced, "").unwrap();
         assert_eq!(
             classify_transient_or_permanent_io(missing_exe_err).code(),
-            2
+            1
         );
 
         // 9. Engine log inside missing directory in EngineSupervisor::start -> 2.
@@ -992,5 +1018,31 @@ mod tests {
             classify_transient_or_permanent_io(missing_log_dir_err).code(),
             2
         );
+
+        // 10. The engine log cannot be opened and the program is missing at once -> still 2.
+        let (sup_channels3, _control3) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let gone = dir.path().join("no-such-tickbrew-binary");
+        let both_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: gone.clone(),
+                socket: dir.path().join("engine.sock"),
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: dir.path().join("no-such-dir").join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels3,
+        )
+        .await
+        .err()
+        .expect("missing log directory must fail");
+        assert_eq!(classify_transient_or_permanent_io(both_err).code(), 2);
     }
 }

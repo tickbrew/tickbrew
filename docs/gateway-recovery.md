@@ -70,7 +70,8 @@ ends with `2` for them never says `starting`. To each connection it writes one l
   an `--engine-arg` is not looked at.) The server writes on the standard output and error of the guard: no pipe is between them.
 - **One guard.** It holds `<health-socket>.guard.lock`; a second one says so and ends with `1`. When the path is the default one, the guard first creates the private runtime directory as `serve` does; a path that was given in a directory
   that does not exist is `2`.
-- **Its own group.** The server is started in a process group of its own, so Ctrl-C in the terminal reaches only the guard. Without this it would reach the engine behind a frozen server and end it.
+- **Its own session.** The server is started in a session, and so in a process group, of its own. Ctrl-C in the terminal reaches only the guard: otherwise it would reach the engine behind a frozen server and end it. A group alone is
+  not enough: when the guard goes away while the server is frozen, that group is orphaned with a stopped process and the kernel sends it SIGHUP, which ends the server and its engine.
 - **It ended.** `0`: the guard ends with `0`. `2`: it says why it stops and ends with `2`. Anything else: it starts it again after 1, 5 and 30 s, and then every 60 s with no limit; ends older than 10 minutes do not count. The same waits as the
   engine: both share only the calculation of the wait. This holds from the first start: at boot a dependency can be late. The end is attended at any moment, also while a health question is open.
 - **It does not answer.** It asks for the health every 5 s, counted from the start of the question, with 5 s as the limit of the whole question. After 30 s without an answer it says so once, and once more when the answers return. It kills nothing (step 1).

@@ -442,7 +442,8 @@ pub fn find_io_error(err: &anyhow::Error) -> Option<&std::io::Error> {
 /// Returns `Ok(true)` if `path` exists and is a Unix socket, `Ok(false)` if it does not exist,
 /// `Err(HealthOpenError::Invalid)` if it exists as anything else (regular file, directory,
 /// symlink, FIFO), and classifies inspection I/O errors through [`is_permanent_io_error`].
-fn check_existing_socket_type(path: &Path) -> Result<bool, HealthOpenError> {
+/// Shared with `tickbrew guard`.
+pub fn check_existing_socket_type(path: &Path) -> Result<bool, HealthOpenError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => Ok(true),
         Ok(_) => Err(HealthOpenError::Invalid(anyhow!(
@@ -649,7 +650,8 @@ enum CliParsed {
     Run(CliOptions),
 }
 
-fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
+/// Splits `--option=value`; anything else is returned whole.
+pub fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
     let bytes = arg.as_bytes();
     if bytes.starts_with(b"--")
         && let Some(i) = bytes.iter().position(|&b| b == b'=')

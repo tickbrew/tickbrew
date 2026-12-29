@@ -84,6 +84,11 @@ pub struct RestartDecision {
     pub action: RestartAction,
 }
 
+/// Whether an end seen at `at` still counts at `now` in a window of `window`. Shared with `tickbrew guard`.
+pub fn counts_within(window: Duration, at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(at) <= window
+}
+
 /// Retains only exits whose monotonic age at `now_mono` is within `policy.window`.
 pub fn prune_exits(
     policy: &RestartPolicy,
@@ -92,7 +97,7 @@ pub fn prune_exits(
 ) -> Vec<RecordedExit> {
     exits
         .iter()
-        .filter(|e| now_mono.saturating_duration_since(e.mono) <= policy.window)
+        .filter(|e| counts_within(policy.window, e.mono, now_mono))
         .cloned()
         .collect()
 }
@@ -144,17 +149,21 @@ pub fn decide_restart(
 /// The repeated wait when the policy names none or zero: it has no limit of tries, so it must not be zero.
 const FALLBACK_REPEATED_WAIT: Duration = Duration::from_secs(60);
 
-/// Wait after the `count`th exit (from 1). Past the list, and for its last entry, the repeated wait.
-fn wait_after(policy: &RestartPolicy, count: usize) -> Duration {
-    match policy.waits.get(count.saturating_sub(1)) {
-        Some(wait) if count < policy.waits.len() => *wait,
-        _ => policy
-            .waits
+/// Wait after the `count`th end (from 1). Past the list, and for its last entry, the repeated wait. Shared
+/// with `tickbrew guard`.
+pub fn wait_after_end(waits: &[Duration], count: usize) -> Duration {
+    match waits.get(count.saturating_sub(1)) {
+        Some(wait) if count < waits.len() => *wait,
+        _ => waits
             .last()
             .copied()
             .filter(|wait| !wait.is_zero())
             .unwrap_or(FALLBACK_REPEATED_WAIT),
     }
+}
+
+fn wait_after(policy: &RestartPolicy, count: usize) -> Duration {
+    wait_after_end(policy.waits, count)
 }
 
 fn format_delay(delay: Duration) -> String {
@@ -287,6 +296,23 @@ impl Drop for EngineChild {
     }
 }
 
+/// The engine program could not be started. `serve` runs itself as the engine, so this mark, set where it
+/// happens, tells this failure apart from one of the engine log or of any other file.
+#[derive(Debug)]
+pub struct ProgramNotStarted(std::io::Error);
+
+impl std::fmt::Display for ProgramNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("spawning the engine")
+    }
+}
+
+impl std::error::Error for ProgramNotStarted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChild, bool)> {
     let rotated = if rotate_log {
         rotate_engine_log(&spec.log)?
@@ -317,7 +343,7 @@ fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChi
         .stdout(Stdio::from(log_file.try_clone()?))
         .stderr(Stdio::from(log_file))
         .spawn()
-        .context("spawning the engine")?;
+        .map_err(ProgramNotStarted)?;
     Ok((EngineChild::new(child), rotated))
 }
 

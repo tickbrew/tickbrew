@@ -40,6 +40,8 @@ what the engine reported.
   (arguments, `--config`, runtime/state directories, invalid `--health-socket`, or an engine that exited with `2`
   during startup), and `1` for anything else (locks taken, port in use, listener present, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
+- `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
+  depends on it. See `docs/gateway-recovery.md` § The guard.
 - The client only knows `server_url` and a token.
 
 ## Configuration
