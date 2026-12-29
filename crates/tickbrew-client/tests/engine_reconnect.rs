@@ -1118,7 +1118,7 @@ fn engine_json(
 
 #[test]
 fn engine_stopped_and_starting_show_only_engine_link_lost_and_gateway_loss_wins() {
-    const EXPECTED_TOOLTIP: &str = "The server lost its engine and is reconnecting by itself. The data shown is the last known.";
+    const EXPECTED_TOOLTIP: &str = "The server lost its engine. The data shown is the last known. This notice goes away by itself when the engine is back.";
     let assert_no_process_internals = |strings: &[String], cause: &str, ctx: &str| {
         assert!(
             !strings.iter().any(|s| {

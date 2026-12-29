@@ -1113,8 +1113,7 @@ pub fn is_account_view_healthy(view: &AccountView) -> bool {
 }
 
 /// Plain user tooltip shown everywhere for "Engine link lost".
-pub const ENGINE_LINK_LOST_TOOLTIP: &str =
-    "The server lost its engine and is reconnecting by itself. The data shown is the last known.";
+pub const ENGINE_LINK_LOST_TOOLTIP: &str = "The server lost its engine. The data shown is the last known. This notice goes away by itself when the engine is back.";
 
 /// Returns `true` when `engine:/` is `Current` and reports the engine is not running
 /// (`stopped`, `starting`, or scheduled for a restart). `external`, `running` without a
