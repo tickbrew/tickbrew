@@ -269,7 +269,7 @@ async fn engine_read_permissions_start_refusals_and_sanitization() {
     // Transition to stopped with exits and a cause.
     let _ = sup.state.send_replace(EngineProcess {
         state: EngineProcessState::Stopped,
-        cause: Some("engine exited 4 times within 10 minutes".into()),
+        cause: Some("engine exited with configuration error (exit 2)".into()),
         exits: vec![
             EngineExit::signaled(1_765_000_000_000_000_000, 9),
             EngineExit::signaled(1_765_000_002_000_000_000, 9),
@@ -282,7 +282,10 @@ async fn engine_read_permissions_start_refusals_and_sanitization() {
     let (status, body) = http(addr, "GET", "/v1/ns/engine", Some("dev-ops"), None).await;
     assert_eq!(status, 200);
     assert_eq!(body["state"], "stopped");
-    assert_eq!(body["cause"], "engine exited 4 times within 10 minutes");
+    assert_eq!(
+        body["cause"],
+        "engine exited with configuration error (exit 2)"
+    );
     assert_eq!(body["exits"].as_array().unwrap().len(), 4);
 
     // Start by administrator clears exits and returns starting.

@@ -107,12 +107,12 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 `tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second, 30 s the third, and 60 s from then on, with no limit and without asking anything (L30). Exits older than 10 minutes do not count, so an engine that worked for a while begins again at 1 s. Exit status 2 (a configuration error) stops it at once;
+- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second, 30 s the third, and 60 s from then on, with no limit and without asking anything (L30). Exits older than 10 minutes do not count, so an engine that worked for a while begins again at 1 s. Only exit status 2 (a configuration error) stops it, and at once;
 - an exit during the first startup ends `serve`, as today;
 - the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
 - nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
 - a child is replaced only after it was waited for, and only if nobody listens on the socket. The Gateway accepts only its own child there (the peer's process id): the lock of the socket keeps out another `serve`, not an engine started by
-  hand. A foreign engine on the socket stops the restarts and is told;
+  hand. While a foreign engine listens there nothing is started: it is told, and looked at again every 60 s. A child that could not be created is told and tried again the same way;
 - an engine that is frozen is not killed: it may be holding orders at work. It is told as a lost link;
 - with `--no-spawn-engine` the Gateway only reconnects.
 

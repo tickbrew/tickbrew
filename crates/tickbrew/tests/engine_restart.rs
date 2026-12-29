@@ -290,7 +290,7 @@ fn engine_killed_once_comes_back_with_new_pid_same_args_and_rotated_log() {
 }
 
 #[test]
-fn four_kills_stop_automatic_restarts() {
+fn fourth_exit_does_not_stop_automatic_restarts() {
     let mut serve = SupervisedServe::start(&[]);
     let pid1 = wait_for_engine_pid(&serve, None, Duration::from_secs(10));
 
@@ -333,28 +333,125 @@ fn four_kills_stop_automatic_restarts() {
         third_kill.elapsed()
     );
 
-    // Kill #4 -> stops automatic restarts.
+    // Kill #4 -> no stop: the next start is announced 60 s later. That wait is not sat through here;
+    // `engine_comes_back_after_more_exits_than_waits` shows the engine coming back with short waits.
     send_signal(pid4, "-KILL");
-    let stop_line = serve.wait_stderr(Duration::from_secs(10), |line| line.contains("stopped"));
-    assert!(stop_line.contains("4 times"), "{stop_line}");
+    serve.wait_stderr(Duration::from_secs(10), |line| {
+        line.contains("restarting engine in 60s")
+    });
+    let published = http_get(serve.addr(), "/v1/ns/engine", Duration::from_secs(5)).unwrap();
+    assert!(published.starts_with("HTTP/1.1 200"), "{published}");
+    let body = published.split_once("\r\n\r\n").unwrap().1;
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["state"], "starting", "{body}");
+    assert!(body.get("cause").is_none(), "{body}");
+    let exits = body["exits"].as_array().unwrap();
+    assert_eq!(exits.len(), 4, "{body}");
+    assert_eq!(
+        body["next_start_at"].as_u64().unwrap() - exits[3]["at"].as_u64().unwrap(),
+        60_000_000_000,
+        "{body}"
+    );
 
     wait_until_no_children(&serve, Duration::from_secs(5));
-    // Verify no 5th engine starts during a quiet window, and serve itself stays up.
     let quiet_until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < quiet_until {
         assert!(
             children_of(serve.pid()).is_empty(),
-            "no engine should start after 4 exits"
+            "no engine should start before the 60 s wait ends"
         );
         assert!(
             serve.child.try_wait().unwrap().is_none(),
-            "serve should stay alive while engine is stopped"
+            "serve should stay alive during the wait"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let stderr = serve.stderr_snapshot().join("\n");
+    assert!(!stderr.contains("engine stopped"), "{stderr}");
 
     let status = serve.terminate_and_wait(Duration::from_secs(10));
     assert!(status.success(), "{status}");
+}
+
+#[tokio::test]
+async fn engine_comes_back_after_more_exits_than_waits() {
+    use tickbrew::engine_supervisor::{EngineSupervisor, RestartPolicy, SpawnSpec};
+    use tickbrew_gateway::engine_process::{self, EngineProcess, EngineProcessState};
+
+    const SHORT_WAITS: RestartPolicy = RestartPolicy {
+        waits: &[
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(30),
+        ],
+        window: Duration::from_secs(600),
+        start_warning: Duration::from_secs(30),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&rt).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let socket = rt.join("engine.sock");
+    let engine_config = rt.join("engine-config.json");
+    let config = tickbrew_gateway::config::Config::dev(socket.clone());
+    std::fs::write(&engine_config, config.engine_config_json()).unwrap();
+
+    let (sup_channels, control) = engine_process::channel(EngineProcess {
+        state: EngineProcessState::Starting,
+        cause: None,
+        exits: Vec::new(),
+        next_start_at: None,
+        pid: None,
+    });
+    let spec = SpawnSpec {
+        executable: PathBuf::from(env!("CARGO_BIN_EXE_tickbrew")),
+        socket: socket.clone(),
+        engine_config,
+        settings_file: state.join("account-settings.json"),
+        extra_args: Vec::new(),
+        log: dir.path().join("engine.log"),
+    };
+    let (mut supervisor, mut startup_exit_rx) =
+        EngineSupervisor::start(spec, SHORT_WAITS, sup_channels)
+            .await
+            .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        assert!(Instant::now() < deadline, "initial engine never listened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    supervisor
+        .confirm_started(&mut startup_exit_rx)
+        .await
+        .unwrap();
+
+    let mut watch = control.watch.clone();
+    let mut pid = watch.borrow().pid.unwrap();
+    for kill in 1..=6 {
+        send_signal(pid, "-KILL");
+        let next = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let s = watch.borrow().clone();
+                assert_ne!(s.state, EngineProcessState::Stopped, "exit {kill}: {s:?}");
+                if s.state == EngineProcessState::Running && s.pid != Some(pid) {
+                    break s;
+                }
+                watch.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("engine did not come back after exit {kill}"));
+        assert_eq!(next.exits.len(), kill, "{next:?}");
+        assert_eq!(next.cause, None);
+        pid = next.pid.expect("running engine has pid");
+        assert_eq!(socket_peer_pid_async(&socket).await, Some(pid));
+    }
+
+    supervisor.shutdown().await;
+    assert!(!pid_alive(pid), "engine must be stopped on shutdown");
+    assert!(!socket.exists(), "socket must be removed on shutdown");
 }
 
 #[test]
@@ -556,10 +653,9 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
     use tickbrew::engine_supervisor::{EngineSupervisor, RestartPolicy, SpawnSpec};
     use tickbrew_gateway::engine_process::{self, EngineProcess, EngineProcessState};
 
-    const STOP_AFTER_ONE: RestartPolicy = RestartPolicy {
+    const ONE_SECOND: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_secs(1)],
         window: Duration::from_secs(600),
-        max_exits: 1,
         start_warning: Duration::from_secs(30),
     };
 
@@ -572,6 +668,7 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
     let engine_config = rt.join("engine-config.json");
     let config = tickbrew_gateway::config::Config::dev(socket.clone());
     std::fs::write(&engine_config, config.engine_config_json()).unwrap();
+    let valid_config = engine_config.clone();
     let log = dir.path().join("engine.log");
 
     let (sup_channels, control) = engine_process::channel(EngineProcess {
@@ -591,7 +688,7 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
     };
 
     let (mut supervisor, mut startup_exit_rx) =
-        EngineSupervisor::start(spec, STOP_AFTER_ONE, sup_channels)
+        EngineSupervisor::start(spec, ONE_SECOND, sup_channels)
             .await
             .expect("start supervisor");
 
@@ -619,7 +716,8 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
     let err = control.handle.start().await.unwrap_err();
     assert!(err.reason.contains("running"), "{err}");
 
-    // Kill once -> policy stops immediately (max_exits = 1).
+    // Kill once with a broken config: the engine started again exits 2, which stops the restarts.
+    std::fs::write(&valid_config, "{invalid json").unwrap();
     send_signal(pid1, "-KILL");
     let mut watch = control.watch.clone();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -634,9 +732,16 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
     .expect("timed out waiting for Stopped");
 
     let stopped = watch.borrow().clone();
-    assert_eq!(stopped.exits.len(), 1);
-    assert!(stopped.cause.is_some());
+    assert_eq!(stopped.exits.len(), 2);
+    assert!(
+        stopped
+            .cause
+            .as_deref()
+            .is_some_and(|c| c.contains("configuration error")),
+        "{stopped:?}"
+    );
     assert_eq!(stopped.pid, None);
+    std::fs::write(&valid_config, config.engine_config_json()).unwrap();
 
     // Two concurrent start() calls: only one succeeds and only one engine starts.
     let (r1, r2) = tokio::join!(control.handle.start(), control.handle.start());
@@ -678,11 +783,18 @@ async fn handle_start_restarts_stopped_engine_clears_count_refuses_running_and_d
 }
 
 fn http_get_whoami(addr: SocketAddr, timeout: Duration) -> std::io::Result<String> {
+    http_get(addr, "/v1/whoami", timeout)
+}
+
+fn http_get(addr: SocketAddr, path: &str, timeout: Duration) -> std::io::Result<String> {
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.write_all(
-        b"GET /v1/whoami HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dev-alice\r\nConnection: close\r\n\r\n",
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dev-alice\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
     )?;
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
@@ -795,7 +907,6 @@ async fn starting_probes_socket_only_once_per_new_file_identity() {
     const FAST_RESTART: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(50)],
         window: Duration::from_secs(600),
-        max_exits: 3,
         start_warning: Duration::from_secs(30),
     };
 
@@ -871,7 +982,6 @@ async fn published_exits_are_pruned_on_later_state_change_without_exit() {
     const SHORT_WINDOW: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(120)],
         window: Duration::from_millis(50),
-        max_exits: 3,
         start_warning: Duration::from_secs(30),
     };
 
@@ -952,7 +1062,6 @@ async fn engine_that_never_listens_stays_starting_with_cause_and_is_not_killed()
     const SHORT_WARN: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(50)],
         window: Duration::from_secs(600),
-        max_exits: 3,
         start_warning: Duration::from_millis(200),
     };
 
@@ -1025,7 +1134,6 @@ fn full_backlog_foreign_listener_stops_supervisor_on_single_thread_runtime() {
     const FAST_RESTART: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(50)],
         window: Duration::from_secs(600),
-        max_exits: 3,
         start_warning: Duration::from_secs(30),
     };
 
@@ -1227,7 +1335,6 @@ fn busy_child_socket_probe_repeats_once_per_second_and_reaches_running() {
     const FAST_RESTART: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(50)],
         window: Duration::from_secs(600),
-        max_exits: 3,
         start_warning: Duration::from_secs(30),
     };
 
@@ -1335,7 +1442,6 @@ fn foreign_listener_published_cause_carries_no_path() {
     const FAST_RESTART: RestartPolicy = RestartPolicy {
         waits: &[Duration::from_millis(50)],
         window: Duration::from_secs(600),
-        max_exits: 3,
         start_warning: Duration::from_secs(30),
     };
 
@@ -1401,4 +1507,180 @@ fn foreign_listener_published_cause_carries_no_path() {
         );
         supervisor.shutdown().await;
     });
+}
+
+/// A supervisor over the real engine, started through a script that notes every start of it.
+async fn supervisor_over_counted_engine(
+    dir: &Path,
+    policy: tickbrew::engine_supervisor::RestartPolicy,
+) -> (
+    tickbrew::engine_supervisor::EngineSupervisor,
+    tickbrew_gateway::engine_process::EngineProcessControl,
+) {
+    use tickbrew::engine_supervisor::{EngineSupervisor, SpawnSpec};
+    use tickbrew_gateway::engine_process::{self, EngineProcess, EngineProcessState};
+
+    let socket = dir.join("engine.sock");
+    let engine_config = dir.join("engine-config.json");
+    let config = tickbrew_gateway::config::Config::dev(socket.clone());
+    std::fs::write(&engine_config, config.engine_config_json()).unwrap();
+    let wrapper = dir.join("engine.sh");
+    write_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\necho start >> '{}'\nexec '{}' \"$@\"\n",
+            dir.join("starts").display(),
+            env!("CARGO_BIN_EXE_tickbrew")
+        ),
+    );
+
+    let (sup_channels, control) = engine_process::channel(EngineProcess {
+        state: EngineProcessState::Starting,
+        cause: None,
+        exits: Vec::new(),
+        next_start_at: None,
+        pid: None,
+    });
+    let spec = SpawnSpec {
+        executable: wrapper,
+        socket: socket.clone(),
+        engine_config,
+        settings_file: dir.join("account-settings.json"),
+        extra_args: Vec::new(),
+        log: dir.join("engine.log"),
+    };
+    let (mut supervisor, mut startup_exit_rx) = EngineSupervisor::start(spec, policy, sup_channels)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tokio::net::UnixStream::connect(&socket).await.is_err() {
+        assert!(Instant::now() < deadline, "initial engine never listened");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    supervisor
+        .confirm_started(&mut startup_exit_rx)
+        .await
+        .unwrap();
+    (supervisor, control)
+}
+
+fn starts_in(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("starts"))
+        .unwrap()
+        .lines()
+        .count()
+}
+
+async fn wait_process(
+    watch: &mut tokio::sync::watch::Receiver<tickbrew_gateway::engine_process::EngineProcess>,
+    what: &str,
+    pred: impl Fn(&tickbrew_gateway::engine_process::EngineProcess) -> bool,
+) -> tickbrew_gateway::engine_process::EngineProcess {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let process = watch.borrow().clone();
+            if pred(&process) {
+                return process;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}: {:?}", watch.borrow()))
+}
+
+const QUICK_RETRY: tickbrew::engine_supervisor::RestartPolicy =
+    tickbrew::engine_supervisor::RestartPolicy {
+        waits: &[Duration::from_millis(300)],
+        window: Duration::from_secs(600),
+        start_warning: Duration::from_secs(30),
+    };
+
+#[tokio::test]
+async fn foreign_listener_is_tried_again_until_it_goes_away() {
+    use tickbrew_gateway::engine_process::EngineProcessState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, control) = supervisor_over_counted_engine(dir.path(), QUICK_RETRY).await;
+    let mut watch = control.watch.clone();
+    let pid1 = watch.borrow().pid.unwrap();
+
+    let socket = dir.path().join("engine.sock");
+    let _ = std::fs::remove_file(&socket);
+    let foreign = UnixListener::bind(&socket).unwrap();
+    send_signal(pid1, "-KILL");
+
+    let mut last = None;
+    for attempt in 0..3 {
+        let stopped = wait_process(&mut watch, "a stop with the next try", |p| {
+            p.state == EngineProcessState::Stopped && p.next_start_at != last
+        })
+        .await;
+        assert_eq!(
+            stopped.cause.as_deref(),
+            Some("another engine is listening on the engine socket"),
+            "attempt {attempt}"
+        );
+        assert!(stopped.next_start_at.is_some(), "{stopped:?}");
+        assert_eq!(stopped.pid, None);
+        assert_eq!(starts_in(dir.path()), 1, "no second engine is started");
+        last = stopped.next_start_at;
+    }
+    assert!(control.handle.start().await.is_err());
+
+    drop(foreign);
+    let running = wait_process(&mut watch, "the engine to run", |p| {
+        p.state == EngineProcessState::Running
+    })
+    .await;
+    assert_eq!(starts_in(dir.path()), 2);
+    assert_eq!(running.cause, None);
+    assert_eq!(running.next_start_at, None);
+    assert_eq!(socket_peer_pid_async(&socket).await, running.pid);
+    supervisor.shutdown().await;
+}
+
+#[tokio::test]
+async fn engine_that_cannot_be_created_is_tried_again() {
+    use tickbrew_gateway::engine_process::EngineProcessState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (supervisor, control) = supervisor_over_counted_engine(dir.path(), QUICK_RETRY).await;
+    let mut watch = control.watch.clone();
+    let pid1 = watch.borrow().pid.unwrap();
+
+    let wrapper = dir.path().join("engine.sh");
+    let away = dir.path().join("engine.away");
+    std::fs::rename(&wrapper, &away).unwrap();
+    send_signal(pid1, "-KILL");
+
+    let first = wait_process(&mut watch, "the failed start", |p| {
+        p.state == EngineProcessState::Stopped
+    })
+    .await;
+    assert_eq!(first.cause.as_deref(), Some("failed to start engine"));
+    assert!(first.next_start_at.is_some(), "{first:?}");
+    let again = wait_process(&mut watch, "the next failed start", |p| {
+        p.next_start_at != first.next_start_at
+    })
+    .await;
+    assert_eq!(again.state, EngineProcessState::Stopped, "{again:?}");
+
+    // A start by hand fails the same way and leaves the next try where it was.
+    let refused = control.handle.start().await.unwrap_err();
+    assert_eq!(refused.reason, "failed to start engine");
+    assert_eq!(watch.borrow().next_start_at, again.next_start_at);
+
+    std::fs::rename(&away, &wrapper).unwrap();
+    let running = wait_process(&mut watch, "the engine to run", |p| {
+        p.state == EngineProcessState::Running
+    })
+    .await;
+    assert_eq!(starts_in(dir.path()), 2);
+    assert_eq!(running.next_start_at, None);
+    assert_eq!(
+        socket_peer_pid_async(&dir.path().join("engine.sock")).await,
+        running.pid
+    );
+    supervisor.shutdown().await;
 }

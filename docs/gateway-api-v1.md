@@ -79,8 +79,9 @@ what the engine reported.
   process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
   a failed restart). The first exit restarts after 1 s, the second after 5 s,
   the third after 30 s and every later one after 60 s, with no limit (exits older than 10 minutes do not count);
-  exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
-  restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
+  exit status 2 (a configuration error) stops automatic restarts at once. While another process listens on the
+  engine socket, or when the child cannot be created, nothing is started: the state is `stopped` with its `cause`
+  and `next_start_at`, and it is tried again every 60 s. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
   with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr. With a
   supervised engine, the Gateway's link accepts only a socket whose peer process id matches `serve`'s child (an

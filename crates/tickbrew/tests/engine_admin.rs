@@ -149,7 +149,7 @@ impl Drop for KillOnDrop {
 }
 
 #[test]
-fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
+fn admin_starts_real_engine_after_configuration_error_watch_and_cli_reconnect() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::configured(ADMIN_CONFIG, &"100.00\n".repeat(2000));
     let dir = server.dir.path();
@@ -261,24 +261,23 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
     });
     let mut orders_ws = Watch::open(server.addr, &format!("{SIM_1}/orders"), "tok-alice");
 
-    // Kill the real engine four times in a row -> waits 1, 5 and 30 s, stops after the 4th exit.
+    // Kill the real engine once with a broken config -> the one started again exits 2 and stays stopped.
+    let engine_config = dir.join("rt").join("engine-config.json");
+    std::fs::write(&engine_config, "{invalid json").unwrap();
     send_kill(pid1);
-    let pid2 = wait_engine_pid(&server, Some(pid1), Duration::from_secs(20));
-    send_kill(pid2);
-    let pid3 = wait_engine_pid(&server, Some(pid2), Duration::from_secs(25));
-    send_kill(pid3);
-    let pid4 = wait_engine_pid(&server, Some(pid3), Duration::from_secs(50));
-    send_kill(pid4);
 
     let ops_stopped = wait_watch_state(&mut ops_ws, "stopped", Duration::from_secs(15));
     let viewer_stopped = wait_watch_state(&mut viewer_ws, "stopped", Duration::from_secs(15));
     assert_eq!(ops_stopped["can_start"], true);
     assert_eq!(viewer_stopped["can_start"], false);
-    assert_eq!(ops_stopped["exits"].as_array().unwrap().len(), 4);
-    assert_eq!(viewer_stopped["exits"].as_array().unwrap().len(), 4);
-    assert!(ops_stopped["cause"].is_string());
-    assert_no_leaks(&ops_stopped, dir, &[pid1, pid2, pid3, pid4]);
-    assert_no_leaks(&viewer_stopped, dir, &[pid1, pid2, pid3, pid4]);
+    assert_eq!(ops_stopped["exits"].as_array().unwrap().len(), 2);
+    assert_eq!(viewer_stopped["exits"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        ops_stopped["cause"],
+        "engine exited with configuration error (exit 2)"
+    );
+    assert_no_leaks(&ops_stopped, dir, &[pid1]);
+    assert_no_leaks(&viewer_stopped, dir, &[pid1]);
 
     // CLI `engine-status` and `engine-status --json` report stopped with no path leaks.
     for args in [&["engine-status"][..], &["engine-status", "--json"][..]] {
@@ -288,8 +287,8 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
         assert_eq!(v["path"], "engine:/");
         assert_eq!(v["state"], "stopped");
         assert_eq!(v["can_start"], false);
-        assert_eq!(v["exits"].as_array().unwrap().len(), 4);
-        assert_no_leaks(&v, dir, &[pid1, pid2, pid3, pid4]);
+        assert_eq!(v["exits"].as_array().unwrap().len(), 2);
+        assert_no_leaks(&v, dir, &[pid1]);
     }
 
     // CLI `engine-start` by account owner alice is refused (exit 3).
@@ -297,7 +296,9 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
     assert_eq!(cli_denied.status.code(), Some(3), "{cli_denied:?}");
     assert!(cli_denied.stdout.is_empty());
 
-    // CLI `engine-start` by administrator ops starts the stopped engine and clears the exit count.
+    // The config is good again; CLI `engine-start` by administrator ops starts the stopped engine and
+    // clears the exit count.
+    std::fs::write(&engine_config, &engine_cfg).unwrap();
     let cli_start = tickbrew_cli(server.addr, Some("tok-ops"), &["engine-start"]);
     assert_eq!(cli_start.status.code(), Some(0), "{cli_start:?}");
     let start_json: Value = serde_json::from_slice(&cli_start.stdout).unwrap();
@@ -306,7 +307,7 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
     assert_eq!(start_json["exits"], json!([]));
     assert!(start_json.get("cause").is_none());
     assert_eq!(start_json["can_start"], true);
-    assert_no_leaks(&start_json, dir, &[pid1, pid2, pid3, pid4]);
+    assert_no_leaks(&start_json, dir, &[pid1]);
 
     // Both watches see `running` again with cleared exits.
     let ops_running = wait_watch_state(&mut ops_ws, "running", Duration::from_secs(30));
