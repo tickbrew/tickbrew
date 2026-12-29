@@ -8,7 +8,10 @@ mod common;
 use std::{
     io::{BufRead, BufReader},
     net::{SocketAddr, TcpListener},
-    os::unix::process::CommandExt,
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -885,5 +888,175 @@ fn two_guards_at_once_leave_one_guard_and_one_server() {
     drop(loser);
     assert_eq!(winner.stop(), Some(0), "{}", winner.all());
     assert!(!pid_alive(server) && !pid_alive(engine));
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn a_held_settings_lock_retries_with_status_1_and_recovers_when_released() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = Sandbox::new();
+    let state_dir = sandbox.path("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state_dir.join("account-settings.json.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    assert!(!sandbox.rt().join("engine.sock").exists());
+
+    let mut guard = sandbox.guard(&sandbox.serve_args(free_addr()));
+    let deadline = Instant::now() + STARTUP;
+    while guard
+        .told("ended with status 1; starting it again in 5s")
+        .is_empty()
+    {
+        assert!(
+            guard.running(),
+            "guard stopped instead of retrying:\n{}",
+            guard.all()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "guard never retried twice:\n{}",
+            guard.all()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(
+        guard
+            .told("ended with status 1; starting it again in 1s")
+            .len(),
+        1,
+        "{}",
+        guard.all()
+    );
+    assert!(guard.told("status 2").is_empty(), "{}", guard.all());
+    assert!(guard.running(), "{}", guard.all());
+    let engine_log = std::fs::read_to_string(sandbox.rt().join("engine.log")).unwrap();
+    assert!(
+        engine_log.contains("the settings file is in use"),
+        "expected settings-lock contention in engine.log:\n{engine_log}"
+    );
+
+    drop(lock);
+    let server = sandbox.wait_ready(None);
+    assert!(guard.told("status 2").is_empty(), "{}", guard.all());
+    assert_eq!(guard.stop(), Some(0), "{}", guard.all());
+    assert!(!pid_alive(server));
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn guard_with_default_options_creates_private_xdg_dir_writes_options_and_uses_own_session() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sandbox = Sandbox::new();
+    let xdg = sandbox.path("xdg-run");
+    std::fs::DirBuilder::new().mode(0o700).create(&xdg).unwrap();
+    let runtime_dir = xdg.join("tickbrew");
+    let health_socket = runtime_dir.join("health.sock");
+    assert!(!runtime_dir.exists());
+
+    let mut cmd = sandbox.command(Path::new(BIN), "guard");
+    cmd.arg("--").args(sandbox.serve_args(free_addr()));
+    let mut guard = Guard::spawn(cmd);
+
+    let deadline = Instant::now() + STARTUP;
+    let server = loop {
+        let out = sandbox
+            .command(Path::new(BIN), "health")
+            .output()
+            .expect("run tickbrew health");
+        let line: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        if out.status.code() == Some(0) {
+            break line["pid"].as_u64().expect("a health line with a pid") as u32;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no server became ready: {:?} {line}; stderr:\n{}",
+            out.status.code(),
+            guard.all()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let meta = std::fs::symlink_metadata(&runtime_dir).unwrap();
+    assert!(
+        meta.is_dir(),
+        "{} is not a directory",
+        runtime_dir.display()
+    );
+    assert_eq!(meta.mode() & 0o777, 0o700);
+
+    let raw_cmdline = std::fs::read(format!("/proc/{server}/cmdline")).unwrap();
+    let cmdline: Vec<String> = raw_cmdline
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let expected_rt = runtime_dir.to_str().unwrap();
+    let expected_sock = health_socket.to_str().unwrap();
+    assert!(
+        cmdline
+            .windows(2)
+            .any(|w| w == ["--runtime-dir", expected_rt]),
+        "missing --runtime-dir {expected_rt} in {cmdline:?}"
+    );
+    assert!(
+        cmdline
+            .windows(2)
+            .any(|w| w == ["--health-socket", expected_sock]),
+        "missing --health-socket {expected_sock} in {cmdline:?}"
+    );
+
+    let stat = std::fs::read_to_string(format!("/proc/{server}/stat")).unwrap();
+    let session = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(3)
+        .unwrap();
+    assert_eq!(session, server.to_string(), "its own session: {stat}");
+
+    assert_eq!(guard.stop(), Some(0), "{}", guard.all());
+    assert!(!pid_alive(server));
+    sandbox.assert_no_process_left();
+}
+
+#[test]
+fn guard_refuses_inline_runtime_dir_after_separator_and_allows_it_as_engine_arg_value() {
+    let sandbox = Sandbox::new();
+    let rt = sandbox.text("rt");
+
+    let refused_out = refused(&sandbox, &["--", &format!("--runtime-dir={rt}")]);
+    let stderr = String::from_utf8_lossy(&refused_out.stderr);
+    assert_eq!(refused_out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--runtime-dir goes before `--`, as an option of the guard"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("started the server"), "{stderr}");
+
+    let allowed_out = refused(&sandbox, &["--", "--engine-arg", "--runtime-dir", "--help"]);
+    let allowed_stderr = String::from_utf8_lossy(&allowed_out.stderr);
+    assert_eq!(
+        allowed_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {allowed_stderr}",
+        String::from_utf8_lossy(&allowed_out.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&allowed_out.stdout).starts_with("usage: tickbrew serve"),
+        "{}",
+        String::from_utf8_lossy(&allowed_out.stdout)
+    );
+    assert!(!allowed_stderr.contains("goes before"), "{allowed_stderr}");
     sandbox.assert_no_process_left();
 }
