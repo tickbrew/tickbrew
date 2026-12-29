@@ -6,13 +6,10 @@ use std::{
     io::{ErrorKind, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -24,9 +21,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use crate::engine_supervisor::{
-    FileIdentity, SocketProbe, identity, identity_async, now_ns, probe_socket, remove_file_async,
-};
+use crate::engine_supervisor::{FileIdentity, identity, identity_async, now_ns, remove_file_async};
 
 /// Default socket file name inside `<runtime-dir>`.
 pub const DEFAULT_HEALTH_SOCKET_NAME: &str = "health.sock";
@@ -39,6 +34,9 @@ pub const MAX_HEALTH_LINE_BYTES: usize = 4096;
 
 /// Backoff after an accept error (for example `EMFILE`) so the health task neither spins nor exits.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Deadline when probing an existing health socket to check whether another process listens on it.
+const STALE_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Exit codes of `tickbrew health` (`docs/gateway-recovery.md`).
 pub const EXIT_READY: i32 = 0;
@@ -278,9 +276,9 @@ impl HealthServer {
                 )));
             }
             Err(e) => {
-                return Err(HealthOpenError::Invalid(
-                    anyhow::Error::new(e)
-                        .context(format!("health socket directory {}", parent.display())),
+                return Err(classify_health_io_error(
+                    e,
+                    &format!("health socket directory {}", parent.display()),
                 ));
             }
         }
@@ -308,10 +306,19 @@ impl HealthServer {
             None
         } else {
             let file = lock_file(&lock_path, || {
-                format!(
-                    "another tickbrew serve uses the health socket {}",
-                    path.display()
-                )
+                if holds_serve_lock {
+                    format!(
+                        "another tickbrew serve uses the health socket {}",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "another tickbrew serve uses the health socket {} \
+                         (--no-spawn-engine beside another serve in the same runtime directory \
+                         needs its own --health-socket)",
+                        path.display()
+                    )
+                }
             })
             .map_err(|e| classify_lock_error(e, &lock_path))?;
             Some(file)
@@ -319,17 +326,12 @@ impl HealthServer {
 
         // Re-check with the lock in hand before unlinking a stale socket.
         if check_existing_socket_type(&path)? {
-            if !matches!(probe_socket(&path).await, SocketProbe::NoListener) {
-                return Err(HealthOpenError::Busy(anyhow!(
-                    "another process is listening on health socket {}",
-                    path.display()
-                )));
-            }
+            ensure_no_health_listener(&path).await?;
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(classify_bind_io_error(
+                    return Err(classify_health_io_error(
                         e,
                         &format!("removing stale health socket {}", path.display()),
                     ));
@@ -337,7 +339,7 @@ impl HealthServer {
             }
         }
 
-        let listener = bind_private_socket(&path, &parent)?;
+        let listener = bind_private_socket(&path)?;
         let socket_identity = identity(&path);
         let pid = std::process::id();
         let state = HealthState::Starting;
@@ -411,9 +413,30 @@ impl Drop for HealthServer {
     }
 }
 
+/// Returns `true` when an I/O error requires human intervention (exit status 2) rather than a
+/// transient condition that may pass by itself (exit status 1).
+pub fn is_permanent_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::InvalidInput
+            | ErrorKind::InvalidData
+            | ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::IsADirectory
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ReadOnlyFilesystem
+    ) || err.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+}
+
+/// Finds the first `std::io::Error` in an `anyhow::Error` chain, if any.
+pub fn find_io_error(err: &anyhow::Error) -> Option<&std::io::Error> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+}
+
 /// Returns `Ok(true)` if `path` exists and is a Unix socket, `Ok(false)` if it does not exist,
-/// and `Err(HealthOpenError::Invalid)` if it exists as anything else (regular file, directory,
-/// symlink, FIFO) or cannot be inspected.
+/// `Err(HealthOpenError::Invalid)` if it exists as anything else (regular file, directory,
+/// symlink, FIFO), and classifies inspection I/O errors through [`is_permanent_io_error`].
 fn check_existing_socket_type(path: &Path) -> Result<bool, HealthOpenError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_socket() => Ok(true),
@@ -422,23 +445,47 @@ fn check_existing_socket_type(path: &Path) -> Result<bool, HealthOpenError> {
             path.display()
         ))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(HealthOpenError::Invalid(
-            anyhow::Error::new(e).context(format!("inspecting health socket {}", path.display())),
+        Err(e) => Err(classify_health_io_error(
+            e,
+            &format!("inspecting health socket {}", path.display()),
         )),
     }
 }
 
+/// Returns `Ok(())` only when connecting proves nobody is listening (`ConnectionRefused` or
+/// `NotFound`). Any other outcome (connected, timeout, `WouldBlock`, `PermissionDenied`, `EMFILE`)
+/// counts as somebody listening (`Busy`, status 1) and never removes the socket file.
+async fn ensure_no_health_listener(path: &Path) -> Result<(), HealthOpenError> {
+    match tokio::time::timeout(STALE_PROBE_TIMEOUT, UnixStream::connect(path)).await {
+        Ok(Err(e)) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+            Ok(())
+        }
+        Ok(Ok(stream)) => {
+            drop(stream);
+            Err(HealthOpenError::Busy(anyhow!(
+                "another process is listening on health socket {}",
+                path.display()
+            )))
+        }
+        Err(_) => Err(HealthOpenError::Busy(anyhow!(
+            "timed out probing health socket {}; refusing to replace it",
+            path.display()
+        ))),
+        Ok(Err(e)) if e.kind() == ErrorKind::WouldBlock => Err(HealthOpenError::Busy(anyhow!(
+            "another process is listening on health socket {}",
+            path.display()
+        ))),
+        Ok(Err(e)) => Err(HealthOpenError::Busy(anyhow::Error::new(e).context(
+            format!(
+                "cannot verify that nobody is listening on health socket {}",
+                path.display()
+            ),
+        ))),
+    }
+}
+
 fn classify_lock_error(err: anyhow::Error, lock_path: &Path) -> HealthOpenError {
-    if let Some(io) = err.downcast_ref::<std::io::Error>()
-        && matches!(
-            io.kind(),
-            ErrorKind::NotFound
-                | ErrorKind::NotADirectory
-                | ErrorKind::IsADirectory
-                | ErrorKind::PermissionDenied
-                | ErrorKind::ReadOnlyFilesystem
-        )
-    {
+    if find_io_error(&err).is_some_and(is_permanent_io_error) {
         return HealthOpenError::Invalid(
             err.context(format!("health socket lock {}", lock_path.display())),
         );
@@ -446,16 +493,8 @@ fn classify_lock_error(err: anyhow::Error, lock_path: &Path) -> HealthOpenError 
     HealthOpenError::Busy(err)
 }
 
-fn classify_bind_io_error(err: std::io::Error, context: &str) -> HealthOpenError {
-    let invalid = matches!(
-        err.kind(),
-        ErrorKind::InvalidInput
-            | ErrorKind::NotFound
-            | ErrorKind::NotADirectory
-            | ErrorKind::IsADirectory
-            | ErrorKind::PermissionDenied
-            | ErrorKind::ReadOnlyFilesystem
-    );
+fn classify_health_io_error(err: std::io::Error, context: &str) -> HealthOpenError {
+    let invalid = is_permanent_io_error(&err);
     let wrapped = anyhow::Error::new(err).context(context.to_owned());
     if invalid {
         HealthOpenError::Invalid(wrapped)
@@ -464,38 +503,33 @@ fn classify_bind_io_error(err: std::io::Error, context: &str) -> HealthOpenError
     }
 }
 
-/// Binds a Unix socket at `path` with mode `0600` and no permissive window: created inside a
-/// fresh `0700` sibling directory, chmod'ed to `0600`, then published with `hard_link` so a
-/// concurrent file at `path` is never overwritten.
-fn bind_private_socket(path: &Path, parent: &Path) -> Result<UnixListener, HealthOpenError> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-    let tmp_dir = loop {
-        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(".tbh-{}-{seq}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => break dir,
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(classify_bind_io_error(
-                    e,
-                    &format!("creating health socket in {}", parent.display()),
-                ));
-            }
-        }
-    };
-    let tmp_socket = tmp_dir.join("s");
-    let result = (|| {
-        let listener = UnixListener::bind(&tmp_socket)?;
-        std::fs::set_permissions(&tmp_socket, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::hard_link(&tmp_socket, path)?;
-        Ok(listener)
-    })();
-    let _ = std::fs::remove_file(&tmp_socket);
-    let _ = std::fs::remove_dir(&tmp_dir);
-    result.map_err(|e| {
-        classify_bind_io_error(e, &format!("binding health socket {}", path.display()))
-    })
+/// Binds a Unix socket directly at `path` (with the lock in hand and any stale socket already
+/// removed) and sets mode `0600` right after. A path too long for a Unix socket fails at bind with
+/// `Invalid` (status 2); if another file appeared at `path` meanwhile, bind fails with `AddrInUse`
+/// (`Busy`, status 1) and nothing is overwritten.
+fn bind_private_socket(path: &Path) -> Result<UnixListener, HealthOpenError> {
+    let listener = UnixListener::bind(path).map_err(|e| {
+        let too_long = e.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+            || (e.kind() == ErrorKind::InvalidInput && e.to_string().contains("SUN_LEN"));
+        let ctx = if too_long {
+            format!(
+                "health socket path {} is too long for a Unix socket",
+                path.display()
+            )
+        } else {
+            format!("binding health socket {}", path.display())
+        };
+        classify_health_io_error(e, &ctx)
+    })?;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(path);
+        return Err(classify_health_io_error(
+            e,
+            &format!("setting permissions on health socket {}", path.display()),
+        ));
+    }
+    Ok(listener)
 }
 
 /// Writes `bytes` non-blockingly and stops immediately on `WouldBlock` or any error, so a client
@@ -905,5 +939,123 @@ mod tests {
         .expect("must refuse foreign listener");
         assert!(matches!(err, HealthOpenError::Busy(_)), "{err:?}");
         assert!(sock.exists(), "foreign socket must not be removed");
+    }
+
+    #[test]
+    fn io_error_classifier_separates_permanent_from_transient() {
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::InvalidData,
+            ErrorKind::NotFound,
+            ErrorKind::NotADirectory,
+            ErrorKind::IsADirectory,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+        ] {
+            let err = std::io::Error::new(kind, "test");
+            assert!(is_permanent_io_error(&err), "{kind:?} must be permanent");
+            assert!(matches!(
+                classify_health_io_error(std::io::Error::new(kind, "test"), "ctx"),
+                HealthOpenError::Invalid(_)
+            ));
+        }
+        let too_long =
+            std::io::Error::from_raw_os_error(rustix::io::Errno::NAMETOOLONG.raw_os_error());
+        assert!(is_permanent_io_error(&too_long));
+
+        for err in [
+            std::io::Error::new(ErrorKind::StorageFull, "no space"),
+            std::io::Error::new(ErrorKind::OutOfMemory, "oom"),
+            std::io::Error::new(ErrorKind::AddrInUse, "in use"),
+            std::io::Error::new(ErrorKind::AlreadyExists, "exists"),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error()),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::MFILE.raw_os_error()),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::DQUOT.raw_os_error()),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::NOSPC.raw_os_error()),
+            std::io::Error::from_raw_os_error(rustix::io::Errno::NOMEM.raw_os_error()),
+        ] {
+            assert!(!is_permanent_io_error(&err), "{err:?} must be transient");
+            assert!(matches!(
+                classify_health_io_error(err, "ctx"),
+                HealthOpenError::Busy(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_private_socket_direct_handles_near_limit_too_long_and_existing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Near the Unix sun_path limit (108 bytes on Linux): a direct bind succeeds even where a
+        // longer temporary sibling directory would have exceeded sun_path.
+        let base_len = dir.path().as_os_str().as_bytes().len();
+        let target_parent_len = 98usize;
+        let mut parent = dir.path().to_path_buf();
+        if target_parent_len > base_len + 1 {
+            let pad = "d".repeat(target_parent_len - base_len - 1);
+            parent = parent.join(pad);
+            std::fs::create_dir(&parent).unwrap();
+        }
+        let near_sock = parent.join("h.sock");
+        assert!(
+            near_sock.as_os_str().as_bytes().len() <= 105,
+            "unexpected path len {}",
+            near_sock.as_os_str().as_bytes().len()
+        );
+        let listener = bind_private_socket(&near_sock).unwrap();
+        let mode = std::fs::symlink_metadata(&near_sock)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(listener);
+        std::fs::remove_file(&near_sock).unwrap();
+
+        // Path too long for sun_path -> Invalid (status 2), clear error, no file left.
+        let too_long = dir.path().join(format!("{}.sock", "x".repeat(120)));
+        let err = bind_private_socket(&too_long).unwrap_err();
+        match err {
+            HealthOpenError::Invalid(e) => {
+                assert!(format!("{e:#}").contains("too long"), "{e:#}");
+            }
+            other => panic!("expected Invalid for too-long path, got {other:?}"),
+        }
+        assert!(!too_long.exists());
+
+        // Something appeared at `path` meanwhile -> Busy (status 1), nothing overwritten.
+        let existing = dir.path().join("raced.sock");
+        std::fs::write(&existing, "do-not-overwrite").unwrap();
+        let err = bind_private_socket(&existing).unwrap_err();
+        assert!(matches!(err, HealthOpenError::Busy(_)), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "do-not-overwrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_no_health_listener_treats_only_refused_and_not_found_as_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            ensure_no_health_listener(&dir.path().join("absent.sock"))
+                .await
+                .is_ok()
+        );
+
+        let stale = dir.path().join("stale.sock");
+        {
+            let _l = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+        }
+        assert!(ensure_no_health_listener(&stale).await.is_ok());
+
+        if !rustix::process::geteuid().is_root() {
+            let mode0 = dir.path().join("mode0.sock");
+            let _l = std::os::unix::net::UnixListener::bind(&mode0).unwrap();
+            std::fs::set_permissions(&mode0, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = ensure_no_health_listener(&mode0).await.unwrap_err();
+            assert!(matches!(err, HealthOpenError::Busy(_)), "{err:?}");
+            assert!(mode0.exists());
+        }
     }
 }

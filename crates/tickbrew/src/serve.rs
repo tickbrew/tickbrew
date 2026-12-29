@@ -11,8 +11,8 @@ use anyhow::{Context, anyhow, bail};
 use tickbrew::{
     engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener},
     health::{
-        DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir, lock_file,
-        lock_path_for, parent_of, resolve_path,
+        DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
+        find_io_error, is_permanent_io_error, lock_file, lock_path_for, parent_of, resolve_path,
     },
 };
 use tickbrew_gateway::{
@@ -38,7 +38,8 @@ const USAGE: &str =
                           previous run kept as <file>.1 on restart)
   --health-socket <path>  health socket (default <runtime-dir>/health.sock)
   --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
-  --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket";
+  --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket
+                          (and its own --health-socket if sharing --runtime-dir)";
 
 #[derive(Debug)]
 struct Options {
@@ -90,6 +91,16 @@ impl From<HealthOpenError> for ServeError {
             HealthOpenError::Invalid(err) => Self::Permanent(err),
             HealthOpenError::Busy(err) => Self::Transient(err),
         }
+    }
+}
+
+/// Classifies an error from `private_dir` or `Config::load_file`: I/O errors are routed through
+/// [`is_permanent_io_error`] so transient conditions (such as ENOSPC, EDQUOT, EIO, ENOMEM, EMFILE)
+/// stay status `1`, while non-I/O errors (invalid JSON/config, wrong owner, symlink) stay `2`.
+fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
+    match find_io_error(&err) {
+        Some(io) if !is_permanent_io_error(io) => ServeError::Transient(err),
+        _ => ServeError::Permanent(err),
     }
 }
 
@@ -211,16 +222,19 @@ fn private_dir(path: &Path) -> anyhow::Result<()> {
         .create(path)
     {
         Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
     }
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?;
     if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
         bail!(
             "{} is not a directory owned by the current user",
             path.display()
         );
     }
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
     Ok(())
 }
 
@@ -337,7 +351,7 @@ async fn run(options: Options) -> Result<(), ServeError> {
         Some(dir) => dir.clone(),
         None => default_runtime_dir().map_err(ServeError::Permanent)?,
     };
-    private_dir(&runtime_dir).map_err(ServeError::Permanent)?;
+    private_dir(&runtime_dir).map_err(classify_permanent_or_io)?;
     // Held until `run` returns, so the socket is only ever removed by the serve that owns the directory. A
     // serve that spawns no engine owns nothing in the directory and takes no runtime-dir lock.
     let _lock = if options.spawn_engine {
@@ -377,7 +391,7 @@ async fn run(options: Options) -> Result<(), ServeError> {
     }
     let mut config = Config::dev(socket.clone());
     if let Some(path) = &options.config {
-        config.load_file(path).map_err(ServeError::Permanent)?;
+        config.load_file(path).map_err(classify_permanent_or_io)?;
     }
     config.static_dir = options.static_dir.clone();
 
@@ -387,7 +401,7 @@ async fn run(options: Options) -> Result<(), ServeError> {
             None => resolve_state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
                 .map_err(ServeError::Permanent)?,
         };
-        private_dir(&state_dir).map_err(ServeError::Permanent)?;
+        private_dir(&state_dir).map_err(classify_permanent_or_io)?;
         let settings_file = state_dir.join("account-settings.json");
         Some(settings_file)
     } else {
@@ -766,6 +780,76 @@ mod tests {
                     panic!("signal {sig:?} sent between the two select! blocks was lost")
                 });
             assert!(shutdown.poll_received());
+        }
+    }
+
+    #[test]
+    fn classify_permanent_or_io_routes_transient_io_to_1_and_permanent_or_non_io_to_2() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing config file -> NotFound I/O error -> 2.
+        let mut cfg = Config::dev(dir.path().join("engine.sock"));
+        let missing_err = cfg.load_file(&dir.path().join("missing.json")).unwrap_err();
+        assert_eq!(classify_permanent_or_io(missing_err).code(), 2);
+
+        // Invalid JSON -> non-I/O error -> 2.
+        let bad_json = dir.path().join("bad.json");
+        std::fs::write(&bad_json, "{").unwrap();
+        let parse_err = cfg.load_file(&bad_json).unwrap_err();
+        assert_eq!(classify_permanent_or_io(parse_err).code(), 2);
+
+        // Invalid UTF-8 -> InvalidData I/O error -> 2.
+        let bad_utf8 = dir.path().join("bad-utf8.json");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        let utf8_err = cfg.load_file(&bad_utf8).unwrap_err();
+        assert_eq!(classify_permanent_or_io(utf8_err).code(), 2);
+
+        // Regular file or symlink passed to private_dir -> non-I/O error -> 2.
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, "x").unwrap();
+        assert_eq!(
+            classify_permanent_or_io(private_dir(&regular).unwrap_err()).code(),
+            2
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert_eq!(
+            classify_permanent_or_io(private_dir(&link).unwrap_err()).code(),
+            2
+        );
+
+        // Transient I/O errors wrapped in anyhow context (like Config::load_file / private_dir) -> 1.
+        for errno in [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::MFILE,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("reading config.json");
+            assert_eq!(
+                classify_permanent_or_io(err).code(),
+                1,
+                "{errno:?} must be transient (1)"
+            );
+        }
+
+        // Permanent I/O errors wrapped in anyhow context -> 2.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::new(kind, "perm"))
+                .context("creating runtime dir");
+            assert_eq!(
+                classify_permanent_or_io(err).code(),
+                2,
+                "{kind:?} must be permanent (2)"
+            );
         }
     }
 }

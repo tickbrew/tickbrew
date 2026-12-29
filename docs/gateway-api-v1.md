@@ -30,6 +30,8 @@ what the engine reported.
   (`starting`, `ready` or `stopping`) per connection from the Gateway's own runtime and closes; `tickbrew health`
   queries it. `serve` holds an exclusive advisory lock (`flock`) on `<path>.lock` for its whole life, including
   with `--no-spawn-engine` (which takes no other lock), and removes the socket on exit only if it is still its own.
+  A `--no-spawn-engine` `serve` running beside another `serve` in the same runtime directory therefore needs its
+  own `--health-socket`.
 - A `tickbrew serve` that spawns the engine also holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` (and `<engine-socket>.lock`) for its whole life. A second spawning `serve` on the
   same runtime directory exits immediately with status `1` before touching the socket or spawning an engine. The

@@ -9,7 +9,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::{
-        fs::PermissionsExt,
+        fs::{MetadataExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -771,4 +771,244 @@ fn tickbrew_health_rejects_non_health_response_and_bad_args() {
     let help = run_health(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&help.stdout).contains("--health-socket"));
+}
+
+fn run_serve_expect_exit(args: &[String], timeout: Duration) -> (std::process::ExitStatus, String) {
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+            .arg("serve")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tickbrew serve"),
+    );
+    let mut stderr = child.0.stderr.take().unwrap();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let status = wait_exit(&mut child.0, timeout);
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+    (status, stderr_text)
+}
+
+#[test]
+fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let state = dir.path().join("state");
+
+    let (mut serve, rx) = spawn_serve(&[
+        "--listen".into(),
+        "127.0.0.1:0".into(),
+        "--runtime-dir".into(),
+        rt.to_str().unwrap().into(),
+        "--state-dir".into(),
+        state.to_str().unwrap().into(),
+    ]);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut starting_since: Option<u64> = None;
+    let ready: Value = loop {
+        let out = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
+        match out.status.code() {
+            Some(4) => {
+                // Socket not bound yet; keep polling while serve starts.
+            }
+            Some(3) => {
+                let line = String::from_utf8(out.stdout).unwrap();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(v["state"], "starting", "{v}");
+                assert_eq!(v["pid"], serve.0.id(), "{v}");
+                let since = v["since"].as_u64().expect("integer ns since");
+                assert!(since > 0);
+                if let Some(doing) = v.get("doing").and_then(Value::as_str) {
+                    assert!(!doing.contains('/'), "doing must not leak paths: {doing}");
+                }
+                starting_since = Some(since);
+            }
+            Some(0) => {
+                let line = String::from_utf8(out.stdout).unwrap();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                break v;
+            }
+            other => panic!(
+                "unexpected health exit {other:?} while starting real serve: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            ),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "real serve never reached health ready"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert_eq!(ready["state"], "ready", "{ready}");
+    assert_eq!(ready["pid"], serve.0.id(), "{ready}");
+    let ready_since = ready["since"].as_u64().expect("integer ns since");
+    assert!(ready_since > 0);
+    if let Some(s) = starting_since {
+        assert!(ready_since >= s);
+    }
+    assert!(ready.get("doing").is_none(), "{ready}");
+    assert_eq!(mode(&rt.join("health.sock")), 0o600);
+    let _addr = wait_listening(&rx, Duration::from_secs(10));
+
+    // SIGTERM: health immediately answers `stopping` (3) or nobody (4); after exit, status 0 and no socket.
+    send_signal(serve.0.id(), "-TERM");
+    let during_stop = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
+    match during_stop.status.code() {
+        Some(3) => {
+            let line = String::from_utf8(during_stop.stdout).unwrap();
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v["state"], "stopping", "{v}");
+            assert_eq!(v["pid"], serve.0.id(), "{v}");
+        }
+        Some(4) => {
+            assert!(during_stop.stdout.is_empty());
+        }
+        other => panic!(
+            "after SIGTERM health must report stopping (3) or nobody (4), got {other:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&during_stop.stdout),
+            String::from_utf8_lossy(&during_stop.stderr),
+        ),
+    }
+
+    let status = wait_exit(&mut serve.0, Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "SIGTERM must exit 0: {status}");
+    assert!(
+        !rt.join("health.sock").exists(),
+        "health socket must be removed after SIGTERM"
+    );
+    let after = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
+    assert_eq!(after.status.code(), Some(4));
+    assert!(after.stdout.is_empty());
+}
+
+#[test]
+fn health_socket_path_too_long_and_unconnectable_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubEngine::start(dir.path().join("stub.sock"));
+
+    // 1. Path too long for a Unix socket -> exit 2, said clearly, no socket published.
+    let long_sock = dir.path().join(format!("{}.sock", "h".repeat(120)));
+    let (status_long, stderr_long) = run_serve_expect_exit(
+        &[
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--runtime-dir".into(),
+            dir.path().join("rt-long").to_str().unwrap().into(),
+            "--no-spawn-engine".into(),
+            "--engine-socket".into(),
+            stub.socket.to_str().unwrap().into(),
+            "--health-socket".into(),
+            long_sock.to_str().unwrap().into(),
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        status_long.code(),
+        Some(2),
+        "path too long must exit 2: {stderr_long}"
+    );
+    assert!(
+        stderr_long.to_lowercase().contains("too long"),
+        "path too long error must say so clearly: {stderr_long}"
+    );
+    assert!(
+        !long_sock.exists(),
+        "path too long must not leave a socket file"
+    );
+
+    // 2. Listener that cannot be connected to (mode 0000) -> exit 1, socket not removed.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping mode-0000 health socket check: running as root");
+    } else {
+        let mode0_sock = dir.path().join("mode0.sock");
+        let _listener = UnixListener::bind(&mode0_sock).unwrap();
+        std::fs::set_permissions(&mode0_sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let orig_ino = std::fs::symlink_metadata(&mode0_sock).unwrap().ino();
+
+        let (status_m0, stderr_m0) = run_serve_expect_exit(
+            &[
+                "--listen".into(),
+                "127.0.0.1:0".into(),
+                "--runtime-dir".into(),
+                dir.path().join("rt-mode0").to_str().unwrap().into(),
+                "--no-spawn-engine".into(),
+                "--engine-socket".into(),
+                stub.socket.to_str().unwrap().into(),
+                "--health-socket".into(),
+                mode0_sock.to_str().unwrap().into(),
+            ],
+            Duration::from_secs(10),
+        );
+        assert_eq!(
+            status_m0.code(),
+            Some(1),
+            "unconnectable listener must exit 1: {stderr_m0}"
+        );
+        assert!(
+            mode0_sock.exists(),
+            "unconnectable listener socket must not be removed"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&mode0_sock).unwrap().ino(),
+            orig_ino,
+            "unconnectable listener socket must not be replaced"
+        );
+    }
+
+    // 3. `--no-spawn-engine` beside another `serve` on the same runtime directory names `--health-socket`.
+    let shared_rt = dir.path().join("rt-shared");
+    let (_serve1, rx1) = spawn_serve(&[
+        "--listen".into(),
+        "127.0.0.1:0".into(),
+        "--runtime-dir".into(),
+        shared_rt.to_str().unwrap().into(),
+        "--no-spawn-engine".into(),
+        "--engine-socket".into(),
+        stub.socket.to_str().unwrap().into(),
+    ]);
+    let _addr1 = wait_listening(&rx1, Duration::from_secs(15));
+
+    let (status_dup, stderr_dup) = run_serve_expect_exit(
+        &[
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--runtime-dir".into(),
+            shared_rt.to_str().unwrap().into(),
+            "--no-spawn-engine".into(),
+            "--engine-socket".into(),
+            stub.socket.to_str().unwrap().into(),
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        status_dup.code(),
+        Some(1),
+        "shared runtime dir collision must exit 1: {stderr_dup}"
+    );
+    assert!(
+        stderr_dup.contains("--health-socket"),
+        "shared runtime dir collision must mention --health-socket: {stderr_dup}"
+    );
+
+    let help = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
+        .args(["serve", "--help"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        usage.contains("--no-spawn-engine") && usage.contains("--health-socket"),
+        "{usage}"
+    );
 }

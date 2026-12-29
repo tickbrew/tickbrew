@@ -5370,13 +5370,21 @@ fn serve_settings_survive_restart_and_state_lock_names_the_file() {
         .arg(state.path())
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let log = std::fs::read_to_string(other.path().join("rt/engine.log")).unwrap();
     assert!(
         log.contains(state.path().join("account-settings.json").to_str().unwrap()),
         "{log}"
     );
-    assert!(log.contains("locking:"), "{log}");
+    assert!(
+        log.contains("the settings file is in use by another engine"),
+        "{log}"
+    );
     first.terminate();
     let second = Server::start(&args);
     let mut watch = second.ws(SETTINGS, "dev-alice");
