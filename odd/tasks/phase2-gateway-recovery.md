@@ -18,8 +18,8 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | G0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2) |
-| G1a | S2 | engine: status `1` for a settings file in use; the end of the standard input attended from the start | items 3, 4 | pending |
-| G1b | S2, S3 | `serve`: exit status, health socket and its lock; `tickbrew health` | item 3 | pending |
+| G1a | S2 | engine: status `1` for a settings file in use; the end of the standard input attended from the start | items 3, 4 | done, Sonnet (`510c866`, `9258d97`) |
+| G1b | S2, S3 | `serve`: exit status, health socket and its lock; `tickbrew health` | item 3 | done, Gemini (`48c13cf`, `9b0f20e`, `b9746c6`) |
 | G2 | S4, S5 | `tickbrew guard`, with the waits shared with the engine | item 4 | pending |
 | G3 | S6, S7 | proofs of the whole with the real server; documents and examples | none | pending |
 | G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
@@ -32,3 +32,8 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
 - **L2 (2026-12-28), G0: review of the design by Neon.** 4 blockers, 3 majors, 2 minors; all taken in the contract. The first was read in the source by the orchestrator (`settings.rs`, `lib.rs` of the engine): a new engine that starts while the old one closes finds the settings file locked and ends with `2`, which would have stopped the guard for good in the very case it exists for. The others: the health socket had no lock of its own, the guard and the server could look at different sockets, races between guards or with a server started by hand, Ctrl-C reaching the engine behind a frozen server, and a stop with no limit.
   - Not taken: the engine still ends with `1` for some permanent mistakes (a script, an unknown symbol of cTrader); the guard tries them again every 60 s, as the contract accepts.
   - Recheck: the 9 fixed. The correction had added a contradiction in a proof (Ctrl-C on a frozen server and a held stop that survives), a guard without its directory on a new machine and a health socket on the socket of the engine; the three corrected in the contract.
+- **L3 (2026-12-28), G1a and G1b written and reviewed.**
+  - G1a (Sonnet), reviewed by Gemini: 0 blockers, 3 majors (the end of the standard input during the startup), fixed and rechecked.
+  - G1b (Gemini), reviewed by Sonnet: 0 blockers, 3 majors, 3 minors, all taken. A passing I/O failure (a full disk) gave status `2` and would have stopped a guard for good; the health socket was built in a temporary directory longer than its path; only a refused or missing socket means that nobody listens. The recheck left two of them half done: four startup calls still gave `1` for a directory without permission, and the test of the real server never proved `starting`. Fixed in `b9746c6`; that last diff was read whole by the orchestrator, without another cross review.
+  - Suite at `9b0f20e`: 1779 passed, 0 failed, Valkey 11 of 11, clippy and fmt clean. The one of `b9746c6` is recorded with G2.
+  - Accepted limits: `stopping` is proven with `tickbrew health` over the health server of the test, because the real `serve` closes too fast to see it every time. A second `serve --no-spawn-engine` in the same runtime directory needs its own `--health-socket` (documented).
