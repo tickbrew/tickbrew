@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -128,6 +128,7 @@ pub struct EngineLink {
     status: Arc<watch::Sender<LinkStatus>>,
     clx: Arc<ClxBook>,
     settings: Arc<crate::settings::SettingsBook>,
+    idle_timeout: Arc<OnceLock<Duration>>,
 }
 
 impl Default for EngineLink {
@@ -139,6 +140,7 @@ impl Default for EngineLink {
             status: Arc::new(status),
             clx: Arc::new(ClxBook::default()),
             settings: Arc::new(crate::settings::SettingsBook::default()),
+            idle_timeout: Arc::default(),
         }
     }
 }
@@ -147,6 +149,15 @@ impl EngineLink {
     /// A link with no engine behind it: every send fails.
     pub fn detached() -> Self {
         Self::default()
+    }
+
+    /// The silence after which the link is declared lost: the owner's [`LinkTiming`], or its default with no
+    /// owner.
+    pub(crate) fn idle_timeout(&self) -> Duration {
+        *self
+            .idle_timeout
+            .get()
+            .unwrap_or(&LinkTiming::default().idle_timeout)
     }
 
     /// Current link state and latest `run_id`.
@@ -1204,6 +1215,8 @@ pub(crate) fn spawn_owner_with_process(
 ) -> (LinkHandle, oneshot::Receiver<anyhow::Result<()>>) {
     let (stop_tx, stop_rx) = watch::channel(false);
     let (ready_tx, ready_rx) = oneshot::channel();
+    // Set before anyone can send.
+    let _ = link.idle_timeout.set(timing.idle_timeout);
     let handle_link = link.clone();
     tokio::spawn(run_owner(
         socket,

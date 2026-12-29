@@ -15,6 +15,7 @@ use tickbrew_proto::{
 use tokio::sync::oneshot;
 
 use crate::{
+    adapter::expires_in,
     directory::DirAccount,
     error::ApiError,
     link::{EngineLink, EngineLinkState},
@@ -309,24 +310,7 @@ impl ClxBook {
                     Some("the reply is no longer kept; nothing was resent"),
                 ));
             }
-            let line = if scope.accounts.is_empty() {
-                None
-            } else {
-                Some(
-                    encode_gateway(&GatewayMessage::PanicClose {
-                        command_id: id.to_owned(),
-                        accounts: scope
-                            .accounts
-                            .iter()
-                            .map(|(wire, _)| wire.clone())
-                            .collect(),
-                    })
-                    .map_err(|e| {
-                        ApiError::invalid(format!("the command is too large for the engine: {e}"))
-                    })?,
-                )
-            };
-            let Some(line) = line else {
+            if scope.accounts.is_empty() {
                 // Reserve against submit, close, cancel and modify under the order book's command-id lock.
                 if !orders.reserve_clx(&key) {
                     return Err(conflict());
@@ -338,7 +322,12 @@ impl ClxBook {
                 inner.reserved.insert(key, reservation.clone());
                 // The empty reply can always be reconstructed from the reservation.
                 return Ok(reservation.body(vec![], vec![], None));
-            };
+            }
+            // With the longest `expires_at` there is: what cannot be written is refused before the id is
+            // reserved.
+            panic_line(id, &scope, u64::MAX).map_err(|e| {
+                ApiError::invalid(format!("the command is too large for the engine: {e}"))
+            })?;
             let status = status_rx.borrow_and_update().clone();
             match status.state {
                 EngineLinkState::Lost => {
@@ -367,7 +356,6 @@ impl ClxBook {
                             task_id,
                             task_key,
                             scope,
-                            line,
                             conn_id,
                             generation,
                             status_rx,
@@ -391,7 +379,7 @@ impl ClxBook {
                     if !orders.reserve_clx(&key) {
                         return Err(conflict());
                     }
-                    if !link.send_clx_line(line) {
+                    if !send_panic_close(link, id, &scope, deadline, deadline_at) {
                         orders.release_clx(&key);
                         return Err(ApiError::engine_unavailable(
                             "the engine link is down; the command was not forwarded",
@@ -516,7 +504,16 @@ impl ClxBook {
             } => {
                 let id = command_id.to_ascii_lowercase();
                 if !inner.pending.contains_key(&id) {
-                    return false;
+                    // `expired` says for certain that nothing was started, also after the reply was given
+                    // up on: a retry reads it.
+                    let kept = (*code == tickbrew_proto::ErrorCode::Expired)
+                        .then(|| inner.finished.iter_mut().find(|f| f.id == id))
+                        .flatten();
+                    let Some(finished) = kept else {
+                        return false;
+                    };
+                    finished.body["reason"] = json!(format!("expired: {message}"));
+                    return true;
                 }
                 // As with a refused single close, preserve the engine's wire code and reason.
                 let code = json!(code);
@@ -539,6 +536,34 @@ impl ClxBook {
         );
         self.lock().closing_orders.remove(&key);
     }
+}
+
+fn panic_line(id: &str, scope: &Scope, expires_at: u64) -> Result<String, impl std::fmt::Display> {
+    encode_gateway(&GatewayMessage::PanicClose {
+        expires_at: Some(expires_at),
+        command_id: id.to_owned(),
+        accounts: scope
+            .accounts
+            .iter()
+            .map(|(wire, _)| wire.clone())
+            .collect(),
+    })
+}
+
+/// Writes the `panic_close` now. It expires at the earlier of what is left of its reply deadline and the idle
+/// timeout of the link, counted from here.
+fn send_panic_close(
+    link: &EngineLink,
+    id: &str,
+    scope: &Scope,
+    deadline: Duration,
+    deadline_at: Option<tokio::time::Instant>,
+) -> bool {
+    let left = deadline_at.map_or(deadline, |at| {
+        at.saturating_duration_since(tokio::time::Instant::now())
+    });
+    panic_line(id, scope, expires_in(left.min(link.idle_timeout())))
+        .is_ok_and(|line| link.send_clx_line(line))
 }
 
 fn cancel_waiting(inner: &mut Inner) {
@@ -601,7 +626,6 @@ async fn wait_replay_and_send(
     id: String,
     key: String,
     scope: Scope,
-    line: String,
     conn_id: u64,
     generation: u64,
     mut status_rx: tokio::sync::watch::Receiver<crate::link::LinkStatus>,
@@ -638,7 +662,13 @@ async fn wait_replay_and_send(
         return;
     }
     let waiting = inner.waiting.remove(&key).expect("checked generation");
-    if !became_live || link.status().conn_id != conn_id || !link.send_clx_line(line) {
+    // `Live` and the deadline may come together: past it the caller is told that nothing was sent.
+    let late = deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at);
+    if !became_live
+        || late
+        || link.status().conn_id != conn_id
+        || !send_panic_close(&link, &id, &scope, deadline, deadline_at)
+    {
         orders.release_clx(&key);
         let _ = waiting.reply.send(Err(ApiError::engine_unavailable(
             "the engine link is down; the command was not forwarded",
@@ -733,7 +763,7 @@ mod tests {
             });
             let line = timeout(WAIT, self.lines.recv()).await.unwrap().unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(&line).unwrap(),
+                unexpiring(serde_json::from_str::<Value>(&line).unwrap()),
                 json!({"v":1,"type":"panic_close","command_id":id,"accounts":[ACCOUNT]})
             );
             request
@@ -793,6 +823,15 @@ mod tests {
                 self.finish_empty(&format!("filler-{n}")).await;
             }
         }
+    }
+
+    /// The sent line without its `expires_at`, which it must carry.
+    fn unexpiring(mut line: Value) -> Value {
+        assert!(
+            line.as_object_mut().unwrap().remove("expires_at").is_some(),
+            "no expires_at: {line}"
+        );
+        line
     }
 
     fn assert_conflict(result: Result<Value, ApiError>) {
@@ -1295,7 +1334,7 @@ mod tests {
         });
         let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap(),
+            unexpiring(serde_json::from_str::<Value>(&line).unwrap()),
             json!({"v":1,"type":"panic_close","command_id":"inc-1","accounts":["CT-1","CT-2"]})
         );
 
@@ -1367,7 +1406,7 @@ mod tests {
         });
         let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap(),
+            unexpiring(serde_json::from_str::<Value>(&line).unwrap()),
             json!({"v":1,"type":"panic_close","command_id":"inc-2","accounts":["CT-1"]})
         );
         fixture.apply(EngineMessage::ClxSummary {
@@ -1423,7 +1462,7 @@ mod tests {
         });
         let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap(),
+            unexpiring(serde_json::from_str::<Value>(&line).unwrap()),
             json!({"v":1,"type":"panic_close","command_id":"out-only","accounts":["CT-1"]})
         );
         fixture.apply(EngineMessage::ClxSummary {
@@ -1476,7 +1515,7 @@ mod tests {
         });
         let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&line).unwrap(),
+            unexpiring(serde_json::from_str::<Value>(&line).unwrap()),
             json!({"v":1,"type":"panic_close","command_id":"out-and-known","accounts":["CT-1"]})
         );
         fixture.apply(EngineMessage::ClxSummary {
@@ -1632,5 +1671,122 @@ mod tests {
             "{body}"
         );
         assert_eq!(body["results"][0]["outcome"], "unknown");
+    }
+
+    fn sent_within(line: &str, asked: u64, limit: Duration) {
+        let line: Value = serde_json::from_str(line).unwrap();
+        let at = line["expires_at"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("no expires_at: {line}"));
+        let limit = u64::try_from(limit.as_nanos()).unwrap();
+        assert!(
+            at >= asked + limit && at <= tickbrew_proto::host_clock_ns() + limit,
+            "{line} asked at {asked}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_limit_is_the_shorter_of_the_reply_deadline_and_the_idle_timeout() {
+        let mut fixture = Fixture::new();
+        let idle = crate::link::LinkTiming::default().idle_timeout;
+        for (id, deadline, limit) in [
+            ("long", Duration::from_secs(60), idle),
+            ("short", Duration::from_secs(2), Duration::from_secs(2)),
+        ] {
+            let link = fixture.link.clone();
+            let orders = fixture.orders.clone();
+            let asked = tickbrew_proto::host_clock_ns();
+            let request = tokio::spawn(async move {
+                link.clx()
+                    .execute(
+                        &link,
+                        &orders,
+                        "alice",
+                        id,
+                        vec![account(ACCOUNT)],
+                        deadline,
+                    )
+                    .await
+            });
+            let line = timeout(WAIT, fixture.lines.recv()).await.unwrap().unwrap();
+            sent_within(&line, asked, limit);
+            fixture.summary(id, vec![], true);
+            timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        }
+    }
+
+    /// The test thread blocks, so the waiting task first runs when `Live` and the deadline are both past.
+    #[tokio::test]
+    async fn a_panic_close_that_waited_is_not_sent_past_its_deadline() {
+        let link = EngineLink::detached();
+        let orders = Arc::new(OrderBook::new(Hub::default()));
+        link.set_replaying_for_test();
+        let deadline = Duration::from_millis(50);
+        let (l, o) = (link.clone(), orders.clone());
+        let request = tokio::spawn(async move {
+            l.clx()
+                .execute(&l, &o, "alice", "late", vec![account(ACCOUNT)], deadline)
+                .await
+        });
+        // Once for the request, once for the task that waits for `replay_done`.
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let mut lines = link.set_live_for_test();
+        std::thread::sleep(deadline * 2);
+        let error = timeout(WAIT, request).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(lines.try_recv().is_err(), "sent past its deadline");
+        assert!(orders.reserve_clx("late"), "the id was not released");
+    }
+
+    /// A panic close that waited gets what is left of its own deadline, not a whole one.
+    #[tokio::test]
+    async fn a_panic_close_that_waited_expires_no_later_than_its_deadline() {
+        let link = EngineLink::detached();
+        let orders = Arc::new(OrderBook::new(Hub::default()));
+        link.set_replaying_for_test();
+        let deadline = Duration::from_secs(2);
+        let waited = Duration::from_millis(100);
+        let asked = tickbrew_proto::host_clock_ns();
+        let (l, o) = (link.clone(), orders.clone());
+        let request = tokio::spawn(async move {
+            l.clx()
+                .execute(&l, &o, "alice", "wait", vec![account(ACCOUNT)], deadline)
+                .await
+        });
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        std::thread::sleep(waited);
+        let ready = tickbrew_proto::host_clock_ns();
+        let mut lines = link.set_live_for_test();
+        let line = timeout(WAIT, lines.recv()).await.unwrap().unwrap();
+        let line: Value = serde_json::from_str(&line).unwrap();
+        let at = line["expires_at"].as_u64().expect("expires_at");
+        let limit = u64::try_from(deadline.as_nanos()).unwrap();
+        // Counted from the send it would be `ready + limit` or later.
+        assert!(at > ready && at < ready + limit, "{line}");
+        assert!(at >= asked + limit - 50_000_000, "{line}");
+        request.abort();
+    }
+
+    #[tokio::test]
+    async fn a_late_expired_answer_settles_the_reply_kept_for_retries() {
+        let mut fixture = Fixture::new();
+        let request = fixture.start("late", Duration::from_millis(20)).await;
+        let first = timeout(WAIT, request).await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            first["reason"],
+            "deadline expired before command_received and final clx_summary"
+        );
+        fixture.apply(EngineMessage::Error {
+            command_id: Some("late".into()),
+            code: tickbrew_proto::ErrorCode::Expired,
+            message: "too late".into(),
+        });
+        let retry = fixture
+            .without_send("alice", "late", vec![account(ACCOUNT)])
+            .await
+            .unwrap();
+        assert_eq!(retry, reply("late", &[PATH], Some("expired: too late")));
     }
 }

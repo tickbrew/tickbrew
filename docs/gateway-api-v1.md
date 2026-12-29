@@ -150,7 +150,8 @@ parameters follow the path.
 Also `GET /v1/whoami` → `{"user":"alice"}` (the same as reading `users:/me`).
 
 Errors are `{"error":{"code":"...","message":"..."}}` with codes `unauthenticated` (401), `forbidden` (403),
-`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `settings_not_saved` (500:
+`not_found` (404), `invalid` (400), `grant_not_supported` (400), `conflict` (409), `expired` (409: the engine did
+not start an account's settings change in time; § Expiry), `settings_not_saved` (500:
 the engine could not save an account's settings; nothing changed), `engine_unavailable` (503: not forwarded, known not to
 have reached the engine).
 
@@ -389,7 +390,7 @@ data about the other command, and is not forwarded.
 | `filled`, `canceled`, `expired` | engine `order_event` `status` | Authoritative NautilusTrader state; terminal. |
 | `denied` | engine `order_event` | NautilusTrader risk denied it; `reason` has its text. |
 | `rejected` | engine `order_event` | The venue rejected it; `reason` has its text. |
-| `refused` | Gateway or engine `error` / `command_status` | Never reached NautilusTrader; `reason` has `<code>: <message>`, or `"not_received"` when the same engine run reported `not_received` to `query_command`. |
+| `refused` | Gateway or engine `error` / `command_status` | Never reached NautilusTrader; `reason` has `<code>: <message>` (`expired`: § Expiry), or `"not_received"` when the same engine run reported `not_received` to `query_command`. |
 | `unknown` | Gateway | Outcome cannot be established; `unknown_reason` is `engine_link_lost`, `deadline_expired`, or `engine_restarted` (simulated account on a new engine `run_id` whose record left `<account>/orders`, still readable by id). |
 | `working`, `incomplete` | Gateway, from the legs | Only on records with `netting` (§ Netting intents). |
 
@@ -411,6 +412,34 @@ data about the other command, and is not forwarded.
   limit on the same connection are still applied; a half answer is dropped on link loss.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
+
+#### Expiry
+
+Every command but a cancel carries the instant past which the engine does not start it (`expires_at` of
+`docs/engine-reconnect.md` § Clock), so a command left in the socket of a frozen engine does not act after the user
+was told `unknown`. The limit is the time after which the Gateway shows the command as `unknown`, counted from when
+it is sent: 3 s for submit, modify, `close` and `keep`; 5 s for a settings change; for `panic_close` the earlier of
+its reply deadline and the engine link's idle timeout (10 s). `cancel` of an order or of an external order never
+expires: a late cancel opens no risk.
+
+An engine that finds the limit passed answers `expired`, with message `the command expired before the engine
+started it`. It is a refusal: nothing was started, and sending the command again, with a new `command_id`, is safe.
+
+| Command | Where `expired` shows |
+| --- | --- |
+| submit, `close`, `keep` | the order is `refused` with `reason` `expired: <message>`; a `close` of the position is allowed again |
+| modify | the command is `refused` with that `reason`; the order stays as it was |
+| settings `set` | `409` `expired` with the message |
+| `panic_close` | `200` with `complete: false` and `reason` `expired: <message>` |
+
+So `unknown` with `deadline_expired` means that no answer arrived in time, not that the command will still be
+started later: the engine either started it within the limit, and its events will say what became of it, or it
+never will. An `expired` answer that arrives after `unknown` settles the record as `refused` (with `late: true` on
+an order), also when it is the answer to `query_command`, and it replaces the `reason` of a `panic_close` reply kept
+for retries. A settings change already answered `202` `unknown` keeps no record: read the settings.
+
+A panic close that already started goes on. A link that was idle for a while before the engine froze may be
+declared lost, and the panic close shown as such, some seconds before it expires.
 - Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
   (`docs/protocol-v1.md` § `order_snapshot`). Logged and ignored: a snapshot whose `account` is not an account of
   this Gateway's configuration, or whose `command_id` is already used by a cancel or modify command, by a panic
@@ -510,7 +539,7 @@ record follows its own events.
 | `pending` | engine `pending_cancel` / `pending_update` with this `cause_command_id` | NautilusTrader sent it to the venue. |
 | `applied` | engine `canceled` / `updated` with this `cause_command_id` | Authoritative: the order was canceled or updated. |
 | `rejected` | engine `cancel_rejected` / `modify_rejected` | Authoritative refusal; `reason` has NautilusTrader's text. |
-| `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message. |
+| `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message (a modify may be `expired`, § Expiry; a cancel never). |
 | `converted` | engine `conversion` with this `cause_command_id` | The modify moved the trigger into the market and, per `stop_in_market`, the engine began converting the order to market; the order's `converted_to` names the market order, or `reason` says why the conversion was `aborted`. Terminal. |
 | `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
 | `unknown` | Gateway | `unknown_reason` is `deadline_expired` (no `pending`, `applied`, `rejected` or `refused` within 3 s of `forwarded`) or `engine_link_lost`. |
@@ -657,7 +686,7 @@ follows the account across an `account_update` rename; it never computes or defa
     `settings_not_saved` → `500` `settings_not_saved` (nothing changed); `invalid_state` (an intent or netting order
     in progress forbids the change) → `409` `conflict`; any other engine `error` for the command
     (`invalid_value`, `unsupported_setting`, or a code this version does not expect) → `400` `invalid` with the
-    engine's message unchanged.
+    engine's message unchanged. `expired` (§ Expiry) → `409` `expired` (nothing changed).
   - No answer by the deadline, or the link lost after the line was queued → `202`
     `{"command_id":"<uuid>","state":"unknown","path":"<account>","reason":"no answer from the engine; nothing was
     resent"}`: read the settings to see whether it applied. Not queued → `503` `engine_unavailable`.
@@ -707,6 +736,9 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   the link is lost or the deadline expires while it waits, the reply is `503 engine_unavailable` and
   nothing was sent. That wait and send continue even if the HTTP client disconnects; its `command_id` stays reserved
   while it waits and is released when the wait ends without sending. If the line could not be queued, the reply is `503 engine_unavailable`.
+- The line carries `expires_at` (§ Expiry), built when it is sent: the earlier of what is left of the reply
+  deadline and the link's idle timeout. An engine that wakes after it refuses the whole panic close with `expired`
+  and starts nothing.
 - Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command
   registry, every reserved CLX id keeps its original caller and account selection. An in-flight id or a conflicting
   reuse (including a different caller or account selection) returns `409 conflict` without sending a command or

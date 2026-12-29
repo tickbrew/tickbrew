@@ -58,9 +58,9 @@ use tickbrew_ctrader_adapter::{
 };
 use tickbrew_proto::{
     AccountInfo, ClxAction, ClxOutcome, ClxResult, ClxTarget, ConversionRoute, ConversionStage,
-    Custody, EngineMessage, ErrorCode, InstrumentInfo, MARKET_ORDER_SUFFIX, OrderEventKind,
-    OrderStatus as WireStatus, OrderType, Owner, PositionEventKind, PositionSide as WireSide, Side,
-    StopInMarket,
+    Custody, EngineMessage, ErrorCode, InstrumentInfo, MARKET_ORDER_SUFFIX, ORDER_DEADLINE,
+    OrderEventKind, OrderStatus as WireStatus, OrderType, Owner, PositionEventKind,
+    PositionSide as WireSide, Side, StopInMarket,
     config::{
         AccountConfig, CTRADER_ADAPTER, CTRADER_DEFAULT_URL, CtraderConfig, EngineConfig,
         InstrumentConfig, Oms,
@@ -548,6 +548,8 @@ pub struct SubmitSpec {
     pub stop_in_market: StopInMarket,
     /// `local`: the order goes to NautilusTrader's `OrderEmulator` instead of the risk engine.
     pub custody: Custody,
+    /// The command is not started once the host clock is past it; `None` never expires.
+    pub expires_at: Option<u64>,
     /// Idempotency table; the node thread releases the reservation if the order cannot be handed over.
     pub commands: Commands,
 }
@@ -569,6 +571,8 @@ pub struct CloseSpec {
     pub client_order_id: String,
     pub account: AccountDef,
     pub position_id: String,
+    /// The command is not started once the host clock is past it; `None` never expires.
+    pub expires_at: Option<u64>,
     pub commands: Commands,
 }
 
@@ -577,6 +581,8 @@ pub struct CloseSpec {
 pub struct PanicSpec {
     pub command_id: String,
     pub accounts: Vec<AccountDef>,
+    /// The command is not started once the host clock is past it; `None` never expires.
+    pub expires_at: Option<u64>,
     pub commands: Commands,
 }
 
@@ -591,6 +597,8 @@ pub struct ModifySpec {
     pub trigger_price: Option<Price>,
     /// What to do if NautilusTrader refuses this modify because the new trigger is in the market.
     pub stop_in_market: StopInMarket,
+    /// The command is not started once the host clock is past it; `None` never expires.
+    pub expires_at: Option<u64>,
     pub commands: Commands,
 }
 
@@ -1927,7 +1935,8 @@ fn balance_message(
 /// and command kind were refused.
 #[derive(Debug, Clone)]
 pub struct RefusalMeta {
-    pub account: String,
+    /// Every account the refused command named: a `panic_close` names several.
+    pub accounts: Vec<String>,
     pub kind: CommandKind,
 }
 
@@ -2037,13 +2046,18 @@ impl Output {
             Self::Test(_) => panic!("settings acknowledgements require the node report queue"),
         }
     }
-    fn refuse(&self, message: EngineMessage, account: &str, kind: CommandKind) -> Result<(), ()> {
+    fn refuse(
+        &self,
+        message: EngineMessage,
+        accounts: &[&str],
+        kind: CommandKind,
+    ) -> Result<(), ()> {
         match self {
             Self::Node(tx) => tx
                 .send(NodeEvent::Refusal {
                     message: Box::new(message),
                     meta: RefusalMeta {
-                        account: account.to_owned(),
+                        accounts: accounts.iter().map(|a| (*a).to_owned()).collect(),
                         kind,
                     },
                 })
@@ -3204,6 +3218,7 @@ async fn driver(
     let mut ticker = tokio::time::interval(config.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // the first tick completes immediately
+    let mut freeze = FreezeWatch::new(tickbrew_proto::host_clock_ns);
     // Panic closes in progress, looked at every few milliseconds while there is one.
     let mut clx_runs: Vec<ClxRun> = Vec::new();
     let mut clx_ticker = tokio::time::interval(Duration::from_millis(10));
@@ -3268,6 +3283,8 @@ async fn driver(
                 }
             }
             cmd = cmd_rx.recv() => match cmd {
+                // Nothing of an expired command is done; the turn goes on as after any other command.
+                Some(command) if refuse_expired(&command, tickbrew_proto::host_clock_ns(), &out) => {}
                 Some(command) => {
                     sample_recovery(&commands, &ctrader, &out);
                     if injected == Injected::DriverPanic
@@ -3280,7 +3297,7 @@ async fn driver(
                     }
                     if !prepare_command_intents(&command, stopping(), &mut intents, &virtuals, &cache, trader_id, &meta, &out,
                         clx_deadline, &|| clock.borrow().timestamp_ns().as_u64(),
-                        &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents) {
+                        &|| node_start.elapsed().as_nanos() as u64, &commands, &unresolved_intents, &mut freeze) {
                         handle.stop();
                         return;
                     }
@@ -3380,6 +3397,7 @@ async fn driver(
             &|| node_start.elapsed().as_nanos() as u64,
             &commands,
             &unresolved_intents,
+            &mut freeze,
         );
         if stopping() {
             return;
@@ -3399,6 +3417,10 @@ async fn driver(
             &|| clock.borrow().timestamp_ns().as_u64(),
             &|| node_start.elapsed().as_nanos() as u64,
         );
+        // A plan started in this turn is watched from here: a freeze before the next turn counts too.
+        freeze.look(&mut intents, &out, &|| {
+            clock.borrow().timestamp_ns().as_u64()
+        });
     }
 }
 
@@ -3490,6 +3512,7 @@ fn handle_close(
     } else if settings.position_mode == tickbrew_proto::settings::PositionMode::Netting {
         if let Some(symbol) = spec.position_id.strip_prefix("virtual-") {
             let submit = SubmitSpec {
+                expires_at: None,
                 command_id: spec.command_id.clone(),
                 client_order_id: spec.client_order_id.clone(),
                 account: spec.account.clone(),
@@ -3548,6 +3571,86 @@ fn deny_restarted_primaries(cache: &Rc<RefCell<nautilus_common::cache::Cache>>) 
         .collect();
     for order in abandoned {
         deny_primary(&order, "stopped: restart");
+    }
+}
+
+/// The `message` of an `expired` refusal.
+pub(crate) const EXPIRED: &str = "the command expired before the engine started it";
+
+/// Answers a command that waited past its `expires_at` with `expired` and releases its reservation; nothing of
+/// it has started. `true` when it did. A panic close must come here before it touches an order or an intent.
+/// Cancels carry no `expires_at`, and settings are checked by the server just before it saves them.
+fn refuse_expired(command: &NodeCommand, now: u64, out: &Output) -> bool {
+    let expired = |expires_at: Option<u64>| expires_at.is_some_and(|at| now > at);
+    let message = || EXPIRED.to_owned();
+    match command {
+        NodeCommand::Submit(spec) if expired(spec.expires_at) => {
+            refuse_intent(spec, out, ErrorCode::Expired, message());
+        }
+        NodeCommand::Modify(spec) if expired(spec.expires_at) => refuse(
+            &spec.commands,
+            &spec.command_id,
+            &spec.client_order_id,
+            &spec.account.name,
+            CommandKind::Modify,
+            out,
+            ErrorCode::Expired,
+            message(),
+        ),
+        NodeCommand::ClosePosition(spec) if expired(spec.expires_at) => {
+            refuse_close(spec, out, ErrorCode::Expired, message());
+        }
+        NodeCommand::PanicClose(spec) if expired(spec.expires_at) => {
+            refuse_panic(spec, out, ErrorCode::Expired, message());
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Finds that the engine was itself stopped while a netting plan was running: more than [`ORDER_DEADLINE`]
+/// passed on the host clock between two looks with an intent active at the earlier one. A long rest with no
+/// active intent is not a freeze.
+struct FreezeWatch {
+    clock: Box<dyn Fn() -> u64>,
+    /// The time of the last look, kept only when an intent was active then.
+    seen: Option<u64>,
+}
+
+impl FreezeWatch {
+    fn new(clock: impl Fn() -> u64 + 'static) -> Self {
+        Self {
+            clock: Box::new(clock),
+            seen: None,
+        }
+    }
+
+    /// Looks before a turn sends a leg, and again once it ended. After a freeze, the plans stop before the
+    /// legs that open exposure; what was sent goes on.
+    fn look(&mut self, intents: &mut [MarketIntent], out: &Output, ts: &dyn Fn() -> u64) {
+        // Without an active intent no leg waits, and an idle driver reads no clock.
+        if !intents.iter().any(MarketIntent::active) {
+            self.seen = None;
+            return;
+        }
+        let now = (self.clock)();
+        let deadline = ORDER_DEADLINE.as_nanos() as u64;
+        if self
+            .seen
+            .is_some_and(|seen| now.saturating_sub(seen) > deadline)
+        {
+            for intent in intents.iter_mut() {
+                let opens = intent.legs.iter().any(|leg| {
+                    leg.wire.kind == tickbrew_proto::NettingLegKind::Entry
+                        && matches!(leg.state, IntentLegState::Waiting)
+                });
+                // Only an entry can still wait: the reducing legs of a plan are sent when it starts.
+                if opens {
+                    intent.stop("expired", out, ts());
+                }
+            }
+        }
+        self.seen = intents.iter().any(MarketIntent::active).then_some(now);
     }
 }
 
@@ -3684,6 +3787,7 @@ fn drive_releases(
             continue;
         }
         let spec = SubmitSpec {
+            expires_at: None,
             command_id,
             client_order_id: id.to_string(),
             account: account.clone(),
@@ -3784,6 +3888,7 @@ fn prepare_command_intents(
     monotonic: &dyn Fn() -> u64,
     commands: &Commands,
     unresolved: &Cell<bool>,
+    freeze: &mut FreezeWatch,
 ) -> bool {
     if stopping || matches!(command, NodeCommand::Shutdown) {
         for intent in intents {
@@ -3810,6 +3915,7 @@ fn prepare_command_intents(
         monotonic,
         commands,
         unresolved,
+        freeze,
     );
     true
 }
@@ -3827,7 +3933,10 @@ fn refresh_intents(
     monotonic: &dyn Fn() -> u64,
     commands: &Commands,
     unresolved: &Cell<bool>,
+    freeze: &mut FreezeWatch,
 ) {
+    // Before any leg can be sent, and before an event of this turn is read into a plan.
+    freeze.look(intents, out, clock);
     if intents.is_empty() {
         return;
     }
@@ -4408,7 +4517,7 @@ pub fn reject(spec: &SubmitSpec, out: &Output, message: String) {
             code: ErrorCode::InvalidValue,
             message,
         },
-        &spec.account.name,
+        &[&spec.account.name],
         CommandKind::Submit,
     );
 }
@@ -4451,7 +4560,7 @@ fn refuse(
             code,
             message,
         },
-        account,
+        &[account],
         kind,
     );
 }
@@ -4783,7 +4892,7 @@ fn cancel_external(spec: &CancelSpec, authority: Authority, env: &ClxEnv) {
                     code,
                     message,
                 },
-                &spec.account.name,
+                &[&spec.account.name],
                 CommandKind::CancelExternal,
             );
             return;
@@ -5835,7 +5944,7 @@ fn refuse_close(spec: &CloseSpec, out: &Output, code: ErrorCode, message: String
             code,
             message,
         },
-        &spec.account.name,
+        &[&spec.account.name],
         CommandKind::ClosePosition,
     );
 }
@@ -5846,6 +5955,26 @@ fn release_close(spec: &CloseSpec) {
     registry.commands.remove(&command_key(&spec.command_id));
     registry.close_keys.remove(&command_key(&spec.command_id));
     registry.orders.remove(&spec.client_order_id);
+}
+
+/// Answers a `panic_close` that never started with `error` and releases its reservation.
+fn refuse_panic(spec: &PanicSpec, out: &Output, code: ErrorCode, message: String) {
+    {
+        let mut registry = registry(&spec.commands);
+        let key = command_key(&spec.command_id);
+        registry.commands.remove(&key);
+        registry.clx_accounts.remove(&key);
+    }
+    let accounts: Vec<&str> = spec.accounts.iter().map(|a| a.name.as_str()).collect();
+    let _ = out.refuse(
+        EngineMessage::Error {
+            command_id: Some(spec.command_id.clone()),
+            code,
+            message,
+        },
+        &accounts,
+        CommandKind::PanicClose,
+    );
 }
 
 /// Closes the whole open quantity of a position: a reduce-only GTC market order on the opposite side, submitted
@@ -6228,7 +6357,7 @@ fn refuse_intent(spec: &SubmitSpec, out: &Output, code: ErrorCode, message: Stri
             code,
             message,
         },
-        &spec.account.name,
+        &[&spec.account.name],
         CommandKind::Submit,
     );
 }
@@ -6392,6 +6521,7 @@ fn start_intent_action(
         };
         let mut order = if leg.kind == tickbrew_proto::NettingLegKind::Close {
             let close = CloseSpec {
+                expires_at: None,
                 command_id: spec.command_id.clone(),
                 client_order_id: id.clone(),
                 account: spec.account.clone(),
@@ -8129,6 +8259,7 @@ fn clx_send_close(
         client_order_id
     };
     let spec = CloseSpec {
+        expires_at: None,
         command_id: child.to_owned(),
         client_order_id: client_order_id.clone(),
         account: def.clone(),
@@ -9720,6 +9851,7 @@ mod tests {
             &|| 12,
             &clx.commands,
             &unresolved,
+            &mut FreezeWatch::new(|| 0),
         );
         assert!(
             !unresolved.get(),
@@ -9998,6 +10130,7 @@ mod tests {
             order_command_id: format!("{}.m", params.command_id),
         };
         let submit = tickbrew_proto::GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b02".into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -10223,6 +10356,7 @@ mod tests {
         for (message, cause, kind, status, times) in [
             (
                 GatewayMessage::ModifyOrder {
+                    expires_at: None,
                     command_id: modify_id.into(),
                     account: "SIM-001".into(),
                     order_command_id: original.into(),
@@ -11459,6 +11593,7 @@ mod tests {
     fn an_unparseable_position_id_is_refused_by_the_node_without_panicking() {
         let commands = Commands::default();
         let spec = CloseSpec {
+            expires_at: None,
             command_id: "close".into(),
             client_order_id: "O-1".into(),
             account: account_defs(&EngineConfig::dev()).remove(0),
@@ -11565,6 +11700,7 @@ mod tests {
 
     fn close_spec_for(position_id: &str) -> CloseSpec {
         CloseSpec {
+            expires_at: None,
             command_id: "clx.1".into(),
             client_order_id: "O-1".into(),
             account: account_defs(&EngineConfig::dev()).remove(0),
@@ -11918,6 +12054,7 @@ mod tests {
         fn start(&self, command_id: &str, deadline: Duration) -> ClxRun {
             clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: command_id.into(),
                     accounts: vec![dev_account()],
                     commands: Arc::clone(&self.commands),
@@ -11995,6 +12132,7 @@ mod tests {
                         env.settings = Some(&settings);
                         let mut run = clx_start(
                             &PanicSpec {
+                                expires_at: None,
                                 command_id: "matrix".into(),
                                 accounts: vec![dev_account()],
                                 commands: Arc::clone(&clx.commands),
@@ -12424,6 +12562,7 @@ mod tests {
             .insert("SIM-002".into(), (State::Incomplete, true));
         let mut run = clx_start(
             &PanicSpec {
+                expires_at: None,
                 command_id: "two".into(),
                 accounts: vec![dev_account(), other],
                 commands: Arc::clone(&clx.commands),
@@ -12483,6 +12622,7 @@ mod tests {
             let before = sent.borrow().len();
             modify(
                 &ModifySpec {
+                    expires_at: None,
                     command_id: "modify".into(),
                     client_order_id: spec.client_order_id.clone(),
                     account: dev_account(),
@@ -12847,6 +12987,7 @@ mod tests {
             set_link(&clx, "SIM-002", state, true);
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "two".into(),
                     accounts: vec![dev_account(), second_account()],
                     commands: Arc::clone(&clx.commands),
@@ -12885,6 +13026,7 @@ mod tests {
             // The second account has no link (simulated): it is never listed.
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "down".into(),
                     accounts: vec![dev_account(), second_account()],
                     commands: Arc::clone(&clx.commands),
@@ -13084,6 +13226,7 @@ mod tests {
             env.settings = Some(&settings);
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "label".into(),
                     accounts: vec![dev_account()],
                     commands: Arc::clone(&clx.commands),
@@ -13316,6 +13459,7 @@ mod tests {
         );
         start_close(
             &CloseSpec {
+                expires_at: None,
                 command_id: "other.2".into(),
                 client_order_id: "client-after-close".into(),
                 account: dev_account(),
@@ -14029,6 +14173,7 @@ mod tests {
             env.settings = Some(&settings);
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "order-label".into(),
                     accounts: vec![dev_account()],
                     commands: Arc::clone(&clx.commands),
@@ -14199,6 +14344,7 @@ mod tests {
         set_link(&clx, "SIM-001", LinkState::CatchingUp, true);
         let settings = own_settings(Authority::Own);
         let spec = |id: &str| PanicSpec {
+            expires_at: None,
             command_id: id.into(),
             accounts: vec![dev_account()],
             commands: Arc::clone(&clx.commands),
@@ -14562,6 +14708,7 @@ mod tests {
         };
         let mut run = clx_start(
             &PanicSpec {
+                expires_at: None,
                 command_id: "owner".into(),
                 accounts: vec![dev_account()],
                 commands: Arc::clone(&clx.commands),
@@ -14610,6 +14757,7 @@ mod tests {
         );
         start_close(
             &CloseSpec {
+                expires_at: None,
                 command_id: "client-command".into(),
                 client_order_id: "client-close".into(),
                 account: dev_account(),
@@ -14653,6 +14801,7 @@ mod tests {
                 env.settings = Some(&settings);
                 let mut run = clx_start(
                     &PanicSpec {
+                        expires_at: None,
                         command_id: "drop".into(),
                         accounts: vec![dev_account()],
                         commands: Arc::clone(&clx.commands),
@@ -14761,6 +14910,7 @@ mod tests {
                 let settings = own_settings(authority);
                 let mut run = clx_start(
                     &PanicSpec {
+                        expires_at: None,
                         command_id: "pending".into(),
                         accounts: vec![dev_account()],
                         commands: Arc::clone(&clx.commands),
@@ -14915,6 +15065,7 @@ mod tests {
                     env.settings = Some(&settings);
                     let mut run = clx_start(
                         &PanicSpec {
+                            expires_at: None,
                             command_id: "waiting".into(),
                             accounts: vec![dev_account()],
                             commands: Arc::clone(&clx.commands),
@@ -14987,6 +15138,7 @@ mod tests {
             env.settings = Some(&settings);
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "found".into(),
                     accounts: vec![dev_account()],
                     commands: Arc::clone(&clx.commands),
@@ -15079,6 +15231,7 @@ mod tests {
             env.settings = Some(&settings);
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "mixed".into(),
                     accounts: vec![dev_account()],
                     commands: Arc::clone(&clx.commands),
@@ -15221,6 +15374,7 @@ mod tests {
         env.settings = Some(&settings);
         let mut run = clx_start(
             &PanicSpec {
+                expires_at: None,
                 command_id: "accounts".into(),
                 accounts: vec![dev_account(), second],
                 commands: Arc::clone(&clx.commands),
@@ -15292,6 +15446,7 @@ mod tests {
         env.settings = Some(&settings);
         let mut run = clx_start(
             &PanicSpec {
+                expires_at: None,
                 command_id: "own".into(),
                 accounts: vec![dev_account()],
                 commands: Arc::clone(&clx.commands),
@@ -17497,7 +17652,7 @@ mod tests {
                         assert!(released.borrow().is_empty());
                         let out = Output::Test(tx.clone());
                         if mode == 18 {
-                            modify(&ModifySpec {command_id:"modify".into(), client_order_id:id.to_string(), account:account.clone(),
+                            modify(&ModifySpec { expires_at: None,command_id:"modify".into(), client_order_id:id.to_string(), account:account.clone(),
                                 quantity:Some(Quantity::from("2")), price:None, trigger_price:Some(Price::from("2.00")),
                                 stop_in_market:StopInMarket::Reject, commands:Arc::clone(&commands)}, &cache, trader, &meta, &out);
                             while cache.borrow().order(&id).unwrap().quantity() != Quantity::from("2") { tokio::time::sleep(Duration::from_millis(5)).await; }
@@ -17510,7 +17665,7 @@ mod tests {
                             })].into_iter().collect();
                             let mut env = clx.env(Duration::from_secs(60));
                             env.settings = Some(&settings);
-                            let mut run = clx_start(&PanicSpec {command_id: "panic-restored-held".into(), accounts: vec![account.clone()], commands: Arc::clone(&clx.commands)}, &env);
+                            let mut run = clx_start(&PanicSpec { expires_at: None,command_id: "panic-restored-held".into(), accounts: vec![account.clone()], commands: Arc::clone(&clx.commands)}, &env);
                             while !clx_step(&mut run, &env) { tokio::time::sleep(Duration::from_millis(5)).await; }
                         }
                         while !cache.borrow().order(&id).unwrap().is_closed() { tokio::time::sleep(Duration::from_millis(5)).await; }
@@ -17593,7 +17748,7 @@ mod tests {
                         // Modified before the trigger: the stored order must hold the last values.
                         let price = restored_limit.then(|| Price::from("51.10"));
                         let trigger_price = (!restored_limit).then(|| Price::from("49.10"));
-                        modify(&ModifySpec {command_id:"modify".into(), client_order_id:id.to_string(), account:account.clone(),
+                        modify(&ModifySpec { expires_at: None,command_id:"modify".into(), client_order_id:id.to_string(), account:account.clone(),
                             quantity:(mode == 22).then(|| Quantity::from("5")), price, trigger_price,
                             stop_in_market:StopInMarket::Reject, commands:Arc::clone(&commands)}, &cache, trader, &meta, &Output::Test(tx.clone()));
                         while {
@@ -18800,6 +18955,7 @@ mod tests {
                 );
                 modify(
                     &ModifySpec {
+                        expires_at: None,
                         command_id: format!("modify-{target}"),
                         client_order_id: target.to_string(),
                         account: account.clone(),
@@ -18893,6 +19049,7 @@ mod tests {
             };
             let mut run = clx_start(
                 &PanicSpec {
+                    expires_at: None,
                     command_id: "panic".into(),
                     accounts: vec![account.clone()],
                     commands: Arc::clone(commands),
@@ -19179,6 +19336,7 @@ mod tests {
     }
     fn intent_test_spec(clx: &Clx, id: &str) -> SubmitSpec {
         let spec = SubmitSpec {
+            expires_at: None,
             command_id: id.into(),
             client_order_id: format!("O-{id}"),
             account: dev_account(),
@@ -19720,6 +19878,7 @@ mod tests {
             &|| 11,
             &clx.commands,
             &Cell::new(false),
+            &mut FreezeWatch::new(|| 0),
         );
         let current = [(
             "SIM-001".into(),
@@ -19869,6 +20028,7 @@ mod tests {
             "shutdown" => NodeCommand::Shutdown,
             "stopping" => NodeCommand::Submit(intent_test_spec(&clx, "next")),
             _ => NodeCommand::PanicClose(PanicSpec {
+                expires_at: None,
                 command_id: "panic".into(),
                 accounts: vec![account],
                 commands: Arc::clone(&clx.commands),
@@ -19890,6 +20050,7 @@ mod tests {
             &|| 40,
             &clx.commands,
             &Cell::new(true),
+            &mut FreezeWatch::new(|| 0),
         );
         if kind == "other" {
             assert!(proceed);
@@ -19918,6 +20079,337 @@ mod tests {
             );
             assert!(clx.rx.try_recv().is_err());
         }
+    }
+
+    const EXPIRING: [&str; 5] = ["submit", "modify", "close", "keep", "panic"];
+
+    /// Each command of the node that carries `expires_at`, reserved as the server reserves it. Settings are the
+    /// server's (`server.rs`).
+    fn reserved_command(clx: &Clx, kind: &str, expires_at: Option<u64>) -> NodeCommand {
+        match kind {
+            "submit" => {
+                let mut spec = reserved_submit(clx, OrderType::Market);
+                spec.expires_at = expires_at;
+                NodeCommand::Submit(spec)
+            }
+            "modify" => {
+                let order = reserved_submit(clx, OrderType::Limit);
+                let mut r = registry(&clx.commands);
+                r.commands.clear();
+                r.commands.insert(
+                    "modify".into(),
+                    CommandEntry {
+                        kind: CommandKind::Modify,
+                        client_order_id: order.client_order_id.clone(),
+                    },
+                );
+                r.orders.get_mut(&order.client_order_id).unwrap().modify = Some("modify".into());
+                NodeCommand::Modify(ModifySpec {
+                    command_id: "modify".into(),
+                    client_order_id: order.client_order_id,
+                    account: dev_account(),
+                    quantity: Some(Quantity::from("1")),
+                    price: None,
+                    trigger_price: None,
+                    stop_in_market: StopInMarket::Reject,
+                    expires_at,
+                    commands: Arc::clone(&clx.commands),
+                })
+            }
+            "close" | "keep" => {
+                let keep = (kind == "keep").then_some(WireSide::Long);
+                let mut spec = reserved_close(clx, "virtual-SYN", keep);
+                spec.expires_at = expires_at;
+                NodeCommand::ClosePosition(spec)
+            }
+            "panic" => {
+                let accounts = account_defs(&EngineConfig::dev());
+                let mut r = registry(&clx.commands);
+                r.commands.insert(
+                    "panic".into(),
+                    CommandEntry {
+                        kind: CommandKind::PanicClose,
+                        client_order_id: String::new(),
+                    },
+                );
+                r.clx_accounts.insert(
+                    "panic".into(),
+                    accounts.iter().map(|a| a.name.clone()).collect(),
+                );
+                NodeCommand::PanicClose(PanicSpec {
+                    command_id: "panic".into(),
+                    accounts,
+                    expires_at,
+                    commands: Arc::clone(&clx.commands),
+                })
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn an_expired_command_of_the_node_is_refused_and_its_reservation_released() {
+        for kind in EXPIRING {
+            let mut clx = Clx::new(Rc::new(RefCell::new(
+                nautilus_common::cache::Cache::default(),
+            )));
+            let command = reserved_command(&clx, kind, Some(100));
+            assert!(refuse_expired(&command, 101, &clx.out), "{kind}");
+            let lines: Vec<_> = std::iter::from_fn(|| clx.rx.try_recv().ok()).collect();
+            assert!(
+                matches!(
+                    lines.as_slice(),
+                    [EngineMessage::Error { command_id: Some(_), code: ErrorCode::Expired, message }]
+                        if message == EXPIRED
+                ),
+                "{kind}: {lines:?}"
+            );
+            let r = registry(&clx.commands);
+            assert!(r.commands.is_empty(), "{kind}");
+            assert!(r.close_keys.is_empty(), "{kind}");
+            assert!(r.clx_accounts.is_empty(), "{kind}");
+            if kind == "modify" {
+                // The order stays; only the modify's place as the command in flight is freed.
+                assert_eq!(r.orders.len(), 1);
+                assert!(r.orders.values().all(|o| o.modify.is_none()));
+            } else {
+                assert!(r.orders.is_empty(), "{kind}");
+            }
+        }
+    }
+
+    fn assert_not_expired(expires_at: Option<u64>, now: u64) {
+        for kind in EXPIRING {
+            let mut clx = Clx::new(Rc::new(RefCell::new(
+                nautilus_common::cache::Cache::default(),
+            )));
+            let command = reserved_command(&clx, kind, expires_at);
+            assert!(!refuse_expired(&command, now, &clx.out), "{kind}");
+            assert!(clx.rx.try_recv().is_err(), "{kind}");
+            assert_eq!(registry(&clx.commands).commands.len(), 1, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_command_is_not_expired_at_exactly_its_expires_at() {
+        assert_not_expired(Some(100), 100);
+    }
+
+    #[test]
+    fn a_command_without_expires_at_never_expires() {
+        assert_not_expired(None, u64::MAX);
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    /// A netting reversal as the driver runs it: the close leg is out and the entry waits for it. `host` is the
+    /// clock the freeze is measured on.
+    struct DrivenReversal {
+        sent: Rc<RefCell<Vec<TradingCommand>>>,
+        clx: Clx,
+        virtuals: VirtualTracker,
+        target: String,
+        intents: Vec<MarketIntent>,
+        host: Rc<Cell<u64>>,
+        freeze: FreezeWatch,
+    }
+
+    impl DrivenReversal {
+        /// The engine rested without any intent before the reversal arrived, `rest` after it last had one.
+        fn start(rest: u64) -> Self {
+            let sent = capture_trading_commands();
+            let (cache, target) = cache_with_position(STRATEGY_ID);
+            let clx = Clx::new(cache);
+            let virtuals = intent_test_virtuals(&clx);
+            let host = Rc::new(Cell::new(SECOND));
+            let clock = Rc::clone(&host);
+            let mut this = Self {
+                sent,
+                clx,
+                virtuals,
+                target,
+                intents: Vec::new(),
+                host,
+                freeze: FreezeWatch::new(move || clock.get()),
+            };
+            // An earlier plan was seen active, then ended.
+            this.plan("earlier", Side::Buy);
+            this.end_turn();
+            this.intents.clear();
+            this.turn(SECOND);
+            this.host.set(SECOND + rest);
+            this.turn(SECOND + rest);
+            this.sent.borrow_mut().clear();
+            this.plan("reversal", Side::Sell);
+            this.end_turn();
+            while this.clx.rx.try_recv().is_ok() {}
+            assert_eq!(this.sent.borrow().len(), 1, "only the close leg is out");
+            this
+        }
+
+        fn plan(&mut self, id: &str, side: Side) {
+            let mut spec = intent_test_spec(&self.clx, id);
+            spec.side = side;
+            start_intent(
+                &spec,
+                tickbrew_proto::AccountSettings {
+                    reversal: tickbrew_proto::settings::Reversal::On,
+                    ..Default::default()
+                },
+                &mut self.intents,
+                &self.virtuals,
+                &self.clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &self.clx.meta,
+                &self.clx.out,
+                &|| 10,
+                &|| 10,
+            );
+        }
+
+        fn end_turn(&mut self) {
+            self.freeze.look(&mut self.intents, &self.clx.out, &|| 20);
+        }
+
+        /// One turn of the driver at host time `now`, as far as intents go.
+        fn turn(&mut self, now: u64) {
+            self.host.set(now);
+            refresh_intents(
+                &mut self.intents,
+                &self.virtuals,
+                &self.clx.cache,
+                TraderId::from("TICKBREW-001"),
+                &self.clx.meta,
+                &self.clx.out,
+                LONG,
+                &|| 20,
+                &|| 20,
+                &self.clx.commands,
+                &Cell::new(false),
+                &mut self.freeze,
+            );
+            self.end_turn();
+        }
+
+        fn close_leg(&self) -> ClientOrderId {
+            self.intents[0].legs[0].order.client_order_id()
+        }
+
+        fn fill_close(&self, id: ClientOrderId) {
+            fill_intent_test_close(&self.clx, id, &self.target);
+            feed_closed_intent_member(&self.clx, &self.virtuals);
+        }
+
+        fn netting_statuses(&mut self) -> Vec<EngineMessage> {
+            std::iter::from_fn(|| self.clx.rx.try_recv().ok())
+                .filter(|m| matches!(m, EngineMessage::NettingStatus { .. }))
+                .collect()
+        }
+    }
+
+    fn not_sent_expired(entry: &str) -> EngineMessage {
+        EngineMessage::NettingStatus {
+            command_id: "reversal".into(),
+            account: "SIM-001".into(),
+            legs: vec![tickbrew_proto::NettingStatusLeg {
+                client_order_id: entry.into(),
+                status: tickbrew_proto::NettingLegStatus::NotSent,
+            }],
+            stopped: Some("expired".into()),
+            ts_event: 20,
+        }
+    }
+
+    fn deadline_ns() -> u64 {
+        tickbrew_proto::ORDER_DEADLINE.as_nanos() as u64
+    }
+
+    #[test]
+    fn a_freeze_stops_the_leg_of_a_reversal_that_still_waits() {
+        let mut run = DrivenReversal::start(0);
+        let entry = run.intents[0].legs[1].order.client_order_id();
+        // The close filled while the engine was stopped: both arrive in the same turn.
+        run.fill_close(run.close_leg());
+        run.turn(SECOND + deadline_ns() + 1);
+        assert_eq!(run.sent.borrow().len(), 1, "the entry is never sent");
+        assert!(run.clx.cache.borrow().order(&entry).is_none());
+        assert!(registry(&run.clx.commands).orders[entry.as_str()].closed);
+        assert_eq!(run.netting_statuses(), [not_sent_expired(entry.as_str())]);
+    }
+
+    #[test]
+    fn the_same_reversal_after_a_long_rest_sends_all_its_legs() {
+        let hour = 3_600 * SECOND;
+        let mut run = DrivenReversal::start(hour);
+        let entry = run.intents[0].legs[1].order.client_order_id();
+        run.fill_close(run.close_leg());
+        // Exactly the deadline apart is not a freeze.
+        run.turn(SECOND + hour + deadline_ns());
+        assert_eq!(run.sent.borrow().len(), 2, "both legs are sent");
+        assert!(run.clx.cache.borrow().order(&entry).is_some());
+        assert!(run.netting_statuses().is_empty());
+    }
+
+    #[test]
+    fn a_reducing_leg_goes_on_after_a_freeze() {
+        let mut run = DrivenReversal::start(0);
+        let close = run.close_leg();
+        let entry = run.intents[0].legs[1].order.client_order_id();
+        run.turn(SECOND + deadline_ns() + 1);
+        assert_eq!(run.netting_statuses(), [not_sent_expired(entry.as_str())]);
+        assert!(matches!(
+            run.intents[0].legs[0].state,
+            IntentLegState::Sent(_)
+        ));
+        assert!(!registry(&run.clx.commands).orders[close.as_str()].closed);
+        run.fill_close(close);
+        run.turn(SECOND + deadline_ns() + 2);
+        assert!(run.intents.is_empty(), "the close ran to its end");
+        assert_eq!(run.sent.borrow().len(), 1);
+        assert!(run.netting_statuses().is_empty());
+    }
+
+    #[test]
+    fn a_stop_being_converted_places_its_market_order_after_a_freeze() {
+        let mut run = DrivenReversal::start(0);
+        let entry = run.intents[0].legs[1].order.client_order_id();
+        add_limit(&run.clx.cache, "O-9", STRATEGY_ID);
+        accepted(&run.clx.cache, "O-9");
+        track_stop(
+            &run.clx,
+            "O-9",
+            "stop-9",
+            Conversion::Waiting {
+                cause: "modify-9".into(),
+            },
+            true,
+        );
+        run.turn(SECOND + deadline_ns() + 1);
+        assert_eq!(run.netting_statuses(), [not_sent_expired(entry.as_str())]);
+        convert_after_the_panic_close(
+            &run.clx,
+            Job::Canceled {
+                order: ClientOrderId::from("O-9"),
+                cause: "modify-9".into(),
+                leaves: Some("2".into()),
+            },
+        );
+        assert_eq!(
+            run.sent.borrow().len(),
+            2,
+            "the close leg and the market order"
+        );
+        assert!(matches!(
+            run.sent.borrow().last(),
+            Some(TradingCommand::SubmitOrder(_))
+        ));
+        assert_eq!(
+            conversion_lines(&mut run.clx)
+                .into_iter()
+                .map(|line| line.0)
+                .collect::<Vec<_>>(),
+            [ConversionStage::MarketSubmitted]
+        );
     }
 
     #[test]
@@ -20515,6 +21007,7 @@ mod tests {
             &|| panic!("idle clock"),
             &clx.commands,
             &Cell::new(false),
+            &mut FreezeWatch::new(|| 0),
         );
     }
     fn mixed_action_fixture() -> (Clx, VirtualTracker) {
@@ -20651,6 +21144,7 @@ mod tests {
             None
         );
         let spec = CloseSpec {
+            expires_at: None,
             command_id: "external".into(),
             client_order_id: "O-external".into(),
             account: dev_account(),
@@ -20851,6 +21345,7 @@ mod tests {
             for _ in 0..2 {
                 let submit = intent_test_spec(&clx, "retry");
                 let spec = CloseSpec {
+                    expires_at: None,
                     command_id: submit.command_id,
                     client_order_id: submit.client_order_id,
                     account: submit.account,
@@ -21510,6 +22005,7 @@ mod tests {
             &|| 12,
             &clx.commands,
             &Cell::new(false),
+            &mut FreezeWatch::new(|| 0),
         );
         assert!(intents.is_empty(), "finished intent was dropped");
         while let Ok(ev) = out_rx.try_recv() {
@@ -22356,6 +22852,7 @@ mod tests {
             &mut |_, _| None,
         );
         let spec = SubmitSpec {
+            expires_at: None,
             command_id: cmd_id.into(),
             client_order_id: primary_str.into(),
             account,

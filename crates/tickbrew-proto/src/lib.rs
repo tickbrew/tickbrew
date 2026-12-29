@@ -17,6 +17,22 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// Maximum size of one NDJSON line, excluding the trailing newline.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// How long the Gateway waits for the outcome of an order command before it shows it as `unknown`. The engine
+/// uses the same length to tell that it was itself stopped in the middle of a netting plan.
+pub const ORDER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Nanoseconds of the host clock `expires_at` is written in: nobody adjusts it and it goes on while the machine
+/// is suspended (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS). The engine socket is local, so both
+/// sides read the same one.
+pub fn host_clock_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    let clock = rustix::time::ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = rustix::time::ClockId::Monotonic;
+    let now = rustix::time::clock_gettime(clock);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
 /// Protocol-level error codes (`error.code`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +54,8 @@ pub enum ErrorCode {
     SettingsNotSaved,
     MixedPosition,
     UnsupportedOrder,
+    /// The command was not started: its `expires_at` had passed.
+    Expired,
 }
 
 /// Who opened a position (`position_event.owner`).
@@ -855,6 +873,14 @@ pub enum GatewayMessage {
         command_id: String,
         account: String,
         settings: std::collections::BTreeMap<String, String>,
+        /// The host clock ([`host_clock_ns`]) past which the engine does not start the command; absent never
+        /// expires. The same field of the other commands. Cancels have none.
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     SubmitOrder {
         command_id: String,
@@ -874,6 +900,12 @@ pub enum GatewayMessage {
         /// Optional; absent means `venue`. `local` hands the order to the engine's `OrderEmulator`.
         #[serde(default, skip_serializing_if = "Custody::is_venue")]
         custody: Custody,
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     CancelExternalOrder {
         command_id: String,
@@ -899,6 +931,12 @@ pub enum GatewayMessage {
         trigger_price: Option<String>,
         /// Required; only acts when the modify moves a stop's trigger into the market.
         stop_in_market: StopInMarket,
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     /// Closes the whole open quantity of a position TickBrew opened: a reduce-only market order tied to it.
     ClosePosition {
@@ -906,6 +944,12 @@ pub enum GatewayMessage {
         account: String,
         /// The `position_id` of the engine's `position_event` records.
         position_id: String,
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     /// Keeps one side of a mixed virtual position, closing the other side.
     KeepSide {
@@ -913,12 +957,24 @@ pub enum GatewayMessage {
         account: String,
         virtual_id: String,
         side: PositionSide,
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     /// The panic close (CLX): cancels every working order of each listed account, then closes every open position
     /// of it, whoever opened them. The Gateway names the accounts the caller may trade.
     PanicClose {
         command_id: String,
         accounts: Vec<String>,
+        #[serde(
+            default,
+            deserialize_with = "present_u64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expires_at: Option<u64>,
     },
     /// Asks what the engine knows of a submit, close or keep command. Read-only.
     QueryCommand {
@@ -928,6 +984,11 @@ pub enum GatewayMessage {
     Ping {
         nonce: u64,
     },
+}
+
+/// A field that may be left out, but that is an unsigned integer when it is there: `null` is not.
+fn present_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(deserializer).map(Some)
 }
 
 /// Order side on the wire.
@@ -1146,6 +1207,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             account,
             order_id,
         } => validate_close_position(&GatewayMessage::ClosePosition {
+            expires_at: None,
             command_id: command_id.clone(),
             account: account.clone(),
             position_id: order_id.clone(),
@@ -1158,6 +1220,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             virtual_id,
             ..
         } => validate_close_position(&GatewayMessage::ClosePosition {
+            expires_at: None,
             command_id: command_id.clone(),
             account: account.clone(),
             position_id: virtual_id.clone(),
@@ -1266,6 +1329,7 @@ fn validate_close_position(msg: &GatewayMessage) -> Result<(), String> {
         command_id,
         account,
         position_id,
+        ..
     } = msg
     else {
         return Ok(());
@@ -1287,6 +1351,7 @@ fn validate_panic_close(msg: &GatewayMessage) -> Result<(), String> {
     let GatewayMessage::PanicClose {
         command_id,
         accounts,
+        ..
     } = msg
     else {
         return Ok(());
@@ -1385,6 +1450,51 @@ pub fn is_uuid(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn expires_at_is_optional_and_only_an_unsigned_integer_is_read() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        let commands = [
+            format!(
+                r#""type":"submit_order","command_id":"{ID}","account":"SIM-001","symbol":"SYN","side":"buy","order_type":"market","quantity":"1","stop_in_market":"reject""#
+            ),
+            format!(
+                r#""type":"modify_order","command_id":"{ID}","account":"SIM-001","order_command_id":"{ID}","quantity":"1","stop_in_market":"reject""#
+            ),
+            format!(
+                r#""type":"close_position","command_id":"{ID}","account":"SIM-001","position_id":"P-1""#
+            ),
+            format!(
+                r#""type":"keep_side","command_id":"{ID}","account":"SIM-001","virtual_id":"virtual-SYN","side":"long""#
+            ),
+            format!(r#""type":"panic_close","command_id":"{ID}","accounts":["SIM-001"]"#),
+            format!(
+                r#""type":"set_account_settings","command_id":"{ID}","account":"SIM-001","settings":{{"warnings_confirm":"off"}}"#
+            ),
+        ];
+        for body in commands {
+            let without = format!(r#"{{"v":1,{body}}}"#);
+            let msg = decode_gateway(&without).unwrap();
+            // A message without it is written without it.
+            let written = encode_gateway(&msg).unwrap();
+            assert!(!written.contains("expires_at"), "{written}");
+
+            let with = format!(r#"{{"v":1,{body},"expires_at":18446744073709551615}}"#);
+            let msg = decode_gateway(&with).unwrap();
+            let written = encode_gateway(&msg).unwrap();
+            assert!(
+                written.contains(r#""expires_at":18446744073709551615"#),
+                "{written}"
+            );
+
+            for bad in ["null", "-1", "1.5", "\"5\""] {
+                let line = format!(r#"{{"v":1,{body},"expires_at":{bad}}}"#);
+                let err = decode_gateway(&line).expect_err(&line);
+                assert_eq!(err.code, ErrorCode::Malformed, "{line}");
+                assert_eq!(err.command_id.as_deref(), Some(ID), "{line}");
+            }
+        }
+    }
+
     const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
 
     #[test]
@@ -1426,6 +1536,7 @@ mod tests {
 
     fn submit() -> GatewayMessage {
         GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -1455,6 +1566,7 @@ mod tests {
         trigger_price: Option<&str>,
     ) -> GatewayMessage {
         GatewayMessage::ModifyOrder {
+            expires_at: None,
             command_id: ID.into(),
             account: "SIM-001".into(),
             order_command_id: ORDER.into(),
@@ -1467,6 +1579,7 @@ mod tests {
 
     fn typed(order_type: &str, price: Option<&str>, trigger: Option<&str>) -> String {
         let msg = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -1902,6 +2015,7 @@ mod tests {
         assert_eq!(
             msg,
             GatewayMessage::ClosePosition {
+                expires_at: None,
                 command_id: ID.into(),
                 account: "CT-1".into(),
                 position_id: "55709243".into(),
@@ -1924,6 +2038,7 @@ mod tests {
     fn close_position_rejects_blank_position_ids() {
         for position_id in ["", "   ", "\t\n", "\u{2003}"] {
             let line = encode_gateway(&GatewayMessage::ClosePosition {
+                expires_at: None,
                 command_id: ID.into(),
                 account: "CT-1".into(),
                 position_id: position_id.into(),
@@ -2071,6 +2186,7 @@ mod tests {
         assert_eq!(
             msg,
             GatewayMessage::PanicClose {
+                expires_at: None,
                 command_id: ID.into(),
                 accounts: vec!["CT-1".into(), "SIM-001".into()],
             }
@@ -2200,6 +2316,7 @@ mod tests {
     #[test]
     fn line_limit_is_enforced_both_ways() {
         let big = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: ID.into(),
             account: "A".repeat(MAX_LINE_BYTES),
             symbol: "SYN".into(),
@@ -2691,6 +2808,7 @@ mod tests {
             unreachable!()
         };
         let msg = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id,
             account,
             symbol,
@@ -2943,6 +3061,7 @@ mod netting_tests {
     fn keep_side_round_trips_both_sides() {
         for side in [PositionSide::Long, PositionSide::Short] {
             let message = GatewayMessage::KeepSide {
+                expires_at: None,
                 command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10".into(),
                 account: "SIM-001".into(),
                 virtual_id: "virtual-SYN".into(),

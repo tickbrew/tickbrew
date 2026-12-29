@@ -106,7 +106,7 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 `tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again with the same configuration, settings and arguments, after 1 s the first time and 5 s the second. The third exit within 10 minutes stops it (the wait of 30 s of L2 is never reached with this limit: L5). Exit status 2 (a configuration error) stops it at once;
+- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second and 30 s the third. The fourth exit within 10 minutes stops it (L21). Exit status 2 (a configuration error) stops it at once;
 - an exit during the first startup ends `serve`, as today;
 - the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
 - nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
@@ -135,6 +135,6 @@ Resuming a netting plan across engine processes; more than one engine per Gatewa
 
 With the real engine and the simulator: the link cut and restored; the engine frozen with `SIGSTOP` longer than the idle timeout, with a
 submit, a cancel, a settings change and a panic close in its socket, then `SIGCONT`; the same in the middle of a netting reversal; an order that fills and a position that closes while nobody listens; the engine
-killed with and without `cache_database`; three exits in a row and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
+killed with and without `cache_database`; four exits in a row and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
 on one engine. Each case reads the lists, the record by id, the open watch and the engine's command log: no command appears twice. cTrader paths run against
 the test venue; a demo run only with permission.

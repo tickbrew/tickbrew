@@ -273,6 +273,7 @@ fn read_until(
 
 fn submit(command_id: &str) -> GatewayMessage {
     GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: command_id.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -415,6 +416,7 @@ fn a_resting_order_survives_a_restart_in_the_cache_database() {
     });
     assert!(repeated.iter().any(|x| matches!(x, EngineMessage::CommandReceived { duplicate: true, client_order_id, .. } if client_order_id == &first)), "restored command id was not reserved: {repeated:?}");
     let modify = GatewayMessage::ModifyOrder {
+        expires_at: None,
         command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b04".into(),
         account: "SIM-001".into(),
         order_command_id: original.into(),
@@ -533,6 +535,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
         let mut engine = Engine(spawn_extra(dir.path(), &text, &extra));
         let (mut w, mut r) = connect(dir.path());
         let entry = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11".into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -557,6 +560,7 @@ fn a_netting_stop_closes_after_restart_and_raw_settings_refuse_its_cache() {
             "{opened:?}"
         );
         let stop = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: stop_id.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -803,6 +807,7 @@ fn a_restored_open_position_is_replayed_once_after_restart() {
             m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
         });
         let market = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b21".into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -899,6 +904,7 @@ fn query_command_answers_a_filled_order_from_cache_database_after_restart() {
             m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
         });
         let market = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: FILLED_ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -1030,6 +1036,7 @@ fn fault_intent_before_entry_stops_engine_after_first_leg_and_before_second() {
     const OPEN_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b93";
     const REV_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b94";
     let open = GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: OPEN_ID.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -1065,6 +1072,7 @@ fn fault_intent_before_entry_stops_engine_after_first_leg_and_before_second() {
         "expected open virtual position: {opened:?}"
     );
     let reverse = GatewayMessage::SubmitOrder {
+        expires_at: None,
         command_id: REV_ID.into(),
         account: "SIM-001".into(),
         symbol: "SYN".into(),
@@ -1165,6 +1173,7 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
             m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
         });
         let open = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: OPEN_ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),
@@ -1230,6 +1239,7 @@ fn query_command_reports_stopped_netting_status_after_restart_when_legs_missing(
             "expected restored virtual position in replay: {replay:?}"
         );
         let reverse = GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: REV_ID.into(),
             account: "SIM-001".into(),
             symbol: "SYN".into(),

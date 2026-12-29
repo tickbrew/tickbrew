@@ -3055,7 +3055,7 @@ fn close_position_checks_access_and_in_flight_orders_and_follows_engine_replies(
     let (status, body) = server.post(&path, alice, &close(ID_A));
     assert_eq!(status, 202, "{body}");
     assert_eq!(
-        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        unexpiring(stub.commands.recv_timeout(Duration::from_secs(5)).unwrap()),
         json!({"v":1,"type":"close_position","account":"SIM-001","position_id":"P/1","command_id":ID_A})
     );
     let mut watch = server.ws(&order_url(ID_A), alice);
@@ -3150,7 +3150,7 @@ fn close_position_partially_filled_blocks_a_second_command_but_allows_the_same_i
     let (status, body) = server.post(&path, alice, &close(ID_A));
     assert_eq!(status, 202, "{body}");
     assert_eq!(
-        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        unexpiring(stub.commands.recv_timeout(Duration::from_secs(5)).unwrap()),
         json!({"v":1,"type":"close_position","account":"SIM-001","position_id":"P/1","command_id":ID_A})
     );
     let mut watch = server.ws(&order_url(ID_A), alice);
@@ -4014,9 +4014,18 @@ fn clx_result(action: ClxAction, outcome: ClxOutcome, reason: Option<&str>) -> C
     }
 }
 
+/// The line the engine read without its `expires_at`, which it must carry.
+fn unexpiring(mut line: Value) -> Value {
+    assert!(
+        line.as_object_mut().unwrap().remove("expires_at").is_some(),
+        "no expires_at: {line}"
+    );
+    line
+}
+
 fn expect_clx(stub: &Stub, id: &str, accounts: &[&str]) {
     assert_eq!(
-        stub.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        unexpiring(stub.commands.recv_timeout(Duration::from_secs(5)).unwrap()),
         json!({"v":1,"type":"panic_close","command_id":id,"accounts":accounts})
     );
 }
@@ -4545,7 +4554,7 @@ fn panic_close_through_the_gateway_with_real_sandbox() {
     assert_eq!(lines.len(), 4);
     for (line, id) in [(2, ID_C), (3, ID_D)] {
         assert_eq!(
-            lines[line],
+            unexpiring(lines[line].clone()),
             json!({"v":1,"type":"panic_close","command_id":id,"accounts":["SIM-001"]})
         );
     }
@@ -5119,7 +5128,7 @@ fn settings_set_answers_and_reserves_ids_case_insensitively() {
             )
         });
         assert_eq!(
-            stub.commands.recv_timeout(Duration::from_secs(2)).unwrap(),
+            unexpiring(stub.commands.recv_timeout(Duration::from_secs(2)).unwrap()),
             json!({"v":1,"type":"set_account_settings","account":"SIM-001","command_id":ID_A,"settings":{"warnings_confirm":"on"}})
         );
         settings_announcement(&mut stub, Some(ID_A));
@@ -6594,6 +6603,7 @@ fn a_gateway_starting_against_a_running_engine_shows_existing_simulated_position
     // Open a position on SIM-001 (stays open) and open+close a position on SIM-002.
     let market =
         |id: &str, account: &str, side: &str| tickbrew_proto::GatewayMessage::SubmitOrder {
+            expires_at: None,
             command_id: id.into(),
             account: account.into(),
             symbol: "SYN".into(),
