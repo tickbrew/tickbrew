@@ -73,3 +73,8 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,G1b,bounded,unit,gemini-neon,high,2059,,,fail,claude-sonnet,0,3,3,48c13cf,health socket and exit statuses; the failing test expected an old text of the engine
 2026-12-28,G1b,bounded,batch,gemini-neon,high,666,,,pass,claude-sonnet,0,1,3,9b0f20e,two findings half done and two new minors
 2026-12-28,G1b,bounded,batch,gemini-neon,high,427,6,,pass,orchestrator,0,0,0,b9746c6,last corrections; diff read by the orchestrator
+2026-12-29,G2,delicate,unit,claude-sonnet,high,2229,36,231,pass,gemini-neon,0,2,2,f79de3d,the guard; one deviation of the contract taken (session instead of group)
+2026-12-29,G2,delicate,batch,claude-sonnet,high,285,5,34,pass,gemini-neon,1,0,1,abd0ce8,four fixed; the program missing during an update half done
+2026-12-29,G2,delicate,batch,claude-sonnet,high,83,2,19,pass,orchestrator,0,0,0,bf764bf,last corrections; diff read by the orchestrator
+2026-12-29,G3,bounded,unit,gemini-neon,high,580,6,,pass,claude-sonnet,0,3,2,6ff5b41,examples and two guards at once; real runs confirmed two majors
+2026-12-29,G3,bounded,batch,gemini-neon,high,121,2,,pass,orchestrator,0,0,0,bea069d,run again with podman as documented

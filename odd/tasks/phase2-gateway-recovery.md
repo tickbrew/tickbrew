@@ -20,8 +20,8 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
 | G0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2) |
 | G1a | S2 | engine: status `1` for a settings file in use; the end of the standard input attended from the start | items 3, 4 | done, Sonnet (`510c866`, `9258d97`) |
 | G1b | S2, S3 | `serve`: exit status, health socket and its lock; `tickbrew health` | item 3 | done, Gemini (`48c13cf`, `9b0f20e`, `b9746c6`) |
-| G2 | S4, S5 | `tickbrew guard`, with the waits shared with the engine | item 4 | pending |
-| G3 | S6, S7 | proofs of the whole with the real server; documents and examples | none | pending |
+| G2 | S4, S5 | `tickbrew guard`, with the waits shared with the engine | items 3, 4 | done, Sonnet (`f79de3d`, `abd0ce8`, `bf764bf`) |
+| G3 | S6, S7 | proofs of the whole with the real server; documents and examples | none | done, Gemini (`6ff5b41`, `bea069d`) |
 | G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
 
 ## Log
@@ -38,3 +38,12 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
   - Suite at `9b0f20e`: 1779 passed, 0 failed, Valkey 11 of 11, clippy and fmt clean. At `b9746c6`: 1782 passed, 0 failed, Valkey 11 of 11, clippy and fmt clean.
   - Accepted limits: `stopping` is proven with `tickbrew health` over the health server of the test, because the real `serve` closes too fast to see it every time. A second `serve --no-spawn-engine` in the same runtime directory needs its own `--health-socket` (documented).
 - **L4 (2026-12-28), change of chat before G2.** The writer of G2 was stopped by the orchestrator while it was still reading, with nothing written, to continue in a fresh chat. It is launched again from the start with the same prompt (Sonnet, high effort); this does not count as a failed attempt.
+- **L5 (2026-12-29), G2 and G3 written, reviewed and run for real.**
+  - G2 (Sonnet, high). Deviation taken: the server runs in a session of its own, not only in a process group. With the group alone the kernel sent SIGHUP to a frozen server when its guard went away, and ended it with its engine; the contract says so now.
+  - Review of G2 by Neon: 0 blockers, 2 majors, 2 minors, all taken: a false silence told just before asking, a `--health-socket` that is not a socket retried for ever, a weak test and a silent first end after a watch. The fix proposed for the first kept the defect; the silence is judged only when a question ends.
+    With them, the open point of the writer: a program replaced on disk during the start gave status `2`. The recheck called that one not fixed (the disk was looked at again after the failure); `bf764bf` marks the failure where it happens. That last diff was read whole by the orchestrator, without another cross review.
+  - G3 (Gemini), reviewed by a Sonnet sub-agent: 0 blockers, 3 majors, 2 minors, all taken in `bea069d`; the corrections were read by the orchestrator and run, without a recheck by the reviewer.
+  - Run by the orchestrator with the release program and simulated accounts. systemd (user unit, temporary copy of the example with other paths): back 6 s after SIGKILL, stop at once with no process left, a wrong configuration ends in `failed` with status 2 and 0 restarts. Rootless podman 6.2.1: the first example could not read
+    a configuration of mode 0600 and podman started it 53 times in 4 s; without a configuration it served the development users. As corrected, with the documented command: healthy with the file at 0600, healthy again after SIGKILL, `unhealthy` while frozen and not killed, stop in 0.1 s with status 0, and without a file it stays stopped with status 2 after 10 tries.
+  - Suite at `f79de3d`: 1811 passed, 0 failed, Valkey 11 of 11. At `6ff5b41`: 1821 passed, 0 failed, Valkey 11 of 11; clippy and fmt clean.
+  - Accepted limits: with systemd and after a crash of `serve`, the engine is ended at once with the rest of the group; what it keeps only in memory is lost, as in the contract. The second stop signal and a repeated failure to create the server are proven by the tests of the loop, not with the real program.
