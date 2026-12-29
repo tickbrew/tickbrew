@@ -329,7 +329,7 @@ impl Adapter {
             custody: new.custody,
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
-        self.forward_order(self.orders.submit(new), line)
+        self.forward_order(|| self.orders.submit(new), line)
     }
 
     async fn panic_close(
@@ -384,7 +384,7 @@ impl Adapter {
             self.orders
                 .existing_submission(command_id, &account.key, Some(position_id))
         {
-            return self.forward_order(existing, line);
+            return self.forward_order(|| existing, line);
         }
         let position = position
             .ok_or_else(|| ApiError::not_found(format!("unknown position {position_id}")))?;
@@ -416,7 +416,7 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: Some(position_id.to_owned()),
         };
-        self.forward_order(self.orders.submit(new), line)
+        self.forward_order(|| self.orders.submit(new), line)
     }
 
     fn keep(
@@ -486,7 +486,7 @@ impl Adapter {
             self.orders
                 .existing_virtual_submission(command_id, &account.key, &target)
         {
-            return self.forward_order(existing, line);
+            return self.forward_order(|| existing, line);
         }
         let record = self
             .positions
@@ -536,12 +536,17 @@ impl Adapter {
             custody: Custody::Venue,
             closes_position: target.closes_position(),
         };
-        self.forward_order(self.orders.submit_virtual(new, target), line)
+        self.forward_order(|| self.orders.submit_virtual(new, target), line)
     }
 
     /// A submit and a position close share forwarding, the reply and the order deadline.
-    fn forward_order(&self, submitted: Submitted, line: String) -> Result<ExecReply, ApiError> {
-        match submitted {
+    fn forward_order(
+        &self,
+        record: impl FnOnce() -> Submitted,
+        line: String,
+    ) -> Result<ExecReply, ApiError> {
+        let _gate = self.engine.send_gate();
+        match record() {
             Submitted::Duplicate(order) => Ok(ExecReply {
                 status: StatusCode::OK,
                 body: json!({"order": order}),
@@ -554,10 +559,12 @@ impl Adapter {
             )),
             Submitted::LinkDown => Err(link_down()),
             Submitted::New(order) => {
-                // One write, never repeated: a failed or lost write ends as `unknown`. The books refuse from the
-                // moment a write fails; a record taken just before may find its line not queued, and ends
-                // `unknown` too, as its 202 allows. The same holds for the commands and cancels below.
-                self.engine.send_line(line);
+                // One write, never repeated: a failed or lost socket write ends as `unknown`.
+                // `send_gate` serializes recording and queueing against link transitions, which
+                // install the sender before opening the books and close the books before detaching
+                // the sender, so `send_line` cannot return `false` here. The same holds below.
+                let sent = self.engine.send_line(line);
+                debug_assert!(sent, "order recorded while engine link had no sender");
                 let orders = Arc::clone(&self.orders);
                 let id = order.command_id.clone();
                 schedule_deadline(self.deadline, move || {
@@ -636,6 +643,7 @@ impl Adapter {
         let line = encode_gateway(&message).map_err(|e| {
             ApiError::invalid(format!("the command is too large for the engine: {e}"))
         })?;
+        let _gate = self.engine.send_gate();
         match self
             .orders
             .dispatch(&account.key, order_command_id, op, command_id, requested)
@@ -653,7 +661,8 @@ impl Adapter {
             Dispatched::Refused(why) => Err(ApiError::conflict(why)),
             Dispatched::LinkDown => Err(link_down()),
             Dispatched::New(order, command) => {
-                self.engine.send_line(line);
+                let sent = self.engine.send_line(line);
+                debug_assert!(sent, "command recorded while engine link had no sender");
                 let orders = Arc::clone(&self.orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
@@ -683,6 +692,7 @@ impl Adapter {
             order_id: order_id.to_owned(),
         })
         .map_err(|e| ApiError::invalid(format!("the command is too large for the engine: {e}")))?;
+        let _gate = self.engine.send_gate();
         match self
             .external_orders
             .cancel(&self.orders, &account.key, order_id, command_id)
@@ -700,7 +710,11 @@ impl Adapter {
             CancelDispatched::Refused(why) => Err(ApiError::conflict(why)),
             CancelDispatched::LinkDown => Err(link_down()),
             CancelDispatched::New(record) => {
-                self.engine.send_line(line);
+                let sent = self.engine.send_line(line);
+                debug_assert!(
+                    sent,
+                    "external cancel recorded while engine link had no sender"
+                );
                 let external_orders = Arc::clone(&self.external_orders);
                 let id = command_id.to_owned();
                 schedule_deadline(self.deadline, move || {
@@ -1208,6 +1222,8 @@ mod tests {
             &[],
         );
         let orders = Arc::new(OrderBook::new(hub.clone()));
+        let link = EngineLink::detached();
+        let _lines = link.attach_for_test();
         orders.set_link_up();
         let external_orders = Arc::new(ExternalOrderBook::new(hub.clone()));
         let positions = Arc::new(PositionBook::new(hub.clone()));
@@ -1220,7 +1236,7 @@ mod tests {
             external_orders,
             positions.clone(),
             Arc::new(Market::new(hub)),
-            EngineLink::detached(),
+            link,
             Duration::from_secs(3),
             Duration::from_secs(21),
         );
@@ -1412,7 +1428,7 @@ mod tests {
 mod netting_tests {
     use super::*;
     use crate::{
-        link::{LinkTiming, handshake},
+        link::{EngineLinkState, LinkHandle, LinkTiming, spawn_owner},
         module::Hub,
     };
     use tokio::{
@@ -1433,57 +1449,67 @@ mod netting_tests {
         directory: Arc<Directory>,
         orders: Arc<OrderBook>,
         external_orders: Arc<ExternalOrderBook>,
-        positions: Arc<PositionBook>,
-        market: Arc<Market>,
         link: EngineLink,
-        dir: tempfile::TempDir,
+        _link_handle: LinkHandle,
+        listener: UnixListener,
+        _dir: tempfile::TempDir,
         to_gateway: OwnedWriteHalf,
         from_gateway: Lines<BufReader<OwnedReadHalf>>,
         seq: u64,
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn engine_link(
-        dir: &tempfile::TempDir,
-        n: u64,
-        orders: &Arc<OrderBook>,
-        external_orders: &Arc<ExternalOrderBook>,
-        positions: &Arc<PositionBook>,
-        market: &Arc<Market>,
-        directory: &Arc<Directory>,
-        link: &EngineLink,
+    fn fixture_engine_config() -> tickbrew_proto::config::EngineConfig {
+        tickbrew_proto::config::EngineConfig {
+            accounts: vec![tickbrew_proto::config::AccountConfig {
+                id: "SIM-001".into(),
+                oms: Oms::Hedging,
+                currency: "USD".into(),
+                starting_balance: "1000".into(),
+            }],
+            instruments: vec![tickbrew_proto::config::InstrumentConfig {
+                symbol: "SYN".into(),
+                tick_size: "0.01".into(),
+                size_increment: "1".into(),
+                quote_currency: "USD".into(),
+                start_price: "100.00".into(),
+                top_size: "10".into(),
+                description: None,
+                asset_class: None,
+                category: None,
+            }],
+            ctrader: vec![],
+            cache_database: None,
+            clx_deadline_ms: None,
+        }
+    }
+
+    fn fixture_hello() -> Value {
+        json!({"v":1,"type":"hello","engine":"test","version":"0","nautilus":"0.69",
+            "run_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c0000",
+            "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew",
+                "environment":"sim","number":"SIM-001","oms":"hedging","currency":"USD"}],
+            "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.01","price_precision":2,
+                "size_increment":"1","size_precision":0,"quote_currency":"USD","lot_size":null,
+                "description":null,"attributes":{},"accounts":["SIM-001"]}]})
+    }
+
+    async fn accept_hello(
+        listener: &UnixListener,
+        send_replay_done: bool,
     ) -> (Lines<BufReader<OwnedReadHalf>>, OwnedWriteHalf) {
-        let socket = dir.path().join(format!("engine-{n}"));
-        let listener = UnixListener::bind(&socket).unwrap();
-        let timing = LinkTiming {
-            connect_timeout: Duration::from_secs(5),
-            ping_interval: Duration::from_secs(3600),
-            idle_timeout: Duration::from_secs(3600),
-        };
-        let engine = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (r, mut w) = stream.into_split();
-            let hello = json!({"v":1,"type":"hello","engine":"test","version":"0","nautilus":"0.69",
-                "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew",
-                    "environment":"sim","number":"SIM-001","oms":"hedging","currency":"USD"}],
-                "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.01","price_precision":2,
-                    "size_increment":"1","size_precision":0,"quote_currency":"USD","lot_size":null,
-                    "description":null,"attributes":{},"accounts":["SIM-001"]}]});
-            w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
-            (BufReader::new(r).lines(), w)
-        };
-        let (engine, shake) = tokio::join!(engine, handshake(&socket, timing));
-        shake.unwrap().run(
-            timing,
-            Duration::from_secs(60),
-            orders.clone(),
-            external_orders.clone(),
-            positions.clone(),
-            market.clone(),
-            directory.clone(),
-            link,
-        );
-        engine
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("gateway connected")
+            .unwrap();
+        let (r, mut w) = stream.into_split();
+        let hello = fixture_hello();
+        w.write_all(format!("{hello}\n").as_bytes()).await.unwrap();
+        if send_replay_done {
+            w.write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+                .await
+                .unwrap();
+        }
+        (BufReader::new(r).lines(), w)
     }
 
     impl Fixture {
@@ -1501,17 +1527,30 @@ mod netting_tests {
             let market = Arc::new(Market::new(hub));
             let link = EngineLink::detached();
             let dir = tempfile::tempdir().unwrap();
-            let (from_gateway, to_gateway) = engine_link(
-                &dir,
-                0,
-                &orders,
-                &external_orders,
-                &positions,
-                &market,
-                &directory,
-                &link,
-            )
-            .await;
+            let socket = dir.path().join("engine.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let timing = LinkTiming {
+                connect_timeout: Duration::from_secs(5),
+                hello_timeout: Duration::from_secs(60),
+                retry_interval: Duration::from_millis(10),
+                ping_interval: Duration::from_secs(3600),
+                idle_timeout: Duration::from_secs(3600),
+            };
+            let (link_handle, ready) = spawn_owner(
+                socket,
+                fixture_engine_config(),
+                timing,
+                Duration::from_secs(60),
+                orders.clone(),
+                external_orders.clone(),
+                positions.clone(),
+                market.clone(),
+                directory.clone(),
+                link.clone(),
+            );
+            let ((from_gateway, to_gateway), ready) =
+                tokio::join!(accept_hello(&listener, true), ready);
+            ready.unwrap().unwrap();
             let adapter = Arc::new(Adapter::new(
                 vec!["alice".into()],
                 HashMap::new(),
@@ -1531,10 +1570,10 @@ mod netting_tests {
                 directory,
                 orders,
                 external_orders,
-                positions,
-                market,
                 link,
-                dir,
+                _link_handle: link_handle,
+                listener,
+                _dir: dir,
                 to_gateway,
                 from_gateway,
                 seq: 0,
@@ -1580,30 +1619,44 @@ mod netting_tests {
         async fn lose_link(&mut self) {
             self.to_gateway.shutdown().await.unwrap();
             tokio::time::timeout(Duration::from_secs(2), async {
-                while self.orders.link_is_up() {
+                while self.link.state() != EngineLinkState::Lost {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
             })
             .await
             .expect("link lost");
         }
 
-        async fn reconnect(&mut self) {
-            self.seq += 1;
-            let (from, to) = engine_link(
-                &self.dir,
-                self.seq,
-                &self.orders,
-                &self.external_orders,
-                &self.positions,
-                &self.market,
-                &self.directory,
-                &self.link,
-            )
-            .await;
+        async fn reconnect_replaying(&mut self) {
+            let (from, to) = accept_hello(&self.listener, false).await;
             self.from_gateway = from;
             self.to_gateway = to;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.link.state() != EngineLinkState::Replaying {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("replaying");
+        }
+
+        async fn finish_replay(&mut self) {
+            self.to_gateway
+                .write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while self.link.state() != EngineLinkState::Live {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("live");
+        }
+
+        async fn reconnect(&mut self) {
+            self.reconnect_replaying().await;
+            self.finish_replay().await;
         }
 
         async fn sent(&mut self) -> Value {
@@ -1940,6 +1993,7 @@ mod netting_tests {
                 .into(),
             access: f.access.clone(),
             modules: vec![f.adapter.clone()],
+            _link_handle: None,
         };
         let router = crate::http::router(Arc::new(gateway), None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3065,10 +3119,11 @@ mod netting_tests {
                     && m["external_order"]["state"] == "unknown")
         );
 
-        // Reconnect replays only E1; E2 is no longer reported and leaves the list.
-        f.reconnect().await;
+        // Reconnect replays only E1; E2 is no longer reported and leaves the list at replay_done.
+        f.reconnect_replaying().await;
         f.engine(&[ext_order("E1", "working", 100, Value::Null)])
             .await;
+        f.finish_replay().await;
         let settled = f.read("external_orders").await;
         assert_eq!(settled["external_orders"].as_array().unwrap().len(), 1);
         assert_eq!(settled["external_orders"][0]["order_id"], "E1");
@@ -3080,15 +3135,21 @@ mod netting_tests {
         assert_eq!(last["type"], "snapshot");
         assert_eq!(last["external_orders"], settled["external_orders"]);
 
-        // Reconnect with zero external orders drops E1 once replay finishes (pong).
+        // Reconnect with zero external orders drops E1 once replay_done arrives.
         f.lose_link().await;
         assert_eq!(
             f.read("external_orders").await["external_orders"][0]["state"],
             "unknown"
         );
-        f.reconnect().await;
+        f.reconnect_replaying().await;
         f.engine(&[json!({"v": 1, "type": "pong", "nonce": 1})])
             .await;
+        assert_eq!(
+            f.read("external_orders").await["external_orders"][0]["state"],
+            "unknown",
+            "pong must not finish replay before replay_done"
+        );
+        f.finish_replay().await;
         assert_eq!(
             f.read("external_orders").await["external_orders"],
             json!([])
@@ -3357,9 +3418,10 @@ mod netting_tests {
             .await,
             Err((503, "engine_unavailable".to_owned()))
         );
-        f.reconnect().await;
+        f.reconnect_replaying().await;
         f.engine(&[ext_order("E2", "working", 200, Value::Null)])
             .await;
+        f.finish_replay().await;
         let (status, _) = f
             .exec(
                 "external_orders/E2",
@@ -3384,6 +3446,7 @@ mod netting_tests {
                 .into(),
             access: f.access.clone(),
             modules: vec![f.adapter.clone()],
+            _link_handle: None,
         };
         let router = crate::http::router(Arc::new(gateway), None);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4168,10 +4231,11 @@ mod netting_tests {
             "unknown"
         );
 
-        // Reconnect replays only E1; E2 is dropped.
-        f.reconnect().await;
+        // Reconnect replays only E1; E2 is dropped at replay_done.
+        f.reconnect_replaying().await;
         f.engine(&[ext_order("E1", "working", 100, Value::Null)])
             .await;
+        f.finish_replay().await;
 
         // Single watchers of E2 get one last external_order_update with state: "unknown", then nothing.
         let drop_msg = e2_watch.rx.try_recv().unwrap();
@@ -4205,8 +4269,6 @@ mod netting_tests {
         // Subsequent link loss and replay emit nothing further to E2's watchers.
         f.lose_link().await;
         f.reconnect().await;
-        f.engine(&[json!({"v": 1, "type": "pong", "nonce": 1})])
-            .await;
         assert!(e2_watch.rx.try_recv().is_err());
         assert!(e2_late_watch.rx.try_recv().is_err());
     }
@@ -4936,7 +4998,7 @@ mod netting_tests {
             "state":"working","reduce_only":false,"cancel":null,"ts_event":1});
         f.engine(std::slice::from_ref(&external)).await;
         f.lose_link().await;
-        f.reconnect().await;
+        f.reconnect_replaying().await;
         f.engine(&[link_line("current", true, 5)]).await;
         let listed = f.read("external_orders").await;
         assert_eq!(listed["external_orders"][0]["order_id"], "E1", "{listed}");

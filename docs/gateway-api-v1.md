@@ -68,12 +68,23 @@ what the engine reported.
   phase. The Gateway uses the same value to compute its reply deadline (§ Panic close).
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
   `cache_database` and `clx_deadline_ms`; never users or tokens) to
-  `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine.
+  `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine. After a good
+  startup, one supervisor task owns the child for the life of `serve`: if the engine exits, `serve` starts it
+  again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
+  process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
+  a failed restart). The first exit restarts after 1 s, the second after 5 s,
+  and the third exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
+  exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
+  restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
+  by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
+  with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
   unavailable (`503` `engine_unavailable` on `exec`) until an engine with a matching `hello` connects
-  (it retries the socket every 500 ms). A link lost after a matching `hello` is not reconnected.
+  (it retries the socket every 500 ms). When a link is lost, the Gateway keeps retrying the socket every 500 ms;
+  ordinary commands stay `503` `engine_unavailable` until the engine finishes its replay (`replay_done`), and
+  nothing is resent automatically.
 
 ## Authentication
 
@@ -174,8 +185,10 @@ only for an account with a venue link; a simulated account has none until the Ga
   `false`. Only the Gateway reports `unknown`, and only for the loss of its engine.
   - A venue link keeps its last `ts_event`.
   - An account without a venue link gets one, with the time of the loss as `ts_event`.
-  - It lasts until the Gateway has an engine link again. Today the Gateway does not connect again after a loss, so
-    that takes a Gateway restart.
+  - It lasts until the Gateway reconnects and the engine finishes its replay (`replay_done`). Then open watches
+    take back the loss: accounts with a venue link publish what the engine reported, and an account without a venue
+    link (a simulated account) publishes `{"type":"link","path":<account name>,"state":null,"connected":null,"ts_event":null}`
+    (a read answers `404` again and a new watch starts with no message).
 - Right: `read` on the account, like `<account>/balance`.
 - When the account has a link, the read bodies of the account, `<account>/orders`, `<account>/positions` and
   `<account>/raw_positions` carry `"link":{"state","connected","ts_event"}`; they omit it otherwise. Their watch
@@ -284,13 +297,12 @@ into the market describes. The Gateway never checks a trigger against quotes.
   `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
 - `<account>/orders` does not list external orders and is unchanged.
 - When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
-  `cancel.state: "unknown"`). A lost link after a matching `hello` is not reconnected (§ Configuration): a Gateway
-  connects to the engine again only after a restart, when its book starts empty and the engine replays its current
-  working orders. A record first seen with `cancel.state = "pending"` (for example after a Gateway restart) has no
-  deadline timer in this Gateway and is shown as `cancel.state = "unknown"` at once. When a replay runs over an
-  existing book, a replayed order returns to its reported state, and any order the engine no longer reports leaves the
-  list: list watchers receive a fresh `snapshot`, and the dropped order's own watchers receive one last
-  `external_order_update` with `state: "unknown"`, then nothing.
+  `cancel.state: "unknown"`). A record first seen with `cancel.state = "pending"` (for example after a Gateway
+  restart) has no deadline timer in this Gateway and is shown as `cancel.state = "unknown"` at once. When the
+  Gateway reconnects and the engine finishes its replay (`replay_done`), a replayed order returns to its reported
+  state, and any order the engine no longer reports leaves the list: list watchers receive a fresh `snapshot`, and
+  the dropped order's own watchers receive one last `external_order_update` with `state: "unknown"`, then nothing.
+  A link lost before `replay_done` settles nothing.
 
 ### `<account>/external_orders/<order_id>`
 - read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
@@ -649,7 +661,11 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   `complete: false`, a top-level `reason`, the received results and each still-unanswered planned action as
   `unknown`. A re-announced plan replaces the earlier announcement of that target. The action's reason says
   nothing was resent. A protocol-level engine refusal also returns `complete: false` with the engine's code
-  and message in `reason`. If the line could not be queued, the reply is `503 engine_unavailable`.
+  and message in `reason`. If the engine link is lost, the reply is `503 engine_unavailable` at once. If a panic
+  close arrives while the link is replaying, it waits for `replay_done` within its own reply deadline and is then
+  sent once; if the link is lost or the deadline expires while it waits, the reply is `503 engine_unavailable` and
+  nothing was sent. That wait and send continue even if the HTTP client disconnects; its `command_id` stays reserved
+  while it waits and is released when the wait ends without sending. If the line could not be queued, the reply is `503 engine_unavailable`.
 - Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command
   registry, every reserved CLX id keeps its original caller and account selection. An in-flight id or a conflicting
   reuse (including a different caller or account selection) returns `409 conflict` without sending a command or

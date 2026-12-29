@@ -12,11 +12,11 @@ use std::{
 };
 
 use tickbrew_proto::{
-    EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, OrderType, Side,
-    config::EngineConfig, decode_gateway, encode_engine,
+    CommandState, EngineMessage, ErrorCode, GatewayMessage, MAX_LINE_BYTES, NettingLegStatus,
+    OrderType, Side, config::EngineConfig, decode_gateway, encode_engine,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::mpsc,
     task::JoinSet,
@@ -30,9 +30,20 @@ use crate::{
     },
 };
 
+/// Connection output state protected by `Shared.client`.
+enum ClientSlot {
+    None,
+    /// Connected and sent `hello`, waiting for the replay barrier to pass through the node and forwarder.
+    /// Live reports update `retained` only and are not sent to this client until the barrier completes.
+    Waiting(mpsc::UnboundedSender<String>),
+    /// Replay and `replay_done` have been queued; live reports are forwarded in order.
+    Live(mpsc::UnboundedSender<String>),
+}
+
 /// State shared by every connection for the lifetime of the process.
 pub struct Shared {
     config: EngineConfig,
+    run_id: String,
     settings: Mutex<crate::settings::SettingsStore>,
     accounts: Vec<AccountDef>,
     node: mpsc::UnboundedSender<NodeCommand>,
@@ -42,11 +53,63 @@ pub struct Shared {
     fault: Option<Fault>,
     fault_fired: AtomicBool,
     exit: mpsc::UnboundedSender<i32>,
-    client: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    client: Mutex<ClientSlot>,
     /// The last account announcement and balance of every account, replayed to a connection that comes later.
     /// Lock order: `client`, then `retained`.
     retained: Mutex<Retained>,
     busy: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RememberedKind {
+    Queryable,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+enum RefusalScope {
+    Any,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl RefusalScope {
+    fn matches(&self, account: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(a) => a == account,
+            Self::Many(list) => list.iter().any(|a| a == account),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RememberedRefusal {
+    scope: RefusalScope,
+    kind: RememberedKind,
+    code: ErrorCode,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct RememberedNettingStatus {
+    command_id: String,
+    account: String,
+    legs: Vec<tickbrew_proto::NettingStatusLeg>,
+    stopped: Option<String>,
+    ts_event: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RememberedCommand {
+    /// Set once a command with this id started; later repeats or conflicts never overwrite it.
+    started: bool,
+    refusal: Option<RememberedRefusal>,
+    /// Account of an accepted `set_account_settings` command (not tracked in `registry.commands`).
+    settings_account: Option<String>,
+    netting_plans: Vec<EngineMessage>,
+    netting_status: Option<RememberedNettingStatus>,
+    conversions: Vec<EngineMessage>,
 }
 
 /// What NautilusTrader and the adapters reported that a later connection must still learn: an account announced
@@ -57,18 +120,149 @@ struct Retained {
     balances: Vec<(String, EngineMessage)>,
     /// The last venue link state of each account that has a link.
     links: Vec<(String, EngineMessage)>,
-    /// The last event of each position cycle of an account a venue reports on its own (cTrader), keyed by account,
-    /// position id and opening time (a netting account reuses the id for the next cycle): what NautilusTrader reconciled at startup happened before any Gateway connected.
-    positions: Vec<((String, String, u64), EngineMessage)>,
+    /// The last event of each position cycle (all accounts, simulated and cTrader), in first-seen order,
+    /// indexed by `(account, position_id, ts_opened)` so updates stay O(1) while replay preserves order.
+    positions: Vec<EngineMessage>,
+    position_index: std::collections::HashMap<(String, String, u64), usize>,
     virtuals: Vec<((String, String, u64), EngineMessage)>,
     orders: Vec<(String, EngineMessage)>,
     external_orders: Vec<((String, String), EngineMessage)>,
     restart_denials: Vec<[EngineMessage; 2]>,
     settings: Vec<(String, EngineMessage)>,
+    /// Process-lifetime facts per lower-case `command_id` for `query_command`.
+    remembered: std::collections::HashMap<String, RememberedCommand>,
 }
 
 impl Retained {
+    fn record_refusal(
+        &mut self,
+        command_id: &str,
+        scope: RefusalScope,
+        kind: RememberedKind,
+        code: ErrorCode,
+        message: &str,
+    ) {
+        let entry = self
+            .remembered
+            .entry(node::command_key(command_id))
+            .or_default();
+        if entry.started {
+            return;
+        }
+        entry.refusal = Some(RememberedRefusal {
+            scope,
+            kind,
+            code,
+            message: message.to_owned(),
+        });
+    }
+
+    fn keep_remembered(&mut self, msg: &EngineMessage) {
+        match msg {
+            EngineMessage::CommandReceived {
+                command_id,
+                duplicate: false,
+                ..
+            }
+            | EngineMessage::OrderEvent { command_id, .. }
+            | EngineMessage::OrderSnapshot { command_id, .. } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+            }
+            EngineMessage::AccountSettings {
+                command_id: Some(command_id),
+                account,
+                ..
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                if !entry.started {
+                    entry.refusal = None;
+                    entry.settings_account = Some(account.clone());
+                }
+            }
+            EngineMessage::NettingPlan { command_id, .. } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                if !entry.netting_plans.contains(msg) {
+                    entry.netting_plans.push(msg.clone());
+                }
+            }
+            EngineMessage::NettingStatus {
+                command_id,
+                account,
+                legs,
+                stopped,
+                ts_event,
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                let status = entry
+                    .netting_status
+                    .get_or_insert_with(|| RememberedNettingStatus {
+                        command_id: command_id.clone(),
+                        account: account.clone(),
+                        legs: Vec::new(),
+                        stopped: None,
+                        ts_event: *ts_event,
+                    });
+                status.ts_event = *ts_event;
+                for leg in legs {
+                    match status
+                        .legs
+                        .iter_mut()
+                        .find(|l| l.client_order_id == leg.client_order_id)
+                    {
+                        Some(existing) => existing.status = leg.status,
+                        None => status.legs.push(leg.clone()),
+                    }
+                }
+                if stopped.is_some() {
+                    status.stopped = stopped.clone();
+                }
+            }
+            EngineMessage::Conversion {
+                order_command_id,
+                stage,
+                ..
+            } => {
+                let entry = self
+                    .remembered
+                    .entry(node::command_key(order_command_id))
+                    .or_default();
+                entry.started = true;
+                entry.refusal = None;
+                entry.settings_account = None;
+                match entry.conversions.iter_mut().find(|existing| {
+                    matches!(existing, EngineMessage::Conversion { stage: s, .. } if s == stage)
+                }) {
+                    Some(existing) => *existing = msg.clone(),
+                    None => entry.conversions.push(msg.clone()),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn keep(&mut self, msg: &EngineMessage) {
+        self.keep_remembered(msg);
         if let EngineMessage::ExternalOrder {
             account,
             order_id,
@@ -97,6 +291,10 @@ impl Retained {
             }
             return;
         }
+        if matches!(msg, EngineMessage::PositionEvent { .. }) {
+            self.keep_position(msg);
+            return;
+        }
         if let EngineMessage::AccountSettings {
             account, settings, ..
         } = msg
@@ -112,20 +310,19 @@ impl Retained {
                         }
                     )
             });
-            for ((a, _, _), message) in &mut self.positions {
-                if a != account {
-                    continue;
-                }
+            for message in &mut self.positions {
                 if let EngineMessage::PositionEvent {
+                    account: a,
                     position_id,
                     virtual_id,
                     ts_opened,
                     ts_closed,
                     ..
                 } = message
+                    && a == account
                 {
-                    let retained_closed = self.virtuals.iter().any(|((a, _, _), cycle)| {
-                        a == account && matches!(cycle, EngineMessage::VirtualPosition {
+                    let retained_closed = self.virtuals.iter().any(|((va, _, _), cycle)| {
+                        va == account && matches!(cycle, EngineMessage::VirtualPosition {
                             virtual_id: id, position_ids, ts_opened: start, ts_closed: Some(end), state: tickbrew_proto::VirtualState::Closed, ..
                         } if Some(id) == virtual_id.as_ref() && position_ids.contains(position_id)
                             && *ts_opened >= *start && ts_closed.is_some_and(|closed| closed <= *end))
@@ -185,9 +382,12 @@ impl Retained {
             return;
         };
         let key = (account.clone(), position_id.clone(), *ts_opened);
-        match self.positions.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = msg.clone(),
-            None => self.positions.push((key, msg.clone())),
+        if let Some(&idx) = self.position_index.get(&key) {
+            self.positions[idx] = msg.clone();
+        } else {
+            let idx = self.positions.len();
+            self.positions.push(msg.clone());
+            self.position_index.insert(key, idx);
         }
     }
 
@@ -197,7 +397,7 @@ impl Retained {
             .chain(&self.balances)
             .chain(&self.links)
             .map(|(_, m)| m)
-            .chain(self.positions.iter().map(|(_, m)| m))
+            .chain(self.positions.iter())
             .chain(self.virtuals.iter().map(|(_, m)| m))
             .chain(self.settings.iter().map(|(_, m)| m))
             .chain(self.orders.iter().map(|(_, m)| m))
@@ -234,6 +434,7 @@ impl Shared {
             retained.keep(&msg);
         }
         Ok(Arc::new(Self {
+            run_id: nautilus_core::UUID4::new().to_string(),
             settings: Mutex::new(settings),
             accounts: node::account_defs(&config),
             config,
@@ -243,7 +444,7 @@ impl Shared {
             fault,
             fault_fired: AtomicBool::new(false),
             exit,
-            client: Mutex::new(None),
+            client: Mutex::new(ClientSlot::None),
             retained: Mutex::new(retained),
             busy: AtomicBool::new(false),
         }))
@@ -259,21 +460,127 @@ impl Shared {
         *current = settings;
     }
 
-    /// Forwards a node message (quote or order event) to the connected client, if any. Account announcements and
-    /// balances are also kept for a connection that comes later.
-    pub(crate) fn forward_report(&self, mut report: node::NodeReport) {
-        self.forward(&report);
-        if let Some(reply) = report.acknowledgement.take() {
-            let _ = reply.send(());
+    /// Records a refusal of a command that never started. Does not overwrite a command that already started.
+    fn record_refusal(
+        &self,
+        command_id: &str,
+        scope: RefusalScope,
+        kind: RememberedKind,
+        code: ErrorCode,
+        message: &str,
+    ) {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_refusal(command_id, scope, kind, code, message);
+    }
+
+    /// Forwards a node event (report, refusal, replay barrier or query answer) to the connected client, if any.
+    /// Account announcements, balances and remembered command state are kept even when no client is connected.
+    pub(crate) fn forward_report(&self, event: impl Into<node::NodeEvent>) {
+        match event.into() {
+            node::NodeEvent::Report(mut report) => {
+                if matches!(report.message, EngineMessage::ReplayDone) {
+                    if let Some(reply) = report.acknowledgement.take() {
+                        let mut client = self.client.lock().unwrap();
+                        if !reply.is_closed() && matches!(*client, ClientSlot::Waiting(_)) {
+                            let ClientSlot::Waiting(tx) =
+                                std::mem::replace(&mut *client, ClientSlot::None)
+                            else {
+                                unreachable!();
+                            };
+                            let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+                            for msg in retained.replay() {
+                                if let Ok(line) = encode_engine(msg) {
+                                    let _ = tx.send(line);
+                                }
+                            }
+                            if let Ok(line) = encode_engine(&EngineMessage::ReplayDone) {
+                                let _ = tx.send(line);
+                            }
+                            *client = ClientSlot::Live(tx);
+                        }
+                        drop(client);
+                        let _ = reply.send(());
+                    }
+                    return;
+                }
+                self.forward(&*report);
+                if let Some(reply) = report.acknowledgement.take() {
+                    let _ = reply.send(());
+                }
+            }
+            node::NodeEvent::Refusal { message, meta } => {
+                let client = self.client.lock().unwrap();
+                {
+                    let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+                    if let EngineMessage::Error {
+                        command_id: Some(ref id),
+                        code,
+                        message: ref text,
+                    } = *message
+                    {
+                        let kind = match meta.kind {
+                            CommandKind::Submit | CommandKind::ClosePosition => {
+                                RememberedKind::Queryable
+                            }
+                            _ => RememberedKind::Other,
+                        };
+                        retained.record_refusal(
+                            id,
+                            RefusalScope::One(meta.account),
+                            kind,
+                            code,
+                            text,
+                        );
+                    }
+                }
+                if let ClientSlot::Live(tx) = &*client
+                    && let Ok(line) = encode_engine(&message)
+                {
+                    let _ = tx.send(line);
+                }
+            }
+            node::NodeEvent::Query(answer) => {
+                self.answer_query(*answer);
+            }
         }
+    }
+
+    /// Combines node-side query facts with remembered server state and sends the whole answer atomically
+    /// under `self.client` so no live line can interleave between its parts.
+    fn answer_query(&self, answer: node::QueryAnswer) {
+        let client = self.client.lock().unwrap();
+        let ClientSlot::Live(tx) = &*client else {
+            return;
+        };
+        let lines = {
+            let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+            build_query_lines(&retained, answer)
+        };
+        for msg in lines {
+            if let Ok(line) = encode_engine(&msg) {
+                let _ = tx.send(line);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_query_lines(&self, answer: node::QueryAnswer) -> Vec<EngineMessage> {
+        let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
+        build_query_lines(&retained, answer)
     }
 
     pub fn forward(&self, report: &impl node::ReportView) {
         let (msg, snapshot) = report.parts();
         let client = self.client.lock().unwrap();
+        let live = match &*client {
+            ClientSlot::Live(tx) => Some(tx),
+            ClientSlot::None | ClientSlot::Waiting(_) => None,
+        };
         {
             let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-            if client.is_none()
+            if live.is_none()
                 && let EngineMessage::OrderEvent {
                     client_order_id,
                     event: tickbrew_proto::OrderEventKind::Denied,
@@ -291,18 +598,11 @@ impl Shared {
             if let Some(snapshot) = snapshot {
                 retained.keep(snapshot);
             }
-            // Simulated accounts replay nothing: their positions come from orders the connected Gateway saw.
-            if let EngineMessage::PositionEvent { account, .. } = msg
-                && self
-                    .accounts
-                    .iter()
-                    .any(|a| a.ctrader && a.name == *account)
-            {
-                retained.keep_position(msg);
-            }
         }
-        if !matches!(msg, EngineMessage::OrderSnapshot { .. })
-            && let Some(tx) = client.as_ref()
+        if !matches!(
+            msg,
+            EngineMessage::OrderSnapshot { .. } | EngineMessage::ReplayDone
+        ) && let Some(tx) = live
             && let Ok(line) = encode_engine(msg)
         {
             let _ = tx.send(line);
@@ -427,11 +727,12 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     result
 }
 
-fn hello(config: &EngineConfig) -> EngineMessage {
+fn hello(config: &EngineConfig, run_id: &str) -> EngineMessage {
     EngineMessage::Hello {
         engine: "tickbrew-engine".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         nautilus: NAUTILUS_VERSION.into(),
+        run_id: run_id.to_owned(),
         accounts: config.account_infos(),
         instruments: config.instrument_infos(),
     }
@@ -443,7 +744,7 @@ struct ConnectionGuard(Arc<Shared>);
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.client.lock().unwrap_or_else(|e| e.into_inner()) = ClientSlot::None;
         if !self.0.fault_fired.load(Ordering::SeqCst) {
             self.0.busy.store(false, Ordering::SeqCst);
         }
@@ -550,7 +851,7 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> std::io::Resul
 }
 
 async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
-    let (read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     // Aborted when this connection ends or its task is dropped (for example when `run` returns), so the
     // detached writer never outlives the connection.
@@ -567,28 +868,71 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
         let _ = write_half.shutdown().await;
     }));
 
-    // `hello` is queued before the connection is registered for quotes and order events.
-    if let Ok(line) = encode_engine(&hello(&shared.config)) {
+    // `hello` is queued at once, before waiting on the barrier.
+    if let Ok(line) = encode_engine(&hello(&shared.config, &shared.run_id)) {
         let _ = tx.send(line);
     }
+
+    // Pass a mark through the node command queue and output forwarder before taking the replay and
+    // registering the client for live lines. Bytes sent by the client meanwhile are buffered without loss
+    // and processed after `replay_done`.
+    *shared.client.lock().unwrap() = ClientSlot::Waiting(tx.clone());
+    let (reply, mut barrier_rx) = tokio::sync::oneshot::channel();
+    if shared
+        .node
+        .send(NodeCommand::ReplayBarrier { reply })
+        .is_err()
     {
-        // Replay and registration happen under the lock `forward` takes, so no report is missed or doubled.
-        let mut client = shared.client.lock().unwrap();
-        let retained = shared.retained.lock().unwrap_or_else(|e| e.into_inner());
-        for msg in retained.replay() {
-            if let Ok(line) = encode_engine(msg) {
-                let _ = tx.send(line);
+        *shared.client.lock().unwrap() = ClientSlot::None;
+        drop(tx);
+        let mut writer = writer;
+        let _ = (&mut writer.0).await;
+        return;
+    }
+
+    let mut pre_read = Vec::new();
+    let mut read_buf = [0u8; 4096];
+    let mut read_eof = false;
+    let mut abort_connection = false;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut barrier_rx => {
+                if res.is_err() {
+                    abort_connection = true;
+                }
+                break;
+            }
+            read = read_half.read(&mut read_buf), if !read_eof && pre_read.len() <= MAX_LINE_BYTES => {
+                match read {
+                    Ok(0) | Err(_) => {
+                        if pre_read.is_empty() {
+                            abort_connection = true;
+                            break;
+                        }
+                        read_eof = true;
+                    }
+                    Ok(n) => pre_read.extend_from_slice(&read_buf[..n]),
+                }
             }
         }
-        *client = Some(tx.clone());
+    }
+    if abort_connection {
+        *shared.client.lock().unwrap() = ClientSlot::None;
+        drop(tx);
+        let mut writer = writer;
+        let _ = (&mut writer.0).await;
+        return;
     }
 
     let send = |msg: &EngineMessage| {
+        let _guard = shared.client.lock().unwrap();
         if let Ok(line) = encode_engine(msg) {
             let _ = tx.send(line);
         }
     };
-    let mut reader = BufReader::new(read_half);
+    let tail = read_half.take(if read_eof { 0 } else { u64::MAX });
+    let mut reader = BufReader::new(std::io::Cursor::new(pre_read).chain(tail));
     loop {
         // A buffered burst never touches the socket, so tokio's cooperative budget would not force
         // this task off the current-thread runtime. Spend one budget unit per line: the task yields
@@ -619,12 +963,29 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
         }
         match decode_gateway(&line) {
             Err(e) => {
+                record_decode_refusal(shared, &line, &e);
                 send(&e.to_message());
                 if e.closes_connection() {
                     break;
                 }
             }
             Ok(GatewayMessage::Ping { nonce }) => send(&EngineMessage::Pong { nonce }),
+            Ok(GatewayMessage::QueryCommand {
+                command_id,
+                account,
+            }) => {
+                shared.log_command(&line);
+                if shared
+                    .node
+                    .send(NodeCommand::QueryCommand {
+                        command_id,
+                        account,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
             Ok(msg @ GatewayMessage::SetAccountSettings { .. }) => {
                 if !handle_settings(shared, &line, msg, &send).await {
                     break;
@@ -645,11 +1006,247 @@ async fn handle_connection(stream: UnixStream, shared: &Arc<Shared>) {
             }
         }
     }
-    *shared.client.lock().unwrap() = None;
+    *shared.client.lock().unwrap() = ClientSlot::None;
     drop(tx);
     // Let the writer drain what is queued and shut the socket down; the guard aborts it if we are dropped.
     let mut writer = writer;
     let _ = (&mut writer.0).await;
+}
+
+/// Assembles the ordered wire lines answering a `query_command`:
+/// `netting_plan` -> `conversion` -> `order_snapshot` -> `netting_status` -> `command_status`.
+fn build_query_lines(retained: &Retained, answer: node::QueryAnswer) -> Vec<EngineMessage> {
+    if answer.other_account {
+        return vec![EngineMessage::CommandStatus {
+            command_id: answer.command_id,
+            account: answer.account,
+            state: CommandState::NotReceived,
+            code: None,
+            message: None,
+        }];
+    }
+    if answer.wrong_kind {
+        return vec![EngineMessage::Error {
+            command_id: Some(answer.command_id),
+            code: ErrorCode::InvalidState,
+            message: "query_command applies only to submit_order, close_position and keep_side"
+                .into(),
+        }];
+    }
+
+    let key = node::command_key(&answer.command_id);
+    let entry = (!answer.is_market_query)
+        .then(|| retained.remembered.get(&key))
+        .flatten();
+    let plans: Vec<EngineMessage> = entry
+        .map(|e| {
+            e.netting_plans
+                .iter()
+                .filter(|m| {
+                    matches!(m, EngineMessage::NettingPlan { account, .. } if account == &answer.account)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let conversions: Vec<EngineMessage> = entry
+        .map(|e| {
+            e.conversions
+                .iter()
+                .filter(|m| {
+                    matches!(m, EngineMessage::Conversion { account, .. } if account == &answer.account)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_command_data = !answer.snapshots.is_empty()
+        || answer.in_progress
+        || answer.reserved_for_account
+        || !plans.is_empty()
+        || !conversions.is_empty();
+
+    if has_command_data {
+        let mut lines = Vec::new();
+        // 1. netting_plan lines
+        let plan_leg_order: Vec<String> = plans
+            .iter()
+            .flat_map(|p| match p {
+                EngineMessage::NettingPlan { legs, .. } => legs
+                    .iter()
+                    .map(|l| l.client_order_id.clone())
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        lines.extend(plans);
+        // 2. conversion lines of a stop
+        lines.extend(conversions);
+        // 3. order_snapshot lines (ordered by plan leg order when a plan exists)
+        let mut snapshots = answer.snapshots;
+        if !plan_leg_order.is_empty() {
+            snapshots.sort_by_key(|m| match m {
+                EngineMessage::OrderSnapshot {
+                    client_order_id, ..
+                } => plan_leg_order
+                    .iter()
+                    .position(|id| id == client_order_id)
+                    .unwrap_or(usize::MAX),
+                _ => usize::MAX,
+            });
+        }
+        let has_snapshots = !snapshots.is_empty();
+        lines.extend(snapshots);
+        // 4. netting_status when a leg is unknown or was not sent, or the plan stopped
+        if let Some(status) = entry
+            .and_then(|e| e.netting_status.as_ref())
+            .filter(|s| s.account == answer.account)
+        {
+            let legs: Vec<tickbrew_proto::NettingStatusLeg> = status
+                .legs
+                .iter()
+                .filter(|leg| {
+                    leg.status == NettingLegStatus::NotSent
+                        || !answer
+                            .closed_orders
+                            .iter()
+                            .any(|closed| closed == &leg.client_order_id)
+                })
+                .cloned()
+                .collect();
+            if !legs.is_empty() || status.stopped.is_some() {
+                lines.push(EngineMessage::NettingStatus {
+                    command_id: status.command_id.clone(),
+                    account: status.account.clone(),
+                    legs,
+                    stopped: status.stopped.clone(),
+                    ts_event: status.ts_event,
+                });
+            }
+        }
+        // 5. command_status
+        let state = if answer.in_progress
+            || (answer.reserved_for_account && !has_snapshots && lines.is_empty())
+        {
+            CommandState::InProgress
+        } else {
+            CommandState::Done
+        };
+        lines.push(EngineMessage::CommandStatus {
+            command_id: answer.command_id,
+            account: answer.account,
+            state,
+            code: None,
+            message: None,
+        });
+        return lines;
+    }
+
+    if let Some(settings_acc) = entry.and_then(|e| e.settings_account.as_deref()) {
+        return if settings_acc == answer.account {
+            vec![EngineMessage::Error {
+                command_id: Some(answer.command_id),
+                code: ErrorCode::InvalidState,
+                message: "query_command applies only to submit_order, close_position and keep_side"
+                    .into(),
+            }]
+        } else {
+            vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }]
+        };
+    }
+
+    if let Some(refusal) = entry.and_then(|e| e.refusal.as_ref()) {
+        if !refusal.scope.matches(&answer.account) {
+            return vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::NotReceived,
+                code: None,
+                message: None,
+            }];
+        }
+        return match refusal.kind {
+            RememberedKind::Other => vec![EngineMessage::Error {
+                command_id: Some(answer.command_id),
+                code: ErrorCode::InvalidState,
+                message: "query_command applies only to submit_order, close_position and keep_side"
+                    .into(),
+            }],
+            RememberedKind::Queryable => vec![EngineMessage::CommandStatus {
+                command_id: answer.command_id,
+                account: answer.account,
+                state: CommandState::Refused,
+                code: Some(refusal.code),
+                message: Some(refusal.message.clone()),
+            }],
+        };
+    }
+
+    vec![EngineMessage::CommandStatus {
+        command_id: answer.command_id,
+        account: answer.account,
+        state: CommandState::NotReceived,
+        code: None,
+        message: None,
+    }]
+}
+
+/// Records a decode-level refusal of a non-query command when its `command_id` is not already reserved.
+fn record_decode_refusal(shared: &Arc<Shared>, line: &str, err: &tickbrew_proto::DecodeError) {
+    let Some(ref id) = err.command_id else {
+        return;
+    };
+    let obj = serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        });
+    let ty = obj
+        .as_ref()
+        .and_then(|m| m.get("type"))
+        .and_then(serde_json::Value::as_str);
+    if ty == Some("query_command") {
+        return;
+    }
+    if shared
+        .registry()
+        .commands
+        .contains_key(&node::command_key(id))
+    {
+        return;
+    }
+    let kind = match ty {
+        Some("submit_order" | "close_position" | "keep_side") => RememberedKind::Queryable,
+        _ => RememberedKind::Other,
+    };
+    let scope = match ty {
+        Some("panic_close") => obj
+            .as_ref()
+            .and_then(|m| m.get("accounts"))
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .map_or(RefusalScope::Any, RefusalScope::Many),
+        _ => obj
+            .as_ref()
+            .and_then(|m| m.get("account"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|a| !a.is_empty())
+            .map_or(RefusalScope::Any, |a| RefusalScope::One(a.to_owned())),
+    };
+    shared.record_refusal(id, scope, kind, err.code, &err.message);
 }
 
 /// Handles a decoded `submit_order`. Returns `false` when the fault switch fired.
@@ -682,6 +1279,13 @@ fn handle_submit(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Queryable,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -860,7 +1464,7 @@ fn handle_command(
         GatewayMessage::SetAccountSettings { .. } => {
             unreachable!("settings use the asynchronous path")
         }
-        GatewayMessage::Ping { .. } => true,
+        GatewayMessage::QueryCommand { .. } | GatewayMessage::Ping { .. } => true,
     }
 }
 
@@ -883,9 +1487,25 @@ async fn handle_settings(
         unreachable!()
     };
     let prepared = shared.settings.lock().unwrap().prepare(&account, &settings);
+    let record_settings_refusal = |code, message: &str| {
+        if !shared
+            .registry()
+            .commands
+            .contains_key(&node::command_key(&command_id))
+        {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                code,
+                message,
+            );
+        }
+    };
     let candidate = match prepared {
         Ok(candidate) => candidate,
         Err((code, message)) => {
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -909,6 +1529,7 @@ async fn handle_settings(
     match received.await {
         Ok(Ok(())) => {}
         Ok(Err((code, message))) => {
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -954,6 +1575,7 @@ async fn handle_settings(
             if received.await.is_err() {
                 return false;
             }
+            record_settings_refusal(code, &message);
             send(&EngineMessage::Error {
                 command_id: Some(command_id),
                 code,
@@ -998,11 +1620,19 @@ fn repeat_before_target(
         .get(&node::command_key(order_command_id))
     {
         if owner == account && kind != CommandKind::Submit && !registry.commands.contains_key(key) {
+            let message =
+                "cancel_order and modify_order cannot change a released netting intent".to_owned();
+            shared.record_refusal(
+                command_id,
+                RefusalScope::One(account.to_owned()),
+                RememberedKind::Other,
+                ErrorCode::InvalidState,
+                &message,
+            );
             send(&EngineMessage::Error {
                 command_id: Some(command_id.to_owned()),
                 code: ErrorCode::InvalidState,
-                message: "cancel_order and modify_order cannot change a released netting intent"
-                    .into(),
+                message,
             });
             return true;
         }
@@ -1066,14 +1696,23 @@ fn answer_repeat(
 /// command of the same kind already in flight is `invalid_state`. Atomic with the idempotency check.
 #[allow(clippy::too_many_arguments)]
 fn reserve(
+    shared: &Arc<Shared>,
     registry: &mut node::Registry,
     key: &str,
     kind: CommandKind,
+    account: &str,
     client_order_id: &str,
     command_id: &str,
     send: &dyn Fn(&EngineMessage),
 ) -> bool {
     let state_error = |message: String| {
+        shared.record_refusal(
+            command_id,
+            RefusalScope::One(account.to_owned()),
+            RememberedKind::Other,
+            ErrorCode::InvalidState,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.to_owned()),
             code: ErrorCode::InvalidState,
@@ -1081,10 +1720,18 @@ fn reserve(
         });
     };
     let Some(record) = registry.orders.get_mut(client_order_id) else {
+        let message = format!("order {client_order_id} is not known");
+        shared.record_refusal(
+            command_id,
+            RefusalScope::One(account.to_owned()),
+            RememberedKind::Other,
+            ErrorCode::UnknownOrder,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.to_owned()),
             code: ErrorCode::UnknownOrder,
-            message: format!("order {client_order_id} is not known"),
+            message,
         });
         return false;
     };
@@ -1149,7 +1796,14 @@ fn handle_external_cancel(
     if !admit(shared, raw) {
         return false;
     }
-    let error = |code, message| {
+    let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1238,20 +1892,38 @@ fn handle_cancel(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
             message,
         });
     };
+    let key = node::command_key(&command_id);
     let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
+        let message = format!("account {account} is not configured");
+        if !shared.registry().commands.contains_key(&key) {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                ErrorCode::UnknownAccount,
+                &message,
+            );
+        }
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code: ErrorCode::UnknownAccount,
+            message,
+        });
         return true;
     };
-    let key = node::command_key(&command_id);
     if repeat_before_target(
         shared,
         &key,
@@ -1280,9 +1952,11 @@ fn handle_cancel(
             &command_id,
             send,
         ) || !reserve(
+            shared,
             &mut registry,
             &key,
             CommandKind::Cancel,
+            &account,
             &client_order_id,
             &command_id,
             send,
@@ -1343,6 +2017,13 @@ fn handle_close_position(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Queryable,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1387,10 +2068,11 @@ fn handle_close_position(
                     duplicate: true,
                 });
             } else {
-                error(
-                    ErrorCode::InvalidValue,
-                    "command_id is already used by another command".into(),
-                );
+                send(&EngineMessage::Error {
+                    command_id: Some(command_id.clone()),
+                    code: ErrorCode::InvalidValue,
+                    message: "command_id is already used by another command".into(),
+                });
             }
             return true;
         }
@@ -1493,6 +2175,13 @@ fn handle_panic_close(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::Many(accounts.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
@@ -1515,10 +2204,11 @@ fn handle_panic_close(
                     duplicate: true,
                 });
             } else {
-                error(
-                    ErrorCode::InvalidValue,
-                    "command_id is already used by another command".into(),
-                );
+                send(&EngineMessage::Error {
+                    command_id: Some(command_id.clone()),
+                    code: ErrorCode::InvalidValue,
+                    message: "command_id is already used by another command".into(),
+                });
             }
             return true;
         }
@@ -1585,20 +2275,38 @@ fn handle_modify(
         return false;
     }
     let error = |code, message: String| {
+        shared.record_refusal(
+            &command_id,
+            RefusalScope::One(account.clone()),
+            RememberedKind::Other,
+            code,
+            &message,
+        );
         send(&EngineMessage::Error {
             command_id: Some(command_id.clone()),
             code,
             message,
         });
     };
+    let key = node::command_key(&command_id);
     let Some(account_def) = shared.accounts.iter().find(|a| a.name == account).cloned() else {
-        error(
-            ErrorCode::UnknownAccount,
-            format!("account {account} is not configured"),
-        );
+        let message = format!("account {account} is not configured");
+        if !shared.registry().commands.contains_key(&key) {
+            shared.record_refusal(
+                &command_id,
+                RefusalScope::One(account.clone()),
+                RememberedKind::Other,
+                ErrorCode::UnknownAccount,
+                &message,
+            );
+        }
+        send(&EngineMessage::Error {
+            command_id: Some(command_id.clone()),
+            code: ErrorCode::UnknownAccount,
+            message,
+        });
         return true;
     };
-    let key = node::command_key(&command_id);
     if repeat_before_target(
         shared,
         &key,
@@ -1675,9 +2383,11 @@ fn handle_modify(
             &command_id,
             send,
         ) || !reserve(
+            shared,
             &mut registry,
             &key,
             CommandKind::Modify,
+            &account,
             &client_order_id,
             &command_id,
             send,
@@ -2476,9 +3186,25 @@ mod replay_tests {
         out
     }
 
+    /// Drives `NodeCommand::ReplayBarrier` through `forward_report` for tests without a real node.
+    fn spawn_barrier_node(shared: &Arc<Shared>, mut rx: mpsc::UnboundedReceiver<NodeCommand>) {
+        let shared = Arc::clone(shared);
+        tokio::spawn(async move {
+            while let Some(cmd) = rx.recv().await {
+                if let NodeCommand::ReplayBarrier { reply } = cmd {
+                    shared.forward_report(node::NodeReport {
+                        message: EngineMessage::ReplayDone,
+                        snapshot: None,
+                        acknowledgement: Some(reply),
+                    });
+                }
+            }
+        });
+    }
+
     #[tokio::test]
     async fn a_retained_account_update_is_sent_again_right_after_hello_on_a_new_connection() {
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let shared = Shared::new(
             EngineConfig::dev(),
@@ -2489,6 +3215,7 @@ mod replay_tests {
             exit_tx,
         )
         .unwrap();
+        spawn_barrier_node(&shared, node_rx);
         // Announced while nobody is connected, then updated: only the last announcement of the id is kept.
         shared.forward(&update("1"));
         shared.forward(&update("10161651"));
@@ -2508,7 +3235,7 @@ mod replay_tests {
 
     #[tokio::test]
     async fn the_newest_account_link_is_sent_after_the_account_update_on_a_new_connection() {
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let shared = Shared::new(
             EngineConfig::dev(),
@@ -2519,6 +3246,7 @@ mod replay_tests {
             exit_tx,
         )
         .unwrap();
+        spawn_barrier_node(&shared, node_rx);
         let link = |state, connected| EngineMessage::AccountLink {
             account: "CT-1".into(),
             state,
@@ -2540,7 +3268,7 @@ mod replay_tests {
     #[tokio::test]
     async fn external_replay_keeps_working_only_after_order_snapshot_for_both_account_kinds() {
         for account in ["SIM-001", "CT-1"] {
-            let (node_tx, _node_rx) = mpsc::unbounded_channel();
+            let (node_tx, node_rx) = mpsc::unbounded_channel();
             let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
             let shared = Shared::new(
                 EngineConfig::dev(),
@@ -2551,6 +3279,7 @@ mod replay_tests {
                 exit_tx,
             )
             .unwrap();
+            spawn_barrier_node(&shared, node_rx);
             let make = |id: &str, state: &str, ts: u64| {
                 tickbrew_proto::decode_engine(&format!(
                 r#"{{"v":1,"type":"external_order","account":"{account}","symbol":"SYN","order_id":"{id}","venue_order_id":null,"owner":"external","side":"buy","order_type":"trailing_stop_market","quantity":"2","filled_qty":"0","price":null,"trigger_price":"50","state":"{state}","reduce_only":true,"cancel":null,"ts_event":{ts}}}"#
@@ -2572,7 +3301,7 @@ mod replay_tests {
 
     #[tokio::test]
     async fn open_order_snapshots_follow_retained_messages_and_closed_orders_disappear() {
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let mut config = EngineConfig::dev();
         config.ctrader.push(tickbrew_proto::config::CtraderConfig {
@@ -2584,6 +3313,7 @@ mod replay_tests {
         });
         let shared =
             Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
+        spawn_barrier_node(&shared, node_rx);
         let snapshot = tickbrew_proto::decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"50.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":2}"#).unwrap();
         shared.forward(&snapshot);
         let mut other = snapshot.clone();
@@ -2624,17 +3354,18 @@ mod replay_tests {
             *status = tickbrew_proto::OrderStatus::Canceled;
         }
         shared.forward(&closed);
-        let lines = first_lines(&shared, 8).await;
+        let lines = first_lines(&shared, 9).await;
         assert_eq!(lines[4], default_settings("CT-1"));
         assert_eq!(lines[5], default_settings("SIM-001"));
         assert_eq!(lines[6], default_settings("SIM-002"));
         assert!(
             matches!(&lines[7], EngineMessage::OrderSnapshot { command_id, .. } if command_id == "cmd2")
         );
+        assert_eq!(lines[8], EngineMessage::ReplayDone);
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(200),
-                first_lines(&shared, 9)
+                first_lines(&shared, 10)
             )
             .await
             .is_err()
@@ -2644,7 +3375,7 @@ mod replay_tests {
     #[tokio::test]
     async fn restart_denial_replays_snapshot_then_event_beside_open_sibling() {
         for sibling in [false, true] {
-            let (node_tx, _) = mpsc::unbounded_channel();
+            let (node_tx, node_rx) = mpsc::unbounded_channel();
             let (exit_tx, _) = mpsc::unbounded_channel();
             let shared = Shared::new(
                 EngineConfig::dev(),
@@ -2655,6 +3386,7 @@ mod replay_tests {
                 exit_tx,
             )
             .unwrap();
+            spawn_barrier_node(&shared, node_rx);
             let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"released","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"ts_event":2,"ts_init":2}"#).unwrap();
             shared.forward_report(node::NodeReport {
                 message: snapshot.clone(),
@@ -2681,19 +3413,31 @@ mod replay_tests {
                 acknowledgement: None,
             });
             for _ in 0..2 {
-                let lines = first_lines(&shared, 5 + usize::from(sibling)).await;
+                let lines = first_lines(&shared, 6 + usize::from(sibling)).await;
                 let primary: Vec<_> = lines.iter().filter(|m| matches!(m, EngineMessage::OrderSnapshot {client_order_id,..} | EngineMessage::OrderEvent {client_order_id,..} if client_order_id == "primary")).cloned().collect();
                 assert_eq!(primary, vec![snapshot.clone(), event.clone()]);
                 if sibling {
                     assert!(lines.iter().any(|m| matches!(m, EngineMessage::OrderSnapshot { client_order_id, .. } if client_order_id == "close")));
                 }
+                assert_eq!(
+                    lines.last(),
+                    Some(&EngineMessage::ReplayDone),
+                    "replay_done must follow restart denials"
+                );
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|m| matches!(m, EngineMessage::ReplayDone))
+                        .count(),
+                    1
+                );
             }
         }
     }
 
     #[tokio::test]
     async fn an_order_report_delivers_one_live_event_and_replays_only_its_latest_state() {
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let shared = Shared::new(
             EngineConfig::dev(),
@@ -2704,6 +3448,7 @@ mod replay_tests {
             exit_tx,
         )
         .unwrap();
+        spawn_barrier_node(&shared, node_rx);
         let snapshot = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"limit","quantity":"1","price":"51.00","trigger_price":null,"status":"accepted","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":2,"ts_init":2}"#).unwrap();
         let event = decode_engine(r#"{"v":1,"type":"order_event","event":"updated","status":"accepted","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","quantity":"1","price":"51.00","ts_event":2,"ts_init":2}"#).unwrap();
         let (socket, peer) = UnixStream::pair().unwrap();
@@ -2721,6 +3466,9 @@ mod replay_tests {
             reader.read_line(&mut line).await.unwrap();
             assert_eq!(decode_engine(&line).unwrap(), default_settings(account));
         }
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(decode_engine(&line).unwrap(), EngineMessage::ReplayDone);
         shared.forward(&node::NodeReport {
             message: event.clone(),
             snapshot: Some(snapshot),
@@ -2740,16 +3488,17 @@ mod replay_tests {
             "no live snapshot or duplicate event"
         );
         task.abort();
-        let lines = first_lines(&shared, 4).await;
+        let lines = first_lines(&shared, 5).await;
         assert_eq!(lines[1], default_settings("SIM-001"));
         assert_eq!(lines[2], default_settings("SIM-002"));
         assert!(
             matches!(&lines[3], EngineMessage::OrderSnapshot { price, ts_event: 2, ts_init: 2, .. } if price.as_deref() == Some("51.00"))
         );
+        assert_eq!(lines[4], EngineMessage::ReplayDone);
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(100),
-                first_lines(&shared, 5)
+                first_lines(&shared, 6)
             )
             .await
             .is_err(),
@@ -2780,9 +3529,8 @@ mod replay_tests {
     }
 
     #[tokio::test]
-    async fn the_positions_a_venue_reconciled_before_any_connection_are_replayed_and_simulated_ones_are_not()
-     {
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+    async fn the_positions_of_both_venue_and_simulated_accounts_are_replayed() {
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let mut config = EngineConfig::dev();
         config.ctrader.push(tickbrew_proto::config::CtraderConfig {
@@ -2794,12 +3542,13 @@ mod replay_tests {
         });
         let shared =
             Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
+        spawn_barrier_node(&shared, node_rx);
         use tickbrew_proto::PositionSide::{Long, Short};
         shared.forward(&position("CT-1", "701", Long));
         shared.forward(&position("CT-1", "702", Short));
         shared.forward(&position("CT-1", "701", Short));
         shared.forward(&position("SIM-001", "SYN.SIM1", Long));
-        let lines = first_lines(&shared, 6).await;
+        let lines = first_lines(&shared, 8).await;
         assert!(matches!(lines[0], EngineMessage::Hello { .. }));
         assert_eq!(
             lines[1],
@@ -2807,22 +3556,23 @@ mod replay_tests {
             "the last event of each position"
         );
         assert_eq!(lines[2], position("CT-1", "702", Short));
-        assert_eq!(lines[3], default_settings("CT-1"));
-        assert_eq!(lines[4], default_settings("SIM-001"));
-        assert_eq!(lines[5], default_settings("SIM-002"));
-        // The simulated position is not among them: the next line would never come.
+        assert_eq!(lines[3], position("SIM-001", "SYN.SIM1", Long));
+        assert_eq!(lines[4], default_settings("CT-1"));
+        assert_eq!(lines[5], default_settings("SIM-001"));
+        assert_eq!(lines[6], default_settings("SIM-002"));
+        assert_eq!(lines[7], EngineMessage::ReplayDone);
         let more = tokio::time::timeout(
             std::time::Duration::from_millis(300),
-            first_lines(&shared, 7),
+            first_lines(&shared, 9),
         )
         .await;
-        assert!(more.is_err(), "a simulated position was replayed");
+        assert!(more.is_err(), "no line follows replay_done");
     }
 
     #[tokio::test]
     async fn a_netting_cycle_that_closed_is_not_overwritten_by_the_next_one_of_the_same_id() {
         use tickbrew_proto::{PositionEventKind, PositionSide::Long};
-        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let mut config = EngineConfig::dev();
         config.ctrader.push(tickbrew_proto::config::CtraderConfig {
@@ -2834,6 +3584,7 @@ mod replay_tests {
         });
         let shared =
             Shared::new(config, node_tx, Commands::default(), None, None, exit_tx).unwrap();
+        spawn_barrier_node(&shared, node_rx);
         let cycle = |event, ts_opened, ts_closed| {
             let mut msg = position("CT-1", "701", Long);
             if let EngineMessage::PositionEvent {
@@ -2858,7 +3609,7 @@ mod replay_tests {
     }
     #[tokio::test]
     async fn virtual_cycles_replay_in_order_for_all_accounts_and_raw_keeps_only_closed() {
-        let (tx, _rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let (exit, _) = mpsc::unbounded_channel();
         let mut config = EngineConfig::dev();
         config.ctrader.push(tickbrew_proto::config::CtraderConfig {
@@ -2869,6 +3620,7 @@ mod replay_tests {
             url: None,
         });
         let shared = Shared::new(config, tx, Commands::default(), None, None, exit).unwrap();
+        spawn_barrier_node(&shared, rx);
         let cycle = |account: &str, opened: u64, state: &str| {
             tickbrew_proto::decode_engine(
             &serde_json::json!({"v":1,"type":"virtual_position","account":account,"symbol":"EURUSD",
@@ -2998,6 +3750,16 @@ mod settings_tests {
                             },
                         );
                     }
+                    NodeCommand::ReplayBarrier { reply } => {
+                        let _ = output.send(
+                            node::NodeReport {
+                                message: EngineMessage::ReplayDone,
+                                snapshot: None,
+                                acknowledgement: Some(reply),
+                            }
+                            .into(),
+                        );
+                    }
                     other => panic!("unexpected command: {other:?}"),
                 }
             }
@@ -3011,7 +3773,7 @@ mod settings_tests {
     ) -> Vec<EngineMessage> {
         let raw = serde_json::json!({"v":1,"type":"set_account_settings","command_id":ID,"account":account,"settings":values.iter().map(|(k,v)|(k.to_string(),v.to_string())).collect::<BTreeMap<_,_>>()}).to_string();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        *shared.client.lock().unwrap() = Some(tx.clone());
+        *shared.client.lock().unwrap() = ClientSlot::Live(tx.clone());
         assert!(
             handle_settings(shared, &raw, decode_gateway(&raw).unwrap(), &|m| {
                 tx.send(encode_engine(m).unwrap()).unwrap();
@@ -3192,6 +3954,24 @@ mod settings_order_tests {
         (n != 0).then(|| decode_engine(&line).unwrap())
     }
 
+    async fn pass_barrier(
+        shared: &Arc<Shared>,
+        commands: &mut mpsc::UnboundedReceiver<NodeCommand>,
+    ) {
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(3), commands.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected replay barrier");
+        };
+        shared.forward_report(node::NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply),
+        });
+    }
+
     #[tokio::test]
     async fn settings_dropped_forwarder_ends_connection() {
         let (node, mut commands) = mpsc::unbounded_channel();
@@ -3210,9 +3990,15 @@ mod settings_order_tests {
         let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
         let (read, mut write) = peer.into_split();
         let mut read = BufReader::new(read);
-        for _ in 0..=shared.accounts.len() {
+        assert!(matches!(
+            line(&mut read).await,
+            Some(EngineMessage::Hello { .. })
+        ));
+        pass_barrier(&shared, &mut commands).await;
+        for _ in 0..shared.accounts.len() {
             assert!(line(&mut read).await.is_some());
         }
+        assert_eq!(line(&mut read).await, Some(EngineMessage::ReplayDone));
         write
             .write_all(format!("{SET}\n").as_bytes())
             .await
@@ -3322,9 +4108,15 @@ mod settings_order_tests {
             let connection = tokio::spawn(async move { handle_connection(socket, &owner).await });
             let (read, mut write) = peer.into_split();
             let mut read = BufReader::new(read);
-            for _ in 0..=shared.accounts.len() {
+            assert!(matches!(
+                line(&mut read).await,
+                Some(EngineMessage::Hello { .. })
+            ));
+            pass_barrier(&shared, &mut commands).await;
+            for _ in 0..shared.accounts.len() {
                 assert!(line(&mut read).await.is_some());
             }
+            assert_eq!(line(&mut read).await, Some(EngineMessage::ReplayDone));
             write
                 .write_all(
                     format!("{SET}\n{{\"v\":1,\"type\":\"ping\",\"nonce\":88}}\n").as_bytes(),
@@ -3395,6 +4187,7 @@ mod settings_order_tests {
                 line(&mut read).await,
                 Some(EngineMessage::Hello { .. })
             ));
+            pass_barrier(&shared, &mut commands).await;
             for _ in &shared.accounts {
                 let m = line(&mut read).await.unwrap();
                 assert!(matches!(
@@ -3412,6 +4205,7 @@ mod settings_order_tests {
                     assert_eq!(settings, candidate);
                 }
             }
+            assert_eq!(line(&mut read).await, Some(EngineMessage::ReplayDone));
             write.shutdown().await.unwrap();
             assert_eq!(line(&mut read).await, None);
             connection.await.unwrap();
@@ -3442,6 +4236,7 @@ mod settings_order_tests {
             line(&mut read).await,
             Some(EngineMessage::Hello { .. })
         ));
+        pass_barrier(&shared, &mut commands).await;
         for _ in &shared.accounts {
             assert!(matches!(
                 line(&mut read).await,
@@ -3451,6 +4246,7 @@ mod settings_order_tests {
                 })
             ));
         }
+        assert_eq!(line(&mut read).await, Some(EngineMessage::ReplayDone));
         let after = SUBMIT.replace("5b01", "5b03");
         write
             .write_all(format!("{SUBMIT}\n{SET}\n{after}\n").as_bytes())
@@ -3483,11 +4279,14 @@ mod settings_order_tests {
             }
         });
         output
-            .send(node::NodeReport {
-                message: EngineMessage::Pong { nonce: 441 },
-                snapshot: None,
-                acknowledgement: None,
-            })
+            .send(
+                node::NodeReport {
+                    message: EngineMessage::Pong { nonce: 441 },
+                    snapshot: None,
+                    acknowledgement: None,
+                }
+                .into(),
+            )
             .unwrap();
         reply.send(Ok(())).unwrap();
         let Some(NodeCommand::FinishSettings {
@@ -3538,8 +4337,7 @@ mod settings_order_tests {
 
     #[tokio::test]
     async fn settings_closed_node_ends_connection_without_an_answer() {
-        let (node, commands) = mpsc::unbounded_channel();
-        drop(commands);
+        let (node, mut commands) = mpsc::unbounded_channel();
         let (exit, _) = mpsc::unbounded_channel();
         let shared = Shared::new(
             EngineConfig::dev(),
@@ -3552,8 +4350,9 @@ mod settings_order_tests {
         .unwrap();
         let (peer, socket) = UnixStream::pair().unwrap();
         let count = shared.accounts.len();
+        let owner = Arc::clone(&shared);
         let task = tokio::spawn(async move {
-            handle_connection(socket, &shared).await;
+            handle_connection(socket, &owner).await;
         });
         let (read, mut write) = peer.into_split();
         let mut read = BufReader::new(read);
@@ -3561,6 +4360,7 @@ mod settings_order_tests {
             line(&mut read).await,
             Some(EngineMessage::Hello { .. })
         ));
+        pass_barrier(&shared, &mut commands).await;
         for _ in 0..count {
             assert!(matches!(
                 line(&mut read).await,
@@ -3570,6 +4370,8 @@ mod settings_order_tests {
                 })
             ));
         }
+        assert_eq!(line(&mut read).await, Some(EngineMessage::ReplayDone));
+        drop(commands);
         write
             .write_all(format!("{SET}\n").as_bytes())
             .await
@@ -3619,5 +4421,795 @@ mod settings_order_tests {
             .collect();
         assert_eq!(positions, vec![(1, Some("virtual-SYN".into())), (3, None)]);
         assert_eq!(retained.virtuals.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn barrier_waits_for_node_before_replay_done() {
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let owner = Arc::clone(&shared);
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let task = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let (read, _write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(matches!(
+            line(&mut read).await,
+            Some(EngineMessage::Hello { .. })
+        ));
+        // Before the node handles the barrier, `replay_done` (and the replay) must not arrive.
+        let mut premature = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), read.read_line(&mut premature))
+                .await
+                .is_err(),
+            "replay arrived before the node passed the barrier: {premature:?}"
+        );
+        assert!(
+            node_rx.try_recv().is_ok(),
+            "expected barrier command on node channel"
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn simulated_positions_open_and_closed_are_replayed_in_order_and_indexed() {
+        use tickbrew_proto::{PositionEventKind, PositionSide};
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let make =
+            |account: &str, id: &str, event, side, qty: &str, opened: u64, closed: Option<u64>| {
+                EngineMessage::PositionEvent {
+                    owner: tickbrew_proto::Owner::Tickbrew,
+                    virtual_id: None,
+                    event,
+                    account: account.into(),
+                    symbol: "SYN".into(),
+                    position_id: id.into(),
+                    side,
+                    quantity: qty.into(),
+                    avg_px_open: "100.25".into(),
+                    venue_avg_px_open: None,
+                    avg_px_close: closed.map(|_| "100.50".into()),
+                    realized_pnl: "0.00".into(),
+                    currency: "USD".into(),
+                    ts_opened: opened,
+                    ts_closed: closed,
+                    ts_event: closed.unwrap_or(opened),
+                    ts_init: closed.unwrap_or(opened),
+                }
+            };
+        let open1 = make(
+            "SIM-001",
+            "P-1",
+            PositionEventKind::Opened,
+            PositionSide::Long,
+            "1",
+            10,
+            None,
+        );
+        let open2 = make(
+            "SIM-002",
+            "P-2",
+            PositionEventKind::Opened,
+            PositionSide::Long,
+            "2",
+            20,
+            None,
+        );
+        let closed1 = make(
+            "SIM-001",
+            "P-1",
+            PositionEventKind::Closed,
+            PositionSide::Flat,
+            "0",
+            10,
+            Some(30),
+        );
+        let changed2 = make(
+            "SIM-002",
+            "P-2",
+            PositionEventKind::Changed,
+            PositionSide::Long,
+            "3",
+            20,
+            None,
+        );
+        let reopened1 = make(
+            "SIM-001",
+            "P-1",
+            PositionEventKind::Opened,
+            PositionSide::Short,
+            "1",
+            40,
+            None,
+        );
+        for m in [&open1, &open2, &closed1, &changed2, &reopened1] {
+            shared.forward(m);
+        }
+        let positions: Vec<_> = shared
+            .retained
+            .lock()
+            .unwrap()
+            .replay()
+            .filter(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(positions, vec![closed1, changed2, reopened1]);
+    }
+
+    #[tokio::test]
+    async fn barrier_orders_prior_reports_live_events_and_buffered_client_lines() {
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let forward = Arc::clone(&shared);
+        let forwarder = tokio::spawn(async move {
+            while let Some(report) = out_rx.recv().await {
+                forward.forward_report(report);
+            }
+        });
+
+        let owner = Arc::clone(&shared);
+        let (peer, socket) = UnixStream::pair().unwrap();
+        let conn = tokio::spawn(async move { handle_connection(socket, &owner).await });
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+
+        assert!(matches!(
+            line(&mut read).await,
+            Some(EngineMessage::Hello { .. })
+        ));
+        // Client sends a ping while the barrier is still waiting; it must not be lost and must be
+        // answered only after `replay_done`.
+        write
+            .write_all(b"{\"v\":1,\"type\":\"ping\",\"nonce\":55}\n")
+            .await
+            .unwrap();
+
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected barrier command");
+        };
+
+        // Report before the barrier (from a prior command/event) must be in the replay; live quote
+        // queued right after the barrier must arrive once, after `replay_done`.
+        let balance_before = EngineMessage::AccountBalance {
+            account: "SIM-001".into(),
+            currency: "USD".into(),
+            balance: "999999.00".into(),
+            ts_event: 10,
+        };
+        let live_quote = EngineMessage::Quote {
+            symbol: "SYN".into(),
+            account: None,
+            bid: "100.00".into(),
+            ask: "100.25".into(),
+            bid_size: Some("10".into()),
+            ask_size: Some("10".into()),
+            ts_event: 20,
+            ts_init: Some(20),
+        };
+        out_tx
+            .send(node::NodeReport {
+                message: balance_before.clone(),
+                snapshot: None,
+                acknowledgement: None,
+            })
+            .unwrap();
+        out_tx
+            .send(node::NodeReport {
+                message: EngineMessage::ReplayDone,
+                snapshot: None,
+                acknowledgement: Some(reply),
+            })
+            .unwrap();
+        out_tx
+            .send(node::NodeReport {
+                message: live_quote.clone(),
+                snapshot: None,
+                acknowledgement: None,
+            })
+            .unwrap();
+
+        let mut received = Vec::new();
+        for _ in 0..6 {
+            received.push(line(&mut read).await.expect("expected line"));
+        }
+        assert_eq!(received[0], balance_before);
+        assert!(matches!(
+            received[1],
+            EngineMessage::AccountSettings {
+                command_id: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            received[2],
+            EngineMessage::AccountSettings {
+                command_id: None,
+                ..
+            }
+        ));
+        assert_eq!(received[3], EngineMessage::ReplayDone);
+        assert_eq!(received[4], live_quote);
+        assert_eq!(received[5], EngineMessage::Pong { nonce: 55 });
+
+        // Ensure no duplicate live event arrives.
+        let mut extra = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), read.read_line(&mut extra))
+                .await
+                .is_err(),
+            "unexpected extra line: {extra:?}"
+        );
+        drop(write);
+        conn.await.unwrap();
+        drop(out_tx);
+        forwarder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn barrier_ends_on_dead_node_and_releases_slot_when_client_leaves_during_wait() {
+        // 1. Node is gone before connection: hello then EOF (no replay_done), slot released.
+        let (node_tx, node_rx) = mpsc::unbounded_channel();
+        drop(node_rx);
+        let (exit_tx, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("dead.sock");
+        let listener = bind(&sock).unwrap();
+        let acceptor = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decode_engine(&first).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        let mut second = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut second))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "dead node must close without replay_done: {second:?}");
+        acceptor.abort();
+
+        // 2. Client disconnects while waiting on the barrier: single-client slot is released, and
+        // its stale barrier never completes a later client's replay prematurely.
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let sock2 = dir.path().join("leave.sock");
+        let listener = bind(&sock2).unwrap();
+        let acceptor = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
+
+        let client1 = UnixStream::connect(&sock2).await.unwrap();
+        let mut r1 = BufReader::new(client1);
+        let mut buf = String::new();
+        r1.read_line(&mut buf).await.unwrap();
+        assert!(matches!(
+            decode_engine(&buf).unwrap(),
+            EngineMessage::Hello { .. }
+        ));
+        let Some(NodeCommand::ReplayBarrier { reply: stale_reply }) =
+            tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected client 1 barrier");
+        };
+        drop(r1);
+
+        // Wait for the single-client slot to be released and connect client 2.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut r2 = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "single-client slot was never released after client 1 left during barrier"
+            );
+            let s = UnixStream::connect(&sock2).await.unwrap();
+            let mut r = BufReader::new(s);
+            let mut l = String::new();
+            r.read_line(&mut l).await.unwrap();
+            match decode_engine(&l).unwrap() {
+                EngineMessage::Error {
+                    code: ErrorCode::Busy,
+                    ..
+                } => tokio::time::sleep(Duration::from_millis(10)).await,
+                EngineMessage::Hello { .. } => break r,
+                other => panic!("unexpected greeting: {other:?}"),
+            }
+        };
+        let Some(NodeCommand::ReplayBarrier { reply: reply2 }) =
+            tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected client 2 barrier");
+        };
+
+        // Forwarding client 1's stale barrier must NOT complete client 2's replay.
+        shared.forward_report(node::NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(stale_reply),
+        });
+        let mut early = String::new();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), r2.read_line(&mut early))
+                .await
+                .is_err(),
+            "stale barrier completed client 2 early: {early:?}"
+        );
+
+        // Now complete client 2's own barrier.
+        shared.forward_report(node::NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply2),
+        });
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            let mut l = String::new();
+            tokio::time::timeout(Duration::from_secs(3), r2.read_line(&mut l))
+                .await
+                .unwrap()
+                .unwrap();
+            lines.push(decode_engine(&l).unwrap());
+        }
+        assert_eq!(lines.last(), Some(&EngineMessage::ReplayDone));
+        acceptor.abort();
+    }
+
+    #[tokio::test]
+    async fn replay_done_appears_once_last_with_empty_populated_and_restart_denials() {
+        // 1. Fresh engine with no extra records (only default account_settings).
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        let driver_shared = Arc::clone(&shared);
+        let driver = tokio::spawn(async move {
+            while let Some(cmd) = node_rx.recv().await {
+                if let NodeCommand::ReplayBarrier { reply } = cmd {
+                    driver_shared.forward_report(node::NodeReport {
+                        message: EngineMessage::ReplayDone,
+                        snapshot: None,
+                        acknowledgement: Some(reply),
+                    });
+                }
+            }
+        });
+
+        let read_replay = |shared: Arc<Shared>| async move {
+            let (peer, socket) = UnixStream::pair().unwrap();
+            let conn = tokio::spawn(async move { handle_connection(socket, &shared).await });
+            let mut reader = BufReader::new(peer);
+            let mut msgs = Vec::new();
+            loop {
+                let mut l = String::new();
+                tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut l))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let msg = decode_engine(&l).unwrap();
+                let done = msg == EngineMessage::ReplayDone;
+                msgs.push(msg);
+                if done {
+                    break;
+                }
+            }
+            let mut extra = String::new();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(60), reader.read_line(&mut extra))
+                    .await
+                    .is_err(),
+                "unexpected message after replay_done: {extra:?}"
+            );
+            drop(reader);
+            tokio::time::timeout(Duration::from_secs(3), conn)
+                .await
+                .unwrap()
+                .unwrap();
+            msgs
+        };
+
+        let empty = read_replay(Arc::clone(&shared)).await;
+        assert!(matches!(empty.first(), Some(EngineMessage::Hello { .. })));
+        assert_eq!(empty.last(), Some(&EngineMessage::ReplayDone));
+        assert_eq!(
+            empty
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::ReplayDone))
+                .count(),
+            1
+        );
+
+        // 2. Populated with balance, position, order_snapshot, external_order.
+        shared.forward(&EngineMessage::AccountBalance {
+            account: "SIM-001".into(),
+            currency: "USD".into(),
+            balance: "1000000.00".into(),
+            ts_event: 1,
+        });
+        shared.forward(&EngineMessage::PositionEvent {
+            owner: tickbrew_proto::Owner::Tickbrew,
+            virtual_id: None,
+            event: tickbrew_proto::PositionEventKind::Opened,
+            account: "SIM-001".into(),
+            symbol: "SYN".into(),
+            position_id: "P-1".into(),
+            side: tickbrew_proto::PositionSide::Long,
+            quantity: "1".into(),
+            avg_px_open: "100.25".into(),
+            venue_avg_px_open: None,
+            avg_px_close: None,
+            realized_pnl: "0.00".into(),
+            currency: "USD".into(),
+            ts_opened: 2,
+            ts_closed: None,
+            ts_event: 2,
+            ts_init: 2,
+        });
+        let populated = read_replay(Arc::clone(&shared)).await;
+        assert_eq!(populated.last(), Some(&EngineMessage::ReplayDone));
+        assert_eq!(
+            populated
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::ReplayDone))
+                .count(),
+            1
+        );
+        assert!(
+            populated
+                .iter()
+                .any(|m| matches!(m, EngineMessage::PositionEvent { .. }))
+        );
+
+        // 3. With a startup `stopped: restart` denial pair, replay_done comes right after it.
+        let primary_snap = decode_engine(r#"{"v":1,"type":"order_snapshot","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"released","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":null,"reduce_only":false,"ts_event":2,"ts_init":2}"#).unwrap();
+        let primary_denied = decode_engine(r#"{"v":1,"type":"order_event","event":"denied","status":"denied","command_id":"cmd","account":"SIM-001","symbol":"SYN","client_order_id":"primary","reason":"stopped: restart","ts_event":3,"ts_init":3}"#).unwrap();
+        let mut terminal_snap = serde_json::to_value(&primary_snap).unwrap();
+        terminal_snap["status"] = "denied".into();
+        shared.forward_report(node::NodeReport {
+            message: primary_snap.clone(),
+            snapshot: None,
+            acknowledgement: None,
+        });
+        shared.forward_report(node::NodeReport {
+            message: primary_denied.clone(),
+            snapshot: Some(serde_json::from_value(terminal_snap).unwrap()),
+            acknowledgement: None,
+        });
+
+        let with_denials = read_replay(Arc::clone(&shared)).await;
+        assert_eq!(with_denials.last(), Some(&EngineMessage::ReplayDone));
+        assert_eq!(
+            with_denials
+                .iter()
+                .filter(|m| matches!(m, EngineMessage::ReplayDone))
+                .count(),
+            1
+        );
+        let len = with_denials.len();
+        assert_eq!(with_denials[len - 3], primary_snap);
+        assert_eq!(with_denials[len - 2], primary_denied);
+        assert_eq!(with_denials[len - 1], EngineMessage::ReplayDone);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_order_buffered_before_reset_during_barrier_is_handled() {
+        const ORDER: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0f";
+        const CANCEL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b01";
+        const CLIENT_ORDER: &str = "O-1";
+
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        {
+            let mut registry = shared.registry();
+            registry.commands.insert(
+                node::command_key(ORDER),
+                CommandEntry {
+                    kind: CommandKind::Submit,
+                    client_order_id: CLIENT_ORDER.into(),
+                },
+            );
+            registry.orders.insert(
+                CLIENT_ORDER.into(),
+                OrderRecord {
+                    account: "SIM-001".into(),
+                    symbol: "SYN".into(),
+                    order_type: tickbrew_proto::OrderType::Limit,
+                    closed: false,
+                    cancel: None,
+                    modify: None,
+                    converting: false,
+                    closes_position: None,
+                    close_origin: CloseOrigin::Client,
+                    command_id: ORDER.into(),
+                },
+            );
+        }
+        let owner = Arc::clone(&shared);
+        let (mut peer, socket) = UnixStream::pair().unwrap();
+        let conn = tokio::spawn(async move { handle_connection(socket, &owner).await });
+
+        let Some(NodeCommand::ReplayBarrier { reply }) =
+            tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+                .await
+                .unwrap()
+        else {
+            panic!("expected barrier command");
+        };
+        // Wait until `hello` is sitting unread in the peer's receive buffer so closing the peer
+        // delivers ECONNRESET rather than a clean EOF after the buffered cancel line.
+        tokio::time::timeout(Duration::from_secs(3), peer.readable())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let cancel = tickbrew_proto::encode_gateway(&GatewayMessage::CancelOrder {
+            command_id: CANCEL.into(),
+            account: "SIM-001".into(),
+            order_command_id: ORDER.into(),
+        })
+        .unwrap();
+        peer.write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        peer.flush().await.unwrap();
+        drop(peer);
+
+        // Let the connection task read both the cancel line and the reset error before the barrier passes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        shared.forward_report(node::NodeReport {
+            message: EngineMessage::ReplayDone,
+            snapshot: None,
+            acknowledgement: Some(reply),
+        });
+
+        let cmd = tokio::time::timeout(Duration::from_secs(3), node_rx.recv())
+            .await
+            .expect("cancel_order must be dispatched after barrier")
+            .expect("node channel stays open");
+        assert!(
+            matches!(
+                cmd,
+                NodeCommand::Cancel(ref spec)
+                    if spec.command_id == CANCEL && spec.client_order_id == CLIENT_ORDER
+            ),
+            "expected NodeCommand::Cancel for {CANCEL}/{CLIENT_ORDER}, got {cmd:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), conn)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn remembered_state_replaces_refusal_on_acceptance_and_never_grows_on_repeats() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b61";
+        // Refused twice with no client connected -> still one entry with latest refusal.
+        shared.forward_report(node::NodeEvent::Refusal {
+            message: Box::new(EngineMessage::Error {
+                command_id: Some(CMD.into()),
+                code: ErrorCode::UnknownSymbol,
+                message: "first refusal".into(),
+            }),
+            meta: node::RefusalMeta {
+                account: "SIM-001".into(),
+                kind: CommandKind::Submit,
+            },
+        });
+        shared.forward_report(node::NodeEvent::Refusal {
+            message: Box::new(EngineMessage::Error {
+                command_id: Some(CMD.into()),
+                code: ErrorCode::MixedPosition,
+                message: "second refusal".into(),
+            }),
+            meta: node::RefusalMeta {
+                account: "SIM-001".into(),
+                kind: CommandKind::Submit,
+            },
+        });
+        assert_eq!(shared.retained.lock().unwrap().remembered.len(), 1);
+        let ans = shared.test_query_lines(node::QueryAnswer {
+            command_id: CMD.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: false,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+        });
+        assert!(
+            matches!(
+                ans.as_slice(),
+                [EngineMessage::CommandStatus {
+                    state: CommandState::Refused,
+                    code: Some(ErrorCode::MixedPosition),
+                    message: Some(m),
+                    ..
+                }] if m == "second refusal"
+            ),
+            "{ans:?}"
+        );
+
+        // Now accepted -> refusal cleared; repeated netting_status/conversion lines never grow history.
+        shared.forward(&EngineMessage::CommandReceived {
+            command_id: CMD.into(),
+            client_order_id: String::new(),
+            duplicate: false,
+        });
+        // A later refusal call (e.g. a conflicting command reusing CMD) never overwrites the started command.
+        shared.record_refusal(
+            CMD,
+            RefusalScope::One("SIM-001".into()),
+            RememberedKind::Queryable,
+            ErrorCode::InvalidValue,
+            "conflict must not overwrite",
+        );
+        for ts in [10u64, 20, 30] {
+            shared.forward(&EngineMessage::NettingStatus {
+                command_id: CMD.into(),
+                account: "SIM-001".into(),
+                legs: vec![
+                    tickbrew_proto::NettingStatusLeg {
+                        client_order_id: "O-1".into(),
+                        status: NettingLegStatus::Unknown,
+                    },
+                    tickbrew_proto::NettingStatusLeg {
+                        client_order_id: "O-2".into(),
+                        status: NettingLegStatus::NotSent,
+                    },
+                ],
+                stopped: Some("deadline".into()),
+                ts_event: ts,
+            });
+        }
+        {
+            let retained = shared.retained.lock().unwrap();
+            let entry = &retained.remembered[&node::command_key(CMD)];
+            assert!(entry.refusal.is_none());
+            assert_eq!(entry.netting_status.as_ref().unwrap().legs.len(), 2);
+            assert_eq!(entry.netting_status.as_ref().unwrap().ts_event, 30);
+        }
+
+        // When O-1 is now closed (settled), query omits O-1 from netting_status and keeps O-2 (NotSent) + stopped.
+        let closed_snap = tickbrew_proto::decode_engine(&format!(
+            r#"{{"v":1,"type":"order_snapshot","command_id":"{CMD}","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"sell","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"filled","filled_qty":"1","avg_px":"100.00","custody":"venue","stop_in_market":null,"reduce_only":true,"closes_position":"P-1","ts_event":31,"ts_init":31}}"#
+        ))
+        .unwrap();
+        let settled = shared.test_query_lines(node::QueryAnswer {
+            command_id: CMD.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: true,
+            in_progress: false,
+            snapshots: vec![closed_snap],
+            closed_orders: vec!["O-1".into()],
+        });
+        assert!(
+            matches!(
+                settled.as_slice(),
+                [
+                    EngineMessage::OrderSnapshot { client_order_id, .. },
+                    EngineMessage::NettingStatus { legs, stopped: Some(stopped), .. },
+                    EngineMessage::CommandStatus { state: CommandState::Done, .. }
+                ] if client_order_id == "O-1"
+                    && legs.len() == 1
+                    && legs[0].client_order_id == "O-2"
+                    && legs[0].status == NettingLegStatus::NotSent
+                    && stopped == "deadline"
+            ),
+            "{settled:?}"
+        );
+
+        // Reserved and not started yet -> in_progress.
+        const RESERVED: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b62";
+        let reserved = shared.test_query_lines(node::QueryAnswer {
+            command_id: RESERVED.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: true,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+        });
+        assert_eq!(
+            reserved,
+            vec![EngineMessage::CommandStatus {
+                command_id: RESERVED.into(),
+                account: "SIM-001".into(),
+                state: CommandState::InProgress,
+                code: None,
+                message: None,
+            }]
+        );
     }
 }

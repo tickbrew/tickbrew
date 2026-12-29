@@ -10,7 +10,7 @@ use tickbrew_proto::config::{
     UserSettings,
 };
 
-use crate::{adapter::Account, link::LinkTiming};
+use crate::{adapter::Account, engine_process::EngineProcessControl, link::LinkTiming};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,8 @@ pub struct Config {
     /// How long a forwarded order may wait for `submitted`/`denied`/`rejected`/`refused` (3 s).
     pub order_deadline: Duration,
     pub static_dir: Option<PathBuf>,
+    /// Supervised engine process state and control handle (defaults to `external`).
+    pub engine_process: EngineProcessControl,
 }
 
 impl Config {
@@ -93,6 +95,7 @@ impl Config {
             timing: LinkTiming::default(),
             order_deadline: Duration::from_secs(3),
             static_dir: None,
+            engine_process: EngineProcessControl::external(),
         }
     }
 
@@ -579,5 +582,16 @@ mod tests {
             let err = load(&text).expect_err(name);
             assert!(format!("{err:#}").contains(needle), "{name}: {err:#}");
         }
+    }
+
+    #[tokio::test]
+    async fn dev_config_defaults_engine_process_to_external() {
+        let config = Config::dev(PathBuf::from("engine.sock"));
+        assert_eq!(
+            config.engine_process.watch.borrow().state,
+            crate::engine_process::EngineProcessState::External
+        );
+        let err = config.engine_process.handle.start().await.unwrap_err();
+        assert!(!err.reason.is_empty());
     }
 }

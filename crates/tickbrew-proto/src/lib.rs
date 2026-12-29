@@ -560,6 +560,16 @@ pub enum LinkState {
     Incomplete,
 }
 
+/// The engine's answer in `command_status` for one queried command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandState {
+    InProgress,
+    Done,
+    Refused,
+    NotReceived,
+}
+
 /// Messages sent by the engine to the Gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -610,9 +620,12 @@ pub enum EngineMessage {
         engine: String,
         version: String,
         nautilus: String,
+        run_id: String,
         accounts: Vec<AccountInfo>,
         instruments: Vec<InstrumentInfo>,
     },
+    /// Marks the end of the initial state replay on a connection, before any live line.
+    ReplayDone,
     /// An account announced after `hello` (or an announced one whose parts changed), with its instruments.
     AccountUpdate {
         account: AccountInfo,
@@ -680,6 +693,9 @@ pub enum EngineMessage {
         stop_in_market: Option<StopInMarket>,
         reduce_only: bool,
         closes_position: Option<String>,
+        /// Why the order was denied or rejected; absent when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         ts_event: u64,
         ts_init: u64,
     },
@@ -810,6 +826,16 @@ pub enum EngineMessage {
         #[serde(default = "default_true")]
         last: bool,
     },
+    /// Ends the engine's answer to `query_command`.
+    CommandStatus {
+        command_id: String,
+        account: String,
+        state: CommandState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<ErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
@@ -893,6 +919,11 @@ pub enum GatewayMessage {
     PanicClose {
         command_id: String,
         accounts: Vec<String>,
+    },
+    /// Asks what the engine knows of a submit, close or keep command. Read-only.
+    QueryCommand {
+        command_id: String,
+        account: String,
     },
     Ping {
         nonce: u64,
@@ -1060,6 +1091,7 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
             | "keep_side"
             | "panic_close"
             | "set_account_settings"
+            | "query_command"
             | "ping"
     ) {
         return Err(DecodeError {
@@ -1140,6 +1172,10 @@ pub fn decode_gateway(line: &str) -> Result<GatewayMessage, DecodeError> {
         }),
         GatewayMessage::PanicClose { .. } => validate_panic_close(&msg),
         GatewayMessage::SetAccountSettings { .. } => validate_set_account_settings(&msg),
+        GatewayMessage::QueryCommand {
+            command_id,
+            account,
+        } => validate_query_command(command_id, account),
         GatewayMessage::Ping { .. } => Ok(()),
     }
     .and_then(|()| match bad_stop_in_market {
@@ -1207,6 +1243,19 @@ fn validate_submit(msg: &GatewayMessage) -> Result<(), String> {
         {
             return Err(format!("{name} {value:?} is not a positive decimal string"));
         }
+    }
+    Ok(())
+}
+
+/// Value rules for `query_command`: order command id (UUID or `<UUID>.m`) and non-empty account.
+fn validate_query_command(command_id: &str, account: &str) -> Result<(), String> {
+    if !is_order_command_id(command_id) {
+        return Err(format!(
+            "command_id {command_id:?} is not a UUID (optionally followed by \"{MARKET_ORDER_SUFFIX}\")"
+        ));
+    }
+    if account.is_empty() {
+        return Err("account must not be empty".into());
     }
     Ok(())
 }
@@ -1482,6 +1531,7 @@ mod tests {
             engine: "tickbrew-engine".into(),
             version: "0.2.0".into(),
             nautilus: "0.69.0".into(),
+            run_id: ID.into(),
             accounts: vec![account_info("SIM-001", "netting")],
             instruments: vec![instrument_info("SYN")],
         };
@@ -1618,12 +1668,14 @@ mod tests {
                 engine: "tickbrew-engine".into(),
                 version: "0.1.0".into(),
                 nautilus: "0.69.0".into(),
+                run_id: ID.into(),
                 accounts: vec![
                     account_info("SIM-001", "netting"),
                     account_info("SIM-002", "hedging"),
                 ],
                 instruments: vec![instrument_info("SYN")],
             },
+            EngineMessage::ReplayDone,
             EngineMessage::AccountUpdate {
                 account: account_info("CT-1", "hedging"),
                 instruments: vec![InstrumentInfo {
@@ -2928,5 +2980,122 @@ mod netting_tests {
             assert_eq!(error.code, code);
             assert!(error.message.contains(text), "{error:?}");
         }
+    }
+
+    #[test]
+    fn hello_requires_run_id() {
+        let missing = r#"{"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0","accounts":[],"instruments":[]}"#;
+        let err = decode_engine(missing).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Malformed);
+        assert!(err.message.contains("run_id"), "{err:?}");
+    }
+
+    #[test]
+    fn replay_done_wire_shape_round_trips() {
+        let line = r#"{"v":1,"type":"replay_done"}"#;
+        let decoded = decode_engine(line).unwrap();
+        assert_eq!(decoded, EngineMessage::ReplayDone);
+        assert_eq!(encode_engine(&decoded).unwrap(), line);
+    }
+
+    #[test]
+    fn query_command_round_trips_and_validates() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+        for id in [ID.to_owned(), format!("{ID}{MARKET_ORDER_SUFFIX}")] {
+            let msg = GatewayMessage::QueryCommand {
+                command_id: id.clone(),
+                account: "SIM-001".into(),
+            };
+            let line = encode_gateway(&msg).unwrap();
+            assert_eq!(
+                line,
+                format!(
+                    r#"{{"v":1,"type":"query_command","command_id":"{id}","account":"SIM-001"}}"#
+                )
+            );
+            assert_eq!(decode_gateway(&line).unwrap(), msg);
+        }
+        let bad_id = decode_gateway(
+            r#"{"v":1,"type":"query_command","command_id":"not-a-uuid","account":"SIM-001"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(bad_id.code, ErrorCode::InvalidValue);
+        assert_eq!(bad_id.command_id.as_deref(), Some("not-a-uuid"));
+
+        let empty_account = decode_gateway(&format!(
+            r#"{{"v":1,"type":"query_command","command_id":"{ID}","account":""}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(empty_account.code, ErrorCode::InvalidValue);
+        assert_eq!(empty_account.command_id.as_deref(), Some(ID));
+
+        let missing_account = decode_gateway(&format!(
+            r#"{{"v":1,"type":"query_command","command_id":"{ID}"}}"#
+        ))
+        .unwrap_err();
+        assert_eq!(missing_account.code, ErrorCode::Malformed);
+    }
+
+    #[test]
+    fn command_status_wire_shapes_and_round_trip() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+        for (state, wire) in [
+            (CommandState::InProgress, "in_progress"),
+            (CommandState::Done, "done"),
+            (CommandState::NotReceived, "not_received"),
+        ] {
+            let msg = EngineMessage::CommandStatus {
+                command_id: ID.into(),
+                account: "SIM-001".into(),
+                state,
+                code: None,
+                message: None,
+            };
+            let line = encode_engine(&msg).unwrap();
+            assert_eq!(
+                line,
+                format!(
+                    r#"{{"v":1,"type":"command_status","command_id":"{ID}","account":"SIM-001","state":"{wire}"}}"#
+                )
+            );
+            assert_eq!(decode_engine(&line).unwrap(), msg);
+        }
+        let refused = EngineMessage::CommandStatus {
+            command_id: ID.into(),
+            account: "SIM-001".into(),
+            state: CommandState::Refused,
+            code: Some(ErrorCode::UnknownSymbol),
+            message: Some("symbol BAD is not configured".into()),
+        };
+        let line = encode_engine(&refused).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                r#"{{"v":1,"type":"command_status","command_id":"{ID}","account":"SIM-001","state":"refused","code":"unknown_symbol","message":"symbol BAD is not configured"}}"#
+            )
+        );
+        assert_eq!(decode_engine(&line).unwrap(), refused);
+    }
+
+    #[test]
+    fn order_snapshot_reason_is_optional_and_omitted_when_none() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+        let base = format!(
+            r#"{{"v":1,"type":"order_snapshot","command_id":"{ID}","account":"SIM-001","symbol":"SYN","client_order_id":"O-1","venue_order_id":null,"side":"buy","order_type":"stop","quantity":"1","price":null,"trigger_price":"100.25","status":"rejected","filled_qty":"0","avg_px":null,"custody":"venue","stop_in_market":"reject","reduce_only":false,"closes_position":null,"ts_event":1,"ts_init":2}}"#
+        );
+        let decoded = decode_engine(&base).unwrap();
+        assert!(matches!(
+            decoded,
+            EngineMessage::OrderSnapshot { reason: None, .. }
+        ));
+        assert!(!encode_engine(&decoded).unwrap().contains("\"reason\""));
+
+        let mut with_reason = decoded;
+        if let EngineMessage::OrderSnapshot { reason, .. } = &mut with_reason {
+            *reason = Some("stop in market".into());
+        }
+        let line = encode_engine(&with_reason).unwrap();
+        assert!(line.contains(r#""reason":"stop in market""#), "{line}");
+        assert_eq!(decode_engine(&line).unwrap(), with_reason);
     }
 }

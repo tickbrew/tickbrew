@@ -196,12 +196,16 @@ Sent once, first, after a connection is accepted.
 
 ```json
 {"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0",
+ "run_id":"0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0a",
  "accounts":[{"account":"SIM-001","adapter":"sim","broker":"TickBrew","environment":"sim","number":"SIM-001",
               "oms":"netting","currency":"USD"}],
  "instruments":[{"symbol":"SYN","kind":"cfd","tick_size":"0.25","price_precision":2,"size_increment":"1",
                  "size_precision":0,"quote_currency":"USD","accounts":["SIM-001"]}]}
 ```
 
+- `run_id` is a UUID generated once when the engine process starts: identical on every connection to the same
+  engine process and different in every new process. It is required; a Gateway treats a `hello` without a valid
+  UUID `run_id` as a mismatch and refuses the engine.
 - Each account carries its name parts: `adapter` (`sim`, `cTrader`), `broker` as delivered (`TickBrew` for
   simulated accounts), `environment` (`sim`, `demo` or `live`) and `number`, the account number the broker shows
   (the configured id for simulated accounts). `account` is the wire id used by every other message.
@@ -211,6 +215,31 @@ Sent once, first, after a connection is accepted.
   configuration reports them.
 - Accounts whose name parts are known only after connecting (cTrader) are not in `hello`; they arrive in
   `account_update`.
+
+### `replay_done`
+
+Sent once per connection, after the last replayed line (startup `stopped: restart` denials included) and before
+any live line.
+
+```json
+{"v":1,"type":"replay_done"}
+```
+
+- The replay order after `hello` is fixed: every retained `account_update`, every `account_balance`, every
+  `account_link`, every retained `position_event`, every retained `virtual_position`, every `account_settings`
+  (`command_id: null`), every open `order_snapshot`, every working `external_order`, every retained startup
+  `stopped: restart` denial pair (`order_snapshot` then `order_event`), and then `replay_done`.
+- `replay_done` is a barrier: after sending `hello`, the engine passes a mark through the node's command queue
+  and output forwarder before taking the replay, sending `replay_done`, and registering the connection for live
+  events. The barrier orders the commands that the node has processed and the lines it has already emitted: every
+  retained update emitted before the mark is in the replay, and live lines emitted after the mark arrive only
+  after `replay_done`. Outcomes that NautilusTrader still has in its queues, or that a venue has not answered
+  yet, for a command processed before the barrier can still arrive after `replay_done` as live lines (an
+  `order_snapshot` or `order_event` of an order that was not in the replay, a `position_event`, or a
+  `virtual_position`). A client must therefore not read absence from the replay as proof that a command never
+  arrived. Lines sent by the new client while the engine waits on the barrier are buffered and handled after
+  `replay_done`. Passing the barrier never waits for an in-progress conversion, netting plan or panic close. If
+  the node stops before the barrier completes, the connection closes without `replay_done`.
 
 ### `account_update`
 
@@ -387,13 +416,14 @@ becomes a market order:
 After `hello` (and the retained `account_update`, `account_balance`, `account_link`, `position_event`, `virtual_position` and `account_settings`
 messages), on every
 connection, one `order_snapshot` per order the engine reports that is not closed and has an `order_event` status
-(not `initialized`): its state when the connection is established. Events reported after the snapshot follow it on
-the wire; none is lost or sent twice between them. An engine with no such order sends none.
+(not `initialized`): its state when the connection is established. Events reported after the snapshot follow
+`replay_done` on the wire; none is lost or sent twice between them. An engine with no such order sends none.
 
 Orders denied during engine startup with reason `stopped: restart` are an exception:
 the engine retains their snapshot from before the denial and the subsequent `denied` event. Every connection
-receives both, in that order, in this `order_snapshot` portion of the replay. Open sibling legs of the same command
-keep their own snapshots. Other terminal orders and historical events are not retained for replay.
+receives both, in that order, after any replayed `external_order` lines and before `replay_done`. Open sibling
+legs of the same command keep their own snapshots. Other terminal orders and historical events are not retained
+for replay.
 
 ```json
 {"v":1,"type":"order_snapshot","command_id":"0b9c...","account":"SIM-001","symbol":"SYN",
@@ -415,14 +445,20 @@ keep their own snapshots. Other terminal orders and historical events are not re
   with `venue` custody that is not a close or a netting algorithm order, else `null`.
   An order submitted with local custody keeps `stop_in_market: null` after release. `reduce_only` is `true` for a
   close and for a `together` conversion's market order.
+- `reason` is optional and absent when there is none; for a `denied` or `rejected` order it carries the `reason` of
+  NautilusTrader's `denied` or `rejected` event verbatim.
+- Terminal statuses (`filled`, `canceled`, `denied`, `rejected`, `expired`) are not replayed on connection, except
+  the startup `stopped: restart` denials above, but are allowed and emitted in answer to `query_command` (§
+  `query_command`).
 
 ### `account_settings`
 
 The position virtualization settings of one account (`docs/virtualization-settings.md`). After `hello`, on every
 connection, one line per configured account with `command_id` `null`. The replay order after `hello` is fixed: every
-retained `account_update`, every `account_balance`, every `account_link`, every retained `position_event`, every retained `virtual_position`, every `account_settings`, then
-every `order_snapshot`. Then, after each successful `set_account_settings`, one line for its account with that
-command's `command_id`: it is the answer to the command.
+retained `account_update`, every `account_balance`, every `account_link`, every retained `position_event`, every
+retained `virtual_position`, every `account_settings`, every `order_snapshot`, every working `external_order`, every
+retained startup `stopped: restart` denial pair, and then `replay_done`. Then, after each successful
+`set_account_settings`, one line for its account with that command's `command_id`: it is the answer to the command.
 
 ```json
 {"v":1,"type":"account_settings","account":"SIM-001","command_id":null,"persisted":true,
@@ -494,10 +530,13 @@ apply the new membership before the real-position annotations.
   average; virtual averages and PnL calculations keep using NautilusTrader's values.
 - `realized_pnl` is NautilusTrader's realized PnL of the position in `currency`, with commissions as NautilusTrader
   applies them.
-- For an account whose venue reports positions on its own (cTrader), the engine keeps the last `position_event` of
-  each position, closed ones included, and sends them again on every new connection, right after the retained
-  `account_update` and `account_balance` lines: NautilusTrader reconciles those positions at startup, before any
-  Gateway connects. Simulated accounts replay nothing; their positions come from orders the connected Gateway saw.
+- For every account (simulated and cTrader alike), the engine keeps the last `position_event` of each position
+  cycle, closed ones included, indexed by (`account`, `position_id`, `ts_opened`) in first-seen order, and sends
+  them again on every new connection, right after the retained `account_update`, `account_balance` and
+  `account_link` lines. At startup, after loading the cache database and running reconciliation, the engine also
+  retains an `opened` `position_event` (with its resolved `owner`, `virtual_id` and `ts_opened`) for every open
+  position in NautilusTrader's cache that produced no startup event — for example, a position restored from
+  `cache_database` that matched the venue — once per position, for replay only.
 
 ### `virtual_position`
 
@@ -531,7 +570,8 @@ Closed cycles have quantity `"0"`, side `flat` and unrealized PnL `null`.
 
 The latest record of every cycle is retained for all accounts by
 (`account`, `virtual_id`, `ts_opened`). Replay order after `hello` is `account_update`,
-`account_balance`, `position_event`, `virtual_position`, `account_settings`, `order_snapshot`.
+`account_balance`, `account_link`, `position_event`, `virtual_position`, `account_settings`,
+`order_snapshot`, `external_order`, startup `stopped: restart` denials, `replay_done`.
 A switch with more than 200 open members in one instrument is refused with `unsupported_setting`.
 Startup classifies all restored open positions before readiness, without applying this bound.
 Applying `netting` emits virtual records before its settings reply. Returning to `raw` emits
@@ -702,6 +742,23 @@ Prices that do not apply and an absent venue id are null. The usual types are `m
 contains the last cancel's `command_id`, `state` (`pending` or `rejected`) and nullable `reason`.
 A venue refusal carries its reason verbatim. Without a terminal answer, pending remains visible; the Gateway
 reports unknown at its deadline. Nothing is resent.
+
+### `command_status`
+
+Ends the engine's answer to `query_command` (§ `query_command`).
+
+```json
+{"v":1,"type":"command_status","command_id":"0b9c...","account":"SIM-001","state":"done"}
+{"v":1,"type":"command_status","command_id":"0b9c...","account":"SIM-001","state":"refused","code":"unknown_symbol","message":"symbol BAD is not configured"}
+```
+
+- `state` is `in_progress`, `done`, `refused` or `not_received`.
+- `code` and `message` appear only when `state` is `refused` (the `error` code and message of the command's refusal);
+  they are absent for all other states.
+- Preceded, in order, by any `netting_plan` lines of the command, any `conversion` lines of a stop, one
+  `order_snapshot` per order of the command (closed orders and `<command_id>.m` included), and a `netting_status`
+  when a leg is unknown or was not sent or the plan stopped. The entire answer is emitted as a single uninterrupted
+  sequence so no live line of the same command arrives between its parts.
 
 ### `error`
 
@@ -931,6 +988,41 @@ Persisted `netting` or `authority = own` on native netting (including a cTrader 
 restored open `TICKBREW-NETTING` orders, stops startup with exit status `2` and an account diagnostic before the
 socket is bound.
 
+### `query_command`
+
+```json
+{"v":1,"type":"query_command","command_id":"0b9c...","account":"SIM-001"}
+```
+
+Asks what the engine knows of a `submit_order`, `close_position` or `keep_side` command (including a stop
+conversion's market order `<command_id>.m`). Read-only: it creates no reservation, places no order, emits no line for
+any other account, and does not trigger `--fault exit-after-receive`. It is written to `--command-log` like other
+commands.
+
+- `command_id` must be a UUID or `<UUID>.m` and `account` must be non-empty (`invalid_value` otherwise; missing or
+  wrongly typed fields are `malformed`).
+- The query travels through the node's command channel and its answer through the node's output queue, so it is
+  ordered with live events and sees every command read before it; the server alone never answers `not_received`.
+- Answer order:
+  1. any `netting_plan` lines of the command (active or finished);
+  2. any `conversion` lines of a stop;
+  3. one `order_snapshot` per order of the command from NautilusTrader's cache (closed orders and `<command_id>.m`
+     included; after a restart with `cache_database`, closed orders carrying `tickbrew.command` answer from the cache
+     even though startup replay and reservations skip them);
+  4. a `netting_status` line when a leg is still `unknown` or was `not_sent`, or the plan stopped;
+  5. `command_status` (§ `command_status`).
+- `state` is `in_progress` while any leg, stop conversion (queued, waiting for the stop's cancel, or market step
+  queued) or order of the command has not ended, or the command is reserved and has not started; `done` when all
+  have ended; `refused` (with `code` and `message`) when the command was refused before starting; `not_received`
+  when nothing is known of it on `account`.
+- `<command_id>.m` may be queried by itself: before that market order exists and while its stop's conversion is in
+  progress, it answers `in_progress`; once created it answers with its own `order_snapshot` and `in_progress` or
+  `done`.
+- A command belonging to another account answers `command_status` `not_received` and reveals nothing of the other
+  account.
+- A command on `account` that is not a `submit_order`, `close_position` or `keep_side` (such as `cancel_order`,
+  `modify_order`, `cancel_external_order`, `panic_close` or `set_account_settings`) answers `error` `invalid_state`.
+
 ### `ping`
 
 `{"v":1,"type":"ping","nonce":7}` → `pong`. Liveness for the Gateway's Unknown detection.
@@ -963,7 +1055,16 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
 
 - Without `cache_database`, restarting the engine loses orders and positions. With it, orders held by the engine and
   orders TickBrew created survive a restart (§ Restored orders) and are announced with `order_snapshot`; nothing is
-  resent.
+  resent. Closed orders carrying `tickbrew.command` are not replayed and do not reserve their `command_id`, but
+  still answer `query_command` from NautilusTrader's cache after a restart.
+- For the life of one engine process, whether a client is connected or not, the engine remembers per lower-case
+  `command_id`: the `error` of a command that never started, the `netting_plan` lines, the last state of each leg and
+  `stopped` from `netting_status` lines, and the `conversion` lines of a stop (one entry per command; repeats do not
+  grow history). A refusal is remembered even though its reservation is deleted, so the same `command_id` may be
+  reused and a later acceptance replaces the refusal; a repeat answered as a duplicate or refused because the id
+  belongs to another command never overwrites what is known of the first one.
+- Every `query_command` answer travels through the node and its output queue and is delivered whole, with no live
+  line of the same command interleaved between its parts.
 - Idempotency holds for the lifetime of one engine process; with `cache_database`, the `command_id` of a restored
   order that is not closed stays reserved across restarts (§ Restored orders); other ids do not.
 - A command gets exactly one of `command_received` or `error` (`set_account_settings`: `account_settings` or

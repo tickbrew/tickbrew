@@ -1,0 +1,1266 @@
+//! Engine child supervision: restart policy, log rotation, socket ownership and lifecycle task.
+
+use std::{
+    ffi::OsString,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+use anyhow::Context;
+use tickbrew_gateway::engine_process::{
+    EngineExit, EngineProcess, EngineProcessState, EngineProcessSupervisor, StartRefused,
+    StartRequest,
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+
+/// Constant restart backoff and window policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// Wait before each automatic restart attempt (index 0 after the 1st exit, index 1 after the 2nd, ...).
+    pub waits: &'static [Duration],
+    /// Rolling window in which exits are counted. Exits older than this window do not count.
+    pub window: Duration,
+    /// Number of exits within `window` that stops automatic restarts.
+    pub max_exits: usize,
+    /// How long a starting child may go without opening its socket before publishing a warning cause.
+    pub start_warning: Duration,
+}
+
+/// Default policy: waits 1 s, 5 s, 30 s; limit 3 exits within 10 minutes; 30 s socket warning.
+pub const DEFAULT_POLICY: RestartPolicy = RestartPolicy {
+    waits: &[
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(30),
+    ],
+    window: Duration::from_secs(10 * 60),
+    max_exits: 3,
+    start_warning: Duration::from_secs(30),
+};
+
+/// Cause published and logged when a restarted engine has not opened its socket within
+/// [`RestartPolicy::start_warning`].
+pub const NOT_LISTENING_CAUSE: &str = "the engine has not opened its socket after 30 s";
+
+/// Maximum time a non-blocking Unix socket probe waits before treating the socket as having an
+/// unresponsive listener.
+const SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// One recorded engine exit carrying both its wall-clock timestamp (for readers) and monotonic
+/// timestamp (for window accounting, unaffected by wall-clock adjustments).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedExit {
+    pub exit: EngineExit,
+    pub mono: Instant,
+}
+
+/// Outcome of evaluating the restart policy after an engine exit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartAction {
+    /// Restart the engine after `delay`, scheduled at `start_at` (wall-clock ns since Unix epoch).
+    StartAt { start_at: u64, delay: Duration },
+    /// Stop automatic restarts with a human-readable cause.
+    Stopped { cause: String },
+}
+
+/// Decision returned by [`decide_restart`], including the exits retained within the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartDecision {
+    pub exits: Vec<RecordedExit>,
+    pub action: RestartAction,
+}
+
+/// Retains only exits whose monotonic age at `now_mono` is within `policy.window`.
+pub fn prune_exits(
+    policy: &RestartPolicy,
+    exits: &[RecordedExit],
+    now_mono: Instant,
+) -> Vec<RecordedExit> {
+    exits
+        .iter()
+        .filter(|e| now_mono.saturating_duration_since(e.mono) <= policy.window)
+        .cloned()
+        .collect()
+}
+
+fn active_exits(
+    policy: &RestartPolicy,
+    exits: &mut Vec<RecordedExit>,
+    now_mono: Instant,
+) -> Vec<EngineExit> {
+    *exits = prune_exits(policy, exits, now_mono);
+    exits.iter().map(|e| e.exit.clone()).collect()
+}
+
+/// Pure restart policy evaluation: counts exits within `policy.window` using the monotonic clock
+/// (`now_mono`), and computes `next_start_at` using the wall clock (`now_wall_ns`) for readers.
+pub fn decide_restart(
+    policy: &RestartPolicy,
+    exits: &[RecordedExit],
+    now_mono: Instant,
+    now_wall_ns: u64,
+) -> RestartDecision {
+    let kept = prune_exits(policy, exits, now_mono);
+
+    if let Some(last) = kept.last()
+        && last.exit.exit_code() == Some(2)
+    {
+        return RestartDecision {
+            exits: kept,
+            action: RestartAction::Stopped {
+                cause: "engine exited with configuration error (exit 2)".into(),
+            },
+        };
+    }
+
+    if kept.len() >= policy.max_exits {
+        let window_text = format_window(policy.window);
+        return RestartDecision {
+            exits: kept,
+            action: RestartAction::Stopped {
+                cause: format!(
+                    "engine exited {} times within {}",
+                    policy.max_exits, window_text
+                ),
+            },
+        };
+    }
+
+    let count = kept.len();
+    let delay = if count == 0 || policy.waits.is_empty() {
+        Duration::ZERO
+    } else {
+        let idx = (count - 1).min(policy.waits.len() - 1);
+        policy.waits[idx]
+    };
+    let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+    RestartDecision {
+        exits: kept,
+        action: RestartAction::StartAt {
+            start_at: now_wall_ns.saturating_add(delay_ns),
+            delay,
+        },
+    }
+}
+
+fn format_window(window: Duration) -> String {
+    let secs = window.as_secs();
+    if secs >= 60 && secs.is_multiple_of(60) {
+        let mins = secs / 60;
+        if mins == 1 {
+            "1 minute".into()
+        } else {
+            format!("{mins} minutes")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_delay(delay: Duration) -> String {
+    if delay.subsec_nanos() == 0 {
+        format!("{}s", delay.as_secs())
+    } else {
+        format!("{}ms", delay.as_millis())
+    }
+}
+
+/// Who a socket file is: device, inode and change time. A freed inode number is reused at once on some
+/// filesystems, so the inode alone cannot tell a replacement from the original; the change time (which a new
+/// file always gets fresh) can.
+pub type FileIdentity = (u64, u64, i64, i64);
+
+pub fn identity(path: &Path) -> Option<FileIdentity> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+/// Path of the single kept previous engine log (`<engine log>.1`).
+pub fn previous_log_path(log: &Path) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Keeps the previous engine log as `<engine log>.1` (mode 0600) before a new log file is created.
+///
+/// Only replaces `<engine log>.1` when `<engine log>` exists and is non-empty, so a failed start
+/// after rotation never wipes out the exit cause recorded by the last process. Returns `true` when
+/// an existing non-empty log was moved to `<engine log>.1`.
+pub fn rotate_engine_log(log: &Path) -> anyhow::Result<bool> {
+    let meta = match std::fs::metadata(log) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(e).with_context(|| format!("inspecting engine log {}", log.display()));
+        }
+    };
+    if meta.len() == 0 {
+        return Ok(false);
+    }
+    let prev = previous_log_path(log);
+    match std::fs::rename(log, &prev) {
+        Ok(()) => {
+            std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("setting permissions on {}", prev.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "rotating engine log {} to {}",
+                log.display(),
+                prev.display()
+            )
+        }),
+    }
+}
+
+/// Immutable specification used on every engine spawn (initial and restarts).
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub executable: PathBuf,
+    pub socket: PathBuf,
+    pub engine_config: PathBuf,
+    pub settings_file: PathBuf,
+    pub extra_args: Vec<OsString>,
+    pub log: PathBuf,
+}
+
+/// The engine child, killed when dropped if it was not already reaped. `_stdin` is the write end of the
+/// child's stdin pipe: when this process dies, even by SIGKILL, the pipe closes and the engine
+/// (`--exit-on-stdin-eof`) exits too.
+struct EngineChild {
+    child: Option<Child>,
+    _stdin: Option<std::process::ChildStdin>,
+    id: u32,
+}
+
+impl EngineChild {
+    fn new(mut child: Child) -> Self {
+        let id = child.id();
+        let stdin = child.stdin.take();
+        Self {
+            child: Some(child),
+            _stdin: stdin,
+            id,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        self.id
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.child = None;
+            self._stdin = None;
+        }
+        Ok(status)
+    }
+
+    /// Kills and reaps the child off the async runtime thread, returning only when it is gone.
+    async fn kill_and_wait(mut self) {
+        self._stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for EngineChild {
+    fn drop(&mut self) {
+        self._stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChild, bool)> {
+    let rotated = if rotate_log {
+        rotate_engine_log(&spec.log)?
+    } else {
+        false
+    };
+    let log_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&spec.log)
+        .with_context(|| format!("creating engine log {}", spec.log.display()))?;
+    // The log may pre-exist with looser permissions.
+    std::fs::set_permissions(&spec.log, std::fs::Permissions::from_mode(0o600))?;
+    // NautilusTrader prints a banner and logs to stdout; none of it belongs on the Gateway's terminal.
+    let child = Command::new(&spec.executable)
+        .arg("engine")
+        .arg("--socket")
+        .arg(&spec.socket)
+        .arg("--config")
+        .arg(&spec.engine_config)
+        .arg("--settings-file")
+        .arg(&spec.settings_file)
+        .arg("--exit-on-stdin-eof")
+        .args(&spec.extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log_file.try_clone()?))
+        .stderr(Stdio::from(log_file))
+        .spawn()
+        .context("spawning the engine")?;
+    Ok((EngineChild::new(child), rotated))
+}
+
+async fn spawn_engine_async(
+    spec: &SpawnSpec,
+    rotate_log: bool,
+) -> anyhow::Result<(EngineChild, bool)> {
+    let spec = spec.clone();
+    tokio::task::spawn_blocking(move || spawn_engine(&spec, rotate_log))
+        .await
+        .context("engine spawn task failed")?
+}
+
+async fn identity_async(path: &Path) -> Option<FileIdentity> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || identity(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn remove_file_async(path: &Path) {
+    let path = path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+fn exit_from_status(at: u64, status: ExitStatus) -> EngineExit {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        EngineExit::exited(at, code)
+    } else if let Some(sig) = status.signal() {
+        EngineExit::signaled(at, sig)
+    } else {
+        EngineExit {
+            at,
+            status: status.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketProbe {
+    /// Connected to a listener; carries its peer process id when reported by the kernel.
+    Connected(Option<i32>),
+    /// A listener is present, but the probe timed out or hit a full backlog (`WouldBlock`).
+    BusyListener,
+    /// No process is listening on the socket path.
+    NoListener,
+}
+
+fn peer_pid_matches(peer_pid: Option<i32>, child_pid: u32) -> bool {
+    peer_pid.and_then(|pid| u32::try_from(pid).ok()) == Some(child_pid)
+}
+
+fn probe_matches_child(probe: &SocketProbe, child_pid: u32) -> bool {
+    matches!(probe, SocketProbe::Connected(pid) if peer_pid_matches(*pid, child_pid))
+}
+
+async fn probe_socket(socket: &Path) -> SocketProbe {
+    match tokio::time::timeout(
+        SOCKET_PROBE_TIMEOUT,
+        tokio::net::UnixStream::connect(socket),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+            drop(stream);
+            SocketProbe::Connected(pid)
+        }
+        Err(_) => SocketProbe::BusyListener,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => SocketProbe::BusyListener,
+        Ok(Err(_)) => SocketProbe::NoListener,
+    }
+}
+
+/// Non-blocking check for whether any process is listening on `socket`.
+///
+/// Uses a bounded tokio connect; both a timeout and a full backlog (`WouldBlock`) count as a
+/// listener being present.
+pub async fn socket_has_listener(socket: &Path) -> bool {
+    !matches!(probe_socket(socket).await, SocketProbe::NoListener)
+}
+
+async fn wait_sigchld(sigchld: &mut Option<tokio::signal::unix::Signal>) {
+    match sigchld {
+        Some(signal) => {
+            let _ = signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn recv_request(requests: &mut Option<mpsc::Receiver<StartRequest>>) -> StartRequest {
+    match requests {
+        Some(rx) => match rx.recv().await {
+            Some(req) => req,
+            None => {
+                *requests = None;
+                std::future::pending().await
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() || *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+/// Handle to the single supervisor task that owns the engine child for the life of `serve`.
+pub struct EngineSupervisor {
+    confirm_tx: Option<oneshot::Sender<oneshot::Sender<Result<(), ExitStatus>>>>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl EngineSupervisor {
+    /// Starts the supervisor task and spawns the initial engine child.
+    ///
+    /// Returns the supervisor handle and a oneshot that fires if the child exits during initial
+    /// startup (before [`Self::confirm_started`] is called).
+    pub async fn start(
+        spec: SpawnSpec,
+        policy: RestartPolicy,
+        channels: EngineProcessSupervisor,
+    ) -> anyhow::Result<(Self, oneshot::Receiver<ExitStatus>)> {
+        let (initial_spawn_tx, initial_spawn_rx) = oneshot::channel();
+        let (startup_exit_tx, startup_exit_rx) = oneshot::channel();
+        let (confirm_tx, confirm_rx) = oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_supervisor(
+            spec,
+            policy,
+            channels,
+            initial_spawn_tx,
+            startup_exit_tx,
+            confirm_rx,
+            shutdown_rx,
+        ));
+
+        match initial_spawn_rx.await {
+            Ok(Ok(())) => Ok((
+                Self {
+                    confirm_tx: Some(confirm_tx),
+                    shutdown_tx,
+                    task: Some(task),
+                },
+                startup_exit_rx,
+            )),
+            Ok(Err(e)) => {
+                let _ = task.await;
+                Err(e)
+            }
+            Err(_) => {
+                let _ = task.await;
+                anyhow::bail!("engine supervisor exited before spawning the engine")
+            }
+        }
+    }
+
+    /// Confirms that the Gateway finished its initial handshake with the engine child.
+    ///
+    /// Transitions the supervisor from initial startup into post-startup supervision, records the
+    /// socket identity, and publishes `running`. Returns `Err(status)` if the child exited right
+    /// after startup.
+    pub async fn confirm_started(
+        &mut self,
+        startup_exit_rx: &mut oneshot::Receiver<ExitStatus>,
+    ) -> Result<(), Option<ExitStatus>> {
+        let Some(confirm_tx) = self.confirm_tx.take() else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if confirm_tx.send(reply_tx).is_err() {
+            return Err(startup_exit_rx.try_recv().ok());
+        }
+        match reply_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(status)) => Err(Some(status)),
+            Err(_) => Err(startup_exit_rx.try_recv().ok()),
+        }
+    }
+
+    /// Stops the supervisor (no start happens after this), removes the socket if it belongs to our
+    /// child, and kills and reaps any running or starting child before returning.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for EngineSupervisor {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+enum Phase {
+    Running(EngineChild),
+    Starting {
+        child: EngineChild,
+        started_at: Instant,
+        not_listening_reported: bool,
+        probed_identity: Option<FileIdentity>,
+    },
+    Waiting(Duration),
+    Stopped,
+}
+
+async fn shutdown_cleanup(
+    spec: &SpawnSpec,
+    socket_identity: Option<FileIdentity>,
+    child: Option<EngineChild>,
+) {
+    let current_id = identity_async(&spec.socket).await;
+    if let Some(mut child) = child {
+        let owns_socket = (socket_identity.is_some() && current_id == socket_identity)
+            || (child.try_wait().ok().flatten().is_none()
+                && probe_matches_child(&probe_socket(&spec.socket).await, child.id()));
+        if owns_socket {
+            remove_file_async(&spec.socket).await;
+        }
+        child.kill_and_wait().await;
+    } else if socket_identity.is_some()
+        && current_id == socket_identity
+        && matches!(probe_socket(&spec.socket).await, SocketProbe::NoListener)
+    {
+        remove_file_async(&spec.socket).await;
+    }
+}
+
+async fn run_supervisor(
+    spec: SpawnSpec,
+    policy: RestartPolicy,
+    channels: EngineProcessSupervisor,
+    initial_spawn_tx: oneshot::Sender<anyhow::Result<()>>,
+    startup_exit_tx: oneshot::Sender<ExitStatus>,
+    mut confirm_rx: oneshot::Receiver<oneshot::Sender<Result<(), ExitStatus>>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut sigchld = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
+    let state_tx = channels.state;
+    let mut requests = Some(channels.requests);
+
+    let mut initial_child = match spawn_engine_async(&spec, false).await {
+        Ok((child, _)) => {
+            let _ = state_tx.send_replace(EngineProcess {
+                state: EngineProcessState::Starting,
+                cause: None,
+                exits: Vec::new(),
+                next_start_at: None,
+                pid: Some(child.id()),
+            });
+            let _ = initial_spawn_tx.send(Ok(()));
+            child
+        }
+        Err(e) => {
+            let _ = initial_spawn_tx.send(Err(e));
+            return;
+        }
+    };
+
+    let mut socket_identity: Option<FileIdentity> = None;
+
+    // Phase 1: initial startup. An exit here ends `serve` with today's messages (no restart).
+    let mut phase = loop {
+        if let Ok(Some(status)) = initial_child.try_wait() {
+            let _ = startup_exit_tx.send(status);
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = wait_shutdown(&mut shutdown_rx) => {
+                shutdown_cleanup(&spec, socket_identity, Some(initial_child)).await;
+                return;
+            }
+            confirm = &mut confirm_rx => {
+                match confirm {
+                    Ok(reply) => {
+                        if let Ok(Some(status)) = initial_child.try_wait() {
+                            let _ = reply.send(Err(status));
+                            return;
+                        }
+                        if probe_matches_child(&probe_socket(&spec.socket).await, initial_child.id())
+                        {
+                            socket_identity = identity_async(&spec.socket).await;
+                        }
+                        if let Ok(Some(status)) = initial_child.try_wait() {
+                            let _ = reply.send(Err(status));
+                            return;
+                        }
+                        let _ = state_tx.send_replace(EngineProcess {
+                            state: EngineProcessState::Running,
+                            cause: None,
+                            exits: Vec::new(),
+                            next_start_at: None,
+                            pid: Some(initial_child.id()),
+                        });
+                        let _ = reply.send(Ok(()));
+                        break Phase::Running(initial_child);
+                    }
+                    Err(_) => {
+                        shutdown_cleanup(&spec, socket_identity, Some(initial_child)).await;
+                        return;
+                    }
+                }
+            }
+            req = recv_request(&mut requests) => {
+                req.respond(Err(StartRefused::new("engine is starting")));
+            }
+            () = wait_sigchld(&mut sigchld) => {}
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    };
+
+    // Phase 2: post-startup supervision for the rest of `serve`'s lifetime.
+    let mut exits: Vec<RecordedExit> = Vec::new();
+
+    let handle_exit = |status: ExitStatus,
+                       exits: &mut Vec<RecordedExit>,
+                       state_tx: &watch::Sender<EngineProcess>|
+     -> Phase {
+        let now_mono = Instant::now();
+        let now_wall = now_ns();
+        let exit = exit_from_status(now_wall, status);
+        eprintln!(
+            "tickbrew: engine exited ({}); see {}",
+            exit.status,
+            spec.log.display()
+        );
+        exits.push(RecordedExit {
+            exit,
+            mono: now_mono,
+        });
+        let decision = decide_restart(&policy, exits, now_mono, now_wall);
+        *exits = decision.exits;
+        let published_exits: Vec<EngineExit> = exits.iter().map(|e| e.exit.clone()).collect();
+        match decision.action {
+            RestartAction::StartAt { start_at, delay } => {
+                let _ = state_tx.send_replace(EngineProcess {
+                    state: EngineProcessState::Starting,
+                    cause: None,
+                    exits: published_exits,
+                    next_start_at: Some(start_at),
+                    pid: None,
+                });
+                eprintln!("tickbrew: restarting engine in {}", format_delay(delay));
+                Phase::Waiting(delay)
+            }
+            RestartAction::Stopped { cause } => {
+                let _ = state_tx.send_replace(EngineProcess {
+                    state: EngineProcessState::Stopped,
+                    cause: Some(cause.clone()),
+                    exits: published_exits,
+                    next_start_at: None,
+                    pid: None,
+                });
+                eprintln!("tickbrew: engine stopped: {cause}");
+                Phase::Stopped
+            }
+        }
+    };
+
+    loop {
+        if *shutdown_rx.borrow_and_update() {
+            let child = match phase {
+                Phase::Running(c) | Phase::Starting { child: c, .. } => Some(c),
+                Phase::Waiting(_) | Phase::Stopped => None,
+            };
+            shutdown_cleanup(&spec, socket_identity, child).await;
+            return;
+        }
+
+        phase = match phase {
+            Phase::Running(mut child) => loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    drop(child);
+                    break handle_exit(status, &mut exits, &state_tx);
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown_rx) => {
+                        shutdown_cleanup(&spec, socket_identity, Some(child)).await;
+                        return;
+                    }
+                    req = recv_request(&mut requests) => {
+                        req.respond(Err(StartRefused::new("engine is already running")));
+                    }
+                    () = wait_sigchld(&mut sigchld) => {}
+                    () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            },
+
+            Phase::Starting {
+                mut child,
+                started_at,
+                mut not_listening_reported,
+                mut probed_identity,
+            } => loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    drop(child);
+                    break handle_exit(status, &mut exits, &state_tx);
+                }
+                let current_id = identity_async(&spec.socket).await;
+                if current_id.is_none() {
+                    probed_identity = None;
+                } else if current_id != probed_identity {
+                    let probe = probe_socket(&spec.socket).await;
+                    if probe_matches_child(&probe, child.id()) {
+                        if let Ok(Some(status)) = child.try_wait() {
+                            drop(child);
+                            break handle_exit(status, &mut exits, &state_tx);
+                        }
+                        socket_identity = current_id;
+                        let _ = state_tx.send_replace(EngineProcess {
+                            state: EngineProcessState::Running,
+                            cause: None,
+                            exits: active_exits(&policy, &mut exits, Instant::now()),
+                            next_start_at: None,
+                            pid: Some(child.id()),
+                        });
+                        eprintln!("tickbrew: engine listening on {}", spec.socket.display());
+                        break Phase::Running(child);
+                    } else if !matches!(probe, SocketProbe::NoListener) {
+                        probed_identity = current_id;
+                    }
+                }
+                if !not_listening_reported && started_at.elapsed() >= policy.start_warning {
+                    not_listening_reported = true;
+                    let _ = state_tx.send_replace(EngineProcess {
+                        state: EngineProcessState::Starting,
+                        cause: Some(NOT_LISTENING_CAUSE.into()),
+                        exits: active_exits(&policy, &mut exits, Instant::now()),
+                        next_start_at: None,
+                        pid: Some(child.id()),
+                    });
+                    eprintln!("tickbrew: {NOT_LISTENING_CAUSE}");
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown_rx) => {
+                        shutdown_cleanup(&spec, socket_identity, Some(child)).await;
+                        return;
+                    }
+                    req = recv_request(&mut requests) => {
+                        req.respond(Err(StartRefused::new("engine is already starting")));
+                    }
+                    () = wait_sigchld(&mut sigchld) => {}
+                    () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            },
+
+            Phase::Waiting(delay) => {
+                let sleep = tokio::time::sleep(delay);
+                tokio::pin!(sleep);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = wait_shutdown(&mut shutdown_rx) => {
+                            shutdown_cleanup(&spec, socket_identity, None).await;
+                            return;
+                        }
+                        () = &mut sleep => break,
+                        req = recv_request(&mut requests) => {
+                            req.respond(Err(StartRefused::new("engine is already starting")));
+                        }
+                    }
+                }
+                if *shutdown_rx.borrow_and_update() {
+                    shutdown_cleanup(&spec, socket_identity, None).await;
+                    return;
+                }
+                if socket_has_listener(&spec.socket).await {
+                    let cause = format!("another engine is listening on {}", spec.socket.display());
+                    let _ = state_tx.send_replace(EngineProcess {
+                        state: EngineProcessState::Stopped,
+                        cause: Some(cause.clone()),
+                        exits: active_exits(&policy, &mut exits, Instant::now()),
+                        next_start_at: None,
+                        pid: None,
+                    });
+                    eprintln!("tickbrew: engine stopped: {cause}");
+                    Phase::Stopped
+                } else {
+                    let pre_spawn_identity = identity_async(&spec.socket).await;
+                    match spawn_engine_async(&spec, true).await {
+                        Ok((child, rotated)) => {
+                            if *shutdown_rx.borrow_and_update() {
+                                shutdown_cleanup(&spec, socket_identity, Some(child)).await;
+                                return;
+                            }
+                            let _ = state_tx.send_replace(EngineProcess {
+                                state: EngineProcessState::Starting,
+                                cause: None,
+                                exits: active_exits(&policy, &mut exits, Instant::now()),
+                                next_start_at: None,
+                                pid: Some(child.id()),
+                            });
+                            if rotated {
+                                eprintln!(
+                                    "tickbrew: starting engine; previous log: {}",
+                                    previous_log_path(&spec.log).display()
+                                );
+                            } else {
+                                eprintln!("tickbrew: starting engine");
+                            }
+                            Phase::Starting {
+                                child,
+                                started_at: Instant::now(),
+                                not_listening_reported: false,
+                                probed_identity: pre_spawn_identity,
+                            }
+                        }
+                        Err(e) => {
+                            let cause = format!("failed to start engine: {e:#}");
+                            let _ = state_tx.send_replace(EngineProcess {
+                                state: EngineProcessState::Stopped,
+                                cause: Some(cause.clone()),
+                                exits: active_exits(&policy, &mut exits, Instant::now()),
+                                next_start_at: None,
+                                pid: None,
+                            });
+                            eprintln!("tickbrew: engine stopped: {cause}");
+                            Phase::Stopped
+                        }
+                    }
+                }
+            }
+
+            Phase::Stopped => loop {
+                tokio::select! {
+                    biased;
+                    () = wait_shutdown(&mut shutdown_rx) => {
+                        shutdown_cleanup(&spec, socket_identity, None).await;
+                        return;
+                    }
+                    req = recv_request(&mut requests) => {
+                        if *shutdown_rx.borrow_and_update() {
+                            req.respond(Err(StartRefused::new("engine supervisor is stopping")));
+                            shutdown_cleanup(&spec, socket_identity, None).await;
+                            return;
+                        }
+                        if socket_has_listener(&spec.socket).await {
+                            let cause = format!(
+                                "another engine is listening on {}",
+                                spec.socket.display()
+                            );
+                            let _ = state_tx.send_replace(EngineProcess {
+                                state: EngineProcessState::Stopped,
+                                cause: Some(cause.clone()),
+                                exits: active_exits(&policy, &mut exits, Instant::now()),
+                                next_start_at: None,
+                                pid: None,
+                            });
+                            eprintln!("tickbrew: engine stopped: {cause}");
+                            req.respond(Err(StartRefused::new(cause)));
+                            continue;
+                        }
+                        let pre_spawn_identity = identity_async(&spec.socket).await;
+                        match spawn_engine_async(&spec, true).await {
+                            Ok((child, rotated)) => {
+                                if *shutdown_rx.borrow_and_update() {
+                                    req.respond(Err(StartRefused::new(
+                                        "engine supervisor is stopping",
+                                    )));
+                                    shutdown_cleanup(&spec, socket_identity, Some(child)).await;
+                                    return;
+                                }
+                                exits.clear();
+                                let _ = state_tx.send_replace(EngineProcess {
+                                    state: EngineProcessState::Starting,
+                                    cause: None,
+                                    exits: Vec::new(),
+                                    next_start_at: None,
+                                    pid: Some(child.id()),
+                                });
+                                if rotated {
+                                    eprintln!(
+                                        "tickbrew: starting engine; previous log: {}",
+                                        previous_log_path(&spec.log).display()
+                                    );
+                                } else {
+                                    eprintln!("tickbrew: starting engine");
+                                }
+                                req.respond(Ok(()));
+                                break Phase::Starting {
+                                    child,
+                                    started_at: Instant::now(),
+                                    not_listening_reported: false,
+                                    probed_identity: pre_spawn_identity,
+                                };
+                            }
+                            Err(e) => {
+                                let cause = format!("failed to start engine: {e:#}");
+                                let _ = state_tx.send_replace(EngineProcess {
+                                    state: EngineProcessState::Stopped,
+                                    cause: Some(cause.clone()),
+                                    exits: active_exits(&policy, &mut exits, Instant::now()),
+                                    next_start_at: None,
+                                    pid: None,
+                                });
+                                eprintln!("tickbrew: engine stopped: {cause}");
+                                req.respond(Err(StartRefused::new(cause)));
+                            }
+                        }
+                    }
+                }
+            },
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEC: u64 = 1_000_000_000;
+    const T0: u64 = 1_765_000_000 * SEC;
+
+    fn recorded_signaled(mono: Instant, wall: u64, sig: i32) -> RecordedExit {
+        RecordedExit {
+            exit: EngineExit::signaled(wall, sig),
+            mono,
+        }
+    }
+
+    fn recorded_exited(mono: Instant, wall: u64, code: i32) -> RecordedExit {
+        RecordedExit {
+            exit: EngineExit::exited(wall, code),
+            mono,
+        }
+    }
+
+    #[test]
+    fn first_exit_schedules_restart_after_one_second() {
+        let m0 = Instant::now();
+        let exits = vec![recorded_signaled(m0, T0, 9)];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m0, T0);
+        assert_eq!(d.exits, exits);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: T0 + SEC,
+                delay: Duration::from_secs(1),
+            }
+        );
+    }
+
+    #[test]
+    fn second_exit_schedules_restart_after_five_seconds() {
+        let m0 = Instant::now();
+        let m2 = m0 + Duration::from_secs(2);
+        let t2 = T0 + 2 * SEC;
+        let exits = vec![recorded_signaled(m0, T0, 9), recorded_exited(m2, t2, 1)];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m2, t2);
+        assert_eq!(d.exits, exits);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: t2 + 5 * SEC,
+                delay: Duration::from_secs(5),
+            }
+        );
+    }
+
+    #[test]
+    fn third_exit_within_ten_minutes_stops() {
+        let m0 = Instant::now();
+        let m2 = m0 + Duration::from_secs(2);
+        let m3 = m0 + Duration::from_secs(10 * 60); // exactly 10 minutes: still within window
+        let t2 = T0 + 2 * SEC;
+        let t3 = T0 + 10 * 60 * SEC;
+        let exits = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_exited(m2, t2, 1),
+            recorded_exited(m3, t3, 70),
+        ];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m3, t3);
+        assert_eq!(d.exits.len(), 3);
+        assert!(matches!(d.action, RestartAction::Stopped { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn exits_older_than_ten_minutes_do_not_count() {
+        let m0 = Instant::now();
+        let m2 = m0 + Duration::from_secs(3);
+        let m3 = m0 + Duration::from_secs(10 * 60) + Duration::from_nanos(1);
+        let t2 = T0 + 3 * SEC;
+        let t3 = T0 + 10 * 60 * SEC + 1;
+        let exits = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_exited(m2, t2, 1),
+            recorded_signaled(m3, t3, 9),
+        ];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m3, t3);
+        assert_eq!(d.exits, vec![exits[1].clone(), exits[2].clone()]);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: t3 + 5 * SEC,
+                delay: Duration::from_secs(5),
+            }
+        );
+
+        // Once both earlier exits age out, the next exit is back to the 1 s wait.
+        let m4 = m3 + Duration::from_secs(10 * 60) + Duration::from_nanos(1);
+        let t4 = t3 + 10 * 60 * SEC + 1;
+        let exits4 = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_exited(m2, t2, 1),
+            recorded_signaled(m3, t3, 9),
+            recorded_exited(m4, t4, 1),
+        ];
+        let d4 = decide_restart(&DEFAULT_POLICY, &exits4, m4, t4);
+        assert_eq!(d4.exits, vec![recorded_exited(m4, t4, 1)]);
+        assert_eq!(
+            d4.action,
+            RestartAction::StartAt {
+                start_at: t4 + SEC,
+                delay: Duration::from_secs(1),
+            }
+        );
+    }
+
+    #[test]
+    fn wall_clock_jumps_do_not_move_monotonic_window() {
+        let m0 = Instant::now();
+        let m1 = m0 + Duration::from_secs(2);
+        let m2 = m0 + Duration::from_secs(4);
+        // Wall clock jumps forward by 1 hour between exits: monotonic elapsed is only 4 s.
+        let wall_jump_fwd = T0 + 3600 * SEC;
+        let exits = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_signaled(m1, wall_jump_fwd, 9),
+            recorded_signaled(m2, wall_jump_fwd + 2 * SEC, 9),
+        ];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m2, wall_jump_fwd + 2 * SEC);
+        assert_eq!(d.exits.len(), 3);
+        assert!(
+            matches!(d.action, RestartAction::Stopped { .. }),
+            "wall clock jump forward must not clear monotonic window: {d:?}"
+        );
+
+        // Wall clock jumps backward by 1 hour while monotonic clock advances > 10 minutes:
+        // the old exit must still age out, while `next_start_at` uses the current wall clock.
+        let m_late = m0 + Duration::from_secs(10 * 60 + 1);
+        let wall_jump_back = T0 - 3600 * SEC;
+        let exits_back = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_signaled(m_late, wall_jump_back, 9),
+        ];
+        let d_back = decide_restart(&DEFAULT_POLICY, &exits_back, m_late, wall_jump_back);
+        assert_eq!(d_back.exits.len(), 1);
+        assert_eq!(d_back.exits[0].exit.at, wall_jump_back);
+        assert_eq!(
+            d_back.action,
+            RestartAction::StartAt {
+                start_at: wall_jump_back + SEC,
+                delay: Duration::from_secs(1),
+            }
+        );
+    }
+
+    #[test]
+    fn exit_status_two_stops_immediately() {
+        let m0 = Instant::now();
+        let exits = vec![recorded_exited(m0, T0, 2)];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m0, T0);
+        assert_eq!(d.exits, exits);
+        match d.action {
+            RestartAction::Stopped { cause } => {
+                assert!(
+                    cause.contains('2') || cause.contains("configuration"),
+                    "{cause}"
+                );
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+
+        // Also stops immediately on the second exit when status is 2.
+        let m2 = m0 + Duration::from_secs(2);
+        let t2 = T0 + 2 * SEC;
+        let exits2 = vec![recorded_signaled(m0, T0, 9), recorded_exited(m2, t2, 2)];
+        let d2 = decide_restart(&DEFAULT_POLICY, &exits2, m2, t2);
+        assert!(matches!(d2.action, RestartAction::Stopped { .. }), "{d2:?}");
+    }
+
+    #[test]
+    fn higher_limit_uses_thirty_second_wait_from_constant_table() {
+        let policy = RestartPolicy {
+            max_exits: 4,
+            ..DEFAULT_POLICY
+        };
+        let m0 = Instant::now();
+        let m2 = m0 + Duration::from_secs(2);
+        let m3 = m0 + Duration::from_secs(10);
+        let m4 = m0 + Duration::from_secs(50);
+        let t2 = T0 + 2 * SEC;
+        let t3 = T0 + 10 * SEC;
+        let t4 = T0 + 50 * SEC;
+        let exits3 = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_signaled(m2, t2, 9),
+            recorded_signaled(m3, t3, 9),
+        ];
+        let d3 = decide_restart(&policy, &exits3, m3, t3);
+        assert_eq!(
+            d3.action,
+            RestartAction::StartAt {
+                start_at: t3 + 30 * SEC,
+                delay: Duration::from_secs(30),
+            }
+        );
+
+        let mut exits4 = exits3;
+        exits4.push(recorded_signaled(m4, t4, 9));
+        let d4 = decide_restart(&policy, &exits4, m4, t4);
+        assert!(matches!(d4.action, RestartAction::Stopped { .. }), "{d4:?}");
+    }
+
+    #[test]
+    fn rotate_engine_log_keeps_one_backup_with_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine.log");
+        assert!(!rotate_engine_log(&log).unwrap());
+
+        std::fs::write(&log, "run 1\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(rotate_engine_log(&log).unwrap());
+        let prev = previous_log_path(&log);
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "run 1\n");
+        assert_eq!(
+            std::fs::symlink_metadata(&prev)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        std::fs::write(&log, "run 2\n").unwrap();
+        assert!(rotate_engine_log(&log).unwrap());
+        assert_eq!(std::fs::read_to_string(&prev).unwrap(), "run 2\n");
+        assert!(!dir.path().join("engine.log.2").exists());
+    }
+
+    #[test]
+    fn rotate_engine_log_does_not_overwrite_previous_log_with_empty_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine.log");
+        let prev = previous_log_path(&log);
+
+        std::fs::write(&log, "fatal exit cause\n").unwrap();
+        assert!(rotate_engine_log(&log).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "fatal exit cause\n"
+        );
+
+        // Simulate a failed start that created an empty log after rotation.
+        std::fs::write(&log, "").unwrap();
+        assert!(
+            !rotate_engine_log(&log).unwrap(),
+            "empty log must not replace <log>.1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "fatal exit cause\n",
+            "cause of the previous exit must survive a failed start"
+        );
+    }
+
+    #[test]
+    fn failed_spawn_after_rotation_preserves_exit_cause_across_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("engine.log");
+        let prev = previous_log_path(&log);
+        std::fs::write(&log, "exit cause from crashed engine\n").unwrap();
+
+        let bad_spec = SpawnSpec {
+            executable: dir.path().join("nonexistent-tickbrew-binary"),
+            socket: dir.path().join("engine.sock"),
+            engine_config: dir.path().join("engine-config.json"),
+            settings_file: dir.path().join("settings.json"),
+            extra_args: Vec::new(),
+            log: log.clone(),
+        };
+
+        assert!(spawn_engine(&bad_spec, true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "exit cause from crashed engine\n"
+        );
+        // A second failed start must not overwrite <log>.1 with the empty log left by the first.
+        assert!(spawn_engine(&bad_spec, true).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&prev).unwrap(),
+            "exit cause from crashed engine\n"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&prev)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn unknown_peer_pid_is_not_our_child() {
+        assert!(!peer_pid_matches(None, 1234));
+        assert!(peer_pid_matches(Some(1234), 1234));
+        assert!(!peer_pid_matches(Some(9999), 1234));
+        assert!(!peer_pid_matches(Some(-1), 1234));
+        assert!(!probe_matches_child(&SocketProbe::Connected(None), 1234));
+        assert!(!probe_matches_child(&SocketProbe::BusyListener, 1234));
+        assert!(!probe_matches_child(&SocketProbe::NoListener, 1234));
+        assert!(probe_matches_child(
+            &SocketProbe::Connected(Some(1234)),
+            1234
+        ));
+    }
+}

@@ -35,6 +35,7 @@ fn hello(config: &EngineConfig) -> String {
         engine: "fake".into(),
         version: "0".into(),
         nautilus: "0".into(),
+        run_id: ID.into(),
         accounts: config.account_infos(),
         instruments: config.instrument_infos(),
     })
@@ -51,16 +52,17 @@ fn fake_engine(
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
-            let line = hello(if matching.load(Ordering::SeqCst) {
-                &good
-            } else {
-                &bad
-            });
+            let is_good = matching.load(Ordering::SeqCst);
+            let line = hello(if is_good { &good } else { &bad });
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let mut writer = stream.try_clone().unwrap();
                 let _ = tx.send(Seen::Connection);
                 writeln!(writer, "{line}").unwrap();
+                if is_good {
+                    let done = encode_engine(&EngineMessage::ReplayDone).unwrap();
+                    let _ = writeln!(writer, "{done}");
+                }
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
                     if let Ok(v) = serde_json::from_str::<Value>(&line)
                         && v["type"] == "submit_order"
@@ -270,6 +272,95 @@ fn a_matching_hello_is_served_at_once() {
         (status, body["order"]["state"].as_str()),
         (202, Some("forwarded"))
     );
+    wait_for(&seen, "the forwarded command", |s| {
+        matches!(s, Seen::Command(_))
+    });
+}
+
+#[test]
+fn a_hello_without_run_id_is_refused_until_one_with_run_id_connects() {
+    let good = EngineConfig::dev();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let with_run_id = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&with_run_id);
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (tx, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let is_good = flag.load(Ordering::SeqCst);
+            let line = if is_good {
+                json!({
+                    "v": 1,
+                    "type": "hello",
+                    "engine": "fake",
+                    "version": "0",
+                    "nautilus": "0",
+                    "run_id": ID,
+                    "accounts": good.account_infos(),
+                    "instruments": good.instrument_infos(),
+                })
+                .to_string()
+            } else {
+                json!({
+                    "v": 1,
+                    "type": "hello",
+                    "engine": "fake",
+                    "version": "0",
+                    "nautilus": "0",
+                    "accounts": good.account_infos(),
+                    "instruments": good.instrument_infos(),
+                })
+                .to_string()
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut writer = stream.try_clone().unwrap();
+                let _ = tx.send(Seen::Connection);
+                writeln!(writer, "{line}").unwrap();
+                if is_good {
+                    let done = encode_engine(&EngineMessage::ReplayDone).unwrap();
+                    let _ = writeln!(writer, "{done}");
+                }
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line)
+                        && v["type"] == "submit_order"
+                    {
+                        let _ = tx.send(Seen::Command(v));
+                    }
+                }
+                let _ = tx.send(Seen::Closed);
+            });
+        }
+    });
+    let addr = start_gateway(socket);
+    wait_for(&seen, "the first connection", |s| {
+        matches!(s, Seen::Connection)
+    });
+    wait_for(&seen, "the link to be closed", |s| {
+        matches!(s, Seen::Closed)
+    });
+    let (status, body) = submit(addr);
+    assert_eq!(
+        (status, body["error"]["code"].as_str()),
+        (503, Some("engine_unavailable")),
+        "hello without run_id must be refused: {body}"
+    );
+    while let Ok(s) = seen.try_recv() {
+        assert!(!matches!(s, Seen::Command(_)));
+    }
+
+    with_run_id.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (status, body) = loop {
+        let r = submit(addr);
+        if r.0 != 503 || Instant::now() > deadline {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(body["order"]["state"], "forwarded");
     wait_for(&seen, "the forwarded command", |s| {
         matches!(s, Seen::Command(_))
     });
