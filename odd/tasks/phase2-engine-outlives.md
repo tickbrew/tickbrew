@@ -19,9 +19,9 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
 | V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
-| V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | in progress, Gemini |
-| V2 | S2, S3 | `serve`: engine in a session of its own; find, take back and watch an engine that is not its child | items 3, 4 | pending |
-| V3 | S4 | stop in order; `tickbrew engine-stop` | items 3, 4 | pending |
+| V1 | S2 | engine: lifeline, signals, `hello`; the shared digest | items 3, 4 | done, Gemini (`c0f1066`) |
+| V2 | S2-S4 | `serve`: engine in a session of its own, stopped in order; find, take back and watch an engine that is not its child | items 3, 4 | in progress, Sonnet |
+| V3 | S4 | `tickbrew engine-stop` | items 3, 4 | pending |
 | V3b | S8 | Gateway: read an order of the previous server by its command | item 3 | pending |
 | V4 | S5 | `tickbrew guard`: end a frozen server | item 4 | pending |
 | V5 | S6, S7 | `tickbrew engine-config`, examples and proofs of the whole | none | pending |
@@ -37,3 +37,7 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 - **L3 (2026-12-29), recheck of V0 by Neon.** 9 of 11 fixed. The other two and what the correction had brought (2 blockers, 2 majors, 1 minor in all) are corrected in the contract: the guard takes the handle of a watched server while it answers, not when its socket may be full; a refused command has no order to show, so the answer has a
   shape of its own; a foreign engine in the same state directory; the clock of `started_at` and the shape of `not_received`; the end of the guard when its server did not end well. This last correction was read by the orchestrator, without a third review: each unit of code has its own.
 - **L4 (2026-12-29), permission to write code.** By choice of options: "Sí, construir todo (Recomendado)": V1 to V5 in local commits, the other provider reviews, suites with Valkey; it stops before publishing, merging or the demo account.
+- **L5 (2026-12-29), V1 written and reviewed** (`c0f1066`, Gemini; review by a Sonnet sub-agent: 0 blockers, 1 major, 8 minors, all taken). The major: the digest now fails to compile when a field is added and nobody decides about it.
+  - The correction made a stop during the reading of the files end with `0` even with a wrong configuration, because its prompt asked for "at once"; two older tests showed it in the suite. Now the engine waits 1 s at most for that reading: an error keeps its status, a blocked one ends with `0`.
+  - The two correction batches were read by the orchestrator and run, without another cross review. Suite: passed 1843 failed 0, Valkey 11 of 11, clippy and fmt clean.
+  - Accepted limit: that the settings lock is held between the return of `run` and the end of the process is proven inside the process, not from outside.
