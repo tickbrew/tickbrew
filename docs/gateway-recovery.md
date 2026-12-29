@@ -86,7 +86,7 @@ ends with `2` for them never says `starting`. One that ends with `2` for what is
 
 ### Without the guard
 
-- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed` (see [`examples/systemd/tickbrew.service`](../examples/systemd/tickbrew.service)).
+- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`, and `RestartForceExitStatus=SIGHUP`, because systemd counts that signal as a clean end (see [`examples/systemd/tickbrew.service`](../examples/systemd/tickbrew.service)).
 - A container: its restart policy, and `tickbrew health` as its check (see [`examples/container/Containerfile`](../examples/container/Containerfile)). A container policy does not tell status `2` apart, and podman does not wait between tries.
 
 ## Not in this feature
