@@ -33,6 +33,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | done: S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session of the maintainer done, S6 and S7 changed (L30) |
 | R9a | S6 | `serve`: starts again without a limit (L30) | item 4 | done: `374f1cc` (Sonnet), reviewed; corrections `03dae30`, rechecked (L31) |
 | R9b | S7 | client: one notice only (L30) | none | done: `0ec66c6` (Gemini), reviewed; correction `e6f3ad9` (L31) |
+| R9d | S7 | client: a held key on the panic close button (L32) | item 4 | done: `311220e` (Gemini), reviewed (L32) |
 
 ## Log
 
@@ -151,3 +152,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Reviews: server by Neon, 0 blockers, 1 major (a policy with a zero wait would spin; not reachable with the default one), 3 minors; all taken in `03dae30` and rechecked: fixed. Client by Sonnet, 0 blockers, 0 majors, 1 minor (the tooltip promised a return that a configuration error prevents), corrected in `e6f3ad9`.
   - No independent verifier ran on R9a and R9b: S6 and S7 as changed rest on the tests with the real engine, the cross reviews and the reading of the orchestrator. The shutdown during a blocked start has no test.
   - Joint suite at `03dae30`: 1754 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean.
+- **L32 (2026-12-28), a defect of the panic close button found by the CI of #88.** The seventh pull request is #88. Its CI failed in `a_key_held_on_the_button_sends_one`: 2 POST instead of 1. Not a flaw of the test: with the confirmation off, an answer that arrives between two frames leaves the button never drawn disabled, so it keeps the focus and the next repeat of a held Enter sends another panic close. In `main` since the delivery of the client; very rare.
+  - The merge stopped, as agreed, and the maintainer chose "Corregir y fusionar (Recomendado)": the correction goes in #88, reviewed, and the seven are merged with green CI.
+  - `311220e` (Gemini): repeats of Enter or Space never act on the button nor on its confirmation, where a held Enter canceled by repeat; a pointer, an assistive click and a new press do. Review by Sonnet: 0 blockers, 0 majors, 2 minors, not taken: a key held while the window loses and regains the focus can count once as new (egui forgets the keys then), and Space is tested only through the shared function.
+  - Suites: the first after `311220e` had 5 failures (the program of the engine missing for an instant: the script of the orchestrator runs several cargo at once, each placing it again) and the second 1 (`link_cut_again_and_again_sends_no_command_twice_and_ends_every_record`, timeout). The second is a race of the test, read in its proxy: a reconnection inside 50 ms kept the old budget of bytes and was severed later while muted. It passed 18 of 18 alone, idle and loaded, so the failure was not reproduced; corrected in `a52d809` (Sonnet).
+  - At `a52d809`: 1757 passed, 0 failed; the 11 tests with Valkey pass, run after the suite and not beside it; clippy and fmt clean.

@@ -66,3 +66,5 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R9a,delicate,batch,claude-sonnet,medium,181,2,145,pass,gemini-neon,0,0,0,03dae30,limited recheck of the four findings
 2026-12-28,R9b,bounded,unit,gemini-neon,high,1378,,,pass,claude-sonnet,0,0,1,0ec66c6,one notice only; most of the lines are deletions
 2026-12-28,R9b,bounded,batch,gemini-neon,high,5,,,pass,,,,,e6f3ad9,the text of the notice; not reviewed again
+2026-12-28,R9d,delicate,unit,gemini-neon,high,155,4,,pass,claude-sonnet,0,0,2,311220e,a held key on the panic close button; found by the CI of #88
+2026-12-28,R8a,bounded,batch,claude-sonnet,medium,2,1,60,pass,,,,,a52d809,tests only: a race of the storm test
