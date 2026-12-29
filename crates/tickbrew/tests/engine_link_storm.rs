@@ -263,6 +263,8 @@ fn link_cut_again_and_again_sends_no_command_twice_and_ends_every_record() {
                     proxy.severed.load(Ordering::SeqCst) > severed
                 });
                 proxy.budget.store(0, Ordering::SeqCst);
+                // A reconnect before that store keeps the old budget and would be severed while muted.
+                proxy.drop_all();
             }
         }
         // Cuts in bytes: mid hello, mid replay, mid answers.
