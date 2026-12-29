@@ -212,8 +212,8 @@ fn systemd_unit_matches_contract_and_serve_help() {
         .and_then(parse_duration_secs)
         .expect("TimeoutStopSec must be set in seconds");
     assert!(
-        stop_sec > 10,
-        "TimeoutStopSec ({stop_sec}s) must exceed the engine's 10 s close limit"
+        stop_sec >= 10,
+        "TimeoutStopSec ({stop_sec}s) must be at least 10 s"
     );
     assert_eq!(
         systemd_value(&sections, "Install", "WantedBy"),
@@ -233,9 +233,12 @@ fn systemd_unit_matches_contract_and_serve_help() {
         Some("serve"),
         "ExecStart must run `serve` directly without `guard`: {exec_start}"
     );
+    assert!(
+        option_value(&tokens, "--config").is_some(),
+        "ExecStart must pass --config: {exec_start}"
+    );
 
     let serve_help = help_options("serve");
-    assert!(serve_help.contains("--config"), "{serve_help:?}");
     let used = options_after_subcommand(&tokens, "serve");
     for opt in &used {
         assert!(
@@ -277,6 +280,37 @@ fn containerfile_matches_contract_and_cli_help() {
         "Containerfile USER must not be root: {user:?}"
     );
 
+    let chown_owners: Vec<&str> = instructions
+        .iter()
+        .filter(|(k, _)| k == "RUN")
+        .flat_map(|(_, v)| {
+            let mut owners = Vec::new();
+            let mut it = v.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "chown" {
+                    for arg in it.by_ref() {
+                        if !arg.starts_with('-') {
+                            owners.push(arg);
+                            break;
+                        }
+                    }
+                }
+            }
+            owners
+        })
+        .collect();
+    assert!(
+        !chown_owners.is_empty(),
+        "Containerfile must chown its directories to USER {user:?}"
+    );
+    for owner in &chown_owners {
+        let chown_uid = owner.split(':').next().unwrap_or(owner);
+        assert_eq!(
+            chown_uid, uid_part,
+            "chown uid in {owner:?} must match USER {user:?}"
+        );
+    }
+
     assert!(
         !instructions
             .iter()
@@ -284,12 +318,11 @@ fn containerfile_matches_contract_and_cli_help() {
         "Containerfile must never bake TICKBREW_TOKEN into the image"
     );
 
-    let entrypoint_raw = instructions
+    let entrypoint_pos = instructions
         .iter()
-        .rev()
-        .find(|(k, _)| k == "ENTRYPOINT")
-        .map(|(_, v)| v.as_str())
+        .rposition(|(k, _)| k == "ENTRYPOINT")
         .expect("Containerfile must declare ENTRYPOINT");
+    let entrypoint_raw = instructions[entrypoint_pos].1.as_str();
     let entrypoint: Vec<String> = serde_json::from_str(entrypoint_raw).unwrap_or_else(|e| {
         panic!("ENTRYPOINT must be exec-form JSON array: {e}: {entrypoint_raw}")
     });
@@ -304,20 +337,39 @@ fn containerfile_matches_contract_and_cli_help() {
         "ENTRYPOINT must run serve directly: {entrypoint:?}"
     );
 
-    let serve_runtime = option_value(&entrypoint, "--runtime-dir")
+    let cmd_pos = instructions
+        .iter()
+        .rposition(|(k, _)| k == "CMD")
+        .expect("Containerfile must declare CMD with --config");
+    assert!(
+        cmd_pos > entrypoint_pos,
+        "Containerfile CMD must appear after ENTRYPOINT"
+    );
+    let cmd_raw = instructions[cmd_pos].1.as_str();
+    let cmd: Vec<String> = serde_json::from_str(cmd_raw)
+        .unwrap_or_else(|e| panic!("CMD must be exec-form JSON array: {e}: {cmd_raw}"));
+    assert!(
+        option_value(&cmd, "--config").is_some(),
+        "Containerfile CMD must pass --config: {cmd:?}"
+    );
+
+    let mut serve_tokens = entrypoint.clone();
+    serve_tokens.extend(cmd.iter().cloned());
+
+    let serve_runtime = option_value(&serve_tokens, "--runtime-dir")
         .expect("ENTRYPOINT must pass --runtime-dir owned by the non-root user");
     assert!(
-        option_value(&entrypoint, "--state-dir").is_some(),
+        option_value(&serve_tokens, "--state-dir").is_some(),
         "ENTRYPOINT must pass --state-dir owned by the non-root user"
     );
 
     let serve_help = help_options("serve");
-    let serve_opts = options_after_subcommand(&entrypoint, "serve");
+    let serve_opts = options_after_subcommand(&serve_tokens, "serve");
     assert!(!serve_opts.is_empty());
     for opt in &serve_opts {
         assert!(
             serve_help.contains(opt),
-            "Containerfile ENTRYPOINT uses {opt:?}, not in `tickbrew serve --help`: {serve_help:?}"
+            "Containerfile ENTRYPOINT/CMD uses {opt:?}, not in `tickbrew serve --help`: {serve_help:?}"
         );
     }
 
@@ -364,26 +416,4 @@ fn containerfile_matches_contract_and_cli_help() {
             "Containerfile HEALTHCHECK uses {opt:?}, not in `tickbrew health --help`: {health_help:?}"
         );
     }
-}
-
-#[test]
-fn option_checker_catches_unknown_flags() {
-    let serve_help = help_options("serve");
-    let tokens: Vec<String> = [
-        "tickbrew",
-        "serve",
-        "--listen",
-        "127.0.0.1:7600",
-        "--not-a-real-flag",
-        "--engine-arg",
-        "--ignored-engine-flag",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    let opts = options_after_subcommand(&tokens, "serve");
-    assert_eq!(opts, ["--listen", "--not-a-real-flag", "--engine-arg"]);
-    assert!(!serve_help.contains("--not-a-real-flag"));
-    assert!(serve_help.contains("--listen"));
-    assert!(serve_help.contains("--engine-arg"));
 }

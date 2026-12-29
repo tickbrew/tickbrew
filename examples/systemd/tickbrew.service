@@ -6,6 +6,8 @@
 #   # Create ~/.config/tickbrew/gateway.json (or remove --config for the built-in dev setup).
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now tickbrew.service
+#   # Optional: a user service ends with the last session and does not start at boot
+#   # unless you run `loginctl enable-linger`.
 #
 # Exit status 2 means an argument, configuration, or directory problem that needs
 # a person to fix; RestartPreventExitStatus=2 keeps systemd from retrying it.
@@ -21,11 +23,9 @@ Restart=on-failure
 RestartPreventExitStatus=2
 RestartSec=5
 KillMode=mixed
-# On shutdown `serve` kills and reaps its engine child directly (engine_supervisor.rs
-# has no extra grace wait), while the engine's own graceful stop waits up to 10 s for
-# the node to save state and close its cache database (stop_node in
-# crates/tickbrew-engine/src/lib.rs). 30 s leaves margin above that 10 s close limit
-# before systemd sends SIGKILL to any remaining process in the cgroup.
+# On a stop `serve` ends its engine at once, so stopping takes well under a second;
+# 30 s is only a limit before systemd sends SIGKILL to any remaining process.
+# What the engine keeps only in memory is lost with it, unless `cache_database` is configured.
 TimeoutStopSec=30
 
 [Install]
