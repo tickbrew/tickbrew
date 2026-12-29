@@ -22,7 +22,7 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
 | G1b | S2, S3 | `serve`: exit status, health socket and its lock; `tickbrew health` | item 3 | done, Gemini (`48c13cf`, `9b0f20e`, `b9746c6`) |
 | G2 | S4, S5 | `tickbrew guard`, with the waits shared with the engine | items 3, 4 | done, Sonnet (`f79de3d`, `abd0ce8`, `bf764bf`) |
 | G3 | S6, S7 | proofs of the whole with the real server; documents and examples | none | done, Gemini (`6ff5b41`, `bea069d`) |
-| G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | verified (`91775b2`, `32103a0`); the session is pending |
+| G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | done: verified (`91775b2`, `32103a0`) and tested by the maintainer on the simulator (L7) |
 
 ## Log
 
@@ -57,3 +57,10 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
   - Suite at `32103a0`: 1829 passed, 0 failed, Valkey 11 of 11; clippy and fmt clean.
   - The session of the maintainer was rehearsed by command line on the simulator with a private Valkey: killed, the server is back in about 2 s with the same positions and the resting order; frozen 41 s, told once and once when it woke up; stopped with status 0 and no process left; a broken configuration stops the guard with 2.
   - Maintainer, asked about publishing while away: "Publicar sin fusionar (Recomendado)": push and stacked pull requests, only with a clean suite with Valkey, no serious finding open and S2 and S6 verified. The merge is asked after the session.
+- **L7 (2026-12-29), published, and the session of the maintainer.**
+  - Publication: three stacked pull requests, #90 (`36f5f3e`), #91 (`bf764bf`) and #92 (`cf09ce8`), with green CI. #89 (`9258d97`) was closed: that slice was cut before the commit that updates the end-to-end test `serve_settings_survive_restart_and_state_lock_names_the_file` (`48c13cf`), so its CI failed on an old text.
+    #90 holds its commits and goes to `main`. No code changed for it. A slice is cut only where the suite is clean.
+  - Session, on the simulator with a private Valkey, from the output of the terminals of the maintainer and the log of the guard: orders sent; killed, back after 1 s with another process; frozen, told once and `status 5`; awake, told once, same process; killed again, back after 5 s; SIGTERM to the guard, end with `0` and `status 4`; a broken configuration, end with `2` and no new try.
+    Not seen in the session: the waits of 30 and 60 s, because the server was killed twice and not five times; the tests cover them. What the client showed was not described step by step.
+  - Feedback, verbatim: "A mi parecer todo corrió como lo diseñaste, ten en consideración que a mi se me puede escapar algún detalle de diseño porque yo no fuí el autor de estas recurrencias, pero no vi nada que me incomodara hasta el momento, el motor parece reinicarse solo cuando se muere o se detiene.  Faltarian las pruebas con las cuentas demo para ver comoportamientos reales ante situaciones críticas de interrupción y como tus mecanismos diseñados recuperan el estado de TickBrew."
+  - Outcome: no defect to correct. The recovery has not been proven against a broker; a run on the demo account waits for the decision of the maintainer about its scope and moment.
