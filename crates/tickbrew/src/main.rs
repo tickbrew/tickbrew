@@ -1,8 +1,9 @@
 //! `tickbrew`: one binary, several subcommands. `serve` runs the Gateway and supervises the engine child,
-//! `engine` is the NautilusTrader engine itself; `read`, `watch`, `exec`, `clx`, `engine-status` and
+//! `guard` keeps a `serve` running, `engine` is the NautilusTrader engine itself; `read`, `watch`, `exec`, `clx`, `engine-status` and
 //! `engine-start` are the CLI client.
 
 mod client;
+mod guard;
 mod serve;
 
 use std::{ffi::OsString, io::Write};
@@ -12,6 +13,7 @@ const USAGE: &str = "usage: tickbrew <command> [options]
 commands:
   serve          run the Gateway and supervise the engine child process
   health         query the local health socket of a running Gateway
+  guard          keep one `serve` running, starting it again when it ends
   engine         run the engine (all flags pass through; see tickbrew-engine)
   engine-status  print the JSON status of engine:/
   engine-start   start a stopped supervised engine
@@ -33,6 +35,7 @@ fn main() {
     let code = match command.to_str() {
         Some("serve") => serve::main(rest),
         Some("health") => tickbrew::health::main(rest),
+        Some("guard") => guard::main(rest),
         Some("engine") => engine(rest),
         Some(name @ ("read" | "watch" | "exec" | "clx" | "engine-status" | "engine-start")) => {
             client::main(name, rest)

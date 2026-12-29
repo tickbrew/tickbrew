@@ -649,7 +649,8 @@ enum CliParsed {
     Run(CliOptions),
 }
 
-fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
+/// Splits `--option=value`; anything else is returned whole.
+pub fn split_option(arg: &OsStr) -> (OsString, Option<OsString>) {
     let bytes = arg.as_bytes();
     if bytes.starts_with(b"--")
         && let Some(i) = bytes.iter().position(|&b| b == b'=')

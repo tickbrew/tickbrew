@@ -57,7 +57,7 @@ struct Options {
 
 /// Typed exit-status classification for `run` (`docs/gateway-recovery.md` § Exit status).
 #[derive(Debug)]
-enum ServeError {
+pub(crate) enum ServeError {
     /// Cannot work until a person changes something (exit status 2).
     Permanent(anyhow::Error),
     /// Transient or runtime failure that a watcher may retry (exit status 1).
@@ -65,14 +65,14 @@ enum ServeError {
 }
 
 impl ServeError {
-    fn code(&self) -> i32 {
+    pub(crate) fn code(&self) -> i32 {
         match self {
             Self::Permanent(_) => 2,
             Self::Transient(_) => 1,
         }
     }
 
-    fn error(&self) -> &anyhow::Error {
+    pub(crate) fn error(&self) -> &anyhow::Error {
         match self {
             Self::Permanent(e) | Self::Transient(e) => e,
         }
@@ -97,7 +97,7 @@ impl From<HealthOpenError> for ServeError {
 /// Classifies an error from `private_dir` or `Config::load_file`: I/O errors are routed through
 /// [`is_permanent_io_error`] so transient conditions (such as ENOSPC, EDQUOT, EIO, ENOMEM, EMFILE)
 /// stay status `1`, while non-I/O errors (invalid JSON/config, wrong owner, symlink) stay `2`.
-fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
+pub(crate) fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
     match find_io_error(&err) {
         Some(io) if !is_permanent_io_error(io) => ServeError::Transient(err),
         _ => ServeError::Permanent(err),
@@ -108,7 +108,7 @@ fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
 /// transient (status `1`), while a permanent `std::io::Error` in the chain (for example a missing
 /// or unwritable directory, `ELOOP`, `ENAMETOOLONG`, or a missing engine executable) becomes
 /// permanent (status `2`).
-fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
+pub(crate) fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
     if find_io_error(&err).is_some_and(is_permanent_io_error) {
         ServeError::Permanent(err)
     } else {
@@ -219,7 +219,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
 }
 
 /// Creates (or validates) a private runtime directory: mode 0700, owned by the caller, not a symlink.
-fn private_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn private_dir(path: &Path) -> anyhow::Result<()> {
     // lstat follows a symlink with a trailing slash. Preserve non-UTF-8 paths and root.
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
@@ -317,14 +317,14 @@ fn write_engine_config(path: &Path, config: &Config) -> anyhow::Result<()> {
 /// Signal streams installed once at the start of `run` and reused until exit, so a SIGTERM or
 /// SIGINT arriving between `select!` blocks (for example during `confirm_started` or `bind`) is
 /// never dropped.
-struct ShutdownSignals {
+pub(crate) struct ShutdownSignals {
     sigterm: tokio::signal::unix::Signal,
     sigint: tokio::signal::unix::Signal,
     received: bool,
 }
 
 impl ShutdownSignals {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
             sigterm: signal(SignalKind::terminate()).context("installing SIGTERM handler")?,
@@ -349,6 +349,11 @@ impl ShutdownSignals {
         if self.received {
             return;
         }
+        self.next().await;
+    }
+
+    /// The next SIGTERM or SIGINT, also after an earlier one: `tickbrew guard` tells a second stop apart.
+    pub(crate) async fn next(&mut self) {
         tokio::select! {
             _ = self.sigterm.recv() => {}
             _ = self.sigint.recv() => {}

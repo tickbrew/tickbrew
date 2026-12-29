@@ -473,7 +473,10 @@ impl Frozen {
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        send_signal(self.0, "-CONT");
+        // No panic here: during a failed test it would abort the run and skip every other cleanup.
+        let _ = Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
     }
 }
 
