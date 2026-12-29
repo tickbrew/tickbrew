@@ -30,9 +30,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25); reviewed (L27) |
 | R6 | S7 | client core and client | item 4 | written `6c36a9a` (Gemini), reviewed; corrections `420a31d`, `5f3934f`, rechecked (L28) |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26); reviewed, corrections `8f57d74` (L27) |
-| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session done, S6 and S7 changed (L30) |
-| R9a | S6 | `serve`: starts again without a limit (L30) | item 4 | in progress (Sonnet) |
-| R9b | S7 | client: one notice only (L30) | none | in progress (Gemini) |
+| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | done: S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session of the maintainer done, S6 and S7 changed (L30) |
+| R9a | S6 | `serve`: starts again without a limit (L30) | item 4 | done: `374f1cc` (Sonnet), reviewed; corrections `03dae30`, rechecked (L31) |
+| R9b | S7 | client: one notice only (L30) | none | done: `0ec66c6` (Gemini), reviewed; correction `e6f3ad9` (L31) |
 
 ## Log
 
@@ -145,3 +145,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Main canvas: "Solo el aviso de enlace (Recomendado)". `engine:/`, `engine-status` and `engine-start` stay for the panel.
   - Delivery: "Publicar y fusionar los siete (Recomendado)": after the review and a clean suite, a seventh pull request, and the seven merged in order with green CI; a real failure of the CI stops it and is told.
   - Queue: the control panel of the server (information, monitoring, administration and settings), apart from the main canvas.
+- **L31 (2026-12-28), R9a and R9b taken.**
+  - Server (`374f1cc`, Sonnet): 1, 5 and 30 s, then every 60 s with no limit. Decided by the orchestrator while reading the diff: a foreign listener on the socket and a child that cannot be created also stopped `serve` until somebody started it by hand, against L30; now they are told and tried again every 60 s, and nothing is started while somebody listens there. Only a configuration error (exit status 2) stops it. At most 13 exits stay in the published list.
+  - Client (`0ec66c6`, Gemini): "Engine link lost" everywhere, one tooltip, no cause nor times of the process. `tickbrew-client-core` keeps the state and the start of the engine, unused by the window, for the panel.
+  - Reviews: server by Neon, 0 blockers, 1 major (a policy with a zero wait would spin; not reachable with the default one), 3 minors; all taken in `03dae30` and rechecked: fixed. Client by Sonnet, 0 blockers, 0 majors, 1 minor (the tooltip promised a return that a configuration error prevents), corrected in `e6f3ad9`.
+  - No independent verifier ran on R9a and R9b: S6 and S7 as changed rest on the tests with the real engine, the cross reviews and the reading of the orchestrator. The shutdown during a blocked start has no test.
+  - Joint suite at `03dae30`: 1754 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean.

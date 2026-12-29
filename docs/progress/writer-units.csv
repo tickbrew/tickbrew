@@ -62,3 +62,7 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R8c,delicate,unit,gemini-neon,high,,9,,pass,claude-sonnet,0,1,3,ca943f1,the correction of that defect
 2026-12-28,R8d,delicate,batch,gemini-neon,high,,11,,pass,claude-sonnet,0,0,0,ca943f1,limited recheck of the major
 2026-12-28,R8e,bounded,batch,claude-sonnet,medium,408,14,168,pass,gemini-helium,0,0,3,156d520,limited recheck of the two blockers by the verifier
+2026-12-28,R9a,delicate,unit,claude-sonnet,medium,718,14,138,pass,gemini-neon,0,1,3,374f1cc,restarts without a limit; two rounds: the second widened it to a blocked start
+2026-12-28,R9a,delicate,batch,claude-sonnet,medium,181,2,145,pass,gemini-neon,0,0,0,03dae30,limited recheck of the four findings
+2026-12-28,R9b,bounded,unit,gemini-neon,high,1378,,,pass,claude-sonnet,0,0,1,0ec66c6,one notice only; most of the lines are deletions
+2026-12-28,R9b,bounded,batch,gemini-neon,high,5,,,pass,,,,,e6f3ad9,the text of the notice; not reviewed again
