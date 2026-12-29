@@ -78,3 +78,6 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-29,G2,delicate,batch,claude-sonnet,high,83,2,19,pass,orchestrator,0,0,0,bf764bf,last corrections; diff read by the orchestrator
 2026-12-29,G3,bounded,unit,gemini-neon,high,580,6,,pass,claude-sonnet,0,3,2,6ff5b41,examples and two guards at once; real runs confirmed two majors
 2026-12-29,G3,bounded,batch,gemini-neon,high,121,2,,pass,orchestrator,0,0,0,bea069d,run again with podman as documented
+2026-12-29,G4a,delicate,batch,claude-sonnet,medium,207,9,92,pass,gemini-neon,0,0,1,91775b2,defect found by the verifier: full disk ended with status 2
+2026-12-29,G4b,bounded,unit,gemini-neon,high,394,9,,pass,claude-sonnet,0,0,2,32103a0,seven proofs the verifier missed; tests only
+2026-12-29,G4b,bounded,batch,gemini-neon,high,58,3,,pass,orchestrator,0,0,0,cae2a68,two tests made firm under load

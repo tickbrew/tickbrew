@@ -22,7 +22,7 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
 | G1b | S2, S3 | `serve`: exit status, health socket and its lock; `tickbrew health` | item 3 | done, Gemini (`48c13cf`, `9b0f20e`, `b9746c6`) |
 | G2 | S4, S5 | `tickbrew guard`, with the waits shared with the engine | items 3, 4 | done, Sonnet (`f79de3d`, `abd0ce8`, `bf764bf`) |
 | G3 | S6, S7 | proofs of the whole with the real server; documents and examples | none | done, Gemini (`6ff5b41`, `bea069d`) |
-| G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | pending |
+| G4 | S1-S7 | cross reviews, verifier, session of the maintainer | items 3, 4 | verified (`91775b2`, `32103a0`); the session is pending |
 
 ## Log
 
@@ -47,3 +47,13 @@ Branch: `feat/phase2-gateway-recovery`, on `main` (`7f40fd8`). Delivery: `ask-on
     a configuration of mode 0600 and podman started it 53 times in 4 s; without a configuration it served the development users. As corrected, with the documented command: healthy with the file at 0600, healthy again after SIGKILL, `unhealthy` while frozen and not killed, stop in 0.1 s with status 0, and without a file it stays stopped with status 2 after 10 tries.
   - Suite at `f79de3d`: 1811 passed, 0 failed, Valkey 11 of 11. At `6ff5b41`: 1821 passed, 0 failed, Valkey 11 of 11; clippy and fmt clean.
   - Accepted limits: with systemd and after a crash of `serve`, the engine is ended at once with the rest of the group; what it keeps only in memory is lost, as in the contract. The second stop signal and a repeated failure to create the server were proven only by the tests of the decision, not of the loop nor with the real program (corrected in L6).
+- **L6 (2026-12-29), G4: verified, with one defect of the product found and corrected.**
+  - Verifiers: Gemini (Helium) for S4, S5 and S7: pass, with a list of proofs that were missing. Sonnet for S2, S3 and S6, with its own probes: S3 pass; S2 failed, because a passing I/O failure (a full disk) on the settings file of the engine ended with `2` and a guard stopped for good; S6 failed, because systemd counts SIGHUP as a clean end and did not start again.
+  - G4a (Sonnet, `91775b2`): the engine uses the rule the server had (`is_permanent_io_error`, now in the engine crate) for the settings and `--config`; `RestartForceExitStatus=SIGHUP` in the example. Review by Neon: 0 blockers, 1 minor, taken. Verified again: S2 pass (full tmpfs: status 1, and the guard tries again; permanent errors stay `2`), S6 pass (temporary unit: back with another process after SIGHUP).
+    A test of the health socket failed once in a run of the writer. The race was shown with a temporary probe: a child forked by another test holds the socket for an instant (old assertion 20 of 20 failures, new one 0 of 20). Only the test changed.
+  - G4b (Gemini, `32103a0`): the seven missing proofs, each seen failing with its behavior broken, among them the settings file held by an old engine, the case this design started from. Review by Sonnet: two minor findings in tests, taken in G4c (Gemini, `cae2a68`; 20 runs in a row; diff read by the orchestrator, without another cross review). The suite of the published head is told in its pull request.
+  - The contract was made exact in three sentences: an engine that reads a file that never answers holds its lock until it does; a run that ends with `2` for what is found later can have said `starting`; `tickbrew health` gives `1` also when the connection fails for another reason.
+  - Not taken, from before this feature: a passing I/O failure while the credentials file of cTrader is read still ends with `2`. It is in the queue.
+  - Suite at `32103a0`: 1829 passed, 0 failed, Valkey 11 of 11; clippy and fmt clean.
+  - The session of the maintainer was rehearsed by command line on the simulator with a private Valkey: killed, the server is back in about 2 s with the same positions and the resting order; frozen 41 s, told once and once when it woke up; stopped with status 0 and no process left; a broken configuration stops the guard with 2.
+  - Maintainer, asked about publishing while away: "Publicar sin fusionar (Recomendado)": push and stacked pull requests, only with a clean suite with Valkey, no serious finding open and S2 and S6 verified. The merge is asked after the session.
