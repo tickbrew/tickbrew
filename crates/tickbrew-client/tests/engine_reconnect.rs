@@ -1,5 +1,5 @@
 //! End-to-end client tests for engine reconnection, bar gaps during engine outages,
-//! `engine:/` status & manual start, and simulated engine restart loss notices.
+//! `engine:/` status, and simulated engine restart loss notices.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -7,7 +7,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -284,14 +283,6 @@ fn sample_position(
     obj
 }
 
-#[derive(Clone)]
-#[allow(dead_code)]
-enum StartReply {
-    Ok(Value),
-    Refused(u16, String, String),
-    DropAfterRead,
-}
-
 struct StubState {
     account: String,
     account_http: String,
@@ -303,10 +294,6 @@ struct StubState {
     initial_link: Mutex<Option<Value>>,
     initial_quotes: Mutex<Vec<Value>>,
     engine_snapshot: Mutex<Option<Value>>,
-    start_reply: Mutex<StartReply>,
-    start_gate: Mutex<Option<mpsc::Receiver<()>>>,
-    engine_ws_gate: Mutex<Option<mpsc::Receiver<()>>>,
-    engine_start_posts: AtomicUsize,
     engine_ws_opens: AtomicUsize,
     link_ws_opens: AtomicUsize,
     position_ws_opens: AtomicUsize,
@@ -372,16 +359,6 @@ impl ReconnectGateway {
             initial_link: Mutex::new(initial_link),
             initial_quotes: Mutex::new(initial_quotes),
             engine_snapshot: Mutex::new(engine_snapshot),
-            start_reply: Mutex::new(StartReply::Ok(json!({
-                "path": "engine:/",
-                "state": "starting",
-                "exits": [],
-                "next_start_at": null,
-                "can_start": true
-            }))),
-            start_gate: Mutex::new(None),
-            engine_ws_gate: Mutex::new(None),
-            engine_start_posts: AtomicUsize::new(0),
             engine_ws_opens: AtomicUsize::new(0),
             link_ws_opens: AtomicUsize::new(0),
             position_ws_opens: AtomicUsize::new(0),
@@ -491,32 +468,6 @@ impl ReconnectGateway {
             .store(include, Ordering::SeqCst);
     }
 
-    fn set_start_reply(&self, reply: StartReply) {
-        *self.shared.start_reply.lock().unwrap() = reply;
-    }
-
-    fn hold_next_start(&self) -> mpsc::Sender<()> {
-        let (tx, rx) = mpsc::channel();
-        *self.shared.start_gate.lock().unwrap() = Some(rx);
-        tx
-    }
-
-    fn hold_next_engine_ws(&self) -> mpsc::Sender<()> {
-        let (tx, rx) = mpsc::channel();
-        *self.shared.engine_ws_gate.lock().unwrap() = Some(rx);
-        tx
-    }
-
-    fn drop_engine_ws(&self) {
-        for s in std::mem::take(&mut *self.shared.engine_ws.lock().unwrap()) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    fn clear_engine_snapshot(&self) {
-        *self.shared.engine_snapshot.lock().unwrap() = None;
-    }
-
     fn link_ws_opens(&self) -> usize {
         self.shared.link_ws_opens.load(Ordering::SeqCst)
     }
@@ -535,10 +486,6 @@ impl ReconnectGateway {
 
     fn engine_ws_opens(&self) -> usize {
         self.shared.engine_ws_opens.load(Ordering::SeqCst)
-    }
-
-    fn engine_start_posts(&self) -> usize {
-        self.shared.engine_start_posts.load(Ordering::SeqCst)
     }
 
     fn quote_ws_opens(&self) -> usize {
@@ -594,15 +541,11 @@ fn handle_conn(stream: TcpStream, shared: &StubState) {
         }
     }
     let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
+    let _method = parts.next();
     let req_path = parts.next().unwrap_or("/");
 
     if upgrade {
         if req_path == "/v1/ns/engine" {
-            let gate = shared.engine_ws_gate.lock().unwrap().take();
-            if let Some(rx) = gate {
-                let _ = rx.recv_timeout(BOUND);
-            }
             let snap = shared.engine_snapshot.lock().unwrap().clone();
             if snap.is_none() {
                 let mut stream = reader.into_inner();
@@ -702,37 +645,6 @@ fn handle_conn(stream: TcpStream, shared: &StubState) {
         return;
     }
     let mut stream = reader.into_inner();
-
-    if method == "POST" && req_path == "/v1/ns/engine" {
-        shared.engine_start_posts.fetch_add(1, Ordering::SeqCst);
-        let gate = shared.start_gate.lock().unwrap().take();
-        if let Some(rx) = gate {
-            let _ = rx.recv_timeout(BOUND);
-        }
-        let reply = shared.start_reply.lock().unwrap().clone();
-        match reply {
-            StartReply::Ok(val) => {
-                let body = val.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-            StartReply::Refused(status, code, msg) => {
-                let body = json!({"error": {"code": code, "message": msg}}).to_string();
-                let resp = format!(
-                    "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-            StartReply::DropAfterRead => {
-                // Close immediately without writing a reply.
-            }
-        }
-        return;
-    }
 
     let (status, body) = if req_path == "/v1/ns/users/me" {
         shared.whoami_calls.fetch_add(1, Ordering::SeqCst);
@@ -1205,7 +1117,20 @@ fn engine_json(
 }
 
 #[test]
-fn engine_stopped_and_starting_replace_engine_link_lost_and_gateway_loss_wins() {
+fn engine_stopped_and_starting_show_only_engine_link_lost_and_gateway_loss_wins() {
+    const EXPECTED_TOOLTIP: &str = "The server lost its engine. The data shown is the last known. This notice goes away by itself when the engine is back.";
+    let assert_no_process_internals = |strings: &[String], cause: &str, ctx: &str| {
+        assert!(
+            !strings.iter().any(|s| {
+                s.contains("Engine stopped")
+                    || s.contains("Engine starting")
+                    || s.contains("Start engine")
+                    || s.contains(cause)
+            }),
+            "{ctx}: main canvas must not expose process state, Start engine, or cause {cause:?}; strings={strings:?}"
+        );
+    };
+
     let mut gw = ReconnectGateway::start(false, Some(engine_json("running", None, None, true)));
     gw.set_include_second_account(true);
     let (_dir, mut harness) = start_live_harness(&gw);
@@ -1238,115 +1163,77 @@ fn engine_stopped_and_starting_replace_engine_link_lost_and_gateway_loss_wins() 
         "engine:/ watch must stay one per connection, not per account"
     );
 
-    // 1. Engine stopped + link unknown -> "Engine stopped" replaces "Engine link lost" everywhere.
-    gw.push_link(json!({
-        "type": "link",
-        "path": SIM,
-        "state": "unknown",
-        "connected": false,
-        "ts_event": T0 + 10 * MINUTE
-    }));
-    gw.push_engine(engine_json(
-        "stopped",
-        Some("engine exited 4 times within 10 minutes"),
-        None,
-        true,
-    ));
+    // 1. Engine stopped (admin `can_start: true`, with cause) while account link says nothing ->
+    //    only "Engine link lost" and last known data marks appear everywhere.
+    let stopped_cause = "engine exited 4 times within 10 minutes";
+    gw.push_engine(engine_json("stopped", Some(stopped_cause), None, true));
 
-    wait_until(&mut harness, "Engine stopped shown everywhere", |h| {
-        let s = collect_accessible_strings(h);
-        s.iter().any(|t| t == "Gateway Engine stopped")
-            && s.iter().any(|t| t == "Account link: Engine stopped")
-            && s.iter().any(|t| t.contains("Engine stopped · alice @"))
-            && s.iter()
-                .filter(|t| t.as_str() == "Engine stopped - last known data")
-                .count()
-                >= 3
-    });
-    let strings = collect_accessible_strings(&harness);
-    assert!(
-        !strings.iter().any(|s| s.contains("Engine link lost")),
-        "Engine stopped must replace Engine link lost; strings={strings:?}"
+    wait_until(
+        &mut harness,
+        "Engine link lost shown everywhere when stopped alone",
+        |h| {
+            let s = collect_accessible_strings(h);
+            s.iter().any(|t| t == "Gateway Engine link lost")
+                && s.iter().any(|t| t == "Account link: Engine link lost")
+                && s.iter().any(|t| t.contains("Engine link lost · alice @"))
+                && s.iter()
+                    .filter(|t| t.as_str() == "Engine link lost - last known data")
+                    .count()
+                    >= 3
+        },
     );
+    let strings = collect_accessible_strings(&harness);
+    assert_no_process_internals(&strings, stopped_cause, "stopped alone");
+
+    // Tooltip on Gateway button uses the plain user message with no cause or admin hint.
+    harness.get_by_label("Gateway Engine link lost").hover();
+    wait_until(&mut harness, "Engine link lost tooltip drawn", |h| {
+        h.query_all_by_role(egui::Role::Label).any(|n| {
+            let ak = n.accesskit_node();
+            ak.value()
+                .or_else(|| ak.label())
+                .is_some_and(|t| t == EXPECTED_TOOLTIP)
+        })
+    });
+    let tooltip_strings = collect_accessible_strings(&harness);
+    assert_no_process_internals(&tooltip_strings, stopped_cause, "stopped tooltip");
+    let gateway_tooltip = harness
+        .get_by_label("Gateway Engine link lost")
+        .accesskit_node()
+        .description()
+        .unwrap_or_default();
+    assert_eq!(gateway_tooltip, EXPECTED_TOOLTIP);
+
     // Switch bottom pane to Orders and Account.
     harness.get_by_label("Orders").click();
     wait_for_tab_active(&mut harness, "Orders");
+    let ord_strings = collect_accessible_strings(&harness);
     assert!(
-        collect_accessible_strings(&harness)
+        ord_strings
             .iter()
-            .any(|s| s == "Engine stopped - last known data")
+            .any(|s| s == "Engine link lost - last known data"),
+        "Orders must show Engine link lost - last known data; strings={ord_strings:?}"
     );
+    assert_no_process_internals(&ord_strings, stopped_cause, "Orders tab when stopped");
+
     harness.get_by_label("Account").click();
     wait_for_tab_active(&mut harness, "Account");
     let acc_strings = collect_accessible_strings(&harness);
     assert!(
         acc_strings
             .iter()
-            .any(|s| s == "Link state: Engine stopped"),
-        "Account must show Link state: Engine stopped; strings={acc_strings:?}"
+            .any(|s| s == "Link state: Engine link lost"),
+        "Account must show Link state: Engine link lost; strings={acc_strings:?}"
     );
-
-    // 2. Engine starting (or waiting for next_start_at) -> "Engine starting".
-    gw.push_engine(engine_json("starting", None, Some(T0 + 15 * MINUTE), true));
-    wait_until(&mut harness, "Engine starting shown everywhere", |h| {
-        let s = collect_accessible_strings(h);
-        s.iter().any(|t| t == "Gateway Engine starting")
-            && s.iter().any(|t| t == "Account link: Engine starting")
-            && s.iter().any(|t| t.contains("Engine starting · alice @"))
-            && s.iter()
-                .filter(|t| t.as_str() == "Engine starting - last known data")
-                .count()
-                >= 3
-    });
-
-    // 3. `external` changes nothing: falls back to "Engine link lost".
-    gw.push_engine(engine_json("external", None, None, false));
-    wait_until(
-        &mut harness,
-        "external falls back to Engine link lost",
-        |h| {
-            let s = collect_accessible_strings(h);
-            s.iter().any(|t| t == "Gateway Engine link lost")
-                && s.iter().any(|t| t.contains("Engine link lost · alice @"))
-                && !s.iter().any(|t| t.contains("Engine stopped"))
-                && !s.iter().any(|t| t.contains("Engine starting"))
-        },
-    );
-
-    // 4. Gateway loss goes first, even when engine was `stopped`.
-    gw.push_engine(engine_json(
-        "stopped",
-        Some("engine exited 4 times within 10 minutes"),
-        None,
-        true,
-    ));
-    wait_until(&mut harness, "Engine stopped before gateway drop", |h| {
-        collect_accessible_strings(h)
+    assert!(
+        acc_strings
             .iter()
-            .any(|t| t == "Gateway Engine stopped")
-    });
-    gw.stop();
-    wait_until(&mut harness, "Gateway loss overrides Engine stopped", |h| {
-        let s = collect_accessible_strings(h);
-        s.iter().any(|t| t == "Gateway Link lost")
-            && s.iter()
-                .any(|t| t.contains("Gateway link lost · reconnecting to"))
-            && !s.iter().any(|t| t == "Start engine")
-    });
-}
-
-#[test]
-fn start_engine_button_action_pending_refused_unknown_and_non_admin() {
-    let gw = ReconnectGateway::start(
-        false,
-        Some(engine_json(
-            "stopped",
-            Some("engine exited 4 times within 10 minutes"),
-            None,
-            true,
-        )),
+            .any(|s| s == "Engine link lost - last known data"),
+        "Account must show Engine link lost - last known data; strings={acc_strings:?}"
     );
-    let (_dir, mut harness) = start_live_harness(&gw);
+    assert_no_process_internals(&acc_strings, stopped_cause, "Account tab when stopped");
+
+    // 2. Engine stopped + account link unknown -> still only "Engine link lost".
     gw.push_link(json!({
         "type": "link",
         "path": SIM,
@@ -1354,121 +1241,110 @@ fn start_engine_button_action_pending_refused_unknown_and_non_admin() {
         "connected": false,
         "ts_event": T0 + 10 * MINUTE
     }));
-
-    wait_until(&mut harness, "Start engine button visible", |h| {
-        h.query_by_label("Start engine").is_some()
+    wait_until(&mut harness, "account link unknown received", |h| {
+        h.state().state().is_engine_link_lost()
     });
-
-    // 1. Hold POST -> clicking "Start engine" disables the button and prevents duplicate sends.
-    let gate = gw.hold_next_start();
-    accesskit_click(&mut harness, "Start engine");
-    wait_until(
-        &mut harness,
-        "start POST received and button disabled",
-        |h| {
-            gw.engine_start_posts() == 1
-                && h.query_by_label("Start engine")
-                    .is_some_and(|n| n.accesskit_node().is_disabled())
-        },
-    );
-    // A second Action::StartEngine while pending must NOT send a second POST.
-    harness.state_mut().dispatch(Action::StartEngine);
     step_ui(&mut harness);
-    assert_eq!(gw.engine_start_posts(), 1);
+    let strings = collect_accessible_strings(&harness);
+    assert!(strings.iter().any(|t| t == "Gateway Engine link lost"));
+    assert!(
+        strings
+            .iter()
+            .any(|t| t == "Account link: Engine link lost")
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|t| t.contains("Engine link lost · alice @"))
+    );
+    assert_no_process_internals(&strings, stopped_cause, "stopped + link unknown");
 
-    // Release POST with 200 -> push starting state -> button goes away.
-    let _ = gate.send(());
-    gw.push_engine(engine_json("starting", None, None, true));
-    wait_until(&mut harness, "Engine starting after Start engine", |h| {
-        h.query_by_label("Start engine").is_none()
-            && collect_accessible_strings(h)
-                .iter()
-                .any(|t| t == "Gateway Engine starting")
-    });
-
-    // 2. Refusal shows its message and is never repeated.
-    gw.set_start_reply(StartReply::Refused(
-        409,
-        "conflict".to_owned(),
-        "another engine listens on the socket".to_owned(),
-    ));
+    // 3. Engine starting (with cause and next_start_at, `can_start: true`) -> still only "Engine link lost".
+    let starting_cause = "restarting after signal 9";
     gw.push_engine(engine_json(
-        "stopped",
-        Some("foreign engine on socket"),
-        None,
+        "starting",
+        Some(starting_cause),
+        Some(T0 + 15 * MINUTE),
         true,
     ));
-    wait_until(&mut harness, "Start engine button back", |h| {
-        h.query_by_label("Start engine")
-            .is_some_and(|n| !n.accesskit_node().is_disabled())
-    });
-    harness.state_mut().dispatch(Action::StartEngine);
-    wait_until(&mut harness, "refusal message shown", |h| {
-        collect_accessible_strings(h)
-            .iter()
-            .any(|t| t.contains("another engine listens on the socket"))
-    });
-    assert_eq!(gw.engine_start_posts(), 2);
-
-    // 3. Unknown result (dropped reply) says so and is never repeated.
-    gw.set_start_reply(StartReply::DropAfterRead);
-    harness.state_mut().dispatch(Action::StartEngine);
-    wait_until(&mut harness, "unknown outcome shown", |h| {
-        collect_accessible_strings(h)
-            .iter()
-            .any(|t| t.to_ascii_lowercase().contains("unknown"))
+    wait_until(&mut harness, "engine:/ reports starting", |h| {
+        h.state()
+            .state()
+            .engine_view
+            .as_ref()
+            .and_then(|v| v.current())
+            .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Starting)
     });
     step_ui(&mut harness);
-    assert_eq!(gw.engine_start_posts(), 3);
+    let strings = collect_accessible_strings(&harness);
+    assert!(strings.iter().any(|t| t == "Gateway Engine link lost"));
+    assert!(
+        strings
+            .iter()
+            .any(|t| t == "Account link: Engine link lost")
+    );
+    assert!(
+        strings
+            .iter()
+            .any(|t| t.contains("Engine link lost · alice @"))
+    );
+    assert!(
+        strings
+            .iter()
+            .filter(|t| t.as_str() == "Engine link lost - last known data")
+            .count()
+            >= 3,
+        "expected >=3 last known strips while starting; strings={strings:?}"
+    );
+    assert_no_process_internals(&strings, starting_cause, "starting");
 
-    // 4. Without `can_start`: no button, tooltip says an administrator can start it.
-    gw.push_engine(engine_json(
-        "stopped",
-        Some("engine exited 4 times within 10 minutes"),
-        None,
-        false,
-    ));
+    // 4. `external` changes nothing: still "Engine link lost" from account link.
+    gw.push_engine(engine_json("external", None, None, false));
+    wait_until(&mut harness, "engine:/ reports external", |h| {
+        h.state()
+            .state()
+            .engine_view
+            .as_ref()
+            .and_then(|v| v.current())
+            .is_some_and(|e| e.state == tickbrew_client_core::EngineState::External)
+    });
+    step_ui(&mut harness);
+    let strings = collect_accessible_strings(&harness);
+    assert!(strings.iter().any(|t| t == "Gateway Engine link lost"));
+    assert!(
+        strings
+            .iter()
+            .any(|t| t.contains("Engine link lost · alice @"))
+    );
+    assert_no_process_internals(&strings, stopped_cause, "external");
+
+    // 5. Gateway loss goes first, even when engine was `stopped` (`can_start: true`).
+    gw.push_engine(engine_json("stopped", Some(stopped_cause), None, true));
     wait_until(
         &mut harness,
-        "Start engine button hidden for non-admin",
+        "engine:/ reports stopped before gateway drop",
         |h| {
-            h.query_by_label("Start engine").is_none()
-                && collect_accessible_strings(h)
-                    .iter()
-                    .any(|t| t == "Gateway Engine stopped")
+            h.state()
+                .state()
+                .engine_view
+                .as_ref()
+                .and_then(|v| v.current())
+                .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Stopped)
         },
     );
-    harness.get_by_label("Gateway Engine stopped").hover();
-    wait_until(&mut harness, "Gateway Engine stopped tooltip drawn", |h| {
-        h.query_all_by_role(egui::Role::Label).any(|n| {
-            let ak = n.accesskit_node();
-            ak.value()
-                .or_else(|| ak.label())
-                .is_some_and(|t| t.contains("engine exited 4 times within 10 minutes"))
-        })
-    });
-    let drawn_tooltip_strings = collect_accessible_strings(&harness);
-    let gateway_tooltip = harness
-        .get_by_label("Gateway Engine stopped")
-        .accesskit_node()
-        .description()
-        .unwrap_or_default();
-    assert!(
-        gateway_tooltip.contains("engine exited 4 times within 10 minutes")
-            && drawn_tooltip_strings
-                .iter()
-                .any(|t| t.contains("engine exited 4 times within 10 minutes")),
-        "drawn tooltip must contain cause; gateway_tooltip={gateway_tooltip:?} strings={drawn_tooltip_strings:?}"
+    gw.stop();
+    wait_until(
+        &mut harness,
+        "Gateway loss overrides Engine link lost",
+        |h| {
+            let s = collect_accessible_strings(h);
+            s.iter().any(|t| t == "Gateway Link lost")
+                && s.iter()
+                    .any(|t| t.contains("Gateway link lost · reconnecting to"))
+        },
     );
-    assert!(
-        gateway_tooltip
-            .to_ascii_lowercase()
-            .contains("administrator")
-            && drawn_tooltip_strings
-                .iter()
-                .any(|t| t.to_ascii_lowercase().contains("administrator")),
-        "drawn tooltip must say an administrator can start it; gateway_tooltip={gateway_tooltip:?} strings={drawn_tooltip_strings:?}"
-    );
+    let strings = collect_accessible_strings(&harness);
+    assert_no_process_internals(&strings, stopped_cause, "gateway lost");
 }
 
 #[test]
@@ -1795,235 +1671,6 @@ fn dismissed_restart_loss_does_not_hide_later_restart_after_account_switch() {
 }
 
 #[test]
-fn start_engine_refused_and_unknown_survive_engine_watch_reconnect_and_clear_on_state_change_or_404()
- {
-    let gw = ReconnectGateway::start(
-        false,
-        Some(engine_json(
-            "stopped",
-            Some("engine exited 4 times within 10 minutes"),
-            None,
-            true,
-        )),
-    );
-    let (_dir, mut harness) = start_live_harness(&gw);
-
-    wait_until(&mut harness, "Start engine button visible", |h| {
-        h.query_by_label("Start engine").is_some()
-    });
-
-    // 1. Refused survives an `engine:/` watch reconnect while engine stays `stopped`.
-    gw.set_start_reply(StartReply::Refused(
-        409,
-        "conflict".to_owned(),
-        "another engine listens on the socket".to_owned(),
-    ));
-    harness.state_mut().dispatch(Action::StartEngine);
-    wait_until(&mut harness, "refusal shown", |h| {
-        collect_accessible_strings(h)
-            .iter()
-            .any(|t| t.contains("another engine listens on the socket"))
-    });
-
-    let opens_before = gw.engine_ws_opens();
-    let gate = gw.hold_next_engine_ws();
-    gw.drop_engine_ws();
-    wait_until(&mut harness, "engine:/ watch enters LinkLost", |h| {
-        h.state()
-            .state()
-            .engine_view
-            .as_ref()
-            .is_some_and(|v| matches!(v.status, StreamStatus::LinkLost { .. }))
-    });
-    let _ = gate.send(());
-    wait_until(&mut harness, "engine:/ reconnected as stopped", |h| {
-        gw.engine_ws_opens() > opens_before
-            && h.state()
-                .state()
-                .engine_view
-                .as_ref()
-                .and_then(|v| v.current())
-                .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Stopped)
-    });
-    step_ui(&mut harness);
-    let strings = collect_accessible_strings(&harness);
-    assert!(
-        strings
-            .iter()
-            .any(|t| t.contains("another engine listens on the socket")),
-        "refusal message must survive engine:/ watch reconnect; strings={strings:?}"
-    );
-
-    // 2. Unknown outcome also survives an `engine:/` watch reconnect while engine stays `stopped`.
-    gw.set_start_reply(StartReply::DropAfterRead);
-    harness.state_mut().dispatch(Action::StartEngine);
-    wait_until(&mut harness, "unknown outcome shown", |h| {
-        collect_accessible_strings(h)
-            .iter()
-            .any(|t| t.contains("Start outcome unknown"))
-    });
-
-    let opens_before = gw.engine_ws_opens();
-    let gate = gw.hold_next_engine_ws();
-    gw.drop_engine_ws();
-    wait_until(
-        &mut harness,
-        "engine:/ watch enters LinkLost (unknown)",
-        |h| {
-            h.state()
-                .state()
-                .engine_view
-                .as_ref()
-                .is_some_and(|v| matches!(v.status, StreamStatus::LinkLost { .. }))
-        },
-    );
-    let _ = gate.send(());
-    wait_until(
-        &mut harness,
-        "engine:/ reconnected as stopped (unknown)",
-        |h| {
-            gw.engine_ws_opens() > opens_before
-                && h.state()
-                    .state()
-                    .engine_view
-                    .as_ref()
-                    .and_then(|v| v.current())
-                    .is_some_and(|e| e.state == tickbrew_client_core::EngineState::Stopped)
-        },
-    );
-    step_ui(&mut harness);
-    let strings = collect_accessible_strings(&harness);
-    assert!(
-        strings.iter().any(|t| t.contains("Start outcome unknown")),
-        "unknown outcome must survive engine:/ watch reconnect; strings={strings:?}"
-    );
-
-    // 3. Clears once `engine:/` is known to be in another state (e.g. `starting`).
-    gw.push_engine(engine_json("starting", None, None, true));
-    wait_until(&mut harness, "engine starting clears unknown", |h| {
-        h.state().state().engine_start == tickbrew_client::state::EngineStartState::Idle
-    });
-
-    // 4. Clears once `engine:/` is known not to exist (404).
-    gw.push_engine(engine_json("stopped", Some("stopped again"), None, true));
-    wait_until(&mut harness, "engine stopped again", |h| {
-        h.query_by_label("Start engine").is_some()
-    });
-    gw.set_start_reply(StartReply::Refused(
-        403,
-        "forbidden".to_owned(),
-        "not an administrator".to_owned(),
-    ));
-    harness.state_mut().dispatch(Action::StartEngine);
-    wait_until(&mut harness, "403 refusal shown", |h| {
-        collect_accessible_strings(h)
-            .iter()
-            .any(|t| t.contains("not an administrator"))
-    });
-    gw.clear_engine_snapshot();
-    gw.drop_engine_ws();
-    wait_until(&mut harness, "404 engine:/ clears refusal", |h| {
-        h.state()
-            .state()
-            .engine_view
-            .as_ref()
-            .is_some_and(|v| v.is_not_found())
-            && h.state().state().engine_start == tickbrew_client::state::EngineStartState::Idle
-    });
-}
-
-#[test]
-fn sync_engine_view_clears_start_error_only_on_non_stopped_or_absent_resource() {
-    use tickbrew_client::state::{AppState, EngineStartState};
-    use tickbrew_client_core::{
-        ApiError, ClientError, ENGINE_PATH, EngineState, EngineStatus, EngineView,
-        StartEngineOutcome,
-    };
-
-    let make_view = |status: StreamStatus, state: Option<EngineState>| EngineView {
-        path: ENGINE_PATH.to_owned(),
-        status,
-        engine: state.map(|s| {
-            Arc::new(EngineStatus {
-                path: ENGINE_PATH.to_owned(),
-                state: s,
-                cause: None,
-                exits: Vec::new(),
-                next_start_at: None,
-                can_start: true,
-            })
-        }),
-    };
-
-    let mut state = AppState::new(CliConfig::default());
-    state.apply_engine_start_outcome(StartEngineOutcome::Refused {
-        code: "conflict".to_owned(),
-        message: "foreign engine".to_owned(),
-    });
-
-    // Reconnecting, loading, none, or still stopped: keep Refused.
-    state.sync_engine_view(Some(make_view(
-        StreamStatus::LinkLost {
-            cause: ClientError::ServerClosed,
-        },
-        Some(EngineState::Stopped),
-    )));
-    assert!(matches!(
-        state.engine_start,
-        EngineStartState::Refused { .. }
-    ));
-    state.sync_engine_view(Some(make_view(StreamStatus::Loading, None)));
-    assert!(matches!(
-        state.engine_start,
-        EngineStartState::Refused { .. }
-    ));
-    state.sync_engine_view(None);
-    assert!(matches!(
-        state.engine_start,
-        EngineStartState::Refused { .. }
-    ));
-    state.sync_engine_view(Some(make_view(
-        StreamStatus::Current,
-        Some(EngineState::Stopped),
-    )));
-    assert!(matches!(
-        state.engine_start,
-        EngineStartState::Refused { .. }
-    ));
-
-    // Known non-stopped states clear it (`Running`, `Starting`, `External`).
-    for non_stopped in [
-        EngineState::Running,
-        EngineState::Starting,
-        EngineState::External,
-    ] {
-        state.apply_engine_start_outcome(StartEngineOutcome::Unknown {
-            cause: "connection dropped".to_owned(),
-        });
-        state.sync_engine_view(Some(make_view(StreamStatus::Current, Some(non_stopped))));
-        assert_eq!(state.engine_start, EngineStartState::Idle);
-    }
-
-    // Known absent resource (`404` NotFound and `4404` Removed) clears it.
-    for absent in [
-        StreamStatus::NotAvailable {
-            cause: ClientError::NotFound(ApiError {
-                code: "not_found".to_owned(),
-                message: "unknown scheme".to_owned(),
-            }),
-        },
-        StreamStatus::Removed,
-    ] {
-        state.apply_engine_start_outcome(StartEngineOutcome::Refused {
-            code: "forbidden".to_owned(),
-            message: "not admin".to_owned(),
-        });
-        state.sync_engine_view(Some(make_view(absent, None)));
-        assert_eq!(state.engine_start, EngineStartState::Idle);
-    }
-}
-
-#[test]
 fn engine_stopped_alone_marks_bar_gap_when_account_link_says_nothing() {
     let gw = ReconnectGateway::start(false, Some(engine_json("running", None, None, true)));
     let (_dir, mut harness) = start_live_harness(&gw);
@@ -2041,8 +1688,23 @@ fn engine_stopped_alone_marks_bar_gap_when_account_link_says_nothing() {
     ));
     wait_until(
         &mut harness,
-        "engine stopped shown without link frame",
-        |h| h.state().state().is_engine_down() && !h.state().state().is_engine_link_lost(),
+        "engine link lost shown without link frame",
+        |h| {
+            let s = collect_accessible_strings(h);
+            h.state().state().is_engine_down()
+                && !h.state().state().is_engine_link_lost()
+                && s.iter().any(|t| t == "Gateway Engine link lost")
+                && s.iter().any(|t| t == "Engine link lost - last known data")
+        },
+    );
+    let down_strings = collect_accessible_strings(&harness);
+    assert!(
+        !down_strings.iter().any(|s| {
+            s.contains("Engine stopped")
+                || s.contains("Engine starting")
+                || s.contains("Start engine")
+        }),
+        "stopped alone must show only Engine link lost; strings={down_strings:?}"
     );
 
     // Engine returns to `running` without any `<account>/link` message, and quotes resume later.

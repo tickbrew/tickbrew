@@ -5,7 +5,10 @@ use egui::{
 
 use crate::{
     branding::paint_symbol,
-    rules::{BadgeTone, EngineNotice, account_link_badge_with_engine, engine_restart_loss_text},
+    rules::{
+        BadgeTone, ENGINE_LINK_LOST_TOOLTIP, account_link_badge_with_engine,
+        engine_restart_loss_text,
+    },
     state::{
         Action, AppState, ConnectionState, INTERVALS, KNOWN_MODULE_KINDS, ReconnectAttempt,
         SymbolSearchTarget, module_title,
@@ -561,32 +564,15 @@ pub fn show_restart_notice(
 }
 
 fn show_gateway_button(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Action>) {
-    let engine_notice = state.engine_notice();
     let (label, dot_color, tooltip) = match (&state.connection, &state.reconnect_attempt) {
         (ConnectionState::Connected { .. }, _) if state.is_gateway_link_lost() => {
             ("Link lost", theme.colors.warning, None)
         }
-        (ConnectionState::Connected { .. }, _)
-            if matches!(engine_notice, Some(EngineNotice::Stopped { .. })) =>
-        {
-            (
-                "Engine stopped",
-                theme.colors.warning,
-                state.engine_tooltip(),
-            )
-        }
-        (ConnectionState::Connected { .. }, _)
-            if matches!(engine_notice, Some(EngineNotice::Starting { .. })) =>
-        {
-            (
-                "Engine starting",
-                theme.colors.warning,
-                state.engine_tooltip(),
-            )
-        }
-        (ConnectionState::Connected { .. }, _) if state.is_engine_link_lost() => {
-            ("Engine link lost", theme.colors.warning, None)
-        }
+        (ConnectionState::Connected { .. }, _) if state.is_engine_down() => (
+            "Engine link lost",
+            theme.colors.warning,
+            Some(ENGINE_LINK_LOST_TOOLTIP),
+        ),
         (ConnectionState::Connected { .. }, ReconnectAttempt::Connecting { .. }) => {
             ("Connecting", theme.colors.warning, None)
         }

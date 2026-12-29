@@ -11,8 +11,8 @@ use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use tickbrew_client_core::{
-    AccountLink, AccountView, Bar, EngineState, EngineStatus, EngineView, LinkGroup, ListView,
-    QuoteView, StreamStatus, Workspace, WorkspaceOp,
+    AccountLink, AccountView, Bar, EngineState, EngineView, LinkGroup, ListView, QuoteView,
+    StreamStatus, Workspace, WorkspaceOp,
     types::{ExternalOrder, InstrumentEntry, Order, OrderCustody, OrderOutcome, Position},
 };
 
@@ -1112,122 +1112,29 @@ pub fn is_account_view_healthy(view: &AccountView) -> bool {
     view.orders.status.is_current() && view.positions.status.is_current() && balance_ok
 }
 
-/// High-level UI notice derived from the session's `engine:/` watch.
-/// `external`, `running` (without a scheduled restart), `404` ("not known"), and loading yield `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EngineNotice {
-    Stopped {
-        cause: Option<String>,
-        can_start: bool,
-    },
-    Starting {
-        cause: Option<String>,
-        waiting_for_restart: bool,
-    },
-}
+/// Plain user tooltip shown everywhere for "Engine link lost".
+pub const ENGINE_LINK_LOST_TOOLTIP: &str = "The server lost its engine. The data shown is the last known. This notice goes away by itself when the engine is back.";
 
-/// Derives the active engine notice from `engine:/` when the stream is `Current`.
-/// `external` changes nothing; `404` / unavailable / loading yields `None`.
-pub fn engine_notice(engine_view: Option<&EngineView>) -> Option<EngineNotice> {
-    let eng = engine_view.and_then(EngineView::current)?;
-    match &eng.state {
-        EngineState::Stopped => Some(EngineNotice::Stopped {
-            cause: eng.cause.clone(),
-            can_start: eng.can_start,
-        }),
-        EngineState::Starting => Some(EngineNotice::Starting {
-            cause: eng.cause.clone(),
-            waiting_for_restart: eng.next_start_at.is_some(),
-        }),
-        EngineState::External => None,
-        EngineState::Running | EngineState::Other(_) if eng.next_start_at.is_some() => {
-            Some(EngineNotice::Starting {
-                cause: eng.cause.clone(),
-                waiting_for_restart: true,
-            })
-        }
-        EngineState::Running | EngineState::Other(_) => None,
-    }
-}
-
-/// Tooltip text for a `stopped` or `starting` engine, including the cause and (when stopped without
-/// `can_start`) that an administrator can start it.
-pub fn engine_status_tooltip(status: &EngineStatus) -> String {
-    let cause = status
-        .cause
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match &status.state {
-        EngineState::Stopped => {
-            let base = cause.unwrap_or("The supervised engine is stopped.");
-            if status.can_start {
-                base.to_owned()
-            } else {
-                format!("{base}\nAn administrator can start the engine.")
-            }
-        }
-        EngineState::Starting => cause.map(str::to_owned).unwrap_or_else(|| {
-            if status.next_start_at.is_some() {
-                "The supervised engine is waiting to start again.".to_owned()
-            } else {
-                "The supervised engine is starting.".to_owned()
-            }
-        }),
-        _ if status.next_start_at.is_some() => cause
-            .map(str::to_owned)
-            .unwrap_or_else(|| "The supervised engine is waiting to start again.".to_owned()),
-        other => cause
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Engine state: {}", other.as_str())),
-    }
-}
-
-fn engine_notice_tooltip(notice: &EngineNotice) -> String {
-    match notice {
-        EngineNotice::Stopped { cause, can_start } => {
-            let base = cause
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("The supervised engine is stopped.");
-            if *can_start {
-                base.to_owned()
-            } else {
-                format!("{base}\nAn administrator can start the engine.")
-            }
-        }
-        EngineNotice::Starting {
-            cause,
-            waiting_for_restart,
-        } => cause
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if *waiting_for_restart {
-                    "The supervised engine is waiting to start again.".to_owned()
-                } else {
-                    "The supervised engine is starting.".to_owned()
-                }
-            }),
-    }
-}
-
-/// Module strip banner for `engine:/` when `stopped` or `starting`.
-pub fn engine_banner(engine_view: Option<&EngineView>) -> Option<StreamBanner> {
-    let notice = engine_notice(engine_view)?;
-    let tooltip = engine_notice_tooltip(&notice);
-    let text = match notice {
-        EngineNotice::Stopped { .. } => Cow::Borrowed("Engine stopped - last known data"),
-        EngineNotice::Starting { .. } => Cow::Borrowed("Engine starting - last known data"),
+/// Returns `true` when `engine:/` is `Current` and reports the engine is not running
+/// (`stopped`, `starting`, or scheduled for a restart). `external`, `running` without a
+/// scheduled restart, `404` ("not known"), and loading yield `false`.
+pub fn engine_is_down(engine_view: Option<&EngineView>) -> bool {
+    let Some(eng) = engine_view.and_then(EngineView::current) else {
+        return false;
     };
-    Some(StreamBanner {
-        text,
-        tooltip,
+    match &eng.state {
+        EngineState::Stopped | EngineState::Starting => true,
+        EngineState::External => false,
+        EngineState::Running | EngineState::Other(_) => eng.next_start_at.is_some(),
+    }
+}
+
+fn engine_link_lost_banner() -> StreamBanner {
+    StreamBanner {
+        text: Cow::Borrowed("Engine link lost - last known data"),
+        tooltip: ENGINE_LINK_LOST_TOOLTIP.to_owned(),
         tone: BannerTone::Warning,
-    })
+    }
 }
 
 /// Formats the single-line notice for records removed by a simulated engine restart.
@@ -1273,8 +1180,8 @@ pub fn account_link_banner(view: &AccountView) -> Option<StreamBanner> {
     account_link_banner_with_engine(view, None)
 }
 
-/// S6 account link strip taking the session's `engine:/` status into account: while the engine is
-/// `stopped` or `starting`, that message replaces "Engine link lost"; Gateway loss still goes first.
+/// S6 account link strip taking the session's `engine:/` status into account: when the engine is
+/// down, shows "Engine link lost - last known data"; Gateway loss still goes first.
 pub fn account_link_banner_with_engine(
     view: &AccountView,
     engine_view: Option<&EngineView>,
@@ -1293,18 +1200,14 @@ pub fn account_link_banner_with_engine(
             _ => None,
         };
     }
-    if let Some(banner) = engine_banner(engine_view) {
-        return Some(banner);
+    if engine_is_down(engine_view) {
+        return Some(engine_link_lost_banner());
     }
     match view.account_link() {
         AccountLink::NoneReported => None,
         AccountLink::Current(link) => match (link.state.as_str(), link.connected) {
             ("current", true) => None,
-            ("unknown", _) => Some(StreamBanner {
-                text: Cow::Borrowed("Engine link lost - last known data"),
-                tooltip: "Gateway lost the engine link; showing last known data.".to_owned(),
-                tone: BannerTone::Warning,
-            }),
+            ("unknown", _) => Some(engine_link_lost_banner()),
             ("catching_up", true) => Some(StreamBanner {
                 text: Cow::Borrowed("Account link: catching up"),
                 tooltip: "Venue link is catching up; some updates may be missing (connected)."
@@ -1375,14 +1278,14 @@ pub fn account_link_badge(account_view: Option<&AccountView>) -> Option<AccountL
     account_link_badge_with_engine(account_view, None)
 }
 
-/// Link state badge taking `engine:/` status into account: `stopped` / `starting` replaces
+/// Link state badge taking `engine:/` status into account: when the engine is down, shows
 /// "Engine link lost"; Gateway loss still goes first.
 pub fn account_link_badge_with_engine(
     account_view: Option<&AccountView>,
     engine_view: Option<&EngineView>,
 ) -> Option<AccountLinkBadge> {
     let view = account_view?;
-    let engine = engine_notice(engine_view);
+    let engine_down = engine_is_down(engine_view);
     match view.account_link() {
         AccountLink::NoneReported => {
             // If the Gateway itself is lost, Gateway loss goes first.
@@ -1404,28 +1307,22 @@ pub fn account_link_badge_with_engine(
                     tone: BadgeTone::Warning,
                 });
             }
-            let notice = engine?;
-            let text = match &notice {
-                EngineNotice::Stopped { .. } => "Engine stopped".to_owned(),
-                EngineNotice::Starting { .. } => "Engine starting".to_owned(),
-            };
+            if !engine_down {
+                return None;
+            }
             Some(AccountLinkBadge {
-                accessible_name: format!("Account link: {text}"),
-                text,
-                tooltip: engine_notice_tooltip(&notice),
+                accessible_name: "Account link: Engine link lost".to_owned(),
+                text: "Engine link lost".to_owned(),
+                tooltip: ENGINE_LINK_LOST_TOOLTIP.to_owned(),
                 tone: BadgeTone::Warning,
             })
         }
         AccountLink::Current(link) => {
-            if let Some(notice) = &engine {
-                let text = match notice {
-                    EngineNotice::Stopped { .. } => "Engine stopped".to_owned(),
-                    EngineNotice::Starting { .. } => "Engine starting".to_owned(),
-                };
+            if engine_down {
                 return Some(AccountLinkBadge {
-                    accessible_name: format!("Account link: {text}"),
-                    text,
-                    tooltip: engine_notice_tooltip(notice),
+                    accessible_name: "Account link: Engine link lost".to_owned(),
+                    text: "Engine link lost".to_owned(),
+                    tooltip: ENGINE_LINK_LOST_TOOLTIP.to_owned(),
                     tone: BadgeTone::Warning,
                 });
             }
@@ -1459,7 +1356,7 @@ pub fn account_link_badge_with_engine(
                 ("unknown", _) => (
                     "Engine link lost".to_owned(),
                     BadgeTone::Warning,
-                    "Gateway lost the engine link; showing last known data.".to_owned(),
+                    ENGINE_LINK_LOST_TOOLTIP.to_owned(),
                 ),
                 (other, conn) => (
                     link.state.clone(),
@@ -2115,42 +2012,38 @@ pub fn build_account_summary_with_engine(
         .map(|b| b.balance.clone())
         .unwrap_or_else(|| "—".to_owned());
 
-    let engine = engine_notice(engine_view);
+    let engine_down = engine_is_down(engine_view);
     let (link_state, link_state_tone, link_connection, link_connection_tone) =
         match view.account_link() {
-            AccountLink::NoneReported => match &engine {
-                Some(EngineNotice::Stopped { .. }) => (
-                    "Engine stopped".to_owned(),
-                    BadgeTone::Warning,
-                    "Down".to_owned(),
-                    SideTone::Down,
-                ),
-                Some(EngineNotice::Starting { .. }) => (
-                    "Engine starting".to_owned(),
-                    BadgeTone::Warning,
-                    "Down".to_owned(),
-                    SideTone::Down,
-                ),
-                None => (
-                    "No link reported".to_owned(),
-                    BadgeTone::Quiet,
-                    "—".to_owned(),
-                    SideTone::Neutral,
-                ),
-            },
+            AccountLink::NoneReported => {
+                if engine_down {
+                    (
+                        "Engine link lost".to_owned(),
+                        BadgeTone::Warning,
+                        "Down".to_owned(),
+                        SideTone::Down,
+                    )
+                } else {
+                    (
+                        "No link reported".to_owned(),
+                        BadgeTone::Quiet,
+                        "—".to_owned(),
+                        SideTone::Neutral,
+                    )
+                }
+            }
             AccountLink::Current(link) => {
-                let state_label = match &engine {
-                    Some(EngineNotice::Stopped { .. }) => "Engine stopped".to_owned(),
-                    Some(EngineNotice::Starting { .. }) => "Engine starting".to_owned(),
-                    None if link.state == "unknown" => "Engine link lost".to_owned(),
-                    None => link.state.clone(),
+                let state_label = if engine_down || link.state == "unknown" {
+                    "Engine link lost".to_owned()
+                } else {
+                    link.state.clone()
                 };
-                let state_tone = if engine.is_none() && link.state == "current" && link.connected {
+                let state_tone = if !engine_down && link.state == "current" && link.connected {
                     BadgeTone::Quiet
                 } else {
                     BadgeTone::Warning
                 };
-                let (conn, conn_tone) = if link.connected && engine.is_none() {
+                let (conn, conn_tone) = if link.connected && !engine_down {
                     ("Up".to_owned(), SideTone::Up)
                 } else {
                     ("Down".to_owned(), SideTone::Down)
@@ -2379,7 +2272,7 @@ pub fn chart_lines_with_engine(
     today: Date,
 ) -> Vec<ChartLine> {
     let mut lines = Vec::new();
-    let engine_lost = is_engine_link_lost(view) || engine_notice(engine_view).is_some();
+    let engine_lost = is_engine_link_lost(view) || engine_is_down(engine_view);
 
     let old = !view.positions.status.is_current() || engine_lost;
     for row in build_position_rows(&view.positions.items, false, tz, today) {

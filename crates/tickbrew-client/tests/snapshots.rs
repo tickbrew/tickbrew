@@ -600,7 +600,7 @@ fn panic_close_snapshots_confirmation_done_and_unknown_1440x900() {
 }
 
 #[test]
-fn engine_stopped_with_start_button_snapshots_1440x900() {
+fn engine_stopped_single_notice_snapshots_1440x900() {
     let snapshot_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots");
     std::fs::create_dir_all(&snapshot_dir).expect("create snapshots dir");
 

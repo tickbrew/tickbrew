@@ -4475,3 +4475,1037 @@ fn in_progress_answer_with_existing_plan_resets_unsent_leg_from_unknown_to_null(
         "unsent leg waiting in an in_progress plan must reset to null, not stay unknown: {up}"
     );
 }
+
+#[test]
+fn new_run_ctrader_hedged_different_ts_opened_replay_incomplete_and_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 100,
+    });
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP1",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        5,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP1",
+        PositionEventKind::Opened,
+        "1000",
+        None,
+        10,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP2",
+        PositionEventKind::Opened,
+        "500",
+        None,
+        11,
+    ));
+    wait_until(Duration::from_secs(2), "initial ct positions", || {
+        http(
+            gw.addr,
+            "GET",
+            &format!("{CT_BASE}/positions"),
+            "dev-alice",
+            None,
+        )
+        .1["positions"]
+            .as_array()
+            .is_some_and(|a| a.len() == 3)
+    });
+
+    let list_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/positions"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+    let raw_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/raw_positions"), "dev-alice");
+    let _ = raw_ws.recv(Duration::from_secs(2));
+
+    c1.close();
+    let _ = list_ws.recv_until(Duration::from_secs(2), "CP2 unknown on list", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "CP2"
+            && m["position"]["state"] == "unknown"
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "CP2 unknown on raw", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "CP2"
+            && m["position"]["state"] == "unknown"
+    });
+
+    // New engine run replays CP1 with a new ts_opened (20); CP2 is absent; link stays incomplete.
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Incomplete,
+        connected: true,
+        ts_event: 200,
+    });
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP1",
+        PositionEventKind::Opened,
+        "1000",
+        None,
+        20,
+    ));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    // Open watches receive a snapshot removing old CP1@10, keeping closed CP1@5, unknown CP2@11, and open CP1@20.
+    let list_snap = list_ws.recv_until(
+        Duration::from_secs(2),
+        "list snapshot after replay_done",
+        |m| {
+            assert!(
+                !m.to_string().contains("engine_restarted"),
+                "unexpected engine_restarted on cTrader list watch: {m}"
+            );
+            m["type"] == "snapshot"
+        },
+    );
+    let raw_snap = raw_ws.recv_until(
+        Duration::from_secs(2),
+        "raw snapshot after replay_done",
+        |m| {
+            assert!(
+                !m.to_string().contains("engine_restarted"),
+                "unexpected engine_restarted on cTrader raw watch: {m}"
+            );
+            m["type"] == "snapshot"
+        },
+    );
+    let expected = [
+        ("CP1", 5u64, "closed"),
+        ("CP2", 11u64, "unknown"),
+        ("CP1", 20u64, "open"),
+    ];
+    let project = |arr: &Value| -> Vec<(String, u64, String)> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].as_str().unwrap().to_owned(),
+                    p["ts_opened"].as_u64().unwrap(),
+                    p["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let expected_vec: Vec<(String, u64, String)> = expected
+        .iter()
+        .map(|(id, ts, s)| ((*id).to_owned(), *ts, (*s).to_owned()))
+        .collect();
+    assert_eq!(project(&list_snap["positions"]), expected_vec);
+    assert_eq!(project(&raw_snap["positions"]), expected_vec);
+
+    let list_body = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    let raw_body = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/raw_positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    assert_eq!(list_body["link"]["state"], "incomplete");
+    assert_eq!(project(&list_body["positions"]), expected_vec);
+    assert_eq!(project(&raw_body["positions"]), expected_vec);
+
+    // Live after replay_done while link stays incomplete: CP2 arrives closed with a new ts_opened (21).
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP2",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        21,
+    ));
+    let list_snap2 = list_ws.recv_until(
+        Duration::from_secs(2),
+        "list snapshot after live CP2",
+        |m| {
+            assert!(
+                !m.to_string().contains("engine_restarted"),
+                "unexpected engine_restarted on live cTrader list watch: {m}"
+            );
+            m["type"] == "snapshot"
+        },
+    );
+    let raw_snap2 = raw_ws.recv_until(Duration::from_secs(2), "raw snapshot after live CP2", |m| {
+        assert!(
+            !m.to_string().contains("engine_restarted"),
+            "unexpected engine_restarted on live cTrader raw watch: {m}"
+        );
+        m["type"] == "snapshot"
+    });
+    let expected_after: Vec<(String, u64, String)> = [
+        ("CP1", 5u64, "closed"),
+        ("CP1", 20u64, "open"),
+        ("CP2", 21u64, "closed"),
+    ]
+    .iter()
+    .map(|(id, ts, s)| ((*id).to_owned(), *ts, (*s).to_owned()))
+    .collect();
+    assert_eq!(project(&list_snap2["positions"]), expected_after);
+    assert_eq!(project(&raw_snap2["positions"]), expected_after);
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_after
+    );
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/raw_positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_after
+    );
+}
+
+#[test]
+fn new_run_ctrader_reported_closed_and_absent_position_waits_for_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 100,
+    });
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP1",
+        PositionEventKind::Opened,
+        "1000",
+        None,
+        10,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP2",
+        PositionEventKind::Opened,
+        "500",
+        None,
+        11,
+    ));
+    wait_until(Duration::from_secs(2), "two ct positions open", || {
+        http(
+            gw.addr,
+            "GET",
+            &format!("{CT_BASE}/positions"),
+            "dev-alice",
+            None,
+        )
+        .1["positions"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+    });
+
+    let list_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/positions"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+    let raw_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/raw_positions"), "dev-alice");
+    let _ = raw_ws.recv(Duration::from_secs(2));
+
+    c1.close();
+    let _ = list_ws.recv_until(Duration::from_secs(2), "CP2 unknown", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "CP2"
+            && m["position"]["state"] == "unknown"
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "CP2 raw unknown", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "CP2"
+            && m["position"]["state"] == "unknown"
+    });
+
+    // Run B: CP1 reported closed with a different ts_opened (20); CP2 absent; link catching_up.
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::CatchingUp,
+        connected: true,
+        ts_event: 200,
+    });
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "CP1",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        20,
+    ));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    let list_snap = list_ws.recv_until(Duration::from_secs(2), "list snapshot closed CP1", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot"
+    });
+    let raw_snap = raw_ws.recv_until(Duration::from_secs(2), "raw snapshot closed CP1", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot"
+    });
+    let ids_states = |arr: &Value| -> Vec<(String, u64, String)> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].as_str().unwrap().to_owned(),
+                    p["ts_opened"].as_u64().unwrap(),
+                    p["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let during = vec![
+        ("CP2".to_owned(), 11, "unknown".to_owned()),
+        ("CP1".to_owned(), 20, "closed".to_owned()),
+    ];
+    assert_eq!(ids_states(&list_snap["positions"]), during);
+    assert_eq!(ids_states(&raw_snap["positions"]), during);
+    assert_eq!(
+        ids_states(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        during
+    );
+    assert_eq!(
+        ids_states(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/raw_positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        during
+    );
+
+    // Once link reaches current and connected, absent CP2 leaves via snapshot.
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 300,
+    });
+    let list_final =
+        list_ws.recv_until(Duration::from_secs(2), "list snapshot after current", |m| {
+            assert!(!m.to_string().contains("engine_restarted"));
+            m["type"] == "snapshot"
+        });
+    let raw_final = raw_ws.recv_until(Duration::from_secs(2), "raw snapshot after current", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot"
+    });
+    let after = vec![("CP1".to_owned(), 20, "closed".to_owned())];
+    assert_eq!(ids_states(&list_final["positions"]), after);
+    assert_eq!(ids_states(&raw_final["positions"]), after);
+    assert_eq!(
+        ids_states(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        after
+    );
+    assert_eq!(
+        ids_states(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/raw_positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        after
+    );
+}
+
+#[test]
+fn new_run_ctrader_netting_apart_and_raw_different_ts_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&netting_settings("CT-1"));
+    c1.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 100,
+    });
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "AP1",
+        PositionEventKind::Opened,
+        "200",
+        None,
+        10,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "MP1",
+        PositionEventKind::Opened,
+        "1000",
+        Some("virtual-EURUSD"),
+        11,
+    ));
+    c1.send(&vpos_msg(
+        "CT-1",
+        "EURUSD",
+        "virtual-EURUSD",
+        VirtualState::Open,
+        "1000",
+        &["MP1"],
+        11,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "AP2",
+        PositionEventKind::Opened,
+        "300",
+        None,
+        12,
+    ));
+    wait_until(
+        Duration::from_secs(2),
+        "initial netting ct positions",
+        || {
+            http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+                .as_array()
+                .is_some_and(|a| a.len() == 3)
+        },
+    );
+
+    let list_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/positions"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+    let raw_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/raw_positions"), "dev-alice");
+    let _ = raw_ws.recv(Duration::from_secs(2));
+
+    c1.close();
+    let _ = list_ws.recv_until(Duration::from_secs(2), "AP2 unknown on list", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "AP2"
+            && m["position"]["state"] == "unknown"
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "AP2 unknown on raw", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "AP2"
+            && m["position"]["state"] == "unknown"
+    });
+
+    // Run B replays AP1, MP1, and virtual-EURUSD with new ts_opened; AP2 is absent; link incomplete.
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&netting_settings("CT-1"));
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Incomplete,
+        connected: true,
+        ts_event: 200,
+    });
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "AP1",
+        PositionEventKind::Opened,
+        "200",
+        None,
+        20,
+    ));
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "MP1",
+        PositionEventKind::Opened,
+        "1000",
+        Some("virtual-EURUSD"),
+        21,
+    ));
+    c2.send(&vpos_msg(
+        "CT-1",
+        "EURUSD",
+        "virtual-EURUSD",
+        VirtualState::Open,
+        "1000",
+        &["MP1"],
+        21,
+    ));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    let project = |arr: &Value| -> Vec<(String, u64, String)> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].as_str().unwrap().to_owned(),
+                    p["ts_opened"].as_u64().unwrap(),
+                    p["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let expected_list = vec![
+        ("AP2".to_owned(), 12, "unknown".to_owned()),
+        ("AP1".to_owned(), 20, "open".to_owned()),
+        ("virtual-EURUSD".to_owned(), 21, "open".to_owned()),
+    ];
+    let expected_raw = vec![
+        ("AP2".to_owned(), 12, "unknown".to_owned()),
+        ("AP1".to_owned(), 20, "open".to_owned()),
+        ("MP1".to_owned(), 21, "open".to_owned()),
+    ];
+    let list_snap = list_ws.recv_until(Duration::from_secs(2), "netting list settled", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot" && project(&m["positions"]) == expected_list
+    });
+    let raw_snap = raw_ws.recv_until(Duration::from_secs(2), "netting raw settled", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot" && project(&m["positions"]) == expected_raw
+    });
+    assert_eq!(project(&list_snap["positions"]), expected_list);
+    assert_eq!(project(&raw_snap["positions"]), expected_raw);
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_list
+    );
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/raw_positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_raw
+    );
+
+    // Live after replay_done while link stays incomplete: AP2 arrives with a new ts_opened (22).
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "AP2",
+        PositionEventKind::Opened,
+        "300",
+        None,
+        22,
+    ));
+    let expected_list_after = vec![
+        ("AP1".to_owned(), 20, "open".to_owned()),
+        ("virtual-EURUSD".to_owned(), 21, "open".to_owned()),
+        ("AP2".to_owned(), 22, "open".to_owned()),
+    ];
+    let expected_raw_after = vec![
+        ("AP1".to_owned(), 20, "open".to_owned()),
+        ("MP1".to_owned(), 21, "open".to_owned()),
+        ("AP2".to_owned(), 22, "open".to_owned()),
+    ];
+    let _ = list_ws.recv_until(Duration::from_secs(2), "netting list live AP2", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot" && project(&m["positions"]) == expected_list_after
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "netting raw live AP2", |m| {
+        assert!(!m.to_string().contains("engine_restarted"));
+        m["type"] == "snapshot" && project(&m["positions"]) == expected_raw_after
+    });
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_list_after
+    );
+    assert_eq!(
+        project(
+            &http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/raw_positions"),
+                "dev-alice",
+                None,
+            )
+            .1["positions"]
+        ),
+        expected_raw_after
+    );
+}
+
+#[test]
+fn new_run_simulated_same_id_different_ts_opened_still_emits_engine_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&pos_msg(
+        "SIM-001",
+        "SYN",
+        "SP1",
+        PositionEventKind::Opened,
+        "4",
+        None,
+        10,
+    ));
+    wait_until(Duration::from_secs(2), "initial sim position open", || {
+        http(
+            gw.addr,
+            "GET",
+            &format!("{SIM_BASE}/positions"),
+            "dev-alice",
+            None,
+        )
+        .1["positions"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1 && a[0]["state"] == "open")
+    });
+
+    let list_ws = WsClient::connect(gw.addr, &format!("{SIM_BASE}/positions"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+    let raw_ws = WsClient::connect(gw.addr, &format!("{SIM_BASE}/raw_positions"), "dev-alice");
+    let _ = raw_ws.recv(Duration::from_secs(2));
+
+    c1.close();
+    let _ = list_ws.recv_until(Duration::from_secs(2), "sim list unknown", |m| {
+        m["type"] == "position_update" && m["position"]["state"] == "unknown"
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "sim raw unknown", |m| {
+        m["type"] == "position_update" && m["position"]["state"] == "unknown"
+    });
+
+    // New engine run replays SP1 with a different ts_opened (20): on a simulated account it is
+    // another position and the old SP1@10 must still be reported as engine_restarted.
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&pos_msg(
+        "SIM-001",
+        "SYN",
+        "SP1",
+        PositionEventKind::Opened,
+        "2",
+        None,
+        20,
+    ));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    let list_restarted =
+        list_ws.recv_until(Duration::from_secs(2), "sim list engine_restarted", |m| {
+            m["type"] == "position_update"
+                && m["position"]["position_id"] == "SP1"
+                && m["position"]["ts_opened"] == 10
+                && m["position"]["state"] == "unknown"
+                && m["position"]["unknown_reason"] == "engine_restarted"
+        });
+    assert_eq!(list_restarted["position"]["quantity"], "4");
+    let list_snap = list_ws.recv_until(Duration::from_secs(2), "sim list snapshot", |m| {
+        m["type"] == "snapshot"
+    });
+    assert_eq!(list_snap["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(list_snap["positions"][0]["ts_opened"], 20);
+    assert_eq!(list_snap["positions"][0]["state"], "open");
+
+    let raw_restarted =
+        raw_ws.recv_until(Duration::from_secs(2), "sim raw engine_restarted", |m| {
+            m["type"] == "position_update"
+                && m["position"]["position_id"] == "SP1"
+                && m["position"]["ts_opened"] == 10
+                && m["position"]["state"] == "unknown"
+                && m["position"]["unknown_reason"] == "engine_restarted"
+        });
+    assert_eq!(raw_restarted["position"]["quantity"], "4");
+    let raw_snap = raw_ws.recv_until(Duration::from_secs(2), "sim raw snapshot", |m| {
+        m["type"] == "snapshot"
+    });
+    assert_eq!(raw_snap["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(raw_snap["positions"][0]["ts_opened"], 20);
+    assert_eq!(raw_snap["positions"][0]["state"], "open");
+
+    let list_after = http(
+        gw.addr,
+        "GET",
+        &format!("{SIM_BASE}/positions"),
+        "dev-alice",
+        None,
+    )
+    .1["positions"]
+        .clone();
+    let raw_after = http(
+        gw.addr,
+        "GET",
+        &format!("{SIM_BASE}/raw_positions"),
+        "dev-alice",
+        None,
+    )
+    .1["positions"]
+        .clone();
+    assert_eq!(list_after.as_array().unwrap().len(), 1);
+    assert_eq!(list_after[0]["ts_opened"], 20);
+    assert_eq!(list_after[0]["state"], "open");
+    assert_eq!(raw_after.as_array().unwrap().len(), 1);
+    assert_eq!(raw_after[0]["ts_opened"], 20);
+    assert_eq!(raw_after[0]["state"], "open");
+}
+
+#[test]
+fn new_run_ctrader_older_closed_cycle_replay_and_live_keeps_newer_unknown_until_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let good = EngineConfig::dev();
+    let (gw, mut c1) = start_with_first_conn(&listener, RUN_A, &[]);
+
+    c1.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 100,
+    });
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "701",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        5,
+    ));
+    c1.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "701",
+        PositionEventKind::Opened,
+        "1000",
+        None,
+        10,
+    ));
+    wait_until(Duration::from_secs(2), "initial 701@5 and 701@10", || {
+        http(
+            gw.addr,
+            "GET",
+            &format!("{CT_BASE}/positions"),
+            "dev-alice",
+            None,
+        )
+        .1["positions"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+    });
+
+    let list_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/positions"), "dev-alice");
+    let _ = list_ws.recv(Duration::from_secs(2));
+    let raw_ws = WsClient::connect(gw.addr, &format!("{CT_BASE}/raw_positions"), "dev-alice");
+    let _ = raw_ws.recv(Duration::from_secs(2));
+
+    let project = |arr: &Value| -> Vec<(String, u64, String)> {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].as_str().unwrap().to_owned(),
+                    p["ts_opened"].as_u64().unwrap(),
+                    p["state"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+
+    // 1. Replay path: new run replays only the older closed 701@5 while link is incomplete.
+    c1.close();
+    let _ = list_ws.recv_until(Duration::from_secs(2), "701@10 unknown on list", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "701"
+            && m["position"]["ts_opened"] == 10
+            && m["position"]["state"] == "unknown"
+    });
+    let _ = raw_ws.recv_until(Duration::from_secs(2), "701@10 unknown on raw", |m| {
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "701"
+            && m["position"]["ts_opened"] == 10
+            && m["position"]["state"] == "unknown"
+    });
+
+    let mut c2 = accept_conn(&listener, Duration::from_secs(3));
+    c2.send_raw(&hello_line(&good, RUN_B)).unwrap();
+    c2.send(&ct_announce());
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Incomplete,
+        connected: true,
+        ts_event: 200,
+    });
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "701",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        5,
+    ));
+    c2.send_raw(&replay_done_line()).unwrap();
+
+    wait_until(
+        Duration::from_secs(2),
+        "link incomplete after run B",
+        || {
+            http(
+                gw.addr,
+                "GET",
+                &format!("{CT_BASE}/link"),
+                "dev-alice",
+                None,
+            )
+            .1["state"]
+                == "incomplete"
+        },
+    );
+
+    // Neither open watch may receive a snapshot removing 701@10.
+    assert!(
+        list_ws.rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "list watch must not emit a frame when replay brings only older closed 701@5"
+    );
+    assert!(
+        raw_ws.rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "raw watch must not emit a frame when replay brings only older closed 701@5"
+    );
+
+    let expected_replay: Vec<(String, u64, String)> =
+        [("701", 5u64, "closed"), ("701", 10u64, "unknown")]
+            .into_iter()
+            .map(|(id, ts, s)| (id.to_owned(), ts, s.to_owned()))
+            .collect();
+    let list_body = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    let raw_body = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/raw_positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    assert_eq!(project(&list_body["positions"]), expected_replay);
+    assert_eq!(project(&raw_body["positions"]), expected_replay);
+
+    // 2. Live path: an older closed 701@7 arriving live while waiting for current also keeps 701@10.
+    c2.send(&pos_msg(
+        "CT-1",
+        "EURUSD",
+        "701",
+        PositionEventKind::Closed,
+        "0",
+        None,
+        7,
+    ));
+    let live_list_msg =
+        list_ws.recv_until(Duration::from_secs(2), "live 701@7 on list watch", |m| {
+            assert_ne!(
+                m["type"], "snapshot",
+                "live older closed cycle must not replace 701@10 via snapshot: {m}"
+            );
+            m["type"] == "position_update"
+                && m["position"]["position_id"] == "701"
+                && m["position"]["ts_opened"] == 7
+                && m["position"]["state"] == "closed"
+        });
+    assert_eq!(live_list_msg["position"]["ts_opened"], 7);
+    let live_raw_msg = raw_ws.recv_until(Duration::from_secs(2), "live 701@7 on raw watch", |m| {
+        assert_ne!(
+            m["type"], "snapshot",
+            "live older closed cycle must not replace 701@10 via snapshot: {m}"
+        );
+        m["type"] == "position_update"
+            && m["position"]["position_id"] == "701"
+            && m["position"]["ts_opened"] == 7
+            && m["position"]["state"] == "closed"
+    });
+    assert_eq!(live_raw_msg["position"]["ts_opened"], 7);
+
+    let expected_live: Vec<(String, u64, String)> = [
+        ("701", 5u64, "closed"),
+        ("701", 10u64, "unknown"),
+        ("701", 7u64, "closed"),
+    ]
+    .into_iter()
+    .map(|(id, ts, s)| (id.to_owned(), ts, s.to_owned()))
+    .collect();
+    let list_after_live = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    let raw_after_live = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/raw_positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    assert_eq!(project(&list_after_live["positions"]), expected_live);
+    assert_eq!(project(&raw_after_live["positions"]), expected_live);
+
+    // 3. Only when the account link becomes current and connected does 701@10 leave via snapshot.
+    c2.send(&EngineMessage::AccountLink {
+        account: "CT-1".into(),
+        state: LinkState::Current,
+        connected: true,
+        ts_event: 300,
+    });
+    let list_snap = list_ws.recv_until(
+        Duration::from_secs(2),
+        "list snapshot after link current",
+        |m| {
+            assert!(
+                !m.to_string().contains("engine_restarted"),
+                "cTrader must never emit engine_restarted: {m}"
+            );
+            m["type"] == "snapshot"
+        },
+    );
+    let raw_snap = raw_ws.recv_until(
+        Duration::from_secs(2),
+        "raw snapshot after link current",
+        |m| {
+            assert!(
+                !m.to_string().contains("engine_restarted"),
+                "cTrader must never emit engine_restarted: {m}"
+            );
+            m["type"] == "snapshot"
+        },
+    );
+    let expected_final: Vec<(String, u64, String)> =
+        [("701", 5u64, "closed"), ("701", 7u64, "closed")]
+            .into_iter()
+            .map(|(id, ts, s)| (id.to_owned(), ts, s.to_owned()))
+            .collect();
+    assert_eq!(project(&list_snap["positions"]), expected_final);
+    assert_eq!(project(&raw_snap["positions"]), expected_final);
+    let list_final = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    let raw_final = http(
+        gw.addr,
+        "GET",
+        &format!("{CT_BASE}/raw_positions"),
+        "dev-alice",
+        None,
+    )
+    .1;
+    assert_eq!(project(&list_final["positions"]), expected_final);
+    assert_eq!(project(&raw_final["positions"]), expected_final);
+}

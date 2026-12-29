@@ -64,7 +64,7 @@ local, so both sides read the same one. A machine that sleeps with an order in t
 **When a command expires.** At the instant at which the Gateway would show it as `unknown`: `order_deadline` (3 s) for orders, 5 s for settings, and for `panic_close` the earlier of its reply deadline (21 s) and
 the idle timeout of the link (10 s). `cancel_order` and `cancel_external_order` never expire: a late cancel opens no risk.
 
-- The node checks it immediately before it starts the command, and not only when the line is read.
+- The node checks it immediately before it starts the command, and not only when the line is read; `set_account_settings` is checked by the server right before it saves the settings file.
 - A netting plan or a panic close that started goes on. But if the node finds that it was itself stopped for longer than `order_deadline`, the legs of a netting plan that open exposure and were not sent yet are not sent: the plan stops, with the
   existing "not sent" state and the reason `expired`. A stop being converted to a market order does place it: its stop is already canceled, and without it the position would be left unprotected.
 - Not covered: the idle timeout counts from the last line received, so a panic close sent just before a freeze can be shown as `unknown` some seconds before it expires.
@@ -89,13 +89,14 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 | Record `unknown` | Same `run_id` | New `run_id`, cTrader | New `run_id`, simulated |
 | --- | --- | --- | --- |
-| position in the replay | takes its state, closed included | the same | the same |
+| position in the replay | takes its state, closed included | takes its state, closed included, matched by `position_id` even when the new engine gave it another `ts_opened`, provided the new cycle is not `closed` or is `closed` with a later `ts_opened` than the old one (the old `unknown` record leaves with a `snapshot`, without `engine_restarted`; the same if it arrives live while waiting for `current`; otherwise the old record waits for `current` as an absent position) | the same (matched by `position_id` and `ts_opened`; another `ts_opened` is a new position and the old `unknown` record leaves with `engine_restarted`) |
 | position not in the replay | stays `unknown` (it should not happen; logged) | leaves the list only with the account's link `current` and connected; until then it stays `unknown` | leaves the list, cause `engine_restarted` |
 | order: `in_progress` or `done` | takes the state of its snapshots | the same | the same |
 | order: `refused` | refused, with its code and message | does not occur | does not occur |
 | order: `not_received` | refused, cause `not_received` | stays listed as `unknown` | leaves the list, last update `unknown`, cause `engine_restarted` |
 
 - `not_received` in the same run is conclusive only because of the barrier and of the refusals that the engine remembers.
+- When the link is lost in the middle of the replay of a new engine, both records of a position can be listed as `unknown` until a replay ends, because a link lost before `replay_done` settles nothing.
 - An order that left the list is still read by its id. Positions have no reading by id today and get none here: their watchers receive the last update with its cause.
 - An `unknown` cancel or modify is settled when its order ends; while the order is still working it stays `unknown`, next to the order's real price and state.
 - The answer already given by a `panic_close` or a settings change is not rewritten: its caller got `unknown`. The positions, orders and settings show the result.
@@ -106,16 +107,16 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 `tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second and 30 s the third. The fourth exit within 10 minutes stops it (L21). Exit status 2 (a configuration error) stops it at once;
+- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second, 30 s the third, and 60 s from then on, with no limit and without asking anything (L30). Exits older than 10 minutes do not count, so an engine that worked for a while begins again at 1 s. Only exit status 2 (a configuration error) stops it, and at once;
 - an exit during the first startup ends `serve`, as today;
 - the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
 - nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
 - a child is replaced only after it was waited for, and only if nobody listens on the socket. The Gateway accepts only its own child there (the peer's process id): the lock of the socket keeps out another `serve`, not an engine started by
-  hand. A foreign engine on the socket stops the restarts and is told;
+  hand. While a foreign engine listens there nothing is started: it is told, and looked at again every 60 s. A child that could not be created is told and tried again the same way;
 - an engine that is frozen is not killed: it may be holding orders at work. It is told as a lost link;
 - with `--no-spawn-engine` the Gateway only reconnects.
 
-`engine:/` is the resource. `read` and `watch` give every authenticated user `{"path":"engine:/","state":"running|starting|stopped|external","exits":[{"at","status"}],"next_start_at","can_start"}`, with no path or argument of the process;
+`engine:/` is the resource. `read` and `watch` give every authenticated user `{"path":"engine:/","state":"running|starting|stopped|external","cause","exits":[{"at","status"}],"next_start_at","can_start"}` (`cause` is optional and omitted when absent), with no path or argument of the process;
 `can_start` says whether the caller may start it. `exec {"op":"start"}` starts a stopped engine and clears the count.
 
 Starting it is an act of administration of the installation, not of trading, so it is a requirement of its own in `AccessControl`, checked before the body is read, and `execute` on an account never implies it. There is no administrator role yet: the
@@ -124,7 +125,8 @@ configuration names who may do it (`"administrators": ["alice"]`, users that exi
 ## Client
 
 "Engine link lost" goes away by itself when the link comes back, without a retry by hand and without losing the arrangement, the bars or the
-zoom. While the engine is stopped the bar says "Engine stopped" and, for an administrator, offers "Start engine". A record that left with
+zoom. It is the only notice, whatever happens to the engine (frozen, starting, stopped), and the data stays marked as last known. The state of the process and its start by hand belong to the administration of the
+server, not to the main canvas (L30): until it has a panel of its own they are read and done with the CLI. A record that left with
 `engine_restarted` is told once ("The simulated engine restarted: 2 positions and 1 order are gone"). The bars show the gap: no candle is invented.
 
 ## Not in this feature
@@ -135,6 +137,6 @@ Resuming a netting plan across engine processes; more than one engine per Gatewa
 
 With the real engine and the simulator: the link cut and restored; the engine frozen with `SIGSTOP` longer than the idle timeout, with a
 submit, a cancel, a settings change and a panic close in its socket, then `SIGCONT`; the same in the middle of a netting reversal; an order that fills and a position that closes while nobody listens; the engine
-killed with and without `cache_database`; four exits in a row and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
+killed with and without `cache_database`; more than four exits in a row, which never stop it; a configuration error, which does, and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
 on one engine. Each case reads the lists, the record by id, the open watch and the engine's command log: no command appears twice. cTrader paths run against
 the test venue; a demo run only with permission.

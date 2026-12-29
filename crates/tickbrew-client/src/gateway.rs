@@ -10,7 +10,7 @@ use tickbrew_client_core::{
 
 use crate::{
     rules::{
-        account_of_instrument, canonical_instrument_path, engine_notice, is_account_view_healthy,
+        account_of_instrument, canonical_instrument_path, engine_is_down, is_account_view_healthy,
         is_engine_link_lost, kind_symbol_of_instrument,
     },
     state::{AccountOption, normalize_server},
@@ -262,7 +262,7 @@ impl GatewayWorker {
             let weak = Weak::clone(weak);
             EngineFeed::start(Arc::clone(client), Waits::default(), move || {
                 if let Some(feed) = weak.upgrade()
-                    && engine_notice(Some(&feed.view())).is_some()
+                    && engine_is_down(Some(&feed.view()))
                 {
                     notify_quote_gaps(&gap_targets);
                 }

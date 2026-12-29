@@ -1,10 +1,8 @@
 use egui::{Align, Button, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, pos2, vec2};
 
 use crate::{
-    rules::EngineNotice,
-    state::{
-        Action, AppState, ConnectionState, EngineStartState, ReconnectAttempt, WorkspaceStatus,
-    },
+    rules::ENGINE_LINK_LOST_TOOLTIP,
+    state::{Action, AppState, ConnectionState, ReconnectAttempt, WorkspaceStatus},
     theme::Theme,
     ui::paint_dot,
 };
@@ -32,11 +30,6 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                 ui.spacing_mut().item_spacing.x = theme.spacing.sm;
 
                 // Gateway / engine connection status on the left (proportional font).
-                let engine_notice = state.engine_notice();
-                let engine_tooltip = state.engine_tooltip();
-                let mut show_start_engine_controls = false;
-                let mut can_start_engine = false;
-
                 let (dot_color, text, text_color, status_tooltip, action_btn) = match (
                     &state.connection,
                     &state.reconnect_attempt,
@@ -52,47 +45,13 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                             None,
                         )
                     }
-                    (ConnectionState::Connected { server, user }, _)
-                        if matches!(engine_notice, Some(EngineNotice::Stopped { .. })) =>
-                    {
-                        show_start_engine_controls = true;
-                        can_start_engine = matches!(
-                            engine_notice,
-                            Some(EngineNotice::Stopped {
-                                can_start: true,
-                                ..
-                            })
-                        );
-                        (
-                            theme.colors.warning,
-                            format!("Engine stopped · {user} @ {server}"),
-                            theme.colors.warning,
-                            engine_tooltip,
-                            None,
-                        )
-                    }
-                    (ConnectionState::Connected { server, user }, _)
-                        if matches!(engine_notice, Some(EngineNotice::Starting { .. })) =>
-                    {
-                        (
-                            theme.colors.warning,
-                            format!("Engine starting · {user} @ {server}"),
-                            theme.colors.warning,
-                            engine_tooltip,
-                            None,
-                        )
-                    }
-                    (ConnectionState::Connected { server, user }, _)
-                        if state.is_engine_link_lost() =>
-                    {
-                        (
-                            theme.colors.warning,
-                            format!("Engine link lost · {user} @ {server}"),
-                            theme.colors.warning,
-                            None,
-                            None,
-                        )
-                    }
+                    (ConnectionState::Connected { server, user }, _) if state.is_engine_down() => (
+                        theme.colors.warning,
+                        format!("Engine link lost · {user} @ {server}"),
+                        theme.colors.warning,
+                        Some(ENGINE_LINK_LOST_TOOLTIP),
+                        None,
+                    ),
                     (
                         ConnectionState::Connected { .. },
                         ReconnectAttempt::Connecting { server },
@@ -164,58 +123,6 @@ pub fn show(ui: &mut Ui, state: &AppState, theme: &Theme, actions: &mut Vec<Acti
                 );
                 if let Some(tip) = status_tooltip {
                     status_label.on_hover_text(tip);
-                }
-
-                if show_start_engine_controls {
-                    let pending = matches!(state.engine_start, EngineStartState::Pending);
-                    if can_start_engine {
-                        let (btn_text_color, btn_fill) = if pending {
-                            (theme.colors.dim_text, theme.colors.raised)
-                        } else {
-                            (theme.colors.on_accent, theme.colors.accent)
-                        };
-                        let btn = Button::new(
-                            RichText::new("Start engine")
-                                .font(theme.small_font())
-                                .color(btn_text_color),
-                        )
-                        .fill(btn_fill)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(theme.corner_radius_md());
-                        let resp = ui.add_enabled(!pending, btn);
-                        let resp = if pending {
-                            resp.on_disabled_hover_text("Start engine request pending")
-                        } else {
-                            resp.on_hover_text("Start the stopped supervised engine")
-                        };
-                        if resp.clicked() {
-                            actions.push(Action::StartEngine);
-                        }
-                    }
-                    match &state.engine_start {
-                        EngineStartState::Idle | EngineStartState::Pending => {}
-                        EngineStartState::Refused { code, message } => {
-                            let label = if message.is_empty() {
-                                format!("Start refused ({code})")
-                            } else {
-                                format!("Start refused: {message}")
-                            };
-                            ui.label(
-                                RichText::new(label)
-                                    .font(theme.small_font())
-                                    .color(theme.colors.down),
-                            )
-                            .on_hover_text(format!("{code}: {message}"));
-                        }
-                        EngineStartState::Unknown { cause } => {
-                            ui.label(
-                                RichText::new("Start outcome unknown — not retried")
-                                    .font(theme.small_font())
-                                    .color(theme.colors.warning),
-                            )
-                            .on_hover_text(cause);
-                        }
-                    }
                 }
 
                 if let Some((btn_label, action)) = action_btn

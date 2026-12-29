@@ -22,24 +22,24 @@ use tokio::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartPolicy {
     /// Wait before each automatic restart attempt (index 0 after the 1st exit, index 1 after the 2nd, ...).
+    /// The last wait repeats for every later exit: the number of restarts has no limit.
     pub waits: &'static [Duration],
     /// Rolling window in which exits are counted. Exits older than this window do not count.
     pub window: Duration,
-    /// Number of exits within `window` that stops automatic restarts.
-    pub max_exits: usize,
     /// How long a starting child may go without opening its socket before publishing a warning cause.
     pub start_warning: Duration,
 }
 
-/// Default policy: waits 1 s, 5 s, 30 s; limit 4 exits within 10 minutes; 30 s socket warning.
+/// Default policy: waits 1 s, 5 s, 30 s and then 60 s with no limit; exits older than 10 minutes do not
+/// count; 30 s socket warning.
 pub const DEFAULT_POLICY: RestartPolicy = RestartPolicy {
     waits: &[
         Duration::from_secs(1),
         Duration::from_secs(5),
         Duration::from_secs(30),
+        Duration::from_secs(60),
     ],
     window: Duration::from_secs(10 * 60),
-    max_exits: 4,
     start_warning: Duration::from_secs(30),
 };
 
@@ -127,25 +127,9 @@ pub fn decide_restart(
         };
     }
 
-    if kept.len() >= policy.max_exits {
-        let window_text = format_window(policy.window);
-        return RestartDecision {
-            exits: kept,
-            action: RestartAction::Stopped {
-                cause: format!(
-                    "engine exited {} times within {}",
-                    policy.max_exits, window_text
-                ),
-            },
-        };
-    }
-
-    let count = kept.len();
-    let delay = if count == 0 || policy.waits.is_empty() {
-        Duration::ZERO
-    } else {
-        let idx = (count - 1).min(policy.waits.len() - 1);
-        policy.waits[idx]
+    let delay = match kept.len() {
+        0 => Duration::ZERO,
+        count => wait_after(policy, count),
     };
     let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
     RestartDecision {
@@ -157,17 +141,19 @@ pub fn decide_restart(
     }
 }
 
-fn format_window(window: Duration) -> String {
-    let secs = window.as_secs();
-    if secs >= 60 && secs.is_multiple_of(60) {
-        let mins = secs / 60;
-        if mins == 1 {
-            "1 minute".into()
-        } else {
-            format!("{mins} minutes")
-        }
-    } else {
-        format!("{secs}s")
+/// The repeated wait when the policy names none or zero: it has no limit of tries, so it must not be zero.
+const FALLBACK_REPEATED_WAIT: Duration = Duration::from_secs(60);
+
+/// Wait after the `count`th exit (from 1). Past the list, and for its last entry, the repeated wait.
+fn wait_after(policy: &RestartPolicy, count: usize) -> Duration {
+    match policy.waits.get(count.saturating_sub(1)) {
+        Some(wait) if count < policy.waits.len() => *wait,
+        _ => policy
+            .waits
+            .last()
+            .copied()
+            .filter(|wait| !wait.is_zero())
+            .unwrap_or(FALLBACK_REPEATED_WAIT),
     }
 }
 
@@ -358,6 +344,100 @@ async fn spawn_engine_async(
     })
     .await
     .context("engine spawn task failed")?
+}
+
+/// Why no engine was started: the published cause and the line for the operator.
+struct Blocked {
+    cause: &'static str,
+    line: String,
+}
+
+/// Starts an engine unless somebody listens on its socket, so there is never a second one. Also returns
+/// the socket file seen before the start.
+async fn check_and_spawn(
+    spec: &SpawnSpec,
+    state_tx: &watch::Sender<EngineProcess>,
+    published_exits: Vec<EngineExit>,
+) -> Result<(EngineChild, bool, Option<FileIdentity>), Blocked> {
+    if socket_has_listener(&spec.socket).await {
+        return Err(Blocked {
+            cause: FOREIGN_LISTENER_CAUSE,
+            line: format!("another engine is listening on {}", spec.socket.display()),
+        });
+    }
+    let pre_spawn_identity = identity_async(&spec.socket).await;
+    match spawn_engine_async(spec, true, state_tx, published_exits).await {
+        Ok((child, rotated)) => Ok((child, rotated, pre_spawn_identity)),
+        Err(e) => Err(Blocked {
+            cause: SPAWN_FAILED_CAUSE,
+            line: format!("failed to start engine: {e:#}"),
+        }),
+    }
+}
+
+fn log_start(spec: &SpawnSpec, rotated: bool) {
+    if rotated {
+        eprintln!(
+            "tickbrew: starting engine; previous log: {}",
+            previous_log_path(&spec.log).display()
+        );
+    } else {
+        eprintln!("tickbrew: starting engine");
+    }
+}
+
+/// When the next try of a blocked start is due: the monotonic instant that is waited for and the wall
+/// clock time published for readers.
+#[derive(Clone, Copy)]
+struct Retry {
+    at: Instant,
+    wall: u64,
+}
+
+impl Retry {
+    /// The last wait of the policy from now.
+    fn after_last_wait(policy: &RestartPolicy) -> Self {
+        let delay = wait_after(policy, usize::MAX);
+        let delay_ns = u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX);
+        Self {
+            at: Instant::now() + delay,
+            wall: now_ns().saturating_add(delay_ns),
+        }
+    }
+}
+
+/// Publishes a stop for a blocked start. The line is printed only when the cause changes.
+fn publish_blocked(
+    state_tx: &watch::Sender<EngineProcess>,
+    blocked: &Blocked,
+    exits: Vec<EngineExit>,
+    retry: Retry,
+    told: &mut Option<&'static str>,
+) {
+    let _ = state_tx.send_replace(EngineProcess {
+        state: EngineProcessState::Stopped,
+        cause: Some(blocked.cause.into()),
+        exits,
+        next_start_at: Some(retry.wall),
+        pid: None,
+    });
+    if told.replace(blocked.cause) != Some(blocked.cause) {
+        eprintln!("tickbrew: engine stopped: {}", blocked.line);
+    }
+}
+
+/// The armed try if it is still to come, otherwise a new one.
+fn armed_or_new(armed: Option<Retry>, policy: &RestartPolicy) -> Retry {
+    armed
+        .filter(|retry| retry.at > Instant::now())
+        .unwrap_or_else(|| Retry::after_last_wait(policy))
+}
+
+async fn wait_retry(retry: Option<Retry>) {
+    match retry {
+        Some(retry) => tokio::time::sleep_until(retry.at.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn identity_async(path: &Path) -> Option<FileIdentity> {
@@ -571,7 +651,8 @@ enum Phase {
         busy_probe_retry: Option<(FileIdentity, Instant)>,
     },
     Waiting(Duration),
-    Stopped,
+    /// `None` after a configuration error: only a start by hand leaves it.
+    Stopped(Option<Retry>),
 }
 
 async fn shutdown_cleanup(
@@ -675,6 +756,8 @@ async fn run_supervisor(
 
     // Phase 2: post-startup supervision for the rest of `serve`'s lifetime.
     let mut exits: Vec<RecordedExit> = Vec::new();
+    // Cause of the last blocked start already printed; cleared when an engine is started.
+    let mut told: Option<&'static str> = None;
 
     let handle_exit = |status: ExitStatus,
                        exits: &mut Vec<RecordedExit>,
@@ -716,7 +799,7 @@ async fn run_supervisor(
                     pid: None,
                 });
                 eprintln!("tickbrew: engine stopped: {cause}");
-                Phase::Stopped
+                Phase::Stopped(None)
             }
         }
     };
@@ -725,7 +808,7 @@ async fn run_supervisor(
         if *shutdown_rx.borrow_and_update() {
             let child = match phase {
                 Phase::Running(c) | Phase::Starting { child: c, .. } => Some(c),
-                Phase::Waiting(_) | Phase::Stopped => None,
+                Phase::Waiting(_) | Phase::Stopped(_) => None,
             };
             shutdown_cleanup(&spec, socket_identity, child).await;
             return;
@@ -844,106 +927,61 @@ async fn run_supervisor(
                     shutdown_cleanup(&spec, socket_identity, None).await;
                     return;
                 }
-                if socket_has_listener(&spec.socket).await {
-                    let _ = state_tx.send_replace(EngineProcess {
-                        state: EngineProcessState::Stopped,
-                        cause: Some(FOREIGN_LISTENER_CAUSE.into()),
-                        exits: active_exits(&policy, &mut exits, Instant::now()),
-                        next_start_at: None,
-                        pid: None,
-                    });
-                    eprintln!(
-                        "tickbrew: engine stopped: another engine is listening on {}",
-                        spec.socket.display()
-                    );
-                    Phase::Stopped
-                } else {
-                    let pre_spawn_identity = identity_async(&spec.socket).await;
-                    let published_exits = active_exits(&policy, &mut exits, Instant::now());
-                    match spawn_engine_async(&spec, true, &state_tx, published_exits).await {
-                        Ok((child, rotated)) => {
-                            if *shutdown_rx.borrow_and_update() {
-                                shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                                return;
-                            }
-                            if rotated {
-                                eprintln!(
-                                    "tickbrew: starting engine; previous log: {}",
-                                    previous_log_path(&spec.log).display()
-                                );
-                            } else {
-                                eprintln!("tickbrew: starting engine");
-                            }
-                            Phase::Starting {
-                                child,
-                                started_at: Instant::now(),
-                                not_listening_reported: false,
-                                probed_identity: pre_spawn_identity,
-                                busy_probe_retry: None,
-                            }
+                let published_exits = active_exits(&policy, &mut exits, Instant::now());
+                let started = check_and_spawn(&spec, &state_tx, published_exits).await;
+                if *shutdown_rx.borrow_and_update() {
+                    let child = started.ok().map(|(child, ..)| child);
+                    shutdown_cleanup(&spec, socket_identity, child).await;
+                    return;
+                }
+                match started {
+                    Ok((child, rotated, pre_spawn_identity)) => {
+                        told = None;
+                        log_start(&spec, rotated);
+                        Phase::Starting {
+                            child,
+                            started_at: Instant::now(),
+                            not_listening_reported: false,
+                            probed_identity: pre_spawn_identity,
+                            busy_probe_retry: None,
                         }
-                        Err(e) => {
-                            let _ = state_tx.send_replace(EngineProcess {
-                                state: EngineProcessState::Stopped,
-                                cause: Some(SPAWN_FAILED_CAUSE.into()),
-                                exits: active_exits(&policy, &mut exits, Instant::now()),
-                                next_start_at: None,
-                                pid: None,
-                            });
-                            eprintln!("tickbrew: engine stopped: failed to start engine: {e:#}");
-                            Phase::Stopped
-                        }
+                    }
+                    Err(blocked) => {
+                        let retry = Retry::after_last_wait(&policy);
+                        let published_exits = active_exits(&policy, &mut exits, Instant::now());
+                        publish_blocked(&state_tx, &blocked, published_exits, retry, &mut told);
+                        Phase::Stopped(Some(retry))
                     }
                 }
             }
 
-            Phase::Stopped => loop {
+            Phase::Stopped(mut retry) => loop {
                 tokio::select! {
                     biased;
                     () = wait_shutdown(&mut shutdown_rx) => {
                         shutdown_cleanup(&spec, socket_identity, None).await;
                         return;
                     }
+                    // The same check and start as after a wait.
+                    () = wait_retry(retry) => break Phase::Waiting(Duration::ZERO),
                     req = recv_request(&mut requests) => {
                         if *shutdown_rx.borrow_and_update() {
                             req.respond(Err(StartRefused::new("engine supervisor is stopping")));
                             shutdown_cleanup(&spec, socket_identity, None).await;
                             return;
                         }
-                        if socket_has_listener(&spec.socket).await {
-                            let _ = state_tx.send_replace(EngineProcess {
-                                state: EngineProcessState::Stopped,
-                                cause: Some(FOREIGN_LISTENER_CAUSE.into()),
-                                exits: active_exits(&policy, &mut exits, Instant::now()),
-                                next_start_at: None,
-                                pid: None,
-                            });
-                            eprintln!(
-                                "tickbrew: engine stopped: another engine is listening on {}",
-                                spec.socket.display()
-                            );
-                            req.respond(Err(StartRefused::new(FOREIGN_LISTENER_CAUSE)));
-                            continue;
+                        let started = check_and_spawn(&spec, &state_tx, Vec::new()).await;
+                        if *shutdown_rx.borrow_and_update() {
+                            req.respond(Err(StartRefused::new("engine supervisor is stopping")));
+                            let child = started.ok().map(|(child, ..)| child);
+                            shutdown_cleanup(&spec, socket_identity, child).await;
+                            return;
                         }
-                        let pre_spawn_identity = identity_async(&spec.socket).await;
-                        match spawn_engine_async(&spec, true, &state_tx, Vec::new()).await {
-                            Ok((child, rotated)) => {
-                                if *shutdown_rx.borrow_and_update() {
-                                    req.respond(Err(StartRefused::new(
-                                        "engine supervisor is stopping",
-                                    )));
-                                    shutdown_cleanup(&spec, socket_identity, Some(child)).await;
-                                    return;
-                                }
+                        match started {
+                            Ok((child, rotated, pre_spawn_identity)) => {
                                 exits.clear();
-                                if rotated {
-                                    eprintln!(
-                                        "tickbrew: starting engine; previous log: {}",
-                                        previous_log_path(&spec.log).display()
-                                    );
-                                } else {
-                                    eprintln!("tickbrew: starting engine");
-                                }
+                                told = None;
+                                log_start(&spec, rotated);
                                 req.respond(Ok(()));
                                 break Phase::Starting {
                                     child,
@@ -953,16 +991,20 @@ async fn run_supervisor(
                                     busy_probe_retry: None,
                                 };
                             }
-                            Err(e) => {
-                                let _ = state_tx.send_replace(EngineProcess {
-                                    state: EngineProcessState::Stopped,
-                                    cause: Some(SPAWN_FAILED_CAUSE.into()),
-                                    exits: active_exits(&policy, &mut exits, Instant::now()),
-                                    next_start_at: None,
-                                    pid: None,
-                                });
-                                eprintln!("tickbrew: engine stopped: failed to start engine: {e:#}");
-                                req.respond(Err(StartRefused::new(SPAWN_FAILED_CAUSE)));
+                            Err(blocked) => {
+                                // An armed try still to come stays where it was.
+                                let next = armed_or_new(retry, &policy);
+                                retry = Some(next);
+                                let published_exits =
+                                    active_exits(&policy, &mut exits, Instant::now());
+                                publish_blocked(
+                                    &state_tx,
+                                    &blocked,
+                                    published_exits,
+                                    next,
+                                    &mut told,
+                                );
+                                req.respond(Err(StartRefused::new(blocked.cause)));
                             }
                         }
                     }
@@ -1049,28 +1091,52 @@ mod tests {
     }
 
     #[test]
-    fn fourth_exit_within_ten_minutes_stops() {
+    fn exits_past_the_third_inside_the_window_wait_sixty_seconds() {
         let m0 = Instant::now();
-        let m2 = m0 + Duration::from_secs(2);
-        let m3 = m0 + Duration::from_secs(10);
-        let m4 = m0 + Duration::from_secs(10 * 60); // exactly 10 minutes: still within window
-        let t2 = T0 + 2 * SEC;
-        let t3 = T0 + 10 * SEC;
-        let t4 = T0 + 10 * 60 * SEC;
-        let exits = vec![
-            recorded_signaled(m0, T0, 9),
-            recorded_exited(m2, t2, 1),
-            recorded_exited(m3, t3, 70),
-            recorded_signaled(m4, t4, 9),
-        ];
-        let d = decide_restart(&DEFAULT_POLICY, &exits, m4, t4);
-        assert_eq!(d.exits, exits);
-        assert_eq!(
-            d.action,
-            RestartAction::Stopped {
-                cause: "engine exited 4 times within 10 minutes".into(),
-            }
-        );
+        let window = Duration::from_secs(10 * 60);
+        for count in [4_u32, 5, 12] {
+            // Spread over the whole window; the last one is exactly 10 minutes after the first.
+            let exits: Vec<RecordedExit> = (0..count)
+                .map(|i| {
+                    let age = window * i / (count - 1);
+                    let wall = T0 + u64::try_from(age.as_nanos()).unwrap();
+                    recorded_signaled(m0 + age, wall, 9)
+                })
+                .collect();
+            let t_last = T0 + 10 * 60 * SEC;
+            let d = decide_restart(&DEFAULT_POLICY, &exits, m0 + window, t_last);
+            assert_eq!(d.exits, exits, "{count} exits");
+            assert_eq!(
+                d.action,
+                RestartAction::StartAt {
+                    start_at: t_last + 60 * SEC,
+                    delay: Duration::from_secs(60),
+                },
+                "{count} exits"
+            );
+        }
+    }
+
+    #[test]
+    fn published_exits_stay_bounded_when_the_engine_never_lasts() {
+        let m0 = Instant::now();
+        let mut elapsed = Duration::ZERO;
+        let mut exits: Vec<RecordedExit> = Vec::new();
+        let mut most = 0;
+        // Each engine dies the moment it is started: the worst case for the length of the list.
+        for _ in 0..200 {
+            let wall = T0 + u64::try_from(elapsed.as_nanos()).unwrap();
+            exits.push(recorded_signaled(m0 + elapsed, wall, 9));
+            let d = decide_restart(&DEFAULT_POLICY, &exits, m0 + elapsed, wall);
+            exits = d.exits;
+            most = most.max(exits.len());
+            let RestartAction::StartAt { delay, .. } = d.action else {
+                panic!("signals never stop the restarts: {:?}", d.action);
+            };
+            elapsed += delay;
+        }
+        // Exits at 0, 1, 6, 36 s and then every 60 s up to 576 s.
+        assert_eq!(most, 13);
     }
 
     #[test]
@@ -1095,7 +1161,7 @@ mod tests {
             }
         );
 
-        // A fourth exit with one aged out is the third that counts: it waits and does not stop.
+        // A fourth exit with one aged out is the third that counts: it waits 30 s and not 60 s.
         let m3b = m3 + Duration::from_secs(1);
         let t3b = t3 + SEC;
         let mut aged = exits.clone();
@@ -1146,7 +1212,7 @@ mod tests {
         let d = decide_restart(&DEFAULT_POLICY, &exits, m2, wall_jump_fwd + 2 * SEC);
         assert_eq!(d.exits.len(), 4);
         assert!(
-            matches!(d.action, RestartAction::Stopped { .. }),
+            matches!(d.action, RestartAction::StartAt { delay, .. } if delay == Duration::from_secs(60)),
             "wall clock jump forward must not clear monotonic window: {d:?}"
         );
 
@@ -1168,6 +1234,54 @@ mod tests {
                 delay: Duration::from_secs(1),
             }
         );
+    }
+
+    #[test]
+    fn the_repeated_wait_is_never_zero() {
+        const EMPTY: &[Duration] = &[];
+        const ZERO_LAST: &[Duration] = &[Duration::from_millis(5), Duration::ZERO];
+        let with = |waits| RestartPolicy {
+            waits,
+            ..DEFAULT_POLICY
+        };
+        let minute = Duration::from_secs(60);
+        for count in [1, 2, 9, usize::MAX] {
+            assert_eq!(wait_after(&with(EMPTY), count), minute, "{count}");
+        }
+        assert_eq!(wait_after(&with(ZERO_LAST), 1), Duration::from_millis(5));
+        for count in [2, 9, usize::MAX] {
+            assert_eq!(wait_after(&with(ZERO_LAST), count), minute, "{count}");
+        }
+
+        let m0 = Instant::now();
+        let d = decide_restart(&with(EMPTY), &[recorded_signaled(m0, T0, 9)], m0, T0);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: T0 + 60 * SEC,
+                delay: minute,
+            }
+        );
+    }
+
+    #[test]
+    fn a_passed_retry_is_armed_again() {
+        let ahead = Retry {
+            at: Instant::now() + Duration::from_secs(3600),
+            wall: 7,
+        };
+        assert_eq!(armed_or_new(Some(ahead), &DEFAULT_POLICY).wall, 7);
+
+        let passed = Retry {
+            at: Instant::now(),
+            wall: 7,
+        };
+        for armed in [Some(passed), None] {
+            let before = now_ns();
+            let next = armed_or_new(armed, &DEFAULT_POLICY);
+            assert!(next.at > Instant::now());
+            assert!(next.wall >= before + 60 * SEC);
+        }
     }
 
     #[test]

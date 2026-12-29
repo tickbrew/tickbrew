@@ -580,6 +580,118 @@ fn a_key_held_on_the_button_sends_one() {
 }
 
 #[test]
+fn a_held_key_with_focus_back_on_the_button_sends_one_and_a_new_press_sends_a_second() {
+    let gateway = Gateway::start();
+    gateway.settings("off", "full");
+    let (mut window, _dir) = connected(&gateway);
+    window.get_by_label("Panic close SIM-001").focus();
+    window.step();
+    window.key_down(Key::Enter);
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+
+    // Put focus back on the button with Enter still down, reproducing the state when settings and POST finish in one
+    // poll before the button is drawn disabled.
+    window.get_by_label("Panic close SIM-001").focus();
+    window.step();
+    assert!(
+        window
+            .get_by_label("Panic close SIM-001")
+            .accesskit_node()
+            .is_focused()
+    );
+    for _ in 0..5 {
+        window.key_down(Key::Enter);
+        window.step();
+        settle(&mut window);
+    }
+    assert_eq!(gateway.posts().len(), 1);
+
+    // Releasing the key and pressing it again sends a second panic close.
+    window.key_up(Key::Enter);
+    window.step();
+    let release = gateway.hold(report(json!({})));
+    window.key_down(Key::Enter);
+    window.step();
+    window.key_up(Key::Enter);
+    wait(&mut window, "the second POST", |_| {
+        gateway.posts().len() == 2
+    });
+    release.send(()).unwrap();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+}
+
+#[test]
+fn a_held_key_in_the_confirmation_neither_cancels_nor_confirms_by_repeat() {
+    let gateway = Gateway::start();
+    gateway.settings("on", "full");
+    let (mut window, _dir) = connected(&gateway);
+    window.get_by_label("Panic close SIM-001").focus();
+    window.step();
+    window.key_down(Key::Enter);
+    wait_for(&mut window, "Cancel");
+    assert!(window.get_by_label("Cancel").accesskit_node().is_focused());
+    for _ in 0..3 {
+        window.key_down(Key::Enter);
+        window.step();
+    }
+    assert!(window.query_by_label("Cancel").is_some());
+    assert!(gateway.posts().is_empty());
+
+    window.get_by_label("Close everything").focus();
+    window.step();
+    assert!(
+        window
+            .get_by_label("Close everything")
+            .accesskit_node()
+            .is_focused()
+    );
+    for _ in 0..3 {
+        window.key_down(Key::Enter);
+        window.step();
+    }
+    assert!(window.query_by_label("Close everything").is_some());
+    assert!(gateway.posts().is_empty());
+
+    window.key_up(Key::Enter);
+    window.step();
+    let release = gateway.hold(report(json!({})));
+    window.key_down(Key::Enter);
+    window.step();
+    window.key_up(Key::Enter);
+    wait(&mut window, "the confirmed POST", |_| {
+        gateway.posts().len() == 1
+    });
+    release.send(()).unwrap();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+}
+
+#[test]
+fn pointer_and_accesskit_clicks_work_while_a_key_is_held() {
+    let gateway = Gateway::start();
+    gateway.settings("off", "full");
+    let (mut window, _dir) = connected(&gateway);
+    window.key_down(Key::A);
+    window.step();
+
+    let release = gateway.hold(report(json!({})));
+    window.get_by_label("Panic close SIM-001").click();
+    wait(&mut window, "the pointer POST", |_| {
+        gateway.posts().len() == 1
+    });
+    release.send(()).unwrap();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+
+    let release = gateway.hold(report(json!({})));
+    window.get_by_label("Panic close SIM-001").click_accesskit();
+    wait(&mut window, "the AccessKit POST", |_| {
+        gateway.posts().len() == 2
+    });
+    release.send(()).unwrap();
+    wait_for(&mut window, "Panic close of SIM-001: Done");
+    window.key_up(Key::A);
+}
+
+#[test]
 fn an_account_or_a_session_changed_with_the_confirmation_open_sends_nothing() {
     let gateway = Gateway::start();
     gateway.settings("on", "full");
