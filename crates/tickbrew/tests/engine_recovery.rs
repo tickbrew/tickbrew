@@ -6,23 +6,15 @@
 mod common;
 
 use std::{
-    collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, SocketAddr},
-    os::unix::net::{UnixListener, UnixStream},
-    path::{Path, PathBuf},
+    io::{BufRead, BufReader, Write},
+    net::SocketAddr,
+    path::Path,
     process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
-use common::{
-    Frame, Frozen, ID_A, ID_B, ID_C, ID_D, SERIAL, Server, Ws, engine_child, send_signal,
-};
+use common::*;
 use serde_json::{Value, json};
 
 const ID_E: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0e";
@@ -31,129 +23,8 @@ const ID_F: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b0f";
 const RESTING_2: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b10";
 const LATE_SUBMIT: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b11";
 const LATE_CANCEL: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b12";
-const SIM_1: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-001";
 const SIM_2: &str = "/v1/ns/adapter/sim/TickBrew/sim/SIM-002";
-const ALICE: &str = "dev-alice";
 const BOB: &str = "dev-bob";
-/// Longest wait for anything the Gateway or the engine is to do.
-const LIMIT: Duration = Duration::from_secs(20);
-
-fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
-    let deadline = Instant::now() + LIMIT;
-    while !pred() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// A watch kept open across the failure, with every frame it received.
-struct Watch {
-    ws: Ws,
-    seen: Vec<Value>,
-}
-
-impl Watch {
-    /// Opens a watch and, when it starts with a `snapshot`, waits for it.
-    fn open(server: &Server, path: &str, token: &str) -> Self {
-        let mut watch = Self {
-            ws: server.ws(path, token),
-            seen: Vec::new(),
-        };
-        if path.ends_with("orders") || path.ends_with("positions") {
-            watch.until(|v| v["type"] == "snapshot");
-        }
-        watch
-    }
-
-    /// Reads frames until one satisfies `pred`.
-    fn until(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + LIMIT;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.ws.next(left.max(Duration::from_millis(1))) {
-                Frame::Json(v) => {
-                    self.seen.push(v.clone());
-                    if pred(&v) {
-                        return v;
-                    }
-                }
-                other => panic!("watch got {other:?}; seen: {:?}", self.seen),
-            }
-        }
-    }
-
-    /// The order of `command_id` in `state`, from an update already received or from a later one. For
-    /// updates of several orders, which come in no order that a test may assume.
-    fn has_order(&mut self, command_id: &str, state: &str) -> Value {
-        let is = |v: &Value| {
-            v["type"] == "order_update"
-                && v["order"]["command_id"] == command_id
-                && v["order"]["state"] == state
-        };
-        match self.seen.iter().find(|v| is(v)) {
-            Some(v) => v["order"].clone(),
-            None => self.order(command_id, state),
-        }
-    }
-
-    /// The next update of the order with `command_id` in `state`.
-    fn order(&mut self, command_id: &str, state: &str) -> Value {
-        self.until(|v| {
-            v["type"] == "order_update"
-                && v["order"]["command_id"] == command_id
-                && v["order"]["state"] == state
-        })["order"]
-            .clone()
-    }
-
-    /// The next position update that satisfies `pred`.
-    fn position(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
-        self.until(|v| v["type"] == "position_update" && pred(&v["position"]))["position"].clone()
-    }
-
-    /// The account's link was lost and then taken back (a simulated account has no link: nulls).
-    fn lost_and_back(&mut self) {
-        self.until(|v| v["type"] == "link" && v["state"] == "unknown");
-        self.until(|v| v["type"] == "link" && v["state"].is_null());
-    }
-}
-
-fn list(server: &Server, account: &str, token: &str, what: &str) -> Vec<Value> {
-    let (status, body) = server.get(&format!("{account}/{what}"), Some(token));
-    assert_eq!(status, 200, "{body}");
-    body[what].as_array().unwrap().clone()
-}
-
-fn record(server: &Server, account: &str, token: &str, command_id: &str) -> Value {
-    let (status, body) = server.get(&format!("{account}/orders/{command_id}"), Some(token));
-    assert_eq!(status, 200, "{body}");
-    body["order"].clone()
-}
-
-/// Submits a `side` order of one SYN with `fields` once the engine link takes commands.
-fn submit(server: &Server, account: &str, token: &str, id: &str, side: &str, fields: Value) {
-    let mut body =
-        json!({"op":"submit","command_id":id,"instrument":"cfd/SYN","side":side,"quantity":"1"});
-    body.as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    let mut last = (0, Value::Null);
-    wait_until(&format!("{id} to be taken"), || {
-        last = server.post(&format!("{account}/orders"), token, &body);
-        last.0 != 503
-    });
-    assert_eq!(last.0, 202, "{}", last.1);
-}
-
-fn wait_state(server: &Server, account: &str, token: &str, id: &str, state: &str) -> Value {
-    let mut order = Value::Null;
-    wait_until(&format!("order {id} {state}"), || {
-        order = server.get(&format!("{account}/orders/{id}"), Some(token)).1["order"].clone();
-        order["state"] == state
-    });
-    order
-}
-
 /// A market buy and a resting limit buy on `SIM-001`; returns them once filled and accepted, with the position.
 fn position_and_resting_order(server: &Server) -> (Value, Value, Value) {
     submit(
@@ -182,163 +53,6 @@ fn position_and_resting_order(server: &Server) -> (Value, Value, Value) {
     (filled, resting, positions.remove(0))
 }
 
-/// The commands the engine read, one JSON object per line.
-fn engine_lines(log: &Path) -> Vec<Value> {
-    std::fs::read_to_string(log)
-        .unwrap()
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
-/// No `command_id` of a command that acts (submit, modify, close, keep side, cancel, settings change, panic
-/// close) was read twice by the engine; each of `expected` was read once.
-fn assert_no_command_twice(log: &Path, expected: &[&str]) {
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for line in engine_lines(log) {
-        if matches!(
-            line["type"].as_str(),
-            Some(
-                "submit_order"
-                    | "modify_order"
-                    | "close_position"
-                    | "keep_side"
-                    | "set_account_settings"
-                    | "cancel_order"
-                    | "cancel_external_order"
-                    | "panic_close"
-            )
-        ) {
-            *count
-                .entry(line["command_id"].as_str().unwrap().to_ascii_lowercase())
-                .or_default() += 1;
-        }
-    }
-    assert!(
-        count.values().all(|n| *n == 1),
-        "a command twice: {count:?}"
-    );
-    for id in expected {
-        assert_eq!(count.get(*id), Some(&1), "{id}: {count:?}");
-    }
-}
-
-/// `tickbrew engine` started by the test, not by `serve`; killed when dropped.
-struct Engine {
-    child: Child,
-    dir: tempfile::TempDir,
-}
-
-impl Engine {
-    fn start(script_text: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("script.txt");
-        std::fs::write(&script, script_text).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew"))
-            .arg("engine")
-            .arg("--socket")
-            .arg(dir.path().join("engine.sock"))
-            .arg("--script")
-            .arg(format!("SYN={}", script.display()))
-            .args(["--interval-ms", "100"])
-            .arg("--command-log")
-            .arg(dir.path().join("commands.ndjson"))
-            .arg("--exit-on-stdin-eof")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn tickbrew engine");
-        let engine = Self { child, dir };
-        wait_until("the engine socket", || engine.socket().exists());
-        engine
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.dir.path().join("engine.sock")
-    }
-
-    fn command_log(&self) -> PathBuf {
-        self.dir.path().join("commands.ndjson")
-    }
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn gateway_for(socket: &Path) -> Server {
-    Server::start_in(
-        tempfile::tempdir().unwrap(),
-        &[
-            "--no-spawn-engine".into(),
-            "--engine-socket".into(),
-            socket.to_str().unwrap().into(),
-        ],
-    )
-}
-
-/// A Unix-socket byte proxy between the Gateway and the engine that can be cut and restored.
-struct Proxy {
-    allow: Arc<AtomicBool>,
-    active: Arc<Mutex<Vec<UnixStream>>>,
-}
-
-impl Proxy {
-    fn start(listen: &Path, target: PathBuf) -> Self {
-        let listener = UnixListener::bind(listen).unwrap();
-        let allow = Arc::new(AtomicBool::new(true));
-        let active: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
-        let (allowed, streams) = (Arc::clone(&allow), Arc::clone(&active));
-        std::thread::spawn(move || {
-            for client in listener.incoming().map_while(Result::ok) {
-                let server = allowed
-                    .load(Ordering::SeqCst)
-                    .then(|| UnixStream::connect(&target).ok())
-                    .flatten();
-                let Some(server) = server else {
-                    let _ = client.shutdown(Shutdown::Both);
-                    continue;
-                };
-                streams
-                    .lock()
-                    .unwrap()
-                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
-                pipe(client.try_clone().unwrap(), server.try_clone().unwrap());
-                pipe(server, client);
-            }
-        });
-        Self { allow, active }
-    }
-
-    fn cut(&self) {
-        self.allow.store(false, Ordering::SeqCst);
-        for stream in self.active.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn restore(&self) {
-        self.allow.store(true, Ordering::SeqCst);
-    }
-}
-
-fn pipe(mut from: UnixStream, mut to: UnixStream) {
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = from.read(&mut buf) {
-            if n == 0 || to.write_all(&buf[..n]).is_err() {
-                break;
-            }
-        }
-        let _ = to.shutdown(Shutdown::Both);
-    });
-}
-
 fn unix_ns() -> u64 {
     u64::try_from(UNIX_EPOCH.elapsed().unwrap().as_nanos()).unwrap()
 }
@@ -363,11 +77,11 @@ fn commands_left_in_a_frozen_engine_expire_and_only_the_cancel_acts() {
     let confirm = &settings["settings"]["warnings_confirm"];
     let other = if confirm == "off" { "on" } else { "off" };
 
-    let mut orders = Watch::open(&server, &format!("{SIM_1}/orders"), ALICE);
-    let mut positions = Watch::open(&server, &format!("{SIM_1}/positions"), ALICE);
-    let mut watched_settings = Watch::open(&server, &settings_path, ALICE);
+    let mut orders = Watch::open(server.addr, &format!("{SIM_1}/orders"), ALICE);
+    let mut positions = Watch::open(server.addr, &format!("{SIM_1}/positions"), ALICE);
+    let mut watched_settings = Watch::open(server.addr, &settings_path, ALICE);
     watched_settings.until(|v| v["type"] == "settings");
-    let mut link = Watch::open(&server, &format!("{SIM_1}/link"), ALICE);
+    let mut link = Watch::open(server.addr, &format!("{SIM_1}/link"), ALICE);
 
     let engine = engine_child(
         server.pid(),
@@ -587,10 +301,10 @@ fn what_happened_while_nobody_listened_is_shown_as_it_ended() {
     assert_eq!(held[0]["state"], "open", "{held:?}");
     assert!(list(&server, SIM_2, BOB, "positions").is_empty());
 
-    let mut alice_orders = Watch::open(&server, &format!("{SIM_1}/orders"), ALICE);
-    let mut alice_positions = Watch::open(&server, &format!("{SIM_1}/positions"), ALICE);
-    let mut bob_orders = Watch::open(&server, &format!("{SIM_2}/orders"), BOB);
-    let mut bob_positions = Watch::open(&server, &format!("{SIM_2}/positions"), BOB);
+    let mut alice_orders = Watch::open(server.addr, &format!("{SIM_1}/orders"), ALICE);
+    let mut alice_positions = Watch::open(server.addr, &format!("{SIM_1}/positions"), ALICE);
+    let mut bob_orders = Watch::open(server.addr, &format!("{SIM_2}/orders"), BOB);
+    let mut bob_positions = Watch::open(server.addr, &format!("{SIM_2}/positions"), BOB);
 
     proxy.cut();
     let cut_at = unix_ns();
@@ -646,9 +360,9 @@ fn a_killed_simulated_engine_leaves_its_order_and_position_as_gone() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let server = Server::real(None);
     let (_, _, position) = position_and_resting_order(&server);
-    let mut orders = Watch::open(&server, &format!("{SIM_1}/orders"), ALICE);
-    let mut positions = Watch::open(&server, &format!("{SIM_1}/positions"), ALICE);
-    let mut link = Watch::open(&server, &format!("{SIM_1}/link"), ALICE);
+    let mut orders = Watch::open(server.addr, &format!("{SIM_1}/orders"), ALICE);
+    let mut positions = Watch::open(server.addr, &format!("{SIM_1}/positions"), ALICE);
+    let mut link = Watch::open(server.addr, &format!("{SIM_1}/link"), ALICE);
 
     kill_engine(&server);
     link.lost_and_back();
@@ -773,9 +487,9 @@ fn a_killed_engine_with_a_cache_database_brings_back_its_order_and_position() {
     let server = Server::start_in(dir, &args);
 
     let (filled, resting, position) = position_and_resting_order(&server);
-    let mut orders = Watch::open(&server, &format!("{SIM_1}/orders"), ALICE);
-    let mut positions = Watch::open(&server, &format!("{SIM_1}/positions"), ALICE);
-    let mut link = Watch::open(&server, &format!("{SIM_1}/link"), ALICE);
+    let mut orders = Watch::open(server.addr, &format!("{SIM_1}/orders"), ALICE);
+    let mut positions = Watch::open(server.addr, &format!("{SIM_1}/positions"), ALICE);
+    let mut link = Watch::open(server.addr, &format!("{SIM_1}/link"), ALICE);
     // The cache adapter writes behind: kill only once both orders and the position are stored.
     wait_until("the records in the cache database", || {
         let keys = resp(&addr, &["KEYS", PATTERN]);
@@ -903,7 +617,7 @@ fn a_second_gateway_waits_and_takes_the_link_when_the_first_ends() {
     let engine = Engine::start(&"100.00\n".repeat(2000));
     let mut first = gateway_for(&engine.socket());
     let (_, resting, position) = position_and_resting_order(&first);
-    let mut first_orders = Watch::open(&first, &format!("{SIM_1}/orders"), ALICE);
+    let mut first_orders = Watch::open(first.addr, &format!("{SIM_1}/orders"), ALICE);
 
     let waiting = Waiting::start(&engine.socket());
     waiting.busy.recv_timeout(LIMIT).expect("refused as busy");
@@ -926,8 +640,8 @@ fn a_second_gateway_waits_and_takes_the_link_when_the_first_ends() {
     first.terminate();
     let second = waiting.serving();
 
-    let mut orders = Watch::open(&second, &format!("{SIM_1}/orders"), ALICE);
-    let positions = Watch::open(&second, &format!("{SIM_1}/positions"), ALICE);
+    let mut orders = Watch::open(second.addr, &format!("{SIM_1}/orders"), ALICE);
+    let positions = Watch::open(second.addr, &format!("{SIM_1}/positions"), ALICE);
     for id in [ID_B, ID_C] {
         wait_state(&second, SIM_1, ALICE, id, "accepted");
     }
@@ -962,4 +676,146 @@ fn a_second_gateway_waits_and_takes_the_link_when_the_first_ends() {
     wait_state(&second, SIM_1, ALICE, ID_D, "accepted");
     orders.order(ID_D, "accepted");
     assert_no_command_twice(&engine.command_log(), &[ID_A, ID_B, ID_C, ID_D]);
+}
+
+#[test]
+fn link_cut_in_the_middle_of_the_replay_twice_leaves_everything_unknown_until_a_whole_replay() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let engine = Engine::start(&"100.00\n".repeat(2000));
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("proxy.sock");
+    let proxy = Proxy::start(&socket, engine.socket());
+    let server = gateway_for(&socket);
+    let (_, resting, position) = position_and_resting_order(&server);
+    submit(
+        &server,
+        SIM_1,
+        ALICE,
+        RESTING_2,
+        "buy",
+        json!({"order_type":"limit","price":"99.00"}),
+    );
+    wait_state(&server, SIM_1, ALICE, RESTING_2, "accepted");
+    let mut orders = Watch::open(server.addr, &format!("{SIM_1}/orders"), ALICE);
+    let mut positions = Watch::open(server.addr, &format!("{SIM_1}/positions"), ALICE);
+    let mut link = Watch::open(server.addr, &format!("{SIM_1}/link"), ALICE);
+
+    let listed_as = |expected: &[(&str, &str)], position_state: &str| {
+        let listed = list(&server, SIM_1, ALICE, "orders");
+        let states: Vec<_> = listed
+            .iter()
+            .map(|o| {
+                (
+                    o["command_id"].as_str().unwrap(),
+                    o["state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(states, expected, "{listed:?}");
+        for (id, state) in expected {
+            let kept = record(&server, SIM_1, ALICE, id);
+            assert_eq!(kept["state"], *state, "{kept}");
+        }
+        let held = list(&server, SIM_1, ALICE, "positions");
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(
+            (&held[0]["position_id"], &held[0]["state"]),
+            (&position["position_id"], &json!(position_state)),
+            "{held:?}"
+        );
+    };
+    let lost = [(ID_A, "filled"), (ID_B, "unknown"), (RESTING_2, "unknown")];
+    let refused = |what: &str, path: String, body: Value| {
+        let (status, reply) = server.post(&path, ALICE, &body);
+        assert_eq!(
+            (status, reply["error"]["code"].as_str()),
+            (503, Some("engine_unavailable")),
+            "{what}: {reply}"
+        );
+    };
+    let ordinary_commands_are_refused = || {
+        refused(
+            "submit",
+            format!("{SIM_1}/orders"),
+            json!({"op":"submit","command_id":ID_C,"instrument":"cfd/SYN","side":"buy",
+                "quantity":"1","order_type":"market"}),
+        );
+        refused(
+            "cancel",
+            format!("{SIM_1}/orders/{ID_B}"),
+            json!({"op":"cancel","command_id":ID_D}),
+        );
+    };
+
+    proxy.cut();
+    link.until(|v| v["type"] == "link" && v["state"] == "unknown");
+    orders.has_order(ID_B, "unknown");
+    orders.has_order(RESTING_2, "unknown");
+    positions.position(|p| p["state"] == "unknown");
+    listed_as(&lost, "unknown");
+    ordinary_commands_are_refused();
+
+    for _ in 0..2 {
+        let passed: Vec<Value> = proxy
+            .restore_for_lines(2)
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(passed.len(), 2, "{passed:?}");
+        assert_eq!(passed[0]["type"], "hello", "{passed:?}");
+        assert_ne!(passed[1]["type"], "replay_done", "{passed:?}");
+        listed_as(&lost, "unknown");
+        ordinary_commands_are_refused();
+    }
+
+    proxy.restore();
+    link.until(|v| v["type"] == "link" && v["state"].is_null());
+    orders.has_order(ID_B, "accepted");
+    orders.has_order(RESTING_2, "accepted");
+    positions.position(|p| p["state"] == "open");
+    listed_as(
+        &[
+            (ID_A, "filled"),
+            (ID_B, "accepted"),
+            (RESTING_2, "accepted"),
+        ],
+        "open",
+    );
+    assert_eq!(
+        record(&server, SIM_1, ALICE, ID_B)["client_order_id"],
+        resting["client_order_id"]
+    );
+
+    submit(
+        &server,
+        SIM_1,
+        ALICE,
+        ID_E,
+        "buy",
+        json!({"order_type":"limit","price":"99.00"}),
+    );
+    orders.order(ID_E, "accepted");
+    assert!(
+        !orders
+            .seen
+            .iter()
+            .any(|v| v["order"]["state"] == "canceled" || v["order"]["command_id"] == ID_C),
+        "{:?}",
+        orders.seen
+    );
+    assert!(
+        !positions
+            .seen
+            .iter()
+            .any(|v| v["position"]["state"] == "closed"),
+        "{:?}",
+        positions.seen
+    );
+    assert_no_command_twice(&engine.command_log(), &[ID_A, ID_B, RESTING_2, ID_E]);
+    let log = engine_lines(&engine.command_log());
+    assert!(
+        !log.iter()
+            .any(|l| l["command_id"] == ID_C || l["command_id"] == ID_D),
+        "a refused command reached the engine: {log:?}"
+    );
 }

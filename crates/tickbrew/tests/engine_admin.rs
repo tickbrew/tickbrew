@@ -7,10 +7,9 @@ mod common;
 
 use std::{
     io::{Read, Write},
-    net::SocketAddr,
     os::unix::net::UnixListener,
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -37,18 +36,6 @@ const ADMIN_CONFIG: &str = r#"{
      "start_price":"100.00","top_size":"10"}
   ]
 }"#;
-
-fn tickbrew_cli(addr: SocketAddr, token: Option<&str>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tickbrew"));
-    cmd.args(args)
-        .env("TICKBREW_SERVER", format!("http://{addr}"))
-        .env_remove("TICKBREW_TOKEN")
-        .stdin(Stdio::null());
-    if let Some(t) = token {
-        cmd.env("TICKBREW_TOKEN", t);
-    }
-    cmd.output().expect("run tickbrew cli")
-}
 
 fn send_kill(pid: u32) {
     let status = Command::new("kill")
@@ -250,6 +237,30 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
     assert_eq!(cli_running.status.code(), Some(3), "{cli_running:?}");
     assert!(cli_running.stdout.is_empty());
 
+    // Records of this engine, to be read back after it is dead and another was started.
+    submit(
+        &server,
+        SIM_1,
+        "tok-alice",
+        ID_B,
+        "buy",
+        json!({"order_type":"market"}),
+    );
+    wait_state(&server, SIM_1, "tok-alice", ID_B, "filled");
+    submit(
+        &server,
+        SIM_1,
+        "tok-alice",
+        ID_C,
+        "buy",
+        json!({"order_type":"limit","price":"99.00"}),
+    );
+    wait_state(&server, SIM_1, "tok-alice", ID_C, "accepted");
+    wait_until("the open position", || {
+        list(&server, SIM_1, "tok-alice", "positions").len() == 1
+    });
+    let mut orders_ws = Watch::open(server.addr, &format!("{SIM_1}/orders"), "tok-alice");
+
     // Kill the real engine four times in a row -> waits 1, 5 and 30 s, stops after the 4th exit.
     send_kill(pid1);
     let pid2 = wait_engine_pid(&server, Some(pid1), Duration::from_secs(20));
@@ -320,6 +331,24 @@ fn admin_starts_real_engine_after_four_exits_watch_and_cli_reconnect() {
     }
     let order = server.wait_order("tok-alice", "SIM-001", ID_A, |o| o["state"] == "accepted");
     assert_eq!(order["state"], "accepted");
+
+    let gone = orders_ws.until(|v| {
+        v["type"] == "order_update" && v["order"]["unknown_reason"] == "engine_restarted"
+    });
+    assert_eq!(gone["order"]["command_id"], ID_C, "{gone}");
+    assert_eq!(gone["order"]["state"], "unknown", "{gone}");
+    orders_ws.order(ID_A, "accepted");
+    let listed = list(&server, SIM_1, "tok-alice", "orders");
+    assert!(
+        !listed.iter().any(|o| o["command_id"] == ID_C),
+        "{listed:?}"
+    );
+    let positions = list(&server, SIM_1, "tok-alice", "positions");
+    assert!(positions.is_empty(), "{positions:?}");
+    let kept = record(&server, SIM_1, "tok-alice", ID_C);
+    assert_eq!(kept["state"], "unknown", "{kept}");
+    assert_eq!(kept["unknown_reason"], "engine_restarted", "{kept}");
+    assert_no_command_twice(&server.command_log(), &[ID_A, ID_B, ID_C]);
 }
 
 #[test]

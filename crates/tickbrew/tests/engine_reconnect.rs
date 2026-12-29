@@ -3,100 +3,17 @@
 mod common;
 
 use std::{
-    io::{Read, Write},
+    io::Write,
     net::{Shutdown, SocketAddr},
-    os::unix::net::{UnixListener, UnixStream},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    os::unix::net::UnixListener,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
-use common::{Frame, ID_A, ID_B, ID_C, SERIAL, Ws, http};
+use common::{ALICE, Engine, Frame, ID_A, ID_B, ID_C, ID_D, Proxy, SERIAL, SIM_1, Watch, Ws, http};
 use serde_json::{Value, json};
 use tickbrew_gateway::{config::Config, link::LinkTiming};
 use tickbrew_proto::{EngineMessage, LinkState, config::EngineConfig, encode_engine};
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A simple Unix-socket byte proxy that can sever the active connection and block/allow new ones.
-struct SocketProxy {
-    allow: Arc<AtomicBool>,
-    active: Arc<Mutex<Vec<UnixStream>>>,
-}
-
-impl SocketProxy {
-    fn start(listen_path: &Path, target_path: PathBuf) -> Self {
-        let listener = UnixListener::bind(listen_path).unwrap();
-        let allow = Arc::new(AtomicBool::new(true));
-        let active: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
-        let allow_bg = Arc::clone(&allow);
-        let active_bg = Arc::clone(&active);
-        std::thread::spawn(move || {
-            for client in listener.incoming().map_while(Result::ok) {
-                if !allow_bg.load(Ordering::SeqCst) {
-                    let _ = client.shutdown(Shutdown::Both);
-                    continue;
-                }
-                let Ok(server) = UnixStream::connect(&target_path) else {
-                    let _ = client.shutdown(Shutdown::Both);
-                    continue;
-                };
-                {
-                    let mut guard = active_bg.lock().unwrap();
-                    guard.push(client.try_clone().unwrap());
-                    guard.push(server.try_clone().unwrap());
-                }
-                let mut c_read = client.try_clone().unwrap();
-                let mut s_write = server.try_clone().unwrap();
-                let mut s_read = server;
-                let mut c_write = client;
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = c_read.read(&mut buf) {
-                        if n == 0 || s_write.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = s_write.shutdown(Shutdown::Both);
-                });
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    while let Ok(n) = s_read.read(&mut buf) {
-                        if n == 0 || c_write.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                    let _ = c_write.shutdown(Shutdown::Both);
-                });
-            }
-        });
-        Self { allow, active }
-    }
-
-    fn cut(&self) {
-        self.allow.store(false, Ordering::SeqCst);
-        let streams: Vec<_> = self.active.lock().unwrap().drain(..).collect();
-        for s in streams {
-            let _ = s.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn restore(&self) {
-        self.allow.store(true, Ordering::SeqCst);
-    }
-}
 
 fn start_in_process_gateway(config: Config) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
     let (addr_tx, addr_rx) = mpsc::channel();
@@ -128,38 +45,22 @@ fn wait_until(timeout: Duration, what: &str, mut pred: impl FnMut() -> bool) {
     }
 }
 
+fn logged(log: &std::path::Path, id: &str) -> usize {
+    common::engine_lines(log)
+        .iter()
+        .filter(|l| l["command_id"] == id)
+        .count()
+}
+
 #[test]
 fn real_engine_link_cut_and_restored_with_orders_and_command_log_once() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let engine_sock = dir.path().join("engine.sock");
     let proxy_sock = dir.path().join("proxy.sock");
-    let script = dir.path().join("script.txt");
-    let cmd_log = dir.path().join("commands.ndjson");
-    std::fs::write(&script, "100.00\n".repeat(2000)).unwrap();
+    let engine = Engine::start(&"100.00\n".repeat(2000));
+    let cmd_log = engine.command_log();
 
-    let _engine = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_tickbrew"))
-            .arg("engine")
-            .arg("--socket")
-            .arg(&engine_sock)
-            .arg("--script")
-            .arg(format!("SYN={}", script.display()))
-            .args(["--interval-ms", "100"])
-            .arg("--command-log")
-            .arg(&cmd_log)
-            .arg("--exit-on-stdin-eof")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap(),
-    );
-    wait_until(Duration::from_secs(60), "real engine socket", || {
-        UnixStream::connect(&engine_sock).is_ok()
-    });
-
-    let proxy = SocketProxy::start(&proxy_sock, engine_sock);
+    let proxy = Proxy::start(&proxy_sock, engine.socket());
     let mut cfg = Config::dev(proxy_sock);
     cfg.timing = LinkTiming {
         connect_timeout: Duration::from_secs(30),
@@ -207,6 +108,65 @@ fn real_engine_link_cut_and_restored_with_orders_and_command_log_once() {
             == "accepted"
     });
 
+    // A market order, so that there is a position to read back.
+    let body_d = json!({"op":"submit","command_id":ID_D,"instrument":"cfd/SYN","side":"buy","order_type":"market","quantity":"1"});
+    assert_eq!(
+        http(
+            addr,
+            "POST",
+            orders_path,
+            Some("dev-alice"),
+            Some(&body_d.to_string())
+        )
+        .0,
+        202
+    );
+    let positions_path = format!("{SIM_1}/positions");
+    let read = |path: &str, what: &str| {
+        let (status, body) = http(addr, "GET", path, Some(ALICE), None);
+        assert_eq!(status, 200, "{body}");
+        body[what].as_array().unwrap().clone()
+    };
+    let order_states = || {
+        read(orders_path, "orders")
+            .iter()
+            .map(|o| (o["command_id"].clone(), o["state"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let position_states = || {
+        read(&positions_path, "positions")
+            .iter()
+            .map(|p| {
+                (
+                    p["position_id"].clone(),
+                    p["state"].clone(),
+                    p["quantity"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let orders_as = |a: &str| vec![(json!(ID_A), json!(a)), (json!(ID_D), json!("filled"))];
+    wait_until(Duration::from_secs(10), "order D filled", || {
+        order_states() == orders_as("accepted") && !position_states().is_empty()
+    });
+    let held = position_states();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!((&held[0].1, &held[0].2), (&json!("open"), &json!("1")));
+    let mut orders_ws = Watch::open(addr, orders_path, ALICE);
+    let mut positions_ws = Watch::open(addr, &positions_path, ALICE);
+    let snapshot: Vec<_> = orders_ws.seen[0]["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| (o["command_id"].clone(), o["state"].clone()))
+        .collect();
+    assert_eq!(snapshot, orders_as("accepted"));
+    assert_eq!(
+        positions_ws.seen[0]["positions"][0]["position_id"],
+        held[0].0
+    );
+    assert_eq!(positions_ws.seen[0]["positions"][0]["state"], "open");
+
     // Cut the link between Gateway and real engine.
     proxy.cut();
     let lost_frame = link_ws.next_of_type("link", Duration::from_secs(5));
@@ -240,6 +200,11 @@ fn real_engine_link_cut_and_restored_with_orders_and_command_log_once() {
         (503, Some("engine_unavailable")),
         "{err}"
     );
+
+    orders_ws.order(ID_A, "unknown");
+    positions_ws.position(|p| p["state"] == "unknown" && p["position_id"] == held[0].0);
+    assert_eq!(order_states(), orders_as("unknown"));
+    assert_eq!(position_states()[0].1, "unknown");
 
     // Restore link to the SAME real engine.
     proxy.restore();
@@ -277,6 +242,11 @@ fn real_engine_link_cut_and_restored_with_orders_and_command_log_once() {
             == "accepted"
     });
 
+    orders_ws.order(ID_A, "accepted");
+    positions_ws.position(|p| p["state"] == "open" && p["position_id"] == held[0].0);
+    assert_eq!(order_states(), orders_as("accepted"));
+    assert_eq!(position_states(), held);
+
     // Order C placed after reconnect succeeds.
     let body_c = json!({"op":"submit","command_id":ID_C,"instrument":"cfd/SYN","side":"buy","order_type":"limit","quantity":"1","price":"99.25"});
     assert_eq!(
@@ -301,6 +271,13 @@ fn real_engine_link_cut_and_restored_with_orders_and_command_log_once() {
         .1["order"]["state"]
             == "accepted"
     });
+
+    orders_ws.order(ID_C, "accepted");
+    assert_eq!(
+        logged(&cmd_log, ID_D),
+        1,
+        "ID_D must appear once in the command log"
+    );
 
     // Real engine's command log shows ID_A once, ID_C once, and ID_B never.
     let log_text = std::fs::read_to_string(&cmd_log).unwrap();

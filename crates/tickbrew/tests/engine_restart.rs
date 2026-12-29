@@ -295,9 +295,15 @@ fn four_kills_stop_automatic_restarts() {
     let pid1 = wait_for_engine_pid(&serve, None, Duration::from_secs(10));
 
     // Kill #1 -> restarts after 1 s.
+    let first_kill = Instant::now();
     send_signal(pid1, "-KILL");
     let pid2 = wait_for_engine_pid(&serve, Some(pid1), Duration::from_secs(15));
     assert_ne!(pid2, pid1);
+    assert!(
+        first_kill.elapsed() >= Duration::from_millis(800),
+        "first restart should wait ~1 s, elapsed={:?}",
+        first_kill.elapsed()
+    );
 
     // Kill #2 -> restarts after 5 s.
     let second_kill = Instant::now();
@@ -724,10 +730,28 @@ fn bind_full_backlog_listener(
     (listener, fillers, rt)
 }
 
+/// Writes an executable script from a child process. Were this process to open it for writing, a child that
+/// another test thread forks meanwhile would inherit the descriptor, and running the script would then fail
+/// with "Text file busy".
+fn write_script(path: &Path, text: &str) {
+    let mut writer = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success(), "writing {path:?} failed");
+}
+
 fn write_sleep_script(dir: &Path) -> PathBuf {
     let script = dir.join("fake-engine.sh");
-    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_script(&script, "#!/bin/sh\nexec sleep 60\n");
     script
 }
 
@@ -1224,8 +1248,7 @@ fn busy_child_socket_probe_repeats_once_per_second_and_reaches_running() {
             sock = socket.display(),
             exe = exe.display(),
         );
-        std::fs::write(&wrapper, script).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&wrapper, &script);
 
         let (sup_channels, control) = engine_process::channel(EngineProcess {
             state: EngineProcessState::Starting,
