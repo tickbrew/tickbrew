@@ -31,7 +31,7 @@ contract, `docs/engine-reconnect.md`.
 
 - `serve` ends with `2` when its engine ended with `2` at any point of the startup, `confirm_started` included.
 - The engine ends with `1`, and not `2`, when another process holds its settings file: that passes by itself. It also attends the end of its standard input from the first moment, so an engine whose `serve` died during the
-  startup ends at once and does not hold that lock.
+  startup ends and does not hold that lock. While it reads its own files it ends after that read: a file that never answers (a pipe given as a script) holds it, and with it the lock, until it does.
 - `--health-socket` on something that is not a socket, in a directory that does not exist, or on the socket of the engine, is `2`. Somebody listening there, or its lock taken, is `1`.
 
 A doubtful case is "any other": trying again in vain costs little, and stopping wrongly leaves the user without a server.
@@ -39,7 +39,7 @@ A doubtful case is "any other": trying again in vain costs little, and stopping 
 ### Health
 
 A Unix socket, `--health-socket <path>`, by default `<runtime-dir>/health.sock`, mode `0600`. It is opened once the configuration and the directories are known to be good, and right before the engine is started, so a run that
-ends with `2` for them never says `starting`. To each connection it writes one line and closes:
+ends with `2` for them never says `starting`. One that ends with `2` for what is found later, in the engine or its log, can have said it. To each connection it writes one line and closes:
 
     {"state":"starting","pid":4242,"since":1767000000000000000,"doing":"waiting for the engine"}
 
@@ -56,7 +56,7 @@ ends with `2` for them never says `starting`. To each connection it writes one l
 | Status | Meaning |
 | --- | --- |
 | `0` | `ready` |
-| `1` | what answered is not a health line; it is not printed |
+| `1` | what answered is not a health line, which is not printed, or the connection failed for another reason, such as a permission |
 | `2` | wrong arguments |
 | `3` | `starting` or `stopping` |
 | `4` | nobody listens |
@@ -86,8 +86,8 @@ ends with `2` for them never says `starting`. To each connection it writes one l
 
 ### Without the guard
 
-- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`.
-- A container: its restart policy, and `tickbrew health` as its check.
+- systemd: `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=5`, `KillMode=mixed`, and `RestartForceExitStatus=SIGHUP`, because systemd counts that signal as a clean end (see [`examples/systemd/tickbrew.service`](../examples/systemd/tickbrew.service)).
+- A container: its restart policy, and `tickbrew health` as its check (see [`examples/container/Containerfile`](../examples/container/Containerfile)). A container policy does not tell status `2` apart, and podman does not wait between tries.
 
 ## Not in this feature
 

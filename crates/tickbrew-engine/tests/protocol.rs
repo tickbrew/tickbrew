@@ -9158,6 +9158,27 @@ fn a_settings_file_in_use_exits_1_and_a_broken_one_exits_2() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("parsing"), "{stderr}");
     assert!(!second_socket.exists());
+
+    // Opening a Unix socket as a file fails with ENXIO, a real error that is not one of the permanent ones.
+    let unopenable = first.path("unopenable.json");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(first.path("unopenable.json.lock")).unwrap();
+    let (code, stderr) = exit_and_stderr_of(&second_socket, &unopenable);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("locking: "), "{stderr}");
+    assert!(
+        stderr.contains(&unopenable.display().to_string()),
+        "{stderr}"
+    );
+    assert!(!second_socket.exists());
+
+    // A directory there needs a person.
+    let blocked = first.path("blocked.json");
+    std::fs::create_dir(first.path("blocked.json.lock")).unwrap();
+    let (code, stderr) = exit_and_stderr_of(&second_socket, &blocked);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("locking: "), "{stderr}");
+    assert!(!second_socket.exists());
 }
 
 #[test]

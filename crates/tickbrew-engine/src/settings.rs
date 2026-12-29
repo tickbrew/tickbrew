@@ -31,16 +31,29 @@ pub struct SettingsStore {
 /// Why the settings could not be loaded. Each variant carries the message for people.
 #[derive(Debug)]
 pub enum LoadError {
-    /// Another process holds the lock of the settings file: it passes by itself.
-    InUse(String),
-    /// Anything else: a person has to correct it.
+    /// It passes by itself: another process holds the lock of the settings file, or an I/O error that is not
+    /// permanent.
+    Transient(String),
+    /// A person has to correct it.
     Invalid(String),
+}
+
+impl LoadError {
+    /// The failure of `doing` with an I/O error, classified by [`crate::is_permanent_io_error`].
+    pub(crate) fn io(doing: impl std::fmt::Display, error: std::io::Error) -> Self {
+        let message = format!("{doing}: {error}");
+        if crate::is_permanent_io_error(&error) {
+            Self::Invalid(message)
+        } else {
+            Self::Transient(message)
+        }
+    }
 }
 
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::InUse(message) | Self::Invalid(message) => f.write_str(message),
+            Self::Transient(message) | Self::Invalid(message) => f.write_str(message),
         }
     }
 }
@@ -142,17 +155,17 @@ impl SettingsStore {
                 .truncate(false)
                 .mode(0o600)
                 .open(suffix(path, ".lock"))
-                .map_err(|e| format!("locking: {e}"))?;
+                .map_err(|e| LoadError::io("locking", e))?;
             loop {
                 match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
                 {
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(rustix::io::Errno::WOULDBLOCK) => {
-                        return Err(LoadError::InUse(
+                        return Err(LoadError::Transient(
                             "the settings file is in use by another engine".into(),
                         ));
                     }
-                    Err(e) => return Err(format!("locking: {e}").into()),
+                    Err(e) => return Err(LoadError::io("locking", e.into())),
                     Ok(()) => break,
                 }
             }
@@ -161,14 +174,14 @@ impl SettingsStore {
                     serde_json::from_str::<Document>(&text).map_err(|e| format!("parsing: {e}"))?,
                 ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("reading: {e}").into()),
+                Err(e) => return Err(LoadError::io("reading", e)),
             };
             Ok((lock, document))
         };
         let (lock, document) = load().map_err(|error| {
             let name = |message| format!("{}: {message}", path.display());
             match error {
-                LoadError::InUse(message) => LoadError::InUse(name(message)),
+                LoadError::Transient(message) => LoadError::Transient(name(message)),
                 LoadError::Invalid(message) => LoadError::Invalid(name(message)),
             }
         })?;
@@ -318,6 +331,43 @@ mod tests {
     // A child inherits lock descriptors between fork and exec. Serialize spawning
     // with tests that release and reacquire a file lock, including failed loads.
     static SPAWN_AND_RELOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_a_permanent_io_error_needs_a_person() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::InvalidData,
+            ErrorKind::NotFound,
+            ErrorKind::NotADirectory,
+            ErrorKind::IsADirectory,
+            ErrorKind::PermissionDenied,
+            ErrorKind::ReadOnlyFilesystem,
+        ] {
+            let error = LoadError::io("locking", Error::from(kind));
+            assert!(matches!(error, LoadError::Invalid(_)), "{kind:?}");
+        }
+        for errno in [rustix::io::Errno::NAMETOOLONG, rustix::io::Errno::LOOP] {
+            let error = LoadError::io("locking", errno.into());
+            assert!(matches!(error, LoadError::Invalid(_)), "{errno:?}");
+        }
+        for errno in [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::MFILE,
+            rustix::io::Errno::NOLCK,
+        ] {
+            let error = LoadError::io("reading", errno.into());
+            assert!(matches!(error, LoadError::Transient(_)), "{errno:?}");
+            assert_eq!(
+                error.to_string(),
+                format!("reading: {}", Error::from(errno))
+            );
+        }
+    }
 
     #[test]
     fn startup_diagnostic_truncates_unconfigured_account() {

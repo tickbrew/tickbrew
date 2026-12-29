@@ -1290,8 +1290,9 @@ mod tests {
         Ok(command)
     }
 
-    /// Runs the loop, calling `tell` with every line and the sender of stop requests.
-    fn looped(
+    /// Runs the loop with `timings`, calling `tell` with every line and the sender of stop requests.
+    fn looped_with(
+        timings: Timings,
         socket: &Path,
         command: impl FnMut() -> std::io::Result<Command>,
         mut tell: impl FnMut(&str, &tokio::sync::mpsc::Sender<()>),
@@ -1304,7 +1305,7 @@ mod tests {
         let sink = Rc::clone(&lines);
         let code = runtime.block_on(async {
             let (stop, mut stops) = tokio::sync::mpsc::channel(4);
-            let decision = Decision::new(SHORT, socket);
+            let decision = Decision::new(timings, socket);
             let run = supervise(
                 decision,
                 socket.to_path_buf(),
@@ -1322,6 +1323,15 @@ mod tests {
         });
         let lines = lines.borrow().clone();
         (code, lines)
+    }
+
+    /// Runs the loop, calling `tell` with every line and the sender of stop requests.
+    fn looped(
+        socket: &Path,
+        command: impl FnMut() -> std::io::Result<Command>,
+        tell: impl FnMut(&str, &tokio::sync::mpsc::Sender<()>),
+    ) -> (i32, Vec<String>) {
+        looped_with(SHORT, socket, command, tell)
     }
 
     #[test]
@@ -1382,25 +1392,39 @@ mod tests {
         assert!(lines[2].contains("is gone"), "{lines:?}");
     }
 
+    fn wait_for_file(path: &Path, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "marker {} did not appear within {limit:?}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn the_loop_leaves_a_server_that_ignores_the_stop_and_never_kills_it() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 20", ready.display());
         let mut asked = None;
         let mut pid = 0_u32;
         let (code, lines) = looped(
             &dir.path().join("health.sock"),
-            || shell("trap '' TERM; exec sleep 20"),
+            || shell(&script),
             |line, stop| {
-                // Not opening its socket is told after the silence limit: it is running by then.
-                if line.contains("has not opened its health socket") {
+                if let Some(rest) = line.strip_prefix("started the server (process ") {
+                    pid = rest.trim_end_matches(')').parse().unwrap();
+                    // Wait until the shell has installed its SIGTERM trap.
+                    wait_for_file(&ready, Duration::from_secs(5));
                     asked = Some(Instant::now());
                     stop.try_send(()).unwrap();
                 }
-                if let Some(rest) = line.strip_prefix("started the server (process ") {
-                    pid = rest.trim_end_matches(')').parse().unwrap();
-                }
             },
         );
+        let elapsed = asked.expect("stop was requested").elapsed();
         let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
         // Time for a wrong SIGKILL to take effect. A signal to a zombie succeeds, so `waitpid` is the proof.
         std::thread::sleep(Duration::from_millis(200));
@@ -1412,7 +1436,11 @@ mod tests {
         }
         assert!(ended.is_none(), "it was not killed: {ended:?} {lines:?}");
         assert_eq!(code, 1, "{lines:?}");
-        assert!(asked.unwrap().elapsed() >= SHORT.stop_limit);
+        assert!(
+            elapsed >= SHORT.stop_limit,
+            "ended after {elapsed:?} (limit {:?}); {lines:?}",
+            SHORT.stop_limit
+        );
         assert!(
             lines
                 .last()
@@ -1438,5 +1466,214 @@ mod tests {
             lines.last().unwrap().starts_with("stopping the server"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn the_loop_leaves_the_server_on_a_second_stop_before_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 20", ready.display());
+        let timings = Timings {
+            stop_limit: Duration::from_secs(5),
+            ..SHORT
+        };
+        let mut asked = None;
+        let mut pid = 0_u32;
+        let (code, lines) = looped_with(
+            timings,
+            &dir.path().join("health.sock"),
+            || shell(&script),
+            |line, stop| {
+                if let Some(rest) = line.strip_prefix("started the server (process ") {
+                    pid = rest.trim_end_matches(')').parse().unwrap();
+                    // Wait until the shell has installed its SIGTERM trap.
+                    wait_for_file(&ready, Duration::from_secs(5));
+                    asked = Some(Instant::now());
+                    stop.try_send(()).unwrap();
+                } else if line.starts_with("stopping the server") {
+                    stop.try_send(()).unwrap();
+                }
+            },
+        );
+        let elapsed = asked.expect("stop was requested").elapsed();
+        let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+        // Time for a wrong SIGKILL to take effect. A signal to a zombie succeeds, so `waitpid` is the proof.
+        std::thread::sleep(Duration::from_millis(200));
+        let ended =
+            rustix::process::waitpid(Some(process), rustix::process::WaitOptions::NOHANG).unwrap();
+        if ended.is_none() {
+            let _ = kill_process(process, Signal::KILL);
+            let _ = rustix::process::waitpid(Some(process), rustix::process::WaitOptions::empty());
+        }
+        assert!(ended.is_none(), "it was not killed: {ended:?} {lines:?}");
+        assert_eq!(code, 1, "{lines:?}");
+        assert!(
+            elapsed < timings.stop_limit / 2,
+            "ended after {elapsed:?} (limit {:?}); {lines:?}",
+            timings.stop_limit
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("second stop signal; the server (process {pid}) is left running")
+        );
+    }
+
+    #[test]
+    fn the_loop_tells_the_servers_end_while_a_health_question_is_open() {
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("health.sock");
+        let trigger = dir.path().join("trigger.fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &trigger,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+            0,
+        )
+        .unwrap();
+
+        let timings = Timings {
+            ask_limit: Duration::from_secs(3),
+            ..SHORT
+        };
+        let accepted_at = Arc::new(Mutex::new(None::<Instant>));
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let mut release_rx = Some(release_rx);
+        let mut listener_thread = None;
+        let mut told_at = None;
+        let script = format!("timeout 30 cat '{}' >/dev/null; exit 1", trigger.display());
+
+        let (code, lines) = looped_with(
+            timings,
+            &socket,
+            || shell(&script),
+            |line, stop| {
+                if line.starts_with("started the server") && listener_thread.is_none() {
+                    let listener = UnixListener::bind(&socket).unwrap();
+                    let accepted_at = Arc::clone(&accepted_at);
+                    let trigger = trigger.clone();
+                    let release_rx = release_rx.take().unwrap();
+                    listener_thread = Some(std::thread::spawn(move || {
+                        let (_stream, _) = listener.accept().unwrap();
+                        *accepted_at.lock().unwrap() = Some(Instant::now());
+                        // Unblock the child so it exits with 1 while the question stays open.
+                        let _ = std::fs::OpenOptions::new().write(true).open(&trigger);
+                        // Hold the accepted connection open without writing until the loop ends.
+                        let _ = release_rx.recv();
+                    }));
+                } else if line.contains("ended with status 1") {
+                    told_at = Some(Instant::now());
+                    stop.try_send(()).unwrap();
+                }
+            },
+        );
+        drop(release_tx);
+        listener_thread
+            .expect("listener started")
+            .join()
+            .expect("listener joined");
+
+        assert_eq!(code, 0, "{lines:?}");
+        let accepted = accepted_at
+            .lock()
+            .unwrap()
+            .expect("health question was accepted");
+        let told = told_at.expect("child end was told");
+        let elapsed = told.saturating_duration_since(accepted);
+        assert!(
+            elapsed < timings.ask_limit / 2,
+            "end told after {elapsed:?} (limit {:?}); {lines:?}",
+            timings.ask_limit
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("ended with status 1")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("has not answered")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn starting_answers_for_more_than_90_seconds_tell_no_silence() {
+        let starting = Answer::from(QueryOutcome::Valid(tickbrew::health::HealthLine {
+            state: HealthState::Starting,
+            pid: 7,
+            since: 0,
+            doing: Some("starting the engine".into()),
+            raw: String::new(),
+        }));
+        assert_eq!(
+            starting,
+            Answer::Health {
+                ready: false,
+                pid: 7
+            }
+        );
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        let lines = keep_asking(&mut run, starting, secs(120));
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(run.at(), secs(120));
+    }
+
+    #[test]
+    fn the_loop_retries_a_program_that_cannot_be_created_three_times_and_then_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let attempts = RefCell::new(Vec::new());
+        let (code, lines) = looped(
+            &dir.path().join("health.sock"),
+            || {
+                let mut log = attempts.borrow_mut();
+                log.push(Instant::now());
+                if log.len() <= 3 {
+                    Ok(Command::new(&missing))
+                } else {
+                    shell("exit 0")
+                }
+            },
+            |_, _| {},
+        );
+        let attempts = attempts.into_inner();
+        assert_eq!(code, 0, "{lines:?}");
+        assert_eq!(attempts.len(), 4, "3 failures then 1 start");
+        assert!(
+            attempts[1].duration_since(attempts[0]) >= SHORT.waits[0],
+            "first wait {:?} < {:?}",
+            attempts[1].duration_since(attempts[0]),
+            SHORT.waits[0]
+        );
+        assert!(
+            attempts[2].duration_since(attempts[1]) >= SHORT.waits[1],
+            "second wait {:?} < {:?}",
+            attempts[2].duration_since(attempts[1]),
+            SHORT.waits[1]
+        );
+        assert!(
+            attempts[3].duration_since(attempts[2]) >= SHORT.waits[1],
+            "third wait {:?} < {:?}",
+            attempts[3].duration_since(attempts[2]),
+            SHORT.waits[1]
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("cannot start the server"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(lines[0].starts_with("cannot start the server"), "{lines:?}");
+        assert!(
+            lines[1].starts_with("started the server (process "),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2], "the server ended with status 0; stopping");
+        assert_eq!(lines.len(), 3, "{lines:?}");
     }
 }

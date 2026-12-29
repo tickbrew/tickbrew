@@ -24,6 +24,27 @@ use synth::{Grid, QuoteSource};
 use tickbrew_proto::config::EngineConfig;
 use tokio::sync::{mpsc, oneshot};
 
+/// Returns `true` when an I/O error requires human intervention (exit status 2) rather than a
+/// transient condition that may pass by itself (exit status 1).
+pub fn is_permanent_io_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::InvalidInput
+            | ErrorKind::InvalidData
+            | ErrorKind::NotFound
+            | ErrorKind::NotADirectory
+            | ErrorKind::IsADirectory
+            | ErrorKind::PermissionDenied
+            | ErrorKind::ReadOnlyFilesystem
+    ) || matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == rustix::io::Errno::NAMETOOLONG.raw_os_error()
+                || code == rustix::io::Errno::LOOP.raw_os_error()
+    )
+}
+
 /// Everything the engine derives from its command line before it opens the socket.
 struct Setup {
     config: EngineConfig,
@@ -34,13 +55,21 @@ struct Setup {
 
 /// Reads and validates `--config` (the development configuration when absent) and builds one quote source per
 /// instrument: instrument number `i` walks with seed `seed + i` unless `--script` replays it. `Err` is a
-/// configuration or usage problem (exit status 2); script file problems and a settings file another engine holds are
-/// plain errors (exit status 1).
+/// configuration or usage problem (exit status 2); script file problems, a settings file another engine holds and an
+/// I/O error on `--config` or the settings that is not permanent are plain errors (exit status 1).
 fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     let config = match &args.config {
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) => {
+                    let doing = format!("reading {}", path.display());
+                    return match settings::LoadError::io(doing, e) {
+                        e @ settings::LoadError::Transient(_) => Ok(Err(e.into())),
+                        e => Err(e.to_string()),
+                    };
+                }
+            };
             serde_json::from_str::<EngineConfig>(&text)
                 .map_err(|e| format!("parsing {}: {e}", path.display()))?
         }
@@ -80,8 +109,8 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
         node::account_defs(&config).into_iter().map(|a| a.name),
     ) {
         Ok(settings) => settings,
-        // Not a configuration error: it passes by itself, when the other engine ends.
-        Err(e @ settings::LoadError::InUse(_)) => return Ok(Err(e.into())),
+        // Not a configuration error: it passes by itself, as when the other engine ends.
+        Err(e @ settings::LoadError::Transient(_)) => return Ok(Err(e.into())),
         Err(e) => return Err(e.to_string()),
     };
     for account in node::account_defs(&config).iter().filter(|a| !a.ctrader) {
@@ -318,5 +347,49 @@ mod stdin_tests {
         let mut s = Script(vec![Err(Error::from(ErrorKind::BrokenPipe)), Ok(1)], 0);
         super::drain_until_eof(&mut s);
         assert_eq!(s.1, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup_with_config(path: &std::path::Path) -> Result<Result<Setup, anyhow::Error>, String> {
+        let args = Args::parse(
+            [
+                "--socket".as_ref(),
+                "unused.sock".as_ref(),
+                "--config".as_ref(),
+                path.as_os_str(),
+            ]
+            .map(std::ffi::OsStr::to_owned),
+        )
+        .unwrap();
+        setup(&args)
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_needs_a_person_only_for_a_permanent_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for path in [dir.path().join("missing.json"), dir.path().to_owned()] {
+            let Err(message) = setup_with_config(&path) else {
+                panic!("{}: must be a configuration error", path.display());
+            };
+            assert!(message.starts_with(&format!("reading {}: ", path.display())));
+        }
+
+        // Opening a Unix socket as a file fails with ENXIO, which is not one of the permanent errors.
+        let socket = dir.path().join("config.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let Ok(Err(error)) = setup_with_config(&socket) else {
+            panic!("must be a plain error");
+        };
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("reading {}: ", socket.display())),
+            "{error}"
+        );
     }
 }

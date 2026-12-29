@@ -413,25 +413,7 @@ impl Drop for HealthServer {
     }
 }
 
-/// Returns `true` when an I/O error requires human intervention (exit status 2) rather than a
-/// transient condition that may pass by itself (exit status 1).
-pub fn is_permanent_io_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::InvalidInput
-            | ErrorKind::InvalidData
-            | ErrorKind::NotFound
-            | ErrorKind::NotADirectory
-            | ErrorKind::IsADirectory
-            | ErrorKind::PermissionDenied
-            | ErrorKind::ReadOnlyFilesystem
-    ) || matches!(
-        err.raw_os_error(),
-        Some(code)
-            if code == rustix::io::Errno::NAMETOOLONG.raw_os_error()
-                || code == rustix::io::Errno::LOOP.raw_os_error()
-    )
-}
+pub use tickbrew_engine::is_permanent_io_error;
 
 /// Finds the first `std::io::Error` in an `anyhow::Error` chain, if any.
 pub fn find_io_error(err: &anyhow::Error) -> Option<&std::io::Error> {
@@ -1064,7 +1046,12 @@ mod tests {
         {
             let _l = std::os::unix::net::UnixListener::bind(&stale).unwrap();
         }
-        assert!(ensure_no_health_listener(&stale).await.is_ok());
+        // A child another test is spawning holds a copy of the closed listener until its exec, so ask until it is gone.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while let Err(e) = ensure_no_health_listener(&stale).await {
+            assert!(std::time::Instant::now() < deadline, "{e:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         if !rustix::process::geteuid().is_root() {
             let mode0 = dir.path().join("mode0.sock");
