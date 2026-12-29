@@ -1099,6 +1099,8 @@ fn serve_without_an_engine_to_spawn_does_not_take_the_runtime_dir_lock() {
         "--no-spawn-engine",
         "--engine-socket",
         stub_socket.to_str().unwrap(),
+        "--health-socket",
+        stub_dir.path().join("health.sock").to_str().unwrap(),
     ]
     .iter()
     .map(|s| (*s).to_owned())
@@ -1923,7 +1925,7 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
     ] {
         std::fs::write(&bad, text).unwrap();
         let out = run(&["--config", bad.to_str().unwrap()]);
-        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert!(!String::from_utf8_lossy(&out.stderr).is_empty());
     }
     assert!(
@@ -1931,7 +1933,7 @@ fn dev_users_is_gone_and_an_invalid_config_stops_serve_before_an_engine_is_spawn
         "no engine configuration is written for an invalid file"
     );
     let missing = run(&["--config", "/nonexistent/gateway.json"]);
-    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert_eq!(missing.status.code(), Some(2), "{missing:?}");
 }
 
 // ---- order types and partial fills (gateway-v1 T2: S4, S5) ----
@@ -5368,13 +5370,21 @@ fn serve_settings_survive_restart_and_state_lock_names_the_file() {
         .arg(state.path())
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let log = std::fs::read_to_string(other.path().join("rt/engine.log")).unwrap();
     assert!(
         log.contains(state.path().join("account-settings.json").to_str().unwrap()),
         "{log}"
     );
-    assert!(log.contains("locking:"), "{log}");
+    assert!(
+        log.contains("the settings file is in use by another engine"),
+        "{log}"
+    );
     first.terminate();
     let second = Server::start(&args);
     let mut watch = second.ws(SETTINGS, "dev-alice");
@@ -5479,7 +5489,7 @@ fn serve_refuses_trailing_slash_symlinks_for_private_directories() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
+        assert_eq!(output.status.code(), Some(2), "{flag}: {stderr}");
         assert!(
             stderr.contains("not a directory owned by the current user"),
             "{flag}: {stderr}"

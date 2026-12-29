@@ -440,7 +440,7 @@ async fn wait_retry(retry: Option<Retry>) {
     }
 }
 
-async fn identity_async(path: &Path) -> Option<FileIdentity> {
+pub(crate) async fn identity_async(path: &Path) -> Option<FileIdentity> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || identity(&path))
         .await
@@ -448,12 +448,12 @@ async fn identity_async(path: &Path) -> Option<FileIdentity> {
         .flatten()
 }
 
-async fn remove_file_async(path: &Path) {
+pub(crate) async fn remove_file_async(path: &Path) {
     let path = path.to_path_buf();
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(&path)).await;
 }
 
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -474,7 +474,7 @@ fn exit_from_status(at: u64, status: ExitStatus) -> EngineExit {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SocketProbe {
+pub(crate) enum SocketProbe {
     /// Connected to a listener; carries its peer process id when reported by the kernel.
     Connected(Option<i32>),
     /// A listener is present, but the probe timed out or hit a full backlog (`WouldBlock`).
@@ -491,7 +491,7 @@ fn probe_matches_child(probe: &SocketProbe, child_pid: u32) -> bool {
     matches!(probe, SocketProbe::Connected(pid) if peer_pid_matches(*pid, child_pid))
 }
 
-async fn probe_socket(socket: &Path) -> SocketProbe {
+pub(crate) async fn probe_socket(socket: &Path) -> SocketProbe {
     match tokio::time::timeout(
         SOCKET_PROBE_TIMEOUT,
         tokio::net::UnixStream::connect(socket),

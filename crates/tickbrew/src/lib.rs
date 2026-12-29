@@ -1,3 +1,4 @@
-//! Library exports for `tickbrew` (engine process supervision).
+//! Library exports for `tickbrew` (engine process supervision and local health socket).
 
 pub mod engine_supervisor;
+pub mod health;

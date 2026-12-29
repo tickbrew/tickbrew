@@ -28,6 +28,31 @@ pub struct SettingsStore {
     unconfigured: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// Why the settings could not be loaded. Each variant carries the message for people.
+#[derive(Debug)]
+pub enum LoadError {
+    /// Another process holds the lock of the settings file: it passes by itself.
+    InUse(String),
+    /// Anything else: a person has to correct it.
+    Invalid(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InUse(message) | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+impl From<String> for LoadError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
 /// One account entry of the file. A file written before `authority` existed carries none: it means `full`,
 /// except for a `netting` account that kept external positions apart, where neither value keeps what the account
 /// did and its owner has to choose (`docs/account-authority.md`).
@@ -90,7 +115,7 @@ impl SettingsStore {
     pub fn load(
         path: Option<&Path>,
         accounts: impl IntoIterator<Item = String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, LoadError> {
         let mut store = Self {
             path: path.map(Path::to_owned),
             _lock: None,
@@ -104,12 +129,12 @@ impl SettingsStore {
             return Ok(store);
         };
         if path.file_name().is_none() {
-            return Err(format!(
+            return Err(LoadError::Invalid(format!(
                 "{}: settings file path must have a file name",
                 path.display()
-            ));
+            )));
         }
-        let load = || -> Result<(File, Option<Document>), String> {
+        let load = || -> Result<(File, Option<Document>), LoadError> {
             let lock = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -122,7 +147,12 @@ impl SettingsStore {
                 match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
                 {
                     Err(rustix::io::Errno::INTR) => continue,
-                    Err(e) => return Err(format!("locking: {e}")),
+                    Err(rustix::io::Errno::WOULDBLOCK) => {
+                        return Err(LoadError::InUse(
+                            "the settings file is in use by another engine".into(),
+                        ));
+                    }
+                    Err(e) => return Err(format!("locking: {e}").into()),
                     Ok(()) => break,
                 }
             }
@@ -131,19 +161,25 @@ impl SettingsStore {
                     serde_json::from_str::<Document>(&text).map_err(|e| format!("parsing: {e}"))?,
                 ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("reading: {e}")),
+                Err(e) => return Err(format!("reading: {e}").into()),
             };
             Ok((lock, document))
         };
-        let (lock, document) = load().map_err(|e| format!("{}: {e}", path.display()))?;
+        let (lock, document) = load().map_err(|error| {
+            let name = |message| format!("{}: {message}", path.display());
+            match error {
+                LoadError::InUse(message) => LoadError::InUse(name(message)),
+                LoadError::Invalid(message) => LoadError::Invalid(name(message)),
+            }
+        })?;
         store._lock = Some(lock);
         if let Some(document) = document {
             if document.v != 1 {
-                return Err(format!(
+                return Err(LoadError::Invalid(format!(
                     "{}: unsupported settings version {}",
                     path.display(),
                     document.v
-                ));
+                )));
             }
             for (account, values) in document.accounts {
                 if let Some(current) = store.current.get_mut(&account) {
@@ -324,7 +360,7 @@ mod tests {
     }
 
     fn load(path: &Path) -> Result<SettingsStore, String> {
-        SettingsStore::load(Some(path), ["SIM-001".to_owned()])
+        SettingsStore::load(Some(path), ["SIM-001".to_owned()]).map_err(|e| e.to_string())
     }
     fn patch() -> BTreeMap<String, String> {
         BTreeMap::from([("warnings_confirm".into(), "off".into())])

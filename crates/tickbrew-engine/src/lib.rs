@@ -22,7 +22,7 @@ use anyhow::Context;
 use args::Args;
 use synth::{Grid, QuoteSource};
 use tickbrew_proto::config::EngineConfig;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// Everything the engine derives from its command line before it opens the socket.
 struct Setup {
@@ -34,7 +34,8 @@ struct Setup {
 
 /// Reads and validates `--config` (the development configuration when absent) and builds one quote source per
 /// instrument: instrument number `i` walks with seed `seed + i` unless `--script` replays it. `Err` is a
-/// configuration or usage problem (exit status 2); script file problems are plain errors (exit status 1).
+/// configuration or usage problem (exit status 2); script file problems and a settings file another engine holds are
+/// plain errors (exit status 1).
 fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     let config = match &args.config {
         Some(path) => {
@@ -74,10 +75,15 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
             return Err(format!("--script: unknown symbol {symbol:?}"));
         }
     }
-    let settings = settings::SettingsStore::load(
+    let settings = match settings::SettingsStore::load(
         args.settings_file.as_deref(),
         node::account_defs(&config).into_iter().map(|a| a.name),
-    )?;
+    ) {
+        Ok(settings) => settings,
+        // Not a configuration error: it passes by itself, when the other engine ends.
+        Err(e @ settings::LoadError::InUse(_)) => return Ok(Err(e.into())),
+        Err(e) => return Err(e.to_string()),
+    };
     for account in node::account_defs(&config).iter().filter(|a| !a.ctrader) {
         node::check_settings_oms(
             account.oms,
@@ -124,6 +130,17 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
 
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    // The end of the input is attended from the start: a parent that dies while the engine starts must not leave it
+    // holding the settings file for as long as the startup takes.
+    if args.exit_on_stdin_eof {
+        // A plain thread: a blocking read on stdin must not hold up the runtime.
+        let eof_tx = exit_tx.clone();
+        std::thread::spawn(move || {
+            drain_until_eof(std::io::stdin());
+            let _ = eof_tx.send(0);
+        });
+    }
     let Setup {
         settings,
         config,
@@ -136,6 +153,10 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             return Ok(2);
         }
     };
+    // An input already reported as ended starts nothing; one reported a moment later ends the startup below.
+    if exit_rx.try_recv().is_ok() {
+        return Ok(0);
+    }
     // A live engine or a non-socket file at the path fails fast, before the node is started; the socket itself is
     // bound only once the node is ready, so a startup failure leaves no socket file behind and a Gateway never
     // waits in the backlog for a `hello` the node is not ready to send.
@@ -152,7 +173,16 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         },
         std::sync::Arc::clone(&commands),
     );
-    match (&mut node.ready).await {
+    let ready = tokio::select! {
+        // A startup that is done goes on to the ordinary stop, below.
+        biased;
+        ready = &mut node.ready => ready,
+        // The end of the input during the startup. The node reads no command before it is ready, and nothing was
+        // received: return at once, and the end of the process ends the node, as a kill does. Waiting would only
+        // keep the settings file and leave the node time to act.
+        _ = exit_rx.recv() => return Ok(0),
+    };
+    match ready {
         Ok(Ok(())) => {}
         Ok(Err(node::ReadyError::Configuration(message))) => {
             eprintln!("tickbrew-engine: {message}");
@@ -162,31 +192,26 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         Ok(Err(node::ReadyError::Startup(e))) => anyhow::bail!("node failed to start: {e}"),
         Err(_) => anyhow::bail!("node thread ended before it was ready"),
     }
+    // The input ended as the startup did: the node stops in order, with no command log and no socket opened, and
+    // the settings file stays locked (`settings` lives) until it has.
+    if exit_rx.try_recv().is_ok() {
+        stop_node(&node.commands, &mut node.finished).await;
+        return Ok(0);
+    }
     // The command log is opened before the socket is bound: an unopenable log path exits with an error and leaves
     // no socket file behind.
-    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
     let shared = server::Shared::new(
         config,
         node.commands.clone(),
         commands,
         args.command_log.as_deref(),
         args.fault,
-        exit_tx.clone(),
+        exit_tx,
     )
     .context("opening the command log")?;
     shared.install_settings(settings);
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
-
-    if args.exit_on_stdin_eof {
-        // A plain thread: a blocking read on stdin must not hold up the runtime.
-        let eof_tx = exit_tx.clone();
-        std::thread::spawn(move || {
-            drain_until_eof(std::io::stdin());
-            let _ = eof_tx.send(0);
-        });
-    }
-    drop(exit_tx);
 
     let forward_shared = std::sync::Arc::clone(&shared);
     let mut output = node.output;
@@ -228,12 +253,20 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     let _ = acceptor.await;
     let _ = forwarder.await;
     if graceful {
-        let _ = node.commands.send(node::NodeCommand::Shutdown);
-        let _ = tokio::time::timeout(Duration::from_secs(10), &mut node.finished).await;
+        stop_node(&node.commands, &mut node.finished).await;
     }
     // Keep the settings file lock through the node's graceful shutdown wait.
     drop(shared);
     result
+}
+
+/// Lets the node stop itself (state saved, cache database closed) and waits for it, at most 10 s.
+async fn stop_node(
+    commands: &mpsc::UnboundedSender<node::NodeCommand>,
+    finished: &mut oneshot::Receiver<Result<(), String>>,
+) {
+    let _ = commands.send(node::NodeCommand::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(10), finished).await;
 }
 
 /// Reads `input` until EOF or a real error; an interrupted read (EINTR) is retried, not taken for EOF.

@@ -11,6 +11,7 @@ const USAGE: &str = "usage: tickbrew <command> [options]
 
 commands:
   serve          run the Gateway and supervise the engine child process
+  health         query the local health socket of a running Gateway
   engine         run the engine (all flags pass through; see tickbrew-engine)
   engine-status  print the JSON status of engine:/
   engine-start   start a stopped supervised engine
@@ -31,6 +32,7 @@ fn main() {
     let rest: Vec<OsString> = args.collect();
     let code = match command.to_str() {
         Some("serve") => serve::main(rest),
+        Some("health") => tickbrew::health::main(rest),
         Some("engine") => engine(rest),
         Some(name @ ("read" | "watch" | "exec" | "clx" | "engine-status" | "engine-start")) => {
             client::main(name, rest)

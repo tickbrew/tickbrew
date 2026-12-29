@@ -26,10 +26,20 @@ what the engine reported.
   engine refuses to start on the settings file's lock and names the file. Tests and isolated sessions pass their own
   `--state-dir`.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
-- A `tickbrew serve` that spawns the engine holds an exclusive advisory lock (`flock`) on
-  `<runtime-dir>/serve.lock` for its whole life. A second spawning `serve` on the same runtime directory exits
-  immediately with a nonzero code before touching the socket or spawning an engine. The lock file is never removed;
-  the socket is removed only while the lock is held. A `serve` started with `--no-spawn-engine` takes no lock.
+- `--health-socket <path>` (default `<runtime-dir>/health.sock`, mode `0600`) answers one JSON health line
+  (`starting`, `ready` or `stopping`) per connection from the Gateway's own runtime and closes; `tickbrew health`
+  queries it. `serve` holds an exclusive advisory lock (`flock`) on `<path>.lock` for its whole life, including
+  with `--no-spawn-engine` (which takes no other lock), and removes the socket on exit only if it is still its own.
+  A `--no-spawn-engine` `serve` running beside another `serve` in the same runtime directory therefore needs its
+  own `--health-socket`.
+- A `tickbrew serve` that spawns the engine also holds an exclusive advisory lock (`flock`) on
+  `<runtime-dir>/serve.lock` (and `<engine-socket>.lock`) for its whole life. A second spawning `serve` on the
+  same runtime directory exits immediately with status `1` before touching the socket or spawning an engine. The
+  lock files are never removed; the socket is removed only while the lock is held.
+- Exit statuses of `serve`: `0` when asked to stop (SIGTERM/SIGINT), `2` when a person must change something
+  (arguments, `--config`, runtime/state directories, invalid `--health-socket`, or an engine that exited with `2`
+  during startup), and `1` for anything else (locks taken, port in use, listener present, engine failure). See
+  `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
 - The client only knows `server_url` and a token.
 
 ## Configuration

@@ -1087,9 +1087,17 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
   instrument's `size_increment`. Used by tests to cross a price at a known step and to force partial fills. An unknown
   symbol is a usage error.
 - `--command-log <file>`: append one NDJSON line per received command before dispatch.
-- `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file.
+- `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file. The input is attended from the
+  first moment. Once the engine is ready it stops in order (state saved, the settings file kept until the node has
+  stopped, at most 10 s). During the startup it ends at once, with no socket opened and no command received; the same
+  holds for an input that had already ended.
 - `--fault exit-after-receive`: simulation-only fault. After logging the first command, exit with status 70 without
   dispatching or answering. Used to prove the Unknown outcome.
+
+Exit status: `0` it was asked to stop; `2` only a person can correct it (arguments, configuration file, a settings file
+that cannot be opened, read or parsed, or that the configuration refuses), so starting it again is useless; any other
+status can be tried again, among them `1` when another process holds the settings file (an engine still stopping, for
+example).
 
 ## Guarantees and non-goals
 

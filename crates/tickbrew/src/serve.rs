@@ -7,9 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, bail};
-use tickbrew::engine_supervisor::{
-    DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener,
+use anyhow::{Context, anyhow, bail};
+use tickbrew::{
+    engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener},
+    health::{
+        DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
+        find_io_error, is_permanent_io_error, lock_file, lock_path_for, parent_of, resolve_path,
+    },
 };
 use tickbrew_gateway::{
     config::Config,
@@ -19,7 +23,7 @@ use tickbrew_gateway::{
 const USAGE: &str =
     "usage: tickbrew serve [--listen <addr>] [--static-dir <dir>] [--config <file>]
                       [--engine-arg <arg>]... [--runtime-dir <dir>] [--state-dir <dir>] [--engine-log <file>]
-                      [--engine-socket <path> [--no-spawn-engine]]
+                      [--health-socket <path>] [--engine-socket <path> [--no-spawn-engine]]
 
   --listen <addr>         address to bind (default 127.0.0.1:7600)
   --static-dir <dir>      serve the built web client at /
@@ -29,11 +33,13 @@ const USAGE: &str =
                           (<runtime-dir>/engine-config.json, never users)
   --engine-arg <arg>      extra argument for the engine child (repeatable)
   --state-dir <dir>       persistent engine state (default $XDG_STATE_HOME/tickbrew or $HOME/.local/state/tickbrew)
-  --runtime-dir <dir>     private directory for the engine socket and log
+  --runtime-dir <dir>     private directory for the engine socket, health socket and log
   --engine-log <file>     where the child's stdout and stderr go (default <runtime-dir>/engine.log;
                           previous run kept as <file>.1 on restart)
+  --health-socket <path>  health socket (default <runtime-dir>/health.sock)
   --engine-socket <path>  engine socket (default <runtime-dir>/engine.sock)
-  --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket";
+  --no-spawn-engine       connect to an engine started elsewhere; needs --engine-socket
+                          (and its own --health-socket if sharing --runtime-dir)";
 
 #[derive(Debug)]
 struct Options {
@@ -44,8 +50,88 @@ struct Options {
     runtime_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     engine_log: Option<PathBuf>,
+    health_socket: Option<PathBuf>,
     engine_socket: Option<PathBuf>,
     spawn_engine: bool,
+}
+
+/// Typed exit-status classification for `run` (`docs/gateway-recovery.md` § Exit status).
+#[derive(Debug)]
+enum ServeError {
+    /// Cannot work until a person changes something (exit status 2).
+    Permanent(anyhow::Error),
+    /// Transient or runtime failure that a watcher may retry (exit status 1).
+    Transient(anyhow::Error),
+}
+
+impl ServeError {
+    fn code(&self) -> i32 {
+        match self {
+            Self::Permanent(_) => 2,
+            Self::Transient(_) => 1,
+        }
+    }
+
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Permanent(e) | Self::Transient(e) => e,
+        }
+    }
+}
+
+impl From<anyhow::Error> for ServeError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Transient(e)
+    }
+}
+
+impl From<HealthOpenError> for ServeError {
+    fn from(e: HealthOpenError) -> Self {
+        match e {
+            HealthOpenError::Invalid(err) => Self::Permanent(err),
+            HealthOpenError::Busy(err) => Self::Transient(err),
+        }
+    }
+}
+
+/// Classifies an error from `private_dir` or `Config::load_file`: I/O errors are routed through
+/// [`is_permanent_io_error`] so transient conditions (such as ENOSPC, EDQUOT, EIO, ENOMEM, EMFILE)
+/// stay status `1`, while non-I/O errors (invalid JSON/config, wrong owner, symlink) stay `2`.
+fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
+    match find_io_error(&err) {
+        Some(io) if !is_permanent_io_error(io) => ServeError::Transient(err),
+        _ => ServeError::Permanent(err),
+    }
+}
+
+/// Classifies startup failures whose non-I/O errors (such as a held lock or supervisor exit) stay
+/// transient (status `1`), while a permanent `std::io::Error` in the chain (for example a missing
+/// or unwritable directory, `ELOOP`, `ENAMETOOLONG`, or a missing engine executable) becomes
+/// permanent (status `2`).
+fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
+    if find_io_error(&err).is_some_and(is_permanent_io_error) {
+        ServeError::Permanent(err)
+    } else {
+        ServeError::Transient(err)
+    }
+}
+
+fn startup_exit_error(
+    status: Option<std::process::ExitStatus>,
+    when: &str,
+    log: &Path,
+) -> ServeError {
+    match status {
+        Some(status) => {
+            let err = anyhow!("the engine exited {when} ({status}); see {}", log.display());
+            if status.code() == Some(2) {
+                ServeError::Permanent(err)
+            } else {
+                ServeError::Transient(err)
+            }
+        }
+        None => ServeError::Transient(anyhow!("the engine exited {when}; see {}", log.display())),
+    }
 }
 
 /// What the command line asks for.
@@ -63,6 +149,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
         runtime_dir: None,
         state_dir: None,
         engine_log: None,
+        health_socket: None,
         engine_socket: None,
         spawn_engine: true,
     };
@@ -85,6 +172,7 @@ fn parse(args: Vec<OsString>) -> Result<Parsed, String> {
             "--state-dir" => out.state_dir = Some(value()?.into()),
             "--runtime-dir" => out.runtime_dir = Some(value()?.into()),
             "--engine-log" => out.engine_log = Some(value()?.into()),
+            "--health-socket" => out.health_socket = Some(value()?.into()),
             "--engine-socket" => out.engine_socket = Some(value()?.into()),
             "--no-spawn-engine" => out.spawn_engine = false,
             other => return Err(format!("unknown argument {other:?}")),
@@ -124,8 +212,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
     match runtime.block_on(run(options)) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("tickbrew serve: {e:#}");
-            1
+            eprintln!("tickbrew serve: {:#}", e.error());
+            e.code()
         }
     }
 }
@@ -146,25 +234,20 @@ fn private_dir(path: &Path) -> anyhow::Result<()> {
         .create(path)
     {
         Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
     }
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?;
     if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
         bail!(
             "{} is not a directory owned by the current user",
             path.display()
         );
     }
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
     Ok(())
-}
-
-fn default_runtime_dir() -> anyhow::Result<PathBuf> {
-    if let Some(base) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return Ok(Path::new(&base).join("tickbrew"));
-    }
-    let uid = rustix::process::geteuid().as_raw();
-    Ok(std::env::temp_dir().join(format!("tickbrew-{uid}")))
 }
 
 /// Resolve from supplied values, so tests never consult or mutate the user's environment.
@@ -179,31 +262,6 @@ fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::R
         return Ok(PathBuf::from(base).join(".local/state/tickbrew"));
     }
     bail!("cannot determine persistent state directory; pass --state-dir")
-}
-
-/// Takes an exclusive non-blocking advisory lock on `path` for the life of the returned file (std opens it
-/// close-on-exec, so the engine child never inherits it). The file itself is never unlinked. `busy` is the
-/// error when another process holds the lock.
-fn lock_file(path: &Path, busy: impl FnOnce() -> String) -> anyhow::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let locked = loop {
-        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Err(rustix::io::Errno::INTR) => continue,
-            other => break other,
-        }
-    };
-    match locked {
-        Ok(()) => Ok(file),
-        Err(rustix::io::Errno::WOULDBLOCK) => bail!("{}", busy()),
-        Err(e) => Err(e).with_context(|| format!("locking {}", path.display())),
-    }
 }
 
 /// Locks `<dir>/serve.lock`: one serve per runtime directory.
@@ -222,29 +280,16 @@ fn lock_runtime_dir(dir: &Path) -> anyhow::Result<std::fs::File> {
 /// Returns `None` when that path is the runtime directory's own `serve.lock` (`--engine-socket <dir>/serve`):
 /// that lock is already held by this serve and covers the socket.
 fn lock_engine_socket(socket: &Path, runtime_dir: &Path) -> anyhow::Result<Option<std::fs::File>> {
-    let mut name = socket.as_os_str().to_owned();
-    name.push(".lock");
-    let lock_path = Path::new(&name);
-    // An empty parent is the current directory (a bare file name).
-    let parent_of = |p: &Path| match p.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let resolved = |p: &Path| match p.file_name() {
-        Some(file) => parent_of(p)
-            .canonicalize()
-            .map_or_else(|_| p.to_path_buf(), |dir| dir.join(file)),
-        None => p.to_path_buf(),
-    };
-    if resolved(lock_path) == resolved(&runtime_dir.join("serve.lock")) {
+    let lock_path = lock_path_for(socket);
+    if resolve_path(&lock_path) == resolve_path(&runtime_dir.join("serve.lock")) {
         return Ok(None);
     }
     // No serve can use a socket in a directory that does not exist: take no lock and let the engine report
     // its own bind error, as it always has.
-    if !parent_of(lock_path).exists() {
+    if !parent_of(&lock_path).exists() {
         return Ok(None);
     }
-    lock_file(lock_path, || {
+    lock_file(&lock_path, || {
         format!(
             "another tickbrew serve uses the engine socket {}",
             socket.display()
@@ -312,17 +357,17 @@ impl ShutdownSignals {
     }
 }
 
-async fn run(options: Options) -> anyhow::Result<()> {
+async fn run(options: Options) -> Result<(), ServeError> {
     let mut shutdown = ShutdownSignals::new()?;
     let runtime_dir = match &options.runtime_dir {
         Some(dir) => dir.clone(),
-        None => default_runtime_dir()?,
+        None => default_runtime_dir().map_err(ServeError::Permanent)?,
     };
-    private_dir(&runtime_dir)?;
+    private_dir(&runtime_dir).map_err(classify_permanent_or_io)?;
     // Held until `run` returns, so the socket is only ever removed by the serve that owns the directory. A
-    // serve that spawns no engine owns nothing in the directory and takes no lock.
+    // serve that spawns no engine owns nothing in the directory and takes no runtime-dir lock.
     let _lock = if options.spawn_engine {
-        Some(lock_runtime_dir(&runtime_dir)?)
+        Some(lock_runtime_dir(&runtime_dir).map_err(classify_transient_or_permanent_io)?)
     } else {
         None
     };
@@ -334,47 +379,96 @@ async fn run(options: Options) -> anyhow::Result<()> {
         .engine_log
         .clone()
         .unwrap_or_else(|| runtime_dir.join("engine.log"));
+    let health_socket = options
+        .health_socket
+        .clone()
+        .unwrap_or_else(|| runtime_dir.join(DEFAULT_HEALTH_SOCKET_NAME));
 
     // Held until `run` returns, after the runtime-dir lock: the socket may live outside the runtime directory.
     let _socket_lock = if options.spawn_engine {
-        lock_engine_socket(&socket, &runtime_dir)?
+        lock_engine_socket(&socket, &runtime_dir).map_err(classify_transient_or_permanent_io)?
     } else {
         None
     };
 
     if options.spawn_engine && socket_has_listener(&socket).await {
-        bail!(
+        return Err(ServeError::Transient(anyhow!(
             "an engine is already listening on {}; refusing to start another or attach to it \
              (use --no-spawn-engine to connect to it)",
             socket.display()
-        );
+        )));
     }
     if shutdown.poll_received() {
         return Ok(());
     }
     let mut config = Config::dev(socket.clone());
     if let Some(path) = &options.config {
-        config.load_file(path)?;
+        config.load_file(path).map_err(classify_permanent_or_io)?;
     }
     config.static_dir = options.static_dir.clone();
 
     let settings_file = if options.spawn_engine {
         let state_dir = match &options.state_dir {
             Some(dir) => dir.clone(),
-            None => {
-                resolve_state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))?
-            }
+            None => resolve_state_dir(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
+                .map_err(ServeError::Permanent)?,
         };
-        private_dir(&state_dir)?;
+        private_dir(&state_dir).map_err(classify_permanent_or_io)?;
         let settings_file = state_dir.join("account-settings.json");
         Some(settings_file)
     } else {
         None
     };
 
+    if shutdown.poll_received() {
+        return Ok(());
+    }
+
+    // Open the health socket once configuration and directories are validated, right before
+    // starting the engine (or building the Gateway with `--no-spawn-engine`).
+    let initial_doing = if options.spawn_engine {
+        "starting the engine"
+    } else {
+        "waiting for the engine"
+    };
+    let mut health = HealthServer::open(
+        health_socket,
+        &socket,
+        &runtime_dir,
+        options.spawn_engine,
+        Some(initial_doing),
+    )
+    .await?;
+
+    let result = run_with_health(
+        &options,
+        &runtime_dir,
+        &socket,
+        &log,
+        config,
+        settings_file,
+        &mut shutdown,
+        &mut health,
+    )
+    .await;
+    health.close().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_health(
+    options: &Options,
+    runtime_dir: &Path,
+    socket: &Path,
+    log: &Path,
+    mut config: Config,
+    settings_file: Option<PathBuf>,
+    shutdown: &mut ShutdownSignals,
+    health: &mut HealthServer,
+) -> Result<(), ServeError> {
     let mut supervised = if let Some(settings_file) = settings_file {
         let engine_config = runtime_dir.join("engine-config.json");
-        write_engine_config(&engine_config, &config)?;
+        write_engine_config(&engine_config, &config).map_err(classify_transient_or_permanent_io)?;
         eprintln!("tickbrew: engine log: {}", log.display());
         let (sup_channels, control) = engine_process::channel(EngineProcess {
             state: EngineProcessState::Starting,
@@ -385,14 +479,20 @@ async fn run(options: Options) -> anyhow::Result<()> {
         });
         config.engine_process = control;
         let spec = SpawnSpec {
-            executable: std::env::current_exe().context("locating the tickbrew executable")?,
-            socket: socket.clone(),
+            executable: std::env::current_exe()
+                .context("locating the tickbrew executable")
+                .map_err(classify_transient_or_permanent_io)?,
+            socket: socket.to_path_buf(),
             engine_config,
             settings_file,
             extra_args: options.engine_args.clone(),
-            log: log.clone(),
+            log: log.to_path_buf(),
         };
-        Some(EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels).await?)
+        let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels)
+            .await
+            .map_err(classify_transient_or_permanent_io)?;
+        health.set_doing(Some("waiting for the engine"));
+        Some(started)
     } else {
         None
     };
@@ -406,6 +506,7 @@ async fn run(options: Options) -> anyhow::Result<()> {
                 tokio::select! {
                     biased;
                     () = shutdown.wait() => {
+                        health.set_stopping();
                         if let Some((sup, _)) = supervised.take() {
                             sup.shutdown().await;
                         }
@@ -414,33 +515,29 @@ async fn run(options: Options) -> anyhow::Result<()> {
                     built = &mut build => match built {
                         Ok(router) => router,
                         Err(e) => {
+                            health.set_stopping();
                             if let Some((sup, _)) = supervised.take() {
                                 sup.shutdown().await;
                             }
-                            return Err(e);
+                            return Err(ServeError::Transient(e));
                         }
                     },
                     status = startup_exit_rx => {
+                        health.set_stopping();
                         if let Some((sup, _)) = supervised.take() {
                             sup.shutdown().await;
                         }
-                        match status {
-                            Ok(status) => bail!(
-                                "the engine exited during startup ({status}); see {}",
-                                log.display()
-                            ),
-                            Err(_) => bail!(
-                                "the engine exited during startup; see {}",
-                                log.display()
-                            ),
-                        }
+                        return Err(startup_exit_error(status.ok(), "during startup", log));
                     }
                 }
             }
             None => {
                 tokio::select! {
                     biased;
-                    () = shutdown.wait() => return Ok(()),
+                    () = shutdown.wait() => {
+                        health.set_stopping();
+                        return Ok(());
+                    }
                     built = &mut build => built?,
                 }
             }
@@ -452,68 +549,66 @@ async fn run(options: Options) -> anyhow::Result<()> {
         let confirmed = tokio::select! {
             biased;
             () = shutdown.wait() => {
+                health.set_stopping();
                 sup.shutdown().await;
                 return Ok(());
             }
             res = sup.confirm_started(&mut startup_exit_rx) => res,
         };
         if let Err(status) = confirmed {
+            health.set_stopping();
             sup.shutdown().await;
-            match status {
-                Some(status) => bail!(
-                    "the engine exited right after startup ({status}); see {}",
-                    log.display()
-                ),
-                None => bail!(
-                    "the engine exited right after startup; see {}",
-                    log.display()
-                ),
-            }
+            return Err(startup_exit_error(status, "right after startup", log));
         }
         Some(sup)
     } else {
         None
     };
 
-    let listener = tokio::select! {
+    let (listener, local_addr) = tokio::select! {
         biased;
         () = shutdown.wait() => {
+            health.set_stopping();
             if let Some(sup) = supervisor {
                 sup.shutdown().await;
             }
             return Ok(());
         }
         bound = tokio::net::TcpListener::bind(options.listen) => {
-            match bound.with_context(|| format!("binding {}", options.listen)) {
-                Ok(listener) => listener,
+            let bound = bound
+                .and_then(|l| l.local_addr().map(|addr| (l, addr)))
+                .with_context(|| format!("binding {}", options.listen));
+            match bound {
+                Ok(pair) => pair,
                 Err(e) => {
+                    health.set_stopping();
                     if let Some(sup) = supervisor {
                         sup.shutdown().await;
                     }
-                    return Err(e);
+                    return Err(ServeError::Transient(e));
                 }
             }
         }
     };
     if shutdown.poll_received() {
+        health.set_stopping();
         if let Some(sup) = supervisor {
             sup.shutdown().await;
         }
         return Ok(());
     }
+    health.set_ready();
     // Scripts and tests read this line to learn the (possibly ephemeral) port.
     // A closed stdout must not stop the server, so a write error here is ignored.
-    let _ = crate::client::out_line(&format!(
-        "tickbrew: listening on http://{}",
-        listener.local_addr()?
-    ));
+    let _ = crate::client::out_line(&format!("tickbrew: listening on http://{local_addr}"));
 
     // Open watches would keep a graceful shutdown waiting, so the signal simply ends the server.
     let served = tokio::select! {
         biased;
         () = shutdown.wait() => Ok(()),
-        served = tickbrew_gateway::serve(listener, router) => served.context("serving"),
+        served = tickbrew_gateway::serve(listener, router) => served.context("serving").map_err(ServeError::Transient),
     };
+    health.set_stopping();
     // Stop the supervisor first (no start after it), remove the socket only if it belongs to our
     // child, and kill and wait for any running or starting child while the directory/socket locks
     // are still held.
@@ -578,6 +673,74 @@ mod tests {
     }
 
     #[test]
+    fn health_socket_parses_with_and_without_spawn_engine() {
+        let Ok(Parsed::Run(o)) = parse_args(&["--health-socket", "/tmp/custom-health.sock"]) else {
+            panic!("expected valid options");
+        };
+        assert_eq!(
+            o.health_socket,
+            Some(PathBuf::from("/tmp/custom-health.sock"))
+        );
+
+        let Ok(Parsed::Run(o)) = parse_args(&[
+            "--no-spawn-engine",
+            "--engine-socket",
+            "/tmp/e.sock",
+            "--health-socket",
+            "/tmp/h.sock",
+        ]) else {
+            panic!("expected valid options with --no-spawn-engine");
+        };
+        assert_eq!(o.health_socket, Some(PathBuf::from("/tmp/h.sock")));
+    }
+
+    #[test]
+    fn startup_exit_error_maps_only_exit_2_to_permanent() {
+        use std::os::unix::process::ExitStatusExt;
+        let log = Path::new("engine.log");
+        assert_eq!(
+            startup_exit_error(
+                Some(std::process::ExitStatus::from_raw(2 << 8)),
+                "during startup",
+                log
+            )
+            .code(),
+            2
+        );
+        assert_eq!(
+            startup_exit_error(
+                Some(std::process::ExitStatus::from_raw(2 << 8)),
+                "right after startup",
+                log
+            )
+            .code(),
+            2
+        );
+        assert_eq!(
+            startup_exit_error(
+                Some(std::process::ExitStatus::from_raw(1 << 8)),
+                "during startup",
+                log
+            )
+            .code(),
+            1
+        );
+        assert_eq!(
+            startup_exit_error(
+                Some(std::process::ExitStatus::from_raw(9)),
+                "during startup",
+                log
+            )
+            .code(),
+            1
+        );
+        assert_eq!(
+            startup_exit_error(None, "right after startup", log).code(),
+            1
+        );
+    }
+
+    #[test]
     fn help_only_in_flag_position() {
         assert!(matches!(parse_args(&["--help"]), Ok(Parsed::Help)));
         let Ok(Parsed::Run(o)) = parse_args(&["--engine-arg", "--help"]) else {
@@ -634,5 +797,200 @@ mod tests {
                 });
             assert!(shutdown.poll_received());
         }
+    }
+
+    #[test]
+    fn classify_permanent_or_io_routes_transient_io_to_1_and_permanent_or_non_io_to_2() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing config file -> NotFound I/O error -> 2.
+        let mut cfg = Config::dev(dir.path().join("engine.sock"));
+        let missing_err = cfg.load_file(&dir.path().join("missing.json")).unwrap_err();
+        assert_eq!(classify_permanent_or_io(missing_err).code(), 2);
+
+        // Invalid JSON -> non-I/O error -> 2.
+        let bad_json = dir.path().join("bad.json");
+        std::fs::write(&bad_json, "{").unwrap();
+        let parse_err = cfg.load_file(&bad_json).unwrap_err();
+        assert_eq!(classify_permanent_or_io(parse_err).code(), 2);
+
+        // Invalid UTF-8 -> InvalidData I/O error -> 2.
+        let bad_utf8 = dir.path().join("bad-utf8.json");
+        std::fs::write(&bad_utf8, [0xff, 0xfe]).unwrap();
+        let utf8_err = cfg.load_file(&bad_utf8).unwrap_err();
+        assert_eq!(classify_permanent_or_io(utf8_err).code(), 2);
+
+        // Regular file or symlink passed to private_dir -> non-I/O error -> 2.
+        let regular = dir.path().join("regular");
+        std::fs::write(&regular, "x").unwrap();
+        assert_eq!(
+            classify_permanent_or_io(private_dir(&regular).unwrap_err()).code(),
+            2
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert_eq!(
+            classify_permanent_or_io(private_dir(&link).unwrap_err()).code(),
+            2
+        );
+
+        // Transient I/O errors wrapped in anyhow context (like Config::load_file / private_dir) -> 1.
+        for errno in [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::MFILE,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("reading config.json");
+            assert_eq!(
+                classify_permanent_or_io(err).code(),
+                1,
+                "{errno:?} must be transient (1)"
+            );
+        }
+
+        // Permanent I/O errors wrapped in anyhow context -> 2.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            std::io::ErrorKind::NotADirectory,
+            std::io::ErrorKind::IsADirectory,
+            std::io::ErrorKind::InvalidInput,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::new(kind, "perm"))
+                .context("creating runtime dir");
+            assert_eq!(
+                classify_permanent_or_io(err).code(),
+                2,
+                "{kind:?} must be permanent (2)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn classify_transient_or_permanent_io_handles_locks_non_io_eloop_and_missing_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = dir.path().join("rt");
+        std::fs::create_dir(&rt).unwrap();
+
+        // 1. Held runtime-dir lock -> 1.
+        let _held_rt = lock_runtime_dir(&rt).unwrap();
+        let rt_busy = lock_runtime_dir(&rt).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(rt_busy).code(), 1);
+
+        // 2. Held engine-socket lock -> 1.
+        let sock = dir.path().join("engine.sock");
+        let _held_sock = lock_engine_socket(&sock, &rt).unwrap().unwrap();
+        let sock_busy = lock_engine_socket(&sock, &rt).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(sock_busy).code(), 1);
+
+        // 3. Held lock reported as an io::Error of kind WouldBlock -> 1.
+        let would_block =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"))
+                .context("locking serve.lock");
+        assert_eq!(classify_transient_or_permanent_io(would_block).code(), 1);
+        let raw_would_block = anyhow::Error::new(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::WOULDBLOCK.raw_os_error(),
+        ))
+        .context("locking serve.lock");
+        assert_eq!(
+            classify_transient_or_permanent_io(raw_would_block).code(),
+            1
+        );
+
+        // 4. Error without std::io::Error in its chain -> 1.
+        let non_io = anyhow!("engine supervisor exited before spawning the engine");
+        assert_eq!(classify_transient_or_permanent_io(non_io).code(), 1);
+
+        // 5. Transient I/O errors -> 1.
+        for errno in [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::MFILE,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("writing engine-config.json");
+            assert_eq!(
+                classify_transient_or_permanent_io(err).code(),
+                1,
+                "{errno:?} must stay transient (1)"
+            );
+        }
+
+        // 6. ELOOP and ENAMETOOLONG -> 2.
+        for errno in [rustix::io::Errno::LOOP, rustix::io::Errno::NAMETOOLONG] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("opening engine.sock.lock");
+            assert_eq!(
+                classify_transient_or_permanent_io(err).code(),
+                2,
+                "{errno:?} must be permanent (2)"
+            );
+        }
+
+        // 7. write_engine_config targeting a directory -> permanent I/O error -> 2.
+        let cfg = Config::dev(sock.clone());
+        let cfg_err = write_engine_config(&rt, &cfg).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(cfg_err).code(), 2);
+
+        // 8. Missing engine executable in EngineSupervisor::start -> 2.
+        let (sup_channels, _control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let missing_exe_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: dir.path().join("no-such-tickbrew-binary"),
+                socket: sock.clone(),
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: rt.join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels,
+        )
+        .await
+        .err()
+        .expect("missing executable must fail");
+        assert_eq!(
+            classify_transient_or_permanent_io(missing_exe_err).code(),
+            2
+        );
+
+        // 9. Engine log inside missing directory in EngineSupervisor::start -> 2.
+        let (sup_channels2, _control2) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let missing_log_dir_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: std::env::current_exe().unwrap(),
+                socket: sock,
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: dir.path().join("no-such-dir").join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels2,
+        )
+        .await
+        .err()
+        .expect("missing log directory must fail");
+        assert_eq!(
+            classify_transient_or_permanent_io(missing_log_dir_err).code(),
+            2
+        );
     }
 }

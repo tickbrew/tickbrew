@@ -68,3 +68,8 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R9b,bounded,batch,gemini-neon,high,5,,,pass,,,,,e6f3ad9,the text of the notice; not reviewed again
 2026-12-28,R9d,delicate,unit,gemini-neon,high,155,4,,pass,claude-sonnet,0,0,2,311220e,a held key on the panic close button; found by the CI of #88
 2026-12-28,R8a,bounded,batch,claude-sonnet,medium,2,1,60,pass,,,,,a52d809,tests only: a race of the storm test
+2026-12-28,G1a,delicate,unit,claude-sonnet,high,277,4,150,pass,gemini-neon,0,3,0,510c866,engine: status of a settings file in use and the end of stdin
+2026-12-28,G1a,delicate,batch,claude-sonnet,high,,5,166,pass,gemini-neon,0,0,0,9258d97,limited recheck; one more round to remove a wait
+2026-12-28,G1b,bounded,unit,gemini-neon,high,2059,,,fail,claude-sonnet,0,3,3,48c13cf,health socket and exit statuses; the failing test expected an old text of the engine
+2026-12-28,G1b,bounded,batch,gemini-neon,high,666,,,pass,claude-sonnet,0,1,3,9b0f20e,two findings half done and two new minors
+2026-12-28,G1b,bounded,batch,gemini-neon,high,427,6,,pass,orchestrator,0,0,0,b9746c6,last corrections; diff read by the orchestrator
