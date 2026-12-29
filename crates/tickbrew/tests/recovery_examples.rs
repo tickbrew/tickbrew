@@ -203,6 +203,10 @@ fn systemd_unit_matches_contract_and_serve_help() {
         systemd_value(&sections, "Service", "RestartPreventExitStatus"),
         Some("2")
     );
+    assert_eq!(
+        systemd_value(&sections, "Service", "RestartForceExitStatus"),
+        Some("SIGHUP")
+    );
     assert_eq!(systemd_value(&sections, "Service", "RestartSec"), Some("5"));
     assert_eq!(
         systemd_value(&sections, "Service", "KillMode"),

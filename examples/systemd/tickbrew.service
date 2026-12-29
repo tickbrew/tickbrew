@@ -21,6 +21,8 @@ Type=exec
 ExecStart=%h/.local/bin/tickbrew serve --config %h/.config/tickbrew/gateway.json
 Restart=on-failure
 RestartPreventExitStatus=2
+# systemd counts SIGHUP as a clean end, and the contract starts again after any signal.
+RestartForceExitStatus=SIGHUP
 RestartSec=5
 KillMode=mixed
 # On a stop `serve` ends its engine at once, so stopping takes well under a second;
