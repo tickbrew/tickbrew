@@ -18,7 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::children_of;
+use common::{
+    children_of, engine_child, pid_alive, send_signal, socket_peer_pid, socket_peer_pid_async,
+};
 
 struct SupervisedServe {
     child: Child,
@@ -179,24 +181,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-fn send_signal(pid: u32, signal: &str) {
-    let status = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "kill {signal} {pid} failed: {status}");
-}
-
-fn pid_alive(pid: u32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(_) => false,
-        Ok(stat) => !stat
-            .rsplit(')')
-            .next()
-            .is_some_and(|r| r.trim_start().starts_with('Z')),
-    }
-}
-
 fn cmdline_of(pid: u32) -> Vec<String> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).expect("read /proc/<pid>/cmdline");
     raw.split(|&b| b == 0)
@@ -213,40 +197,13 @@ fn mode(path: &Path) -> u32 {
         & 0o777
 }
 
-async fn socket_peer_pid_async(socket: &Path) -> Option<u32> {
-    let stream = tokio::net::UnixStream::connect(socket).await.ok()?;
-    let pid = stream.peer_cred().ok()?.pid()?;
-    u32::try_from(pid).ok()
-}
-
-fn socket_peer_pid(socket: &Path) -> Option<u32> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .unwrap();
-    rt.block_on(socket_peer_pid_async(socket))
-}
-
 fn wait_for_engine_pid(serve: &SupervisedServe, exclude: Option<u32>, timeout: Duration) -> u32 {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let kids: Vec<u32> = children_of(serve.pid())
-            .into_iter()
-            .filter(|&p| Some(p) != exclude && pid_alive(p))
-            .collect();
-        if let Some(&pid) = kids.first()
-            && socket_peer_pid(&serve.socket()) == Some(pid)
-        {
-            return pid;
-        }
-        if Instant::now() >= deadline {
-            let err = serve.stderr_snapshot().join("\n");
-            panic!(
-                "timed out waiting for listening engine child (exclude={exclude:?}, children={kids:?}); stderr:\n{err}"
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    engine_child(serve.pid(), &serve.socket(), exclude, timeout).unwrap_or_else(|kids| {
+        let err = serve.stderr_snapshot().join("\n");
+        panic!(
+            "timed out waiting for listening engine child (exclude={exclude:?}, children={kids:?}); stderr:\n{err}"
+        );
+    })
 }
 
 fn wait_until_no_children(serve: &SupervisedServe, timeout: Duration) {
@@ -333,7 +290,7 @@ fn engine_killed_once_comes_back_with_new_pid_same_args_and_rotated_log() {
 }
 
 #[test]
-fn three_kills_stop_automatic_restarts() {
+fn four_kills_stop_automatic_restarts() {
     let mut serve = SupervisedServe::start(&[]);
     let pid1 = wait_for_engine_pid(&serve, None, Duration::from_secs(10));
 
@@ -359,18 +316,29 @@ fn three_kills_stop_automatic_restarts() {
     let log2 = serve.dir.path().join("engine.log.2");
     assert!(!log2.exists(), "only one rotated log (.1) should be kept");
 
-    // Kill #3 -> stops automatic restarts.
+    // Kill #3 -> restarts after 30 s.
+    let third_kill = Instant::now();
     send_signal(pid3, "-KILL");
+    let pid4 = wait_for_engine_pid(&serve, Some(pid3), Duration::from_secs(45));
+    assert_ne!(pid4, pid3);
+    assert!(
+        third_kill.elapsed() >= Duration::from_millis(29_800),
+        "third restart should wait ~30 s, elapsed={:?}",
+        third_kill.elapsed()
+    );
+
+    // Kill #4 -> stops automatic restarts.
+    send_signal(pid4, "-KILL");
     let stop_line = serve.wait_stderr(Duration::from_secs(10), |line| line.contains("stopped"));
-    assert!(stop_line.contains('3'), "{stop_line}");
+    assert!(stop_line.contains("4 times"), "{stop_line}");
 
     wait_until_no_children(&serve, Duration::from_secs(5));
-    // Verify no 4th engine starts during a quiet window, and serve itself stays up.
+    // Verify no 5th engine starts during a quiet window, and serve itself stays up.
     let quiet_until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < quiet_until {
         assert!(
             children_of(serve.pid()).is_empty(),
-            "no engine should start after 3 exits"
+            "no engine should start after 4 exits"
         );
         assert!(
             serve.child.try_wait().unwrap().is_none(),

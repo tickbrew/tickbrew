@@ -78,7 +78,7 @@ what the engine reported.
   again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
   process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
   a failed restart). The first exit restarts after 1 s, the second after 5 s,
-  and the third exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
+  the third after 30 s, and the fourth exit within 10 minutes stops automatic restarts (exits older than 10 minutes do not count);
   exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
   restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
@@ -541,7 +541,7 @@ record follows its own events.
 | `rejected` | engine `cancel_rejected` / `modify_rejected` | Authoritative refusal; `reason` has NautilusTrader's text. |
 | `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message (a modify may be `expired`, § Expiry; a cancel never). |
 | `converted` | engine `conversion` with this `cause_command_id` | The modify moved the trigger into the market and, per `stop_in_market`, the engine began converting the order to market; the order's `converted_to` names the market order, or `reason` says why the conversion was `aborted`. Terminal. |
-| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
+| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. After a reconnection to the engine this includes a cancel that did act: its `canceled` event went to the lost connection, and the replay tells how the order ended but not which command ended it. The state of the order is the outcome. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
 | `unknown` | Gateway | `unknown_reason` is `deadline_expired` (no `pending`, `applied`, `rejected` or `refused` within 3 s of `forwarded`) or `engine_link_lost`. |
 
 - Nothing is resent. A later authoritative event for the command sets its state and `late: true`.

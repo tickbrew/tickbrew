@@ -31,7 +31,7 @@ pub struct RestartPolicy {
     pub start_warning: Duration,
 }
 
-/// Default policy: waits 1 s, 5 s, 30 s; limit 3 exits within 10 minutes; 30 s socket warning.
+/// Default policy: waits 1 s, 5 s, 30 s; limit 4 exits within 10 minutes; 30 s socket warning.
 pub const DEFAULT_POLICY: RestartPolicy = RestartPolicy {
     waits: &[
         Duration::from_secs(1),
@@ -39,7 +39,7 @@ pub const DEFAULT_POLICY: RestartPolicy = RestartPolicy {
         Duration::from_secs(30),
     ],
     window: Duration::from_secs(10 * 60),
-    max_exits: 3,
+    max_exits: 4,
     start_warning: Duration::from_secs(30),
 };
 
@@ -1026,20 +1026,51 @@ mod tests {
     }
 
     #[test]
-    fn third_exit_within_ten_minutes_stops() {
+    fn third_exit_waits_thirty_seconds() {
         let m0 = Instant::now();
         let m2 = m0 + Duration::from_secs(2);
-        let m3 = m0 + Duration::from_secs(10 * 60); // exactly 10 minutes: still within window
+        let m3 = m0 + Duration::from_secs(10);
         let t2 = T0 + 2 * SEC;
-        let t3 = T0 + 10 * 60 * SEC;
+        let t3 = T0 + 10 * SEC;
         let exits = vec![
             recorded_signaled(m0, T0, 9),
             recorded_exited(m2, t2, 1),
             recorded_exited(m3, t3, 70),
         ];
         let d = decide_restart(&DEFAULT_POLICY, &exits, m3, t3);
-        assert_eq!(d.exits.len(), 3);
-        assert!(matches!(d.action, RestartAction::Stopped { .. }), "{d:?}");
+        assert_eq!(d.exits, exits);
+        assert_eq!(
+            d.action,
+            RestartAction::StartAt {
+                start_at: t3 + 30 * SEC,
+                delay: Duration::from_secs(30),
+            }
+        );
+    }
+
+    #[test]
+    fn fourth_exit_within_ten_minutes_stops() {
+        let m0 = Instant::now();
+        let m2 = m0 + Duration::from_secs(2);
+        let m3 = m0 + Duration::from_secs(10);
+        let m4 = m0 + Duration::from_secs(10 * 60); // exactly 10 minutes: still within window
+        let t2 = T0 + 2 * SEC;
+        let t3 = T0 + 10 * SEC;
+        let t4 = T0 + 10 * 60 * SEC;
+        let exits = vec![
+            recorded_signaled(m0, T0, 9),
+            recorded_exited(m2, t2, 1),
+            recorded_exited(m3, t3, 70),
+            recorded_signaled(m4, t4, 9),
+        ];
+        let d = decide_restart(&DEFAULT_POLICY, &exits, m4, t4);
+        assert_eq!(d.exits, exits);
+        assert_eq!(
+            d.action,
+            RestartAction::Stopped {
+                cause: "engine exited 4 times within 10 minutes".into(),
+            }
+        );
     }
 
     #[test]
@@ -1061,6 +1092,21 @@ mod tests {
             RestartAction::StartAt {
                 start_at: t3 + 5 * SEC,
                 delay: Duration::from_secs(5),
+            }
+        );
+
+        // A fourth exit with one aged out is the third that counts: it waits and does not stop.
+        let m3b = m3 + Duration::from_secs(1);
+        let t3b = t3 + SEC;
+        let mut aged = exits.clone();
+        aged.push(recorded_exited(m3b, t3b, 1));
+        let d3b = decide_restart(&DEFAULT_POLICY, &aged, m3b, t3b);
+        assert_eq!(d3b.exits, aged[1..].to_vec());
+        assert_eq!(
+            d3b.action,
+            RestartAction::StartAt {
+                start_at: t3b + 30 * SEC,
+                delay: Duration::from_secs(30),
             }
         );
 
@@ -1095,9 +1141,10 @@ mod tests {
             recorded_signaled(m0, T0, 9),
             recorded_signaled(m1, wall_jump_fwd, 9),
             recorded_signaled(m2, wall_jump_fwd + 2 * SEC, 9),
+            recorded_signaled(m2, wall_jump_fwd + 2 * SEC, 9),
         ];
         let d = decide_restart(&DEFAULT_POLICY, &exits, m2, wall_jump_fwd + 2 * SEC);
-        assert_eq!(d.exits.len(), 3);
+        assert_eq!(d.exits.len(), 4);
         assert!(
             matches!(d.action, RestartAction::Stopped { .. }),
             "wall clock jump forward must not clear monotonic window: {d:?}"
@@ -1145,39 +1192,6 @@ mod tests {
         let exits2 = vec![recorded_signaled(m0, T0, 9), recorded_exited(m2, t2, 2)];
         let d2 = decide_restart(&DEFAULT_POLICY, &exits2, m2, t2);
         assert!(matches!(d2.action, RestartAction::Stopped { .. }), "{d2:?}");
-    }
-
-    #[test]
-    fn higher_limit_uses_thirty_second_wait_from_constant_table() {
-        let policy = RestartPolicy {
-            max_exits: 4,
-            ..DEFAULT_POLICY
-        };
-        let m0 = Instant::now();
-        let m2 = m0 + Duration::from_secs(2);
-        let m3 = m0 + Duration::from_secs(10);
-        let m4 = m0 + Duration::from_secs(50);
-        let t2 = T0 + 2 * SEC;
-        let t3 = T0 + 10 * SEC;
-        let t4 = T0 + 50 * SEC;
-        let exits3 = vec![
-            recorded_signaled(m0, T0, 9),
-            recorded_signaled(m2, t2, 9),
-            recorded_signaled(m3, t3, 9),
-        ];
-        let d3 = decide_restart(&policy, &exits3, m3, t3);
-        assert_eq!(
-            d3.action,
-            RestartAction::StartAt {
-                start_at: t3 + 30 * SEC,
-                delay: Duration::from_secs(30),
-            }
-        );
-
-        let mut exits4 = exits3;
-        exits4.push(recorded_signaled(m4, t4, 9));
-        let d4 = decide_restart(&policy, &exits4, m4, t4);
-        assert!(matches!(d4.action, RestartAction::Stopped { .. }), "{d4:?}");
     }
 
     #[test]

@@ -379,7 +379,8 @@ impl ClxBook {
                     if !orders.reserve_clx(&key) {
                         return Err(conflict());
                     }
-                    if !send_panic_close(link, id, &scope, deadline, deadline_at) {
+                    let left = time_left(deadline, deadline_at);
+                    if !send_panic_close(link, id, &scope, left) {
                         orders.release_clx(&key);
                         return Err(ApiError::engine_unavailable(
                             "the engine link is down; the command was not forwarded",
@@ -550,18 +551,16 @@ fn panic_line(id: &str, scope: &Scope, expires_at: u64) -> Result<String, impl s
     })
 }
 
-/// Writes the `panic_close` now. It expires at the earlier of what is left of its reply deadline and the idle
-/// timeout of the link, counted from here.
-fn send_panic_close(
-    link: &EngineLink,
-    id: &str,
-    scope: &Scope,
-    deadline: Duration,
-    deadline_at: Option<tokio::time::Instant>,
-) -> bool {
-    let left = deadline_at.map_or(deadline, |at| {
+/// What is left of the reply deadline now; zero once it has passed.
+fn time_left(deadline: Duration, deadline_at: Option<tokio::time::Instant>) -> Duration {
+    deadline_at.map_or(deadline, |at| {
         at.saturating_duration_since(tokio::time::Instant::now())
-    });
+    })
+}
+
+/// Writes the `panic_close` now. It expires at the earlier of `left`, what remains of its reply deadline, and
+/// the idle timeout of the link, counted from here.
+fn send_panic_close(link: &EngineLink, id: &str, scope: &Scope, left: Duration) -> bool {
     panic_line(id, scope, expires_in(left.min(link.idle_timeout())))
         .is_ok_and(|line| link.send_clx_line(line))
 }
@@ -662,12 +661,13 @@ async fn wait_replay_and_send(
         return;
     }
     let waiting = inner.waiting.remove(&key).expect("checked generation");
-    // `Live` and the deadline may come together: past it the caller is told that nothing was sent.
-    let late = deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at);
+    // `Live` and the deadline may come together: past it the caller is told that nothing was sent. One
+    // reading decides both that and when the line expires, so a line that expires now is never sent.
+    let left = time_left(deadline, deadline_at);
     if !became_live
-        || late
+        || left.is_zero()
         || link.status().conn_id != conn_id
-        || !send_panic_close(&link, &id, &scope, deadline, deadline_at)
+        || !send_panic_close(&link, &id, &scope, left)
     {
         orders.release_clx(&key);
         let _ = waiting.reply.send(Err(ApiError::engine_unavailable(
