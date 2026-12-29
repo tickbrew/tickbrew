@@ -64,7 +64,7 @@ local, so both sides read the same one. A machine that sleeps with an order in t
 **When a command expires.** At the instant at which the Gateway would show it as `unknown`: `order_deadline` (3 s) for orders, 5 s for settings, and for `panic_close` the earlier of its reply deadline (21 s) and
 the idle timeout of the link (10 s). `cancel_order` and `cancel_external_order` never expire: a late cancel opens no risk.
 
-- The node checks it immediately before it starts the command, and not only when the line is read.
+- The node checks it immediately before it starts the command, and not only when the line is read; `set_account_settings` is checked by the server right before it saves the settings file.
 - A netting plan or a panic close that started goes on. But if the node finds that it was itself stopped for longer than `order_deadline`, the legs of a netting plan that open exposure and were not sent yet are not sent: the plan stops, with the
   existing "not sent" state and the reason `expired`. A stop being converted to a market order does place it: its stop is already canceled, and without it the position would be left unprotected.
 - Not covered: the idle timeout counts from the last line received, so a panic close sent just before a freeze can be shown as `unknown` some seconds before it expires.
@@ -89,13 +89,14 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 | Record `unknown` | Same `run_id` | New `run_id`, cTrader | New `run_id`, simulated |
 | --- | --- | --- | --- |
-| position in the replay | takes its state, closed included | the same | the same |
+| position in the replay | takes its state, closed included | takes its state, closed included, matched by `position_id` even when the new engine gave it another `ts_opened`, provided the new cycle is not `closed` or is `closed` with a later `ts_opened` than the old one (the old `unknown` record leaves with a `snapshot`, without `engine_restarted`; the same if it arrives live while waiting for `current`; otherwise the old record waits for `current` as an absent position) | the same (matched by `position_id` and `ts_opened`; another `ts_opened` is a new position and the old `unknown` record leaves with `engine_restarted`) |
 | position not in the replay | stays `unknown` (it should not happen; logged) | leaves the list only with the account's link `current` and connected; until then it stays `unknown` | leaves the list, cause `engine_restarted` |
 | order: `in_progress` or `done` | takes the state of its snapshots | the same | the same |
 | order: `refused` | refused, with its code and message | does not occur | does not occur |
 | order: `not_received` | refused, cause `not_received` | stays listed as `unknown` | leaves the list, last update `unknown`, cause `engine_restarted` |
 
 - `not_received` in the same run is conclusive only because of the barrier and of the refusals that the engine remembers.
+- When the link is lost in the middle of the replay of a new engine, both records of a position can be listed as `unknown` until a replay ends, because a link lost before `replay_done` settles nothing.
 - An order that left the list is still read by its id. Positions have no reading by id today and get none here: their watchers receive the last update with its cause.
 - An `unknown` cancel or modify is settled when its order ends; while the order is still working it stays `unknown`, next to the order's real price and state.
 - The answer already given by a `panic_close` or a settings change is not rewritten: its caller got `unknown`. The positions, orders and settings show the result.
@@ -115,7 +116,7 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 - an engine that is frozen is not killed: it may be holding orders at work. It is told as a lost link;
 - with `--no-spawn-engine` the Gateway only reconnects.
 
-`engine:/` is the resource. `read` and `watch` give every authenticated user `{"path":"engine:/","state":"running|starting|stopped|external","exits":[{"at","status"}],"next_start_at","can_start"}`, with no path or argument of the process;
+`engine:/` is the resource. `read` and `watch` give every authenticated user `{"path":"engine:/","state":"running|starting|stopped|external","cause","exits":[{"at","status"}],"next_start_at","can_start"}` (`cause` is optional and omitted when absent), with no path or argument of the process;
 `can_start` says whether the caller may start it. `exec {"op":"start"}` starts a stopped engine and clears the count.
 
 Starting it is an act of administration of the installation, not of trading, so it is a requirement of its own in `AccessControl`, checked before the body is read, and `execute` on an account never implies it. There is no administrator role yet: the

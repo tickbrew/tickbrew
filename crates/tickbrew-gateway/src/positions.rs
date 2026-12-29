@@ -124,9 +124,21 @@ struct VirtualEntry {
     meta: CycleMeta,
 }
 
+/// Whether a cycle of a new engine run takes the place of an old `unknown` cycle of the same
+/// `(account, position_id)` with a different `ts_opened`: always if the new cycle is not `closed`,
+/// or if it is `closed` with a later `ts_opened` than the old one.
+fn replaces_old_unknown(
+    incoming_state: PositionState,
+    incoming_ts_opened: u64,
+    old_ts_opened: u64,
+) -> bool {
+    incoming_ts_opened != old_ts_opened
+        && (incoming_state != PositionState::Closed || incoming_ts_opened > old_ts_opened)
+}
+
 #[derive(Default)]
 struct ReplayState {
-    seen_positions: HashSet<(String, String, u64)>,
+    seen_positions: HashMap<(String, String, u64), PositionState>,
     seen_virtuals: HashSet<(String, String, u64)>,
 }
 
@@ -320,16 +332,29 @@ impl PositionBook {
         inner.replay = Some(ReplayState::default());
     }
 
-    /// Settles positions and virtual positions absent from the replay at `replay_done`:
-    /// - same `run_id`: stays `unknown` and is logged once;
-    /// - new `run_id`, simulated: leaves the list after a last `unknown` update with `engine_restarted`;
-    /// - new `run_id`, cTrader: stays `unknown` until [`PositionBook::account_link_current`].
+    /// Settles positions and virtual positions at `replay_done`:
+    /// - same `run_id`, absent from replay: stays `unknown` and is logged once;
+    /// - new `run_id`, simulated, absent by `(position_id, ts_opened)`: leaves the list after a last
+    ///   `unknown` update with `engine_restarted`;
+    /// - new `run_id`, non-simulated, replaced by a cycle of the same `(account, position_id)` with
+    ///   another `ts_opened` that is not `closed`, or is `closed` with a later `ts_opened`: leaves the
+    ///   list and raw list via snapshot without `engine_restarted`;
+    /// - new `run_id`, non-simulated, absent from replay (or matched only by an older `closed` cycle):
+    ///   stays `unknown` until [`PositionBook::account_link_current`] (or a qualifying live cycle of
+    ///   the new run takes its place).
     pub(crate) fn finish_replay(&self, is_simulated: impl Fn(&str) -> bool) {
         let mut inner = self.lock();
         let Some(replay) = inner.replay.take() else {
             return;
         };
         let current_run = inner.current_run_id.clone();
+        let mut seen_by_id: HashMap<(&str, &str), Vec<(PositionState, u64)>> = HashMap::new();
+        for ((account, position_id, ts_opened), state) in &replay.seen_positions {
+            seen_by_id
+                .entry((account.as_str(), position_id.as_str()))
+                .or_default()
+                .push((*state, *ts_opened));
+        }
         let mut remove_pos = Vec::new();
         let mut affected_raw: HashSet<String> = HashSet::new();
         let mut affected_list: HashSet<String> = HashSet::new();
@@ -343,7 +368,7 @@ impl PositionBook {
                 inner.positions[at].position.position_id.clone(),
                 inner.positions[at].position.ts_opened,
             );
-            if replay.seen_positions.contains(&key) {
+            if replay.seen_positions.contains_key(&key) {
                 continue;
             }
             let same_run = current_run.is_some() && inner.positions[at].meta.run_id == current_run;
@@ -371,6 +396,27 @@ impl PositionBook {
                     self.hub
                         .publish(&topic(&pos.account), update_message(real_body(&pos)));
                     affected_list.insert(pos.account.clone());
+                }
+                remove_pos.push(at);
+            } else if seen_by_id
+                .get(&(
+                    inner.positions[at].position.account.as_str(),
+                    inner.positions[at].position.position_id.as_str(),
+                ))
+                .is_some_and(|cycles| {
+                    cycles.iter().any(|&(state, ts_opened)| {
+                        replaces_old_unknown(
+                            state,
+                            ts_opened,
+                            inner.positions[at].position.ts_opened,
+                        )
+                    })
+                })
+            {
+                let account = inner.positions[at].position.account.clone();
+                affected_raw.insert(account.clone());
+                if !inner.is_netting(&account) || inner.apart(at) {
+                    affected_list.insert(account);
                 }
                 remove_pos.push(at);
             } else {
@@ -697,7 +743,39 @@ impl PositionBook {
         let mut inner = self.lock();
         let key = (account.clone(), position_id.clone(), *ts_opened);
         if let Some(replay) = inner.replay.as_mut() {
-            replay.seen_positions.insert(key.clone());
+            replay.seen_positions.insert(key.clone(), position.state);
+        }
+        let netting = inner.is_netting(&position.account);
+        let mut raw_removed = false;
+        let mut list_removed = false;
+        if inner.replay.is_none() && inner.current_run_id.is_some() {
+            let mut remove_old = Vec::new();
+            for at in 0..inner.positions.len() {
+                let entry = &inner.positions[at];
+                if entry.position.account == position.account
+                    && entry.position.position_id == position.position_id
+                    && replaces_old_unknown(
+                        position.state,
+                        position.ts_opened,
+                        entry.position.ts_opened,
+                    )
+                    && entry.position.state == PositionState::Unknown
+                    && entry.meta.drop_on_current
+                    && entry.meta.run_id != inner.current_run_id
+                {
+                    raw_removed = true;
+                    if !netting || inner.apart(at) {
+                        list_removed = true;
+                    }
+                    remove_old.push(at);
+                }
+            }
+            if !remove_old.is_empty() {
+                for at in remove_old.into_iter().rev() {
+                    inner.positions.remove(at);
+                }
+                inner.rebuild_index();
+            }
         }
         let found = inner.index.get(&key).copied();
         let was_listed = found.is_some_and(|at| inner.apart(at));
@@ -725,11 +803,12 @@ impl PositionBook {
                 at
             }
         };
-        if changed {
+        if raw_removed {
+            self.publish_raw_snapshot(&inner, &position.account);
+        } else if changed {
             self.hub
                 .publish(&raw_topic(&position.account), update_message(&position));
         }
-        let netting = inner.is_netting(&position.account);
         for entry in &mut inner.virtuals {
             let record = &mut entry.record;
             if record.account == position.account
@@ -737,13 +816,15 @@ impl PositionBook {
                 && record.owners.get(&position.position_id) != Some(owner)
             {
                 record.owners.insert(position.position_id.clone(), *owner);
-                if netting {
+                if netting && !list_removed {
                     self.hub
                         .publish(&topic(&record.account), update_message(record.body()));
                 }
             }
         }
-        if !inner.is_netting(&position.account) {
+        if list_removed {
+            self.publish_snapshot(&inner, &position.account);
+        } else if !netting {
             if changed {
                 self.hub
                     .publish(&topic(&position.account), update_message(&position));
@@ -1217,5 +1298,903 @@ mod tests {
         assert!(rx.try_recv().is_err());
         book.apply_engine(&event(PositionEventKind::Changed, "P-1", "5"));
         assert_eq!(rx.try_recv().unwrap()["position"]["quantity"], "5");
+    }
+
+    fn event_for(
+        account: &str,
+        virtual_id: Option<&str>,
+        kind: PositionEventKind,
+        id: &str,
+        quantity: &str,
+        ts_opened: u64,
+    ) -> EngineMessage {
+        let closed = kind == PositionEventKind::Closed;
+        EngineMessage::PositionEvent {
+            virtual_id: virtual_id.map(str::to_owned),
+            event: kind,
+            account: account.into(),
+            symbol: "EURUSD".into(),
+            position_id: id.into(),
+            owner: tickbrew_proto::Owner::External,
+            side: if closed {
+                PositionSide::Flat
+            } else {
+                PositionSide::Long
+            },
+            quantity: quantity.into(),
+            avg_px_open: "1.1000".into(),
+            venue_avg_px_open: (!closed).then(|| "1.1000".to_owned()),
+            avg_px_close: closed.then(|| "1.1010".to_owned()),
+            realized_pnl: "0.00".into(),
+            currency: "USD".into(),
+            ts_opened,
+            ts_closed: closed.then_some(ts_opened + 5),
+            ts_event: ts_opened + 1,
+            ts_init: ts_opened + 1,
+        }
+    }
+
+    fn vpos_for(
+        account: &str,
+        virtual_id: &str,
+        state: &str,
+        ids: &[&str],
+        ts_opened: u64,
+    ) -> EngineMessage {
+        let closed = state == "closed";
+        serde_json::from_value::<EngineMessage>(json!({
+            "type": "virtual_position",
+            "account": account,
+            "symbol": "EURUSD",
+            "virtual_id": virtual_id,
+            "state": state,
+            "side": if closed { "flat" } else { "long" },
+            "quantity": if closed { "0" } else { "1000" },
+            "avg_px_open": if closed { Value::Null } else { json!("1.1000") },
+            "realized_pnl": "0.00",
+            "unrealized_pnl": null,
+            "currency": "USD",
+            "position_ids": ids,
+            "unknown": false,
+            "ts_opened": ts_opened,
+            "ts_closed": if closed { json!(ts_opened + 5) } else { Value::Null },
+            "ts_event": ts_opened + 1,
+            "sides": null
+        }))
+        .unwrap()
+    }
+
+    fn apply_watch_frames(
+        watched: &mut Vec<Value>,
+        rx: &mut tokio::sync::broadcast::Receiver<std::sync::Arc<Value>>,
+    ) -> Vec<Value> {
+        let mut frames = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let v = (*frame).clone();
+            match v["type"].as_str().unwrap() {
+                "snapshot" => {
+                    *watched = v["positions"].as_array().unwrap().clone();
+                }
+                "position_update" => {
+                    let row = v["position"].clone();
+                    if let Some(old) = watched.iter_mut().find(|p| {
+                        p["position_id"] == row["position_id"] && p["ts_opened"] == row["ts_opened"]
+                    }) {
+                        *old = row;
+                    } else {
+                        watched.push(row);
+                    }
+                }
+                other => panic!("unexpected watch message: {other}"),
+            }
+            frames.push(v);
+        }
+        frames
+    }
+
+    #[test]
+    fn new_run_replaces_unknown_ctrader_position_with_different_ts_opened_at_replay_done() {
+        let book = PositionBook::new(Hub::default());
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            5,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "702",
+            "1000",
+            11,
+        ));
+        book.finish_replay(|_| false);
+
+        let (mut watched_list, mut list_rx) = book.snapshot_and_subscribe("CT-1");
+        let (raw_init, mut raw_rx) = book.snapshot_and_subscribe_raw("CT-1");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        // New engine run replays 701 with a different ts_opened; 702 is absent.
+        book.begin_replay("run-B".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            20,
+        ));
+        // Not settled before replay_done: old unknown 701@10 is still present until finish_replay.
+        assert_eq!(book.positions_of("CT-1").len(), 4);
+        let replay_list_frames = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let replay_raw_frames = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(
+            !replay_list_frames
+                .iter()
+                .chain(replay_raw_frames.iter())
+                .any(|f| f["type"] == "snapshot")
+        );
+
+        book.finish_replay(|_| false);
+        let done_list_frames = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let done_raw_frames = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(done_list_frames.iter().any(|f| f["type"] == "snapshot"));
+        assert!(done_raw_frames.iter().any(|f| f["type"] == "snapshot"));
+        assert!(
+            !done_list_frames
+                .iter()
+                .chain(done_raw_frames.iter())
+                .any(|f| f.to_string().contains("engine_restarted")),
+            "cTrader must never emit engine_restarted"
+        );
+        assert!(
+            !done_list_frames
+                .iter()
+                .chain(done_raw_frames.iter())
+                .any(|f| f["type"] == "position_update"),
+            "no loss-like position_update may be emitted on replacement"
+        );
+
+        let raw: Vec<(String, u64, PositionState)> = book
+            .positions_of("CT-1")
+            .into_iter()
+            .map(|p| (p.position_id, p.ts_opened, p.state))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                ("701".into(), 5, PositionState::Closed),
+                ("702".into(), 11, PositionState::Unknown),
+                ("701".into(), 20, PositionState::Open),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn new_run_replaces_unknown_ctrader_position_live_after_replay_done_and_when_closed() {
+        let book = PositionBook::new(Hub::default());
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "702",
+            "1000",
+            11,
+        ));
+        book.finish_replay(|_| false);
+
+        let (mut watched_list, mut list_rx) = book.snapshot_and_subscribe("CT-1");
+        let (raw_init, mut raw_rx) = book.snapshot_and_subscribe_raw("CT-1");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        // Empty replay: nothing leaves at finish_replay, so nothing is published.
+        book.begin_replay("run-B".into());
+        book.finish_replay(|_| false);
+        assert!(list_rx.try_recv().is_err());
+        assert!(raw_rx.try_recv().is_err());
+
+        // Live open arrives for 701 with a new ts_opened while waiting with drop_on_current.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            20,
+        ));
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| f["type"] == "snapshot"));
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("702".into(), 11, PositionState::Unknown),
+                ("701".into(), 20, PositionState::Open),
+            ]
+        );
+
+        // Live closed arrives for 702 with a new ts_opened while waiting with drop_on_current.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "702",
+            "0",
+            21,
+        ));
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| f["type"] == "snapshot"));
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("701".into(), 20, PositionState::Open),
+                ("702".into(), 21, PositionState::Closed),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Reconnect again in run-C where 701 is reported closed in replay with a new ts_opened.
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        book.begin_replay("run-C".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            30,
+        ));
+        book.finish_replay(|_| false);
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("702".into(), 21, PositionState::Closed),
+                ("701".into(), 30, PositionState::Closed),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn new_run_replaces_unknown_ctrader_netting_apart_and_raw_member_positions() {
+        let book = PositionBook::new(Hub::default());
+        book.set_netting("CT-1", "CT-1", true);
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "APART",
+            "500",
+            10,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            Some("virtual-EURUSD"),
+            PositionEventKind::Opened,
+            "MEM",
+            "1000",
+            11,
+        ));
+        book.apply_virtual(&vpos_for("CT-1", "virtual-EURUSD", "open", &["MEM"], 11));
+        book.finish_replay(|_| false);
+
+        let (mut watched_list, mut list_rx) = book.snapshot_and_subscribe("CT-1");
+        let (raw_init, mut raw_rx) = book.snapshot_and_subscribe_raw("CT-1");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        // Run B replays APART and MEM + virtual-EURUSD with new ts_opened.
+        book.begin_replay("run-B".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "APART",
+            "500",
+            20,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            Some("virtual-EURUSD"),
+            PositionEventKind::Opened,
+            "MEM",
+            "1000",
+            21,
+        ));
+        book.apply_virtual(&vpos_for("CT-1", "virtual-EURUSD", "open", &["MEM"], 21));
+        book.finish_replay(|_| false);
+
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("APART".into(), 20, PositionState::Open),
+                ("MEM".into(), 21, PositionState::Open),
+            ]
+        );
+        let list = book.list_of("CT-1");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["position_id"], "APART");
+        assert_eq!(list[0]["ts_opened"], 20);
+        assert_eq!(list[0]["virtual"], false);
+        assert_eq!(list[1]["position_id"], "virtual-EURUSD");
+        assert_eq!(list[1]["ts_opened"], 21);
+        assert_eq!(list[1]["virtual"], true);
+        assert_eq!(watched_list, list);
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Close APART so only MEM + virtual are open; then in run-C replay only MEM + virtual:
+        // finish_replay removes old MEM from raw only and publishes nothing on the list watch.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "APART",
+            "0",
+            20,
+        ));
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        book.begin_replay("run-C".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            Some("virtual-EURUSD"),
+            PositionEventKind::Opened,
+            "MEM",
+            "1000",
+            31,
+        ));
+        book.apply_virtual(&vpos_for("CT-1", "virtual-EURUSD", "open", &["MEM"], 31));
+        // Drain replay messages before finish_replay.
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        book.finish_replay(|_| false);
+        assert!(
+            list_rx.try_recv().is_err(),
+            "nothing left the netting list at finish_replay"
+        );
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert_eq!(f_raw.len(), 1);
+        assert_eq!(f_raw[0]["type"], "snapshot");
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Live replacement after replay_done on netting (both an apart position and a member):
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "APART2",
+            "200",
+            35,
+        ));
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        book.begin_replay("run-D".into());
+        book.finish_replay(|_| false);
+        assert!(list_rx.try_recv().is_err());
+        assert!(raw_rx.try_recv().is_err());
+
+        // Live APART2 replaces old APART2@35 on both list and raw watches.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "APART2",
+            "200",
+            45,
+        ));
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| f["type"] == "snapshot"));
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Live MEM replaces old MEM@31 on raw watch only (not apart); list watch gets nothing.
+        book.apply_engine(&event_for(
+            "CT-1",
+            Some("virtual-EURUSD"),
+            PositionEventKind::Opened,
+            "MEM",
+            "1000",
+            41,
+        ));
+        assert!(list_rx.try_recv().is_err());
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn same_run_and_simulated_keep_existing_rules_when_ts_opened_differs() {
+        // 1. Same run_id on cTrader: old unknown cycle with another ts_opened stays listed.
+        let book = PositionBook::new(Hub::default());
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.finish_replay(|_| false);
+        book.link_lost();
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            20,
+        ));
+        book.finish_replay(|_| false);
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("701".into(), 10, PositionState::Unknown),
+                ("701".into(), 20, PositionState::Open),
+            ]
+        );
+
+        // 2. Simulated account in a new run: old unknown cycle with same id and different ts_opened
+        // still leaves with engine_restarted, while the new cycle stays open.
+        let sim_book = PositionBook::new(Hub::default());
+        sim_book.begin_replay("run-A".into());
+        sim_book.apply_engine(&event_for(
+            "SIM-001",
+            None,
+            PositionEventKind::Opened,
+            "P-1",
+            "4",
+            10,
+        ));
+        sim_book.finish_replay(|_| true);
+
+        let (mut watched_list, mut list_rx) = sim_book.snapshot_and_subscribe("SIM-001");
+        let (raw_init, mut raw_rx) = sim_book.snapshot_and_subscribe_raw("SIM-001");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        sim_book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        sim_book.begin_replay("run-B".into());
+        sim_book.apply_engine(&event_for(
+            "SIM-001",
+            None,
+            PositionEventKind::Opened,
+            "P-1",
+            "2",
+            20,
+        ));
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        sim_book.finish_replay(|_| true);
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| {
+            f["type"] == "position_update"
+                && f["position"]["position_id"] == "P-1"
+                && f["position"]["ts_opened"] == 10
+                && f["position"]["state"] == "unknown"
+                && f["position"]["unknown_reason"] == "engine_restarted"
+        }));
+        assert!(f_raw.iter().any(|f| {
+            f["type"] == "position_update"
+                && f["position"]["position_id"] == "P-1"
+                && f["position"]["ts_opened"] == 10
+                && f["position"]["state"] == "unknown"
+                && f["position"]["unknown_reason"] == "engine_restarted"
+        }));
+        assert_eq!(
+            sim_book
+                .positions_of("SIM-001")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [("P-1".into(), 20, PositionState::Open)]
+        );
+        assert_eq!(watched_list, sim_book.list_of("SIM-001"));
+        assert_eq!(
+            watched_raw,
+            sim_book
+                .positions_of("SIM-001")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn new_run_replay_older_closed_cycle_does_not_replace_newer_unknown_ctrader_position() {
+        let book = PositionBook::new(Hub::default());
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            5,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.finish_replay(|_| false);
+
+        let (mut watched_list, mut list_rx) = book.snapshot_and_subscribe("CT-1");
+        let (raw_init, mut raw_rx) = book.snapshot_and_subscribe_raw("CT-1");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        // New run replays only the older closed cycle 701@5: it must NOT remove 701@10 unknown.
+        book.begin_replay("run-B".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            5,
+        ));
+        book.finish_replay(|_| false);
+
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f["type"] == "snapshot"),
+            "older closed cycle in replay must not emit a replacement snapshot"
+        );
+
+        let expected = [
+            ("701".into(), 5, PositionState::Closed),
+            ("701".into(), 10, PositionState::Unknown),
+        ];
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Still waiting for `current` as an absent position: once current, 701@10 leaves via snapshot.
+        book.account_link_current("CT-1");
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| f["type"] == "snapshot"));
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [("701".into(), 5, PositionState::Closed)]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Positive check: an earlier non-closed cycle (701@4 open) DOES replace 701@10 unknown.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        book.begin_replay("run-C".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            4,
+        ));
+        book.finish_replay(|_| false);
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("701".into(), 5, PositionState::Closed),
+                ("701".into(), 4, PositionState::Open),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn new_run_live_older_closed_cycle_does_not_replace_newer_unknown_ctrader_position() {
+        let book = PositionBook::new(Hub::default());
+        book.begin_replay("run-A".into());
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            5,
+        ));
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Opened,
+            "701",
+            "1000",
+            10,
+        ));
+        book.finish_replay(|_| false);
+
+        let (mut watched_list, mut list_rx) = book.snapshot_and_subscribe("CT-1");
+        let (raw_init, mut raw_rx) = book.snapshot_and_subscribe_raw("CT-1");
+        let mut watched_raw: Vec<Value> = raw_init.into_iter().map(|p| json!(p)).collect();
+
+        book.link_lost();
+        apply_watch_frames(&mut watched_list, &mut list_rx);
+        apply_watch_frames(&mut watched_raw, &mut raw_rx);
+
+        // Empty replay marks 701@10 as drop_on_current.
+        book.begin_replay("run-B".into());
+        book.finish_replay(|_| false);
+        assert!(list_rx.try_recv().is_err());
+        assert!(raw_rx.try_recv().is_err());
+
+        // Live older closed cycle 701@7 arrives while waiting for current: must NOT remove 701@10.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            7,
+        ));
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f["type"] == "snapshot"),
+            "live older closed cycle must not emit a replacement snapshot"
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("701".into(), 5, PositionState::Closed),
+                ("701".into(), 10, PositionState::Unknown),
+                ("701".into(), 7, PositionState::Closed),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
+
+        // Live later closed cycle 701@20 DOES replace 701@10 unknown with a snapshot.
+        book.apply_engine(&event_for(
+            "CT-1",
+            None,
+            PositionEventKind::Closed,
+            "701",
+            "0",
+            20,
+        ));
+        let f_list = apply_watch_frames(&mut watched_list, &mut list_rx);
+        let f_raw = apply_watch_frames(&mut watched_raw, &mut raw_rx);
+        assert!(f_list.iter().any(|f| f["type"] == "snapshot"));
+        assert!(f_raw.iter().any(|f| f["type"] == "snapshot"));
+        assert!(
+            !f_list
+                .iter()
+                .chain(f_raw.iter())
+                .any(|f| f.to_string().contains("engine_restarted"))
+        );
+        assert_eq!(
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| (p.position_id, p.ts_opened, p.state))
+                .collect::<Vec<_>>(),
+            [
+                ("701".into(), 5, PositionState::Closed),
+                ("701".into(), 7, PositionState::Closed),
+                ("701".into(), 20, PositionState::Closed),
+            ]
+        );
+        assert_eq!(watched_list, book.list_of("CT-1"));
+        assert_eq!(
+            watched_raw,
+            book.positions_of("CT-1")
+                .into_iter()
+                .map(|p| json!(p))
+                .collect::<Vec<_>>()
+        );
     }
 }

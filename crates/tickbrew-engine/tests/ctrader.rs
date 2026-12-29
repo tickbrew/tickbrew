@@ -2091,8 +2091,8 @@ fn recovery_responses(
     responses
 }
 
-/// Stops holding the order lists and answers the one asked last.
-fn release_order_list(venue: &Venue, order: ProtoOaOrder) {
+/// Stops holding the order lists and answers the one asked last with `orders`.
+fn release_order_list_with(venue: &Venue, orders: Vec<ProtoOaOrder>) {
     venue.server.set_silent(vec![]);
     let id = venue
         .server
@@ -2108,13 +2108,18 @@ fn release_order_list(venue: &Venue, order: ProtoOaOrder) {
         .clone();
     let answer = ProtoOaOrderListRes {
         ctid_trader_account_id: 1,
-        order: vec![order],
+        order: orders,
         has_more: false,
         ..Default::default()
     };
     venue
         .server
         .push(wrap(P::ProtoOaOrderListRes as u32, &answer, id));
+}
+
+/// Stops holding the order lists and answers the one asked last.
+fn release_order_list(venue: &Venue, order: ProtoOaOrder) {
+    release_order_list_with(venue, vec![order]);
 }
 
 fn wait_recovery_log(engine: &Engine, state: &str, previous: usize) {
@@ -2793,4 +2798,840 @@ fn panic_close_replans_after_recovery_and_the_last_old_volume_fill() {
     );
     assert_eq!(d.venue.count(P::ProtoOaNewOrderReq), 0);
     assert_eq!(d.venue.count(P::ProtoOaCancelOrderReq), 0);
+}
+
+/// A Unix-socket byte proxy between the Gateway and the engine that can be cut and restored.
+struct EngineProxy {
+    listen: PathBuf,
+    allow: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    active: Arc<Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EngineProxy {
+    fn start(listen: &Path, target: PathBuf) -> Self {
+        use std::{
+            net::Shutdown,
+            os::unix::net::{UnixListener, UnixStream},
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        let listener = UnixListener::bind(listen).unwrap();
+        let allow = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let active: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+        let (allowed, stopped, streams) =
+            (Arc::clone(&allow), Arc::clone(&stop), Arc::clone(&active));
+        let thread = std::thread::spawn(move || {
+            for client in listener.incoming().map_while(Result::ok) {
+                if stopped.load(Ordering::SeqCst) {
+                    let _ = client.shutdown(Shutdown::Both);
+                    break;
+                }
+                let server = allowed
+                    .load(Ordering::SeqCst)
+                    .then(|| UnixStream::connect(&target).ok())
+                    .flatten();
+                let Some(server) = server else {
+                    let _ = client.shutdown(Shutdown::Both);
+                    continue;
+                };
+                streams
+                    .lock()
+                    .unwrap()
+                    .extend([client.try_clone().unwrap(), server.try_clone().unwrap()]);
+                proxy_pipe(client.try_clone().unwrap(), server.try_clone().unwrap());
+                proxy_pipe(server, client);
+            }
+        });
+        Self {
+            listen: listen.to_owned(),
+            allow,
+            stop,
+            active,
+            thread: Some(thread),
+        }
+    }
+
+    fn cut(&self) {
+        self.allow.store(false, std::sync::atomic::Ordering::SeqCst);
+        for stream in self.active.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn restore(&self) {
+        self.allow.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for EngineProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cut();
+        let _ = std::os::unix::net::UnixStream::connect(&self.listen);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn proxy_pipe(mut from: std::os::unix::net::UnixStream, mut to: std::os::unix::net::UnixStream) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = from.read(&mut buf) {
+            if n == 0 || to.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Both);
+    });
+}
+
+/// A WebSocket watch kept open across engine link cuts and restarts, recording every JSON frame seen.
+struct OpenWatch {
+    socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    seen: Vec<Value>,
+}
+
+impl OpenWatch {
+    fn open(addr: SocketAddr, path: &str, token: &str) -> Self {
+        let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            format!("tickbrew.v1, bearer.{token}").parse().unwrap(),
+        );
+        let (socket, _) = tungstenite::connect(request).expect("websocket handshake");
+        Self {
+            socket,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Reads new frames until one satisfies `pred`, within a 30 s limit.
+    fn until(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for watch frame ({what}); seen: {:?}",
+                self.seen
+            );
+            if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = self.socket.get_mut() {
+                tcp.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+                    .unwrap();
+            }
+            match self.socket.read() {
+                Ok(WsMessage::Text(t)) => {
+                    let frame: Value = serde_json::from_str(t.as_str()).unwrap();
+                    self.seen.push(frame.clone());
+                    if pred(&frame) {
+                        return frame;
+                    }
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    let _ = self.socket.send(WsMessage::Pong(payload));
+                }
+                Ok(WsMessage::Close(frame)) => {
+                    panic!(
+                        "watch closed while waiting for {what} ({frame:?}); seen: {:?}",
+                        self.seen
+                    );
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for watch frame ({what}); seen: {:?}",
+                        self.seen
+                    );
+                }
+                Err(e) => {
+                    panic!(
+                        "watch read error while waiting for {what}: {e}; seen: {:?}",
+                        self.seen
+                    );
+                }
+            }
+        }
+    }
+
+    /// Returns a matching frame already seen at or after `from`, or waits for a new one.
+    fn since_or_until(&mut self, from: usize, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(frame) = self.seen[from..].iter().find(|f| pred(f)) {
+            return frame.clone();
+        }
+        self.until(what, pred)
+    }
+}
+
+fn trading_counts(venue: &Venue) -> [usize; 5] {
+    TRADING_TYPES.map(|t| venue.count(t))
+}
+
+fn reconcile_positions(ids: &[i64]) -> ProtoOaReconcileRes {
+    let positions = ids
+        .iter()
+        .map(|&position_id| ProtoOaPosition {
+            position_id,
+            trade_data: ProtoOaTradeData {
+                symbol_id: 1,
+                volume: 100_000,
+                trade_side: ProtoOaTradeSide::Buy as i32,
+                open_timestamp: Some(1_700_000_000_000),
+                ..Default::default()
+            },
+            position_status: ProtoOaPositionStatus::PositionStatusOpen as i32,
+            swap: 0,
+            price: Some(1.10123),
+            utc_last_update_timestamp: Some(1_700_000_200_000),
+            ..Default::default()
+        })
+        .collect();
+    ProtoOaReconcileRes {
+        ctid_trader_account_id: 1,
+        position: positions,
+        ..Default::default()
+    }
+}
+
+/// Reads the engine's `--command-log` NDJSON file.
+fn command_log_lines(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Asserts that no actionable trading command was read twice by the engine, each `expected` id was read once,
+/// and none of `absent` was ever read.
+fn assert_command_log(log: &Path, expected: &[&str], absent: &[&str]) {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in command_log_lines(log) {
+        if matches!(
+            line["type"].as_str(),
+            Some(
+                "submit_order"
+                    | "modify_order"
+                    | "close_position"
+                    | "keep_side"
+                    | "set_account_settings"
+                    | "cancel_order"
+                    | "cancel_external_order"
+                    | "panic_close"
+            )
+        ) {
+            *counts
+                .entry(line["command_id"].as_str().unwrap().to_ascii_lowercase())
+                .or_default() += 1;
+        }
+    }
+    assert!(
+        counts.values().all(|&n| n == 1),
+        "a command was read more than once: {counts:?}"
+    );
+    for id in expected {
+        assert_eq!(counts.get(*id), Some(&1), "expected {id} once: {counts:?}");
+    }
+    for id in absent {
+        assert_eq!(counts.get(*id), None, "unexpected {id}: {counts:?}");
+    }
+}
+
+/// Submits a working limit buy order on the cTrader account via Gateway and confirms it from the scripted venue.
+fn submit_working_limit_order(
+    gateway: &Gateway,
+    venue: &Venue,
+    command_id: &str,
+    venue_order_id: i64,
+    price: f64,
+) {
+    let before = venue.count(P::ProtoOaNewOrderReq);
+    let (status, body) = gateway.post(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        &json!({
+            "op": "submit",
+            "command_id": command_id,
+            "instrument": "cfd/EURUSD",
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": "1000",
+            "price": format!("{price:.5}"),
+        }),
+    );
+    assert_eq!(status, 202, "{body}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while venue.count(P::ProtoOaNewOrderReq) == before {
+        assert!(
+            Instant::now() < deadline,
+            "new order never reached the venue"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let req = venue
+        .server
+        .requests::<ProtoOaNewOrderReq>(P::ProtoOaNewOrderReq)
+        .pop()
+        .unwrap();
+    let mut order = recovery_working_order(venue_order_id, price);
+    order.client_order_id = req.client_order_id;
+    order.trade_data.label = req.label;
+    venue.server.push(wrap(
+        P::ProtoOaExecutionEvent as u32,
+        &ProtoOaExecutionEvent {
+            ctid_trader_account_id: 1,
+            execution_type: ProtoOaExecutionType::OrderAccepted as i32,
+            order: Some(order),
+            ..Default::default()
+        },
+        None,
+    ));
+    gateway.wait(
+        &format!("{ACCOUNT}/orders/{command_id}"),
+        BOB,
+        "working limit order accepted",
+        |s, b| s == 200 && b["order"]["state"] == "accepted",
+    );
+}
+
+// S4, S5, S8 (R8b item 1 & 3): cutting and restoring the link between the Gateway and the same cTrader engine
+// moves the open position, working order and `<account>/link` watch through `unknown` and back to their real
+// state, refuses commands with 503 while cut, reads no command twice and sends nothing to the venue.
+#[test]
+fn gateway_reconnect_to_same_engine_restores_ctrader_position_order_and_link() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = tempfile::tempdir().unwrap();
+    let creds_dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&creds_dir, "demo", 0o600);
+    let venue = Venue::start(false);
+    let gateway_file = scratch.path().join("gateway.json");
+    std::fs::write(&gateway_file, gateway_config(&venue.url(), &credentials)).unwrap();
+    let mut cfg = tickbrew_gateway::config::Config::dev(PathBuf::from("unused"));
+    cfg.load_file(&gateway_file).unwrap();
+    let engine_file = scratch.path().join("engine-config.json");
+    std::fs::write(&engine_file, cfg.engine_config_json()).unwrap();
+
+    let engine_sock = scratch.path().join("engine.sock");
+    let command_log = scratch.path().join("commands.ndjson");
+    let engine = Engine::spawn_at(
+        scratch.path(),
+        &engine_file,
+        &engine_sock,
+        &[
+            std::ffi::OsStr::new("--command-log"),
+            command_log.as_os_str(),
+        ],
+    );
+    wait_for_socket(&engine_sock);
+    let proxy_sock = scratch.path().join("proxy.sock");
+    let proxy = EngineProxy::start(&proxy_sock, engine_sock.clone());
+    let gateway = Gateway::start(&gateway_file, &proxy_sock);
+
+    gateway.wait_logged(
+        Some(&engine.log),
+        &format!("{ACCOUNT}/link"),
+        BOB,
+        "initial cTrader link current",
+        |s, b| s == 200 && b["state"] == "current" && b["connected"] == true,
+    );
+    gateway.wait_logged(
+        Some(&engine.log),
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "initial open position 701",
+        |s, b| {
+            s == 200
+                && b["positions"].as_array().is_some_and(|ps| {
+                    ps.len() == 1 && ps[0]["position_id"] == "701" && ps[0]["state"] == "open"
+                })
+        },
+    );
+    gateway.wait(
+        &format!("{ACCOUNT}/instruments/cfd/EURUSD/quotes"),
+        BOB,
+        "first quote",
+        |s, _| s == 200,
+    );
+
+    const ORDER_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c7101";
+    const CUT_SUBMIT_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c7102";
+    const CUT_CANCEL_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c7103";
+    submit_working_limit_order(&gateway, &venue, ORDER_ID, 901, 1.09);
+
+    // Before: both position and order are listed in their live states.
+    let before_positions = gateway.get(&format!("{ACCOUNT}/positions"), BOB).1;
+    assert_eq!(before_positions["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(before_positions["positions"][0]["position_id"], "701");
+    assert_eq!(before_positions["positions"][0]["state"], "open");
+    let before_orders = gateway.get(&format!("{ACCOUNT}/orders"), BOB).1;
+    assert!(
+        before_orders["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["command_id"] == ORDER_ID && o["state"] == "accepted"),
+        "{before_orders}"
+    );
+    let counts_before = trading_counts(&venue);
+    assert_eq!(counts_before, [1, 0, 0, 0, 0]);
+
+    let mut link_ws = OpenWatch::open(gateway.addr, &format!("{ACCOUNT}/link"), BOB);
+    let initial_link = link_ws.until("initial current link frame", |f| {
+        f["type"] == "link" && f["state"] == "current" && f["connected"] == true
+    });
+    assert_eq!(initial_link["state"], "current");
+
+    // Cut the Gateway <-> engine link.
+    proxy.cut();
+
+    // During: `<account>/link` watch reports `unknown`; position and order are `unknown`; commands get 503.
+    let lost_link = link_ws.until("link watch unknown", |f| {
+        f["type"] == "link" && f["state"] == "unknown"
+    });
+    assert_eq!(lost_link["connected"], false, "{lost_link}");
+
+    gateway.wait(
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "position 701 unknown while link cut",
+        |s, b| {
+            s == 200
+                && b["positions"].as_array().is_some_and(|ps| {
+                    ps.len() == 1 && ps[0]["position_id"] == "701" && ps[0]["state"] == "unknown"
+                })
+        },
+    );
+    gateway.wait(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        "order listed unknown while link cut",
+        |s, b| {
+            s == 200
+                && b["orders"].as_array().is_some_and(|os| {
+                    os.iter()
+                        .any(|o| o["command_id"] == ORDER_ID && o["state"] == "unknown")
+                })
+        },
+    );
+    let (ord_status, ord_during) = gateway.get(&format!("{ACCOUNT}/orders/{ORDER_ID}"), BOB);
+    assert_eq!(ord_status, 200, "{ord_during}");
+    assert_eq!(ord_during["order"]["state"], "unknown", "{ord_during}");
+
+    let (submit_503, submit_body) = gateway.post(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        &json!({
+            "op": "submit",
+            "command_id": CUT_SUBMIT_ID,
+            "instrument": "cfd/EURUSD",
+            "side": "buy",
+            "order_type": "limit",
+            "quantity": "1000",
+            "price": "1.08000",
+        }),
+    );
+    assert_eq!(submit_503, 503, "{submit_body}");
+    let (cancel_503, cancel_body) = gateway.post(
+        &format!("{ACCOUNT}/orders/{ORDER_ID}"),
+        BOB,
+        &json!({"op": "cancel", "command_id": CUT_CANCEL_ID}),
+    );
+    assert_eq!(cancel_503, 503, "{cancel_body}");
+
+    // Restore the link to the same engine.
+    proxy.restore();
+
+    // After: `<account>/link` watch returns to what the engine reports (`current` & connected);
+    // position and order take back their real states.
+    let back_link = link_ws.until("link watch back to current", |f| {
+        f["type"] == "link" && f["state"] == "current" && f["connected"] == true
+    });
+    assert_eq!(back_link["state"], "current");
+    assert_eq!(back_link["connected"], true);
+
+    let after_positions = gateway.wait(
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "position 701 back to open",
+        |s, b| {
+            s == 200
+                && b["positions"].as_array().is_some_and(|ps| {
+                    ps.len() == 1 && ps[0]["position_id"] == "701" && ps[0]["state"] == "open"
+                })
+        },
+    );
+    assert_eq!(after_positions["positions"][0]["symbol"], "EURUSD");
+    assert_eq!(after_positions["positions"][0]["side"], "long");
+    assert_eq!(after_positions["positions"][0]["quantity"], "1000");
+
+    let after_orders = gateway.wait(
+        &format!("{ACCOUNT}/orders"),
+        BOB,
+        "order back to accepted",
+        |s, b| {
+            s == 200
+                && b["orders"].as_array().is_some_and(|os| {
+                    os.iter()
+                        .any(|o| o["command_id"] == ORDER_ID && o["state"] == "accepted")
+                })
+        },
+    );
+    assert_eq!(after_orders["orders"].as_array().unwrap().len(), 1);
+    let (after_ord_status, after_ord) = gateway.get(&format!("{ACCOUNT}/orders/{ORDER_ID}"), BOB);
+    assert_eq!(after_ord_status, 200, "{after_ord}");
+    assert_eq!(after_ord["order"]["state"], "accepted", "{after_ord}");
+
+    let (link_status, link_body) = gateway.get(&format!("{ACCOUNT}/link"), BOB);
+    assert_eq!(link_status, 200, "{link_body}");
+    assert_eq!(link_body["state"], "current", "{link_body}");
+    assert_eq!(link_body["connected"], true, "{link_body}");
+
+    // Nothing was sent to the venue by the reconnection, and the engine read no command twice.
+    assert_eq!(trading_counts(&venue), counts_before);
+    assert_command_log(&command_log, &[ORDER_ID], &[CUT_SUBMIT_ID, CUT_CANCEL_ID]);
+
+    drop(link_ws);
+    drop(gateway);
+    drop(proxy);
+    drop(engine);
+}
+
+// S4, S5, S8 (R8b item 2 & 3): ending the engine and starting a new engine process on the same socket
+// (new `run_id`) while the Gateway stays brings back the position the venue still has, keeps a position
+// absent from the venue as `unknown` until `<account>/link` is `current` and connected (never with
+// `engine_restarted`), keeps an order whose command the new engine does not know listed as `unknown`,
+// and sends nothing to the venue.
+#[test]
+fn gateway_reconnect_to_new_engine_settles_ctrader_positions_and_unknown_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = tempfile::tempdir().unwrap();
+    let creds_dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&creds_dir, "demo", 0o600);
+    let venue = Venue::start(false);
+    // Start with two open positions: 701 will remain on the venue; 702 will be gone on the new engine.
+    venue
+        .server
+        .set_replace(recovery_responses(reconcile_positions(&[701, 702]), &[]));
+
+    let gateway_file = scratch.path().join("gateway.json");
+    std::fs::write(&gateway_file, gateway_config(&venue.url(), &credentials)).unwrap();
+    let mut cfg = tickbrew_gateway::config::Config::dev(PathBuf::from("unused"));
+    cfg.load_file(&gateway_file).unwrap();
+    let engine_file = scratch.path().join("engine-config.json");
+    std::fs::write(&engine_file, cfg.engine_config_json()).unwrap();
+
+    let engine_sock = scratch.path().join("engine.sock");
+    let command_log_1 = scratch.path().join("commands-1.ndjson");
+    let command_log_2 = scratch.path().join("commands-2.ndjson");
+    let mut engine = Engine::spawn_at(
+        scratch.path(),
+        &engine_file,
+        &engine_sock,
+        &[
+            std::ffi::OsStr::new("--command-log"),
+            command_log_1.as_os_str(),
+        ],
+    );
+    wait_for_socket(&engine_sock);
+    let proxy_sock = scratch.path().join("proxy.sock");
+    let proxy = EngineProxy::start(&proxy_sock, engine_sock.clone());
+    let gateway = Gateway::start(&gateway_file, &proxy_sock);
+
+    gateway.wait_logged(
+        Some(&engine.log),
+        &format!("{ACCOUNT}/link"),
+        BOB,
+        "initial cTrader link current",
+        |s, b| s == 200 && b["state"] == "current" && b["connected"] == true,
+    );
+    let initial_positions = gateway.wait_logged(
+        Some(&engine.log),
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "initial open positions 701 and 702",
+        |s, b| {
+            s == 200
+                && b["positions"].as_array().is_some_and(|ps| {
+                    ps.len() == 2
+                        && ps
+                            .iter()
+                            .any(|p| p["position_id"] == "701" && p["state"] == "open")
+                        && ps
+                            .iter()
+                            .any(|p| p["position_id"] == "702" && p["state"] == "open")
+                })
+        },
+    );
+    let ts_opened_701_first = initial_positions["positions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["position_id"] == "701")
+        .unwrap()["ts_opened"]
+        .as_u64()
+        .unwrap();
+    gateway.wait(
+        &format!("{ACCOUNT}/instruments/cfd/EURUSD/quotes"),
+        BOB,
+        "first quote",
+        |s, _| s == 200,
+    );
+
+    const ORDER_ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c7201";
+    submit_working_limit_order(&gateway, &venue, ORDER_ID, 902, 1.09);
+    let counts_before = trading_counts(&venue);
+    assert_eq!(counts_before, [1, 0, 0, 0, 0]);
+
+    let mut link_ws = OpenWatch::open(gateway.addr, &format!("{ACCOUNT}/link"), BOB);
+    link_ws.until("initial link current", |f| {
+        f["type"] == "link" && f["state"] == "current" && f["connected"] == true
+    });
+    let mut pos_ws = OpenWatch::open(gateway.addr, &format!("{ACCOUNT}/positions"), BOB);
+    pos_ws.until("initial positions snapshot", |f| {
+        f["type"] == "snapshot" && f["positions"].as_array().is_some_and(|ps| ps.len() == 2)
+    });
+    let mut ord_ws = OpenWatch::open(gateway.addr, &format!("{ACCOUNT}/orders"), BOB);
+    ord_ws.until("initial orders snapshot", |f| {
+        f["type"] == "snapshot"
+            && f["orders"]
+                .as_array()
+                .is_some_and(|os| os.iter().any(|o| o["command_id"] == ORDER_ID))
+    });
+
+    // End the first engine process; the Gateway stays running and marks everything `unknown`.
+    let pos_mark = pos_ws.seen.len();
+    engine.child.kill().unwrap();
+    engine.child.wait().unwrap();
+
+    link_ws.until("link watch unknown after engine exit", |f| {
+        f["type"] == "link" && f["state"] == "unknown"
+    });
+    pos_ws.since_or_until(pos_mark, "position 701 unknown", |f| {
+        f["type"] == "position_update"
+            && f["position"]["position_id"] == "701"
+            && f["position"]["state"] == "unknown"
+    });
+    pos_ws.since_or_until(pos_mark, "position 702 unknown", |f| {
+        f["type"] == "position_update"
+            && f["position"]["position_id"] == "702"
+            && f["position"]["state"] == "unknown"
+    });
+    ord_ws.until("order unknown after engine exit", |f| {
+        f["type"] == "order_update"
+            && f["order"]["command_id"] == ORDER_ID
+            && f["order"]["state"] == "unknown"
+    });
+
+    // Hold Gateway reconnects while the new engine starts on the same socket and enters `catching_up`.
+    proxy.cut();
+    let _ = std::fs::remove_file(&engine_sock);
+    // The venue now has only position 701 (702 is gone) and no orders.
+    venue
+        .server
+        .set_replace(recovery_responses(reconcile_positions(&[701]), &[]));
+
+    engine = Engine::spawn_at(
+        scratch.path(),
+        &engine_file,
+        &engine_sock,
+        &[
+            std::ffi::OsStr::new("--command-log"),
+            command_log_2.as_os_str(),
+        ],
+    );
+    wait_for_socket(&engine_sock);
+    wait_recovery_log(&engine, "Current", 0);
+
+    // Put the new engine's cTrader link into `catching_up` before restoring the Gateway proxy,
+    // without starting the 10 s `ProtoOaOrderListReq` request timeout until the Gateway has already
+    // started reconnecting: wait for the engine to report `catching_up` (`connected: false`) right
+    // after kicking the venue, so the Gateway reconnect/replay/query runs during the 1 s venue
+    // reconnect backoff instead of while `ProtoOaOrderListReq` is held.
+    let mut probe = Line::connect(&engine_sock);
+    probe.read_until(|m| m["type"] == "replay_done");
+    venue.server.set_silent(vec![P::ProtoOaOrderListReq as u32]);
+    let order_lists_before = venue.count(P::ProtoOaOrderListReq);
+    venue.server.kick();
+    probe.read_until(|m| {
+        m["type"] == "account_link"
+            && m["account"] == "CT-1"
+            && m["state"] == "catching_up"
+            && m["connected"] == false
+    });
+    drop(probe);
+
+    // Let the Gateway reconnect to the new engine process (new `run_id`).
+    proxy.restore();
+
+    let catching_up = link_ws.until("link watch catching_up on new engine", |f| {
+        f["type"] == "link" && f["state"] == "catching_up" && f["connected"] == true
+    });
+    assert_eq!(catching_up["state"], "catching_up");
+
+    // While `<account>/link` is `catching_up` (link is published only after `replay_done` and
+    // `query_command` finished):
+    // - 701 (still on the venue) is back as `open` with a different `ts_opened` from engine 1;
+    // - 702 (absent from the venue) STAYS listed as `unknown`, never `engine_restarted`;
+    // - ORDER_ID (unknown to the new engine) STAYS listed as `unknown`, never `engine_restarted`.
+    let (pos_status, during_positions) = gateway.get(&format!("{ACCOUNT}/positions"), BOB);
+    assert_eq!(pos_status, 200, "{during_positions}");
+    let during_list = during_positions["positions"].as_array().unwrap();
+    assert_eq!(
+        during_list.len(),
+        2,
+        "expected 701 open and 702 unknown while catching_up: {during_positions}"
+    );
+    let pos_701 = during_list
+        .iter()
+        .find(|p| p["position_id"] == "701")
+        .unwrap_or_else(|| panic!("position 701 missing while catching_up: {during_positions}"));
+    assert_eq!(pos_701["state"], "open", "{pos_701}");
+    let ts_opened_701_second = pos_701["ts_opened"].as_u64().unwrap();
+    assert_ne!(
+        ts_opened_701_second, ts_opened_701_first,
+        "second engine reported the same ts_opened ({ts_opened_701_second}) for position 701 as the first engine; without a different ts_opened this test proves nothing"
+    );
+    let pos_702 = during_list
+        .iter()
+        .find(|p| p["position_id"] == "702")
+        .unwrap_or_else(|| panic!("position 702 missing while catching_up: {during_positions}"));
+    assert_eq!(pos_702["state"], "unknown", "{pos_702}");
+    assert_ne!(pos_702["unknown_reason"], "engine_restarted", "{pos_702}");
+
+    let (link_status, link_body) = gateway.get(&format!("{ACCOUNT}/link"), BOB);
+    assert_eq!(link_status, 200, "{link_body}");
+    assert_eq!(link_body["state"], "catching_up", "{link_body}");
+    assert_eq!(link_body["connected"], true, "{link_body}");
+
+    let during_orders = gateway.get(&format!("{ACCOUNT}/orders"), BOB).1;
+    let listed_ord = during_orders["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["command_id"] == ORDER_ID)
+        .unwrap_or_else(|| panic!("unknown order retired prematurely: {during_orders}"));
+    assert_eq!(listed_ord["state"], "unknown", "{listed_ord}");
+    assert_ne!(
+        listed_ord["unknown_reason"], "engine_restarted",
+        "{listed_ord}"
+    );
+
+    // Release the held catch-up immediately so the new engine reaches `current` and connected.
+    venue.server.set_silent(vec![]);
+    if venue.count(P::ProtoOaOrderListReq) > order_lists_before {
+        release_order_list_with(&venue, Vec::new());
+    }
+    wait_recovery_log(&engine, "Current", 1);
+
+    let current_link = link_ws.until("link watch current and connected", |f| {
+        f["type"] == "link" && f["state"] == "current" && f["connected"] == true
+    });
+    assert_eq!(current_link["state"], "current");
+    assert_eq!(current_link["connected"], true);
+
+    // Only now does position 702 leave the list, while 701 stays open.
+    pos_ws.until("positions snapshot without 702", |f| {
+        f["type"] == "snapshot"
+            && f["positions"].as_array().is_some_and(|ps| {
+                ps.len() == 1 && ps[0]["position_id"] == "701" && ps[0]["state"] == "open"
+            })
+    });
+    let final_positions = gateway.wait(
+        &format!("{ACCOUNT}/positions"),
+        BOB,
+        "702 removed and 701 open",
+        |s, b| {
+            s == 200
+                && b["positions"].as_array().is_some_and(|ps| {
+                    ps.len() == 1 && ps[0]["position_id"] == "701" && ps[0]["state"] == "open"
+                })
+        },
+    );
+    assert_eq!(final_positions["positions"][0]["symbol"], "EURUSD");
+    assert_eq!(final_positions["positions"][0]["side"], "long");
+    assert_eq!(final_positions["positions"][0]["quantity"], "1000");
+    assert_eq!(
+        final_positions["positions"][0]["ts_opened"].as_u64(),
+        Some(ts_opened_701_second)
+    );
+
+    let (raw_status, raw_positions) = gateway.get(&format!("{ACCOUNT}/raw_positions"), BOB);
+    assert_eq!(raw_status, 200, "{raw_positions}");
+    assert_eq!(raw_positions["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(raw_positions["positions"][0]["position_id"], "701");
+
+    // Never `engine_restarted` on cTrader positions or orders.
+    assert!(
+        !pos_ws
+            .seen
+            .iter()
+            .any(|f| f.to_string().contains("engine_restarted")),
+        "cTrader position watch emitted engine_restarted: {:?}",
+        pos_ws.seen
+    );
+    assert!(
+        !ord_ws
+            .seen
+            .iter()
+            .any(|f| f.to_string().contains("engine_restarted")),
+        "cTrader order watch emitted engine_restarted: {:?}",
+        ord_ws.seen
+    );
+
+    // Order whose command the new engine does not know STILL stays listed as `unknown` (not retired).
+    let (orders_status, final_orders) = gateway.get(&format!("{ACCOUNT}/orders"), BOB);
+    assert_eq!(orders_status, 200, "{final_orders}");
+    let order = final_orders["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["command_id"] == ORDER_ID)
+        .unwrap_or_else(|| panic!("unknown order was retired: {final_orders}"));
+    assert_eq!(order["state"], "unknown", "{order}");
+    assert_ne!(order["unknown_reason"], "engine_restarted", "{order}");
+
+    let (by_id_status, by_id) = gateway.get(&format!("{ACCOUNT}/orders/{ORDER_ID}"), BOB);
+    assert_eq!(by_id_status, 200, "{by_id}");
+    assert_eq!(by_id["order"]["state"], "unknown", "{by_id}");
+    assert_ne!(
+        by_id["order"]["unknown_reason"], "engine_restarted",
+        "{by_id}"
+    );
+
+    // Nothing was sent to the venue by the reconnection; engine 1 read ORDER_ID once;
+    // engine 2 read no trading command (only `query_command` for ORDER_ID).
+    assert_eq!(trading_counts(&venue), counts_before);
+    assert_command_log(&command_log_1, &[ORDER_ID], &[]);
+    assert_command_log(&command_log_2, &[], &[ORDER_ID]);
+    assert!(
+        command_log_lines(&command_log_2).iter().any(|line| {
+            line["type"] == "query_command"
+                && line["command_id"] == ORDER_ID
+                && line["account"] == "CT-1"
+        }),
+        "new engine did not receive query_command for {ORDER_ID}: {:?}",
+        command_log_lines(&command_log_2)
+    );
+
+    drop(ord_ws);
+    drop(pos_ws);
+    drop(link_ws);
+    drop(gateway);
+    drop(proxy);
+    drop(engine);
 }
