@@ -9,7 +9,9 @@ use std::{
 
 use anyhow::{Context, anyhow, bail};
 use tickbrew::{
-    engine_supervisor::{DEFAULT_POLICY, EngineSupervisor, SpawnSpec, socket_has_listener},
+    engine_supervisor::{
+        DEFAULT_POLICY, EngineSupervisor, ProgramNotStarted, SpawnSpec, socket_has_listener,
+    },
     health::{
         DEFAULT_HEALTH_SOCKET_NAME, HealthOpenError, HealthServer, default_runtime_dir,
         find_io_error, is_permanent_io_error, lock_file, lock_path_for, parent_of, resolve_path,
@@ -106,10 +108,13 @@ pub(crate) fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
 
 /// Classifies startup failures whose non-I/O errors (such as a held lock or supervisor exit) stay
 /// transient (status `1`), while a permanent `std::io::Error` in the chain (for example a missing
-/// or unwritable directory, `ELOOP`, `ENAMETOOLONG`, or a missing engine executable) becomes
-/// permanent (status `2`).
+/// or unwritable directory, `ELOOP` or `ENAMETOOLONG`) becomes permanent (status `2`). The engine
+/// program that could not be started is transient whatever the I/O error: it is always this one, so an
+/// update replacing it is the doubtful case that is tried again.
 pub(crate) fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
-    if find_io_error(&err).is_some_and(is_permanent_io_error) {
+    if !err.chain().any(|cause| cause.is::<ProgramNotStarted>())
+        && find_io_error(&err).is_some_and(is_permanent_io_error)
+    {
         ServeError::Permanent(err)
     } else {
         ServeError::Transient(err)
@@ -499,7 +504,7 @@ async fn run_with_health(
                 .map_err(classify_transient_or_permanent_io)?,
         );
         let spec = SpawnSpec {
-            executable: executable.clone(),
+            executable,
             socket: socket.to_path_buf(),
             engine_config,
             settings_file,
@@ -508,14 +513,7 @@ async fn run_with_health(
         };
         let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels)
             .await
-            .map_err(|e| {
-                // The program is this one: missing means an update is replacing it, which passes.
-                if executable.exists() {
-                    classify_transient_or_permanent_io(e)
-                } else {
-                    ServeError::Transient(e)
-                }
-            })?;
+            .map_err(classify_transient_or_permanent_io)?;
         health.set_doing(Some("waiting for the engine"));
         Some(started)
     } else {
@@ -962,7 +960,9 @@ mod tests {
         let cfg_err = write_engine_config(&rt, &cfg).unwrap_err();
         assert_eq!(classify_transient_or_permanent_io(cfg_err).code(), 2);
 
-        // 8. Missing engine executable in EngineSupervisor::start -> 2.
+        // 8. Missing engine executable in EngineSupervisor::start -> 1, also when an update has put it
+        // back by the time the error is classified: the program is always this one.
+        let replaced = dir.path().join("replaced-tickbrew-binary");
         let (sup_channels, _control) = engine_process::channel(EngineProcess {
             state: EngineProcessState::Starting,
             cause: None,
@@ -972,7 +972,7 @@ mod tests {
         });
         let missing_exe_err = EngineSupervisor::start(
             SpawnSpec {
-                executable: dir.path().join("no-such-tickbrew-binary"),
+                executable: replaced.clone(),
                 socket: sock.clone(),
                 engine_config: rt.join("engine-config.json"),
                 settings_file: dir.path().join("settings.json"),
@@ -985,9 +985,10 @@ mod tests {
         .await
         .err()
         .expect("missing executable must fail");
+        std::fs::write(&replaced, "").unwrap();
         assert_eq!(
             classify_transient_or_permanent_io(missing_exe_err).code(),
-            2
+            1
         );
 
         // 9. Engine log inside missing directory in EngineSupervisor::start -> 2.
@@ -1017,5 +1018,31 @@ mod tests {
             classify_transient_or_permanent_io(missing_log_dir_err).code(),
             2
         );
+
+        // 10. The engine log cannot be opened and the program is missing at once -> still 2.
+        let (sup_channels3, _control3) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let gone = dir.path().join("no-such-tickbrew-binary");
+        let both_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: gone.clone(),
+                socket: dir.path().join("engine.sock"),
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: dir.path().join("no-such-dir").join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels3,
+        )
+        .await
+        .err()
+        .expect("missing log directory must fail");
+        assert_eq!(classify_transient_or_permanent_io(both_err).code(), 2);
     }
 }

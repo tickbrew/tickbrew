@@ -296,6 +296,23 @@ impl Drop for EngineChild {
     }
 }
 
+/// The engine program could not be started. `serve` runs itself as the engine, so this mark, set where it
+/// happens, tells this failure apart from one of the engine log or of any other file.
+#[derive(Debug)]
+pub struct ProgramNotStarted(std::io::Error);
+
+impl std::fmt::Display for ProgramNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("spawning the engine")
+    }
+}
+
+impl std::error::Error for ProgramNotStarted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChild, bool)> {
     let rotated = if rotate_log {
         rotate_engine_log(&spec.log)?
@@ -326,7 +343,7 @@ fn spawn_engine(spec: &SpawnSpec, rotate_log: bool) -> anyhow::Result<(EngineChi
         .stdout(Stdio::from(log_file.try_clone()?))
         .stderr(Stdio::from(log_file))
         .spawn()
-        .context("spawning the engine")?;
+        .map_err(ProgramNotStarted)?;
     Ok((EngineChild::new(child), rotated))
 }
 

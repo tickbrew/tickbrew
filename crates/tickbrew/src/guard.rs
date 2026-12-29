@@ -1076,9 +1076,10 @@ mod tests {
         assert_eq!(run.tick(), [Action::Ask]);
         assert_eq!(run.at(), secs(30));
         assert_eq!(told(&run.on(Event::Answer(UP))), Vec::<String>::new());
-        // The same for a failure that recovers between two polls 30 s after it began.
-        assert!(keep_asking(&mut run, Answer::Silent, secs(25)).is_empty());
+        // The same for a failure: first seen at 35 s, gone before the poll at 65 s, 30 s later.
+        assert!(keep_asking(&mut run, Answer::Silent, secs(30)).is_empty());
         assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), secs(65));
         assert_eq!(told(&run.on(Event::Answer(UP))), Vec::<String>::new());
     }
 
