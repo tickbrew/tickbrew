@@ -32,7 +32,7 @@ contract, `docs/engine-reconnect.md`.
 - `serve` ends with `2` when its engine ended with `2` at any point of the startup, `confirm_started` included.
 - The engine ends with `1`, and not `2`, when another process holds its settings file: that passes by itself. It also attends the end of its standard input from the first moment, so an engine whose `serve` died during the
   startup ends at once and does not hold that lock.
-- `--health-socket` on something that is not a socket, or in a directory that does not exist, is `2`. Somebody listening there, or its lock taken, is `1`.
+- `--health-socket` on something that is not a socket, in a directory that does not exist, or on the socket of the engine, is `2`. Somebody listening there, or its lock taken, is `1`.
 
 A doubtful case is "any other": trying again in vain costs little, and stopping wrongly leaves the user without a server.
 
@@ -48,7 +48,7 @@ ends with `2` for them never says `starting`. To each connection it writes one l
 - `ready` speaks of the Gateway and not of its engine: a server whose engine is starting again is `ready`. The engine has its own resource, `engine:/`.
 - It reads nothing from the connection, gives no control and is not part of the namespace: it is of the process, for its own user. A client that does not read never holds up the server: the line is
   written without waiting, and the connection is closed.
-- Whoever serves it holds `<path>.lock` for its whole life, also with `--no-spawn-engine`, which takes no other lock (when that file is a lock this `serve` already holds, that one is enough). Only with the lock in hand is an old socket replaced, and
+- Whoever serves it holds `<path>.lock` for its whole life, also with `--no-spawn-engine`, which takes no other lock (when that file is the `serve.lock` it already holds, that one is enough). Only with the lock in hand is an old socket replaced, and
   only if nobody listens: the question has a time limit, and "no answer" counts as somebody. On a stop it is removed only if it is still its own.
 
 `tickbrew health [--runtime-dir <dir>] [--health-socket <path>]` prints that line, with the same defaults as `serve`. A container uses it as its check.
@@ -68,7 +68,8 @@ ends with `2` for them never says `starting`. To each connection it writes one l
 
 - It runs `tickbrew serve` with those two options, always written out, and the arguments. Either of the two after `--` is refused with `2`, naming the place where it goes: otherwise the guard and the server could look at different sockets. (The value of
   an `--engine-arg` is not looked at.) The server writes on the standard output and error of the guard: no pipe is between them.
-- **One guard.** It holds `<health-socket>.guard.lock`; a second one says so and ends with `1`.
+- **One guard.** It holds `<health-socket>.guard.lock`; a second one says so and ends with `1`. When the path is the default one, the guard first creates the private runtime directory as `serve` does; a path that was given in a directory
+  that does not exist is `2`.
 - **Its own group.** The server is started in a process group of its own, so Ctrl-C in the terminal reaches only the guard. Without this it would reach the engine behind a frozen server and end it.
 - **It ended.** `0`: the guard ends with `0`. `2`: it says why it stops and ends with `2`. Anything else: it starts it again after 1, 5 and 30 s, and then every 60 s with no limit; ends older than 10 minutes do not count. The same waits as the
   engine: both share only the calculation of the wait. This holds from the first start: at boot a dependency can be late. The end is attended at any moment, also while a health question is open.
@@ -99,7 +100,8 @@ With the real server and engine:
 - the same while the old engine is still closing: the new one waits its turn by tries, and the guard never stops with `2`;
 - a configuration file that is wrong and an engine that ends with `2` at the start: the guard stops with `2`; a port in use: it tries again, and starts when the port is free;
 - the health says `starting` while the engine does not answer and the port is closed, then `ready`, and after SIGTERM `stopping` or nobody;
-- frozen with SIGSTOP longer than 30 s and then SIGCONT: told once, nothing killed, Ctrl-C to the group of the guard does not reach the engine, the engine alive and the held stop still held;
+- frozen with SIGSTOP longer than 30 s and then SIGCONT: told once, nothing killed, the engine alive and the held stop still held;
+- frozen and then Ctrl-C to the group of the guard: the engine does not receive it and goes on; the guard ends with `1` after its limit; the server ends, with its engine, when it wakes up, because that stop was asked for;
 - the guard killed with SIGKILL: the server goes on, a second guard watches it, and starts another when it ends; the same when that server is frozen at the start of the guard;
 - two guards at once, and a server started by hand during a wait: one server, one guard, no endless tries;
 - SIGTERM to the guard while the server runs, starts and during a wait: no process is left;
