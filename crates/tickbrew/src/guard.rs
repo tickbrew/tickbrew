@@ -1392,25 +1392,39 @@ mod tests {
         assert!(lines[2].contains("is gone"), "{lines:?}");
     }
 
+    fn wait_for_file(path: &Path, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "marker {} did not appear within {limit:?}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn the_loop_leaves_a_server_that_ignores_the_stop_and_never_kills_it() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 20", ready.display());
         let mut asked = None;
         let mut pid = 0_u32;
         let (code, lines) = looped(
             &dir.path().join("health.sock"),
-            || shell("trap '' TERM; exec sleep 20"),
+            || shell(&script),
             |line, stop| {
-                // Not opening its socket is told after the silence limit: it is running by then.
-                if line.contains("has not opened its health socket") {
+                if let Some(rest) = line.strip_prefix("started the server (process ") {
+                    pid = rest.trim_end_matches(')').parse().unwrap();
+                    // Wait until the shell has installed its SIGTERM trap.
+                    wait_for_file(&ready, Duration::from_secs(5));
                     asked = Some(Instant::now());
                     stop.try_send(()).unwrap();
                 }
-                if let Some(rest) = line.strip_prefix("started the server (process ") {
-                    pid = rest.trim_end_matches(')').parse().unwrap();
-                }
             },
         );
+        let elapsed = asked.expect("stop was requested").elapsed();
         let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
         // Time for a wrong SIGKILL to take effect. A signal to a zombie succeeds, so `waitpid` is the proof.
         std::thread::sleep(Duration::from_millis(200));
@@ -1422,7 +1436,11 @@ mod tests {
         }
         assert!(ended.is_none(), "it was not killed: {ended:?} {lines:?}");
         assert_eq!(code, 1, "{lines:?}");
-        assert!(asked.unwrap().elapsed() >= SHORT.stop_limit);
+        assert!(
+            elapsed >= SHORT.stop_limit,
+            "ended after {elapsed:?} (limit {:?}); {lines:?}",
+            SHORT.stop_limit
+        );
         assert!(
             lines
                 .last()
@@ -1453,21 +1471,27 @@ mod tests {
     #[test]
     fn the_loop_leaves_the_server_on_a_second_stop_before_the_limit() {
         let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 20", ready.display());
+        let timings = Timings {
+            stop_limit: Duration::from_secs(5),
+            ..SHORT
+        };
         let mut asked = None;
         let mut pid = 0_u32;
-        let (code, lines) = looped(
+        let (code, lines) = looped_with(
+            timings,
             &dir.path().join("health.sock"),
-            || shell("trap '' TERM; exec sleep 20"),
+            || shell(&script),
             |line, stop| {
-                // Wait for silence so the shell has installed its SIGTERM trap.
-                if line.contains("has not opened its health socket") {
+                if let Some(rest) = line.strip_prefix("started the server (process ") {
+                    pid = rest.trim_end_matches(')').parse().unwrap();
+                    // Wait until the shell has installed its SIGTERM trap.
+                    wait_for_file(&ready, Duration::from_secs(5));
                     asked = Some(Instant::now());
                     stop.try_send(()).unwrap();
                 } else if line.starts_with("stopping the server") {
                     stop.try_send(()).unwrap();
-                }
-                if let Some(rest) = line.strip_prefix("started the server (process ") {
-                    pid = rest.trim_end_matches(')').parse().unwrap();
                 }
             },
         );
@@ -1484,9 +1508,9 @@ mod tests {
         assert!(ended.is_none(), "it was not killed: {ended:?} {lines:?}");
         assert_eq!(code, 1, "{lines:?}");
         assert!(
-            elapsed < SHORT.stop_limit / 2,
+            elapsed < timings.stop_limit / 2,
             "ended after {elapsed:?} (limit {:?}); {lines:?}",
-            SHORT.stop_limit
+            timings.stop_limit
         );
         assert_eq!(
             lines.last().unwrap(),
@@ -1519,7 +1543,7 @@ mod tests {
         let mut release_rx = Some(release_rx);
         let mut listener_thread = None;
         let mut told_at = None;
-        let script = format!("exec < '{}'; exit 1", trigger.display());
+        let script = format!("timeout 30 cat '{}' >/dev/null; exit 1", trigger.display());
 
         let (code, lines) = looped_with(
             timings,
