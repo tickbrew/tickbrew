@@ -3694,9 +3694,73 @@ fn closing_stdin_during_the_startup_stops_the_engine_with_status_0() {
     );
 
     drop(engine.child.stdin.take());
-    // Shorter than the venue's connection time limit (10 s): a startup that fails by itself ends with 1.
-    let (code, err) = engine.exit(Duration::from_secs(8));
+    // Nothing is waited for: far shorter than the venue's connection time limit (10 s).
+    let (code, err) = engine.exit(Duration::from_secs(3));
     assert_eq!(code, Some(0), "{err}");
-    assert!(!locked(), "the settings file is still locked");
     assert!(!socket.exists(), "a socket file was left behind");
+    // A second engine takes the same settings file at once (a held one ends it with 1).
+    let second = std::process::Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(dir.path().join("second.sock"))
+        .arg("--settings-file")
+        .arg(&settings)
+        .arg("--exit-on-stdin-eof")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+}
+
+// An engine whose input has already ended when it starts ends with status 0 without waiting for its startup, leaves
+// no socket, command log or held settings file behind, and a wrong configuration keeps status 2.
+#[test]
+fn an_input_already_ended_stops_the_engine_with_status_0() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A venue that never answers: the startup cannot finish.
+    let venue = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", venue.local_addr().unwrap());
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&dir, "demo", 0o600);
+    let config = dir.path().join("engine-config.json");
+    std::fs::write(&config, engine_config(credentials.to_str().unwrap(), &url)).unwrap();
+    let socket = dir.path().join("engine.sock");
+    let command_log = dir.path().join("commands.ndjson");
+    let settings = dir.path().join("settings.json");
+    let run = |config: &Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--config")
+            .arg(config)
+            .arg("--command-log")
+            .arg(&command_log)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--exit-on-stdin-eof")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    let started = Instant::now();
+    let output = run(&config);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{err}");
+    assert!(!socket.exists(), "a socket file was left behind");
+    assert!(!command_log.exists(), "the command log was opened");
+    let lock = std::fs::File::open(dir.path().join("settings.json.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the settings file is still locked");
+
+    let output = run(&dir.path().join("missing.json"));
+    assert_eq!(output.status.code(), Some(2));
 }

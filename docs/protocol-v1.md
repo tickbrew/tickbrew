@@ -1089,7 +1089,8 @@ tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms 
 - `--command-log <file>`: append one NDJSON line per received command before dispatch.
 - `--exit-on-stdin-eof`: exit with status 0 when standard input reaches end of file. The input is attended from the
   first moment. Once the engine is ready it stops in order (state saved, the settings file kept until the node has
-  stopped, at most 10 s). During the startup it ends within about 5 s, with no socket opened and no command received.
+  stopped, at most 10 s). During the startup it ends at once, with no socket opened and no command received; the same
+  holds for an input that had already ended.
 - `--fault exit-after-receive`: simulation-only fault. After logging the first command, exit with status 70 without
   dispatching or answering. Used to prove the Unknown outcome.
 
