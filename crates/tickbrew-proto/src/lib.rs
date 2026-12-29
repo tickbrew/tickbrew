@@ -641,6 +641,15 @@ pub enum EngineMessage {
         run_id: String,
         accounts: Vec<AccountInfo>,
         instruments: Vec<InstrumentInfo>,
+        /// `true` when the engine was started with `--outlive-parent`; absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outlives: Option<bool>,
+        /// Wall-clock Unix epoch nanoseconds when the engine process started; absent from older engines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+        /// Lowercase hexadecimal BLAKE3 digest of the canonical engine identity; absent from older engines.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_digest: Option<String>,
     },
     /// Marks the end of the initial state replay on a connection, before any live line.
     ReplayDone,
@@ -1647,6 +1656,9 @@ mod tests {
             run_id: ID.into(),
             accounts: vec![account_info("SIM-001", "netting")],
             instruments: vec![instrument_info("SYN")],
+            outlives: None,
+            started_at: None,
+            config_digest: None,
         };
         let value: Value = serde_json::from_str(&encode_engine(&hello).unwrap()).unwrap();
         assert_eq!(
@@ -1787,6 +1799,9 @@ mod tests {
                     account_info("SIM-002", "hedging"),
                 ],
                 instruments: vec![instrument_info("SYN")],
+                outlives: None,
+                started_at: None,
+                config_digest: None,
             },
             EngineMessage::ReplayDone,
             EngineMessage::AccountUpdate {
@@ -3216,5 +3231,55 @@ mod netting_tests {
         let line = encode_engine(&with_reason).unwrap();
         assert!(line.contains(r#""reason":"stop in market""#), "{line}");
         assert_eq!(decode_engine(&line).unwrap(), with_reason);
+    }
+
+    #[test]
+    fn hello_optional_identity_fields_round_trip_and_decode_old_lines() {
+        const ID: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b6a";
+        let old = format!(
+            r#"{{"v":1,"type":"hello","engine":"tickbrew-engine","version":"0.2.0","nautilus":"0.69.0","run_id":"{ID}","accounts":[],"instruments":[]}}"#
+        );
+        let decoded = decode_engine(&old).unwrap();
+        assert_eq!(
+            decoded,
+            EngineMessage::Hello {
+                engine: "tickbrew-engine".into(),
+                version: "0.2.0".into(),
+                nautilus: "0.69.0".into(),
+                run_id: ID.into(),
+                accounts: Vec::new(),
+                instruments: Vec::new(),
+                outlives: None,
+                started_at: None,
+                config_digest: None,
+            }
+        );
+        let encoded_old = encode_engine(&decoded).unwrap();
+        assert!(!encoded_old.contains("\"outlives\""), "{encoded_old}");
+        assert!(!encoded_old.contains("\"started_at\""), "{encoded_old}");
+        assert!(!encoded_old.contains("\"config_digest\""), "{encoded_old}");
+
+        let full = EngineMessage::Hello {
+            engine: "tickbrew-engine".into(),
+            version: "0.2.0".into(),
+            nautilus: "0.69.0".into(),
+            run_id: ID.into(),
+            accounts: Vec::new(),
+            instruments: Vec::new(),
+            outlives: Some(true),
+            started_at: Some(1_765_000_000_000_000_123),
+            config_digest: Some("0123456789abcdef".into()),
+        };
+        let line = encode_engine(&full).unwrap();
+        assert!(line.contains(r#""outlives":true"#), "{line}");
+        assert!(
+            line.contains(r#""started_at":1765000000000000123"#),
+            "{line}"
+        );
+        assert!(
+            line.contains(r#""config_digest":"0123456789abcdef""#),
+            "{line}"
+        );
+        assert_eq!(decode_engine(&line).unwrap(), full);
     }
 }

@@ -38,6 +38,9 @@ fn hello(config: &EngineConfig) -> String {
         run_id: ID.into(),
         accounts: config.account_infos(),
         instruments: config.instrument_infos(),
+        outlives: None,
+        started_at: None,
+        config_digest: None,
     })
     .unwrap()
 }

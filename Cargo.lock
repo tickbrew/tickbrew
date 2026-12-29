@@ -5257,6 +5257,7 @@ dependencies = [
  "ahash",
  "anyhow",
  "async-trait",
+ "blake3",
  "nautilus-common",
  "nautilus-core",
  "nautilus-execution",

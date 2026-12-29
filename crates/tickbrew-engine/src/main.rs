@@ -9,12 +9,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let code = match tickbrew_engine::run(args).await {
+    let (result, _lock) = tickbrew_engine::run(args).await;
+    let code = match result {
         Ok(code) => code,
         Err(e) => {
             eprintln!("tickbrew-engine: {e:#}");
             1
         }
     };
+    // `_lock` stays in scope across `exit`, so the settings-file lock is released only by the OS on process exit.
     std::process::exit(code);
 }

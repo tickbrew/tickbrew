@@ -9200,3 +9200,744 @@ fn closing_stdin_after_the_startup_stops_the_engine_with_status_0() {
     drop(engine.child.stdin.take());
     assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(0));
 }
+
+fn unix_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+fn send_signal(pid: u32, signal: rustix::process::Signal) {
+    let pid = rustix::process::Pid::from_raw(pid as i32).expect("valid pid");
+    rustix::process::kill_process(pid, signal).expect("send signal");
+}
+
+fn lock_is_free(settings_path: &Path) -> bool {
+    let mut lock_name = settings_path.as_os_str().to_owned();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return true;
+    };
+    matches!(
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive),
+        Ok(())
+    )
+}
+
+#[test]
+fn outlives_v1_flag_without_exit_on_stdin_eof_is_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let output = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--outlive-parent")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--exit-on-stdin-eof"), "{stderr}");
+    assert!(!socket.exists());
+}
+
+#[test]
+fn outlives_v1_stdin_eof_after_hello_keeps_engine_and_order_alive() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let settings = dir.path().join("settings.json");
+    let script = dir.path().join("script.txt");
+    let stderr_path = dir.path().join("engine.stderr");
+    std::fs::write(&script, "100.00\n").unwrap();
+    let script_arg = format!("SYN={}", script.to_str().unwrap());
+
+    let cli = [
+        "--socket",
+        socket.to_str().unwrap(),
+        "--settings-file",
+        settings.to_str().unwrap(),
+        "--script",
+        script_arg.as_str(),
+        "--interval-ms",
+        "100",
+        "--exit-on-stdin-eof",
+        "--outlive-parent",
+    ];
+    let expected_args =
+        tickbrew_engine::args::Args::parse(cli.iter().map(std::ffi::OsString::from)).unwrap();
+    let expected_digest = tickbrew_engine::identity::config_digest(
+        &expected_args,
+        &tickbrew_proto::config::EngineConfig::dev(),
+    )
+    .unwrap();
+
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let before = unix_now_ns();
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .args(cli)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut engine = Engine { child, dir, socket };
+
+    let mut c1 = engine.client();
+    let msgs = c1.read_until(Duration::from_secs(30), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+    });
+    let after = unix_now_ns();
+    let EngineMessage::Hello {
+        run_id,
+        outlives,
+        started_at,
+        config_digest,
+        ..
+    } = msgs.first().expect("hello")
+    else {
+        panic!("expected hello first: {msgs:?}");
+    };
+    let run_id = run_id.clone();
+    assert_eq!(*outlives, Some(true), "hello must advertise outlives: true");
+    let started_at = started_at.expect("hello must carry started_at");
+    assert!(
+        before <= started_at && started_at <= after,
+        "started_at {started_at} not in [{before}, {after}]"
+    );
+    assert_eq!(config_digest.as_deref(), Some(expected_digest.as_str()));
+
+    // Place a resting order far below the market so it stays working.
+    c1.send(&submit(ID1, "SIM-001", "buy", "1", "90.00"));
+    let accepted = c1.read_until(Duration::from_secs(30), |m| {
+        kinds(m).contains(&OrderEventKind::Accepted)
+    });
+    assert!(
+        kinds(&accepted).contains(&OrderEventKind::Accepted),
+        "{accepted:?}"
+    );
+
+    // Close stdin and disconnect the first client: the engine must remain alive.
+    drop(engine.child.stdin.take());
+    drop(c1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        engine.child.try_wait().unwrap().is_none(),
+        "engine with --outlive-parent must survive stdin EOF after hello"
+    );
+
+    // A new connection sees the same run_id and the working order in replay.
+    let mut c2 = engine.client();
+    let replay = c2.read_until(Duration::from_secs(30), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::ReplayDone))
+    });
+    let EngineMessage::Hello {
+        run_id: run_id_2,
+        outlives: outlives_2,
+        started_at: started_at_2,
+        config_digest: digest_2,
+        ..
+    } = replay.first().expect("second hello")
+    else {
+        panic!("expected hello on second connection: {replay:?}");
+    };
+    assert_eq!(run_id_2, &run_id);
+    assert_eq!(*outlives_2, Some(true));
+    assert_eq!(*started_at_2, Some(started_at));
+    assert_eq!(digest_2.as_deref(), Some(expected_digest.as_str()));
+    assert!(
+        replay.iter().any(|m| matches!(
+            m,
+            EngineMessage::OrderSnapshot {
+                command_id,
+                status: OrderStatus::Accepted,
+                ..
+            } if command_id == ID1
+        )),
+        "working order must still be replayed after stdin EOF: {replay:?}"
+    );
+    drop(c2);
+
+    // Stop cleanly with SIGTERM and inspect the stderr log.
+    send_signal(pid, rustix::process::Signal::TERM);
+    assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(0));
+    assert!(!engine.socket.exists());
+    assert!(lock_is_free(&settings));
+
+    let log = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.contains(&pid.to_string()) && l.contains(&run_id)),
+        "startup log line must include pid {pid} and run_id {run_id}: {log}"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.to_ascii_lowercase().contains("standard input"))
+            .count(),
+        1,
+        "stdin EOF after bind must be logged once: {log}"
+    );
+    assert!(
+        !log.contains(&expected_digest),
+        "config_digest must never be logged: {log}"
+    );
+
+    // Without --outlive-parent: `outlives` is absent and stdin EOF still stops the engine with 0.
+    let dir2 = tempfile::tempdir().unwrap();
+    let socket2 = dir2.path().join("engine.sock");
+    let cli2 = ["--socket", socket2.to_str().unwrap(), "--exit-on-stdin-eof"];
+    let args2 =
+        tickbrew_engine::args::Args::parse(cli2.iter().map(std::ffi::OsString::from)).unwrap();
+    let digest2 = tickbrew_engine::identity::config_digest(
+        &args2,
+        &tickbrew_proto::config::EngineConfig::dev(),
+    )
+    .unwrap();
+    let before2 = unix_now_ns();
+    let child2 = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .args(cli2)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut engine2 = Engine {
+        child: child2,
+        dir: dir2,
+        socket: socket2,
+    };
+    let mut c3 = engine2.client();
+    let msgs2 = c3.read_until(Duration::from_secs(30), |m| {
+        m.iter().any(|x| matches!(x, EngineMessage::Quote { .. }))
+    });
+    let after2 = unix_now_ns();
+    let EngineMessage::Hello {
+        outlives: outlives_plain,
+        started_at: started_at_plain,
+        config_digest: digest_plain,
+        ..
+    } = msgs2.first().expect("plain hello")
+    else {
+        panic!("{msgs2:?}");
+    };
+    assert_eq!(
+        *outlives_plain, None,
+        "without --outlive-parent, outlives is absent"
+    );
+    let started_at_plain = started_at_plain.expect("plain engine sends started_at");
+    assert!(before2 <= started_at_plain && started_at_plain <= after2);
+    assert_eq!(digest_plain.as_deref(), Some(digest2.as_str()));
+    drop(c3);
+    drop(engine2.child.stdin.take());
+    assert_eq!(engine2.wait_exit(Duration::from_secs(20)), Some(0));
+    assert!(!engine2.socket.exists());
+}
+
+fn mkfifo(path: &Path) {
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("create fifo");
+}
+
+#[test]
+fn outlives_v1_stdin_eof_during_startup_exits_0_with_no_socket() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // Both cases pass `--script SYN=<fifo>` with nobody writing to the FIFO, so `setup` blocks
+    // reading the script after taking the settings lock instead of racing with node startup.
+
+    // 1. Stdin already closed at spawn.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let settings = dir.path().join("settings.json");
+        let fifo = dir.path().join("script.fifo");
+        mkfifo(&fifo);
+        let script_arg = format!("SYN={}", fifo.to_str().unwrap());
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--script")
+            .arg(&script_arg)
+            .arg("--exit-on-stdin-eof")
+            .arg("--outlive-parent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut engine = Engine { child, dir, socket };
+        assert_eq!(engine.wait_exit(Duration::from_secs(5)), Some(0));
+        assert!(
+            !engine.socket.exists(),
+            "no socket file must be left behind"
+        );
+        assert!(lock_is_free(&settings));
+    }
+
+    // 2. Stdin closed while `setup` is blocked reading the script FIFO (settings lock already held).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let settings = dir.path().join("settings.json");
+        let fifo = dir.path().join("script.fifo");
+        mkfifo(&fifo);
+        let script_arg = format!("SYN={}", fifo.to_str().unwrap());
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--script")
+            .arg(&script_arg)
+            .arg("--exit-on-stdin-eof")
+            .arg("--outlive-parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut engine = Engine { child, dir, socket };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while lock_is_free(&settings) {
+            assert!(
+                Instant::now() < deadline,
+                "engine never acquired settings lock"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!engine.socket.exists());
+        drop(engine.child.stdin.take());
+        assert_eq!(engine.wait_exit(Duration::from_secs(5)), Some(0));
+        assert!(
+            !engine.socket.exists(),
+            "no socket file must be left behind"
+        );
+        assert!(lock_is_free(&settings));
+    }
+}
+
+#[test]
+fn outlives_v1_sigterm_and_sigint_orderly_stop_with_nonreading_client_and_alone() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+        for keep_nonreading_client in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("engine.sock");
+            let settings = dir.path().join("settings.json");
+            let cmd_log = dir.path().join("commands.jsonl");
+            let script = dir.path().join("script.txt");
+            std::fs::write(&script, "100.00\n").unwrap();
+            let script_arg = format!("SYN={}", script.to_str().unwrap());
+
+            let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+                .arg("--socket")
+                .arg(&socket)
+                .arg("--settings-file")
+                .arg(&settings)
+                .arg("--command-log")
+                .arg(&cmd_log)
+                .arg("--script")
+                .arg(&script_arg)
+                .arg("--interval-ms")
+                .arg("25")
+                .arg("--exit-on-stdin-eof")
+                .arg("--outlive-parent")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let mut engine = Engine { child, dir, socket };
+
+            let mut client = engine.client();
+            client.expect_hello_and_first_quote();
+            client.send(&submit(ID1, "SIM-001", "buy", "1", "90.00"));
+            let accepted = client.read_until(Duration::from_secs(30), |m| {
+                kinds(m).contains(&OrderEventKind::Accepted)
+            });
+            assert!(kinds(&accepted).contains(&OrderEventKind::Accepted));
+
+            // Either keep the client connected without reading, or disconnect before signaling.
+            let _held_client = if keep_nonreading_client {
+                Some(client)
+            } else {
+                drop(client);
+                None
+            };
+
+            send_signal(pid, signal);
+            // A second signal during shutdown must change nothing.
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(pid as i32).unwrap(),
+                signal,
+            );
+
+            assert_eq!(
+                engine.wait_exit(Duration::from_secs(20)),
+                Some(0),
+                "signal={signal:?} nonreading={keep_nonreading_client}"
+            );
+            assert!(
+                !engine.socket.exists(),
+                "socket must be removed: signal={signal:?} nonreading={keep_nonreading_client}"
+            );
+            assert!(
+                lock_is_free(&settings),
+                "settings lock must be free after exit: signal={signal:?}"
+            );
+
+            // The command log records only client commands received over the socket, so this proves
+            // only that no client `cancel_order` or `close_position` command was logged. It does
+            // not prove that internal shutdown (`stop_node`) left the working order uncanceled in
+            // NautilusTrader; proving that with the real engine requires restarting a second engine
+            // over the same `cache_database`, which is tested in `tests/cache_database.rs`.
+            let logged = std::fs::read_to_string(&cmd_log).unwrap();
+            let lines: Vec<&str> = logged.lines().collect();
+            assert_eq!(lines.len(), 1, "only submit_order may be logged: {logged}");
+            assert!(lines[0].contains("submit_order"), "{logged}");
+            assert!(!logged.contains("cancel_order"), "{logged}");
+            assert!(!logged.contains("close_position"), "{logged}");
+        }
+    }
+}
+
+#[test]
+fn outlives_v1_sigterm_and_sigint_during_startup_and_replaced_socket() {
+    use std::os::unix::fs::MetadataExt;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. SIGTERM and SIGINT while `setup` is blocked reading `--script SYN=<fifo>` (settings lock
+    // already held, no writer on the FIFO, so the engine cannot reach node startup).
+    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let settings = dir.path().join("settings.json");
+        let fifo = dir.path().join("script.fifo");
+        mkfifo(&fifo);
+        let script_arg = format!("SYN={}", fifo.to_str().unwrap());
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--script")
+            .arg(&script_arg)
+            .arg("--exit-on-stdin-eof")
+            .arg("--outlive-parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut engine = Engine { child, dir, socket };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while lock_is_free(&settings) {
+            assert!(
+                Instant::now() < deadline,
+                "engine never acquired settings lock ({signal:?})"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            !engine.socket.exists(),
+            "socket should not exist while blocked in setup ({signal:?})"
+        );
+        send_signal(pid, signal);
+        assert_eq!(
+            engine.wait_exit(Duration::from_secs(5)),
+            Some(0),
+            "signal={signal:?}"
+        );
+        assert!(!engine.socket.exists(), "signal={signal:?}");
+        assert!(lock_is_free(&settings), "signal={signal:?}");
+    }
+
+    // 2. A socket file replaced by another before the stop is not removed.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let settings = dir.path().join("settings.json");
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--settings-file")
+            .arg(&settings)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut engine = Engine { child, dir, socket };
+        engine.client().expect_hello_and_first_quote();
+
+        // Replace the socket path with another socket (different inode).
+        std::fs::remove_file(&engine.socket).unwrap();
+        let replacement = std::os::unix::net::UnixListener::bind(&engine.socket).unwrap();
+        let replacement_meta = std::fs::symlink_metadata(&engine.socket).unwrap();
+        let expected_id = (replacement_meta.dev(), replacement_meta.ino());
+
+        send_signal(pid, rustix::process::Signal::TERM);
+        assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(0));
+
+        let after_meta =
+            std::fs::symlink_metadata(&engine.socket).expect("replaced socket must not be removed");
+        assert_eq!((after_meta.dev(), after_meta.ino()), expected_id);
+        drop(replacement);
+    }
+}
+
+#[test]
+fn outlives_v1_stop_during_node_startup_exits_0_with_no_socket() {
+    use std::net::TcpListener;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        StdinEof,
+        Sigterm,
+        Sigint,
+    }
+
+    // Point `cache_database` at a local TCP listener that accepts and stays silent: `setup` does
+    // not touch Redis, so once `accept` returns a socket the engine is guaranteed to be inside
+    // node startup before `ready` and before socket bind.
+    for trigger in [Trigger::StdinEof, Trigger::Sigterm, Trigger::Sigint] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("engine.sock");
+        let settings = dir.path().join("settings.json");
+        let config_path = dir.path().join("config.json");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut cfg = tickbrew_proto::config::EngineConfig::dev();
+        cfg.cache_database = Some(tickbrew_proto::config::CacheDatabaseConfig {
+            kind: "redis".into(),
+            host: "127.0.0.1".into(),
+            port,
+        });
+        std::fs::write(&config_path, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--exit-on-stdin-eof")
+            .arg("--outlive-parent")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut engine = Engine { child, dir, socket };
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let _silent_peer = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "node never connected to silent cache_database listener ({trigger:?})"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        assert!(!lock_is_free(&settings), "settings lock must be held");
+        assert!(
+            !engine.socket.exists(),
+            "socket must not exist during node startup ({trigger:?})"
+        );
+
+        match trigger {
+            Trigger::StdinEof => drop(engine.child.stdin.take()),
+            Trigger::Sigterm => send_signal(pid, rustix::process::Signal::TERM),
+            Trigger::Sigint => send_signal(pid, rustix::process::Signal::INT),
+        }
+
+        assert_eq!(
+            engine.wait_exit(Duration::from_secs(5)),
+            Some(0),
+            "trigger={trigger:?}"
+        );
+        assert!(!engine.socket.exists(), "trigger={trigger:?}");
+        assert!(lock_is_free(&settings), "trigger={trigger:?}");
+    }
+}
+
+#[test]
+fn outlives_v1_settings_lock_stays_held_after_run_returns() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let settings = dir.path().join("settings.json");
+    let script = dir.path().join("script.txt");
+    std::fs::write(&script, "100.00\n").unwrap();
+
+    let args = tickbrew_engine::args::Args::parse(
+        [
+            "--socket",
+            socket.to_str().unwrap(),
+            "--settings-file",
+            settings.to_str().unwrap(),
+            "--script",
+            &format!("SYN={}", script.to_str().unwrap()),
+            "--interval-ms",
+            "100",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from),
+    )
+    .unwrap();
+
+    // Connect once the socket is bound, then send SIGTERM to this process so `run` executes a full
+    // orderly stop (stops the node, removes the socket) and returns `(Ok(0), Some(lock))`.
+    let probe_socket = socket.clone();
+    let self_pid = std::process::id();
+    let trigger = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            if let Ok(s) = UnixStream::connect(&probe_socket) {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "in-process engine never bound socket"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read hello");
+        assert!(line.contains(r#""type":"hello""#), "{line}");
+        drop(reader);
+        send_signal(self_pid, rustix::process::Signal::TERM);
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (result, lock) = rt.block_on(tickbrew_engine::run(args));
+    trigger.join().unwrap();
+
+    assert_eq!(result.unwrap(), 0);
+    assert!(lock.is_some(), "run must return the held SettingsLock");
+    assert!(!socket.exists(), "run removes the socket before returning");
+    // `flock` is per open file description, so a fresh open fails with EWOULDBLOCK while `lock`
+    // is alive. The binaries keep this guard across `std::process::exit`, so the OS releases it
+    // only when the process exits (the window between `run` returning and `exit` cannot be
+    // observed from outside the binary).
+    assert!(
+        !lock_is_free(&settings),
+        "settings lock must remain held after run returns"
+    );
+    drop(lock);
+    assert!(
+        lock_is_free(&settings),
+        "settings lock must be released once the returned guard is dropped"
+    );
+}
+
+#[test]
+fn outlives_v1_sigterm_during_setup_preserves_invalid_config_exit_2() {
+    use std::io::Read;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let fifo = dir.path().join("config.fifo");
+    mkfifo(&fifo);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--config")
+        .arg(&fifo)
+        .arg("--exit-on-stdin-eof")
+        .arg("--outlive-parent")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut engine = Engine { child, dir, socket };
+
+    // Wait until `setup` has opened the config FIFO for reading (`O_WRONLY | O_NONBLOCK` returns
+    // `ENXIO` until a reader is present), which guarantees signal handlers are already installed
+    // and `setup` is blocked reading `--config`.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut writer: std::fs::File = loop {
+        match rustix::fs::open(
+            &fifo,
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(rustix::io::Errno::NXIO) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "engine never opened config FIFO during setup"
+                );
+                assert!(
+                    engine.child.try_wait().unwrap().is_none(),
+                    "engine exited before opening config FIFO"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("open config FIFO for write: {e}"),
+        }
+    };
+
+    // Send SIGTERM (and a second SIGTERM right after) while `setup` is blocked reading the FIFO.
+    send_signal(pid, rustix::process::Signal::TERM);
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(pid as i32).unwrap(),
+        rustix::process::Signal::TERM,
+    );
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Feed invalid JSON just after the signal, well within the 1 s setup stop grace window.
+    let _ = writer.write_all(b"{invalid json\n");
+    drop(writer);
+
+    assert_eq!(engine.wait_exit(Duration::from_secs(5)), Some(2));
+    assert!(!engine.socket.exists());
+
+    let mut stderr = String::new();
+    engine
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("parsing"),
+        "expected config parse diagnostic on stderr: {stderr}"
+    );
+}

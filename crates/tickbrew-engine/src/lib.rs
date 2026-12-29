@@ -8,6 +8,7 @@ compile_error!("tickbrew-engine v1 requires a Unix target (Unix domain sockets)"
 
 pub mod args;
 mod catch_up;
+pub mod identity;
 pub mod netting;
 mod netting_algorithm;
 pub mod node;
@@ -16,13 +17,62 @@ pub mod settings;
 pub mod synth;
 pub mod virtual_position;
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::Context;
 use args::Args;
 use synth::{Grid, QuoteSource};
 use tickbrew_proto::config::EngineConfig;
 use tokio::sync::{mpsc, oneshot};
+
+type SetupOutcome = Result<Result<Setup, anyhow::Error>, String>;
+
+/// Maximum time to wait for `setup` after a stop signal or stdin EOF arrives while `setup` is
+/// still running: long enough for normal file/configuration validation to finish and report a
+/// configuration (2) or startup I/O (1) error instead of masking it as 0, while short enough that
+/// a blocked path (such as a FIFO with no writer) still exits promptly with 0.
+const SETUP_STOP_GRACE: Duration = Duration::from_secs(1);
+
+#[allow(dead_code)]
+enum HeldLock {
+    PendingSetup(oneshot::Receiver<SetupOutcome>),
+    Settings(settings::SettingsStore),
+    Shared(Arc<server::Shared>),
+}
+
+/// Holds the settings-file lock alive until dropped (or until `std::process::exit` terminates the
+/// process). Callers of [`run`] keep this value in scope across `std::process::exit`.
+pub struct SettingsLock(#[allow(dead_code)] HeldLock);
+
+impl SettingsLock {
+    fn from_pending_setup(rx: oneshot::Receiver<SetupOutcome>) -> Self {
+        Self(HeldLock::PendingSetup(rx))
+    }
+
+    fn from_settings(settings: settings::SettingsStore) -> Self {
+        Self(HeldLock::Settings(settings))
+    }
+
+    fn from_shared(shared: Arc<server::Shared>) -> Self {
+        Self(HeldLock::Shared(shared))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinState {
+    BeforeBind,
+    EofBeforeBind,
+    Bound,
+}
+
+fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
 
 /// Returns `true` when an I/O error requires human intervention (exit status 2) rather than a
 /// transient condition that may pass by itself (exit status 1).
@@ -157,40 +207,142 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     }))
 }
 
-/// Runs the engine until it must exit and returns the process exit status.
-pub async fn run(args: Args) -> anyhow::Result<i32> {
+/// Runs the engine until it must exit and returns the process exit status together with the
+/// settings-file lock guard, which callers keep alive across `std::process::exit`.
+pub async fn run(args: Args) -> (anyhow::Result<i32>, Option<SettingsLock>) {
+    let started_at = unix_now_ns();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+
+    // SIGTERM and SIGINT are attended from the very start of `run` and reuse the exit channel.
+    // The task stays alive through `stop_node` so extra signals during shutdown change nothing.
+    let (mut sigterm, mut sigint) = match (
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("installing SIGTERM handler"),
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .context("installing SIGINT handler"),
+    ) {
+        (Ok(t), Ok(i)) => (t, i),
+        (Err(e), _) | (_, Err(e)) => return (Err(e), None),
+    };
+    let sig_tx = exit_tx.clone();
+    let signal_task = tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                s = sigterm.recv() => s,
+                s = sigint.recv() => s,
+            };
+            if received.is_none() {
+                break;
+            }
+            let _ = sig_tx.send(0);
+        }
+    });
+
     // The end of the input is attended from the start: a parent that dies while the engine starts must not leave it
-    // holding the settings file for as long as the startup takes.
+    // holding the settings file for as long as the startup takes. With `--outlive-parent`, EOF stops the engine
+    // only until the socket is bound; the single decision lives behind `lifeline`.
+    let lifeline = args
+        .outlive_parent
+        .then(|| Arc::new(Mutex::new(StdinState::BeforeBind)));
     if args.exit_on_stdin_eof {
         // A plain thread: a blocking read on stdin must not hold up the runtime.
         let eof_tx = exit_tx.clone();
+        let lifeline = lifeline.clone();
         std::thread::spawn(move || {
             drain_until_eof(std::io::stdin());
-            let _ = eof_tx.send(0);
+            if let Some(lifeline) = lifeline {
+                let mut state = lifeline.lock().unwrap_or_else(|e| e.into_inner());
+                match *state {
+                    StdinState::BeforeBind => {
+                        *state = StdinState::EofBeforeBind;
+                        drop(state);
+                        let _ = eof_tx.send(0);
+                    }
+                    StdinState::Bound => {
+                        drop(state);
+                        eprintln!("tickbrew-engine: standard input closed; outliving parent");
+                    }
+                    StdinState::EofBeforeBind => {}
+                }
+            } else {
+                let _ = eof_tx.send(0);
+            }
         });
     }
+    // Run blocking file I/O (`setup`) on a detached OS thread (never `spawn_blocking`, which would
+    // be joined on runtime shutdown). If a signal or stdin EOF arrives while `setup` is running,
+    // wait at most `SETUP_STOP_GRACE` for its outcome so configuration (2) and startup I/O (1)
+    // errors are preserved, while a blocked path (such as a `--config`, settings, or `--script`
+    // FIFO) still exits with 0. Extra signals during that wait are drained by `signal_task`.
+    let (setup_tx, mut setup_rx) = oneshot::channel();
+    let setup_args = args.clone();
+    std::thread::spawn(move || {
+        let _ = setup_tx.send(setup(&setup_args));
+    });
+    let (stopped_during_setup, setup_result) = tokio::select! {
+        biased;
+        _ = exit_rx.recv() => {
+            match tokio::time::timeout(SETUP_STOP_GRACE, &mut setup_rx).await {
+                Ok(res) => (true, res),
+                Err(_) => {
+                    signal_task.abort();
+                    return (Ok(0), Some(SettingsLock::from_pending_setup(setup_rx)));
+                }
+            }
+        }
+        res = &mut setup_rx => (false, res),
+    };
     let Setup {
         settings,
         config,
         sources,
         ctrader,
-    } = match setup(&args) {
-        Ok(setup) => setup?,
-        Err(message) => {
+    } = match setup_result {
+        Ok(Ok(Ok(setup))) => {
+            if stopped_during_setup {
+                signal_task.abort();
+                return (Ok(0), Some(SettingsLock::from_settings(setup.settings)));
+            }
+            setup
+        }
+        Ok(Ok(Err(e))) => {
+            signal_task.abort();
+            return (Err(e), None);
+        }
+        Ok(Err(message)) => {
             eprintln!("tickbrew-engine: {message}");
-            return Ok(2);
+            signal_task.abort();
+            return (Ok(2), None);
+        }
+        Err(_) => {
+            signal_task.abort();
+            return (
+                Err(anyhow::anyhow!("setup thread ended unexpectedly")),
+                None,
+            );
         }
     };
-    // An input already reported as ended starts nothing; one reported a moment later ends the startup below.
-    if exit_rx.try_recv().is_ok() {
-        return Ok(0);
-    }
+    let config_digest =
+        match identity::config_digest(&args, &config).context("computing engine config digest") {
+            Ok(digest) => digest,
+            Err(e) => {
+                signal_task.abort();
+                return (Err(e), Some(SettingsLock::from_settings(settings)));
+            }
+        };
     // A live engine or a non-socket file at the path fails fast, before the node is started; the socket itself is
     // bound only once the node is ready, so a startup failure leaves no socket file behind and a Gateway never
     // waits in the backlog for a `hello` the node is not ready to send.
-    server::check_free(&args.socket)
-        .with_context(|| format!("binding {}", args.socket.display()))?;
+    if let Err(e) = server::check_free(&args.socket)
+        .with_context(|| format!("binding {}", args.socket.display()))
+    {
+        signal_task.abort();
+        return (Err(e), Some(SettingsLock::from_settings(settings)));
+    }
+    if exit_rx.try_recv().is_ok() {
+        signal_task.abort();
+        return (Ok(0), Some(SettingsLock::from_settings(settings)));
+    }
     let commands = node::Commands::default();
     let mut node = node::spawn(
         node::NodeConfig {
@@ -200,49 +352,149 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             sources,
             interval: Duration::from_millis(args.interval_ms),
         },
-        std::sync::Arc::clone(&commands),
+        Arc::clone(&commands),
     );
     let ready = tokio::select! {
         // A startup that is done goes on to the ordinary stop, below.
         biased;
         ready = &mut node.ready => ready,
-        // The end of the input during the startup. The node reads no command before it is ready, and nothing was
-        // received: return at once, and the end of the process ends the node, as a kill does. Waiting would only
-        // keep the settings file and leave the node time to act.
-        _ = exit_rx.recv() => return Ok(0),
+        // Stdin EOF or SIGTERM/SIGINT during the startup. The node reads no command before it is ready, and
+        // nothing was received: return at once, and the end of the process ends the node, as a kill does.
+        _ = exit_rx.recv() => {
+            signal_task.abort();
+            return (Ok(0), Some(SettingsLock::from_settings(settings)));
+        }
     };
     match ready {
         Ok(Ok(())) => {}
         Ok(Err(node::ReadyError::Configuration(message))) => {
             eprintln!("tickbrew-engine: {message}");
             let _ = tokio::time::timeout(Duration::from_secs(5), &mut node.finished).await;
-            return Ok(2);
+            signal_task.abort();
+            return (Ok(2), Some(SettingsLock::from_settings(settings)));
         }
-        Ok(Err(node::ReadyError::Startup(e))) => anyhow::bail!("node failed to start: {e}"),
-        Err(_) => anyhow::bail!("node thread ended before it was ready"),
+        Ok(Err(node::ReadyError::Startup(e))) => {
+            signal_task.abort();
+            return (
+                Err(anyhow::anyhow!("node failed to start: {e}")),
+                Some(SettingsLock::from_settings(settings)),
+            );
+        }
+        Err(_) => {
+            signal_task.abort();
+            return (
+                Err(anyhow::anyhow!("node thread ended before it was ready")),
+                Some(SettingsLock::from_settings(settings)),
+            );
+        }
     }
-    // The input ended as the startup did: the node stops in order, with no command log and no socket opened, and
-    // the settings file stays locked (`settings` lives) until it has.
+    // Stdin EOF or a signal arrived as the startup finished: the node stops in order, with no command log and no
+    // socket opened, and the settings file stays locked (`settings` lives) until the process exits.
     if exit_rx.try_recv().is_ok() {
         stop_node(&node.commands, &mut node.finished).await;
-        return Ok(0);
+        signal_task.abort();
+        return (Ok(0), Some(SettingsLock::from_settings(settings)));
     }
     // The command log is opened before the socket is bound: an unopenable log path exits with an error and leaves
-    // no socket file behind.
-    let shared = server::Shared::new(
+    // no socket file behind. Opening runs on a detached OS thread so a blocking path (such as a FIFO) cannot
+    // stall SIGTERM/SIGINT or stdin EOF.
+    let command_log = match args.command_log.clone() {
+        Some(path) => {
+            let (log_tx, log_rx) = oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = log_tx.send(server::open_command_log(&path));
+            });
+            let opened = tokio::select! {
+                biased;
+                _ = exit_rx.recv() => {
+                    stop_node(&node.commands, &mut node.finished).await;
+                    signal_task.abort();
+                    return (Ok(0), Some(SettingsLock::from_settings(settings)));
+                }
+                res = log_rx => res,
+            };
+            match opened {
+                Ok(Ok(file)) => Some(file),
+                Ok(Err(e)) => {
+                    stop_node(&node.commands, &mut node.finished).await;
+                    signal_task.abort();
+                    return (
+                        Err(anyhow::Error::new(e).context("opening the command log")),
+                        Some(SettingsLock::from_settings(settings)),
+                    );
+                }
+                Err(_) => {
+                    stop_node(&node.commands, &mut node.finished).await;
+                    signal_task.abort();
+                    return (
+                        Err(anyhow::anyhow!("command log thread ended unexpectedly")),
+                        Some(SettingsLock::from_settings(settings)),
+                    );
+                }
+            }
+        }
+        None => None,
+    };
+    let shared = server::Shared::with_command_log(
         config,
         node.commands.clone(),
         commands,
-        args.command_log.as_deref(),
+        command_log,
         args.fault,
         exit_tx,
-    )
-    .context("opening the command log")?;
+    );
     shared.install_settings(settings);
-    let listener =
-        server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
+    shared.set_identity(args.outlive_parent, started_at, config_digest);
 
-    let forward_shared = std::sync::Arc::clone(&shared);
+    if exit_rx.try_recv().is_ok() {
+        stop_node(&node.commands, &mut node.finished).await;
+        signal_task.abort();
+        return (Ok(0), Some(SettingsLock::from_shared(shared)));
+    }
+
+    // Single decision point for `--outlive-parent`: either stdin ended before bind (no socket is bound, orderly
+    // stop) or the socket is bound and served (any stdin EOF during or after bind is logged once and ignored).
+    let bound = if let Some(lifeline) = &lifeline {
+        let mut state = lifeline.lock().unwrap_or_else(|e| e.into_inner());
+        if *state == StdinState::EofBeforeBind {
+            Ok(None)
+        } else {
+            match server::bind_with_id(&args.socket)
+                .with_context(|| format!("binding {}", args.socket.display()))
+            {
+                Ok(bound) => {
+                    *state = StdinState::Bound;
+                    Ok(Some(bound))
+                }
+                Err(e) => Err(e),
+            }
+        }
+    } else {
+        server::bind_with_id(&args.socket)
+            .with_context(|| format!("binding {}", args.socket.display()))
+            .map(Some)
+    };
+    let (listener, socket_id) = match bound {
+        Ok(Some(bound)) => bound,
+        Ok(None) => {
+            stop_node(&node.commands, &mut node.finished).await;
+            signal_task.abort();
+            return (Ok(0), Some(SettingsLock::from_shared(shared)));
+        }
+        Err(e) => {
+            stop_node(&node.commands, &mut node.finished).await;
+            signal_task.abort();
+            return (Err(e), Some(SettingsLock::from_shared(shared)));
+        }
+    };
+
+    eprintln!(
+        "tickbrew-engine: listening pid={} run_id={}",
+        std::process::id(),
+        shared.run_id()
+    );
+
+    let forward_shared = Arc::clone(&shared);
     let mut output = node.output;
     // What the node announced before it was ready (the cTrader account) is known to the server before the first
     // connection can send a command, whatever order the tasks run in.
@@ -254,13 +506,10 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             forward_shared.forward_report(msg);
         }
     });
-    let acceptor = tokio::spawn(server::accept_loop(
-        listener,
-        std::sync::Arc::clone(&shared),
-    ));
+    let acceptor = tokio::spawn(server::accept_loop(listener, Arc::clone(&shared)));
 
-    // A stop the operator asked for (ctrl-c, stdin EOF) lets the node stop itself: state saved, cache database
-    // closed. A failure or an injected fault does not wait.
+    // A stop the operator asked for (SIGTERM, SIGINT, or stdin EOF without `--outlive-parent`) lets the node
+    // stop itself: state saved, cache database closed. A failure or an injected fault does not wait.
     let mut graceful = false;
     let result = tokio::select! {
         code = exit_rx.recv() => {
@@ -272,10 +521,6 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
             Ok(Err(e)) => Err(anyhow::anyhow!("node stopped: {e}")),
             Err(_) => Err(anyhow::anyhow!("node thread vanished")),
         },
-        signal = tokio::signal::ctrl_c() => {
-            graceful = true;
-            signal.map(|()| 0).context("waiting for ctrl-c")
-        },
     };
     acceptor.abort();
     forwarder.abort();
@@ -283,10 +528,12 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     let _ = forwarder.await;
     if graceful {
         stop_node(&node.commands, &mut node.finished).await;
+        server::remove_if_same(&args.socket, socket_id);
     }
-    // Keep the settings file lock through the node's graceful shutdown wait.
-    drop(shared);
-    result
+    signal_task.abort();
+    // Return `shared` inside `SettingsLock` instead of dropping it here so the settings-file lock stays held
+    // until the process itself terminates.
+    (result, Some(SettingsLock::from_shared(shared)))
 }
 
 /// Lets the node stop itself (state saved, cache database closed) and waits for it, at most 10 s.

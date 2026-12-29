@@ -1814,6 +1814,9 @@ mod tests {
             run_id: run_id.into(),
             accounts: cfg.account_infos(),
             instruments: cfg.instrument_infos(),
+            outlives: None,
+            started_at: None,
+            config_digest: None,
         })
         .unwrap()
     }

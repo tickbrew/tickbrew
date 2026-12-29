@@ -376,6 +376,9 @@ fn foreign_engine_during_wait_is_never_connected_to_and_answers_carry_no_path() 
             .filter(|a| a.account == "SIM-001")
             .collect(),
         instruments: cfg.instrument_infos(),
+        outlives: None,
+        started_at: None,
+        config_digest: None,
     })
     .unwrap();
     let done = encode_engine(&EngineMessage::ReplayDone).unwrap();

@@ -25,11 +25,14 @@ pub struct Args {
     /// Exit (status 0) when standard input reaches EOF: the supervisor holds the write end of the pipe, so
     /// the engine never outlives it, even after a SIGKILL.
     pub exit_on_stdin_eof: bool,
+    /// Valid only with `--exit-on-stdin-eof`: standard input EOF stops the engine only until the socket is
+    /// bound; afterwards it is logged once and ignored so the engine outlives its parent.
+    pub outlive_parent: bool,
 }
 
 pub const USAGE: &str = "usage: tickbrew-engine --socket <path> [--config <file>] [--seed <u64>] [--interval-ms <ms>]\n\
                          \x20                      [--script <symbol>=<file>]... [--command-log <file>]\n\
-                         \x20                      [--fault exit-after-receive] [--exit-on-stdin-eof] [--settings-file <file>]";
+                         \x20                      [--fault exit-after-receive] [--exit-on-stdin-eof [--outlive-parent]] [--settings-file <file>]";
 
 impl Args {
     /// Parses arguments (without the program name).
@@ -46,6 +49,7 @@ impl Args {
             command_log: None,
             fault: None,
             exit_on_stdin_eof: false,
+            outlive_parent: false,
         };
         while let Some(flag) = it.next() {
             let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -72,6 +76,7 @@ impl Args {
                     }
                 }
                 "--exit-on-stdin-eof" => out.exit_on_stdin_eof = true,
+                "--outlive-parent" => out.outlive_parent = true,
                 "--config" => out.config = Some(PathBuf::from(value("--config")?)),
                 "--script" => {
                     // Split at the first `=` in the raw bytes: only the symbol must be UTF-8, the file path may not.
@@ -110,6 +115,9 @@ impl Args {
             }
         }
         out.socket = socket.ok_or("--socket is required")?;
+        if out.outlive_parent && !out.exit_on_stdin_eof {
+            return Err("--outlive-parent requires --exit-on-stdin-eof".into());
+        }
         Ok(out)
     }
 }
@@ -224,5 +232,25 @@ mod settings_tests {
                 .contains("--settings-file")
         );
         assert!(USAGE.contains("--settings-file <file>"));
+    }
+
+    #[test]
+    fn outlive_parent_requires_exit_on_stdin_eof() {
+        let err = Args::parse(["--socket", "s", "--outlive-parent"].map(OsString::from))
+            .expect_err("--outlive-parent alone must be a usage error");
+        assert!(err.contains("--exit-on-stdin-eof"), "{err}");
+
+        let ok = Args::parse(
+            ["--socket", "s", "--exit-on-stdin-eof", "--outlive-parent"].map(OsString::from),
+        )
+        .expect("--outlive-parent with --exit-on-stdin-eof must parse");
+        assert!(ok.exit_on_stdin_eof);
+        assert!(ok.outlive_parent);
+        assert!(
+            !Args::parse(["--socket", "s", "--exit-on-stdin-eof"].map(OsString::from))
+                .unwrap()
+                .outlive_parent
+        );
+        assert!(USAGE.contains("--outlive-parent"));
     }
 }

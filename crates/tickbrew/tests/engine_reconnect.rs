@@ -340,6 +340,9 @@ fn open_watches_of_simulated_and_ctrader_links_through_loss_replay_and_return() 
         run_id: "11111111-1111-4111-8111-111111111111".into(),
         accounts: EngineConfig::dev().account_infos(),
         instruments: EngineConfig::dev().instrument_infos(),
+        outlives: None,
+        started_at: None,
+        config_digest: None,
     })
     .unwrap();
     let ct_announce = encode_engine(&EngineMessage::AccountUpdate {

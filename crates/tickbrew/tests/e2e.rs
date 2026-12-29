@@ -459,6 +459,9 @@ impl Stub {
                 run_id: "00000000-0000-4000-8000-000000000001".into(),
                 accounts: EngineConfig::dev().account_infos(),
                 instruments: EngineConfig::dev().instrument_infos(),
+                outlives: None,
+                started_at: None,
+                config_digest: None,
             };
             writeln!(writer, "{}", encode_engine(&hello).unwrap()).unwrap();
             writeln!(
