@@ -9117,3 +9117,65 @@ fn a_repeat_of_a_started_command_that_arrives_expired_is_a_duplicate() {
         );
     }
 }
+
+/// Runs an engine that must end by itself; returns its exit status and standard error.
+fn exit_and_stderr_of(socket: &Path, settings: &Path) -> (Option<i32>, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(socket)
+        .arg("--settings-file")
+        .arg(settings)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let code = exit_code_of(child);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut stderr, &mut text).unwrap();
+    (code, text)
+}
+
+#[test]
+fn a_settings_file_in_use_exits_1_and_a_broken_one_exits_2() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+    let first = Engine::spawn_in(dir, &["--settings-file", settings.to_str().unwrap()]);
+    let mut client = first.client();
+    let second_socket = first.path("second.sock");
+
+    let (code, stderr) = exit_and_stderr_of(&second_socket, &settings);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("in use by another engine"), "{stderr}");
+    assert!(stderr.contains(&settings.display().to_string()), "{stderr}");
+    assert!(!second_socket.exists());
+    client.expect_hello_and_first_quote();
+
+    let broken = first.path("broken.json");
+    std::fs::write(&broken, "{").unwrap();
+    let (code, stderr) = exit_and_stderr_of(&second_socket, &broken);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("parsing"), "{stderr}");
+    assert!(!second_socket.exists());
+}
+
+#[test]
+fn closing_stdin_after_the_startup_stops_the_engine_with_status_0() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    let child = Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--exit-on-stdin-eof")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut engine = Engine { child, dir, socket };
+    engine.client().expect_hello_and_first_quote();
+    drop(engine.child.stdin.take());
+    assert_eq!(engine.wait_exit(Duration::from_secs(20)), Some(0));
+}

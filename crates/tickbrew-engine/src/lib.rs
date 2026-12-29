@@ -34,7 +34,8 @@ struct Setup {
 
 /// Reads and validates `--config` (the development configuration when absent) and builds one quote source per
 /// instrument: instrument number `i` walks with seed `seed + i` unless `--script` replays it. `Err` is a
-/// configuration or usage problem (exit status 2); script file problems are plain errors (exit status 1).
+/// configuration or usage problem (exit status 2); script file problems and a settings file another engine holds are
+/// plain errors (exit status 1).
 fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
     let config = match &args.config {
         Some(path) => {
@@ -74,10 +75,15 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
             return Err(format!("--script: unknown symbol {symbol:?}"));
         }
     }
-    let settings = settings::SettingsStore::load(
+    let settings = match settings::SettingsStore::load(
         args.settings_file.as_deref(),
         node::account_defs(&config).into_iter().map(|a| a.name),
-    )?;
+    ) {
+        Ok(settings) => settings,
+        // Not a configuration error: it passes by itself, when the other engine ends.
+        Err(e @ settings::LoadError::InUse(_)) => return Ok(Err(e.into())),
+        Err(e) => return Err(e.to_string()),
+    };
     for account in node::account_defs(&config).iter().filter(|a| !a.ctrader) {
         node::check_settings_oms(
             account.oms,
@@ -124,6 +130,17 @@ fn setup(args: &Args) -> Result<Result<Setup, anyhow::Error>, String> {
 
 /// Runs the engine until it must exit and returns the process exit status.
 pub async fn run(args: Args) -> anyhow::Result<i32> {
+    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+    // The end of the input is attended from the start: a parent that dies while the engine starts must not leave it
+    // holding the settings file for as long as the startup takes.
+    if args.exit_on_stdin_eof {
+        // A plain thread: a blocking read on stdin must not hold up the runtime.
+        let eof_tx = exit_tx.clone();
+        std::thread::spawn(move || {
+            drain_until_eof(std::io::stdin());
+            let _ = eof_tx.send(0);
+        });
+    }
     let Setup {
         settings,
         config,
@@ -152,7 +169,21 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
         },
         std::sync::Arc::clone(&commands),
     );
-    match (&mut node.ready).await {
+    let ready = tokio::select! {
+        // A startup that is done goes on to the ordinary stop, below.
+        biased;
+        ready = &mut node.ready => ready,
+        // Only the end of the input sends here before the server exists.
+        _ = exit_rx.recv() => {
+            // The node reads its commands only once it is ready, so it cannot attend this stop during the
+            // startup: it is taken if the startup ends within the wait, and otherwise the end of the process
+            // ends the node. No socket has been bound, so no command has been received.
+            let _ = node.commands.send(node::NodeCommand::Shutdown);
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut node.finished).await;
+            return Ok(0);
+        }
+    };
+    match ready {
         Ok(Ok(())) => {}
         Ok(Err(node::ReadyError::Configuration(message))) => {
             eprintln!("tickbrew-engine: {message}");
@@ -164,29 +195,18 @@ pub async fn run(args: Args) -> anyhow::Result<i32> {
     }
     // The command log is opened before the socket is bound: an unopenable log path exits with an error and leaves
     // no socket file behind.
-    let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
     let shared = server::Shared::new(
         config,
         node.commands.clone(),
         commands,
         args.command_log.as_deref(),
         args.fault,
-        exit_tx.clone(),
+        exit_tx,
     )
     .context("opening the command log")?;
     shared.install_settings(settings);
     let listener =
         server::bind(&args.socket).with_context(|| format!("binding {}", args.socket.display()))?;
-
-    if args.exit_on_stdin_eof {
-        // A plain thread: a blocking read on stdin must not hold up the runtime.
-        let eof_tx = exit_tx.clone();
-        std::thread::spawn(move || {
-            drain_until_eof(std::io::stdin());
-            let _ = eof_tx.send(0);
-        });
-    }
-    drop(exit_tx);
 
     let forward_shared = std::sync::Arc::clone(&shared);
     let mut output = node.output;

@@ -3635,3 +3635,68 @@ fn gateway_reconnect_to_new_engine_settles_ctrader_positions_and_unknown_order()
     drop(proxy);
     drop(engine);
 }
+
+// An engine whose parent dies during a startup that does not finish (a venue that accepts the connection and never
+// answers) ends at once with status 0: it releases its settings file and opens no socket.
+#[test]
+fn closing_stdin_during_the_startup_stops_the_engine_with_status_0() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let venue = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}", venue.local_addr().unwrap());
+    let dir = tempfile::Builder::new()
+        .prefix("ctrader-e2e-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let credentials = write_config(&dir, "demo", 0o600);
+    let config = dir.path().join("engine-config.json");
+    std::fs::write(&config, engine_config(credentials.to_str().unwrap(), &url)).unwrap();
+    let settings = dir.path().join("settings.json");
+    let log = dir.path().join("engine.err");
+    let socket = dir.path().join("engine.sock");
+    let mut engine = Engine {
+        child: Command::new(env!("CARGO_BIN_EXE_tickbrew-engine"))
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--config")
+            .arg(&config)
+            .arg("--settings-file")
+            .arg(&settings)
+            .arg("--exit-on-stdin-eof")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn engine"),
+        socket: socket.clone(),
+        config,
+        log,
+    };
+    // The engine reaching the venue shows the startup is under way; the connection is held and never answered.
+    venue.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let _connection = loop {
+        match venue.accept() {
+            Ok((connection, _)) => break connection,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("accept: {e}"),
+        }
+        assert!(Instant::now() < deadline, "the engine never connected");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let lock = std::fs::File::open(dir.path().join("settings.json.lock")).unwrap();
+    let locked = || {
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            == Err(rustix::io::Errno::WOULDBLOCK)
+    };
+    assert!(
+        locked(),
+        "the engine holds its settings file while it starts"
+    );
+
+    drop(engine.child.stdin.take());
+    // Shorter than the venue's connection time limit (10 s): a startup that fails by itself ends with 1.
+    let (code, err) = engine.exit(Duration::from_secs(8));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(!locked(), "the settings file is still locked");
+    assert!(!socket.exists(), "a socket file was left behind");
+}
