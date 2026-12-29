@@ -38,8 +38,8 @@ impl Drop for KillOnDrop {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            // A server that does not end is killed, and its engine with it.
+            common::kill_server(&mut self.0);
         }
     }
 }
@@ -938,13 +938,14 @@ fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm()
     let ready_since = ready["since"].as_u64().expect("integer ns since");
     assert!(ready_since >= starting_since);
     assert!(ready.get("doing").is_none(), "{ready}");
+    assert_eq!(ready["engine_outlives"], true, "{ready}");
+    assert!(starting.get("engine_outlives").is_none(), "{starting}");
     assert_eq!(mode(&rt.join("health.sock")), 0o600);
     let bound = wait_listening(&rx, Duration::from_secs(10));
     assert_eq!(bound, port_addr);
 
-    // Weaker assertion for `stopping`: `serve` always spawns `current_exe()` and
-    // `EngineSupervisor::shutdown` terminates the child immediately with SIGKILL, so the
-    // `stopping` window cannot be prolonged deterministically without modifying product code.
+    // Weaker assertion for `stopping`: an engine that attends its signal ends at once, so the window cannot be
+    // prolonged here (`engine_adoption.rs` does it with a frozen engine).
     // Poll past any `ready` (0) response sent before `serve` attends SIGTERM until health answers
     // `stopping` (3) or nobody (4).
     send_signal(serve.0.id(), "-TERM");
@@ -964,6 +965,7 @@ fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm()
                 let v: Value = serde_json::from_str(line.trim()).unwrap();
                 assert_eq!(v["state"], "stopping", "{v}");
                 assert_eq!(v["pid"], serve.0.id(), "{v}");
+                assert!(v.get("engine_outlives").is_none(), "{v}");
                 break;
             }
             Some(4) => {

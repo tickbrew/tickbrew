@@ -27,7 +27,8 @@ pub enum EngineProcessState {
 pub struct EngineExit {
     /// Wall-clock timestamp of the exit, in integer nanoseconds since the Unix epoch.
     pub at: u64,
-    /// Human-readable exit status (for example `"exit 2"` or `"signal 9"`).
+    /// Human-readable exit status (for example `"exit 2"` or `"signal 9"`), or `"unknown"` for an engine that
+    /// was taken back, which is not a child of this server.
     pub status: String,
 }
 
@@ -43,6 +44,14 @@ impl EngineExit {
         Self {
             at,
             status: format!("signal {signal}"),
+        }
+    }
+
+    /// The end of an engine whose exit status cannot be known.
+    pub fn unknown(at: u64) -> Self {
+        Self {
+            at,
+            status: "unknown".into(),
         }
     }
 

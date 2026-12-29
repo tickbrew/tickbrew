@@ -254,6 +254,69 @@ impl Drop for Server {
         if self.child.try_wait().ok().flatten().is_none() {
             self.terminate();
         }
+        // An engine outlives a server that was killed: none may outlive its test.
+        kill_engines(self.dir.path());
+    }
+}
+
+/// Kills a running `tickbrew serve` and then its engine, which would outlive it. By its children, so that
+/// relative paths are covered too.
+pub fn kill_server(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    let engines = children_of(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    for engine in engines.into_iter().filter(|&p| pid_alive(p)) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &engine.to_string()])
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// The engines (`tickbrew engine ...`) whose command line names `dir`: its runtime or state directory.
+pub fn engines_of(dir: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let needle = dir.as_os_str().as_bytes();
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(line) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        if line.split(|&b| b == 0).nth(1) == Some(b"engine".as_slice())
+            && line.windows(needle.len()).any(|w| w == needle)
+        {
+            found.push(pid);
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// Kills every engine that names `dir` and waits for it to end. Never panics: it runs while a failed test
+/// unwinds.
+pub fn kill_engines(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left: Vec<u32> = engines_of(dir)
+            .into_iter()
+            .filter(|&p| pid_alive(p))
+            .collect();
+        if left.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        for pid in left {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

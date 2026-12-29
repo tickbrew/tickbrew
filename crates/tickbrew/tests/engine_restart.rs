@@ -160,13 +160,14 @@ impl Drop for SupervisedServe {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if self.child.try_wait().ok().flatten().is_some() {
-                    return;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        common::kill_engines(self.dir.path());
     }
 }
 
@@ -1259,31 +1260,31 @@ fn sigkill_of_serve_during_wait_leaves_no_engine() {
 }
 
 #[test]
-fn sigkill_of_serve_with_restarted_engine_leaves_no_engine() {
+fn sigkill_of_serve_with_restarted_engine_leaves_it_alive() {
     let mut serve = SupervisedServe::start(&[]);
     let pid1 = wait_for_engine_pid(&serve, None, Duration::from_secs(10));
 
     send_signal(pid1, "-KILL");
     let pid2 = wait_for_engine_pid(&serve, Some(pid1), Duration::from_secs(15));
     assert_ne!(pid2, pid1);
-    assert!(pid_alive(pid2));
+    serve.wait_stderr(Duration::from_secs(10), |line| {
+        line.contains("engine listening on")
+    });
 
-    // SIGKILL of serve closes the stdin pipe; the restarted engine (`--exit-on-stdin-eof`) exits.
+    // The stdin pipe closes with serve; a restarted engine that listens goes on (`--outlive-parent`).
     send_signal(serve.pid(), "-KILL");
     let status = serve.child.wait().unwrap();
     assert!(!status.success(), "SIGKILL must terminate serve: {status}");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while pid_alive(pid2) {
-        assert!(
-            Instant::now() < deadline,
-            "restarted engine {pid2} outlived SIGKILL of serve"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        pid_alive(pid2),
+        "restarted engine {pid2} must outlive serve"
+    );
+    assert_eq!(socket_peer_pid(&serve.socket()), Some(pid2));
     assert!(!pid_alive(pid1));
+    common::kill_engines(serve.dir.path());
     assert!(!pid_alive(pid2));
-    assert_eq!(socket_peer_pid(&serve.socket()), None);
 }
 
 #[test]

@@ -11,10 +11,33 @@ what the engine reported.
 ## Process and topology
 
 - `tickbrew serve` runs the Gateway. Defaults: `--listen 127.0.0.1:7600`, engine socket in a private runtime
-  directory. It spawns `tickbrew engine --socket <path> [engine args]` as a child process, captures the child's
-  stdout/stderr into a log file, and connects to the socket. `--engine-arg <arg>` (repeatable) passes extra engine
-  arguments (for example `--script`, `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine`
-  connects to an engine started elsewhere.
+  directory. It starts `tickbrew engine --socket <path> [engine args]` as a child process in a session of its own,
+  with `--exit-on-stdin-eof --outlive-parent`, captures its stdout/stderr into a log file, and connects to the
+  socket. `--engine-arg <arg>` (repeatable) passes extra engine arguments (for example `--script`,
+  `--fault exit-after-receive`). `--engine-socket <path> --no-spawn-engine` connects to an engine started
+  elsewhere.
+- The engine outlives a `serve` that dies or freezes (once its socket is open), and the next `serve` takes it back:
+  `docs/engine-outlives-gateway.md` § The Gateway. With its locks held and its health line `starting` (`doing`
+  `"looking for an engine"`), and before it writes `engine-config.json` or rotates the engine log, a spawning
+  `serve` looks at the engine socket and the lock of the settings file:
+
+  | What it finds | What it does |
+  | --- | --- |
+  | nobody listens, settings file free | starts an engine |
+  | nobody listens, settings file taken; connection closed before `hello`; `error` `busy` | waits up to 15 s, then exits `1` |
+  | an engine of the same version and `config_digest`, with `outlives` | takes it back: same `run_id`, nothing sent again |
+  | another version or digest, or without `outlives` | exits `2`, names what differs (never a value) and `tickbrew engine-stop` |
+  | no `hello` within 5 s | exits `1`; the engine is neither ended nor replaced |
+  | a process of another user, or anything that is not a `hello` | exits `2` |
+
+  Users, owners and administrators are the Gateway's own: a change of them takes the engine back. `serve` logs the
+  `run_id` it connects to and whether the engine was started or taken back. An engine that is not a child is
+  signaled through a handle of its process (`pidfd`); where there is none, it is sent SIGTERM only after the socket
+  is asked again who listens, and never SIGKILL.
+- SIGTERM or SIGINT stops `serve` and its engine, whether started or taken back: the engine is sent SIGTERM,
+  waited for up to 15 s and then killed, which is logged. `serve` exits `0`, or `1` naming a process that is left.
+  When `serve` fails by itself before it is ready (a port in use, for instance) it stops in order the engine it had
+  started and leaves alive one it took back; after that it leaves the engine alive.
 - `--state-dir <dir>`: state that survives a reboot. A spawned engine gets
   `--settings-file <state-dir>/account-settings.json` (`docs/virtualization-settings.md` § Storage). Default:
   `$XDG_STATE_HOME/tickbrew` when `XDG_STATE_HOME` is set to an absolute path (an empty or relative value is
@@ -23,22 +46,24 @@ what the engine reported.
   It is created or checked like the runtime directory (mode `0700`, owned by the caller,
   not a symlink). `--state-dir` with `--no-spawn-engine` is a usage error (that engine has its own command line).
   Two spawning `serve` processes need distinct state directories as well as distinct runtime directories: the second
-  engine refuses to start on the settings file's lock and names the file. Tests and isolated sessions pass their own
-  `--state-dir`.
+  one waits for whoever holds the settings file's lock and exits `1` naming the file. Tests and isolated sessions
+  pass their own `--state-dir`.
 - `--static-dir <dir>` serves the built web client at `/`, so the browser talks to the same origin (no CORS).
 - `--health-socket <path>` (default `<runtime-dir>/health.sock`, mode `0600`) answers one JSON health line
   (`starting`, `ready` or `stopping`) per connection from the Gateway's own runtime and closes; `tickbrew health`
   queries it. `serve` holds an exclusive advisory lock (`flock`) on `<path>.lock` for its whole life, including
   with `--no-spawn-engine` (which takes no other lock), and removes the socket on exit only if it is still its own.
   A `--no-spawn-engine` `serve` running beside another `serve` in the same runtime directory therefore needs its
-  own `--health-socket`.
+  own `--health-socket`. The line carries `"engine_outlives": true` while the server is `ready` with an engine that
+  is `running` and would go on without it; never while `stopping`, nor with `--no-spawn-engine`.
 - A `tickbrew serve` that spawns the engine also holds an exclusive advisory lock (`flock`) on
   `<runtime-dir>/serve.lock` (and `<engine-socket>.lock`) for its whole life. A second spawning `serve` on the
   same runtime directory exits immediately with status `1` before touching the socket or spawning an engine. The
   lock files are never removed; the socket is removed only while the lock is held.
 - Exit statuses of `serve`: `0` when asked to stop (SIGTERM/SIGINT), `2` when a person must change something
   (arguments, `--config`, runtime/state directories, invalid `--health-socket`, or an engine that exited with `2`
-  during startup), and `1` for anything else (locks taken, port in use, listener present, engine failure). See
+  during startup, or an engine that is there and is not the one configured), and `1` for anything else (locks
+  taken, port in use, an engine that cannot be taken back or ended, engine failure). See
   `docs/gateway-recovery.md` § The contract of a server that can be watched for the full health and exit contract.
 - `tickbrew guard [-- <serve arguments>]` keeps one `serve` running by those statuses and that health socket; nothing
   depends on it. See `docs/gateway-recovery.md` § The guard.
@@ -86,8 +111,8 @@ what the engine reported.
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
   `cache_database` and `clx_deadline_ms`; never users, tokens or `administrators`) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine. After a good
-  startup, one supervisor task owns the child for the life of `serve`: if the engine exits, `serve` starts it
-  again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
+  startup, one supervisor task looks after the engine for the life of `serve`: if it exits, `serve` starts it
+  again with the same configuration, settings file and arguments, keeping the previous
   process's log as `<engine log>.1` (mode `0600`; replaced only by a non-empty log, so the exit cause survives
   a failed restart). The first exit restarts after 1 s, the second after 5 s,
   the third after 30 s and every later one after 60 s, with no limit (exits older than 10 minutes do not count);
@@ -96,9 +121,10 @@ what the engine reported.
   and `next_start_at`, and it is tried again every 60 s. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
   with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr. With a
-  supervised engine, the Gateway's link accepts only a socket whose peer process id matches `serve`'s child (an
-  unknown or foreign peer is logged once and receives no bytes); `--no-spawn-engine` accepts any engine on the
-  socket.
+  supervised engine, the Gateway's link accepts only a socket whose peer process id matches the engine `serve`
+  looks after (an unknown or foreign peer is logged once and receives no bytes); `--no-spawn-engine` accepts any
+  engine on the socket. The exit status of an engine that was taken back cannot be known: it is told as `unknown`
+  and restarted as after any exit other than `2`.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
@@ -791,7 +817,8 @@ Supervised engine process status and manual start.
   `{"path":"engine:/","state":"running|starting|stopped|external","cause":"…","exits":[{"at":…,"status":"…"}],"next_start_at":…,"can_start":true|false}`.
   Allowed for every authenticated user, without any right on accounts. `cause` is omitted when there is none;
   `next_start_at` is integer nanoseconds or `null`; `exits` lists the exits still within the restart window
-  (`at` in integer nanoseconds, `status` such as `"exit 2"` or `"signal 9"`); `can_start` says whether the caller
+  (`at` in integer nanoseconds, `status` such as `"exit 2"` or `"signal 9"`, or `"unknown"` for an engine that was
+  taken back); `can_start` says whether the caller
   is a configured administrator. No filesystem path, argument, pid or line of the engine's log ever appears in any
   response.
 - watch → allowed for every authenticated user; sends the present state first and then each visible change, with

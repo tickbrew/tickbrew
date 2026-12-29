@@ -22,8 +22,8 @@ use std::{
 };
 
 use common::{
-    ALICE, Frozen, ID_A, ID_B, SERIAL, SIM_1, assert_no_command_twice, engine_child, http,
-    pid_alive, send_signal, wait_until,
+    ALICE, Frozen, ID_A, ID_B, SERIAL, SIM_1, assert_no_command_twice, engines_of, http, pid_alive,
+    send_signal, socket_peer_pid, wait_until,
 };
 use serde_json::{Value, json};
 use tickbrew_client_core::{AccountFeed, Client, StreamStatus, Waits};
@@ -296,8 +296,26 @@ fn free_addr() -> SocketAddr {
         .unwrap()
 }
 
-fn engine_of(sandbox: &Sandbox, server: u32) -> u32 {
-    engine_child(server, &sandbox.rt().join("engine.sock"), None, STARTUP).expect("engine child")
+/// The engine listening in the sandbox. It need not be a child of the present server: it outlives one.
+fn engine_of(sandbox: &Sandbox) -> u32 {
+    let socket = sandbox.rt().join("engine.sock");
+    let deadline = Instant::now() + STARTUP;
+    loop {
+        let engines: Vec<u32> = engines_of(sandbox.dir.path())
+            .into_iter()
+            .filter(|&p| pid_alive(p))
+            .collect();
+        if let [engine] = engines[..]
+            && socket_peer_pid(&socket) == Some(engine)
+        {
+            return engine;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no listening engine: {engines:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn post_order(addr: SocketAddr, id: &str, fields: Value) {
@@ -529,7 +547,7 @@ fn sigterm_leaves_no_process_while_the_server_runs_starts_or_is_waited_for() {
     // Running: the guard adds nothing of its own between the server and its standard error.
     let mut guard = sandbox.guard(&sandbox.serve_args(free_addr()));
     let server = sandbox.wait_ready(None);
-    let engine = engine_of(&sandbox, server);
+    let engine = engine_of(&sandbox);
     guard.wait_told(
         &format!("started the server (process {server})"),
         1,
@@ -546,7 +564,7 @@ fn sigterm_leaves_no_process_while_the_server_runs_starts_or_is_waited_for() {
             .to_owned()
     };
     assert_eq!(group(server), server.to_string(), "its own group");
-    assert_eq!(group(engine), server.to_string());
+    assert_eq!(group(engine), engine.to_string(), "a session of its own");
     assert_eq!(
         std::fs::read_link(format!("/proc/{server}/fd/0")).unwrap(),
         Path::new("/dev/null")
@@ -606,7 +624,7 @@ fn a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice(
     let addr = free_addr();
     let mut guard = sandbox.guard(&sandbox.serve_args(addr));
     let first = sandbox.wait_ready(None);
-    let first_engine = engine_of(&sandbox, first);
+    let first_engine = engine_of(&sandbox);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -634,9 +652,9 @@ fn a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice(
         feed.view().orders.status != StreamStatus::Current
     });
     guard.wait_told("ended by signal 9; starting it again in 1s", 1, STARTUP);
-    let second = sandbox.wait_ready(Some(first));
-    let second_engine = engine_of(&sandbox, second);
-    assert_ne!(first_engine, second_engine);
+    sandbox.wait_ready(Some(first));
+    let second_engine = engine_of(&sandbox);
+    assert_eq!(first_engine, second_engine, "the engine is taken back");
     wait_until("the client to recover by itself", || {
         feed.view().orders.status == StreamStatus::Current
     });
@@ -655,20 +673,23 @@ fn a_killed_server_comes_back_and_an_open_client_recovers_with_no_command_twice(
 }
 
 #[test]
-fn the_new_engine_waits_its_turn_while_the_old_one_is_still_closing() {
+fn a_frozen_engine_is_neither_ended_nor_replaced_and_is_taken_back_when_it_wakes() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sandbox = Sandbox::new();
     let mut guard = sandbox.guard(&sandbox.serve_args(free_addr()));
     let first = sandbox.wait_ready(None);
-    // Stopped, it cannot see that its server died: it keeps its socket and the lock of its settings.
-    let old = Frozen::new(engine_of(&sandbox, first));
+    // Stopped, it answers nobody: it keeps its socket and the lock of its settings.
+    let engine = engine_of(&sandbox);
+    let old = Frozen::new(engine);
     send_signal(first, "-KILL");
     guard.wait_told("ended with status 1; starting it again in 5s", 1, STARTUP);
     assert!(guard.told("status 2").is_empty(), "{}", guard.all());
     assert!(guard.running());
+    assert_eq!(engines_of(sandbox.dir.path()), [engine], "no second engine");
     drop(old);
     let second = sandbox.wait_ready(Some(first));
     assert_ne!(first, second);
+    assert_eq!(engine_of(&sandbox), engine);
     assert_eq!(guard.stop(), Some(0), "{}", guard.all());
     sandbox.assert_no_process_left();
 }
@@ -680,7 +701,7 @@ fn a_guard_that_died_leaves_the_server_and_the_next_one_watches_it() {
     let args = sandbox.serve_args(free_addr());
     let guard = sandbox.guard(&args);
     let server = sandbox.wait_ready(None);
-    let engine = engine_of(&sandbox, server);
+    let engine = engine_of(&sandbox);
     // Also while it is stopped: a group orphaned with a stopped process is sent SIGHUP by the kernel.
     let frozen = Frozen::new(server);
     drop(guard); // SIGKILL
@@ -722,7 +743,7 @@ fn a_frozen_server_is_told_once_and_never_killed() {
     let addr = free_addr();
     let mut guard = sandbox.guard(&sandbox.serve_args(addr));
     let server = sandbox.wait_ready(None);
-    let engine = engine_of(&sandbox, server);
+    let engine = engine_of(&sandbox);
     post_order(
         addr,
         ID_A,
@@ -744,7 +765,7 @@ fn a_frozen_server_is_told_once_and_never_killed() {
     drop(frozen);
     guard.wait_told("answers again", 1, Duration::from_secs(20));
     assert_eq!(sandbox.wait_ready(None), server, "nothing was killed");
-    assert_eq!(engine_of(&sandbox, server), engine);
+    assert_eq!(engine_of(&sandbox), engine);
     wait_order_state(addr, ID_A, "emulated");
     assert_eq!(guard.told("started the server").len(), 1, "{}", guard.all());
 
@@ -878,7 +899,7 @@ fn two_guards_at_once_leave_one_guard_and_one_server() {
         Some(u64::from(server)),
         "{health_line}"
     );
-    let engine = engine_of(&sandbox, server);
+    let engine = engine_of(&sandbox);
     let mut alive = processes_of(sandbox.dir.path());
     alive.sort_unstable();
     let mut expected = vec![winner.pid(), server, engine];
@@ -939,10 +960,14 @@ fn a_held_settings_lock_retries_with_status_1_and_recovers_when_released() {
     );
     assert!(guard.told("status 2").is_empty(), "{}", guard.all());
     assert!(guard.running(), "{}", guard.all());
-    let engine_log = std::fs::read_to_string(sandbox.rt().join("engine.log")).unwrap();
     assert!(
-        engine_log.contains("the settings file is in use"),
-        "expected settings-lock contention in engine.log:\n{engine_log}"
+        guard.all().contains("its settings file is in use"),
+        "expected the server to tell what it waited for:\n{}",
+        guard.all()
+    );
+    assert!(
+        !sandbox.rt().join("engine.log").exists(),
+        "no engine was started"
     );
 
     drop(lock);
