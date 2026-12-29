@@ -30,7 +30,7 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25); reviewed (L27) |
 | R6 | S7 | client core and client | item 4 | written `6c36a9a` (Gemini), reviewed; corrections `420a31d`, `5f3934f`, rechecked (L28) |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26); reviewed, corrections `8f57d74` (L27) |
-| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
+| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session of the maintainer pending |
 
 ## Log
 
@@ -128,3 +128,12 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - The suite of `420a31d` had 1 failure (1729 passed), and the orchestrator committed it before reading that: a test of R6 asked the interface to settle in 4 frames while live sockets ask for more. The product was right. `5f3934f` corrects the 14 uses of that pattern: 0 failures in 50 runs, 25 of them under load; suite 1730 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean.
   - Decided by the orchestrator: the notice exists only for the account that is open (nobody watches the others; said in the contract of the core); the gap in the bars is marked on every frame while the engine is down, so a healthy bar can show as partial for a moment, which is preferred to a hidden gap.
   - Quotas at 17:18: Claude 82% of the 5 h window and 76% of the week; Gemini 61% and 90%.
+- **L29 (2026-12-28), R8: published for review, verified, one defect found and corrected.**
+  - The maintainer chose "Publicar sin fusionar (Recomendado)": six stacked pull requests, #82 to #87, at `d13f8ed`. The merge is asked again when R8 closes. CI is green; #83 needed a second run ("Text file busy", a race between tests).
+  - Verifiers: Sonnet for what Gemini wrote (S2 without the expiry, S3 to S7), with its own probes on the real engine: all met; 2,499 commands between repeated cuts, none read twice. Gemini (Helium) for the rest: all met but S8, because proofs of the contract were missing.
+  - The missing proofs (R8a, Sonnet; R8b, Gemini) found a defect of the product: after a restart of the engine a cTrader position was listed twice, the old record `unknown` and the new one `open`, until the account was `current`, and for good if it stayed `incomplete`. A new engine rebuilds the position with another `ts_opened`, which is part of its identity in the Gateway. The tests with a fake engine used the same one in both runs, and that column of S4 had only been read.
+    Corrected in `ca943f1` (R8c, R8d, Gemini): the cycle of the new run takes the place of the old `unknown` one, unless it is an older closed cycle (the major of the review by Sonnet; rechecked: fixed).
+  - Review of R8a by Neon: 2 blockers, 5 majors, 3 minors, all taken in `156d520` (R8e): the cut in the middle of the replay let no order nor position through, and the conversion of a stop never ran in its test. The probes of the verifier stay as tests.
+  - Joint suite: 1749 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean; the cTrader tests of the reconnection pass 8 more times. Second verification by Gemini: S1 to S8 pass, 3 minors about the reach of three tests, not taken.
+  - Accepted limits: a link lost in the middle of the replay of a new engine can leave both records of a position listed as `unknown` until a replay ends (said in the contract); the client over a real restart is not tested for "Engine starting", which is covered with a fake Gateway.
+  - The session of the maintainer runs on the simulator, rehearsed by the orchestrator by command line (freeze, one exit, four exits, start refused to bob and accepted from alice).

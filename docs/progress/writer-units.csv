@@ -57,3 +57,8 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R6,delicate,unit,gemini-neon,high,3733,20,,pass,claude-sonnet,0,2,4,6c36a9a,both majors in the notice of the records lost by a restart
 2026-12-28,R6,delicate,batch,gemini-neon,high,774,8,,fail,claude-sonnet,0,0,0,420a31d,limited recheck of the majors; one test of R6 unstable under load
 2026-12-28,R6,delicate,batch,gemini-neon,high,66,7,,pass,,,,,5f3934f,tests only: the unstable test
+2026-12-28,R8a,bounded,unit,claude-sonnet,medium,1982,18,177,pass,gemini-neon,2,5,3,abd60da,tests only; both blockers were tests that proved less than they said
+2026-12-28,R8b,bounded,unit,gemini-neon,high,836,12,,fail,claude-sonnet,,,,ca943f1,tests only; its failing test found the cTrader position listed twice; reviewed together with R8c
+2026-12-28,R8c,delicate,unit,gemini-neon,high,,9,,pass,claude-sonnet,0,1,3,ca943f1,the correction of that defect
+2026-12-28,R8d,delicate,batch,gemini-neon,high,,11,,pass,claude-sonnet,0,0,0,ca943f1,limited recheck of the major
+2026-12-28,R8e,bounded,batch,claude-sonnet,medium,408,14,168,pass,gemini-helium,0,0,3,156d520,limited recheck of the two blockers by the verifier
