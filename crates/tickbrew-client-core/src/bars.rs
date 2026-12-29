@@ -142,12 +142,13 @@ impl BarStore {
     }
 
     /// Quotes may be missing from here to the next one: the bar in progress and the next one are partial.
-    pub(crate) fn link_lost(&mut self) {
+    /// Returns `true` when a bar in progress was newly marked partial.
+    pub(crate) fn link_lost(&mut self) -> bool {
         if self.gap {
-            return;
+            return false;
         }
         let Some(last) = self.base.back_mut() else {
-            return;
+            return false;
         };
         self.gap = true;
         last.partial = true;
@@ -156,6 +157,7 @@ impl BarStore {
                 last.partial = true;
             }
         }
+        true
     }
 
     pub(crate) fn clear(&mut self) {

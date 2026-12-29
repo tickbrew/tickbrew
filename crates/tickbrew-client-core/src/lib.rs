@@ -1,13 +1,15 @@
 //! The client core of TickBrew, without any UI (`docs/client-core-contract.md`): canonical names, `read` over HTTP and
-//! `watch` over WebSocket (`docs/gateway-api-v1.md`), pure stores, background account/quote feeds, and the workspace
-//! document with its local file. The one `exec` is the panic close of an account (`Client::panic_close`): nothing
-//! else here can place, cancel or modify anything.
+//! `watch` over WebSocket (`docs/gateway-api-v1.md`), pure stores, background account/quote/engine feeds, and the
+//! workspace document with its local file. The two `exec` operations are the panic close of an account
+//! (`Client::panic_close`) and starting a stopped supervised engine (`Client::start_engine`): nothing else here can
+//! place, cancel or modify anything.
 //! [`follow`] keeps a watch open and says what happened to its link.
 
 mod account;
 mod bars;
 mod client;
 mod clx;
+mod engine;
 mod error;
 mod follow;
 mod frame;
@@ -27,15 +29,19 @@ pub use clx::{
     Authority, CLX_LIMIT, CloseResult, CloseVerdict, ClxSettings, IncompleteAccount, PanicClose,
     PanicCloseOutcome, PanicCloseReport,
 };
+pub use engine::{
+    ENGINE_PATH, ENGINE_START_LIMIT, EngineFeed, EngineStore, EngineView, StartEngineOutcome,
+};
 pub use error::{ApiError, ClientError};
 pub use follow::{Follow, Waits, WatchEvent, follow};
 pub use native::TokioTransport;
 pub use quotes::QuoteFeed;
 pub use store::{
-    AccountLink, AccountStore, AccountStream, AccountView, ListView, QuoteStore, QuoteView,
-    StreamStatus, ValueView,
+    AccountLink, AccountStore, AccountStream, AccountView, EngineRestartLoss, ListView, QuoteStore,
+    QuoteView, StreamStatus, ValueView,
 };
 pub use transport::{HttpReply, MessageStream, PostError, Target, Transport};
+pub use types::{EngineExit, EngineState, EngineStatus};
 pub use workspace::{
     ArrangementNode, Layout, LinkGroup, Live, Privacy, SplitAxis, View, ViewLive, VisibleRange,
     WORKSPACE_SCHEMA, Window, Workspace, WorkspaceError, WorkspaceOp,

@@ -1,17 +1,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
 };
 
 use tickbrew_client_core::{
-    AccountFeed, AccountView, BarsView, Client, QuoteFeed, QuoteView, TokioTransport, Transport,
-    Waits, types::Whoami,
+    AccountFeed, AccountView, BarsView, Client, EngineFeed, EngineView, QuoteFeed, QuoteView,
+    TokioTransport, Transport, Waits, types::Whoami,
 };
 
 use crate::{
     rules::{
-        account_of_instrument, canonical_instrument_path, is_account_view_healthy,
-        kind_symbol_of_instrument,
+        account_of_instrument, canonical_instrument_path, engine_notice, is_account_view_healthy,
+        is_engine_link_lost, kind_symbol_of_instrument,
     },
     state::{AccountOption, normalize_server},
 };
@@ -78,8 +78,10 @@ pub struct GatewayWorker {
     active_task: Option<tokio::task::AbortHandle>,
     client: Option<Arc<Client<TokioTransport>>>,
     repaint: Arc<dyn Fn() + Send + Sync>,
-    account_feed: Option<(String, AccountFeed)>,
-    quote_feeds: BTreeMap<String, QuoteFeed>,
+    engine_feed: Option<Arc<EngineFeed>>,
+    account_feed: Option<(String, Arc<AccountFeed>)>,
+    quote_feeds: BTreeMap<String, Arc<QuoteFeed>>,
+    quote_gap_targets: Arc<Mutex<Vec<Weak<QuoteFeed>>>>,
 }
 
 impl GatewayWorker {
@@ -99,8 +101,10 @@ impl GatewayWorker {
             active_task: None,
             client: None,
             repaint: Arc::new(|| {}),
+            engine_feed: None,
             account_feed: None,
             quote_feeds: BTreeMap::new(),
+            quote_gap_targets: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -228,27 +232,76 @@ impl GatewayWorker {
         true
     }
 
-    pub fn drop_all_feeds(&mut self) {
+    /// Drops the active account and quote feeds while keeping the session-wide `engine:/` feed.
+    pub fn drop_account_feeds(&mut self) {
         self.account_feed = None;
         self.quote_feeds.clear();
+        self.quote_gap_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn drop_all_feeds(&mut self) {
+        self.drop_account_feeds();
+        self.engine_feed = None;
+    }
+
+    /// Ensures the single session-wide `engine:/` watch is running for the current connection.
+    pub fn sync_engine_feed(&mut self) {
+        if self.engine_feed.is_some() {
+            return;
+        }
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let repaint = Arc::clone(&self.repaint);
+        let gap_targets = Arc::clone(&self.quote_gap_targets);
+        let _guard = self.runtime.enter();
+        let feed = Arc::new_cyclic(|weak: &Weak<EngineFeed>| {
+            let weak = Weak::clone(weak);
+            EngineFeed::start(Arc::clone(client), Waits::default(), move || {
+                if let Some(feed) = weak.upgrade()
+                    && engine_notice(Some(&feed.view())).is_some()
+                {
+                    notify_quote_gaps(&gap_targets);
+                }
+                repaint();
+            })
+        });
+        self.engine_feed = Some(feed);
+    }
+
+    /// Reads the session-wide `EngineFeed::view()` once for the current frame.
+    pub fn snapshot_engine(&self) -> Option<EngineView> {
+        self.engine_feed.as_ref().map(|feed| feed.view())
     }
 
     /// Ensures exactly one `AccountFeed` is running for `account`, dropping any previous account's
-    /// feed and quote feeds immediately on change.
+    /// feed and quote feeds immediately on change while keeping the session-wide `engine:/` watch.
     pub fn sync_account_feed(&mut self, account: Option<&str>) {
         let current = self.account_feed.as_ref().map(|(path, _)| path.as_str());
         if current == account {
             return;
         }
-        self.drop_all_feeds();
+        self.drop_account_feeds();
 
         let (Some(account), Some(client)) = (account, self.client.as_ref()) else {
             return;
         };
         let repaint = Arc::clone(&self.repaint);
+        let gap_targets = Arc::clone(&self.quote_gap_targets);
         let _guard = self.runtime.enter();
-        let feed = AccountFeed::start(Arc::clone(client), account, Waits::default(), move || {
-            repaint();
+        let feed = Arc::new_cyclic(|weak: &Weak<AccountFeed>| {
+            let weak = Weak::clone(weak);
+            AccountFeed::start(Arc::clone(client), account, Waits::default(), move || {
+                if let Some(feed) = weak.upgrade()
+                    && is_engine_link_lost(&feed.view())
+                {
+                    notify_quote_gaps(&gap_targets);
+                }
+                repaint();
+            })
         });
         self.account_feed = Some((account.to_owned(), feed));
     }
@@ -291,24 +344,44 @@ impl GatewayWorker {
     /// Reconciles active `QuoteFeed`s to match `needed`: drops feeds no longer needed and starts
     /// feeds for new instruments.
     pub fn sync_quote_feeds(&mut self, needed: &BTreeSet<String>) {
+        let before = self.quote_feeds.len();
         self.quote_feeds.retain(|path, _| needed.contains(path));
+        let mut changed = self.quote_feeds.len() != before;
 
-        let Some(client) = self.client.as_ref() else {
-            return;
-        };
-        let _guard = self.runtime.enter();
-        for instrument in needed {
-            if self.quote_feeds.contains_key(instrument) {
-                continue;
+        if let Some(client) = self.client.as_ref() {
+            let _guard = self.runtime.enter();
+            for instrument in needed {
+                if self.quote_feeds.contains_key(instrument) {
+                    continue;
+                }
+                let repaint = Arc::clone(&self.repaint);
+                let feed = Arc::new(QuoteFeed::start(
+                    Arc::clone(client),
+                    instrument,
+                    Waits::default(),
+                    move || repaint(),
+                ));
+                self.quote_feeds.insert(instrument.clone(), feed);
+                changed = true;
             }
-            let repaint = Arc::clone(&self.repaint);
-            let feed = QuoteFeed::start(
-                Arc::clone(client),
-                instrument,
-                Waits::default(),
-                move || repaint(),
-            );
-            self.quote_feeds.insert(instrument.clone(), feed);
+        }
+        if changed {
+            let mut targets = self
+                .quote_gap_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            targets.clear();
+            targets.extend(self.quote_feeds.values().map(Arc::downgrade));
+        }
+    }
+
+    /// Marks a gap in the bars of every active `QuoteFeed` of `expected_account` (used when the
+    /// engine link is lost while the quote watches remain open).
+    pub fn mark_quote_gaps(&self, expected_account: &str) {
+        for (instrument, feed) in &self.quote_feeds {
+            if account_of_instrument(instrument) == Some(expected_account) {
+                feed.link_lost();
+            }
         }
     }
 
@@ -354,5 +427,16 @@ impl Drop for GatewayWorker {
             task.abort();
         }
         self.drop_all_feeds();
+    }
+}
+
+fn notify_quote_gaps(targets: &Mutex<Vec<Weak<QuoteFeed>>>) {
+    let feeds: Vec<Arc<QuoteFeed>> = {
+        let mut guard = targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    for feed in feeds {
+        feed.link_lost();
     }
 }

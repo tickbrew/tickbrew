@@ -321,6 +321,42 @@ The emulator gives no signal, so the engine derives `local_inactive` from state 
   instead of triggering on a stale quote; how the Gateway represents orders restored after an engine restart and
   settles held orders lost by one (phase 1 S1 out of scope).
 
+## Supervised engine (`engine:/`)
+
+One session-wide store and feed (`EngineStore`, `EngineFeed`) follow `watch engine:/` for the life of a Gateway
+connection (one per connection, not per account).
+
+- **Typed snapshot (`EngineStatus`)**: `state` (`EngineState`: `Running`, `Starting`, `Stopped`, `External`, or
+  `Other(String)` for any unrecognized state, kept verbatim and never treated as `Running`), `cause`, `exits`
+  (`EngineExit { at, status }`), `next_start_at` (integer nanoseconds or `None`), and `can_start`.
+- **Gateway without `engine:/` (`404`)**: clears any cached engine state and means "not known"; `EngineView::current`
+  returns `None` and the UI shows nothing about `engine:/`.
+- **Manual start (`Client::start_engine`, `Client::start_engine_with_limit`)**: sends a single
+  `POST /v1/ns/engine` with `{"op":"start"}` (default timeout 10 s, matching `tickbrew engine-start`), never retried
+  or redirected automatically. Returns a typed `StartEngineOutcome`:
+  - `Started(EngineStatus)` on `200` with a valid `engine:/` snapshot;
+  - `Refused { code, message }` on contract error refusals (`400`, `401`, `403`, `404`, `409`, or `503`
+    `engine_unavailable`);
+  - `Unknown { cause }` when no conclusive answer arrives (timeout, connection drop, unreachable server, or a
+    non-contract reply).
+
+## Engine link gaps and restart loss
+
+- **Quote bar gaps (`QuoteStore::link_lost`, `QuoteFeed::link_lost`)**: when only the engine link is lost the quote
+  watch stays open (`StreamStatus::Current`). Calling `link_lost()` marks the bar in progress and the next bar after
+  quotes resume as `partial` without inventing candles or joining across the outage.
+- **Simulated restart loss (`AccountView::restart_loss`, `EngineRestartLoss`)**: `AccountStore` tracks distinct
+  positions (`(position_id, ts_opened)`) and orders (`command_id`) that arrive in `position_update` / `order_update`
+  with `state == "unknown"` and `unknown_reason == "engine_restarted"`. External orders and plain `unknown` records
+  are not counted. A new restart episode begins only when the last known `<account>/link` value was not `unknown`
+  (whatever the stream status, so a link-watch reconnect during an ongoing `unknown` loss stays in the same episode),
+  and allocates a `restart_id` unique in the process so recreating an `AccountStore` never collides with an earlier
+  dismissal. Updates arriving while the last known `<account>/link` value is `unknown` are grouped without a timer and
+  published as one `EngineRestartLoss` when the loss ends (or updated in place if a late update for the same restart
+  arrives). List snapshots on Gateway reconnect never trigger or repeat it. The restart notice exists only for the
+  account whose `AccountFeed` is open: other accounts are not watched, and changing the account drops any notice that
+  was not dismissed.
+
 ## Not in this contract
 
 Storage engine and file layout of workspace documents, the catalog of public layouts, chart content resources

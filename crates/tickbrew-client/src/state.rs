@@ -6,8 +6,9 @@ use std::{
 
 use serde_json::json;
 use tickbrew_client_core::{
-    AccountView, ArrangementNode, BarsView, QuoteView, SplitAxis, View, WORKSPACE_SCHEMA,
-    Workspace, WorkspaceFile, WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
+    AccountView, ArrangementNode, BarsView, EngineRestartLoss, EngineState, EngineView, QuoteView,
+    SplitAxis, StartEngineOutcome, StreamStatus, View, WORKSPACE_SCHEMA, Workspace, WorkspaceFile,
+    WorkspaceFileError, WorkspaceLoad, WorkspaceOp,
 };
 
 use crate::{
@@ -15,12 +16,13 @@ use crate::{
     gateway::GatewayEvent,
     layout::{largest_tabs_path, split_tabs_at, tabs_at_path, tabs_path_for_view},
     rules::{
-        OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
-        can_follow_link_group, canonical_instrument_path, extract_group_symbol_targets,
-        extract_view_symbol_targets, initial_selected_account, is_account_view_healthy,
-        is_engine_link_lost, kind_symbol_of_instrument, next_link_group_color, next_link_group_id,
-        parse_watchlist_symbols, rebind_ops_for_account, rebind_view_ops_for_account,
-        unbind_other_account_ops, watchlist_add_symbol_settings, watchlist_remove_symbol_settings,
+        EngineNotice, OrderFilter, QuoteFlashState, account_of_instrument, account_parts_from_path,
+        can_follow_link_group, canonical_instrument_path, engine_notice, engine_status_tooltip,
+        extract_group_symbol_targets, extract_view_symbol_targets, initial_selected_account,
+        is_account_view_healthy, is_engine_link_lost, kind_symbol_of_instrument,
+        next_link_group_color, next_link_group_id, parse_watchlist_symbols, rebind_ops_for_account,
+        rebind_view_ops_for_account, unbind_other_account_ops, watchlist_add_symbol_settings,
+        watchlist_remove_symbol_settings,
     },
     theme::{LINK_GROUP_COLORS, ThemeMode},
 };
@@ -184,6 +186,23 @@ pub enum Action {
     },
     ToggleShowClosedPositions,
     SetOrderFilter(OrderFilter),
+    StartEngine,
+    DismissRestartNotice,
+}
+
+/// State of a manual `StartEngine` request (`POST /v1/ns/engine {"op":"start"}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EngineStartState {
+    #[default]
+    Idle,
+    Pending,
+    Refused {
+        code: String,
+        message: String,
+    },
+    Unknown {
+        cause: String,
+    },
 }
 
 pub struct ConnectRequest {
@@ -209,6 +228,8 @@ pub struct DispatchOutcome {
     pub connect_request: Option<ConnectRequest>,
     pub theme_changed: bool,
     pub feeds_reset: bool,
+    pub account_feeds_reset: bool,
+    pub start_engine: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -246,11 +267,14 @@ pub struct AppState {
     pub previous_workspace_notice: Option<String>,
     pub save_debounce: Duration,
     pub live_data: LiveData,
+    pub engine_view: Option<EngineView>,
+    pub engine_start: EngineStartState,
     pub show_closed_positions: bool,
     pub order_filter: OrderFilter,
     pub symbol_search: Option<SymbolSearchState>,
     pub quote_flashes: QuoteFlashState,
     pub clock_override: Option<(jiff::tz::TimeZone, jiff::civil::Date)>,
+    dismissed_restart_loss: Option<(String, EngineRestartLoss)>,
     pending_account_rebind: Option<(String, AccountRebindTargets)>,
     loaded_workspace_owner: Option<(String, String)>,
     last_connect_server: Option<String>,
@@ -337,11 +361,14 @@ impl AppState {
             previous_workspace_notice: None,
             save_debounce: Duration::from_secs(1),
             live_data: LiveData::default(),
+            engine_view: None,
+            engine_start: EngineStartState::Idle,
             show_closed_positions: false,
             order_filter: OrderFilter::Working,
             symbol_search: None,
             quote_flashes: QuoteFlashState::new(),
             clock_override: None,
+            dismissed_restart_loss: None,
             pending_account_rebind: None,
             loaded_workspace_owner: None,
             last_connect_server,
@@ -479,6 +506,78 @@ impl AppState {
     /// True when the Gateway reports `state == "unknown"` on `<account>/link` (engine link lost).
     pub fn is_engine_link_lost(&self) -> bool {
         self.active_account_view().is_some_and(is_engine_link_lost)
+    }
+
+    /// Active `stopped` / `starting` notice from `engine:/`, or `None` for `running`, `external`,
+    /// `404` ("not known"), or unavailable.
+    pub fn engine_notice(&self) -> Option<EngineNotice> {
+        engine_notice(self.engine_view.as_ref())
+    }
+
+    /// Tooltip describing the current `engine:/` state (cause and, when stopped without `can_start`,
+    /// that an administrator can start it).
+    pub fn engine_tooltip(&self) -> Option<String> {
+        let eng = self.engine_view.as_ref()?.current()?;
+        Some(engine_status_tooltip(eng))
+    }
+
+    /// True when `engine:/` currently reports `stopped` or `starting` (including waiting for `next_start_at`).
+    pub fn is_engine_stopped_or_starting(&self) -> bool {
+        self.engine_notice().is_some()
+    }
+
+    /// True when the engine is unavailable (either `<account>/link` is `unknown` or `engine:/` is
+    /// `stopped` / `starting`).
+    pub fn is_engine_down(&self) -> bool {
+        self.is_engine_link_lost() || self.is_engine_stopped_or_starting()
+    }
+
+    /// Updates the session's `engine:/` snapshot and clears stale start-engine errors only when the
+    /// engine is known, now, to be in another state than `stopped`, or when `engine:/` is known not
+    /// to exist.
+    pub fn sync_engine_view(&mut self, view: Option<EngineView>) {
+        self.engine_view = view;
+        let clear_start_outcome = self.engine_view.as_ref().is_some_and(|v| {
+            v.current()
+                .is_some_and(|eng| eng.state != EngineState::Stopped)
+                || v.is_not_found()
+                || matches!(v.status, StreamStatus::Removed)
+        });
+        if clear_start_outcome
+            && matches!(
+                self.engine_start,
+                EngineStartState::Refused { .. } | EngineStartState::Unknown { .. }
+            )
+        {
+            self.engine_start = EngineStartState::Idle;
+        }
+    }
+
+    /// Applies the typed result of `Client::start_engine`.
+    pub fn apply_engine_start_outcome(&mut self, outcome: StartEngineOutcome) {
+        self.engine_start = match outcome {
+            StartEngineOutcome::Started(_) => EngineStartState::Idle,
+            StartEngineOutcome::Refused { code, message } => {
+                EngineStartState::Refused { code, message }
+            }
+            StartEngineOutcome::Unknown { cause } => EngineStartState::Unknown { cause },
+        };
+    }
+
+    /// Visible simulated-engine restart loss notice for the selected account, unless already
+    /// dismissed.
+    pub fn visible_restart_loss(&self) -> Option<&EngineRestartLoss> {
+        let view = self.active_account_view()?;
+        let loss = view.restart_loss.as_ref()?;
+        if let Some((acc, dismissed)) = &self.dismissed_restart_loss
+            && acc == &view.account
+            && dismissed.restart_id == loss.restart_id
+            && loss.positions <= dismissed.positions
+            && loss.orders <= dismissed.orders
+        {
+            return None;
+        }
+        Some(loss)
     }
 
     /// True when the active account's core streams are healthy (`orders`, `positions`, and
@@ -1276,7 +1375,7 @@ impl AppState {
                 };
                 self.quote_flashes.clear();
                 self.symbol_search = None;
-                outcome.feeds_reset = true;
+                outcome.account_feeds_reset = true;
 
                 // Keep existing bindings intact in the workspace document until the new account's
                 // instruments list is Current (rebind or unbind only then).
@@ -1315,6 +1414,9 @@ impl AppState {
                     self.accounts.clear();
                     self.selected_account = None;
                     self.live_data = LiveData::default();
+                    self.engine_view = None;
+                    self.engine_start = EngineStartState::Idle;
+                    self.dismissed_restart_loss = None;
                     self.quote_flashes.clear();
                     self.symbol_search = None;
                     self.pending_account_rebind = None;
@@ -1363,6 +1465,9 @@ impl AppState {
                         self.accounts.clear();
                         self.selected_account = None;
                         self.live_data = LiveData::default();
+                        self.engine_view = None;
+                        self.engine_start = EngineStartState::Idle;
+                        self.dismissed_restart_loss = None;
                         self.quote_flashes.clear();
                         self.symbol_search = None;
                         self.pending_account_rebind = None;
@@ -1557,6 +1662,23 @@ impl AppState {
             Action::SetOrderFilter(filter) => {
                 self.order_filter = filter;
             }
+
+            Action::StartEngine => {
+                if matches!(self.connection, ConnectionState::Connected { .. })
+                    && !matches!(self.engine_start, EngineStartState::Pending)
+                {
+                    self.engine_start = EngineStartState::Pending;
+                    outcome.start_engine = true;
+                }
+            }
+
+            Action::DismissRestartNotice => {
+                if let Some(view) = self.active_account_view()
+                    && let Some(loss) = view.restart_loss.clone()
+                {
+                    self.dismissed_restart_loss = Some((view.account.clone(), loss));
+                }
+            }
         }
         outcome
     }
@@ -1698,6 +1820,9 @@ impl AppState {
                 self.accounts.clear();
                 self.selected_account = None;
                 self.live_data = LiveData::default();
+                self.engine_view = None;
+                self.engine_start = EngineStartState::Idle;
+                self.dismissed_restart_loss = None;
                 self.quote_flashes.clear();
                 self.symbol_search = None;
                 self.pending_account_rebind = None;

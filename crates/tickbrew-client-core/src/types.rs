@@ -440,6 +440,8 @@ pub struct ExternalOrder {
     pub reduce_only: bool,
     #[serde(default)]
     pub cancel: Option<ExternalCancel>,
+    #[serde(default)]
+    pub unknown_reason: Option<String>,
     pub ts_event: u64,
 }
 
@@ -504,6 +506,8 @@ pub struct Position {
     #[serde(default, deserialize_with = "null_default")]
     pub unknown: bool,
     #[serde(default)]
+    pub unknown_reason: Option<String>,
+    #[serde(default)]
     pub sides: Option<VirtualSides>,
     pub ts_opened: u64,
     #[serde(default)]
@@ -547,4 +551,71 @@ pub struct SearchResults {
     pub results: Vec<SearchResult>,
     #[serde(default, deserialize_with = "null_default")]
     pub truncated: bool,
+}
+
+/// Lifecycle state reported by `engine:/` (`docs/gateway-api-v1.md` § `engine:/`).
+/// Any unrecognized value is kept verbatim as `Other` and never treated as `Running`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineState {
+    Running,
+    Starting,
+    Stopped,
+    External,
+    Other(String),
+}
+
+impl EngineState {
+    pub fn from_raw(raw: &str) -> Self {
+        match raw {
+            "running" => Self::Running,
+            "starting" => Self::Starting,
+            "stopped" => Self::Stopped,
+            "external" => Self::External,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Running => "running",
+            Self::Starting => "starting",
+            Self::Stopped => "stopped",
+            Self::External => "external",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+impl<'de> Deserialize<'de> for EngineState {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Ok(Self::from_raw(&raw))
+    }
+}
+
+/// One recorded engine exit within the restart window (`engine:/`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EngineExit {
+    pub at: u64,
+    pub status: String,
+}
+
+/// Snapshot of `engine:/` (`docs/gateway-api-v1.md` § `engine:/`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EngineStatus {
+    #[serde(default, deserialize_with = "null_default")]
+    pub path: String,
+    pub state: EngineState,
+    #[serde(default)]
+    pub cause: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub exits: Vec<EngineExit>,
+    #[serde(default)]
+    pub next_start_at: Option<u64>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub can_start: bool,
 }

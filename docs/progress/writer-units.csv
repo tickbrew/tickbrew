@@ -54,3 +54,6 @@ date,unit,class,kind,writer,effort,changed_lines,minutes,tokens_k,first_check,re
 2026-12-28,R5c,bounded,unit,claude-sonnet,medium,154,5,85,pass,gemini-neon,0,0,0,4541d7a,turn B skipped for quota (Gemini week spent)
 2026-12-28,R7,bounded,unit,claude-sonnet,medium,1038,11,180,pass,gemini-neon,0,1,2,fcd2f89,turn B skipped for quota (Gemini week spent); one case not writable with the simulator
 2026-12-28,R2c,delicate,batch,claude-sonnet,high,168,5,125,pass,,,,,8f57d74,corrections of the review of R2a R2b and R7; no blocker to recheck
+2026-12-28,R6,delicate,unit,gemini-neon,high,3733,20,,pass,claude-sonnet,0,2,4,6c36a9a,both majors in the notice of the records lost by a restart
+2026-12-28,R6,delicate,batch,gemini-neon,high,774,8,,fail,claude-sonnet,0,0,0,420a31d,limited recheck of the majors; one test of R6 unstable under load
+2026-12-28,R6,delicate,batch,gemini-neon,high,66,7,,pass,,,,,5f3934f,tests only: the unstable test
