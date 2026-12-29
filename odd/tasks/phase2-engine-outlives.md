@@ -18,7 +18,7 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 
 | Task | Specs | Route | Risk | Status |
 | --- | --- | --- | --- | --- |
-| V0 | S1 | design: cross review of the contract by the other provider | none | corrected (L2), recheck pending |
+| V0 | S1 | design: cross review of the contract by the other provider | none | reviewed and corrected (L2, L3) |
 | V1 | S2 | engine: session, lifeline, signals, `hello` | items 3, 4 | pending |
 | V2 | S3 | `serve`: find, take back and watch an engine that is not its child | items 3, 4 | pending |
 | V3 | S4 | stop in order; `tickbrew engine-stop` | items 3, 4 | pending |
@@ -34,3 +34,5 @@ Branch: `feat/phase2-engine-outlives`, on `main` (`0a2a228`). Delivery: `ask-on-
 - **L2 (2026-12-29), V0: review of the design by Neon.** 4 blockers, 4 majors, 3 minors, all taken. The first was read in the source by the orchestrator (`adapter.rs`, `link.rs`, `server.rs` of the engine): a new server answers `404` for a command of the previous one, so the promise that the engine settles an `unknown`
   did not hold for an order that had ended; it became S8. The others: the digest did not cover the state directory; a signal to a number of process given to another program; `engine-stop` without the state directory or the locks of `serve`; cases missing in the table of the Gateway; a foreign engine in the place of one taken back;
   a guard that could not kill its own child with the queue of the health socket full, or that would restart a server asked to stop; and the systemd example without its command nor its way to stop both.
+- **L3 (2026-12-29), recheck of V0 by Neon.** 9 of 11 fixed. The other two and what the correction had brought (2 blockers, 2 majors, 1 minor in all) are corrected in the contract: the guard takes the handle of a watched server while it answers, not when its socket may be full; a refused command has no order to show, so the answer has a
+  shape of its own; a foreign engine in the same state directory; the clock of `started_at` and the shape of `not_received`; the end of the guard when its server did not end well. This last correction was read by the orchestrator, without a third review: each unit of code has its own.

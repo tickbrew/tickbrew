@@ -27,7 +27,7 @@ file meanwhile, and a start that fails for it uses up one more wait. In that tim
 - **Until it is ready its standard input is its lifeline, as today**: a Gateway that dies during the startup takes the engine with it, because one with no socket yet cannot be found. From the moment its socket is open, the end of that input is written
   in the log and changes nothing. A new option of the engine asks for this; `--exit-on-stdin-eof` alone keeps its meaning.
 - SIGTERM and SIGINT are the orderly stop, at any moment: no order, cancel or close is sent, the cache database is closed, the socket is removed if it is its own, the settings file is freed last and by the end of the process. Limit of 10 s, as today. This does not go through the socket, which a frozen Gateway may be holding.
-- `hello` gains three optional fields: `outlives`, true with the new option; `started_at`, in nanoseconds; and `config_digest`, over one canonical form, made by one function that `serve` and the engine share: the configuration as the engine reads it, the
+- `hello` gains three optional fields: `outlives`, true with the new option; `started_at`, the hour of its start in nanoseconds of the Unix epoch (not of the monotonic clock); and `config_digest`, over one canonical form, made by one function that `serve` and the engine share: the configuration as the engine reads it, the
   resolved path of its settings file, and every option of the engine that changes what it does, as parsed and with its default. The path of the socket and the log are not in it. Neither is the content of a credentials file, so a credential that changed is not noticed.
 - It writes its `run_id` in its log when it starts, and `serve` writes the one it connects to.
 
@@ -51,7 +51,7 @@ a later start of the engine needs it.
 - A user, an owner or an administrator that changed is of the Gateway only, and takes the engine back.
 - **Which process.** The kernel says who listens on the socket. An engine that is not a child is held by a handle of the process and not by its number (`pidfd`, opened first and the listener asked again after): a number can be given to another process, a handle cannot. Signals go
   only through it. Where there is no such handle, the listener is asked again right before SIGTERM, and SIGKILL is never sent.
-- **Its end.** It has ended when its handle says so. Without a handle: when nobody listens, or another process does, and the settings file is free. Its exit status cannot be known, and `engine:/` tells it as unknown. Then the rules of today apply: a new start with the usual
+- **Its end.** It has ended when its handle says so. Without a handle: when nobody listens and the settings file is free, or when another process listens there. Its exit status cannot be known, and `engine:/` tells it as unknown. Then the rules of today apply: a new start with the usual
   waits, or `stopped` with its cause when a foreign engine listens there.
 - **Stop.** SIGTERM or SIGINT to `serve`: it stops serving, sends SIGTERM to its engine and waits up to 15 s; after that it kills it, if it can prove which one it is, and says so. It ends with `0`, or with `1` naming the process that is left.
 - **A failure of `serve` by itself**: before it is `ready`, a port in use for instance, it stops in order the engine it had just started and leaves alive one it took back. After that it leaves the engine alive in both cases: nobody asked it to stop.
@@ -64,18 +64,21 @@ a later start of the engine needs it.
 A server that starts knows nothing of the commands that the previous one sent, and the replay of the engine brings only the orders at work. So a client that was told `unknown` could not learn how a filled, refused or lost order ended.
 
 - `read` of `<account>/orders/<command_id>`, for a command that this server does not have, asks the engine with the `query_command` of today. It is a read: the same right, the same account, nothing sent to the venue. A command of another account is answered as one that does not exist.
-- In progress or done: the order, as if this server had sent it, and it is listed from then on. Refused: the order as `refused`, with its code and message.
-- Not received: `404` with the code `not_received` and the `started_at` of the engine. It is conclusive only for a command sent after that moment; an older engine may have received it.
+- The engine answers with the state of the order: `{"order":…}` as today, and it is listed from then on as if this server had sent it.
+- It answers with no order, because it refused the command or has not made the order yet: `{"command":{"command_id","state","code","message"}}`, with `state` `refused` or `in_progress`. The engine does not keep the fields of that order, so none is invented and nothing is listed.
+- Not received: `404`, `{"error":{"code":"not_received","message","started_at"}}` with the `started_at` of the engine. It is conclusive only for a command sent after that moment; an older engine may have received it. An engine that did not say when it started: the field is absent and nothing is conclusive.
+- An id that is not one of a command is `404` `not_found` without asking. So is one of a command that is not of an order (a cancel, a panic close, a setting).
 - The engine link down, or no answer in 3 s: `503`. The command stays `unknown` for whoever asks, never "not found".
 
 ## The guard
 
 - A server that does not answer is told at 30 s, as today. At 60 s of silence it is killed with SIGKILL and started again with the usual waits, **only if its last health line said `engine_outlives`**. Any other is told and not killed: one that has
   not opened its socket, one whose engine would die with it, one that was already frozen when this guard began.
-- **Which process.** Its own child, not yet collected, needs no other proof than to be the one that the last health line named: its number cannot be given to another. One that it only watches is held as the Gateway holds its engine: same user, a handle, and the listener of the
-  health socket asked again right before; without a handle, or if anything differs, it is not killed.
+- **Which process.** Its own child, not yet collected, needs no other proof than to be the one that the last health line named: its number cannot be given to another. One that it only watches is held by a handle, taken while that server answers: same user,
+  and the listener asked again after the handle is open. The kill goes through that handle and asks nothing more, because the queue of a frozen socket can be full. Without a handle a watched server is not killed.
 - One kill for each silence. The end of a watched server that it killed takes the usual waits, and not an immediate start.
 - A server whose last line said `stopping` is never killed: it was asked to stop.
+- Asked to stop, it ends with `1` when its server did not end with `0`: a process may be left.
 - The silence is counted only with questions of this guard that ended without an answer, so a machine that was suspended does not count its sleep.
 - Its stop, SIGTERM, still ends everything through the server. When that server is frozen the guard waits 30 s and ends with `1`, as today: it was asked to stop, not to recover.
 - As the first process of a container it collects the ended processes it did not start.
