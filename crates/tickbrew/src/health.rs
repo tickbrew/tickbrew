@@ -425,7 +425,12 @@ pub fn is_permanent_io_error(err: &std::io::Error) -> bool {
             | ErrorKind::IsADirectory
             | ErrorKind::PermissionDenied
             | ErrorKind::ReadOnlyFilesystem
-    ) || err.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error())
+    ) || matches!(
+        err.raw_os_error(),
+        Some(code)
+            if code == rustix::io::Errno::NAMETOOLONG.raw_os_error()
+                || code == rustix::io::Errno::LOOP.raw_os_error()
+    )
 }
 
 /// Finds the first `std::io::Error` in an `anyhow::Error` chain, if any.
@@ -962,6 +967,16 @@ mod tests {
         let too_long =
             std::io::Error::from_raw_os_error(rustix::io::Errno::NAMETOOLONG.raw_os_error());
         assert!(is_permanent_io_error(&too_long));
+        assert!(matches!(
+            classify_health_io_error(too_long, "ctx"),
+            HealthOpenError::Invalid(_)
+        ));
+        let sym_loop = std::io::Error::from_raw_os_error(rustix::io::Errno::LOOP.raw_os_error());
+        assert!(is_permanent_io_error(&sym_loop));
+        assert!(matches!(
+            classify_health_io_error(sym_loop, "ctx"),
+            HealthOpenError::Invalid(_)
+        ));
 
         for err in [
             std::io::Error::new(ErrorKind::StorageFull, "no space"),

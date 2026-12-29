@@ -6,10 +6,11 @@
 mod common;
 
 use std::{
+    fs::OpenOptions,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     os::unix::{
-        fs::{MetadataExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
@@ -802,48 +803,128 @@ fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm()
     let rt = dir.path().join("rt");
     let state = dir.path().join("state");
 
+    // Gate the real engine's startup deterministically with a FIFO passed to `--script`: the
+    // engine blocks in `read_to_string` until this test writes the series and closes the pipe,
+    // holding `serve` in `starting` without adding any option or environment variable to product
+    // code.
+    let script_fifo = dir.path().join("script.fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &script_fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("create script FIFO");
+
+    let port_addr = free_addr();
     let (mut serve, rx) = spawn_serve(&[
         "--listen".into(),
-        "127.0.0.1:0".into(),
+        port_addr.to_string(),
         "--runtime-dir".into(),
         rt.to_str().unwrap().into(),
         "--state-dir".into(),
         state.to_str().unwrap().into(),
+        "--engine-arg".into(),
+        "--script".into(),
+        "--engine-arg".into(),
+        format!("SYN={}", script_fifo.to_str().unwrap()),
     ]);
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut starting_since: Option<u64> = None;
-    let ready: Value = loop {
+    // `starting` must be observed (never skipped): poll from the moment the socket appears until
+    // `tickbrew health` exits 3.
+    let starting_deadline = Instant::now() + Duration::from_secs(30);
+    let starting: Value = loop {
+        if let Some(status) = serve.0.try_wait().unwrap() {
+            panic!("real serve exited prematurely while waiting for starting: {status}");
+        }
         let out = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
         match out.status.code() {
             Some(4) => {
-                // Socket not bound yet; keep polling while serve starts.
+                // Socket not bound yet; keep polling while serve initializes.
             }
             Some(3) => {
                 let line = String::from_utf8(out.stdout).unwrap();
-                let v: Value = serde_json::from_str(line.trim()).unwrap();
-                assert_eq!(v["state"], "starting", "{v}");
-                assert_eq!(v["pid"], serve.0.id(), "{v}");
-                let since = v["since"].as_u64().expect("integer ns since");
-                assert!(since > 0);
-                if let Some(doing) = v.get("doing").and_then(Value::as_str) {
-                    assert!(!doing.contains('/'), "doing must not leak paths: {doing}");
-                }
-                starting_since = Some(since);
-            }
-            Some(0) => {
-                let line = String::from_utf8(out.stdout).unwrap();
-                let v: Value = serde_json::from_str(line.trim()).unwrap();
-                break v;
+                break serde_json::from_str(line.trim()).unwrap();
             }
             other => panic!(
-                "unexpected health exit {other:?} while starting real serve: stdout={} stderr={}",
+                "expected health starting (3) while engine is gated on script FIFO, got {other:?}: stdout={} stderr={}",
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr),
             ),
         }
         assert!(
-            Instant::now() < deadline,
+            Instant::now() < starting_deadline,
+            "real serve never reached health starting"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    assert_eq!(starting["state"], "starting", "{starting}");
+    assert_eq!(starting["pid"], serve.0.id(), "{starting}");
+    let starting_since = starting["since"].as_u64().expect("integer ns since");
+    assert!(starting_since > 0);
+    let doing = starting["doing"].as_str().expect("doing while starting");
+    assert!(!doing.is_empty());
+    assert!(!doing.contains('/'), "doing must not leak paths: {doing}");
+    assert_eq!(mode(&rt.join("health.sock")), 0o600);
+    assert!(
+        TcpStream::connect(port_addr).is_err(),
+        "port must still be closed while starting"
+    );
+
+    // Release the engine by opening the FIFO non-blockingly once the engine has opened the read
+    // end, writing one price line, and closing it.
+    let release_deadline = Instant::now() + Duration::from_secs(30);
+    let mut writer = loop {
+        if let Some(status) = serve.0.try_wait().unwrap() {
+            panic!("real serve exited prematurely before engine opened script FIFO: {status}");
+        }
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&script_fifo)
+        {
+            Ok(file) => break file,
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) => {
+                assert!(
+                    Instant::now() < release_deadline,
+                    "real engine never opened script FIFO"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("opening script FIFO for write: {e}"),
+        }
+    };
+    writer.write_all(b"100.00\n").unwrap();
+    drop(writer);
+
+    // Wait for `ready` (0); `starting` (3) is still expected while the engine finishes startup.
+    let ready_deadline = Instant::now() + Duration::from_secs(60);
+    let ready: Value = loop {
+        if let Some(status) = serve.0.try_wait().unwrap() {
+            panic!("real serve exited prematurely before reaching ready: {status}");
+        }
+        let out = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
+        match out.status.code() {
+            Some(3) => {
+                let line = String::from_utf8(out.stdout).unwrap();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(v["state"], "starting", "{v}");
+                assert_eq!(v["pid"], serve.0.id(), "{v}");
+            }
+            Some(0) => {
+                let line = String::from_utf8(out.stdout).unwrap();
+                break serde_json::from_str(line.trim()).unwrap();
+            }
+            other => panic!(
+                "unexpected health exit {other:?} while waiting for ready: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            ),
+        }
+        assert!(
+            Instant::now() < ready_deadline,
             "real serve never reached health ready"
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -852,32 +933,46 @@ fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm()
     assert_eq!(ready["state"], "ready", "{ready}");
     assert_eq!(ready["pid"], serve.0.id(), "{ready}");
     let ready_since = ready["since"].as_u64().expect("integer ns since");
-    assert!(ready_since > 0);
-    if let Some(s) = starting_since {
-        assert!(ready_since >= s);
-    }
+    assert!(ready_since >= starting_since);
     assert!(ready.get("doing").is_none(), "{ready}");
     assert_eq!(mode(&rt.join("health.sock")), 0o600);
-    let _addr = wait_listening(&rx, Duration::from_secs(10));
+    let bound = wait_listening(&rx, Duration::from_secs(10));
+    assert_eq!(bound, port_addr);
 
-    // SIGTERM: health immediately answers `stopping` (3) or nobody (4); after exit, status 0 and no socket.
+    // Weaker assertion for `stopping`: `serve` always spawns `current_exe()` and
+    // `EngineSupervisor::shutdown` terminates the child immediately with SIGKILL, so the
+    // `stopping` window cannot be prolonged deterministically without modifying product code.
+    // Poll past any `ready` (0) response sent before `serve` attends SIGTERM until health answers
+    // `stopping` (3) or nobody (4).
     send_signal(serve.0.id(), "-TERM");
-    let during_stop = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
-    match during_stop.status.code() {
-        Some(3) => {
-            let line = String::from_utf8(during_stop.stdout).unwrap();
-            let v: Value = serde_json::from_str(line.trim()).unwrap();
-            assert_eq!(v["state"], "stopping", "{v}");
-            assert_eq!(v["pid"], serve.0.id(), "{v}");
+    let stop_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let during_stop = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
+        match during_stop.status.code() {
+            Some(0) => {
+                assert!(
+                    Instant::now() < stop_deadline,
+                    "health stayed ready (0) after SIGTERM"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Some(3) => {
+                let line = String::from_utf8(during_stop.stdout).unwrap();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(v["state"], "stopping", "{v}");
+                assert_eq!(v["pid"], serve.0.id(), "{v}");
+                break;
+            }
+            Some(4) => {
+                assert!(during_stop.stdout.is_empty());
+                break;
+            }
+            other => panic!(
+                "after SIGTERM health must transition from ready (0) to stopping (3) or nobody (4), got {other:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&during_stop.stdout),
+                String::from_utf8_lossy(&during_stop.stderr),
+            ),
         }
-        Some(4) => {
-            assert!(during_stop.stdout.is_empty());
-        }
-        other => panic!(
-            "after SIGTERM health must report stopping (3) or nobody (4), got {other:?}: stdout={} stderr={}",
-            String::from_utf8_lossy(&during_stop.stdout),
-            String::from_utf8_lossy(&during_stop.stderr),
-        ),
     }
 
     let status = wait_exit(&mut serve.0, Duration::from_secs(15));
@@ -889,6 +984,96 @@ fn spawned_serve_health_transitions_starting_to_ready_and_cleans_up_on_sigterm()
     let after = run_health(&["--runtime-dir", rt.to_str().unwrap()]);
     assert_eq!(after.status.code(), Some(4));
     assert!(after.stdout.is_empty());
+}
+
+#[test]
+fn engine_socket_in_readonly_dir_exits_2() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipping mode-0500 engine-socket check: running as root");
+        return;
+    }
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro_dir = dir.path().join("ro");
+    std::fs::create_dir(&ro_dir).unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore = RestoreMode(ro_dir.clone());
+
+    let rt = dir.path().join("rt");
+    let (status, stderr) = run_serve_expect_exit(
+        &[
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--runtime-dir".into(),
+            rt.to_str().unwrap().into(),
+            "--state-dir".into(),
+            dir.path().join("state").to_str().unwrap().into(),
+            "--engine-socket".into(),
+            ro_dir.join("engine.sock").to_str().unwrap().into(),
+        ],
+        Duration::from_secs(10),
+    );
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "--engine-socket in mode 0500 directory must exit 2: {stderr}"
+    );
+    assert!(
+        !rt.join("health.sock").exists(),
+        "no health socket after engine-socket permission error"
+    );
+}
+
+#[test]
+fn tickbrew_health_reports_stopping_with_exit_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    std::fs::create_dir(&rt).unwrap();
+    let health_sock = rt.join("health.sock");
+    let engine_sock = rt.join("engine.sock");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut server = tickbrew::health::HealthServer::open(
+            health_sock.clone(),
+            &engine_sock,
+            &rt,
+            false,
+            Some("starting the engine"),
+        )
+        .await
+        .unwrap();
+        server.set_stopping();
+
+        let sock_arg = health_sock.to_str().unwrap().to_owned();
+        let out = tokio::task::spawn_blocking(move || run_health(&["--health-socket", &sock_arg]))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "stopping must exit 3: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let line = String::from_utf8(out.stdout).unwrap();
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["state"], "stopping", "{v}");
+        assert_eq!(v["pid"], std::process::id(), "{v}");
+        assert!(v["since"].as_u64().unwrap() > 0, "{v}");
+        assert!(v.get("doing").is_none(), "{v}");
+
+        server.close().await;
+    });
 }
 
 #[test]

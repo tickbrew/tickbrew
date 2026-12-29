@@ -104,6 +104,18 @@ fn classify_permanent_or_io(err: anyhow::Error) -> ServeError {
     }
 }
 
+/// Classifies startup failures whose non-I/O errors (such as a held lock or supervisor exit) stay
+/// transient (status `1`), while a permanent `std::io::Error` in the chain (for example a missing
+/// or unwritable directory, `ELOOP`, `ENAMETOOLONG`, or a missing engine executable) becomes
+/// permanent (status `2`).
+fn classify_transient_or_permanent_io(err: anyhow::Error) -> ServeError {
+    if find_io_error(&err).is_some_and(is_permanent_io_error) {
+        ServeError::Permanent(err)
+    } else {
+        ServeError::Transient(err)
+    }
+}
+
 fn startup_exit_error(
     status: Option<std::process::ExitStatus>,
     when: &str,
@@ -355,7 +367,7 @@ async fn run(options: Options) -> Result<(), ServeError> {
     // Held until `run` returns, so the socket is only ever removed by the serve that owns the directory. A
     // serve that spawns no engine owns nothing in the directory and takes no runtime-dir lock.
     let _lock = if options.spawn_engine {
-        Some(lock_runtime_dir(&runtime_dir)?)
+        Some(lock_runtime_dir(&runtime_dir).map_err(classify_transient_or_permanent_io)?)
     } else {
         None
     };
@@ -374,7 +386,7 @@ async fn run(options: Options) -> Result<(), ServeError> {
 
     // Held until `run` returns, after the runtime-dir lock: the socket may live outside the runtime directory.
     let _socket_lock = if options.spawn_engine {
-        lock_engine_socket(&socket, &runtime_dir)?
+        lock_engine_socket(&socket, &runtime_dir).map_err(classify_transient_or_permanent_io)?
     } else {
         None
     };
@@ -456,7 +468,7 @@ async fn run_with_health(
 ) -> Result<(), ServeError> {
     let mut supervised = if let Some(settings_file) = settings_file {
         let engine_config = runtime_dir.join("engine-config.json");
-        write_engine_config(&engine_config, &config)?;
+        write_engine_config(&engine_config, &config).map_err(classify_transient_or_permanent_io)?;
         eprintln!("tickbrew: engine log: {}", log.display());
         let (sup_channels, control) = engine_process::channel(EngineProcess {
             state: EngineProcessState::Starting,
@@ -467,14 +479,18 @@ async fn run_with_health(
         });
         config.engine_process = control;
         let spec = SpawnSpec {
-            executable: std::env::current_exe().context("locating the tickbrew executable")?,
+            executable: std::env::current_exe()
+                .context("locating the tickbrew executable")
+                .map_err(classify_transient_or_permanent_io)?,
             socket: socket.to_path_buf(),
             engine_config,
             settings_file,
             extra_args: options.engine_args.clone(),
             log: log.to_path_buf(),
         };
-        let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels).await?;
+        let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels)
+            .await
+            .map_err(classify_transient_or_permanent_io)?;
         health.set_doing(Some("waiting for the engine"));
         Some(started)
     } else {
@@ -851,5 +867,130 @@ mod tests {
                 "{kind:?} must be permanent (2)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn classify_transient_or_permanent_io_handles_locks_non_io_eloop_and_missing_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = dir.path().join("rt");
+        std::fs::create_dir(&rt).unwrap();
+
+        // 1. Held runtime-dir lock -> 1.
+        let _held_rt = lock_runtime_dir(&rt).unwrap();
+        let rt_busy = lock_runtime_dir(&rt).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(rt_busy).code(), 1);
+
+        // 2. Held engine-socket lock -> 1.
+        let sock = dir.path().join("engine.sock");
+        let _held_sock = lock_engine_socket(&sock, &rt).unwrap().unwrap();
+        let sock_busy = lock_engine_socket(&sock, &rt).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(sock_busy).code(), 1);
+
+        // 3. Held lock reported as an io::Error of kind WouldBlock -> 1.
+        let would_block =
+            anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy"))
+                .context("locking serve.lock");
+        assert_eq!(classify_transient_or_permanent_io(would_block).code(), 1);
+        let raw_would_block = anyhow::Error::new(std::io::Error::from_raw_os_error(
+            rustix::io::Errno::WOULDBLOCK.raw_os_error(),
+        ))
+        .context("locking serve.lock");
+        assert_eq!(
+            classify_transient_or_permanent_io(raw_would_block).code(),
+            1
+        );
+
+        // 4. Error without std::io::Error in its chain -> 1.
+        let non_io = anyhow!("engine supervisor exited before spawning the engine");
+        assert_eq!(classify_transient_or_permanent_io(non_io).code(), 1);
+
+        // 5. Transient I/O errors -> 1.
+        for errno in [
+            rustix::io::Errno::NOSPC,
+            rustix::io::Errno::DQUOT,
+            rustix::io::Errno::IO,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::MFILE,
+        ] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("writing engine-config.json");
+            assert_eq!(
+                classify_transient_or_permanent_io(err).code(),
+                1,
+                "{errno:?} must stay transient (1)"
+            );
+        }
+
+        // 6. ELOOP and ENAMETOOLONG -> 2.
+        for errno in [rustix::io::Errno::LOOP, rustix::io::Errno::NAMETOOLONG] {
+            let err = anyhow::Error::new(std::io::Error::from_raw_os_error(errno.raw_os_error()))
+                .context("opening engine.sock.lock");
+            assert_eq!(
+                classify_transient_or_permanent_io(err).code(),
+                2,
+                "{errno:?} must be permanent (2)"
+            );
+        }
+
+        // 7. write_engine_config targeting a directory -> permanent I/O error -> 2.
+        let cfg = Config::dev(sock.clone());
+        let cfg_err = write_engine_config(&rt, &cfg).unwrap_err();
+        assert_eq!(classify_transient_or_permanent_io(cfg_err).code(), 2);
+
+        // 8. Missing engine executable in EngineSupervisor::start -> 2.
+        let (sup_channels, _control) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let missing_exe_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: dir.path().join("no-such-tickbrew-binary"),
+                socket: sock.clone(),
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: rt.join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels,
+        )
+        .await
+        .err()
+        .expect("missing executable must fail");
+        assert_eq!(
+            classify_transient_or_permanent_io(missing_exe_err).code(),
+            2
+        );
+
+        // 9. Engine log inside missing directory in EngineSupervisor::start -> 2.
+        let (sup_channels2, _control2) = engine_process::channel(EngineProcess {
+            state: EngineProcessState::Starting,
+            cause: None,
+            exits: Vec::new(),
+            next_start_at: None,
+            pid: None,
+        });
+        let missing_log_dir_err = EngineSupervisor::start(
+            SpawnSpec {
+                executable: std::env::current_exe().unwrap(),
+                socket: sock,
+                engine_config: rt.join("engine-config.json"),
+                settings_file: dir.path().join("settings.json"),
+                extra_args: Vec::new(),
+                log: dir.path().join("no-such-dir").join("engine.log"),
+            },
+            DEFAULT_POLICY,
+            sup_channels2,
+        )
+        .await
+        .err()
+        .expect("missing log directory must fail");
+        assert_eq!(
+            classify_transient_or_permanent_io(missing_log_dir_err).code(),
+            2
+        );
     }
 }
