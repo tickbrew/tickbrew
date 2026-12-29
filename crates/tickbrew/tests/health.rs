@@ -1197,3 +1197,99 @@ fn health_socket_path_too_long_and_unconnectable_listener() {
         "{usage}"
     );
 }
+
+/// Starts `serve` from a hard link of the program and holds it, before it starts its engine, reading its
+/// configuration from a FIFO. There the file is removed, as an update does, and `replaced` says whether a
+/// new one is put at the same path. Returns the running `serve`, its stdout lines and what keeps its files.
+fn serve_updated_before_its_engine_starts(
+    replaced: bool,
+) -> (
+    KillOnDrop,
+    mpsc::Receiver<String>,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
+    let bin = env!("CARGO_BIN_EXE_tickbrew");
+    let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let program = scratch.path().join("tickbrew");
+    std::fs::hard_link(bin, &program).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("config.fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("create config FIFO");
+
+    let mut child = Command::new(&program)
+        .args(["serve", "--listen", "127.0.0.1:0", "--config"])
+        .arg(&fifo)
+        .arg("--runtime-dir")
+        .arg(dir.path().join("rt"))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn tickbrew serve");
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut serve = KillOnDrop(child);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut config = loop {
+        assert!(serve.0.try_wait().unwrap().is_none(), "serve ended early");
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&fifo)
+        {
+            Ok(file) => break file,
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NXIO.raw_os_error()) => {
+                assert!(Instant::now() < deadline, "serve never read its config");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("opening config FIFO for write: {e}"),
+        }
+    };
+    std::fs::remove_file(&program).unwrap();
+    if replaced {
+        std::fs::hard_link(bin, &program).unwrap();
+    }
+    config
+        .write_all(
+            br#"{"users":[{"name":"carol","token":"tok-carol"}],
+            "accounts":[{"id":"ACC-1","owner":"carol","currency":"USD","starting_balance":"1000"}],
+            "instruments":[{"symbol":"AAA","tick_size":"0.05","size_increment":"5","quote_currency":"USD",
+            "start_price":"50.00","top_size":"20"}]}"#,
+        )
+        .unwrap();
+    drop(config);
+    (serve, rx, (dir, scratch))
+}
+
+#[test]
+fn a_program_replaced_by_an_update_still_starts_its_engine() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut serve, rx, _files) = serve_updated_before_its_engine_starts(true);
+    wait_listening(&rx, Duration::from_secs(90));
+    send_signal(serve.0.id(), "-TERM");
+    let status = wait_exit(&mut serve.0, Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+
+#[test]
+fn a_program_missing_when_the_engine_is_started_is_retried_and_not_status_2() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut serve, _rx, _files) = serve_updated_before_its_engine_starts(false);
+    let status = wait_exit(&mut serve.0, Duration::from_secs(30));
+    assert_eq!(status.code(), Some(1), "{status}");
+}

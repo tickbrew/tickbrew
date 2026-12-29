@@ -397,6 +397,28 @@ fn guard_refuses_wrong_arguments_and_paths_with_2() {
 }
 
 #[test]
+fn a_health_socket_that_is_not_a_socket_is_2_before_the_lock_and_before_any_start() {
+    let sandbox = Sandbox::new();
+    std::fs::write(sandbox.path("file.sock"), "kept").unwrap();
+    std::fs::create_dir(sandbox.path("dir.sock")).unwrap();
+    std::os::unix::fs::symlink(sandbox.path("nowhere"), sandbox.path("link.sock")).unwrap();
+    for name in ["file.sock", "dir.sock", "link.sock"] {
+        let path = sandbox.text(name);
+        let out = refused(&sandbox, &["--health-socket", &path]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{name}: {stderr}");
+        assert!(stderr.contains("is not a Unix socket"), "{name}: {stderr}");
+        assert!(!stderr.contains("started the server"), "{name}: {stderr}");
+        assert!(
+            !sandbox.path(&format!("{name}.guard.lock")).exists(),
+            "{name} left a lock file"
+        );
+    }
+    assert_eq!(std::fs::read(sandbox.path("file.sock")).unwrap(), b"kept");
+    sandbox.assert_no_process_left();
+}
+
+#[test]
 fn a_wrong_configuration_or_an_engine_that_ends_with_2_stops_the_guard_with_2() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let sandbox = Sandbox::new();

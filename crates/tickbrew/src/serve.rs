@@ -250,6 +250,16 @@ pub(crate) fn private_dir(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// After an update on disk Linux names the running program `<path> (deleted)`: the new one is at `<path>`.
+/// While nothing is there, starting it fails and is tried again. Shared with `tickbrew guard`.
+pub(crate) fn program_path(exe: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    match exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+        Some(path) if !exe.exists() => OsString::from_vec(path.to_vec()).into(),
+        _ => exe,
+    }
+}
+
 /// Resolve from supplied values, so tests never consult or mutate the user's environment.
 fn resolve_state_dir(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Result<PathBuf> {
     if let Some(base) = xdg.filter(|base| Path::new(base).is_absolute()) {
@@ -483,10 +493,13 @@ async fn run_with_health(
             pid: None,
         });
         config.engine_process = control;
-        let spec = SpawnSpec {
-            executable: std::env::current_exe()
+        let executable = program_path(
+            std::env::current_exe()
                 .context("locating the tickbrew executable")
                 .map_err(classify_transient_or_permanent_io)?,
+        );
+        let spec = SpawnSpec {
+            executable: executable.clone(),
             socket: socket.to_path_buf(),
             engine_config,
             settings_file,
@@ -495,7 +508,14 @@ async fn run_with_health(
         };
         let started = EngineSupervisor::start(spec, DEFAULT_POLICY, sup_channels)
             .await
-            .map_err(classify_transient_or_permanent_io)?;
+            .map_err(|e| {
+                // The program is this one: missing means an update is replacing it, which passes.
+                if executable.exists() {
+                    classify_transient_or_permanent_io(e)
+                } else {
+                    ServeError::Transient(e)
+                }
+            })?;
         health.set_doing(Some("waiting for the engine"));
         Some(started)
     } else {

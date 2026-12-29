@@ -10,7 +10,7 @@ use std::{
     future::Future,
     io::Write,
     os::unix::{
-        ffi::{OsStrExt, OsStringExt},
+        ffi::OsStrExt,
         net::SocketAddr,
         process::{CommandExt, ExitStatusExt},
     },
@@ -26,12 +26,14 @@ use tickbrew::{
     engine_supervisor::{DEFAULT_POLICY, counts_within, wait_after_end},
     health::{
         DEFAULT_HEALTH_SOCKET_NAME, HEALTH_QUERY_TIMEOUT, HealthState, QueryOutcome,
-        default_runtime_dir, lock_file, lock_path_for, query, split_option,
+        check_existing_socket_type, default_runtime_dir, lock_file, lock_path_for, query,
+        split_option,
     },
 };
 
 use crate::serve::{
     ShutdownSignals, classify_permanent_or_io, classify_transient_or_permanent_io, private_dir,
+    program_path,
 };
 
 const USAGE: &str =
@@ -221,10 +223,7 @@ impl Decision {
         match self.phase {
             Phase::Asking => None,
             Phase::Waiting { until } | Phase::Stopping { until, .. } => Some(until),
-            Phase::Running { .. } | Phase::Watching { .. } => [self.next_ask, self.silence_due()]
-                .into_iter()
-                .flatten()
-                .min(),
+            Phase::Running { .. } | Phase::Watching { .. } => self.next_ask,
         }
     }
 
@@ -274,12 +273,6 @@ impl Decision {
     fn heard(&mut self) {
         self.unanswered_since = None;
         self.told_silent = false;
-    }
-
-    fn silence_due(&self) -> Option<Instant> {
-        self.unanswered_since
-            .filter(|_| !self.told_silent)
-            .map(|since| since + self.timings.silence)
     }
 
     /// The server that is being asked, for a message.
@@ -342,6 +335,7 @@ impl Decision {
                 // Start our own at once, with the count of ends as it was.
                 self.heard();
                 self.quiet = false;
+                self.last_end = None;
                 self.next_ask = None;
                 self.phase = Phase::Asking;
                 out.push(Action::Tell(
@@ -351,10 +345,29 @@ impl Decision {
             }
             (Phase::Running { .. } | Phase::Watching { .. }, _) => {
                 self.opened |= answer != Answer::Nobody;
-                self.unanswered_since.get_or_insert(asked);
+                let since = *self.unanswered_since.get_or_insert(asked);
+                // Judged only when an outcome arrives: a server that recovered since the last question
+                // is never told.
+                if !self.told_silent && now >= since + self.timings.silence {
+                    self.tell_silence(out);
+                }
             }
             (Phase::Waiting { .. } | Phase::Stopping { .. }, _) => self.next_ask = None,
         }
+    }
+
+    fn tell_silence(&mut self, out: &mut Vec<Action>) {
+        let what = if matches!(self.phase, Phase::Running { .. }) && !self.opened {
+            "has not opened its health socket after"
+        } else {
+            "has not answered for"
+        };
+        self.told_silent = true;
+        out.push(Action::Tell(format!(
+            "{} {what} {}; it is not killed",
+            self.who(),
+            seconds(self.timings.silence)
+        )));
     }
 
     fn tick(&mut self, now: Instant, out: &mut Vec<Action>) {
@@ -370,23 +383,10 @@ impl Decision {
                 )));
                 out.push(Action::Exit(1));
             }
-            Phase::Running { .. } | Phase::Watching { .. } => {
-                if self.silence_due().is_some_and(|due| now >= due) {
-                    let silence = seconds(self.timings.silence);
-                    let what = if matches!(self.phase, Phase::Running { .. }) && !self.opened {
-                        "has not opened its health socket after"
-                    } else {
-                        "has not answered for"
-                    };
-                    self.told_silent = true;
-                    out.push(Action::Tell(format!(
-                        "{} {what} {silence}; it is not killed",
-                        self.who()
-                    )));
-                }
-                if self.next_ask.is_some_and(|due| now >= due) {
-                    self.ask(now, out);
-                }
+            Phase::Running { .. } | Phase::Watching { .. }
+                if self.next_ask.is_some_and(|due| now >= due) =>
+            {
+                self.ask(now, out);
             }
             _ => {}
         }
@@ -625,15 +625,6 @@ fn refuse_own_options(serve_args: &[OsString]) -> Result<(), String> {
     Ok(())
 }
 
-/// After an update on disk Linux names the running program `<path> (deleted)`: the new one is at `<path>`.
-/// While nothing is there, creating the server fails and is tried again.
-fn program_path(exe: PathBuf) -> PathBuf {
-    match exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
-        Some(path) if !exe.exists() => OsString::from_vec(path.to_vec()).into(),
-        _ => exe,
-    }
-}
-
 /// `tickbrew serve`, writing on the guard's own standard output and error, in a session and therefore a
 /// process group of its own.
 ///
@@ -698,6 +689,8 @@ async fn run(options: Options) -> Result<i32, (i32, anyhow::Error)> {
     if !can_be_socket(&socket) {
         return Err((2, anyhow!("invalid health socket path {:?}", socket)));
     }
+    // As `serve` refuses it, and before the lock file is made: another `serve` could otherwise answer 1 first.
+    check_existing_socket_type(&socket).map_err(|e| failed(e.into()))?;
     let mut guarded = socket.clone().into_os_string();
     guarded.push(".guard");
     // Held for the whole life of the guard.
@@ -1074,6 +1067,61 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_opened_between_the_poll_at_25_s_and_the_one_at_30_s_is_no_silence() {
+        let mut run = Run::new();
+        run.begin();
+        run.started(7);
+        assert!(keep_asking(&mut run, Answer::Nobody, secs(25)).is_empty());
+        // The server opens its socket at 26 s: the poll at 30 s is the first to find it.
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(run.at(), secs(30));
+        assert_eq!(told(&run.on(Event::Answer(UP))), Vec::<String>::new());
+        // The same for a failure that recovers between two polls 30 s after it began.
+        assert!(keep_asking(&mut run, Answer::Silent, secs(25)).is_empty());
+        assert_eq!(run.tick(), [Action::Ask]);
+        assert_eq!(told(&run.on(Event::Answer(UP))), Vec::<String>::new());
+    }
+
+    #[test]
+    fn questions_that_run_into_their_limit_tell_the_silence_once_at_30_seconds() {
+        let mut run = Run::new();
+        run.begin();
+        run.on(Event::Answer(UP));
+        let mut lines = Vec::new();
+        for _ in 0..12 {
+            let asked = run.tick();
+            assert_eq!(does(&asked), [Action::Ask]);
+            lines.extend(told(&asked).into_iter().map(|l| (run.at().as_secs(), l)));
+            run.now += TIMINGS.ask_limit;
+            let answered = run.on(Event::Answer(Answer::Silent));
+            lines.extend(told(&answered).into_iter().map(|l| (run.at().as_secs(), l)));
+        }
+        // The first question without an answer was asked at 5 s.
+        assert_eq!(
+            lines,
+            [(
+                35,
+                "the server (process 7) has not answered for 30s; it is not killed".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn the_first_end_after_a_watched_server_is_told_even_if_it_repeats_the_line() {
+        let line = ["the server ended with status 1; starting it again in 1s"];
+        let mut run = Run::new();
+        run.begin();
+        run.started(1);
+        assert_eq!(run.ended(End::Status(1)).0, line);
+        run.on(Event::Answer(UP));
+        run.tick();
+        run.now += secs(11 * 60);
+        run.on(Event::Answer(Answer::Nobody));
+        run.on(Event::Started(2));
+        assert_eq!(run.ended(End::Status(1)).0, line);
+    }
+
+    #[test]
     fn the_end_is_attended_while_a_question_is_open() {
         let mut run = Run::new();
         run.begin();
@@ -1353,9 +1401,15 @@ mod tests {
             },
         );
         let process = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
-        let alive = kill_process(process, Signal::KILL).is_ok();
-        let _ = rustix::process::waitpid(Some(process), rustix::process::WaitOptions::empty());
-        assert!(alive, "it was not killed: {lines:?}");
+        // Time for a wrong SIGKILL to take effect. A signal to a zombie succeeds, so `waitpid` is the proof.
+        std::thread::sleep(Duration::from_millis(200));
+        let ended =
+            rustix::process::waitpid(Some(process), rustix::process::WaitOptions::NOHANG).unwrap();
+        if ended.is_none() {
+            let _ = kill_process(process, Signal::KILL);
+            let _ = rustix::process::waitpid(Some(process), rustix::process::WaitOptions::empty());
+        }
+        assert!(ended.is_none(), "it was not killed: {ended:?} {lines:?}");
         assert_eq!(code, 1, "{lines:?}");
         assert!(asked.unwrap().elapsed() >= SHORT.stop_limit);
         assert!(
