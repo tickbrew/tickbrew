@@ -3532,3 +3532,171 @@ fn netting_help_documents_statuses_and_virtual_position_examples() {
         assert!(text.contains(needle), "help lacks {needle}: {text}");
     }
 }
+
+#[test]
+fn engine_status_and_start_help_and_usage_errors() {
+    // Top-level help lists both commands.
+    let top = run(&mut tickbrew(None, None, &["--help"]));
+    assert_eq!(code(&top), 0);
+    let top_text = String::from_utf8_lossy(&top.stdout);
+    assert!(top_text.contains("engine-status"), "{top_text}");
+    assert!(top_text.contains("engine-start"), "{top_text}");
+
+    // Read and watch help list engine:/.
+    for cmd in ["read", "watch"] {
+        let out = run(&mut tickbrew(None, None, &[cmd, "--help"]));
+        assert_eq!(code(&out), 0);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("engine:/"), "{cmd}: {text}");
+    }
+
+    // Subcommand help for engine-status and engine-start.
+    for (cmd, extra_needle) in [("engine-status", "--json"), ("engine-start", "--timeout")] {
+        let out = run(&mut tickbrew(None, None, &[cmd, "--help"]));
+        assert_eq!(code(&out), 0, "{cmd}: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.starts_with(&format!("usage: tickbrew {cmd}")),
+            "{cmd}: {text}"
+        );
+        for needle in [
+            "--server",
+            "TICKBREW_TOKEN",
+            "--token-file",
+            "exit codes",
+            "engine:/",
+            extra_needle,
+        ] {
+            assert!(text.contains(needle), "{cmd} lacks {needle}: {text}");
+        }
+        // Closed stdout ends quietly with exit 0.
+        let mut closed = tickbrew(None, None, &[cmd, "--help"]);
+        closed.stdout(closed_stdout());
+        let out = run(&mut closed);
+        assert_eq!(code(&out), 0, "{cmd} --help closed stdout: {out:?}");
+    }
+
+    // Usage errors exit 2 without opening a connection.
+    for args in [
+        &["engine-status", "extra"][..],
+        &["engine-start", "extra"][..],
+        &["engine-status", "--token", "dev-alice"][..],
+        &["engine-start", "--token", "dev-alice"][..],
+        &["engine-status", "--unknown"][..],
+        &["engine-start", "--unknown"][..],
+        &["engine-start", "--timeout", "0"][..],
+        &["engine-status", "--server", "https://127.0.0.1:7600"][..],
+    ] {
+        let out = run(&mut tickbrew(None, None, args));
+        assert_eq!(code(&out), 2, "args={args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}: {out:?}");
+    }
+}
+
+#[test]
+fn engine_status_cli_reads_engine_and_maps_exit_codes() {
+    let payload = json!({
+        "path": "engine:/",
+        "state": "running",
+        "exits": [],
+        "next_start_at": null,
+        "can_start": true,
+    });
+
+    // Both `engine-status` and `engine-status --json` read GET /v1/ns/engine and print JSON.
+    for args in [&["engine-status"][..], &["engine-status", "--json"][..]] {
+        let (addr, requests) = sequence_server(vec![("200 OK", payload.to_string())]);
+        let out = run(&mut tickbrew(Some(addr), Some(ALICE), args));
+        assert_eq!(code(&out), 0, "args={args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(stdout_json(&out), payload);
+        let (req, body) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(req.starts_with("GET /v1/ns/engine "), "{req}");
+        assert!(body.is_empty(), "{body}");
+    }
+
+    // 401 -> exit 3, error JSON on stderr, stdout empty.
+    let err_401 = json!({"error":{"code":"unauthenticated","message":"missing bearer token"}});
+    let (addr, _) = sequence_server(vec![("401 Unauthorized", err_401.to_string())]);
+    let out = run(&mut tickbrew(Some(addr), None, &["engine-status"]));
+    assert_eq!(code(&out), 3, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_json(&out), err_401);
+
+    // 503 engine_unavailable -> exit 4.
+    let err_503 = json!({"error":{"code":"engine_unavailable","message":"down"}});
+    let (addr, _) = sequence_server(vec![("503 Service Unavailable", err_503.to_string())]);
+    let out = run(&mut tickbrew(Some(addr), Some(ALICE), &["engine-status"]));
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_json(&out), err_503);
+
+    // Unreachable server -> exit 4.
+    let out = run(&mut tickbrew(
+        Some(closed_port()),
+        Some(ALICE),
+        &["engine-status"],
+    ));
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert!(out.stdout.is_empty());
+
+    // Unexpected 500 -> exit 1 (transport).
+    let (addr, _) = sequence_server(vec![("500 Internal Server Error", "boom".to_owned())]);
+    let out = run(&mut tickbrew(Some(addr), Some(ALICE), &["engine-status"]));
+    assert_eq!(code(&out), 1, "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn engine_start_cli_posts_start_and_maps_exit_codes() {
+    let started = json!({
+        "path": "engine:/",
+        "state": "starting",
+        "exits": [],
+        "next_start_at": null,
+        "can_start": true,
+    });
+
+    // 200 OK -> sends POST /v1/ns/engine with exact {"op":"start"} and exits 0.
+    let (addr, requests) = sequence_server(vec![("200 OK", started.to_string())]);
+    let out = run(&mut tickbrew(Some(addr), Some(ALICE), &["engine-start"]));
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(stdout_json(&out), started);
+    let (req, body) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(req.starts_with("POST /v1/ns/engine "), "{req}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"op": "start"})
+    );
+
+    // 403 forbidden and 409 conflict -> exit 3, error JSON on stderr, stdout empty.
+    for (status_line, code_str, msg) in [
+        ("403 Forbidden", "forbidden", "bob may not access /engine"),
+        ("409 Conflict", "conflict", "engine is already running"),
+    ] {
+        let err = json!({"error":{"code":code_str,"message":msg}});
+        let (addr, _) = sequence_server(vec![(status_line, err.to_string())]);
+        let out = run(&mut tickbrew(Some(addr), Some(BOB), &["engine-start"]));
+        assert_eq!(code(&out), 3, "{status_line}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(stderr_json(&out), err);
+    }
+
+    // Unreachable server -> exit 4.
+    let out = run(&mut tickbrew(
+        Some(closed_port()),
+        Some(ALICE),
+        &["engine-start"],
+    ));
+    assert_eq!(code(&out), 4, "{out:?}");
+    assert!(out.stdout.is_empty());
+
+    // Lost reply after sending -> exit 5 with unknown line on stdout.
+    let (addr, _) = fake_server(|stream| {
+        drop(stream);
+    });
+    let out = run(&mut tickbrew(Some(addr), Some(ALICE), &["engine-start"]));
+    assert_eq!(code(&out), 5, "{out:?}");
+    assert_eq!(stdout_json(&out)["state"], "unknown");
+}

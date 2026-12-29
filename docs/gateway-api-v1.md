@@ -64,10 +64,15 @@ what the engine reported.
   `docs/protocol-v1.md` § Cache database: only type `redis`, a loopback host and a nonzero port are supported.
   The defaults are host `127.0.0.1` and port `6379`. Omitting the object keeps the cache in memory only.
   Invalid values and unknown fields are configuration errors at startup.
+- Optional top-level `administrators` (list of user names, for example `["alice"]`) names who may perform
+  installation administration (`exec {"op":"start"}` on `engine:/`). Every entry must be a non-empty, unique name
+  from `users` (an unknown, empty or duplicate entry is a configuration error). When absent or empty, nobody holds
+  the permission (`403` `forbidden`). `administrators` is never written to `<runtime-dir>/engine-config.json` and
+  grants no right over accounts.
 - Optional top-level `clx_deadline_ms` (positive integer, default 10000) sets the engine's wait per panic-close
   phase. The Gateway uses the same value to compute its reply deadline (§ Panic close).
 - A spawning `serve` writes the engine's part (accounts without `owner`, instruments, optional `ctrader`,
-  `cache_database` and `clx_deadline_ms`; never users or tokens) to
+  `cache_database` and `clx_deadline_ms`; never users, tokens or `administrators`) to
   `<runtime-dir>/engine-config.json` with mode `0600` and passes `--config` to the engine. After a good
   startup, one supervisor task owns the child for the life of `serve`: if the engine exits, `serve` starts it
   again with the same configuration, settings file, arguments and `--exit-on-stdin-eof`, keeping the previous
@@ -77,7 +82,10 @@ what the engine reported.
   exit status 2 (a configuration error) or another process listening on the engine socket stops automatic
   restarts at once. An exit during initial startup ends `serve`, and a frozen or slow engine is never killed
   by the supervisor; if a restarted engine has not opened its socket after 30 s, its state stays `starting`
-  with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr.
+  with `cause` `"the engine has not opened its socket after 30 s"` and one line is printed to stderr. With a
+  supervised engine, the Gateway's link accepts only a socket whose peer process id matches `serve`'s child (an
+  unknown or foreign peer is logged once and receives no bytes); `--no-spawn-engine` accepts any engine on the
+  socket.
 - The Gateway compares the engine's `hello` with its configuration (account ids, `oms`, `currency`; instrument symbols,
   `tick_size`, `size_increment`, `quote_currency`); only these fields are compared, sets without regard to order and
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
@@ -693,10 +701,37 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
 ### `users:/me`
 - read → `{"user":"alice"}`. Other `users:` paths are `404` `not_found`.
 
+### `engine:/`
+Supervised engine process status and manual start.
+- read → `200`:
+  `{"path":"engine:/","state":"running|starting|stopped|external","cause":"…","exits":[{"at":…,"status":"…"}],"next_start_at":…,"can_start":true|false}`.
+  Allowed for every authenticated user, without any right on accounts. `cause` is omitted when there is none;
+  `next_start_at` is integer nanoseconds or `null`; `exits` lists the exits still within the restart window
+  (`at` in integer nanoseconds, `status` such as `"exit 2"` or `"signal 9"`); `can_start` says whether the caller
+  is a configured administrator. No filesystem path, argument, pid or line of the engine's log ever appears in any
+  response.
+- watch → allowed for every authenticated user; sends the present state first and then each visible change, with
+  each caller's own `can_start`.
+- exec `{"op":"start"}` → starts a `stopped` supervised engine and clears its exit count, answering `200` with the
+  updated `engine:/` snapshot (`state: "starting"`). Requires an installation administrator (`administrators` in
+  § Configuration), checked centrally before the body is read: any other user (including an account owner holding
+  `execute`) gets `403` `forbidden` regardless of the body. When the engine is `running`, `starting` or `external`,
+  or another engine listens on the socket, answers `409` `conflict` with a named reason (carrying no path) and does
+  nothing. Grants on `engine:/` cannot be created by anybody (`400` `grant_not_supported` for an administrator,
+  `403` for anyone else); any other `op` or extra field is `400` `invalid`. Subpaths under `engine:/` are `404`
+  `not_found`.
+
 ## CLI
 
-`tickbrew read|watch|exec|clx` are thin clients of this API (plain `http://` only; TLS is not supported in v1; an
-`https://` URL is a usage error).
+`tickbrew read|watch|exec|clx|engine-status|engine-start` are thin clients of this API (plain `http://` only; TLS
+is not supported in v1; an `https://` URL is a usage error).
+
+- `tickbrew engine-status [--json] [options]`: `GET /v1/ns/engine`; prints the JSON snapshot as one line (`--json`
+  is accepted like other reads; output is always one JSON line). Exit codes follow `read` (`0`/`1`/`2`/`3`/`4`).
+- `tickbrew engine-start [options]`: `POST /v1/ns/engine` with `{"op":"start"}`; prints the JSON snapshot on `200`
+  and exits `0`. Refusals (`401`/`403`/`409`) print the contract error JSON on stderr with empty stdout and exit
+  `3`; unreachable server or `503` `engine_unavailable` exits `4`; a lost reply or expired `--timeout` (default 10 s)
+  after connecting prints `{"state":"unknown","path":"engine:/"}` on stdout and exits `5`.
 
 - `tickbrew read <path>`: `GET /v1/ns/<path>`; prints the JSON snapshot as one line.
 - `tickbrew watch <path>`: WebSocket with subprotocols `tickbrew.v1, bearer.<token>`; prints one JSON line per
@@ -756,7 +791,8 @@ tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"ke
   `--timeout <secs>` defaults to 30 seconds: the Gateway's default 21-second wait
   (two 10-second engine phases plus 1 second) plus a 9-second client allowance. If the server configures a longer
   `clx_deadline_ms`, set the client timeout above `2 * clx_deadline_ms / 1000 + 1` seconds.
-- `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`) or
+- `<path>` is the canonical form (`adapter:/sim/TickBrew/sim/SIM-001/orders`, `search:?q=syn`, `users:/me`,
+  `engine:/`) or
   the HTTP form (`adapter/sim/TickBrew/sim/SIM-001/orders`, with or without a leading `/`); both are sent as the
   HTTP form, segments as given. `read` and `watch` accept a query (`?...`); `exec` and `clx` do not. A path with
   whitespace, a control character or `#`, or an empty path is a usage error (exit 2). Only a lowercase scheme
@@ -768,11 +804,11 @@ tickbrew exec adapter:/sim/TickBrew/sim/SIM-001/positions/virtual-SYN '{"op":"ke
   token. A token with characters outside RFC 7230 `tchar` is a usage error (exit 2).
 - `exec --timeout <secs>`: client deadline, default 10 (the Gateway's own order deadline is 3 s).
 
-Exit codes: `0` success; `1` transport failure of `read`/`watch` (connection lost mid-stream, unexpected reply);
+Exit codes: `0` success; `1` transport failure of `read`/`watch`/`engine-status` (connection lost mid-stream, unexpected reply);
 `2` usage error; `3` refused (HTTP 400/401/403/404/409, and `500` `settings_not_saved`; the contract error JSON is printed on stderr as one line and
 nothing goes to stdout; also `watch` ending with `closed` reason `grant_revoked`, whose line is still printed on
 stdout); `4` `engine_unavailable` (503, known not forwarded) or the Gateway could not be reached (connection
-failure before the request was written); `5` unknown outcome of `exec` or `clx` (the request was sent and the reply was
+failure before the request was written); `5` unknown outcome of `exec`, `clx` or `engine-start` (the request was sent and the reply was
 lost, the client deadline expired, the order or command is `unknown`, a settings `set` answered `202` with
 `"state":"unknown"`, or CLX has an `unknown` result, `incomplete_accounts`, or `complete: false`); `6` the order was denied (engine risk) or
 rejected (venue), or a cancel or modify was `rejected`, `superseded` or `refused` by the engine after the `202`:
@@ -782,7 +818,7 @@ an outcome printed with its reason; also a CLX `rejected`, `not_closed` or `left
 `2` also covers an invalid `--server` URL (empty host, or a port that is not a u16), an invalid path, or an invalid
 token, all detected before any connection is opened. A `watch` handshake failure after the TCP connection exists,
 including a missing `tickbrew.v1` subprotocol in the 101 reply, is exit `1`. A 503 is `engine_unavailable` (4) only
-with that contract error body; any other 503 is an unexpected reply (`1` for `read` and `watch`, `5` for `exec` and `clx`).
+with that contract error body; any other 503 is an unexpected reply (`1` for `read`, `watch` and `engine-status`, `5` for `exec`, `clx` and `engine-start`).
 
 On exit `5` the CLI prints `{"state":"unknown","command_id":"<id>","path":"<path>"}` on stdout (`command_id`
 omitted when the body has none). It never resends: query the order, or retry by hand with the same `command_id`

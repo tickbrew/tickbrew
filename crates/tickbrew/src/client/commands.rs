@@ -23,6 +23,14 @@ fn uri(path: &str) -> String {
 }
 
 pub async fn read(config: &Config, path: &str) -> i32 {
+    read_named("read", config, path).await
+}
+
+pub async fn engine_status(config: &Config) -> i32 {
+    read_named("engine-status", config, "engine").await
+}
+
+async fn read_named(command: &str, config: &Config, path: &str) -> i32 {
     let connected = Cell::new(false);
     let reply = match http::send(
         &config.server,
@@ -36,11 +44,11 @@ pub async fn read(config: &Config, path: &str) -> i32 {
     {
         Ok(r) => r,
         Err(Fault::NotSent(m)) => {
-            eprintln!("tickbrew read: {m}");
+            eprintln!("tickbrew {command}: {m}");
             return UNAVAILABLE;
         }
         Err(Fault::Lost(m)) => {
-            eprintln!("tickbrew read: {m}");
+            eprintln!("tickbrew {command}: {m}");
             return TRANSPORT;
         }
     };
@@ -51,11 +59,66 @@ pub async fn read(config: &Config, path: &str) -> i32 {
         Ok(v) if (200..300).contains(&reply.status) => out_line(&v.to_string()).err().unwrap_or(OK),
         _ => {
             eprintln!(
-                "tickbrew read: unexpected reply (HTTP {}): {}",
+                "tickbrew {command}: unexpected reply (HTTP {}): {}",
                 reply.status,
                 String::from_utf8_lossy(&reply.body).trim()
             );
             TRANSPORT
+        }
+    }
+}
+
+pub async fn engine_start(config: &Config, timeout: Duration) -> i32 {
+    let connected = Cell::new(false);
+    let work = async {
+        let payload = json!({"op": "start"}).to_string().into_bytes();
+        let reply = match http::send(
+            &config.server,
+            config.token.as_deref(),
+            "POST",
+            &uri("engine"),
+            Some(payload),
+            &connected,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(Fault::NotSent(m)) => {
+                eprintln!("tickbrew engine-start: {m}; nothing was sent");
+                return UNAVAILABLE;
+            }
+            Err(Fault::Lost(m)) => {
+                eprintln!("tickbrew engine-start: {m}; the outcome is unknown");
+                return unknown_line("engine:/", None);
+            }
+        };
+        if let Some(code) = refusal(reply.status, &reply.body) {
+            return code;
+        }
+        match serde_json::from_slice::<Value>(&reply.body) {
+            Ok(v) if (200..300).contains(&reply.status) => {
+                out_line(&v.to_string()).err().unwrap_or(OK)
+            }
+            _ => {
+                eprintln!(
+                    "tickbrew engine-start: unexpected reply (HTTP {}); the outcome is unknown",
+                    reply.status
+                );
+                unknown_line("engine:/", None)
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, work).await {
+        Ok(code) => code,
+        Err(_) if connected.get() => {
+            eprintln!("tickbrew engine-start: the client deadline expired; the outcome is unknown");
+            unknown_line("engine:/", None)
+        }
+        Err(_) => {
+            eprintln!(
+                "tickbrew engine-start: the client deadline expired before the server was reached"
+            );
+            UNAVAILABLE
         }
     }
 }

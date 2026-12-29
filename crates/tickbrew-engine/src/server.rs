@@ -149,6 +149,14 @@ impl Retained {
         if entry.started {
             return;
         }
+        if kind == RememberedKind::Other
+            && entry
+                .refusal
+                .as_ref()
+                .is_some_and(|r| r.kind == RememberedKind::Queryable)
+        {
+            return;
+        }
         entry.refusal = Some(RememberedRefusal {
             scope,
             kind,
@@ -1080,6 +1088,7 @@ fn build_query_lines(retained: &Retained, answer: node::QueryAnswer) -> Vec<Engi
                 _ => Vec::new(),
             })
             .collect();
+        let has_plans = !plans.is_empty();
         lines.extend(plans);
         // 2. conversion lines of a stop
         lines.extend(conversions);
@@ -1099,6 +1108,9 @@ fn build_query_lines(retained: &Retained, answer: node::QueryAnswer) -> Vec<Engi
         let has_snapshots = !snapshots.is_empty();
         lines.extend(snapshots);
         // 4. netting_status when a leg is unknown or was not sent, or the plan stopped
+        const RESTART_INCOMPLETE_STOP: &str = "engine restarted before every leg was sent";
+        let restart_incomplete = !has_plans && answer.missing_plan_legs;
+        let mut emitted_status = false;
         if let Some(status) = entry
             .and_then(|e| e.netting_status.as_ref())
             .filter(|s| s.account == answer.account)
@@ -1115,15 +1127,29 @@ fn build_query_lines(retained: &Retained, answer: node::QueryAnswer) -> Vec<Engi
                 })
                 .cloned()
                 .collect();
-            if !legs.is_empty() || status.stopped.is_some() {
+            let stopped = status
+                .stopped
+                .clone()
+                .or_else(|| restart_incomplete.then(|| RESTART_INCOMPLETE_STOP.into()));
+            if !legs.is_empty() || stopped.is_some() {
                 lines.push(EngineMessage::NettingStatus {
                     command_id: status.command_id.clone(),
                     account: status.account.clone(),
                     legs,
-                    stopped: status.stopped.clone(),
+                    stopped,
                     ts_event: status.ts_event,
                 });
+                emitted_status = true;
             }
+        }
+        if !emitted_status && restart_incomplete {
+            lines.push(EngineMessage::NettingStatus {
+                command_id: answer.command_id.clone(),
+                account: answer.account.clone(),
+                legs: Vec::new(),
+                stopped: Some(RESTART_INCOMPLETE_STOP.into()),
+                ts_event: answer.last_ts_event,
+            });
         }
         // 5. command_status
         let state = if answer.in_progress
@@ -5102,6 +5128,8 @@ mod settings_order_tests {
             in_progress: false,
             snapshots: Vec::new(),
             closed_orders: Vec::new(),
+            missing_plan_legs: false,
+            last_ts_event: 0,
         });
         assert!(
             matches!(
@@ -5171,6 +5199,8 @@ mod settings_order_tests {
             in_progress: false,
             snapshots: vec![closed_snap],
             closed_orders: vec!["O-1".into()],
+            missing_plan_legs: false,
+            last_ts_event: 0,
         });
         assert!(
             matches!(
@@ -5200,6 +5230,8 @@ mod settings_order_tests {
             in_progress: false,
             snapshots: Vec::new(),
             closed_orders: Vec::new(),
+            missing_plan_legs: false,
+            last_ts_event: 0,
         });
         assert_eq!(
             reserved,
@@ -5211,5 +5243,254 @@ mod settings_order_tests {
                 message: None,
             }]
         );
+    }
+
+    #[test]
+    fn non_queryable_refusal_never_replaces_remembered_submit_refusal() {
+        let (node_tx, _node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b83";
+
+        // Submit X is refused.
+        shared.record_refusal(
+            CMD,
+            RefusalScope::One("SIM-001".into()),
+            RememberedKind::Queryable,
+            ErrorCode::UnknownSymbol,
+            "symbol BAD is not configured",
+        );
+        // Cancel with the same id X is then refused (both directly and via NodeEvent::Refusal).
+        shared.record_refusal(
+            CMD,
+            RefusalScope::One("SIM-001".into()),
+            RememberedKind::Other,
+            ErrorCode::UnknownOrder,
+            "unknown order",
+        );
+        shared.forward_report(node::NodeEvent::Refusal {
+            message: Box::new(EngineMessage::Error {
+                command_id: Some(CMD.into()),
+                code: ErrorCode::InvalidState,
+                message: "order is closed".into(),
+            }),
+            meta: node::RefusalMeta {
+                account: "SIM-001".into(),
+                kind: CommandKind::Cancel,
+            },
+        });
+
+        let ans = shared.test_query_lines(node::QueryAnswer {
+            command_id: CMD.into(),
+            account: "SIM-001".into(),
+            is_market_query: false,
+            wrong_kind: false,
+            other_account: false,
+            reserved_for_account: false,
+            in_progress: false,
+            snapshots: Vec::new(),
+            closed_orders: Vec::new(),
+            missing_plan_legs: false,
+            last_ts_event: 0,
+        });
+        assert_eq!(
+            ans,
+            vec![EngineMessage::CommandStatus {
+                command_id: CMD.into(),
+                account: "SIM-001".into(),
+                state: CommandState::Refused,
+                code: Some(ErrorCode::UnknownSymbol),
+                message: Some("symbol BAD is not configured".into()),
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connection_send_does_not_interleave_query_command_answer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (node_tx, mut node_rx) = mpsc::unbounded_channel();
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let shared = Shared::new(
+            EngineConfig::dev(),
+            node_tx,
+            Commands::default(),
+            None,
+            None,
+            exit_tx,
+        )
+        .unwrap();
+
+        let node_shared = Arc::clone(&shared);
+        let node_task = tokio::spawn(async move {
+            while let Some(cmd) = node_rx.recv().await {
+                if let NodeCommand::ReplayBarrier { reply } = cmd {
+                    node_shared.forward_report(node::NodeReport {
+                        message: EngineMessage::ReplayDone,
+                        snapshot: None,
+                        acknowledgement: Some(reply),
+                    });
+                }
+            }
+        });
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let conn_shared = Arc::clone(&shared);
+        let conn_task = tokio::spawn(async move {
+            handle_connection(server_stream, &conn_shared).await;
+        });
+
+        let (client_read, mut client_write) = client_stream.into_split();
+        let mut reader = BufReader::new(client_read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "connection closed before replay_done");
+            if matches!(
+                tickbrew_proto::decode_engine(&line).unwrap(),
+                EngineMessage::ReplayDone
+            ) {
+                break;
+            }
+        }
+
+        // Phase 1 (deterministic): hold `shared.client` on an OS thread (never across an `.await`
+        // on a Tokio worker) for 100 ms while sending a Ping. Because the connection's `send`
+        // closure acquires `shared.client`, the Pong cannot arrive until the lock is released.
+        {
+            let lock_shared = Arc::clone(&shared);
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let holder = std::thread::spawn(move || {
+                let _guard = lock_shared.client.lock().unwrap();
+                let _ = locked_tx.send(());
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            locked_rx.await.unwrap();
+            let started = std::time::Instant::now();
+            let ping = format!(
+                "{}\n",
+                tickbrew_proto::encode_gateway(&GatewayMessage::Ping { nonce: 1 }).unwrap()
+            );
+            client_write.write_all(ping.as_bytes()).await.unwrap();
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .expect("pong after releasing lock")
+                .unwrap();
+            let elapsed = started.elapsed();
+            holder.join().unwrap();
+            assert!(n > 0);
+            assert_eq!(
+                tickbrew_proto::decode_engine(&line).unwrap(),
+                EngineMessage::Pong { nonce: 1 }
+            );
+            assert!(
+                elapsed >= Duration::from_millis(60),
+                "connection send returned Pong in {elapsed:?} while shared.client lock was held for 100ms"
+            );
+        }
+
+        // Phase 2 (concurrent race): flood Pings through the connection's `send` while another OS
+        // thread emits multi-line `answer_query` responses; no Pong may ever land between the lines
+        // of an answer.
+        const CMD: &str = "0b9c3f2e-5d4a-4e1b-9c7a-1f2e3d4c5b84";
+        const SNAPS_PER_ANSWER: usize = 24;
+        const ANSWERS: usize = 100;
+        const PINGS: u64 = 400;
+        let template_snaps: Vec<EngineMessage> = (0..SNAPS_PER_ANSWER)
+            .map(|i| {
+                tickbrew_proto::decode_engine(&format!(
+                    r#"{{"v":1,"type":"order_snapshot","command_id":"{CMD}","account":"SIM-001","symbol":"SYN","client_order_id":"O-{i:02}","venue_order_id":null,"side":"buy","order_type":"market","quantity":"1","price":null,"trigger_price":null,"status":"filled","filled_qty":"1","avg_px":"100.00","custody":"venue","stop_in_market":null,"reduce_only":false,"closes_position":null,"ts_event":10,"ts_init":10}}"#
+                ))
+                .unwrap()
+            })
+            .collect();
+
+        let query_shared = Arc::clone(&shared);
+        let query_thread = std::thread::spawn(move || {
+            for _ in 0..ANSWERS {
+                query_shared.answer_query(node::QueryAnswer {
+                    command_id: CMD.into(),
+                    account: "SIM-001".into(),
+                    is_market_query: false,
+                    wrong_kind: false,
+                    other_account: false,
+                    reserved_for_account: false,
+                    in_progress: false,
+                    snapshots: template_snaps.clone(),
+                    closed_orders: Vec::new(),
+                    missing_plan_legs: false,
+                    last_ts_event: 10,
+                });
+            }
+        });
+
+        let mut ping_payload = String::new();
+        for nonce in 1000..1000 + PINGS {
+            ping_payload.push_str(
+                &tickbrew_proto::encode_gateway(&GatewayMessage::Ping { nonce }).unwrap(),
+            );
+            ping_payload.push('\n');
+        }
+        let writer_task = tokio::spawn(async move {
+            client_write
+                .write_all(ping_payload.as_bytes())
+                .await
+                .unwrap();
+            client_write
+        });
+
+        let mut seen_answers = 0usize;
+        let mut seen_pongs = 0u64;
+        let mut in_answer_snaps = 0usize;
+        while seen_answers < ANSWERS || seen_pongs < PINGS {
+            line.clear();
+            let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+                .await
+                .expect("timed out reading concurrent lines")
+                .unwrap();
+            assert!(n > 0, "socket closed early");
+            match tickbrew_proto::decode_engine(&line).unwrap() {
+                EngineMessage::OrderSnapshot { command_id, .. } if command_id == CMD => {
+                    in_answer_snaps += 1;
+                }
+                EngineMessage::CommandStatus {
+                    command_id,
+                    state: CommandState::Done,
+                    ..
+                } if command_id == CMD => {
+                    assert_eq!(
+                        in_answer_snaps, SNAPS_PER_ANSWER,
+                        "expected {SNAPS_PER_ANSWER} snapshots before command_status"
+                    );
+                    in_answer_snaps = 0;
+                    seen_answers += 1;
+                }
+                EngineMessage::Pong { .. } => {
+                    assert_eq!(
+                        in_answer_snaps, 0,
+                        "connection send interleaved a Pong after {in_answer_snaps} snapshots inside a query_command answer"
+                    );
+                    seen_pongs += 1;
+                }
+                other => panic!("unexpected wire line: {other:?}"),
+            }
+        }
+
+        query_thread.join().unwrap();
+        let client_write = writer_task.await.unwrap();
+        drop(client_write);
+        drop(reader);
+        let _ = conn_task.await;
+        node_task.abort();
     }
 }

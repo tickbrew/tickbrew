@@ -63,7 +63,8 @@ const RESOURCES: &str = "paths (canonical `adapter:/...` or HTTP form `adapter/.
   adapter:/<account>/instruments/<kind>/<symbol>          one instrument (read only)
   adapter:/<account>/instruments/<kind>/<symbol>/quotes  the last quote (watch: every quote)
   search:?q=<text>&kind=account|instrument&limit=<n>      search accounts and instruments you can read
-  users:/me                                     who you are";
+  users:/me                                     who you are
+  engine:/                                      supervised engine state (watch: snapshot, then every change; exec start)";
 
 /// Further exit codes of `exec`, listed after `COMMON_OPTIONS`.
 const EXEC_EXIT_CODES: &str = "  5 unknown outcome (reply lost, deadline expired, the order or command is unknown, or a settings set answered 202 with state unknown)
@@ -92,6 +93,24 @@ pub fn help(command: &str) -> String {
              A lost reply prints only that unknown line. Nothing is ever resent automatically.",
             options = clx_common_options()
         ),
+        "engine-status" => {
+            let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
+            format!(
+                "usage: tickbrew engine-status [options]\n\n\
+                 Read engine:/ and print the supervised engine status as one JSON line.\n\n\
+                 {options}\n  --json                output JSON (default, same as tickbrew read engine:/)\n\n{rest}"
+            )
+        }
+        "engine-start" => {
+            let (options, rest) = COMMON_OPTIONS.split_once("\n\n").expect("options block");
+            format!(
+                "usage: tickbrew engine-start [options]\n\n\
+                 Start a stopped supervised engine via POST engine:/ {{\"op\":\"start\"}} and clear its exit count.\n\
+                 Requires an administrator configured in the Gateway; refused with 409 when running, starting or external.\n\n\
+                 {options}\n  --timeout <secs>      client deadline (default {DEFAULT_TIMEOUT_SECS:.0})\n\n{rest}\n  \
+                 5 unknown outcome (reply lost or client deadline expired after sending)"
+            )
+        }
         "read" => format!(
             "usage: tickbrew read [options] <path>\n\nPrint the JSON snapshot of a namespace path as one line.\n\
              <path> is the canonical name (adapter:/..., search:?..., users:/me) or its HTTP path form; the HTTP form may\n\
@@ -251,7 +270,8 @@ fn parse(command: &str, args: Vec<OsString>) -> Result<Parsed, String> {
             "--token-file" => parsed.token_file = Some(value(&mut args)?.into()),
             "--all" if command == "clx" && inline.is_none() => parsed.all = true,
             "--yes" if command == "clx" && inline.is_none() => parsed.yes = true,
-            "--timeout" if matches!(command, "exec" | "clx") => {
+            "--json" if command == "engine-status" && inline.is_none() => {}
+            "--timeout" if matches!(command, "exec" | "clx" | "engine-start") => {
                 parsed.timeout = Some(text(&mut args)?)
             }
             _ => return Err(format!("unknown option {}", arg.to_string_lossy())),
@@ -436,6 +456,19 @@ fn setup(command: &str, parsed: &Parsed) -> Result<(Config, String, Duration), S
                 format!("invalid --timeout {t:?}: expected a positive number of seconds")
             })?,
     };
+    if matches!(command, "engine-status" | "engine-start") {
+        if let Some(extra) = parsed.positional.first() {
+            return Err(format!("unexpected argument {extra:?}"));
+        }
+        return Ok((
+            Config {
+                server: parse_server(&server)?,
+                token: load_token(parsed.token_file.clone())?,
+            },
+            "engine".to_owned(),
+            Duration::from_secs_f64(timeout),
+        ));
+    }
     let max = if command == "exec" { 2 } else { 1 };
     if command == "clx" && (parsed.all != parsed.positional.is_empty()) {
         return Err("exactly one of <account path> or --all is required".into());
@@ -551,6 +584,8 @@ pub fn main(command: &str, args: Vec<OsString>) -> i32 {
         }
         match (command, body) {
             ("clx", _) => commands::clx(&config, &path, timeout).await,
+            ("engine-status", _) => commands::engine_status(&config).await,
+            ("engine-start", _) => commands::engine_start(&config, timeout).await,
             ("read", _) => commands::read(&config, &path).await,
             ("watch", _) => commands::watch(&config, &path).await,
             (_, Some(body)) => commands::exec(&config, &path, body, timeout).await,

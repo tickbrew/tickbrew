@@ -46,6 +46,8 @@ pub enum Requirement {
     Right(Right),
     /// Only the owner of the resource (grant and revoke).
     Owner,
+    /// Installation administrator (separate from trading rights; never implied by `execute` or ownership).
+    Admin,
 }
 
 /// Open watches must close: a grant was revoked (`user` is the grantee) or an account was renamed (`user` is
@@ -71,16 +73,34 @@ pub struct AccessControl {
     owners: RwLock<HashMap<String, String>>,
     /// (path, grantee) -> rights.
     grants: RwLock<BTreeMap<(String, String), BTreeSet<Right>>>,
+    /// Users allowed to administer the installation (for example starting a stopped engine).
+    administrators: BTreeSet<String>,
     revocations: broadcast::Sender<Revocation>,
 }
 
 impl AccessControl {
     pub fn new(owners: HashMap<String, String>) -> Self {
+        Self::with_administrators(owners, std::iter::empty())
+    }
+
+    pub fn with_administrators(
+        owners: HashMap<String, String>,
+        administrators: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let owners = owners
+            .into_iter()
+            .filter(|(path, _)| !covers("/engine", path))
+            .collect();
         Self {
             owners: RwLock::new(owners),
             grants: RwLock::new(BTreeMap::new()),
+            administrators: administrators.into_iter().collect(),
             revocations: broadcast::channel(64).0,
         }
+    }
+
+    pub fn is_administrator(&self, user: &str) -> bool {
+        self.administrators.contains(user)
     }
 
     pub fn subscribe_revocations(&self) -> broadcast::Receiver<Revocation> {
@@ -88,7 +108,11 @@ impl AccessControl {
     }
 
     /// Registers `owner` as the owner of `path` (an account announced by the engine).
+    /// `engine:/` can never be owned.
     pub fn set_owner(&self, path: &str, owner: &str) {
+        if covers("/engine", path) {
+            return;
+        }
         self.owners
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -165,6 +189,7 @@ impl AccessControl {
             Requirement::Public => true,
             Requirement::Owner => self.owner_of(path).as_deref() == Some(user),
             Requirement::Right(right) => self.rights_of(user, path).contains(&right),
+            Requirement::Admin => self.administrators.contains(user),
         };
         if allowed {
             Ok(())
@@ -173,8 +198,11 @@ impl AccessControl {
         }
     }
 
-    /// Adds `rights` for `grantee` on `path` (idempotent).
+    /// Adds `rights` for `grantee` on `path` (idempotent). Grants on `engine:/` are never created.
     pub fn grant(&self, path: &str, grantee: &str, rights: &[Right]) {
+        if covers("/engine", path) {
+            return;
+        }
         let mut grants = self.grants.write().unwrap_or_else(|e| e.into_inner());
         grants
             .entry((path.to_owned(), grantee.to_owned()))
@@ -371,5 +399,55 @@ mod tests {
             a.rights_of("bob", "/adapter/x/B/demo/1/orders")
                 .contains(&Right::Read)
         );
+    }
+
+    #[test]
+    fn admin_requirement_is_separate_from_trading_rights_and_engine_cannot_be_granted() {
+        let a = AccessControl::with_administrators(
+            [(
+                "/adapter/sim/TickBrew/sim/SIM-001".to_owned(),
+                "alice".to_owned(),
+            )]
+            .into(),
+            ["ops".to_owned()],
+        );
+        // Configured administrator passes Requirement::Admin, but holds no trading rights.
+        assert!(a.is_administrator("ops"));
+        assert!(a.authorize("ops", "/engine", Requirement::Admin).is_ok());
+        assert!(
+            a.authorize(
+                "ops",
+                "/adapter/sim/TickBrew/sim/SIM-001",
+                Requirement::Right(Right::Read)
+            )
+            .is_err()
+        );
+        assert!(
+            a.authorize(
+                "ops",
+                "/adapter/sim/TickBrew/sim/SIM-001",
+                Requirement::Right(Right::Execute)
+            )
+            .is_err()
+        );
+        assert!(
+            a.authorize(
+                "ops",
+                "/adapter/sim/TickBrew/sim/SIM-001",
+                Requirement::Owner
+            )
+            .is_err()
+        );
+
+        // An account owner (who holds Execute on an account) is NOT an administrator.
+        assert!(!a.is_administrator("alice"));
+        assert!(a.authorize("alice", "/engine", Requirement::Admin).is_err());
+
+        // Grants and ownership on /engine cannot be created by anybody.
+        a.set_owner("/engine", "alice");
+        assert_eq!(a.owner_of("/engine"), None);
+        a.grant("/engine", "bob", &[Right::Read, Right::Execute]);
+        assert!(a.grants_on("/engine").is_empty());
+        assert!(a.authorize("bob", "/engine", Requirement::Admin).is_err());
     }
 }

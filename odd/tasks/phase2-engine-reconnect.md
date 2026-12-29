@@ -20,12 +20,12 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
-| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections R1b2 pending |
+| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16) |
 | R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
-| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | pending R1b, R3 |
+| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written (Gemini), reviewed (L16); not on the branch until the corrections R4b |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
-| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | pending R5a |
+| R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | pending R2, R4, R5b |
 | R8 | S1-S8 | cross reviews, verifier, session for the maintainer | none | pending |
@@ -67,3 +67,11 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **L13 (2026-12-28), R3b closed.** `c22da0f`: the run of Gemini was cut by the quota at 02:04 with the five items written; the orchestrator only applied `cargo fmt`. Suite: 1627 passed, 0 failed; the 9 tests with Valkey pass. There is no report of the writer, so the messages of the tests that failed first are not known.
   A `send_line` that fails after a command was recorded cannot happen now: recording and queueing hold a gate that every transition of the link takes. The prompt of R4 is written.
 - **L14 (2026-12-28), review of R3b by Sonnet (read, not run).** 0 blockers, 0 majors, 4 minors: a panic close that becomes free to go at the very instant of its deadline is sent although its caller is told it expired (to R2); two startup errors that can name the wrong cause, and pending commands left without an answer by `shutdown`, not reachable today (to R4). Locks, single send, release of the id and "202 without a line" were found right.
+- **L15 (2026-12-28), R5b written and reviewed.** `d93d3dd`: suite 1646 passed, 0 failed; the 9 tests with Valkey pass. Review (Sonnet, read): 0 blockers, 1 major, 1 minor. The permission has no way around it and gives no right over accounts; nothing of the process leaks; a foreign engine gets no byte.
+  The major: a new watch of `engine:/` could put an old state back and spread it to every watch until the next change (`engine.rs`, `Module::watch`). Batch R5b2.
+- **L16 (2026-12-28), R5b2 and R1b2 taken; R4 written and reviewed.** R5b2 `bbf574f`: read by the orchestrator. R1b2 `478cfb1`: the run hung 43 minutes in a test of its own that held a std lock across an `.await` and stopped the clock of the runtime; the orchestrator stopped that process and the writer corrected the test. The engine code was not the cause.
+  - R4: suite 1667 passed, 1 failed (`commands_in_flight_refuse_a_second_one_of_the_same_kind_and_an_unanswered_one_is_unknown`: an unknown modify is now settled when its order ends, as the contract says; the expectation changes). Taken before R2 because both change the same files and without R4 a reconnection leaves its records unknown.
+  - Review of R4 (Sonnet, read): 1 blocker, 1 major, 6 minors. Blocker: at the 3 s of asking a line half read was lost. Major: `stopped` without a plan was dropped and a cut reversal ended `filled`. Both checked in the code. Batch R4b.
+  - Not taken: live events held while asking are lost if the link drops before the answer (the next connection asks again; with a new engine a cTrader order stays `unknown`, which is the safe side); an external order of a simulated account absent from the replay in the same run leaves the list, as before.
+- **L17 (2026-12-28), branch with R5b, R5b2 and R1b2.** Suite: 1652 passed, 0 failed. With Valkey 9 pass and 1 fails, new and never run by its writer: `query_command_reports_stopped_netting_status_after_restart_when_legs_missing` (`cache_database.rs:1143`). Its premise is wrong (the simulator has a price at once and both legs fill); the engine is right and the case is covered without a real restart by the test of `node.rs`.
+  - Recheck of the major of R1b (Sonnet): fixed for market orders; not when the reversal comes from a held stop, whose primary is in the cache since the submit and is counted as a leg sent. Same defect, so a second correction: item 0 of R2, with the test above.
