@@ -20,10 +20,10 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | --- | --- | --- | --- | --- |
 | R0 | S1 | design: cross review of the contract by the other provider | none | done: reviewed, revised, rechecked (L4, L5) |
 | R1a | S2 | engine and protocol crate: `run_id`, barrier and `replay_done`, open positions | items 3, 4 | done: `dea244d`, `43b2109` |
-| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16) |
-| R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | pending R1b |
+| R1b | S2 | engine: what it remembers, `query_command`, `command_status` | items 3, 4 | written `999275e` (Gemini), reviewed (L11); corrections `478cfb1` (R1b2, L16), `00bc732` (R1b3, L19) |
+| R2 | S2 | engine and Gateway: the clock, `expires_at` and `expired` | items 3, 4 | next: the prompt is written (L19) |
 | R3 | S3, S5 | Gateway: the link task and its states, the loss taken back | item 4 | written `ab8a691` (Gemini), reviewed (L10); corrections `c22da0f` (R3b, L13) |
-| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written (Gemini), reviewed (L16); not on the branch until the corrections R4b |
+| R4 | S4 | Gateway: settlement of records and queries | items 3, 4 | written `3c94871` (Gemini), reviewed (L16); corrections `098f79f`, `8de99c6`, rechecked (L18) |
 | R5a | S6 | `serve`: one task owns the engine process, starts it again with the limit | item 4 | written (Gemini), taken before R3 because their files do not meet; `f3321cc`, `8428969`; rechecked |
 | R5b | S6 | Gateway and CLI: `engine:/` and the requirement of administration; the link accepts only the process that `serve` started (L9) | item 2 | written `d93d3dd` (Gemini), reviewed (L15); corrections `bbf574f` |
 | R6 | S7 | client core and client | item 4 | pending R4, R5b |
@@ -75,3 +75,10 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Not taken: live events held while asking are lost if the link drops before the answer (the next connection asks again; with a new engine a cTrader order stays `unknown`, which is the safe side); an external order of a simulated account absent from the replay in the same run leaves the list, as before.
 - **L17 (2026-12-28), branch with R5b, R5b2 and R1b2.** Suite: 1652 passed, 0 failed. With Valkey 9 pass and 1 fails, new and never run by its writer: `query_command_reports_stopped_netting_status_after_restart_when_legs_missing` (`cache_database.rs:1143`). Its premise is wrong (the simulator has a price at once and both legs fill); the engine is right and the case is covered without a real restart by the test of `node.rs`.
   - Recheck of the major of R1b (Sonnet): fixed for market orders; not when the reversal comes from a held stop, whose primary is in the cache since the submit and is counted as a leg sent. Same defect, so a second correction: item 0 of R2, with the test above.
+- **L18 (2026-12-28), R4 taken with its corrections.** R4b (`098f79f`): suite 1678 passed, 0 failed. Limited recheck (Sonnet, read): the blocker is fixed; of the major one variant was left (a cut plan whose first leg is still open when the engine answers ended `unknown`), so a second correction R4c (`8de99c6`), read by the orchestrator against that finding.
+  - R2 was not started: the week of Gemini had 2.8% left. Its item on the reversal of a held stop went apart as R1b3.
+- **L19 (2026-12-28), R1b3 closed; the week of Gemini is spent.** `00bc732`: the quota ended at 07:14 with the work written and no report. Review (Sonnet, read): the count is right in every case asked; 1 major and 3 minors.
+  The major was in a line that nobody asked for, `node.dispose()` after the run of the node: with a database that hangs, a fatal error would never let the process end. The orchestrator took the line out. Suite of the branch after it: 1683 passed, 0 failed; the 10 tests with Valkey pass, and the one that depends on what was saved passes 8 more times.
+  - Follow-up, not of this feature: closing the cache database at shutdown (it writes what is still queued; without it nothing guarantees the last writes), with a limit of time on the fatal exit and a test with a Valkey that hangs.
+  - Minors not taken: `step_intent` reads the injected fault again instead of using the value already read; after a restart the reason says "engine restarted before every leg was sent" also when the close had been rejected before.
+  - State: R1a, R1b, R3, R4, R5a and R5b are on the local branch. Next, when the quotas renew (12-31 17:00): R2 (prompt written: `/var/tmp/tickbrew-client/k9/r2.md`; if it is gone, S2 and § Clock have it all), R6, R7, R8. Nothing is pushed; the pull requests wait for the maintainer.

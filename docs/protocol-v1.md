@@ -766,7 +766,9 @@ Ends the engine's answer to `query_command` (§ `query_command`).
   NautilusTrader's cache holds fewer legs than `tickbrew.legs` records, no `netting_plan` is invented; the answer
   emits the known legs' snapshots followed by a `netting_status` with the legs it knows and
   `stopped: "engine restarted before every leg was sent"`. `state` is `in_progress` while any known leg is open, then
-  `done` — never `done` without that `netting_status` line. Orders saved without `tickbrew.legs` answer as before.
+  `done` — never `done` without that `netting_status` line. An unsent held primary (carrying no `tickbrew.legs`) does
+  not count as a sent leg unless it was denied with `cut: reversal is off` as part of a finished plan. Orders saved
+  without `tickbrew.legs` answer as before.
 - A restored open order still in `initialized` with the command's tags and without restored metadata counts as
   `in_progress` (without emitting a snapshot) rather than `not_received`.
 - A refusal of a command that is not a `submit_order`, `close_position` or `keep_side` never replaces a remembered

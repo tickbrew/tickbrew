@@ -91,8 +91,9 @@ what the engine reported.
   decimals by value (`0.250` equals `0.25`). On a mismatch it logs both, closes the link and keeps the engine
   unavailable (`503` `engine_unavailable` on `exec`) until an engine with a matching `hello` connects
   (it retries the socket every 500 ms). When a link is lost, the Gateway keeps retrying the socket every 500 ms;
-  ordinary commands stay `503` `engine_unavailable` until the engine finishes its replay (`replay_done`), and
-  nothing is resent automatically.
+  ordinary commands stay `503` `engine_unavailable` during replay and while `asking` (after `replay_done`, the
+  Gateway sends one read-only `query_command` per still-`unknown` submit, close or keep and waits up to 3 s for
+  every `command_status`; panic close is accepted from the start of `asking`), and nothing is resent automatically.
 
 ## Authentication
 
@@ -193,10 +194,13 @@ only for an account with a venue link; a simulated account has none until the Ga
   `false`. Only the Gateway reports `unknown`, and only for the loss of its engine.
   - A venue link keeps its last `ts_event`.
   - An account without a venue link gets one, with the time of the loss as `ts_event`.
-  - It lasts until the Gateway reconnects and the engine finishes its replay (`replay_done`). Then open watches
-    take back the loss: accounts with a venue link publish what the engine reported, and an account without a venue
-    link (a simulated account) publishes `{"type":"link","path":<account name>,"state":null,"connected":null,"ts_event":null}`
-    (a read answers `404` again and a new watch starts with no message).
+  - It lasts until the Gateway reconnects, finishes the replay (`replay_done`), and finishes `asking` (every
+    `command_status` received, or 3 s elapsed; immediate when nothing needs asking). While `asking`, ordinary
+    commands still return `503` `engine_unavailable` and `<account>/link` stays `unknown`, while `panic_close` is
+    accepted. Once live, open watches take back the loss: accounts with a venue link publish what the engine
+    reported, and an account without a venue link (a simulated account) publishes
+    `{"type":"link","path":<account name>,"state":null,"connected":null,"ts_event":null}` (a read answers `404`
+    again and a new watch starts with no message).
 - Right: `read` on the account, like `<account>/balance`.
 - When the account has a link, the read bodies of the account, `<account>/orders`, `<account>/positions` and
   `<account>/raw_positions` carry `"link":{"state","connected","ts_event"}`; they omit it otherwise. Their watch
@@ -267,9 +271,10 @@ only when the bid/ask reaches its price or trigger (`docs/client-core-contract.m
   At least one of `quantity`, `price`, `trigger_price`, each valid for the order's type and instrument (`400`
   `invalid`). A market order cannot be modified (`400` `invalid`).
 - Refused with `409` `conflict` and not forwarded: cancel or modify of an order in a terminal state (`filled`,
-  `canceled`, `expired`, `denied`, `rejected`, `refused`); modify of an `unknown` order; a cancel while another cancel
-  of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order is
-  forwarded: cancelling never adds exposure.
+  `canceled`, `expired`, `denied`, `rejected`, `refused`) or an order that left `<account>/orders`
+  (`engine_restarted`); modify of an `unknown` order; a cancel while another cancel
+  of the same order is `forwarded` or `received`, and likewise for modify. A cancel of an `unknown` order that is
+  still listed is forwarded: cancelling never adds exposure.
 
 ### Stop moved or placed into the market
 
@@ -302,15 +307,19 @@ into the market describes. The Gateway never checks a trigger against quotes.
   returning to the list. Any other later line for an ended order is ignored.
 - Record: the engine's `external_order` fields (`docs/protocol-v1.md` § `external_order`) with `path` as the
   account's canonical name (replacing `account`): `path`, `symbol`, `order_id`, `venue_order_id`, `owner`, `side`,
-  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel` and `ts_event`.
+  `order_type`, `quantity`, `filled_qty`, `price`, `trigger_price`, `state`, `reduce_only`, `cancel`, `ts_event`, and
+  optional `unknown_reason` (omitted when not `unknown`).
 - `<account>/orders` does not list external orders and is unchanged.
-- When the engine link is lost, listed records become `state: "unknown"` (and any `pending` cancel becomes
-  `cancel.state: "unknown"`). A record first seen with `cancel.state = "pending"` (for example after a Gateway
-  restart) has no deadline timer in this Gateway and is shown as `cancel.state = "unknown"` at once. When the
-  Gateway reconnects and the engine finishes its replay (`replay_done`), a replayed order returns to its reported
-  state, and any order the engine no longer reports leaves the list: list watchers receive a fresh `snapshot`, and
-  the dropped order's own watchers receive one last `external_order_update` with `state: "unknown"`, then nothing.
-  A link lost before `replay_done` settles nothing.
+- When the engine link is lost, listed records become `state: "unknown"` with `unknown_reason: "engine_link_lost"`
+  (and any `pending` cancel becomes `cancel.state: "unknown"`). A record first seen with `cancel.state = "pending"`
+  (for example after a Gateway restart) has no deadline timer in this Gateway and is shown as
+  `cancel.state = "unknown"` at once. When the Gateway reconnects and the engine finishes its replay (`replay_done`),
+  a replayed order returns to its reported state (clearing `unknown_reason`). An order absent from the replay on a
+  simulated account leaves the list (with `unknown_reason: "engine_restarted"` on a new engine `run_id`): list
+  watchers receive a fresh `snapshot`, and the dropped order's own watchers receive one last `external_order_update`
+  with `state: "unknown"`, then nothing. On a cTrader account, an absent order stays listed as `unknown` until the
+  account's link is reported `current` and connected, and leaves the list then. A link lost before `replay_done`
+  settles nothing.
 
 ### `<account>/external_orders/<order_id>`
 - read → `{"external_order":<external_order>}`; `404` `not_found` for an unknown order. Right: `read`.
@@ -380,8 +389,8 @@ data about the other command, and is not forwarded.
 | `filled`, `canceled`, `expired` | engine `order_event` `status` | Authoritative NautilusTrader state; terminal. |
 | `denied` | engine `order_event` | NautilusTrader risk denied it; `reason` has its text. |
 | `rejected` | engine `order_event` | The venue rejected it; `reason` has its text. |
-| `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message. |
-| `unknown` | Gateway | Outcome cannot be established; `unknown_reason` is `engine_link_lost` or `deadline_expired`. |
+| `refused` | Gateway or engine `error` / `command_status` | Never reached NautilusTrader; `reason` has `<code>: <message>`, or `"not_received"` when the same engine run reported `not_received` to `query_command`. |
+| `unknown` | Gateway | Outcome cannot be established; `unknown_reason` is `engine_link_lost`, `deadline_expired`, or `engine_restarted` (simulated account on a new engine `run_id` whose record left `<account>/orders`, still readable by id). |
 | `working`, `incomplete` | Gateway, from the legs | Only on records with `netting` (§ Netting intents). |
 
 - The Gateway copies the engine's `status`; it computes no order transitions of its own.
@@ -391,6 +400,15 @@ data about the other command, and is not forwarded.
 - `deadline_expired`: no `submitted`, `emulated`, `denied`, `rejected` or `refused` within 3 s of `forwarded`.
 - `engine_link_lost`: the engine connection closed while the order was not terminal. Working orders become
   `unknown` too. Netting intents follow § Netting intents.
+- `not_received` and `engine_restarted`: after `replay_done`, the Gateway queries every still-`unknown` submit,
+  close or keep with `query_command` and applies each answer (`netting_plan`, `conversion`, `order_snapshot`,
+  `netting_status`) atomically at `command_status`. `in_progress` and `done` take the state of their snapshots;
+  `refused` becomes `refused` with the engine's `code` and `message`; `not_received` in the same engine run becomes
+  `refused` with `reason` `"not_received"`; `not_received` in a new run keeps a cTrader order listed as `unknown`,
+  and removes a simulated order from `<account>/orders` after one last `order_update` with `state: "unknown"` and
+  `unknown_reason: "engine_restarted"` (followed by a fresh list `snapshot`), releasing any position reservation
+  while keeping the record readable by id and its `command_id` reserved. Answers arriving after the 3 s `asking`
+  limit on the same connection are still applied; a half answer is dropped on link loss.
 - Nothing is resent. If an authoritative event arrives after `unknown`, the order takes that state and `late`
   becomes `true`.
 - Restored orders: an engine started with `cache_database` announces the orders it restored with `order_snapshot`
@@ -431,13 +449,19 @@ record follows its own events.
 ```
 
 - `netting` is omitted before the plan and on `raw` accounts, except as below. `plan` is the engine's `netting_plan` with its values
-  unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped.
+  unchanged (`account` is the engine's account id); it gains `stopped` with the reason when the plan stopped. When a
+  record has no `plan` (`"plan": null`) and receives a `netting_status` with `stopped`, no plan is made up and
+  `netting` itself carries `"stopped": "<reason>"` (omitted otherwise).
 - A leg's `status` is `null` until the engine reports it, then its order's status, `unknown` (no outcome by the CLX
   deadline, or the link was lost) or `not_sent` (a stopped entry leg). An ended leg never changes again; a later
-  event of an `unknown` leg updates it.
+  event of an `unknown` leg updates it. When the Gateway already had the plan and a `query_command` answer reports
+  `stopped` with no `netting_plan` and `command_status` `state` `"in_progress"` or `"done"` (for example after an
+  engine restart with `cache_database` when later legs were never sent), any leg of the plan absent from the answer
+  that had not already ended becomes `not_sent`. In an `in_progress` answer with a plan the record already had, any
+  leg absent from the answer that link loss had marked `unknown` returns to `null` (waiting to be sent).
 - `status` is `working` until every leg is `filled`, `canceled`, `expired`, `denied`, `rejected`, `unknown` or
   `not_sent`; then `unknown` if any leg is `unknown` (it wins), else `incomplete` if a `close` or `entry` leg is not
-  `filled` or the plan stopped, else `filled`. A `cut` leg never counts.
+  `filled` or `stopped` is set (on `plan` or `netting`), else `filled`. A `cut` leg never counts.
 - From the plan on, the record's `state` equals `netting.status`, `side` is the plan's (`null` for a close of both
   sides), `quantity` the plan's, and `filled_quantity` the sum of the filled quantities of the `close` and `entry`
   legs. `fills` holds the fills of every leg.
@@ -448,10 +472,13 @@ record follows its own events.
   that field to identify each adopted close leg and reserve its position, even when several legs share a command id.
   An event without that field for an unknown order is ignored.
 - Several child orders without a plan (the engine does not replay plans, so after a Gateway or engine restart, or
-  for closes a panic close adopted from a command the Gateway does not know): from the second distinct
-  `client_order_id` of one `command_id` on, the record carries `"netting":{"plan":null,"legs":[...],"status":<s>}`
+  for closes a panic close adopted from a command the Gateway does not know), or even a single child order whose
+  `query_command` answer carries a `netting_status` with `stopped` and no `netting_plan` (after a restart with
+  `cache_database` when fewer legs than `tickbrew.legs` were sent): the record carries
+  `"netting":{"plan":null,"legs":[...],"status":<s>}` (plus `"stopped":"<reason>"` when stopped; no plan is made up)
   with one leg per child order, `close` when the engine names the position it closes, else `entry`. `state` and
-  `filled_quantity` follow the rules above, even if the first child had already ended. `side` is the legs' common
+  `filled_quantity` follow the rules above, even if the first child had already ended, ending `incomplete` once the
+  known orders end when `stopped` is set. `side` is the legs' common
   side, else `null`; `quantity` is their sum, or `""` while a leg's quantity is not known; `avg_px` is `null` (each
   leg has its own). A leg's `side` is `null` when no line named it.
 - While a `close` leg of a record is open (not ended, `unknown` or `not_sent`), a `close` of that real position is
@@ -485,7 +512,7 @@ record follows its own events.
 | `rejected` | engine `cancel_rejected` / `modify_rejected` | Authoritative refusal; `reason` has NautilusTrader's text. |
 | `refused` | Gateway or engine `error` | Never reached NautilusTrader; `reason` has the code and message. |
 | `converted` | engine `conversion` with this `cause_command_id` | The modify moved the trigger into the market and, per `stop_in_market`, the engine began converting the order to market; the order's `converted_to` names the market order, or `reason` says why the conversion was `aborted`. Terminal. |
-| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received` or `pending`; the command had no effect the Gateway can observe. |
+| `superseded` | Gateway | The order reached a terminal state from another cause while the command was `forwarded`, `received`, `pending` or `unknown`; the command had no effect the Gateway can observe. While the order stays working, an `unknown` cancel or modify stays `unknown`. |
 | `unknown` | Gateway | `unknown_reason` is `deadline_expired` (no `pending`, `applied`, `rejected` or `refused` within 3 s of `forwarded`) or `engine_link_lost`. |
 
 - Nothing is resent. A later authoritative event for the command sets its state and `late: true`.
@@ -523,7 +550,12 @@ record follows its own events.
   per-opening-fill id generated by NautilusTrader on `hedging` accounts (in the 0.69 sandbox, for example
   `P-20261211-171346-001-001-1`). Treat it as opaque.
 - `state` is `open` or `closed` from the engine, or `unknown` (Gateway) when the engine link was lost while the
-  position was open. A later engine event restores the engine's state.
+  position was open (`unknown_reason` is `"engine_link_lost"`, omitted when not unknown). A later engine event
+  restores the engine's state. A position absent from a reconnect replay stays `unknown` (logged once) in the same
+  engine run; in a new run on a simulated account it leaves the list after a last `position_update` with
+  `state: "unknown"` and `unknown_reason: "engine_restarted"` followed by a `snapshot`; in a new run on a cTrader
+  account it stays `unknown` until the account's link is reported `current` and connected, then leaves the list
+  with a `snapshot`. Virtual positions follow the same rules.
 
 ### `<account>/raw_positions`
 - read and watch, as `<account>/positions` on a `raw` account: the real positions in that form, in both
@@ -671,7 +703,8 @@ The Gateway waits for the engine's final `clx_summary` (`docs/protocol-v1.md` §
   nothing was resent. A protocol-level engine refusal also returns `complete: false` with the engine's code
   and message in `reason`. If the engine link is lost, the reply is `503 engine_unavailable` at once. If a panic
   close arrives while the link is replaying, it waits for `replay_done` within its own reply deadline and is then
-  sent once; if the link is lost or the deadline expires while it waits, the reply is `503 engine_unavailable` and
+  sent once (it is accepted immediately from the start of `asking` without waiting for `query_command` answers); if
+  the link is lost or the deadline expires while it waits, the reply is `503 engine_unavailable` and
   nothing was sent. That wait and send continue even if the HTTP client disconnects; its `command_id` stays reserved
   while it waits and is released when the wait ends without sending. If the line could not be queued, the reply is `503 engine_unavailable`.
 - Command ids are case-insensitive and shared with order commands. For the lifetime of the Gateway's command

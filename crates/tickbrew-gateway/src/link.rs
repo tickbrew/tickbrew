@@ -4,6 +4,7 @@
 //! NautilusTrader (through the engine) is the only authority; a lost link makes orders `unknown`.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::Duration,
@@ -11,8 +12,8 @@ use std::{
 
 use anyhow::{Context, bail};
 use tickbrew_proto::{
-    AccountInfo, EngineMessage, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES, PositionSide,
-    config::EngineConfig, decode_engine, encode_gateway,
+    AccountInfo, EngineMessage, ErrorCode, GatewayMessage, InstrumentInfo, MAX_LINE_BYTES,
+    PositionSide, config::EngineConfig, decode_engine, encode_gateway,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -27,7 +28,7 @@ use crate::{
     engine_process::{EngineProcess, EngineProcessState},
     external_orders::ExternalOrderBook,
     market::Market,
-    orders::{NewOrder, OrderBook, schedule_deadline},
+    orders::{NewOrder, OrderBook, QueryAnswer, schedule_deadline},
     positions::PositionBook,
 };
 
@@ -58,11 +59,15 @@ impl Default for LinkTiming {
     }
 }
 
+/// How long `asking` holds ordinary commands and `<account>/link` while waiting for `command_status`.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Lifecycle state of the Gateway's link to the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineLinkState {
     Lost,
     Replaying,
+    Asking,
     Live,
 }
 
@@ -107,11 +112,18 @@ impl Drop for LinkHandle {
     }
 }
 
+struct LinkSender {
+    tx: mpsc::UnboundedSender<String>,
+    /// `true` once the link is `Live` (ordinary commands accepted); `false` during `Asking` (only
+    /// `panic_close` and link-internal queries are allowed).
+    live: bool,
+}
+
 /// Write side and observable state of the link. Starts detached (`EngineLinkState::Lost`) until the
 /// link owner finishes a replay (`replay_done`).
 #[derive(Clone)]
 pub struct EngineLink {
-    tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    tx: Arc<Mutex<Option<LinkSender>>>,
     gate: Arc<RwLock<()>>,
     status: Arc<watch::Sender<LinkStatus>>,
     clx: Arc<ClxBook>,
@@ -177,8 +189,18 @@ impl EngineLink {
         });
     }
 
+    fn attach_asking_tx(&self, tx: mpsc::UnboundedSender<String>) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender { tx, live: false });
+    }
+
+    fn publish_asking(&self) {
+        self.status.send_modify(|s| {
+            s.state = EngineLinkState::Asking;
+        });
+    }
+
     fn attach_tx(&self, tx: mpsc::UnboundedSender<String>) {
-        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(LinkSender { tx, live: true });
     }
 
     fn publish_live(&self) {
@@ -257,13 +279,22 @@ impl EngineLink {
         self.clx.link_lost();
     }
 
-    /// Queues an already encoded command line for the engine. Never retried.
+    /// Queues an already encoded command line for the engine when the link is `Live`. Never retried.
     pub fn send_line(&self, line: String) -> bool {
         self.tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|tx| tx.send(line).is_ok())
+            .is_some_and(|sender| sender.live && sender.tx.send(line).is_ok())
+    }
+
+    /// Queues a `panic_close` line when the link is `Asking` or `Live`. Never retried.
+    pub(crate) fn send_clx_line(&self, line: String) -> bool {
+        self.tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|sender| sender.tx.send(line).is_ok())
     }
 }
 
@@ -272,22 +303,31 @@ enum Line {
     Eof,
 }
 
+/// Reads one line of at most [`MAX_LINE_BYTES`] bytes into `buf`, preserving bytes already read if
+/// an earlier call was cancelled mid-line.
+async fn read_line_into<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Line> {
+    let limit = (MAX_LINE_BYTES + 2).saturating_sub(buf.len()) as u64;
+    let n = reader.take(limit).read_until(b'\n', buf).await?;
+    if n == 0 && buf.is_empty() {
+        return Ok(Line::Eof);
+    }
+    if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE_BYTES {
+        buf.clear();
+        bail!("engine line exceeds {MAX_LINE_BYTES} bytes");
+    }
+    let bytes = std::mem::take(buf);
+    Ok(Line::Text(
+        String::from_utf8(bytes).context("engine line is not UTF-8")?,
+    ))
+}
+
 /// Reads one line of at most [`MAX_LINE_BYTES`] bytes.
 async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> anyhow::Result<Line> {
     let mut buf = Vec::new();
-    let n = reader
-        .take(MAX_LINE_BYTES as u64 + 2)
-        .read_until(b'\n', &mut buf)
-        .await?;
-    if n == 0 {
-        return Ok(Line::Eof);
-    }
-    if buf.last() != Some(&b'\n') && n > MAX_LINE_BYTES {
-        bail!("engine line exceeds {MAX_LINE_BYTES} bytes");
-    }
-    Ok(Line::Text(
-        String::from_utf8(buf).context("engine line is not UTF-8")?,
-    ))
+    read_line_into(reader, &mut buf).await
 }
 
 /// After a failed write, the lines already received are still read; none for this long means none is left. It is
@@ -306,15 +346,17 @@ enum NextLine {
 
 /// The next engine line, or why reading ended: EOF, a read error, an oversized line, silence for
 /// `idle`, or, once `write_failed` was notified (which sets `drain_until`), no further line at hand.
+/// Any bytes already read into `buf` survive if the caller cancels this future (for example at the
+/// `asking` deadline); `buf` is dropped only when the link ends.
 async fn next_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
+    buf: &mut Vec<u8>,
     idle: Duration,
     write_failed: &Notify,
     drain_until: &mut Option<tokio::time::Instant>,
 ) -> NextLine {
     use tokio::time::{Instant, timeout, timeout_at};
-    // A read dropped half-way loses the bytes it took: it is only dropped when loss follows.
-    let read = read_line(reader);
+    let read = read_line_into(reader, buf);
     tokio::pin!(read);
     if drain_until.is_none() {
         tokio::select! {
@@ -540,7 +582,220 @@ fn spawn_pinger(tx: mpsc::UnboundedSender<String>, ping_interval: Duration) -> J
     })
 }
 
-/// Applies one decoded engine line to the books; returns `true` when the line is `replay_done`.
+/// Buffered lines for one `query_command` on the current connection until `command_status` arrives.
+struct PendingAnswer {
+    command_id: String,
+    is_simulated: bool,
+    answer_started: bool,
+    /// `netting_plan`, `conversion`, or `netting_status` lines seen before any `order_snapshot`
+    /// or `command_status`. Because `answer_query` emits an answer uninterrupted, any other line
+    /// arriving before `command_status` proves these were live events to apply in arrival order.
+    speculative: Vec<EngineMessage>,
+    plans: Vec<EngineMessage>,
+    conversions: Vec<EngineMessage>,
+    live_before: Vec<(EngineMessage, Option<NewOrder>)>,
+    snapshots: Vec<(EngineMessage, Option<NewOrder>)>,
+    netting_statuses: Vec<EngineMessage>,
+    live_during: Vec<(EngineMessage, Option<NewOrder>)>,
+}
+
+impl PendingAnswer {
+    fn new(command_id: String, is_simulated: bool) -> Self {
+        Self {
+            command_id,
+            is_simulated,
+            answer_started: false,
+            speculative: Vec::new(),
+            plans: Vec::new(),
+            conversions: Vec::new(),
+            live_before: Vec::new(),
+            snapshots: Vec::new(),
+            netting_statuses: Vec::new(),
+            live_during: Vec::new(),
+        }
+    }
+}
+
+fn answer_phase(msg: &EngineMessage) -> Option<u8> {
+    match msg {
+        EngineMessage::NettingPlan { .. } => Some(1),
+        EngineMessage::Conversion { .. } => Some(2),
+        EngineMessage::OrderSnapshot { .. } => Some(3),
+        EngineMessage::NettingStatus { .. } => Some(4),
+        EngineMessage::CommandStatus { .. } => Some(5),
+        _ => None,
+    }
+}
+
+fn flush_speculative(
+    pending: &mut PendingAnswer,
+    orders: &Arc<OrderBook>,
+    order_deadline: Duration,
+) {
+    if pending.speculative.is_empty() {
+        return;
+    }
+    for live_msg in std::mem::take(&mut pending.speculative) {
+        for id in orders.apply_engine(&live_msg) {
+            let orders = Arc::clone(orders);
+            schedule_deadline(order_deadline, move || {
+                orders.deadline_expired(&id);
+            });
+        }
+    }
+}
+
+fn flush_other_speculative(
+    outstanding: &mut HashMap<String, PendingAnswer>,
+    keep_key: Option<&str>,
+    orders: &Arc<OrderBook>,
+    order_deadline: Duration,
+) {
+    for (k, pending) in outstanding.iter_mut() {
+        if keep_key != Some(k.as_str()) {
+            flush_speculative(pending, orders, order_deadline);
+        }
+    }
+}
+
+fn promote_speculative(pending: &mut PendingAnswer) {
+    for msg in std::mem::take(&mut pending.speculative) {
+        match msg {
+            EngineMessage::NettingPlan { .. } => pending.plans.push(msg),
+            EngineMessage::Conversion { .. } => pending.conversions.push(msg),
+            EngineMessage::NettingStatus { .. } => pending.netting_statuses.push(msg),
+            _ => {}
+        }
+    }
+}
+
+fn snapshot_reported_order(directory: &Directory, msg: &EngineMessage) -> Option<NewOrder> {
+    let EngineMessage::OrderSnapshot {
+        account,
+        command_id,
+        symbol,
+        side,
+        order_type,
+        quantity,
+        price,
+        trigger_price,
+        stop_in_market,
+        custody,
+        closes_position,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    directory.by_wire(account).map(|account| {
+        let kind = account
+            .instruments
+            .iter()
+            .find(|i| i.symbol == *symbol)
+            .map(|i| i.kind.clone())
+            .unwrap_or_default();
+        NewOrder {
+            command_id: command_id.clone(),
+            account: account.key,
+            symbol: symbol.clone(),
+            kind,
+            side: match side {
+                tickbrew_proto::Side::Buy => "buy",
+                tickbrew_proto::Side::Sell => "sell",
+            }
+            .into(),
+            order_type: order_type.as_str().into(),
+            quantity: quantity.clone(),
+            price: price.clone(),
+            trigger_price: trigger_price.clone(),
+            stop_in_market: *stop_in_market,
+            custody: *custody,
+            closes_position: closes_position.clone(),
+        }
+    })
+}
+
+fn event_reported_close(
+    reader_link: &EngineLink,
+    directory: &Directory,
+    positions: &PositionBook,
+    msg: &EngineMessage,
+) -> Option<NewOrder> {
+    let EngineMessage::OrderEvent {
+        account,
+        command_id,
+        symbol,
+        closes_position,
+        custody,
+        ..
+    } = msg
+    else {
+        return None;
+    };
+    closes_position
+        .clone()
+        .inspect(|position| {
+            reader_link
+                .clx()
+                .closing_position(account, command_id, position);
+        })
+        .and_then(|position_id| {
+            let account = directory.by_wire(account)?;
+            let side = positions
+                .position_of_account(&account.key, &position_id)
+                .map(|p| match p.side {
+                    PositionSide::Long => "sell",
+                    PositionSide::Short => "buy",
+                    PositionSide::Flat => "",
+                })
+                .unwrap_or_default();
+            let kind = account
+                .instruments
+                .iter()
+                .find(|i| i.symbol == *symbol)
+                .map(|i| i.kind.clone())
+                .unwrap_or_default();
+            Some(NewOrder {
+                command_id: command_id.clone(),
+                account: account.key,
+                symbol: symbol.clone(),
+                kind,
+                side: side.to_owned(),
+                order_type: "market".into(),
+                quantity: String::new(),
+                price: None,
+                trigger_price: None,
+                stop_in_market: None,
+                custody: *custody,
+                closes_position: Some(position_id),
+            })
+        })
+}
+
+fn snapshot_target_key(
+    outstanding: &HashMap<String, PendingAnswer>,
+    command_id: &str,
+) -> Option<String> {
+    let lower = command_id.to_ascii_lowercase();
+    if outstanding.contains_key(&lower) {
+        return Some(lower);
+    }
+    if let Some(base) = lower.strip_suffix(".m")
+        && outstanding.contains_key(base)
+    {
+        return Some(base.to_owned());
+    }
+    None
+}
+
+enum LineOutcome {
+    Other,
+    ReplayDone,
+    QueryAnswered,
+}
+
+/// Applies one decoded engine line to the books; buffers `query_command` answer lines until
+/// `command_status` arrives.
 #[allow(clippy::too_many_arguments)]
 fn apply_engine_line(
     line: &str,
@@ -551,26 +806,86 @@ fn apply_engine_line(
     market: &Arc<Market>,
     directory: &Arc<Directory>,
     order_deadline: Duration,
-) -> bool {
+    replaying: bool,
+    asking: bool,
+    outstanding: &mut HashMap<String, PendingAnswer>,
+) -> LineOutcome {
     if line.trim().is_empty() {
-        return false;
+        return LineOutcome::Other;
     }
     // Decode the wire JSON once. Settings inspect the same value before typed routing,
     // so future setting keys and error codes survive without reparsing quote traffic.
     let Ok(mut value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return false;
+        return LineOutcome::Other;
     };
     if !value.is_object() || value["v"].as_u64() != Some(1) {
-        return false;
+        return LineOutcome::Other;
+    }
+    if !replaying
+        && !matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some(
+                "netting_plan"
+                    | "conversion"
+                    | "order_snapshot"
+                    | "netting_status"
+                    | "command_status"
+            )
+        )
+    {
+        flush_other_speculative(outstanding, None, orders, order_deadline);
     }
     if reader_link
         .settings()
         .apply_value(&value, directory, positions)
     {
-        return false;
+        return LineOutcome::Other;
     }
     value.as_object_mut().expect("checked object").remove("v");
-    match serde_json::from_value::<EngineMessage>(value) {
+    let decoded = serde_json::from_value::<EngineMessage>(value);
+    if !replaying {
+        let answer_key = decoded.as_ref().ok().and_then(|msg| match msg {
+            EngineMessage::NettingPlan { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 1u8))
+            }
+            EngineMessage::Conversion {
+                order_command_id, ..
+            } => {
+                let k = order_command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 2u8))
+            }
+            EngineMessage::OrderSnapshot { command_id, .. } => {
+                snapshot_target_key(outstanding, command_id).map(|k| (k, 3u8))
+            }
+            EngineMessage::NettingStatus { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 4u8))
+            }
+            EngineMessage::CommandStatus { command_id, .. } => {
+                let k = command_id.to_ascii_lowercase();
+                outstanding.contains_key(&k).then_some((k, 5u8))
+            }
+            _ => None,
+        });
+        flush_other_speculative(
+            outstanding,
+            answer_key.as_ref().map(|(k, _)| k.as_str()),
+            orders,
+            order_deadline,
+        );
+        if let Some((ref k, phase)) = answer_key
+            && let Some(pending) = outstanding.get_mut(k)
+            && pending
+                .speculative
+                .last()
+                .and_then(answer_phase)
+                .is_some_and(|prev| prev > phase)
+        {
+            flush_speculative(pending, orders, order_deadline);
+        }
+    }
+    match decoded {
         Ok(ref msg @ EngineMessage::ExternalOrder { ref account, .. }) => {
             if let Some(known) = directory.by_wire(account) {
                 external_orders.apply_engine(&known.key, msg);
@@ -600,7 +915,10 @@ fn apply_engine_line(
             connected,
             ts_event,
         }) => {
-            directory.set_link(&account, state, connected, ts_event);
+            if let Some(key) = directory.set_link(&account, state, connected, ts_event) {
+                positions.account_link_current(&key);
+                external_orders.account_link_current(&key);
+            }
         }
         Ok(EngineMessage::PositionEvent {
             virtual_id,
@@ -652,118 +970,82 @@ fn apply_engine_line(
                 positions.apply_virtual(&msg);
             }
         }
-        Ok(msg @ (EngineMessage::NettingPlan { .. } | EngineMessage::NettingStatus { .. })) => {
+        Ok(msg @ EngineMessage::NettingPlan { .. }) => {
+            if !replaying
+                && let EngineMessage::NettingPlan { ref command_id, .. } = msg
+                && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
+            {
+                if pending.answer_started {
+                    pending.plans.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
+                return LineOutcome::Other;
+            }
+            orders.apply_engine(&msg);
+        }
+        Ok(msg @ EngineMessage::NettingStatus { .. }) => {
+            if !replaying
+                && let EngineMessage::NettingStatus { ref command_id, .. } = msg
+                && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
+            {
+                if pending.answer_started {
+                    pending.netting_statuses.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
+                return LineOutcome::Other;
+            }
             orders.apply_engine(&msg);
         }
         Ok(msg @ (EngineMessage::ClxPlan { .. } | EngineMessage::ClxSummary { .. })) => {
             reader_link.clx().apply_engine(&msg);
         }
         Ok(msg @ EngineMessage::OrderSnapshot { .. }) => {
-            if let EngineMessage::OrderSnapshot {
-                account,
-                command_id,
-                symbol,
-                side,
-                order_type,
-                quantity,
-                price,
-                trigger_price,
-                stop_in_market,
-                custody,
-                closes_position,
-                ..
-            } = &msg
+            let reported = snapshot_reported_order(directory, &msg);
+            if !replaying
+                && let EngineMessage::OrderSnapshot { ref command_id, .. } = msg
+                && let Some(target_key) = snapshot_target_key(outstanding, command_id)
+                && let Some(pending) = outstanding.get_mut(&target_key)
             {
-                let reported = directory.by_wire(account).map(|account| {
-                    let kind = account
-                        .instruments
-                        .iter()
-                        .find(|i| i.symbol == *symbol)
-                        .map(|i| i.kind.clone())
-                        .unwrap_or_default();
-                    NewOrder {
-                        command_id: command_id.clone(),
-                        account: account.key,
-                        symbol: symbol.clone(),
-                        kind,
-                        side: match side {
-                            tickbrew_proto::Side::Buy => "buy",
-                            tickbrew_proto::Side::Sell => "sell",
-                        }
-                        .into(),
-                        order_type: order_type.as_str().into(),
-                        quantity: quantity.clone(),
-                        price: price.clone(),
-                        trigger_price: trigger_price.clone(),
-                        stop_in_market: *stop_in_market,
-                        custody: *custody,
-                        closes_position: closes_position.clone(),
-                    }
-                });
-                orders.apply_engine_with_close(&msg, reported);
+                promote_speculative(pending);
+                pending.answer_started = true;
+                pending.snapshots.push((msg, reported));
+                return LineOutcome::Other;
             }
+            orders.apply_engine_with_close(&msg, reported);
         }
         Ok(msg @ EngineMessage::OrderEvent { .. }) => {
-            if let EngineMessage::OrderEvent {
-                account,
-                command_id,
-                symbol,
-                closes_position,
-                custody,
-                ..
-            } = &msg
+            let close = event_reported_close(reader_link, directory, positions, &msg);
+            if !replaying
+                && let EngineMessage::OrderEvent { ref command_id, .. } = msg
+                && let Some(pending) = outstanding.get_mut(&command_id.to_ascii_lowercase())
             {
-                let close = closes_position
-                    .clone()
-                    .inspect(|position| {
-                        reader_link
-                            .clx()
-                            .closing_position(account, command_id, position);
-                    })
-                    .and_then(|position_id| {
-                        let account = directory.by_wire(account)?;
-                        let side = positions
-                            .position_of_account(&account.key, &position_id)
-                            .map(|p| match p.side {
-                                PositionSide::Long => "sell",
-                                PositionSide::Short => "buy",
-                                PositionSide::Flat => "",
-                            })
-                            .unwrap_or_default();
-                        let kind = account
-                            .instruments
-                            .iter()
-                            .find(|i| i.symbol == *symbol)
-                            .map(|i| i.kind.clone())
-                            .unwrap_or_default();
-                        Some(NewOrder {
-                            command_id: command_id.clone(),
-                            account: account.key,
-                            symbol: symbol.clone(),
-                            kind,
-                            side: side.to_owned(),
-                            order_type: "market".into(),
-                            quantity: String::new(),
-                            price: None,
-                            trigger_price: None,
-                            stop_in_market: None,
-                            custody: *custody,
-                            closes_position: Some(position_id),
-                        })
-                    });
-                orders.apply_engine_with_close(&msg, close);
+                if pending.answer_started {
+                    pending.live_during.push((msg, close));
+                    return LineOutcome::Other;
+                }
+                if asking {
+                    pending.live_before.push((msg, close));
+                    return LineOutcome::Other;
+                }
             }
+            orders.apply_engine_with_close(&msg, close);
         }
-        Ok(
-            msg @ (EngineMessage::CommandReceived { .. }
-            | EngineMessage::Conversion { .. }
-            | EngineMessage::Error { .. }),
-        ) => {
-            if reader_link.clx().apply_engine(&msg) {
-                return false;
-            }
-            if external_orders.apply_error(&msg) {
-                return false;
+        Ok(msg @ EngineMessage::Conversion { .. }) => {
+            if !replaying
+                && let EngineMessage::Conversion {
+                    ref order_command_id,
+                    ..
+                } = msg
+                && let Some(pending) = outstanding.get_mut(&order_command_id.to_ascii_lowercase())
+            {
+                if pending.answer_started {
+                    pending.conversions.push(msg);
+                } else {
+                    pending.speculative.push(msg);
+                }
+                return LineOutcome::Other;
             }
             for id in orders.apply_engine(&msg) {
                 let orders = Arc::clone(orders);
@@ -772,10 +1054,101 @@ fn apply_engine_line(
                 });
             }
         }
-        Ok(EngineMessage::ReplayDone) => return true,
+        Ok(EngineMessage::CommandStatus {
+            command_id,
+            state,
+            code,
+            message,
+            ..
+        }) => {
+            if !replaying
+                && let Some(mut pending) = outstanding.remove(&command_id.to_ascii_lowercase())
+            {
+                promote_speculative(&mut pending);
+                let qa = QueryAnswer {
+                    command_id: pending.command_id,
+                    is_simulated: pending.is_simulated,
+                    plans: pending.plans,
+                    conversions: pending.conversions,
+                    live_before: pending.live_before,
+                    snapshots: pending.snapshots,
+                    netting_statuses: pending.netting_statuses,
+                    live_during: pending.live_during,
+                    state,
+                    code,
+                    message,
+                };
+                for id in orders.apply_query_answer(qa) {
+                    let orders = Arc::clone(orders);
+                    schedule_deadline(order_deadline, move || {
+                        orders.deadline_expired(&id);
+                    });
+                }
+                return LineOutcome::QueryAnswered;
+            }
+        }
+        Ok(msg @ (EngineMessage::CommandReceived { .. } | EngineMessage::Error { .. })) => {
+            if !replaying
+                && let EngineMessage::Error {
+                    command_id: Some(ref command_id),
+                    code: ErrorCode::InvalidState,
+                    ..
+                } = msg
+                && let Some(pending) = outstanding.remove(&command_id.to_ascii_lowercase())
+            {
+                for (ev, close) in pending.live_before.into_iter().chain(pending.live_during) {
+                    orders.apply_engine_with_close(&ev, close);
+                }
+                return LineOutcome::QueryAnswered;
+            }
+            if reader_link.clx().apply_engine(&msg) {
+                return LineOutcome::Other;
+            }
+            if external_orders.apply_error(&msg) {
+                return LineOutcome::Other;
+            }
+            for id in orders.apply_engine(&msg) {
+                let orders = Arc::clone(orders);
+                schedule_deadline(order_deadline, move || {
+                    orders.deadline_expired(&id);
+                });
+            }
+        }
+        Ok(EngineMessage::ReplayDone) => return LineOutcome::ReplayDone,
         Ok(EngineMessage::Pong { .. }) | Ok(_) | Err(_) => {}
     }
-    false
+    LineOutcome::Other
+}
+
+/// Completes transition to `Live` in strict order under `transition_gate`:
+/// sender installed first -> accounts & books opened -> `Live` published last.
+#[allow(clippy::too_many_arguments)]
+fn transition_to_live(
+    link: &EngineLink,
+    tx: &mpsc::UnboundedSender<String>,
+    orders: &Arc<OrderBook>,
+    external_orders: &Arc<ExternalOrderBook>,
+    positions: &Arc<PositionBook>,
+    directory: &Arc<Directory>,
+    ready_tx: &mut Option<oneshot::Sender<anyhow::Result<()>>>,
+) -> bool {
+    let _gate = link.transition_gate();
+    if tx.is_closed() {
+        return false;
+    }
+    link.attach_tx(tx.clone());
+    let current = directory.replay_done();
+    for key in current {
+        positions.account_link_current(&key);
+        external_orders.account_link_current(&key);
+    }
+    external_orders.set_link_up();
+    orders.set_link_up();
+    link.publish_live();
+    if let Some(ready) = ready_tx.take() {
+        let _ = ready.send(Ok(()));
+    }
+    true
 }
 
 /// Starts the single link owner task for the life of the Gateway (unsupervised / external engine).
@@ -915,6 +1288,7 @@ async fn run_owner(
 ) {
     let startup_deadline = tokio::time::Instant::now() + timing.connect_timeout;
     let mut last_failure: Option<String> = None;
+    let mut last_startup_cause: Option<String> = None;
     let mut last_run_id: Option<String> = None;
     let mut ever_connected = false;
 
@@ -990,6 +1364,7 @@ async fn run_owner(
             let peer_pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
             if let Err(reason) = check_peer_pid(&proc, peer_pid) {
                 drop(stream);
+                last_startup_cause = Some(reason.clone());
                 log_failure(&mut last_failure, format!("foreign:{reason}"), || {
                     format!("tickbrew: engine link attempt failed: {reason}")
                 });
@@ -1013,10 +1388,10 @@ async fn run_owner(
         // 2. Read and check `hello`.
         let (read_half, write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
+        let remaining = startup_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let hello_truncated = ready_tx.is_some() && remaining < timing.hello_timeout;
         let hello_wait = if ready_tx.is_some() {
-            timing
-                .hello_timeout
-                .min(startup_deadline.saturating_duration_since(tokio::time::Instant::now()))
+            timing.hello_timeout.min(remaining)
         } else {
             timing.hello_timeout
         };
@@ -1030,20 +1405,29 @@ async fn run_owner(
             }
             res = tokio::time::timeout(hello_wait, read_line(&mut reader)) => res,
         };
+        let hello_timed_out = first.is_err();
         let info = match parse_hello_attempt(first) {
             Ok(info) => info,
             Err(reason) => {
                 drop(reader);
                 drop(write_half);
-                log_failure(&mut last_failure, format!("handshake:{reason}"), || {
-                    format!("tickbrew: engine link attempt failed: {reason}")
-                });
+                let report_reason = if hello_timed_out && hello_truncated {
+                    last_startup_cause.clone().unwrap_or(reason)
+                } else {
+                    last_startup_cause = Some(reason.clone());
+                    reason
+                };
+                log_failure(
+                    &mut last_failure,
+                    format!("handshake:{report_reason}"),
+                    || format!("tickbrew: engine link attempt failed: {report_reason}"),
+                );
                 if !handle_startup_or_retry(
                     &mut ready_tx,
                     startup_deadline,
                     timing.retry_interval,
                     &mut stop_rx,
-                    &reason,
+                    &report_reason,
                 )
                 .await
                 {
@@ -1094,7 +1478,9 @@ async fn run_owner(
         for account in &info.accounts {
             name_account(&directory, &positions, &account.account);
         }
-        external_orders.begin_replay();
+        orders.set_run_id(info.run_id.clone());
+        positions.begin_replay(info.run_id.clone());
+        external_orders.begin_replay(info.run_id.clone());
         link.set_replaying(info.run_id);
 
         let (tx, rx) = mpsc::unbounded_channel::<String>();
@@ -1109,11 +1495,17 @@ async fn run_owner(
         );
         let pinger = spawn_pinger(tx.clone(), timing.ping_interval);
 
-        // 4. Reader loop runs inline in the owner task: replay -> `replay_done` -> live -> lost.
+        // 4. Reader loop runs inline in the owner task: replay -> `replay_done` -> (asking ->) live -> lost.
         let mut replaying = true;
+        let mut asking = false;
+        let mut asking_deadline: Option<tokio::time::Instant> = None;
+        let mut outstanding: HashMap<String, PendingAnswer> = HashMap::new();
+        let mut saw_replay_done = false;
         let mut drain_until = None;
         let mut stopped = false;
         let mut replay_loss: Option<String> = None;
+        let mut replay_loss_truncated = false;
+        let mut line_buf = Vec::new();
         loop {
             // A buffered burst never touches the socket, so tokio's cooperative budget would
             // not force this task off the current-thread runtime and watch sessions (and their
@@ -1129,9 +1521,20 @@ async fn run_owner(
                     }
                     () = tokio::time::sleep_until(startup_deadline) => {
                         replay_loss = Some("startup timeout before replay_done".to_owned());
+                        replay_loss_truncated = true;
                         break;
                     }
-                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
+                }
+            } else if let Some(deadline) = asking_deadline {
+                tokio::select! {
+                    biased;
+                    () = wait_stop(&mut stop_rx) => {
+                        stopped = true;
+                        break;
+                    }
+                    () = tokio::time::sleep_until(deadline) => None,
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
                 }
             } else {
                 tokio::select! {
@@ -1140,14 +1543,44 @@ async fn run_owner(
                         stopped = true;
                         break;
                     }
-                    line = next_line(&mut reader, timing.idle_timeout, &write_failed, &mut drain_until) => line,
+                    line = next_line(&mut reader, &mut line_buf, timing.idle_timeout, &write_failed, &mut drain_until) => Some(line),
                 }
+            };
+            let Some(next) = next else {
+                // 3 s asking timeout elapsed: become live, flush buffered live events for queries
+                // whose answers have not started, and keep `outstanding` so late answers on this
+                // connection still apply.
+                asking = false;
+                asking_deadline = None;
+                for pending in outstanding.values_mut() {
+                    if !pending.answer_started {
+                        for (ev, close) in std::mem::take(&mut pending.live_before) {
+                            orders.apply_engine_with_close(&ev, close);
+                        }
+                    }
+                }
+                if drain_until.is_none() {
+                    let _ = transition_to_live(
+                        &link,
+                        &tx,
+                        &orders,
+                        &external_orders,
+                        &positions,
+                        &directory,
+                        &mut ready_tx,
+                    );
+                }
+                continue;
             };
             let line = match next {
                 NextLine::Text(line) => line,
                 NextLine::Eof => {
-                    replay_loss =
-                        Some("engine closed the connection before replay_done".to_owned());
+                    replay_loss = Some(if saw_replay_done && drain_until.is_some() {
+                        "writing to the engine failed; replay_done arrived while draining"
+                            .to_owned()
+                    } else {
+                        "engine closed the connection before replay_done".to_owned()
+                    });
                     break;
                 }
                 NextLine::IdleTimeout => {
@@ -1159,12 +1592,16 @@ async fn run_owner(
                     break;
                 }
                 NextLine::WriteFailed => {
-                    replay_loss =
-                        Some("writing to the engine failed before replay_done".to_owned());
+                    replay_loss = Some(if saw_replay_done {
+                        "writing to the engine failed; replay_done arrived while draining"
+                            .to_owned()
+                    } else {
+                        "writing to the engine failed before replay_done".to_owned()
+                    });
                     break;
                 }
             };
-            let is_replay_done = apply_engine_line(
+            let outcome = apply_engine_line(
                 &line,
                 &link,
                 &orders,
@@ -1173,23 +1610,98 @@ async fn run_owner(
                 &market,
                 &directory,
                 order_deadline,
+                replaying,
+                asking,
+                &mut outstanding,
             );
-            if is_replay_done && replaying && drain_until.is_none() {
-                let _gate = link.transition_gate();
-                if !tx.is_closed() {
-                    replaying = false;
-                    last_failure = None;
-                    link.attach_tx(tx.clone());
-                    external_orders.finish_replay();
-                    directory.replay_done();
-                    orders.set_link_up();
-                    link.publish_live();
-                    if let Some(ready) = ready_tx.take() {
-                        let _ = ready.send(Ok(()));
+            match outcome {
+                LineOutcome::ReplayDone => {
+                    saw_replay_done = true;
+                    if replaying && drain_until.is_none() {
+                        let is_sim = |account_key: &str| {
+                            directory
+                                .by_key(account_key)
+                                .is_some_and(|a| a.is_simulated())
+                        };
+                        positions.finish_replay(is_sim);
+                        external_orders.settle_replay(is_sim);
+
+                        let queries: Vec<(String, String, bool)> = orders
+                            .unknown_commands()
+                            .into_iter()
+                            .filter_map(|(cmd_id, account_key)| {
+                                let acc = directory.by_key(&account_key)?;
+                                let sim = acc.is_simulated();
+                                Some((cmd_id, acc.wire_id, sim))
+                            })
+                            .collect();
+
+                        if queries.is_empty() {
+                            if transition_to_live(
+                                &link,
+                                &tx,
+                                &orders,
+                                &external_orders,
+                                &positions,
+                                &directory,
+                                &mut ready_tx,
+                            ) {
+                                replaying = false;
+                                last_failure = None;
+                            }
+                        } else {
+                            let _gate = link.transition_gate();
+                            if !tx.is_closed() {
+                                replaying = false;
+                                asking = true;
+                                asking_deadline = Some(tokio::time::Instant::now() + QUERY_TIMEOUT);
+                                last_failure = None;
+                                for (cmd_id, wire_id, is_simulated) in queries {
+                                    if let Ok(encoded) =
+                                        encode_gateway(&GatewayMessage::QueryCommand {
+                                            command_id: cmd_id.clone(),
+                                            account: wire_id,
+                                        })
+                                        && tx.send(encoded).is_ok()
+                                    {
+                                        outstanding.insert(
+                                            cmd_id.to_ascii_lowercase(),
+                                            PendingAnswer::new(cmd_id, is_simulated),
+                                        );
+                                    }
+                                }
+                                link.attach_asking_tx(tx.clone());
+                                link.publish_asking();
+                                if let Some(ready) = ready_tx.take() {
+                                    let _ = ready.send(Ok(()));
+                                }
+                            }
+                        }
                     }
                 }
+                LineOutcome::QueryAnswered => {
+                    if asking && outstanding.is_empty() {
+                        asking = false;
+                        asking_deadline = None;
+                        if drain_until.is_none() {
+                            let _ = transition_to_live(
+                                &link,
+                                &tx,
+                                &orders,
+                                &external_orders,
+                                &positions,
+                                &directory,
+                                &mut ready_tx,
+                            );
+                        }
+                    }
+                }
+                LineOutcome::Other => {}
             }
         }
+
+        // Drop any half-received query answer without applying it.
+        outstanding.clear();
 
         // 5. End every task of the old link before declaring loss or starting the next connection.
         // Both books refuse before either marks anything: no command is recorded in between.
@@ -1219,18 +1731,26 @@ async fn run_owner(
         link.link_lost();
 
         if replaying {
-            let reason = replay_loss
+            let raw_reason = replay_loss
                 .as_deref()
                 .unwrap_or("engine link lost before replay_done");
-            log_failure(&mut last_failure, format!("replay_lost:{reason}"), || {
-                format!("tickbrew: {reason}")
-            });
+            let report_reason = if replay_loss_truncated {
+                last_startup_cause.as_deref().unwrap_or(raw_reason)
+            } else {
+                last_startup_cause = Some(raw_reason.to_owned());
+                raw_reason
+            };
+            log_failure(
+                &mut last_failure,
+                format!("replay_lost:{report_reason}"),
+                || format!("tickbrew: {report_reason}"),
+            );
             if !handle_startup_or_retry(
                 &mut ready_tx,
                 startup_deadline,
                 timing.retry_interval,
                 &mut stop_rx,
-                reason,
+                report_reason,
             )
             .await
             {

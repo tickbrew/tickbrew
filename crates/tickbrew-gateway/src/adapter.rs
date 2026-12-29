@@ -2896,7 +2896,31 @@ mod netting_tests {
         ])
         .await;
         f.lose_link().await;
-        f.reconnect().await;
+        f.reconnect_replaying().await;
+        f.to_gateway
+            .write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+            .await
+            .unwrap();
+        let query = f.sent().await;
+        assert_eq!(query["type"], "query_command");
+        assert_eq!(query["command_id"], id(1));
+        f.to_gateway
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"v":1,"type":"command_status","command_id":id(1),"account":"SIM-001","state":"in_progress"})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.link.state() != EngineLinkState::Live {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("live");
         f.engine(&[leg_event(&id(1), "L1", "accepted", "0", 200)])
             .await;
         assert_eq!(f.order(&id(1)).await["state"], "working");
@@ -3421,7 +3445,30 @@ mod netting_tests {
         f.reconnect_replaying().await;
         f.engine(&[ext_order("E2", "working", 200, Value::Null)])
             .await;
-        f.finish_replay().await;
+        f.to_gateway
+            .write_all(b"{\"v\":1,\"type\":\"replay_done\"}\n")
+            .await
+            .unwrap();
+        let query = f.sent().await;
+        assert_eq!(query["type"], "query_command");
+        assert_eq!(query["command_id"], id(6));
+        f.to_gateway
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"v":1,"type":"command_status","command_id":id(6),"account":"SIM-001","state":"not_received"})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while f.link.state() != EngineLinkState::Live {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("live");
         let (status, _) = f
             .exec(
                 "external_orders/E2",
