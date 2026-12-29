@@ -756,21 +756,51 @@ fn link_cut_in_the_middle_of_the_replay_twice_leaves_everything_unknown_until_a_
     ordinary_commands_are_refused();
 
     for _ in 0..2 {
+        // The replay is cut after the position and the snapshot of one resting order, before the other.
         let passed: Vec<Value> = proxy
-            .restore_for_lines(2)
+            .restore_until(|passed| {
+                passed.last().is_some_and(|line| {
+                    let line: Value = serde_json::from_str(line).unwrap();
+                    line["type"] == "replay_done"
+                        || (line["type"] == "order_snapshot" && line["command_id"] == ID_B)
+                })
+            })
             .iter()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(passed.len(), 2, "{passed:?}");
         assert_eq!(passed[0]["type"], "hello", "{passed:?}");
-        assert_ne!(passed[1]["type"], "replay_done", "{passed:?}");
+        assert!(
+            passed.iter().any(|v| v["type"] == "position_event"),
+            "{passed:?}"
+        );
+        let last = passed.last().unwrap();
+        assert_eq!(
+            (&last["type"], &last["command_id"]),
+            (&json!("order_snapshot"), &json!(ID_B)),
+            "{passed:?}"
+        );
+        assert!(
+            !passed
+                .iter()
+                .any(|v| v["type"] == "replay_done" || v["command_id"] == RESTING_2),
+            "{passed:?}"
+        );
+        assert_eq!(
+            server.get(&format!("{SIM_1}/link"), Some(ALICE)).1["state"],
+            "unknown"
+        );
+        // What the cut replay had updated was told, and is unknown again.
+        orders.order(ID_B, "accepted");
+        orders.order(ID_B, "unknown");
+        positions.position(|p| p["state"] == "open");
+        positions.position(|p| p["state"] == "unknown");
         listed_as(&lost, "unknown");
         ordinary_commands_are_refused();
     }
 
     proxy.restore();
     link.until(|v| v["type"] == "link" && v["state"].is_null());
-    orders.has_order(ID_B, "accepted");
+    orders.order(ID_B, "accepted");
     orders.has_order(RESTING_2, "accepted");
     positions.position(|p| p["state"] == "open");
     listed_as(

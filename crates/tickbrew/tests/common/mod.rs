@@ -738,16 +738,26 @@ impl Engine {
                 .arg("--settings-file")
                 .arg(dir.path().join("settings.json"));
         }
+        // To a file, not a pipe: nothing reads it while the engine runs.
+        let stderr = dir.path().join("engine.stderr");
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
             .spawn()
             .expect("spawn tickbrew engine");
-        let engine = Self { child, dir };
+        let mut engine = Self { child, dir };
         let deadline = Instant::now() + Duration::from_secs(60);
         while !engine.socket().exists() {
-            assert!(Instant::now() < deadline, "no engine socket");
+            let exited = engine.child.try_wait().expect("engine status");
+            let said = || std::fs::read_to_string(&stderr).unwrap_or_default();
+            assert!(
+                exited.is_none(),
+                "the engine exited ({}) without a socket: {}",
+                exited.unwrap(),
+                said()
+            );
+            assert!(Instant::now() < deadline, "no engine socket: {}", said());
             std::thread::sleep(Duration::from_millis(50));
         }
         engine
@@ -799,7 +809,10 @@ pub struct Proxy {
 }
 
 #[cfg(unix)]
-type Truncate = Arc<Mutex<Option<(usize, mpsc::Sender<Vec<String>>)>>>;
+type Enough = Box<dyn Fn(&[String]) -> bool + Send>;
+
+#[cfg(unix)]
+type Truncate = Arc<Mutex<Option<(Enough, mpsc::Sender<Vec<String>>)>>>;
 
 #[cfg(unix)]
 impl Proxy {
@@ -841,9 +854,9 @@ impl Proxy {
                     Arc::default(),
                 );
                 match truncate.lock().unwrap().take() {
-                    Some((lines, done)) => {
+                    Some((enough, done)) => {
                         allow.store(false, Ordering::SeqCst);
-                        pipe_lines(server, client, lines, done);
+                        pipe_lines(server, client, enough, done);
                     }
                     None => pipe(
                         server,
@@ -877,8 +890,16 @@ impl Proxy {
     /// Lets one connection through, severs it after `lines` lines of the engine and returns them. The proxy
     /// stays cut, and this returns once the Gateway has tried again, so it is done with that connection.
     pub fn restore_for_lines(&self, lines: usize) -> Vec<String> {
+        self.restore_until(move |passed| passed.len() >= lines)
+    }
+
+    /// Like `restore_for_lines`, severing once `enough` holds for the lines let through.
+    pub fn restore_until(
+        &self,
+        enough: impl Fn(&[String]) -> bool + Send + 'static,
+    ) -> Vec<String> {
         let (tx, rx) = mpsc::channel();
-        *self.truncate.lock().unwrap() = Some((lines, tx));
+        *self.truncate.lock().unwrap() = Some((Box::new(enough), tx));
         self.restore();
         let passed = rx.recv_timeout(LIMIT).expect("no connection to truncate");
         let refused = self.refused.load(Ordering::SeqCst);
@@ -924,11 +945,16 @@ fn pipe(
 }
 
 #[cfg(unix)]
-fn pipe_lines(from: UnixStream, mut to: UnixStream, lines: usize, done: mpsc::Sender<Vec<String>>) {
+fn pipe_lines(
+    from: UnixStream,
+    mut to: UnixStream,
+    enough: Enough,
+    done: mpsc::Sender<Vec<String>>,
+) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(from);
         let mut passed = Vec::new();
-        while passed.len() < lines {
+        while !enough(&passed) {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0
                 || to.write_all(line.as_bytes()).is_err()

@@ -735,18 +735,18 @@ fn bind_full_backlog_listener(
 /// with "Text file busy".
 fn write_script(path: &Path, text: &str) {
     let mut writer = Command::new("sh")
-        .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
+        .args(["-c", r#"cat > "$1" && chmod 700 -- "$1""#, "sh"])
         .arg(path)
         .stdin(Stdio::piped())
         .spawn()
         .expect("spawn sh");
-    writer
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(text.as_bytes())
-        .unwrap();
-    assert!(writer.wait().unwrap().success(), "writing {path:?} failed");
+    let written = writer.stdin.take().unwrap().write_all(text.as_bytes());
+    // Waited for before anything can fail, so no child is left behind.
+    let status = writer.wait().expect("wait for sh");
+    assert!(
+        written.is_ok() && status.success(),
+        "writing {path:?} failed: {written:?}, {status}"
+    );
 }
 
 fn write_sleep_script(dir: &Path) -> PathBuf {

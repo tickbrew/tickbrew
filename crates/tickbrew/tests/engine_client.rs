@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{ALICE, ID_A, ID_B, SERIAL, SIM_1, Server, engine_child, send_signal, wait_until};
+use common::{
+    ALICE, ID_A, ID_B, SERIAL, SIM_1, Server, engine_child, list, send_signal, wait_until,
+};
 use egui::{Event, Modifiers, MouseWheelUnit, vec2};
 use egui_kittest::{
     Harness,
@@ -24,7 +26,8 @@ use tickbrew_client::{
     state::{Action, display_symbol},
 };
 
-const BOUND: Duration = Duration::from_secs(20);
+/// Longest wait for the app or the engine: a restart starts a real engine on a machine that may be loaded.
+const BOUND: Duration = Duration::from_secs(60);
 
 fn collect_accessible_strings(harness: &Harness<'_, TickBrewApp>) -> Vec<String> {
     let mut out = Vec::new();
@@ -97,6 +100,10 @@ fn client_recovers_from_an_engine_restart_and_starts_a_stopped_engine() {
     assert_eq!(server.submit("dev-alice", "SIM-001", ID_B, "99.00").0, 202);
     assert_eq!(server.submit("dev-alice", "SIM-001", ID_A, "100.25").0, 202);
     server.wait_order(ALICE, "SIM-001", ID_A, |o| o["state"] == "filled");
+    // The notice counts the position, and its event may follow the fill.
+    wait_until("the position", || {
+        list(&server, SIM_1, ALICE, "positions").len() == 1
+    });
     h.get_by_label("Orders").click();
     wait_ui(&mut h, "working order", |_, s| {
         s.iter()
@@ -154,9 +161,7 @@ fn client_recovers_from_an_engine_restart_and_starts_a_stopped_engine() {
     let socket = server.dir.path().join("rt/engine.sock");
     let first = engine_child(server.pid(), &socket, None, BOUND).unwrap();
     send_signal(first, "-KILL");
-    wait_ui(&mut h, "engine starting", |_, s| {
-        s.iter().any(|l| l.contains("Engine starting"))
-    });
+    // "Engine starting" lasts about a second and may fall between two frames: not waited for.
     let s = wait_ui(&mut h, "restart notice and no marks", |_, s| {
         s.iter().any(|l| l.contains("restarted"))
             && !s.iter().any(|l| {

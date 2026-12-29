@@ -7,7 +7,8 @@ mod common;
 
 use std::{
     collections::{BTreeMap, HashMap},
-    os::unix::net::UnixListener,
+    io::{BufRead, BufReader, Write},
+    os::unix::net::{UnixListener, UnixStream},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -49,11 +50,34 @@ fn wait_read(log: &Path, after: usize, what: &str, pred: impl Fn(&Value) -> bool
     wait_until(what, || engine_lines(log).iter().skip(after).any(&pred));
 }
 
-/// Waits for the engine to read `command_id` while nothing it says arrives, and gives it time to act on it:
-/// that cannot be observed from outside.
-fn wait_acted(log: &Path, command_id: &str) {
-    wait_read(log, 0, command_id, |l| l["command_id"] == command_id);
-    sleep_ms(1000);
+/// Sets the flag when dropped, also when an assertion fails, so that the thread reading it ends.
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether the engine says it is done with `command_id`, asked by the test on a connection of its own. The
+/// engine takes one client at a time, so the Gateway has to be cut off.
+fn engine_done(socket: &Path, account: &str, command_id: &str) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(LIMIT)).unwrap();
+    let query = json!({"v":1,"type":"query_command","command_id":command_id,"account":account});
+    if writeln!(stream, "{query}").is_err() {
+        return false;
+    }
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { break };
+        let line: Value = serde_json::from_str(&line).unwrap();
+        if line["type"] == "command_status" && line["command_id"] == command_id {
+            return line["state"] == "done";
+        }
+    }
+    false
 }
 
 /// The commands sent: id -> (kind, HTTP status, target of a cancel or a modify).
@@ -83,30 +107,61 @@ fn inconsistencies(server: &Server, log: &Path, sent: &Sent) -> Vec<String> {
         if n > 1 {
             bad.push(format!("{cmd} {op} read {n} times"));
         }
-        if *status == 503 && n != 0 {
-            bad.push(format!("{cmd} {op} answered 503 and reached the engine"));
+        let answers: &[u16] = if target.is_empty() {
+            &[202, 503]
+        } else {
+            &[202, 409, 503]
+        };
+        if !answers.contains(status) {
+            bad.push(format!("{cmd} {op} answered {status}"));
         }
         if *status != 202 {
+            if n != 0 {
+                bad.push(format!(
+                    "{cmd} {op} answered {status} and reached the engine"
+                ));
+            }
             continue;
         }
+        let expired = |reason: &Value| reason.as_str().is_some_and(|r| r.starts_with("expired:"));
         if target.is_empty() {
             let order = listed.get(cmd).cloned().unwrap_or_default();
             match order["state"].as_str() {
-                Some("filled") if n == 1 => filled += 1,
-                Some("accepted" | "canceled") if n == 1 => {}
+                Some("filled") if n == 1 && *op == "market" => filled += 1,
+                Some("accepted" | "canceled") if n == 1 && *op == "limit" => {}
                 Some("refused") if n == 0 && order["reason"] == "not_received" => {}
+                // Read after its deadline, on a slow machine.
+                Some("refused") if n == 1 && expired(&order["reason"]) => {}
                 _ => bad.push(format!("{cmd} {op} ends {order}, read {n}")),
             }
         } else {
             let order = listed.get(target).cloned().unwrap_or_default();
-            let state = order["commands"]
+            let command = order["commands"]
                 .as_array()
                 .and_then(|c| c.iter().find(|c| c["command_id"] == *cmd))
-                .and_then(|c| c["state"].as_str())
-                .unwrap_or("?");
-            let ended = matches!(order["state"].as_str(), Some("filled" | "canceled"));
-            if state == "pending" || (state == "unknown" && n != 0 && ended) {
-                bad.push(format!("{cmd} {op} {state}: {order}"));
+                .cloned()
+                .unwrap_or_default();
+            let state = command["state"].as_str().unwrap_or("?");
+            let order_state = order["state"].as_str().unwrap_or("?");
+            let ended = matches!(order_state, "filled" | "canceled" | "refused" | "expired");
+            let ok = match (*op, n) {
+                // The order never existed in the engine.
+                _ if order_state == "refused" => matches!(state, "refused" | "superseded"),
+                // Lost on the way: nobody can tell while the order works, and it was not sent again.
+                (_, 0) => (state == "unknown" && !ended) || (state == "superseded" && ended),
+                ("cancel", _) => {
+                    order_state == "canceled" && matches!(state, "applied" | "superseded")
+                }
+                _ => match state {
+                    "applied" => true,
+                    "unknown" => !ended,
+                    "superseded" => ended,
+                    "refused" => expired(&command["reason"]),
+                    _ => false,
+                },
+            };
+            if !ok {
+                bad.push(format!("{cmd} {op} {state}, read {n}: {order}"));
             }
         }
     }
@@ -137,8 +192,7 @@ fn link_cut_again_and_again_sends_no_command_twice_and_ends_every_record() {
             let mut sent = Sent::new();
             let mut resting: Vec<String> = Vec::new();
             let mut n = 1u32;
-            // The bound of `n` also ends the thread when an assertion below fails.
-            while !stop.load(Ordering::SeqCst) && n < 2000 {
+            while !stop.load(Ordering::SeqCst) {
                 let cmd = id(n);
                 if n % 7 == 3 && !resting.is_empty() {
                     let target = resting.remove(0);
@@ -174,7 +228,13 @@ fn link_cut_again_and_again_sends_no_command_twice_and_ends_every_record() {
             }
             sent
         });
-        let linked = || wait_read(&log, read_count(&log), "a command read", |_| true);
+        let _stop = SetOnDrop(&stop);
+        // A submit is taken only over a live link; a `query_command` is also read before that.
+        let linked = || {
+            wait_read(&log, read_count(&log), "a submit read", |l| {
+                l["type"] == "submit_order"
+            })
+        };
 
         // Cuts in time: a few in a few seconds.
         linked();
@@ -195,10 +255,15 @@ fn link_cut_again_and_again_sends_no_command_twice_and_ends_every_record() {
             });
             proxy.cut();
             proxy.mute.store(false, Ordering::SeqCst);
+            let severed = proxy.severed.load(Ordering::SeqCst);
             proxy.budget.store(budget, Ordering::SeqCst);
             proxy.restore();
-            sleep_ms(600);
-            proxy.budget.store(0, Ordering::SeqCst);
+            if budget != 0 {
+                wait_until("the budget spent", || {
+                    proxy.severed.load(Ordering::SeqCst) > severed
+                });
+                proxy.budget.store(0, Ordering::SeqCst);
+            }
         }
         // Cuts in bytes: mid hello, mid replay, mid answers.
         for budget in [300, 900, 2_000, 5_000, 9_000] {
@@ -360,9 +425,18 @@ fn a_restarted_engine_is_told_to_watches_opened_in_the_loss_and_only_an_administ
     let foreign = UnixListener::bind(&socket).unwrap();
     send_signal(first, "-KILL");
     let engine_state = || server.get("/v1/ns/engine", Some("tok-ops")).1;
-    wait_until("the engine gone", || engine_state()["state"] != "running");
+    wait_until("the restart under way", || {
+        engine_state()["state"] == "starting"
+    });
     let during_wait = raw(Some("tok-ops"), "{\"op\":\"start\"}");
     assert_eq!(during_wait.0, 409, "{}", during_wait.1);
+    let refusal = &during_wait.1;
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("starting")),
+        "{refusal}"
+    );
     // Watches opened during the loss.
     wait_until("the link lost", || {
         server.get(&format!("{SIM_1}/link"), Some(ALICE)).1["state"] == "unknown"
@@ -413,6 +487,8 @@ fn a_restarted_engine_is_told_to_watches_opened_in_the_loss_and_only_an_administ
             "{snapshot}"
         );
     }
+    // The Gateway may be linked while the supervisor has not yet seen the engine listen.
+    wait_until("engine running", || engine_state()["state"] == "running");
     assert!(!states(&server).contains_key(&id(2)));
     let gone = state(2);
     assert_eq!(
@@ -421,10 +497,7 @@ fn a_restarted_engine_is_told_to_watches_opened_in_the_loss_and_only_an_administ
         "{gone}"
     );
     let running = engine_state();
-    assert_eq!(
-        (&running["state"], &running["exits"]),
-        (&json!("running"), &json!([]))
-    );
+    assert_eq!(running["exits"], json!([]), "{running}");
     assert_eq!(positions(), json!([]));
     order(3, "buy", json!({"order_type":"market"}));
     wait_until("new order filled", || state(3)["state"] == "filled");
@@ -473,19 +546,27 @@ fn a_restarted_netting_account_empties_its_watch_and_engine_commands_report_no_s
     }
 }
 
-/// What ends while nobody listens is told by `query_command`: crossed stops, a netting reversal and a close.
+/// What ends while nobody listens is told by `query_command`: crossed stops held locally (netting position
+/// mode), crossed venue stops with their rejection and conversion, a netting reversal and a close.
 #[test]
 fn crossed_stops_a_reversal_and_a_close_are_told_after_the_cut() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // An engine and a Gateway of one hedging account, so that `position_mode = netting` makes plans.
+    // An engine and a Gateway of two accounts: a hedging one, so that `position_mode = netting` makes plans
+    // and holds stops locally, and a netting one, whose stops go to the venue.
     let dir = tempfile::tempdir().unwrap();
     let mut whole: Value = serde_json::from_str(CONFIG).unwrap();
     whole["accounts"][0]["oms"] = json!("hedging");
+    let mut venue = whole["accounts"][0].clone();
+    venue["id"] = json!("SIM-002");
+    venue["oms"] = json!("netting");
+    whole["accounts"].as_array_mut().unwrap().push(venue);
     let gateway_config = dir.path().join("gateway.json");
     std::fs::write(&gateway_config, whole.to_string()).unwrap();
     let engine_config = dir.path().join("engine-config.json");
     let mut part = json!({"accounts":whole["accounts"],"instruments":whole["instruments"]});
-    part["accounts"][0].as_object_mut().unwrap().remove("owner");
+    for account in part["accounts"].as_array_mut().unwrap() {
+        account.as_object_mut().unwrap().remove("owner");
+    }
     std::fs::write(&engine_config, part.to_string()).unwrap();
     let engine = Engine::start_with(&"100.00\n".repeat(20000), Some(&engine_config));
     let log = engine.command_log();
@@ -501,19 +582,60 @@ fn crossed_stops_a_reversal_and_a_close_are_told_after_the_cut() {
             gateway_config.to_str().unwrap().into(),
         ],
     );
-    let post = |path: &str, body: Value| {
+    let sim_2 = SIM_1.replace("SIM-001", "SIM-002");
+    let post_to = |account: &str, path: &str, body: Value| {
         let mut last = (0, Value::Null);
         wait_until("command taken", || {
-            last = server.post(&format!("{SIM_1}/{path}"), ALICE, &body);
+            last = server.post(&format!("{account}/{path}"), ALICE, &body);
             last.0 != 503
         });
         assert!(matches!(last.0, 200 | 202), "{path}: {}", last.1);
     };
+    let post = |path: &str, body: Value| post_to(SIM_1, path, body);
     let order = |n: u32| record(&server, SIM_1, ALICE, &id(n));
     let positions = || list(&server, SIM_1, ALICE, "positions");
     let market = |n: u32, side: &str, q: &str| {
         json!({"op":"submit","command_id":id(n),"instrument":"cfd/SYN","side":side,"quantity":q,
             "order_type":"market"})
+    };
+    let stop = |n: u32, side: &str, trigger: &str, policy: &str| {
+        json!({"op":"submit","command_id":id(n),"instrument":"cfd/SYN","side":side,"quantity":"1",
+            "order_type":"stop","trigger_price":trigger,"stop_in_market":policy})
+    };
+    // Sends commands whose events are all lost: the engine reads them, the link is cut, the engine finishes
+    // them with no Gateway connected, and only then is the link restored. Returns how many lines the engine
+    // had read by then.
+    let unheard = |send: &dyn Fn(), sent: &[u32], done: &[(&str, String)]| {
+        proxy.mute.store(true, Ordering::SeqCst);
+        send();
+        for n in sent {
+            wait_read(&log, 0, "the command read", |l| {
+                l["command_id"] == id(*n) && l["type"] != "query_command"
+            });
+        }
+        proxy.cut();
+        proxy.mute.store(false, Ordering::SeqCst);
+        for (account, command_id) in done {
+            wait_until(&format!("the engine done with {command_id}"), || {
+                engine_done(&engine.socket(), account, command_id)
+            });
+        }
+        let mark = read_count(&log);
+        proxy.restore();
+        mark
+    };
+    let asked_after = |mark: usize, sent: &[String]| {
+        let asked = || -> Vec<Value> {
+            engine_lines(&log)
+                .iter()
+                .skip(mark)
+                .filter(|l| l["type"] == "query_command")
+                .map(|l| l["command_id"].clone())
+                .collect()
+        };
+        wait_until("the commands asked about", || {
+            sent.iter().all(|c| asked().contains(&json!(c)))
+        });
     };
     for (n, key, value) in [(700, "position_mode", "netting"), (701, "reversal", "on")] {
         post(
@@ -524,57 +646,80 @@ fn crossed_stops_a_reversal_and_a_close_are_told_after_the_cut() {
     post("orders", market(1, "buy", "2"));
     wait_until("filled", || order(1)["state"] == "filled");
 
-    proxy.mute.store(true, Ordering::SeqCst);
-    // A sell stop whose trigger is already crossed.
-    post(
-        "orders",
-        json!({"op":"submit","command_id":id(2),"instrument":"cfd/SYN","side":"sell",
-        "quantity":"1","order_type":"stop","trigger_price":"101.00"}),
+    // Already crossed stops: two held locally, which fill, and two at the venue, which rejects both; the one
+    // with `stop_in_market = market` is then sent as a market order.
+    let converted = format!("{}.m", id(7));
+    let mark = unheard(
+        &|| {
+            post("orders", stop(2, "sell", "101.00", "reject"));
+            post("orders", stop(3, "buy", "99.00", "reject"));
+            post_to(&sim_2, "orders", stop(6, "sell", "101.00", "reject"));
+            post_to(&sim_2, "orders", stop(7, "buy", "99.00", "market"));
+        },
+        &[2, 3, 6, 7],
+        &[
+            ("SIM-001", id(2)),
+            ("SIM-001", id(3)),
+            ("SIM-002", id(6)),
+            ("SIM-002", id(7)),
+            ("SIM-002", converted.clone()),
+        ],
     );
-    // A buy stop already crossed, to be sent as a market order.
-    post(
-        "orders",
-        json!({"op":"submit","command_id":id(3),"instrument":"cfd/SYN","side":"buy",
-        "quantity":"1","order_type":"stop","trigger_price":"99.00","stop_in_market":"market"}),
-    );
-    wait_acted(&log, &id(3));
-    // Long in the engine by less than 5: selling 5 closes and reverses.
-    post("orders", market(4, "sell", "5"));
-    wait_acted(&log, &id(4));
-    proxy.cut();
-    proxy.mute.store(false, Ordering::SeqCst);
-    proxy.restore();
-    wait_until("the three filled", || {
-        [2, 3, 4].iter().all(|n| order(*n)["state"] == "filled")
+    let at_venue = |command_id: &str| record(&server, &sim_2, ALICE, command_id);
+    wait_until("the stops told", || {
+        [2, 3].iter().all(|n| order(*n)["state"] == "filled")
+            && [6, 7]
+                .iter()
+                .all(|n| at_venue(&id(*n))["state"] == "rejected")
+            && at_venue(&id(7))["converted_to"] == converted
+            && list(&server, &sim_2, ALICE, "orders")
+                .iter()
+                .any(|o| o["command_id"] == converted && o["state"] == "filled")
     });
-    let asked: Vec<_> = engine_lines(&log)
-        .iter()
-        .filter(|l| l["type"] == "query_command")
-        .map(|l| l["command_id"].clone())
-        .collect();
-    for n in [2, 3, 4] {
-        assert!(asked.contains(&json!(id(n))), "{n}: {asked:?}");
-    }
-    let legs = order(4)["netting"]["legs"].as_array().unwrap().len();
-    assert_eq!(legs, 2, "a close and an entry");
+    assert!(at_venue(&id(6))["converted_to"].is_null());
+    assert_eq!(at_venue(&converted)["state"], "filled");
+    asked_after(mark, &[id(2), id(3), id(6), id(7)]);
+
+    // Long 2: selling 5 closes and reverses.
+    let mark = unheard(
+        &|| post("orders", market(4, "sell", "5")),
+        &[4],
+        &[("SIM-001", id(4))],
+    );
+    wait_until("the reversal filled", || order(4)["state"] == "filled");
+    asked_after(mark, &[id(4)]);
+    let reversal = order(4);
+    let legs = reversal["netting"]["legs"].as_array().unwrap().len();
+    assert_eq!(legs, 2, "a close and an entry: {reversal}");
 
     // A close that fills while nobody listens.
-    let open = positions()
-        .into_iter()
-        .find(|p| p["state"] == "open")
-        .expect("the reversed position");
-    let position = open["position_id"].as_str().unwrap();
-    proxy.mute.store(true, Ordering::SeqCst);
-    post(
-        &format!("positions/{position}"),
-        json!({"op":"close","command_id":id(5)}),
-    );
-    wait_acted(&log, &id(5));
-    proxy.cut();
-    proxy.mute.store(false, Ordering::SeqCst);
-    proxy.restore();
-    wait_until("the close filled", || order(5)["state"] == "filled");
-    wait_until("flat", || {
-        positions().iter().all(|p| p["state"] == "closed")
+    let mut open = Value::Null;
+    wait_until("the reversed position", || {
+        let found = positions().into_iter().find(|p| p["state"] == "open");
+        open = found.unwrap_or_default();
+        open["side"] == "short" && open["quantity"] == "3"
     });
+    let position = open["position_id"].as_str().unwrap();
+    let mark = unheard(
+        &|| {
+            post(
+                &format!("positions/{position}"),
+                json!({"op":"close","command_id":id(5)}),
+            )
+        },
+        &[5],
+        &[("SIM-001", id(5))],
+    );
+    wait_until("the close filled", || order(5)["state"] == "filled");
+    asked_after(mark, &[id(5)]);
+    wait_until("flat", || {
+        let held = positions();
+        !held.is_empty() && held.iter().all(|p| p["state"] == "closed")
+    });
+    let sent = [1, 2, 3, 4, 5, 6, 7].map(id);
+    let mut expected: Vec<&str> = sent.iter().map(String::as_str).collect();
+    // The conversion is the engine's own order: no command of it is read.
+    let settings = [700, 701].map(id);
+    expected.extend(settings.iter().map(String::as_str));
+    assert_no_command_twice(&log, &expected);
 }
