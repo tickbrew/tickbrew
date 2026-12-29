@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use egui::{
-    Align, Align2, Area, Button, FontId, Frame, Id, Key, Layout, Margin, Modal, Modifiers, Order,
-    Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2,
-    text::LayoutJob, vec2,
+    Align, Align2, Area, Button, Event, FontId, Frame, Id, Key, Layout, Margin, Modal, Modifiers,
+    Order, PointerButton, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind,
+    Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 use tickbrew_client_core::{
     Authority, CloseResult, CloseVerdict, ClxSettings, PanicCloseOutcome, PanicCloseReport,
@@ -161,12 +161,39 @@ fn button(
                 .text(rect.center(), Align2::CENTER_CENTER, &text, font, color);
 
             let response = response.on_hover_text(&hint).on_disabled_hover_text(&hint);
-            // The later clicks of a double or triple click are not more panic closes. A held key cannot repeat one
-            // either: the button is disabled while busy, and egui takes the focus from a disabled widget.
+            // The later clicks of a double or triple click are not more panic closes, and a held key cannot repeat one
+            // either even if the request finished before the button was drawn disabled and kept focus.
             let again = response.double_clicked() || response.triple_clicked();
-            response.clicked() && !again && enabled
+            fresh_click(&response) && !again && enabled
         })
         .inner
+}
+
+/// A click of the pointer, an AccessKit click, or a first press (`repeat: false`) of Enter or Space.
+///
+/// `Response::clicked` also fires on key repeats of Enter or Space while a widget has focus; ignoring repeats keeps a
+/// held key from sending a second panic close or confirming or canceling a dialog by repeat.
+fn fresh_click(response: &Response) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    if response.clicked_by(PointerButton::Primary) {
+        return true;
+    }
+    response.ctx.input(|i| {
+        i.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+            || i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+    })
 }
 
 fn dialog(id: &'static str, theme: &Theme) -> Modal {
@@ -219,10 +246,10 @@ fn choice(ui: &mut Ui, theme: &Theme, safe: &str, danger: &str) -> Option<bool> 
                 focus_ring(ui, response, theme);
             }
         }
-        if acts.clicked() {
+        if fresh_click(&acts) {
             answer = Some(true);
         }
-        if keeps.clicked() {
+        if fresh_click(&keeps) {
             answer = Some(false);
         }
     });
