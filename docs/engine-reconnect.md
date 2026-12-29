@@ -107,7 +107,7 @@ guess of `ExternalOrderBook::note_other_message`, which today ends its replay at
 
 `tickbrew serve` watches the engine it started, in one task that owns every start and stop of it. When it exits after a good start:
 
-- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second and 30 s the third. The fourth exit within 10 minutes stops it (L21). Exit status 2 (a configuration error) stops it at once;
+- it is started again with the same configuration, settings and arguments, after 1 s the first time, 5 s the second, 30 s the third, and 60 s from then on, with no limit and without asking anything (L30). Exits older than 10 minutes do not count, so an engine that worked for a while begins again at 1 s. Exit status 2 (a configuration error) stops it at once;
 - an exit during the first startup ends `serve`, as today;
 - the log of the previous process is kept as `<engine log>.1`, mode `0600`: the cause of the exit is in it;
 - nothing is sent again. The new engine does what a start by hand does: it restores its orders, reconciles with the venue, and a held stop that was crossed meanwhile follows the policy of its order;
@@ -125,7 +125,8 @@ configuration names who may do it (`"administrators": ["alice"]`, users that exi
 ## Client
 
 "Engine link lost" goes away by itself when the link comes back, without a retry by hand and without losing the arrangement, the bars or the
-zoom. While the engine is stopped the bar says "Engine stopped" and, for an administrator, offers "Start engine". A record that left with
+zoom. It is the only notice, whatever happens to the engine (frozen, starting, stopped), and the data stays marked as last known. The state of the process and its start by hand belong to the administration of the
+server, not to the main canvas (L30): until it has a panel of its own they are read and done with the CLI. A record that left with
 `engine_restarted` is told once ("The simulated engine restarted: 2 positions and 1 order are gone"). The bars show the gap: no candle is invented.
 
 ## Not in this feature
@@ -136,6 +137,6 @@ Resuming a netting plan across engine processes; more than one engine per Gatewa
 
 With the real engine and the simulator: the link cut and restored; the engine frozen with `SIGSTOP` longer than the idle timeout, with a
 submit, a cancel, a settings change and a panic close in its socket, then `SIGCONT`; the same in the middle of a netting reversal; an order that fills and a position that closes while nobody listens; the engine
-killed with and without `cache_database`; four exits in a row and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
+killed with and without `cache_database`; more than four exits in a row, which never stop it; a configuration error, which does, and a start by operation, by an administrator and by another user; a foreign engine on the socket; the link cut in the middle of the replay; two Gateways
 on one engine. Each case reads the lists, the record by id, the open watch and the engine's command log: no command appears twice. cTrader paths run against
 the test venue; a demo run only with permission.

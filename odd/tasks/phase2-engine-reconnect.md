@@ -10,8 +10,8 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 - **S3 - Link of the Gateway.** One task connects, replays and reconnects for the life of the Gateway. Ordinary commands are refused until the replay and the queries end; a panic close waits only for `replay_done`; a link lost before it settles nothing. Nothing is ever sent again.
 - **S4 - Outcomes.** Each `unknown` record ends as the table "What an absence means" says. What cannot be established stays `unknown` and listed. In simulated accounts of a new engine, positions and orders leave the lists with a last state "unknown" and the cause "engine restarted"; orders are still read by id.
 - **S5 - The loss is taken back** on open watches of every account, simulated ones included.
-- **S6 - Starting the engine.** After 1, 5 and 30 s; it stops at the fourth exit in 10 minutes (L21), shows it, and waits for a named operation (client, CLI or agent).
-- **S7 - Client.** The marks of the loss go away by themselves, with the arrangement, bars and zoom kept; engine stopped and "Start engine"; records lost by a restart are told once.
+- **S6 - Starting the engine.** After 1, 5 and 30 s, and then every 60 s with no limit, asking nothing of the user (L30, replaces L21). A configuration error stops it. The state and the start by hand stay in `engine:/` and the CLI, for the administration panel to come.
+- **S7 - Client.** The marks of the loss go away by themselves, with the arrangement, bars and zoom kept; one notice only, "Engine link lost", with the data marked as last known: no "Engine stopped", "Engine starting" nor "Start engine" on the main canvas (L30); records lost by a restart are told once.
 - **S8 - Proof.** The cases of § How it is proven of the contract.
 
 ## Tasks
@@ -30,7 +30,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
 | R5c | S6 | `serve`: the limit is the fourth exit (L21) | none | done: `4541d7a` (Sonnet), suite clean (L25); reviewed (L27) |
 | R6 | S7 | client core and client | item 4 | written `6c36a9a` (Gemini), reviewed; corrections `420a31d`, `5f3934f`, rechecked (L28) |
 | R7 | S8 | tests of the whole: the cases of § How it is proven that cross crates | none | done: `fcd2f89` (Sonnet), 5 of 6 cases, suite clean (L26); reviewed, corrections `8f57d74` (L27) |
-| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session of the maintainer pending |
+| R8 | S1-S8 | cross reviews, verifier, session for the maintainer | item 3 | S1-S8 verified; `abd60da`, `ca943f1`, `156d520` (L29); session done, S6 and S7 changed (L30) |
+| R9a | S6 | `serve`: starts again without a limit (L30) | item 4 | in progress (Sonnet) |
+| R9b | S7 | client: one notice only (L30) | none | in progress (Gemini) |
 
 ## Log
 
@@ -137,3 +139,9 @@ Branch: `feat/phase2-engine-reconnect`, on `feat/phase2-client`. Delivery: `ask-
   - Joint suite: 1749 passed, 0 failed; the 11 tests with Valkey pass; clippy and fmt clean; the cTrader tests of the reconnection pass 8 more times. Second verification by Gemini: S1 to S8 pass, 3 minors about the reach of three tests, not taken.
   - Accepted limits: a link lost in the middle of the replay of a new engine can leave both records of a position listed as `unknown` until a replay ends (said in the contract); the client over a real restart is not tested for "Engine starting", which is covered with a fake Gateway.
   - The session of the maintainer runs on the simulator, rehearsed by the orchestrator by command line (freeze, one exit, four exits, start refused to bob and accepted from alice).
+- **L30 (2026-12-28), session of the maintainer.** Verbatim: "Listo, ya corrí la prueba con los 6 pasos que me pediste, honestamente lo del Engine stopped y Start engine no me hace mucha lógica desde el punto de vista de un usuario, estos son mas bien internals que deberían ser monitoreados y manejados en su propio espacio cuando tengamos "panel de control" que nos dé información, monitoreo y administración del server, no debería estos datos no deben estar en el lienzo principal.  Por ahora quizás son útiles como los muestras pero considero deben ser parte de una pagina o panel de administración propia del servidor, no así en el linezo principal.  Por ahora el servidor debe reinicar y reconectarse con sus propios defaults mientras no tengamos aún panel de control propio para el servidor.  En cuanto a los numerales 1 al 3 todo trabajó como lo detallaste."
+  - Steps 1 to 3 (the frozen engine, the order that waited, one exit of the engine) worked as described. S6 and S7 change; R9a and R9b open.
+  - Restarts: "Seguir intentando cada 60 s (Recomendado)", with the note "Asi como default hasta que tengamos un panel de control diseñado para el servidor y todas sus settings."
+  - Main canvas: "Solo el aviso de enlace (Recomendado)". `engine:/`, `engine-status` and `engine-start` stay for the panel.
+  - Delivery: "Publicar y fusionar los siete (Recomendado)": after the review and a clean suite, a seventh pull request, and the seven merged in order with green CI; a real failure of the CI stops it and is told.
+  - Queue: the control panel of the server (information, monitoring, administration and settings), apart from the main canvas.
