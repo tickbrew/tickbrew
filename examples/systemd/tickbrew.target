@@ -26,7 +26,9 @@
 #   anything the engine reads too (accounts, instruments, ctrader, cache_database, ...):
 #     systemctl --user restart tickbrew.target
 # A new engine configuration needs the engine started again, and with it what the engine keeps only in memory
-# is lost, unless `cache_database` is configured. The server does not check that both read the same one.
+# is lost, unless `cache_database` is configured. The server checks the accounts and instruments that the
+# engine says in its `hello`, and stays without a link to it when they differ from its own; the rest of what
+# both read it does not check.
 #
 # systemd only watches that a process ends: it neither ends nor reports a frozen server or engine.
 

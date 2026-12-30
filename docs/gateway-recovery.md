@@ -78,6 +78,7 @@ ends with `2` for them never says `starting`. One that ends with `2` for what is
   engine: both share only the calculation of the wait. This holds from the first start: at boot a dependency can be late. The end is attended at any moment, also while a health question is open.
 - **It does not answer.** It asks for the health every 5 s, counted from the start of the question, with 5 s as the limit of the whole question. After 30 s without an answer it says so once, and once more when the answers return. The line ends
   with `it is not killed`, or says that the server is killed after 60 s without an answer. A server of its own that is alive and has not opened the socket after 30 s is told the same way. `starting` has no limit here: the server has its own.
+  Those 30 s are counted from one question to the next, each step for 5 s at most: a guard or a machine that was suspended tells no silence that did not happen.
 - **Frozen.** At 60 s of silence it kills the server with SIGKILL, once for each silence, **only if its last health line said `engine_outlives`** and was not `stopping`: its engine goes on, and the next server takes it back. It says which
   process, after how long and that its engine goes on; or that the process had ended, or that it could not be killed. Every other one is told and not killed: one that has not opened its socket, one whose engine would die with it, one that
   was already frozen when this guard began.
@@ -85,6 +86,7 @@ ends with `2` for them never says `starting`. One that ends with `2` for what is
     one question and not those minutes. An invalid line, a connection error or nobody listening is told and kills nothing. A valid line ends the count.
   - **Which process.** Its own server, not yet collected, has to be the one that the last health line named. One that it only watches is held by a handle of the process (`pidfd`), taken while that server answered: same user, and the
     listener asked again once the handle is open. The kill goes through that handle and asks nothing more. Without a handle a watched server is not killed. The engine is never signaled.
+    The handle is let go when nobody listens, when the guard starts a server of its own, and when a valid line comes and the process held has ended: another process may have its number.
   - The end of a server of its own that it killed is like any other end. When nobody listens where a watched one that it killed was, it waits as after any end, and counts it, instead of starting one at once.
 - **A server already there.** Before every start, the first included, it asks whether somebody listens. If so, it starts nothing, frozen or not: it says so and watches it. When nobody listens there any more, that server is gone and the guard starts its
   own. So a guard that died and came back takes its server again, which kept working meanwhile, and one that loses a race with a server started by hand watches the winner. The status with which a server it only watched ended cannot be known: it is

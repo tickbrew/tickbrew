@@ -262,6 +262,18 @@ fn systemd_has_two_services_of_one_target_and_nothing_ties_them() {
         "one unit would end the engine with its server"
     );
     let target = unit(TARGET);
+    // Nothing else: another line could tie the two services, or stop one with the other.
+    for (section, entries) in &target {
+        for (key, value) in entries {
+            assert!(
+                matches!(
+                    (section.as_str(), key.as_str()),
+                    ("Unit", "Description" | "Wants") | ("Install", "WantedBy")
+                ),
+                "{TARGET}: [{section}] {key}={value}"
+            );
+        }
+    }
     let wants: Vec<&str> = systemd_values(&target, "Unit", "Wants")
         .into_iter()
         .flat_map(str::split_whitespace)
@@ -329,6 +341,11 @@ fn the_service_of_the_engine_writes_its_configuration_and_runs_it() {
     assert_eq!(write[..2], [PROGRAM, "engine-config"]);
     let run = exec_start(&sections);
     assert_eq!(run[..2], [PROGRAM, "engine"]);
+    // Not the configuration of the Gateway, which has its users and tokens.
+    assert_eq!(
+        option_value(&run, "--config"),
+        option_value(&write, "--output")
+    );
 
     // The two commands, as they are written, with a configuration where the unit looks for it.
     let dir = tempfile::tempdir().unwrap();
@@ -338,7 +355,7 @@ fn the_service_of_the_engine_writes_its_configuration_and_runs_it() {
     std::fs::create_dir_all(at("run/tickbrew")).unwrap();
     std::fs::write(
         &config,
-        r#"{"users":[{"name":"alice","token":"t"}],
+        r#"{"users":[{"name":"alice","token":"token-of-alice"}],
             "accounts":[{"id":"SIM-001","owner":"alice","currency":"USD","starting_balance":"1"}],
             "instruments":[{"symbol":"SYN","tick_size":"0.25","size_increment":"1","quote_currency":"USD",
                 "start_price":"100.00","top_size":"10"}]}"#,
@@ -350,7 +367,11 @@ fn the_service_of_the_engine_writes_its_configuration_and_runs_it() {
     let args =
         Args::parse(resolved(&run[2..], dir.path())).expect("the engine takes its arguments");
     assert_eq!(args.socket, at("run/tickbrew/engine.sock"));
-    assert!(args.config.as_ref().unwrap().is_file(), "{args:?}");
+    let written = std::fs::read_to_string(args.config.as_ref().unwrap()).unwrap();
+    assert!(written.contains("SIM-001"), "{written}");
+    // Neither the user, who is also the owner of the account, nor the token.
+    assert!(!written.contains("alice"), "{written}");
+    assert!(!written.contains("token"), "{written}");
     assert_eq!(
         args.settings_file,
         Some(at("state/tickbrew/account-settings.json"))
@@ -548,7 +569,42 @@ fn containerfile_matches_contract_and_cli_help() {
         );
     }
     accepted(&guard_tokens);
-    accepted(&serve_tokens);
+
+    // With `--help` the parser of `serve` does not reach the rules between options. It is run instead, with
+    // the options the guard adds, every directory in one of the test and a configuration that is missing: it
+    // gets as far as reading it.
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).display().to_string();
+    let mut run = serve_tokens.clone();
+    for (option, value) in [
+        ("--config", at("gateway.json")),
+        ("--state-dir", at("state")),
+    ] {
+        let given = run.iter().position(|t| t == option).expect(option);
+        run[given + 1] = value;
+    }
+    run.splice(
+        1..1,
+        [
+            "--runtime-dir".into(),
+            at("run"),
+            "--health-socket".into(),
+            at("run/health.sock"),
+        ],
+    );
+    let out = tickbrew(&run.iter().map(OsString::from).collect::<Vec<_>>());
+    assert_eq!(out.status.code(), Some(2), "{run:?}: {out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("gateway.json"), "{said}");
+    assert!(!said.contains("usage:"), "{said}");
+
+    // The stop of the container is the orderly one of the guard.
+    for (keyword, signal) in &instructions {
+        assert!(
+            keyword != "STOPSIGNAL" || signal == "SIGTERM",
+            "STOPSIGNAL {signal}"
+        );
+    }
 
     for (subcommand, tokens) in [("guard", &guard_tokens), ("serve", &serve_tokens)] {
         let help = help_options(subcommand);

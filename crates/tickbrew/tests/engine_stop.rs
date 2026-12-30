@@ -240,9 +240,7 @@ fn an_engine_alone_is_stopped_in_order() {
     let dir = server.dir.path();
     assert!(!engine_log(dir).contains(STOPPED_IN_ORDER));
 
-    let asked = Instant::now();
     let ended = run(stop_command(dir));
-    eprintln!("TIMING {:?}", asked.elapsed());
     let line = ended.done();
     assert!(line.contains(&format!("process {engine}")), "{line}");
     assert!(!pid_alive(engine), "{line}");
